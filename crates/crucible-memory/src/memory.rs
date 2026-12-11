@@ -6,13 +6,16 @@ use std::{
     sync::Arc,
 };
 
-use crucible_core::{Address, Json, Message, Millis, Model, SendMeta, StoredEvent, StreamId};
+use crucible_core::{
+    Address, BindingKind, Json, Message, Migration, Millis, Model, Queued, SendMeta, SqlArg,
+    Statement, StoredEvent, StreamId, Target,
+};
 use crucible_host::{
     Applied, CommandRequest, CommandResponse, DeadLetter, HostError, ItemOutcome, Lane, LaneReport,
-    Limits, Note, Object, Receipt, Snapshot,
+    Limits, Note, Object, ReadAfter, Receipt, Snapshot, Token, projections,
 };
 
-use crate::{EPOCH, SqliteConn};
+use crate::{EPOCH, SqliteConn, d1::FakeD1};
 
 /// Upper bound on alarms per `settle`, to turn a policy loop into an error instead of a hang.
 const MAX_ALARMS: usize = 100_000;
@@ -41,9 +44,27 @@ pub enum Origin {
 /// Something observable that happened, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JournalEntry {
-    Committed { stream: StreamId, events: Vec<StoredEvent>, origin: Origin },
-    Rejected { target: Address, command: String, rejection: Json, origin: Origin },
-    DeadLettered { from: String, dead: DeadLetter },
+    Committed {
+        stream: StreamId,
+        events: Vec<StoredEvent>,
+        origin: Origin,
+    },
+    Rejected {
+        target: Address,
+        command: String,
+        rejection: Json,
+        origin: Origin,
+    },
+    DeadLettered {
+        from: String,
+        dead: DeadLetter,
+    },
+    /// A policy's message reached its queue (again, if an acknowledgement was lost).
+    Enqueued {
+        queue: String,
+        message: Queued,
+        from: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +73,8 @@ pub enum MemoryError {
     Host(#[from] HostError),
     #[error("the domain did not settle after {0} alarms (a policy loop?)")]
     NotSettling(usize),
+    #[error("database {database}: {error}")]
+    Database { database: String, error: String },
 }
 
 /// What a `settle` did.
@@ -123,6 +146,10 @@ struct Inner {
     faults: Faults,
     rng: u64,
     journal: Vec<JournalEntry>,
+    /// Every message each queue received, duplicates included.
+    queues: BTreeMap<String, Vec<Queued>>,
+    /// Stand-ins for D1 databases, by binding name, created on first use.
+    databases: BTreeMap<String, FakeD1>,
 }
 
 impl Inner {
@@ -179,12 +206,30 @@ impl Inner {
         Ok(())
     }
 
+    /// The object whose alarm runs next. Virtual time jumps straight to a delivery that is
+    /// backing off, but not to housekeeping (receipt pruning, due weeks later): that runs only
+    /// once the clock has been moved past it ([`Memory::advance`]).
     fn next_due(&mut self) -> Option<String> {
-        let (at, name) =
-            self.objects.iter().filter_map(|(name, slot)| slot.alarm.map(|at| (at, name))).min()?;
-        // Virtual time: jump straight to the next alarm (e.g. a delivery backing off).
-        self.now = self.now.max(at);
-        Some(name.clone())
+        let mut alarms: Vec<(Millis, String)> = self
+            .objects
+            .iter()
+            .filter_map(|(name, slot)| slot.alarm.map(|at| (at, name.clone())))
+            .collect();
+        alarms.sort();
+        for (at, name) in alarms {
+            if at <= self.now {
+                return Some(name);
+            }
+            let pending = self
+                .slot(&name)
+                .and_then(|slot| slot.tx(|db, object| object.pending(db).map(Applied::new)))
+                .unwrap_or(0);
+            if pending > 0 {
+                self.now = at;
+                return Some(name);
+            }
+        }
+        None
     }
 
     fn run_alarm(&mut self, name: &str) -> Result<usize, HostError> {
@@ -203,6 +248,76 @@ impl Inner {
 
     /// The in-memory transport: deliver a lane's messages in order, one transaction each.
     fn deliver_lane(&mut self, from: &str, lane: &Lane) -> LaneReport {
+        match self.model.parse_target(&lane.target) {
+            Some(Target::Object(_)) => self.deliver_to_object(from, lane),
+            Some(Target::Binding { kind: BindingKind::Queue, name }) => {
+                self.deliver_to_queue(from, &name, lane)
+            }
+            Some(Target::Binding { kind: BindingKind::D1, name }) => {
+                self.deliver_to_d1(&name, lane)
+            }
+            _ => LaneReport::failed(lane, format!("unknown target {}", lane.target), false),
+        }
+    }
+
+    fn database(&mut self, name: &str) -> Result<&FakeD1, MemoryError> {
+        match self.databases.entry(name.to_string()) {
+            btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            btree_map::Entry::Vacant(entry) => {
+                let db = FakeD1::new()
+                    .map_err(|error| MemoryError::Database { database: name.into(), error })?;
+                Ok(entry.insert(db))
+            }
+        }
+    }
+
+    /// The same code the Durable Object host runs, against an in-memory SQLite database.
+    fn deliver_to_d1(&mut self, name: &str, lane: &Lane) -> LaneReport {
+        if self.roll(self.faults.fail_delivery) {
+            return LaneReport::failed(lane, "injected fault: delivery failed", true);
+        }
+        let report = match self.database(name) {
+            Ok(db) => projections::ready(projections::apply_lane(db, lane)).unwrap_or_else(|| {
+                LaneReport::failed(lane, "the in-memory database cannot wait", false)
+            }),
+            Err(error) => LaneReport::failed(lane, error.to_string(), true),
+        };
+        if report.failure.is_none() && self.roll(self.faults.lose_ack) {
+            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+        }
+        report
+    }
+
+    /// Queues accept a batch whole: like `sendBatch`, all of it or (a fault) none of it.
+    fn deliver_to_queue(&mut self, from: &str, queue: &str, lane: &Lane) -> LaneReport {
+        if self.roll(self.faults.fail_delivery) {
+            return LaneReport::failed(lane, "injected fault: delivery failed", true);
+        }
+        let mut outcomes = Vec::with_capacity(lane.items.len());
+        for item in &lane.items {
+            let Message::Enqueue { id, body, correlation_id } = &item.message else {
+                return LaneReport::failed(lane, "a queue takes only enqueued messages", false);
+            };
+            let message = Queued {
+                id: id.clone(),
+                body: body.clone(),
+                correlation_id: correlation_id.clone(),
+            };
+            self.queues.entry(queue.to_string()).or_default().push(message.clone());
+            self.journal.push(JournalEntry::Enqueued {
+                queue: queue.to_string(),
+                message,
+                from: from.to_string(),
+            });
+            outcomes.push(ItemOutcome::Delivered { note: Note::Sent });
+        }
+        if self.roll(self.faults.lose_ack) {
+            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+        }
+        LaneReport::from_outcomes(lane, &outcomes)
+    }
+
+    fn deliver_to_object(&mut self, from: &str, lane: &Lane) -> LaneReport {
         let now = self.now;
         let mut outcomes = Vec::with_capacity(lane.items.len());
         for item in &lane.items {
@@ -255,7 +370,7 @@ impl Inner {
             Note::Rejected { rejection, .. } => {
                 CommandResponse::Rejected { rejection: rejection.clone() }
             }
-            Note::Applied | Note::Duplicate => return Ok(()),
+            Note::Applied | Note::Duplicate | Note::Sent => return Ok(()),
         };
         self.journal_response(target, &address, command, &response, origin)
     }
@@ -282,6 +397,8 @@ impl Memory {
                 faults: Faults::default(),
                 rng: 0,
                 journal: Vec::new(),
+                queues: BTreeMap::new(),
+                databases: BTreeMap::new(),
             }),
         }
     }
@@ -372,6 +489,28 @@ impl Memory {
         inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new))
     }
 
+    /// Read a view key after `token` (see [`Token`]): run alarms, earliest first, only until the
+    /// key has applied what the token says it was sent. `caught_up` is false if nothing was left
+    /// to run first (the deliveries were dead-lettered).
+    pub fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let mut alarms = 0;
+        let caught_up = loop {
+            if inner.slot(&name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))? {
+                break true;
+            }
+            let Some(next) = inner.next_due() else { break false };
+            alarms += 1;
+            if alarms >= MAX_ALARMS {
+                return Err(MemoryError::NotSettling(alarms));
+            }
+            inner.run_alarm(&next)?;
+        };
+        let snapshot = inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new))?;
+        Ok(ReadAfter { snapshot, caught_up })
+    }
+
     /// Every event of an aggregate instance.
     pub fn events(&self, stream: &StreamId) -> Result<Vec<StoredEvent>, HostError> {
         let mut inner = self.inner.borrow_mut();
@@ -401,6 +540,40 @@ impl Memory {
             total += slot.tx(|db, object| object.pending(db).map(Applied::new))?;
         }
         Ok(total)
+    }
+
+    /// Apply `migrations` to the stand-in for D1 database `name` (those not applied yet, recorded
+    /// in `d1_migrations` as wrangler does). Returns the names applied.
+    pub fn migrate(
+        &self,
+        name: &str,
+        migrations: &[Migration],
+    ) -> Result<Vec<&'static str>, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let db = inner.database(name)?;
+        db.migrate(migrations)
+            .map_err(|error| MemoryError::Database { database: name.into(), error })
+    }
+
+    /// Query the stand-in for D1 database `name`; rows come back as JSON objects.
+    pub fn query(
+        &self,
+        name: &str,
+        sql: &str,
+        params: impl IntoIterator<Item = SqlArg>,
+    ) -> Result<Vec<Json>, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let db = inner.database(name)?;
+        let mut results = db
+            .transaction(&[Statement::new(sql, params)])
+            .map_err(|error| MemoryError::Database { database: name.into(), error })?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Every message queue `name` received so far, duplicates included (queues deliver at least
+    /// once: a lost acknowledgement makes the sender send again).
+    pub fn queue(&self, name: &str) -> Vec<Queued> {
+        self.inner.borrow().queues.get(name).cloned().unwrap_or_default()
     }
 
     pub fn journal(&self) -> Vec<JournalEntry> {

@@ -3,6 +3,7 @@ resolver = "3"
 # Members are listed explicitly; an unmatched glob such as "crates/*" is treated as a literal path.
 members = [
     "crates/crucible-core",
+    "crates/crucible-macros",
     "crates/crucible-host",
     "crates/crucible-memory",
     "crates/crucible-conformance",
@@ -29,6 +30,7 @@ publish = false
 
 [workspace.dependencies]
 crucible-core = { path = "crates/crucible-core" }
+crucible-macros = { path = "crates/crucible-macros" }
 crucible-host = { path = "crates/crucible-host" }
 crucible-memory = { path = "crates/crucible-memory" }
 crucible-conformance = { path = "crates/crucible-conformance" }
@@ -37,7 +39,7 @@ crucible-iac = { path = "crates/crucible-iac" }
 crucible-iac-cloudflare = { path = "crates/crucible-iac-cloudflare" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
-worker = "0.9.0"
+worker = { version = "0.9.0", features = ["d1", "queue"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

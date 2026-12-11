@@ -7,7 +7,9 @@
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 
 use crucible_core::{
-    Address, Aggregate, Command, Context, Handles, Json, Millis, Model, SendMeta, StreamId, View,
+    Address, Aggregate, Command, Context, Handles, Json, Migration, Millis, Model, SendMeta,
+    StreamId, View,
+    bindings::{Binding, D1, Queue},
 };
 use crucible_host::{CommandRequest, CommandResponse, Limits};
 use serde::Serialize;
@@ -71,6 +73,15 @@ impl Story {
 
     pub fn with_limits(self, limits: Limits) -> Self {
         self.memory.set_limits(limits).unwrap_or_else(|e| panic!("story: limits: {e}"));
+        self
+    }
+
+    /// Create the stand-in for D1 database `database` with these migrations applied. A
+    /// projection writing to a database without its tables dead-letters, failing the story.
+    pub fn with_database(self, database: Binding<D1>, migrations: &[Migration]) -> Self {
+        self.memory
+            .migrate(database.name(), migrations)
+            .unwrap_or_else(|e| panic!("story: migrating {database}: {e}"));
         self
     }
 
@@ -152,6 +163,7 @@ impl Story {
                 outcome_asserted: false,
                 asserted_streams: BTreeSet::new(),
                 asserted_entries: BTreeSet::new(),
+                asserted_queues: BTreeSet::new(),
             }),
             _command: PhantomData,
         }
@@ -184,6 +196,7 @@ struct Window {
     outcome_asserted: bool,
     asserted_streams: BTreeSet<StreamId>,
     asserted_entries: BTreeSet<usize>,
+    asserted_queues: BTreeSet<String>,
 }
 
 impl Window {
@@ -210,8 +223,22 @@ impl Window {
             .collect()
     }
 
-    /// Every event committed, rejection made and message dead-lettered after `when` must have
-    /// been asserted.
+    /// Messages queue `name` received after `when`, once each (a redelivery has the same id).
+    fn enqueued(&self, name: &str) -> Vec<Json> {
+        let mut seen = BTreeSet::new();
+        self.entries()
+            .into_iter()
+            .filter_map(|(_, entry)| match entry {
+                JournalEntry::Enqueued { queue, message, .. } if queue == name => {
+                    seen.insert(message.id.clone()).then_some(message.body)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every event committed, rejection made, message enqueued and message dead-lettered after
+    /// `when` must have been asserted.
     fn verify(&self) {
         let mut problems = Vec::new();
         match &self.response {
@@ -224,8 +251,12 @@ impl Window {
             _ => {}
         }
         let mut streams = BTreeSet::new();
+        let mut queues = BTreeSet::new();
         for (index, entry) in self.entries() {
             match entry {
+                JournalEntry::Enqueued { queue, .. } if !self.asserted_queues.contains(&queue) => {
+                    queues.insert(queue);
+                }
                 JournalEntry::Committed { stream, .. } => {
                     if !self.asserted_streams.contains(&stream) {
                         streams.insert(stream);
@@ -252,6 +283,12 @@ impl Window {
             problems.push(format!(
                 "{stream} committed {} (assert them with then_events)",
                 describe(&self.committed(&stream))
+            ));
+        }
+        for queue in queues {
+            problems.push(format!(
+                "queue {queue} received {} (assert them with then_enqueued)",
+                describe(&self.enqueued(&queue))
             ));
         }
         if !problems.is_empty() {
@@ -294,6 +331,26 @@ impl<C: Command> Then<C> {
             );
         }
         window.asserted_streams.insert(stream);
+        self
+    }
+
+    /// Exactly these messages reached `queue` after `when`, in order, each once.
+    pub fn then_enqueued<M: Serialize + Debug + 'static>(
+        mut self,
+        queue: Binding<Queue<M>>,
+        messages: impl IntoIterator<Item = M>,
+    ) -> Self {
+        let expected: Vec<Json> = messages.into_iter().map(|m| json(&m)).collect();
+        let window = self.window();
+        let actual = window.enqueued(queue.name());
+        if actual != expected {
+            panic!(
+                "story: then_enqueued {queue}:\n  expected {}\n  actual   {}",
+                describe(&expected),
+                describe(&actual)
+            );
+        }
+        window.asserted_queues.insert(queue.name().to_string());
         self
     }
 
@@ -388,6 +445,29 @@ impl<C: Command> Then<C> {
             .state;
         if actual != expected {
             panic!("story: then_view {address}:\n  expected {expected}\n  actual   {actual}");
+        }
+        self
+    }
+
+    /// `sql`, run against database `database`, returns exactly these rows (JSON objects keyed by
+    /// column name).
+    pub fn then_rows(
+        self,
+        database: Binding<D1>,
+        sql: &str,
+        rows: impl IntoIterator<Item = Json>,
+    ) -> Self {
+        let expected: Vec<Json> = rows.into_iter().collect();
+        let actual = self
+            .memory()
+            .query(database.name(), sql, [])
+            .unwrap_or_else(|e| panic!("story: then_rows {database}: {e}"));
+        if actual != expected {
+            panic!(
+                "story: then_rows {database} `{sql}`:\n  expected {}\n  actual   {}",
+                describe(&expected),
+                describe(&actual)
+            );
         }
         self
     }

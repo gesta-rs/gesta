@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Address, Context, Json, KitError, Millis, ObjectKind, StreamId};
+use crate::{
+    Address, BindingKind, Context, Json, KitError, Millis, ObjectKind, Statement, StreamId,
+};
 
 /// Who caused an event and when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +42,70 @@ pub enum Message {
     Event { source: StreamId, event: StoredEvent },
     /// A command sent by a policy to an aggregate.
     Command { command: String, payload: Json, meta: SendMeta },
+    /// A message a policy enqueued, for a queue binding. Its `id` is the same every time the
+    /// policy reacts to the same event, so consumers can dedupe (queues deliver at least once).
+    Enqueue { id: String, body: Json, correlation_id: String },
+    /// What a projection made of event `seq` of `source`, for its database.
+    Project { projection: String, source: StreamId, seq: u64, statements: Vec<Statement> },
+}
+
+/// Where an outbox message goes: an object of the model, or one of the Worker's bindings.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Object(Address),
+    Binding { kind: BindingKind, name: String },
+}
+
+impl Target {
+    pub fn queue(name: impl Into<String>) -> Self {
+        Self::Binding { kind: BindingKind::Queue, name: name.into() }
+    }
+
+    pub fn d1(name: impl Into<String>) -> Self {
+        Self::Binding { kind: BindingKind::D1, name: name.into() }
+    }
+
+    /// The object, if this is one.
+    pub fn object(&self) -> Option<&Address> {
+        match self {
+            Self::Object(address) => Some(address),
+            Self::Binding { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Object(address) => address.fmt(f),
+            Self::Binding { kind: BindingKind::Queue, name } => write!(f, "queue:{name}"),
+            Self::Binding { kind: BindingKind::D1, name } => write!(f, "d1:{name}"),
+        }
+    }
+}
+
+impl From<Address> for Target {
+    fn from(address: Address) -> Self {
+        Self::Object(address)
+    }
 }
 
 /// A message staged in the sender's outbox, in the same transaction as the commit that caused it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Outgoing {
-    pub target: Address,
+    pub target: Target,
     pub message: Message,
+}
+
+/// What a queue consumer receives for a message a policy enqueued: decode a queue batch as
+/// `Queued<YourMessage>`. Use `id` as the command id of whatever the consumer sends, so a
+/// redelivered message takes effect once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Queued<M = Json> {
+    pub id: String,
+    pub body: M,
+    pub correlation_id: String,
 }
 
 /// Input to [`AggregateKit::handle`].

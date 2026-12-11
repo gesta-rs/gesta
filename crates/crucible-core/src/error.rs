@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::ObjectKind;
+use crate::{BindingKind, ObjectKind};
 
 /// Why a caller's command id was refused (see [`crate::check_command_id`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -31,6 +31,10 @@ pub enum KitError {
     UnknownSource { consumer: String, aggregate: String },
     #[error("policy {policy} sent {command} to {aggregate} without declaring it with .sends()")]
     UndeclaredSend { policy: String, aggregate: String, command: String },
+    #[error("policy {policy} enqueued to {queue} without declaring it (PolicyBuilder::enqueues)")]
+    UndeclaredEnqueue { policy: String, queue: String },
+    #[error("projection {projection}: {error}")]
+    Projection { projection: String, error: String },
 }
 
 impl KitError {
@@ -68,4 +72,10 @@ pub enum DefinitionError {
     UnknownSend { policy: String, aggregate: String, command: String },
     #[error("initial state of {kind} {name} does not round-trip through JSON: {error}")]
     InitialState { kind: ObjectKind, name: String, error: String },
+    #[error("invalid binding name {name:?} (used by {used_by}): {reason}")]
+    InvalidBindingName { name: String, used_by: String, reason: &'static str },
+    #[error("binding {name} is used as a {first} and as a {second}")]
+    BindingKindConflict { name: String, first: BindingKind, second: BindingKind },
+    #[error("projection {name}: {problem}")]
+    Projection { name: String, problem: String },
 }

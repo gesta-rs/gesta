@@ -1,13 +1,17 @@
 //! The bank on Cloudflare: [`bank_domain`]'s objects in one Durable Object class, behind
 //! Crucible's generic HTTP routes (`POST /cmd/Account/{id}/{Open|Deposit|Withdraw}` with an
-//! `Idempotency-Key`, `GET /view/AccountSummary/{id}`).
+//! `Idempotency-Key`, `GET /view/AccountSummary/{id}[?after=<token>]`), plus two routes reading
+//! the ledger database: `GET /accounts` (the [`bank_domain::Accounts`] projection) and
+//! `GET /alerts` (what this Worker's queue consumer recorded).
 //!
 //! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {BANK_ACCESS_KEY}`,
 //! the secret the deployment binds. Under `wrangler dev` no key is bound and the bank is open. A
 //! real app would authenticate users and pass the actor to [`Router::context`].
 
-use crucible_cloudflare::{Client, Router};
-use worker::{Context, Env, Request, Response, Result, event};
+use bank_domain::{Alert, LEDGER, record_alert};
+use crucible_cloudflare::{Bindings, Client, Router, consume, query};
+use crucible_core::{Queued, Statement};
+use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
 crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::definition);
 
@@ -20,6 +24,21 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             return Response::error("unauthorized", 401);
         }
     }
+    if req.method() == Method::Get {
+        let listing = match req.path().as_str() {
+            "/accounts" => Some(
+                "SELECT id, owner, balance, transactions FROM accounts ORDER BY id DESC LIMIT 100",
+            ),
+            "/alerts" => Some("SELECT id, account, amount FROM alerts ORDER BY id DESC LIMIT 100"),
+            _ => None,
+        };
+        if let Some(sql) = listing {
+            return match query(&env.d1_of(LEDGER)?, &Statement::new(sql, [])).await {
+                Ok(rows) => Response::from_json(&rows),
+                Err(error) => Response::error(error, 500),
+            };
+        }
+    }
     let client = match Client::new(&env, bank_domain::definition) {
         Ok(client) => client,
         Err(error) => return Response::error(error.to_string(), 500),
@@ -27,6 +46,19 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // Admin routes (every object's state, dead letters) only when the deployment opts in.
     let admin = env.var("CRUCIBLE_ADMIN").is_ok_and(|v| v.to_string() == "1");
     Router::new(&client).admin(admin).serve(req).await
+}
+
+/// Record each alert [`bank_domain::LargeWithdrawals`] raised, once (the queue may deliver one
+/// more than once; the insert ignores an id it has seen).
+#[event(queue)]
+async fn queue(batch: MessageBatch<serde_json::Value>, env: Env, _ctx: Context) -> Result<()> {
+    let ledger = env.d1_of(LEDGER)?;
+    consume(batch, |alert: Queued<Alert>| {
+        let ledger = &ledger;
+        async move { query(ledger, &record_alert(&alert)).await.map(|_| ()) }
+    })
+    .await;
+    Ok(())
 }
 
 /// Compare without revealing, through timing, how much of a guess was right.

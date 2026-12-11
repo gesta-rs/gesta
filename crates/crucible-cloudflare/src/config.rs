@@ -12,14 +12,20 @@ use worker::Env;
 /// | `CRUCIBLE_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |
 /// | `CRUCIBLE_BASE_BACKOFF_MS` / `CRUCIBLE_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
 /// | `CRUCIBLE_LANES` / `CRUCIBLE_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
+/// | `CRUCIBLE_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
+/// | `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
 /// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Config {
     pub limits: Limits,
     pub call_timeout: Duration,
     pub drain_budget: Duration,
+    pub read_wait: Duration,
     pub faults: Faults,
 }
+
+/// The longest a read after a token may wait.
+pub const MAX_READ_WAIT: Duration = Duration::from_secs(30);
 
 /// Injected transport faults, for chaos tests. Both are probabilities in `0.0..=1.0`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -34,6 +40,7 @@ impl Default for Config {
             limits: Limits::default(),
             call_timeout: Duration::from_secs(10),
             drain_budget: Duration::from_secs(10),
+            read_wait: Duration::from_secs(5),
             faults: Faults::default(),
         }
     }
@@ -61,6 +68,8 @@ impl Config {
                 .unwrap_or(defaults.limits.base_backoff),
             max_backoff: parse(&read, "CRUCIBLE_MAX_BACKOFF_MS")
                 .unwrap_or(defaults.limits.max_backoff),
+            receipt_retention: parse(&read, "CRUCIBLE_RECEIPT_RETENTION_MS")
+                .unwrap_or(defaults.limits.receipt_retention),
             ..defaults.limits
         };
         let millis = |name: &str, default: Duration| {
@@ -73,6 +82,7 @@ impl Config {
             limits,
             call_timeout: millis("CRUCIBLE_CALL_TIMEOUT_MS", defaults.call_timeout),
             drain_budget: millis("CRUCIBLE_DRAIN_BUDGET_MS", defaults.drain_budget),
+            read_wait: millis("CRUCIBLE_READ_WAIT_MS", defaults.read_wait).min(MAX_READ_WAIT),
             faults: Faults {
                 fail_delivery: probability("CRUCIBLE_FAULT_DELIVER"),
                 lose_ack: probability("CRUCIBLE_FAULT_ACK"),

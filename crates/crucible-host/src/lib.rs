@@ -9,6 +9,8 @@
 //!   outbox rows + the drain job, all in one transaction.
 //! - **Deliveries** ([`Object::receive`]): consumers skip `seq <= checkpoint[source]`, views fold
 //!   and keep an inbox (for refolds), policies stage the commands they send in their own outbox.
+//! - **Reads after a write** ([`Object::caught_up`]): a receipt's [`Token`] lists the view keys
+//!   its events were sent to; a view key has caught up once its checkpoints reach them.
 //! - **Drain** ([`Object::plan_drain`] → transport → [`Object::complete_drain`]): up to N lanes,
 //!   one per target, each delivered in order and stopped at its first failure; failures back off and
 //!   dead-letter after `max_attempts`.
@@ -24,15 +26,19 @@
 
 mod error;
 mod object;
+pub mod projections;
 mod schema;
 mod sql;
+mod token;
 pub mod wire;
 
 pub use error::HostError;
 pub use object::{Applied, Limits, Object};
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
+pub use token::{Mark, Token, TokenError};
 pub use wire::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
-    DrainPlan, DrainSummary, ItemOutcome, Lane, LaneFailure, LaneReport, Note, Receipt, Snapshot,
+    DrainPlan, DrainSummary, ItemOutcome, Lane, LaneFailure, LaneReport, Note, ReadAfter, Receipt,
+    Snapshot,
 };

@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
-use crucible_core::Manifest;
+use crucible_core::{BindingKind, Manifest, bindings::D1};
 use crucible_iac::{Handle, Secret, Stack};
 
 use crate::bundle::{BuildOptions, Bundle};
 use crate::d1::D1Database;
+use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
 use crate::worker::{Binding, Module, WorkerScript};
 
@@ -88,16 +89,16 @@ impl DomainWorker {
     }
 
     #[must_use]
-    pub fn d1(mut self, binding: impl Into<String>, database: &Handle<D1Database>) -> Self {
+    pub fn d1(mut self, binding: impl BindingName<D1>, database: &Handle<D1Database>) -> Self {
         self.bindings
-            .push(Binding::D1 { name: binding.into(), database_id: database.output("id") });
+            .push(Binding::D1 { name: binding.into_name(), database_id: database.output("id") });
         self
     }
 
     #[must_use]
-    pub fn queue(mut self, binding: impl Into<String>, queue: &Handle<Queue>) -> Self {
+    pub fn queue(mut self, binding: impl BindingName<AnyQueue>, queue: &Handle<Queue>) -> Self {
         self.bindings
-            .push(Binding::Queue { name: binding.into(), queue_name: queue.output("name") });
+            .push(Binding::Queue { name: binding.into_name(), queue_name: queue.output("name") });
         self
     }
 
@@ -139,6 +140,30 @@ impl DomainWorker {
             }
         };
         script = script.durable_object(self.manifest.binding.clone(), class.clone());
+        for required in &self.manifest.bindings {
+            let bound = self.bindings.iter().find(|b| b.name() == required.name);
+            let kind = bound.and_then(|b| match b {
+                Binding::D1 { .. } => Some(BindingKind::D1),
+                Binding::Queue { .. } => Some(BindingKind::Queue),
+                _ => None,
+            });
+            if kind != Some(required.kind) {
+                let (name, used_by) = (&required.name, required.used_by.join(", "));
+                let how = match required.kind {
+                    BindingKind::D1 => ".d1(..)",
+                    BindingKind::Queue => ".queue(..)",
+                };
+                stack.error(match bound {
+                    None => format!(
+                        "{id}: the model needs {} binding {name} ({used_by}); bind it with {how}",
+                        required.kind
+                    ),
+                    Some(_) => {
+                        format!("{id}: binding {name} must be a {} ({used_by})", required.kind)
+                    }
+                });
+            }
+        }
         script.bindings.extend(self.bindings);
         script.workers_dev = self.workers_dev;
         stack.add(id, script)

@@ -13,4 +13,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bank-domain = { workspace = true }
 crucible-cloudflare = { workspace = true }
+crucible-core = { workspace = true }
+serde_json = { workspace = true }
 worker = { workspace = true }

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crucible_core::bindings::D1;
 use crucible_iac::{Cx, Diff, Handle, Input, Prior, Provider, ProviderError, Resource, Secret};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -10,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{Api, ApiError, Method, Part, Request, set};
 use crate::d1::D1Database;
+use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
 
 /// The longest script name: it is also the first label of its workers.dev host name.
@@ -262,16 +264,16 @@ impl WorkerScript {
     }
 
     #[must_use]
-    pub fn d1(mut self, binding: impl Into<String>, database: &Handle<D1Database>) -> Self {
+    pub fn d1(mut self, binding: impl BindingName<D1>, database: &Handle<D1Database>) -> Self {
         self.bindings
-            .push(Binding::D1 { name: binding.into(), database_id: database.output("id") });
+            .push(Binding::D1 { name: binding.into_name(), database_id: database.output("id") });
         self
     }
 
     #[must_use]
-    pub fn queue(mut self, binding: impl Into<String>, queue: &Handle<Queue>) -> Self {
+    pub fn queue(mut self, binding: impl BindingName<AnyQueue>, queue: &Handle<Queue>) -> Self {
         self.bindings
-            .push(Binding::Queue { name: binding.into(), queue_name: queue.output("name") });
+            .push(Binding::Queue { name: binding.into_name(), queue_name: queue.output("name") });
         self
     }
 

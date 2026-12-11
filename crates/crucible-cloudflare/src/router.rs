@@ -1,5 +1,5 @@
 use crucible_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
-use crucible_host::{CommandRequest, CommandResponse};
+use crucible_host::{CommandRequest, CommandResponse, Token};
 use serde::Serialize;
 use worker::{Method, Request, Response};
 
@@ -19,6 +19,7 @@ pub const CORRELATION_ID: &str = "x-correlation-id";
 /// |---|---|
 /// | `POST /cmd/{aggregate}/{id}/{command}` + `Idempotency-Key`, body = command JSON | `200` accepted, `422` rejected, `409` id reused; body = the outcome |
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
+/// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out |
 ///
 /// With [`Router::admin`], also `GET /_crucible/manifest` and `GET /_crucible/{read|dead|pending}/{agg|view|policy}/{name}/{key}`
 /// and `GET /_crucible/events/{aggregate}/{id}?after=&limit=`. They expose every object's state:
@@ -93,7 +94,18 @@ impl<'a> Router<'a> {
                 self.command(&req, aggregate, &id.join("/"), command, payload).await
             }
             (Method::Get, ["view", view, key @ ..]) if !key.is_empty() => {
-                ok(&self.client.read(&Address::view(*view, key.join("/"))).await?)
+                let target = Address::view(*view, key.join("/"));
+                match url.query_pairs().find(|(name, _)| name == "after") {
+                    None => ok(&self.client.read(&target).await?),
+                    Some((_, token)) => {
+                        let token = Token::decode(&token)
+                            .map_err(|e| Failure::BadRequest(e.to_string()))?;
+                        let read = self.client.read_after(&target, &token).await?;
+                        let status = if read.caught_up { 200 } else { 202 };
+                        json_response(&read.snapshot, status)
+                            .map_err(|e| Failure::BadRequest(e.to_string()))
+                    }
+                }
             }
             (Method::Get, ["_crucible", rest @ ..]) if self.admin => {
                 let query = url.query_pairs().into_owned().collect::<Vec<_>>();

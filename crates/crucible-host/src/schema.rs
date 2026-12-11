@@ -1,5 +1,10 @@
 /// Version of the per-object table layout, stored in `crucible_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// What brings an object at an older schema up to date: (version reached, statements). The
+/// `CREATE` statements below already have the newest layout, so a new object needs none of them.
+pub(crate) const UPGRADES: &[(u32, &[&str])] =
+    &[(2, &["ALTER TABLE crucible_receipts ADD COLUMN token TEXT NOT NULL DEFAULT ''"])];
 
 /// Run one at a time (Durable Objects bind parameters only to the last statement of a batch).
 pub(crate) const STATEMENTS: &[&str] = &[
@@ -25,15 +30,18 @@ pub(crate) const STATEMENTS: &[&str] = &[
         correlation_id TEXT NOT NULL,
         at INTEGER NOT NULL
     )",
-    // Aggregates: accepted commands by id, so a resend returns the original receipt.
+    // Aggregates: accepted commands by id, so a resend returns the original receipt (and its
+    // consistency token). Pruned after the retention window.
     "CREATE TABLE IF NOT EXISTS crucible_receipts (
         command_id TEXT PRIMARY KEY,
         fingerprint TEXT NOT NULL,
         version INTEGER NOT NULL,
         events INTEGER NOT NULL,
         reply TEXT NOT NULL,
-        at INTEGER NOT NULL
+        at INTEGER NOT NULL,
+        token TEXT NOT NULL DEFAULT ''
     )",
+    "CREATE INDEX IF NOT EXISTS crucible_receipts_at ON crucible_receipts (at)",
     // Everyone: messages staged in the same transaction as the change that caused them.
     "CREATE TABLE IF NOT EXISTS crucible_outbox (
         id INTEGER PRIMARY KEY,

@@ -1,6 +1,7 @@
-//! The bank Worker end to end, over HTTP. Ignored by default; see `bank-worker/wrangler.toml`:
+//! The bank Worker end to end, over HTTP. Ignored by default. Locally:
 //!
 //! ```text
+//! cargo run -p bank-infra -- dev --port 8788      # renders the stack's wrangler config, runs wrangler dev
 //! BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 //! ```
 //!
@@ -41,6 +42,11 @@ fn fresh(prefix: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
     format!("{prefix}-{started}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn patience() -> Duration {
+    let secs = std::env::var("BANK_PATIENCE_SECS").ok().and_then(|s| s.parse().ok());
+    Duration::from_secs(secs.unwrap_or(20))
 }
 
 fn read(response: ureq::http::Response<ureq::Body>) -> (u16, Value) {
@@ -91,11 +97,23 @@ impl Bank {
         body.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap().to_string()).collect()
     }
 
+    /// Wait (up to `BANK_PATIENCE_SECS`, default 20) until `path` lists a row satisfying `done`.
+    fn row(&self, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + patience();
+        loop {
+            let (status, body) = self.get(path);
+            assert_eq!(status, 200, "{path}: {body}");
+            if let Some(row) = body.as_array().unwrap().iter().find(|row| done(row)) {
+                return row.clone();
+            }
+            assert!(Instant::now() < deadline, "{path}: no matching row in {body}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Wait (up to `BANK_PATIENCE_SECS`, default 20) until `id`'s summary satisfies `done`.
     fn converge(&self, id: &str, done: impl Fn(&Summary) -> bool) -> Summary {
-        let patience: u64 =
-            std::env::var("BANK_PATIENCE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
-        let deadline = Instant::now() + Duration::from_secs(patience);
+        let deadline = Instant::now() + patience();
         loop {
             let summary = self.summary(id);
             if done(&summary) {
@@ -195,4 +213,50 @@ fn bad_requests_are_refused_at_the_front() {
     let (status, response) = bank.get(&format!("/view/Nope/{id}"));
     assert_eq!(status, 404, "unknown view: {response}");
     assert!(bank.kinds(&id).is_empty(), "nothing was written");
+}
+
+#[test]
+#[ignore = "needs the bank Worker running"]
+fn the_ledger_lists_accounts_and_records_large_withdrawals_once() {
+    let bank = bank();
+    let id = fresh("ledger");
+    bank.open(&id, "ann");
+    let deposit = json!({ "amount": 5_000 });
+    let (status, body) = bank.command(&id, "Deposit", &fresh("deposit"), deposit);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = bank.command(&id, "Withdraw", &fresh("small"), json!({ "amount": 10 }));
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = bank.command(&id, "Withdraw", &fresh("large"), json!({ "amount": 2_000 }));
+    assert_eq!(status, 200, "{body}");
+
+    // The projection: opened, bonus, deposit and two withdrawals, each applied once.
+    let row = bank.row("/accounts", |row| row["id"] == id.as_str() && row["transactions"] == 4);
+    assert_eq!(row["owner"], "ann");
+    assert_eq!(row["balance"], WELCOME_BONUS + 5_000 - 10 - 2_000);
+
+    // The alert: enqueued by the policy, recorded once by the consumer.
+    bank.row("/alerts", |row| row["account"] == id.as_str());
+    thread::sleep(Duration::from_secs(1));
+    let (_, alerts) = bank.get("/alerts");
+    let mine: Vec<&Value> =
+        alerts.as_array().unwrap().iter().filter(|row| row["account"] == id.as_str()).collect();
+    assert_eq!(mine.len(), 1, "{alerts}");
+    assert_eq!(mine[0]["amount"], 2_000);
+}
+
+#[test]
+#[ignore = "needs the bank Worker running"]
+fn a_read_after_the_receipts_token_sees_the_write() {
+    let bank = bank();
+    let id = fresh("token");
+    bank.open(&id, "ann");
+    let (status, receipt) = bank.command(&id, "Deposit", &fresh("deposit"), json!({ "amount": 7 }));
+    assert_eq!(status, 200, "{receipt}");
+    let token =
+        receipt["receipt"]["token"].as_str().expect("a receipt carries a consistency token");
+    // No polling: the read waits until the view has applied the deposit.
+    let (status, body) = bank.get(&format!("/view/AccountSummary/{id}?after={token}"));
+    assert_eq!(status, 200, "{body}");
+    let summary: Summary = serde_json::from_value(body["state"].clone()).unwrap();
+    assert!(summary.balance >= 7, "{summary:?}");
 }

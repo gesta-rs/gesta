@@ -61,6 +61,7 @@ dependencies = [
  "crucible-core",
  "crucible-memory",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -88,6 +89,8 @@ version = "0.0.0"
 dependencies = [
  "bank-domain",
  "crucible-cloudflare",
+ "crucible-core",
+ "serde_json",
  "worker",
 ]
 
@@ -303,6 +306,7 @@ dependencies = [
 name = "crucible-core"
 version = "0.0.0"
 dependencies = [
+ "crucible-macros",
  "serde",
  "serde_json",
  "sha2",
@@ -346,6 +350,15 @@ dependencies = [
  "thiserror",
  "tokio",
  "ureq",
+]
+
+[[package]]
+name = "crucible-macros"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

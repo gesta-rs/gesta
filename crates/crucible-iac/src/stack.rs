@@ -10,9 +10,9 @@ use crate::input::{Input, Reference, references};
 use crate::names::{StageId, check_id};
 use crate::resource::Resource;
 
-/// A resource as declared: its props as JSON, references included.
+/// A resource as declared: its props as JSON, references included (as [`Input::Ref`] sentinels).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Declared {
+pub struct Declared {
     pub fqn: String,
     pub resource_type: &'static str,
     pub props: Json,
@@ -30,6 +30,7 @@ pub(crate) struct Declared {
 #[derive(Debug)]
 pub struct Stack {
     stage: StageId,
+    dev: bool,
     resources: Vec<Declared>,
     outputs: BTreeMap<String, Json>,
     errors: Vec<String>,
@@ -37,7 +38,24 @@ pub struct Stack {
 
 impl Stack {
     pub fn new(stage: StageId) -> Self {
-        Self { stage, resources: Vec::new(), outputs: BTreeMap::new(), errors: Vec::new() }
+        Self {
+            stage,
+            dev: false,
+            resources: Vec::new(),
+            outputs: BTreeMap::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// A stack declared to run locally (e.g. under `wrangler dev`), never deployed.
+    pub fn for_dev(stage: StageId) -> Self {
+        Self { dev: true, ..Self::new(stage) }
+    }
+
+    /// Whether the stack is declared for local development: a program may then skip what only
+    /// a deployment needs (an access key, say) or tune settings for a laptop.
+    pub fn is_dev(&self) -> bool {
+        self.dev
     }
 
     pub fn stage(&self) -> &StageId {
@@ -108,7 +126,8 @@ impl Stack {
         Ok(upstream.into_iter().collect())
     }
 
-    pub(crate) fn resources(&self) -> &[Declared] {
+    /// The resources declared so far, in order.
+    pub fn resources(&self) -> &[Declared] {
         &self.resources
     }
 
@@ -116,7 +135,8 @@ impl Stack {
         &self.outputs
     }
 
-    pub(crate) fn errors(&self) -> &[String] {
+    /// Problems found while declaring (see [`Stack::error`]).
+    pub fn errors(&self) -> &[String] {
         &self.errors
     }
 }

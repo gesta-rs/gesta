@@ -6,7 +6,9 @@
 //!   Durable Object class the script already has, plus any its bindings name;
 //! - secrets an upload leaves out are kept until deleted;
 //! - a script with a queue consumer cannot be deleted (10064), nor can a queue or database
-//!   something still uses.
+//!   something still uses;
+//! - a database's `/query` runs migrations: it records each in `d1_migrations` and refuses to
+//!   record one twice (the SQL itself is not run).
 //!
 //! Faults can be injected at any request: before it takes effect, or after (the answer is lost).
 #![allow(dead_code)]
@@ -59,6 +61,8 @@ pub struct Cloudflare {
     pub databases: RefCell<BTreeMap<String, (String, Option<String>)>>,
     pub queues: RefCell<BTreeMap<String, Queue>>,
     pub consumers: RefCell<BTreeMap<String, Consumer>>,
+    /// database id → names recorded in its `d1_migrations`, in order
+    pub migrations: RefCell<BTreeMap<String, Vec<String>>>,
     next_id: Cell<u32>,
     /// Requests received, in order: `"PUT /workers/scripts/x"`.
     pub requests: RefCell<Vec<String>>,
@@ -148,8 +152,10 @@ impl Cloudflare {
                 script.workers_dev
             ));
         }
-        for (name, hint) in databases.values() {
-            shape.push(format!("d1 {} hint={hint:?}", base(name)));
+        let migrations = self.migrations.borrow();
+        for (id, (name, hint)) in databases.iter() {
+            let applied = migrations.get(id).cloned().unwrap_or_default();
+            shape.push(format!("d1 {} hint={hint:?} migrations={applied:?}", base(name)));
         }
         for queue in queues.values() {
             shape.push(format!("queue {} {}", base(&queue.name), queue.settings));
@@ -239,7 +245,37 @@ impl Cloudflare {
                     return bad(7500, "database is in use by a worker binding");
                 }
                 self.databases.borrow_mut().remove(*id);
+                self.migrations.borrow_mut().remove(*id);
                 Ok(Json::Null)
+            }
+            (Method::Post, ["d1", "database", id, "query"]) => {
+                if !self.databases.borrow().contains_key(*id) {
+                    return not_found(7404, "database");
+                }
+                let sql = body["sql"].as_str().unwrap_or_default();
+                let mut migrations = self.migrations.borrow_mut();
+                let applied = migrations.entry((*id).to_owned()).or_default();
+                const RECORD: &str = "INSERT INTO d1_migrations (name) values ('";
+                let results: Vec<Json> =
+                    if sql.starts_with("CREATE TABLE IF NOT EXISTS d1_migrations") {
+                        Vec::new()
+                    } else if sql.starts_with("SELECT name FROM d1_migrations") {
+                        applied.iter().map(|name| json!({ "name": name })).collect()
+                    } else if let Some(at) = sql.find(RECORD) {
+                        let rest = &sql[at + RECORD.len()..];
+                        let name = rest[..rest.find('\'').unwrap_or(rest.len())].to_owned();
+                        if applied.contains(&name) {
+                            return bad(
+                                7500,
+                                "UNIQUE constraint failed: d1_migrations.name: SQLITE_CONSTRAINT",
+                            );
+                        }
+                        applied.push(name);
+                        Vec::new()
+                    } else {
+                        return bad(7500, format!("the fake runs only migrations, not {sql:.40}"));
+                    };
+                Ok(json!([{ "results": results, "success": true, "meta": {} }]))
             }
             (Method::Get, ["queues"]) => {
                 let all: Vec<Json> = self

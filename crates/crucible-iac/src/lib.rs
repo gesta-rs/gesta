@@ -64,7 +64,7 @@ pub use names::{InvalidName, MAX_NAME_LEN, StageId};
 pub use plan::{Action, Plan, Step, Summary};
 pub use resource::{Cx, Diff, Prior, Provider, ProviderError, Providers, Resource};
 pub use secret::{Secret, SecretError};
-pub use stack::{Handle, Stack};
+pub use stack::{Declared, Handle, Stack};
 pub use state::{
     Applied, Generation, LocalFileStore, Lock, MemoryStore, ResourceState, STATE_FORMAT,
     StateStore, Status, StoreError,

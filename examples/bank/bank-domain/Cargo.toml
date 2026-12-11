@@ -14,3 +14,4 @@ serde = { workspace = true }
 
 [dev-dependencies]
 crucible-memory = { workspace = true }
+serde_json = { workspace = true }

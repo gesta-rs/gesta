@@ -1,13 +1,19 @@
 //! Specifications of the bank, run in memory against the real object protocol.
 
 use bank_domain::{
-    Account, AccountEvent::*, AccountSummary, Balance, Deposit, Open, Rejection, Summary,
-    WELCOME_BONUS, Withdraw, model,
+    ALERTS, Account, AccountEvent::*, AccountSummary, Alert, Balance, Deposit, LARGE_WITHDRAWAL,
+    LEDGER, MIGRATIONS, Open, Rejection, Summary, WELCOME_BONUS, Withdraw, model, record_alert,
 };
-use crucible_memory::{Faults, Limits, Story};
+use crucible_memory::{Faults, Limits, Story, Then};
+use serde_json::json;
 
 fn opened(owner: &str) -> bank_domain::AccountEvent {
     Opened { owner: owner.into() }
+}
+
+/// The bank, with its ledger database migrated.
+fn bank() -> Story {
+    Story::new(model()).with_database(LEDGER, MIGRATIONS)
 }
 
 #[test]
@@ -15,12 +21,64 @@ fn the_model_is_valid() {
     let manifest = model().manifest();
     assert_eq!(manifest.class_name, "BankDomain");
     assert_eq!(manifest.views, vec!["AccountSummary"]);
-    assert_eq!(manifest.policies, vec!["WelcomeBonus"]);
+    assert_eq!(manifest.policies, vec!["LargeWithdrawals", "WelcomeBonus"]);
+    let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
+    assert_eq!(
+        bindings,
+        [("ALERTS", crucible_core::BindingKind::Queue), ("LEDGER", crucible_core::BindingKind::D1)]
+    );
+    assert_eq!(manifest.projections, vec!["Accounts"]);
+}
+
+#[test]
+fn a_large_withdrawal_raises_an_alert() {
+    bank()
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000 }])
+        .when::<Account, Withdraw>("a-1", Withdraw { amount: LARGE_WITHDRAWAL - 1 })
+        .then_reply(Balance { balance: 5_000 - LARGE_WITHDRAWAL + 1 })
+        .then_events::<Account>("a-1", [Withdrew { amount: LARGE_WITHDRAWAL - 1 }])
+        .when::<Account, Withdraw>("a-1", Withdraw { amount: LARGE_WITHDRAWAL })
+        .then_reply(Balance { balance: 4_001 - LARGE_WITHDRAWAL })
+        .then_events::<Account>("a-1", [Withdrew { amount: LARGE_WITHDRAWAL }])
+        .then_enqueued(ALERTS, [Alert { account: "a-1".into(), amount: LARGE_WITHDRAWAL }]);
+}
+
+#[test]
+#[should_panic(expected = "queue ALERTS received")]
+fn an_unasserted_alert_fails_the_story() {
+    bank()
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000 }])
+        .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_000 })
+        .then_reply(Balance { balance: 3_000 })
+        .then_events::<Account>("a-1", [Withdrew { amount: 2_000 }]);
+}
+
+#[test]
+fn alerts_are_enqueued_once_per_withdrawal_under_faults() {
+    // Lost acknowledgements make the outbox send again: the queue sees duplicates, all with the
+    // same id, so a consumer that dedupes by id records each alert once.
+    let mut redelivered = 0;
+    for seed in 1..=8 {
+        let story = bank()
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_limits(Limits { max_attempts: 100, ..Limits::default() })
+            .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000 }]);
+        let then = story
+            .when::<Account, Withdraw>("a-1", Withdraw { amount: 3_000 })
+            .then_reply(Balance { balance: 7_000 })
+            .then_events::<Account>("a-1", [Withdrew { amount: 3_000 }])
+            .then_enqueued(ALERTS, [Alert { account: "a-1".into(), amount: 3_000 }]);
+        let received = then.memory().queue("ALERTS");
+        let ids: std::collections::BTreeSet<_> = received.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids.len(), 1, "seed {seed}: {received:?}");
+        redelivered += received.len() - 1;
+    }
+    assert!(redelivered > 0, "the faults never made the outbox send an alert twice");
 }
 
 #[test]
 fn opening_an_account_pays_the_welcome_bonus() {
-    Story::new(model())
+    bank()
         .when::<Account, Open>("a-1", Open { owner: "ann".into() })
         .then_reply(())
         .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
@@ -33,7 +91,7 @@ fn opening_an_account_pays_the_welcome_bonus() {
 #[test]
 fn history_does_not_retrigger_the_bonus() {
     // `given` events reach views but never policies: no second bonus, nothing to assert.
-    Story::new(model())
+    bank()
         .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
         .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
         .then_reply(Balance { balance: 105 })
@@ -46,7 +104,7 @@ fn history_does_not_retrigger_the_bonus() {
 
 #[test]
 fn withdrawing_more_than_the_balance_is_rejected() {
-    Story::new(model())
+    bank()
         .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 500 })
         .then_rejected(Rejection::InsufficientFunds { balance: 100, requested: 500 })
@@ -55,14 +113,14 @@ fn withdrawing_more_than_the_balance_is_rejected() {
 
 #[test]
 fn commands_to_an_unopened_account_are_rejected() {
-    Story::new(model())
+    bank()
         .when::<Account, Deposit>("nobody", Deposit { amount: 5 })
         .then_rejected(Rejection::NotOpen);
 }
 
 #[test]
 fn stories_chain_whens() {
-    Story::new(model())
+    bank()
         .given::<Account>("a-1", [opened("ann")])
         .when::<Account, Deposit>("a-1", Deposit { amount: 50 })
         .then_events::<Account>("a-1", [Deposited { amount: 50 }])
@@ -73,7 +131,7 @@ fn stories_chain_whens() {
 
 #[test]
 fn resending_a_command_returns_the_original_receipt() {
-    Story::new(model())
+    bank()
         .given::<Account>("a-1", [opened("ann")])
         .given_command_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
         .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
@@ -88,7 +146,7 @@ fn resending_a_command_returns_the_original_receipt() {
 
 #[test]
 fn reusing_a_command_id_for_a_different_command_is_refused() {
-    Story::new(model())
+    bank()
         .given::<Account>("a-1", [opened("ann")])
         .given_command_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
         .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 60 })
@@ -99,7 +157,7 @@ fn reusing_a_command_id_for_a_different_command_is_refused() {
 #[test]
 #[should_panic(expected = "unasserted")]
 fn an_unasserted_event_fails_the_story() {
-    let _ = Story::new(model())
+    let _ = bank()
         .given::<Account>("a-1", [opened("ann")])
         .when::<Account, Deposit>("a-1", Deposit { amount: 5 });
 }
@@ -108,7 +166,7 @@ fn an_unasserted_event_fails_the_story() {
 #[should_panic(expected = "then_events Account/a-1")]
 fn policy_events_are_consequences_of_when() {
     // The bonus deposit lands on the same stream after settling: leaving it out is a mismatch.
-    let _ = Story::new(model())
+    let _ = bank()
         .when::<Account, Open>("a-1", Open { owner: "ann".into() })
         .then_events::<Account>("a-1", [opened("ann")]);
 }
@@ -117,21 +175,19 @@ fn policy_events_are_consequences_of_when() {
 #[should_panic(expected = "Deposited")]
 fn unasserted_policy_events_are_listed() {
     // Asserting only the reply leaves both events unasserted, the policy's deposit included.
-    let _ = Story::new(model())
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
-        .then_reply(());
+    let _ = bank().when::<Account, Open>("a-1", Open { owner: "ann".into() }).then_reply(());
 }
 
 #[test]
 #[should_panic(expected = "unasserted")]
 fn an_unasserted_rejection_fails_the_story() {
-    let _ = Story::new(model()).when::<Account, Withdraw>("a-1", Withdraw { amount: 1 });
+    let _ = bank().when::<Account, Withdraw>("a-1", Withdraw { amount: 1 });
 }
 
 #[test]
 #[should_panic(expected = "then_events Account/a-1")]
 fn wrong_events_fail_the_story() {
-    let _ = Story::new(model())
+    let _ = bank()
         .given::<Account>("a-1", [opened("ann")])
         .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
         .then_events::<Account>("a-1", [Deposited { amount: 6 }]);
@@ -142,7 +198,7 @@ fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
     // Deliveries fail or lose their acknowledgement half the time; redeliveries must be deduped
     // (policy checkpoint, then the deterministic command id at the account).
     for seed in 0..20 {
-        Story::new(model())
+        bank()
             .with_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into() })
@@ -152,4 +208,113 @@ fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
                 Summary { owner: Some("ann".into()), balance: WELCOME_BONUS, transactions: 1 },
             );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Accounts projection and recorded alerts, in the ledger database.
+// ---------------------------------------------------------------------------------------------
+
+const ACCOUNTS: &str = "SELECT id, owner, balance, transactions FROM accounts ORDER BY id";
+
+#[test]
+fn the_accounts_projection_lists_every_account() {
+    bank()
+        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .then_reply(())
+        .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+        .when::<Account, Open>("b-2", Open { owner: "bob".into() })
+        .then_reply(())
+        .then_events::<Account>("b-2", [opened("bob"), Deposited { amount: WELCOME_BONUS }])
+        .when::<Account, Withdraw>("a-1", Withdraw { amount: 4 })
+        .then_reply(Balance { balance: 6 })
+        .then_events::<Account>("a-1", [Withdrew { amount: 4 }])
+        .then_rows(
+            LEDGER,
+            ACCOUNTS,
+            [
+                json!({"id": "a-1", "owner": "ann", "balance": 6, "transactions": 2}),
+                json!({"id": "b-2", "owner": "bob", "balance": 10, "transactions": 1}),
+            ],
+        );
+}
+
+#[test]
+fn history_reaches_projections() {
+    bank()
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
+        .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
+        .then_reply(Balance { balance: 105 })
+        .then_events::<Account>("a-1", [Deposited { amount: 5 }])
+        .then_rows(
+            LEDGER,
+            ACCOUNTS,
+            [json!({"id": "a-1", "owner": "ann", "balance": 105, "transactions": 2})],
+        );
+}
+
+fn deposit<C: crucible_core::Command>(then: Then<C>, amount: u64, balance: u64) -> Then<Deposit> {
+    then.when::<Account, Deposit>("a-1", Deposit { amount })
+        .then_reply(Balance { balance })
+        .then_events::<Account>("a-1", [Deposited { amount }])
+}
+
+#[test]
+fn projections_apply_each_event_exactly_once_despite_faults() {
+    // The projection's updates are not idempotent (`balance = balance + ?`): a redelivered event
+    // applied twice would show in the balance. Lost acknowledgements make the drain resend.
+    for seed in 1..=8 {
+        let opened = bank()
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_limits(Limits { max_attempts: 100, ..Limits::default() })
+            .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+            .then_reply(())
+            .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }]);
+        let mut story = deposit(opened, 1, WELCOME_BONUS + 1);
+        for amount in 2..=5 {
+            story = deposit(story, amount, WELCOME_BONUS + amount * (amount + 1) / 2);
+        }
+        story.then_rows(
+            LEDGER,
+            ACCOUNTS,
+            [json!({"id": "a-1", "owner": "ann", "balance": 25, "transactions": 6})],
+        );
+    }
+}
+
+#[test]
+fn the_consumer_records_each_alert_once() {
+    let then = bank()
+        .with_faults(Faults { seed: 3, fail_delivery: 0.2, lose_ack: 0.5 })
+        .with_limits(Limits { max_attempts: 100, ..Limits::default() })
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000 }])
+        .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_500 })
+        .then_reply(Balance { balance: 7_500 })
+        .then_events::<Account>("a-1", [Withdrew { amount: 2_500 }])
+        .then_enqueued(ALERTS, [Alert { account: "a-1".into(), amount: 2_500 }]);
+    // What bank-worker's consumer does with every message the queue delivers, duplicates included.
+    let memory = then.memory();
+    let received = memory.queue("ALERTS");
+    for message in received.iter().chain(&received) {
+        let alert = serde_json::from_value(serde_json::to_value(message).unwrap()).unwrap();
+        let statement = record_alert(&alert);
+        memory.query(LEDGER.name(), &statement.sql, statement.params).unwrap();
+    }
+    then.then_rows(
+        LEDGER,
+        "SELECT account, amount FROM alerts",
+        [json!({"account": "a-1", "amount": 2_500})],
+    );
+}
+
+#[test]
+fn migrations_lists_every_file_in_the_migrations_directory() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".sql"))
+        .collect();
+    files.sort();
+    let listed: Vec<&str> = MIGRATIONS.iter().map(|m| m.name).collect();
+    assert_eq!(files, listed, "bank_domain::MIGRATIONS must list migrations/*.sql, in order");
 }

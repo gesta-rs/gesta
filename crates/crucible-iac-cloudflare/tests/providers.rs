@@ -3,7 +3,8 @@
 
 mod support;
 
-use crucible_core::Manifest;
+use crucible_core::bindings::{Binding, D1, Queue as QueueOf};
+use crucible_core::{BindingKind, Manifest, Migration, RequiredBinding};
 use crucible_iac::{Action, Secret, Stack, StepResult};
 use crucible_iac_cloudflare::{
     Api, Bundle, ConsumerSettings, D1Database, DomainWorker, Module, Queue, QueueConsumer,
@@ -31,8 +32,13 @@ fn batch(size: u32) -> ConsumerSettings {
     ConsumerSettings { batch_size: Some(size), ..ConsumerSettings::default() }
 }
 
+const ACCOUNTS: Migration =
+    Migration { name: "0001_accounts.sql", sql: "CREATE TABLE accounts (id TEXT);" };
+const ALERTS: Migration =
+    Migration { name: "0002_alerts.sql", sql: "CREATE TABLE alerts (id TEXT);" };
+
 fn v1(stack: &mut Stack) {
-    let db = stack.add("db", D1Database::default());
+    let db = stack.add("db", D1Database::default().migrations(&[ACCOUNTS]));
     let jobs = stack.add("jobs", Queue::default());
     let script =
         worker("v1", &db, &jobs).secret("ACCESS", Secret::new("ACCESS", "first-key-0123456789"));
@@ -41,19 +47,22 @@ fn v1(stack: &mut Stack) {
     stack.output("url", script.output::<String>("url"));
 }
 
-/// The database moves (a create-first replace the Worker follows), the Worker gets new code and a
-/// second Durable Object class and loses its secret, and the consumer takes smaller batches.
+/// The database moves (a create-first replace the Worker follows, migrated afresh), the Worker
+/// gets new code and a second Durable Object class and loses its secret, and the consumer takes
+/// smaller batches.
 fn v2(stack: &mut Stack) {
-    let db = stack.add("db", D1Database::default().location_hint("weur"));
+    let db = stack.add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS]));
     let jobs = stack.add("jobs", Queue::default());
     let script =
         stack.add("worker", worker("v2, longer", &db, &jobs).durable_object("SECOND", "Second"));
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
 
-/// The queue takes a fixed name: a replace that the Worker's binding and the consumer follow.
+/// The queue takes a fixed name: a replace that the Worker's binding and the consumer follow. The
+/// database gets a second migration (an update in place).
 fn v3(stack: &mut Stack) {
-    let db = stack.add("db", D1Database::default().location_hint("weur"));
+    let db = stack
+        .add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS, ALERTS]));
     let jobs = stack.add("jobs", Queue::named("jobs"));
     let script =
         stack.add("worker", worker("v2, longer", &db, &jobs).durable_object("SECOND", "Second"));
@@ -107,7 +116,7 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         world.cloud.shape(),
         [
             "consumer app-test-jobs <- app-test-worker {\"batch_size\":10}",
-            "d1 app-test-db hint=None",
+            "d1 app-test-db hint=None migrations=[\"0001_accounts.sql\"]",
             "queue app-test-jobs {}",
             "script app-test-worker main=23b classes={\"Counter\"} bindings=[\"COUNTER->do Counter\", \
              \"DB->d1 app-test-db\", \"JOBS->queue app-test-jobs\", \"GREETING=hello\", \"ACCESS:secret_text\"] \
@@ -145,14 +154,16 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
     );
     assert_eq!(
         shape.iter().filter(|s| s.starts_with("d1 ")).collect::<Vec<_>>(),
-        ["d1 app-test-db hint=Some(\"weur\")"]
+        // The new database was migrated before the Worker moved to it.
+        ["d1 app-test-db hint=Some(\"weur\") migrations=[\"0001_accounts.sql\"]"]
     );
 
     let (plan, report) = run(&world.engine(), Some(&v3)).unwrap();
     assert_eq!(
         steps(&plan),
         [
-            ("db", Action::Noop),
+            // A new migration: applied in place.
+            ("db", Action::Update),
             ("jobs", Action::Replace { delete_first: false }),
             ("worker", Action::Update),
             // The new queue's id is unknown: the consumer plans the worst case...
@@ -170,6 +181,13 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         "{shape:#?}"
     );
     assert_eq!(shape.iter().filter(|s| s.starts_with("queue ")).count(), 1, "{shape:#?}");
+    assert!(
+        shape.contains(
+            &"d1 app-test-db hint=Some(\"weur\") migrations=[\"0001_accounts.sql\", \"0002_alerts.sql\"]"
+                .to_owned()
+        ),
+        "{shape:#?}"
+    );
 
     let (_, report) = run(&world.engine(), None).unwrap();
     assert!(report.succeeded(), "{report:#?}");
@@ -315,8 +333,17 @@ fn manifest() -> Manifest {
         aggregates: Vec::new(),
         views: Vec::new(),
         policies: Vec::new(),
+        projections: vec!["Ledger".into()],
+        bindings: vec![RequiredBinding {
+            name: "LEDGER".into(),
+            kind: BindingKind::D1,
+            used_by: vec!["projection Ledger".into()],
+        }],
     }
 }
+
+const LEDGER: Binding<D1> = Binding::new("LEDGER");
+const LEDGER_AS_QUEUE: Binding<QueueOf<String>> = Binding::new("LEDGER");
 
 /// A fake worker-build output directory, removed when dropped.
 struct BuildDir(std::path::PathBuf);
@@ -353,14 +380,41 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
     assert_eq!(bundle.modules[1].content_type, "application/wasm");
 
     let world = World::default();
+
+    // The model projects into LEDGER: a Worker without it, or with a queue under that name, is
+    // refused at plan time.
+    let unbound = |stack: &mut Stack| {
+        DomainWorker::from_bundle(manifest(), bundle.clone()).add(stack, "api");
+    };
+    let error = run(&world.engine(), Some(&unbound)).unwrap_err().to_string();
+    assert!(
+        error
+            .contains("needs D1 database binding LEDGER (projection Ledger); bind it with .d1(..)"),
+        "{error}"
+    );
+    let as_queue = |stack: &mut Stack| {
+        let jobs = stack.add("jobs", Queue::default());
+        DomainWorker::from_bundle(manifest(), bundle.clone())
+            .queue(LEDGER_AS_QUEUE, &jobs)
+            .add(stack, "api");
+    };
+    let error = run(&world.engine(), Some(&as_queue)).unwrap_err().to_string();
+    assert!(error.contains("binding LEDGER must be a D1 database"), "{error}");
+    assert!(world.cloud.shape().is_empty());
+
     let program = |stack: &mut Stack| {
-        DomainWorker::from_bundle(manifest(), bundle.clone()).var("MODE", "test").add(stack, "api");
+        let ledger = stack.add("ledger", D1Database::default());
+        DomainWorker::from_bundle(manifest(), bundle.clone())
+            .d1(LEDGER, &ledger)
+            .var("MODE", "test")
+            .add(stack, "api");
     };
     let (_, report) = run(&world.engine(), Some(&program)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
     let script = world.cloud.scripts.borrow().values().next().unwrap().clone();
     assert_eq!(script.classes.iter().collect::<Vec<_>>(), ["TestDomain"]);
     assert_eq!(script.bindings[0]["name"], "DOMAIN");
+    assert_eq!(script.bindings[1]["name"], "LEDGER");
     assert_eq!(script.modules.keys().collect::<Vec<_>>(), ["index.js", "index_bg.wasm"]);
 
     // A Worker that does not export the model's class is refused at plan time.
@@ -380,7 +434,9 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
     let session = engine.open(&stage()).unwrap();
     let mut stack = session.stack();
     let changed = |stack: &mut Stack| {
+        let ledger = stack.add("ledger", D1Database::default());
         DomainWorker::from_bundle(manifest(), Bundle::read(&dir.0).unwrap())
+            .d1(LEDGER, &ledger)
             .var("MODE", "two")
             .add(stack, "api");
     };
@@ -388,9 +444,29 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
     let plan = session.plan(&stack).unwrap();
     std::fs::write(dir.0.join("index_bg.wasm"), b"\0asm-rebuilt").unwrap();
     let report = pollster::block_on(session.apply(&plan)).unwrap();
-    let step = &report.steps[0];
+    let step = report.steps.iter().find(|s| s.fqn == "api").unwrap();
     assert!(
         matches!(&step.result, StepResult::Failed(e) if e.contains("changed since it was planned")),
         "{step:?}"
     );
+}
+
+#[test]
+fn an_applied_migration_cannot_change() {
+    let world = World::default();
+    let with = |migration: Migration| {
+        move |stack: &mut Stack| {
+            stack.add("db", D1Database::default().migrations(&[migration]));
+        }
+    };
+    assert!(run(&world.engine(), Some(&with(ACCOUNTS))).unwrap().1.succeeded());
+    let edited = Migration { sql: "CREATE TABLE accounts (id TEXT, owner TEXT);", ..ACCOUNTS };
+    let (plan, report) = run(&world.engine(), Some(&with(edited))).unwrap();
+    assert_eq!(steps(&plan), [("db", Action::Update)]);
+    assert!(!report.succeeded());
+    let error = format!("{report:?}");
+    assert!(error.contains("migration 0001_accounts.sql changed after it was applied"), "{error}");
+    let bad = Migration { name: "../escape.sql", ..ACCOUNTS };
+    let (_, report) = run(&world.engine(), Some(&with(bad))).unwrap();
+    assert!(format!("{report:?}").contains("must be a file name"), "{report:?}");
 }

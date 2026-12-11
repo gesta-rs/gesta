@@ -20,14 +20,24 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
+// The macros' expansions name `::crucible_core`; this lets them work inside this crate too.
+extern crate self as crucible_core;
+
 mod address;
+pub mod bindings;
 mod domain;
 mod error;
 mod json;
 mod kit;
 mod model;
+mod projection;
 
 pub use address::{Address, ObjectKind, StreamId};
+pub use bindings::{Binding, BindingKind, RequiredBinding};
+/// Derives for [`Event`] and [`Command`], and [`macro@aggregate`] for [`Aggregate`] and
+/// [`Handles`]. See `crucible-macros`.
+#[cfg(feature = "macros")]
+pub use crucible_macros::{Command, Event, aggregate};
 pub use domain::{
     Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, Millis, Policy,
     PolicyOf, View, ViewOf,
@@ -38,11 +48,16 @@ pub use json::{
     fingerprint,
 };
 pub use kit::{
-    AggregateKit, Commit, ConsumerKit, EventMeta, HandleInput, Handled, Message, Outgoing,
-    RecordInput, SendMeta, StoredEvent,
+    AggregateKit, Commit, ConsumerKit, EventMeta, HandleInput, Handled, Message, Outgoing, Queued,
+    RecordInput, SendMeta, StoredEvent, Target,
 };
 pub use model::{
-    AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder, ViewBuilder,
+    AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,
+    ProjectionBuilder, ViewBuilder,
+};
+pub use projection::{
+    MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,
+    Statement, check_migration_name, migration_sql,
 };
 
 /// Version of the wire format between hosts (outbox bodies, receipts, object names).

@@ -2,7 +2,11 @@ use std::{collections::BTreeMap, fmt::Debug};
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Json, KitError, StreamId, json::derive_id};
+use crate::{
+    Json, KitError, StreamId,
+    bindings::{Binding, Queue},
+    json::derive_id,
+};
 
 /// Milliseconds since the Unix epoch. Always supplied by the host; domain code never reads a clock.
 pub type Millis = u64;
@@ -164,10 +168,12 @@ pub trait PolicyOf<A: Aggregate>: Policy {
     fn react(event: &Envelope<A::Event>, effects: &mut Effects);
 }
 
-/// Commands a policy wants to send. Each must be declared with `PolicyBuilder::sends`.
+/// What a policy wants done: commands to send (each declared with `PolicyBuilder::sends`) and
+/// messages to enqueue (each queue declared with `PolicyBuilder::enqueues`).
 #[derive(Debug, Default)]
 pub struct Effects {
     pub(crate) sends: Vec<PendingSend>,
+    pub(crate) enqueues: Vec<(&'static str, Json)>,
     pub(crate) error: Option<KitError>,
 }
 
@@ -199,7 +205,23 @@ impl Effects {
         }
     }
 
+    /// Put `message` on the queue bound as `queue`. It is sent from the outbox like a command
+    /// (once the reaction commits, retried until it is accepted) and reaches the queue's consumer
+    /// as a [`crate::Queued`] with a stable id.
+    pub fn enqueue<M: serde::Serialize + 'static>(
+        &mut self,
+        queue: Binding<Queue<M>>,
+        message: &M,
+    ) {
+        match serde_json::to_value(message) {
+            Ok(body) => self.enqueues.push((queue.name(), body)),
+            Err(error) => {
+                self.error.get_or_insert(KitError::encode(queue.name(), error));
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.sends.is_empty()
+        self.sends.is_empty() && self.enqueues.is_empty()
     }
 }

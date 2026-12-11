@@ -1,9 +1,11 @@
 //! A small bank: accounts you open, deposit into and withdraw from; a per-account summary view;
-//! and a policy that pays a welcome bonus when an account opens.
+//! a policy that pays a welcome bonus when an account opens; one that raises an alert on a queue
+//! when a large amount is withdrawn; and a projection listing every account in a D1 database.
 
 use crucible_core::{
-    Aggregate, Command, Cx, DefinitionError, Effects, Envelope, Event, Handles, Model, Policy,
-    PolicyOf, View, ViewOf,
+    Command, DefinitionError, Effects, Envelope, Event, Migration, Model, Policy, PolicyOf,
+    Projection, ProjectionOf, Queued, Sql, Statement, View, ViewOf, aggregate,
+    bindings::{Binding, D1, Queue},
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,22 +18,12 @@ pub const WELCOME_BONUS: u64 = 10;
 
 pub struct Account;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event)]
 #[serde(tag = "type")]
 pub enum AccountEvent {
     Opened { owner: String },
     Deposited { amount: u64 },
     Withdrew { amount: u64 },
-}
-
-impl Event for AccountEvent {
-    fn kind(&self) -> &'static str {
-        match self {
-            AccountEvent::Opened { .. } => "Opened",
-            AccountEvent::Deposited { .. } => "Deposited",
-            AccountEvent::Withdrew { .. } => "Withdrew",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -55,48 +47,30 @@ pub struct Balance {
     pub balance: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(rejection = Rejection)]
 pub struct Open {
     pub owner: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
 pub struct Deposit {
     pub amount: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
 pub struct Withdraw {
     pub amount: u64,
 }
 
-impl Command for Open {
-    const NAME: &'static str = "Open";
-    type Reply = ();
-    type Rejection = Rejection;
+fn require_open(state: &AccountState) -> Result<(), Rejection> {
+    if state.owner.is_some() { Ok(()) } else { Err(Rejection::NotOpen) }
 }
 
-impl Command for Deposit {
-    const NAME: &'static str = "Deposit";
-    type Reply = Balance;
-    type Rejection = Rejection;
-}
-
-impl Command for Withdraw {
-    const NAME: &'static str = "Withdraw";
-    type Reply = Balance;
-    type Rejection = Rejection;
-}
-
-impl Aggregate for Account {
-    const NAME: &'static str = "Account";
-    type State = AccountState;
-    type Event = AccountEvent;
-
-    fn initial() -> AccountState {
-        AccountState::default()
-    }
-
+#[aggregate(state = AccountState, event = AccountEvent)]
+impl Account {
     fn evolve(state: &mut AccountState, event: &AccountEvent) {
         match event {
             AccountEvent::Opened { owner } => state.owner = Some(owner.clone()),
@@ -108,33 +82,17 @@ impl Aggregate for Account {
             }
         }
     }
-}
 
-fn require_open(state: &AccountState) -> Result<(), Rejection> {
-    if state.owner.is_some() { Ok(()) } else { Err(Rejection::NotOpen) }
-}
-
-impl Handles<Open> for Account {
-    fn decide(
-        state: &AccountState,
-        command: &Open,
-        _: &Cx<'_>,
-    ) -> Result<Vec<AccountEvent>, Rejection> {
+    #[handles]
+    fn open(state: &AccountState, command: &Open) -> Result<Vec<AccountEvent>, Rejection> {
         if state.owner.is_some() {
             return Err(Rejection::AlreadyOpen);
         }
         Ok(vec![AccountEvent::Opened { owner: command.owner.clone() }])
     }
 
-    fn reply(_: &AccountState, _: &[AccountEvent]) {}
-}
-
-impl Handles<Deposit> for Account {
-    fn decide(
-        state: &AccountState,
-        command: &Deposit,
-        _: &Cx<'_>,
-    ) -> Result<Vec<AccountEvent>, Rejection> {
+    #[handles(reply = balance)]
+    fn deposit(state: &AccountState, command: &Deposit) -> Result<Vec<AccountEvent>, Rejection> {
         require_open(state)?;
         if command.amount == 0 {
             return Err(Rejection::InvalidAmount);
@@ -142,17 +100,8 @@ impl Handles<Deposit> for Account {
         Ok(vec![AccountEvent::Deposited { amount: command.amount }])
     }
 
-    fn reply(state: &AccountState, _: &[AccountEvent]) -> Balance {
-        Balance { balance: state.balance }
-    }
-}
-
-impl Handles<Withdraw> for Account {
-    fn decide(
-        state: &AccountState,
-        command: &Withdraw,
-        _: &Cx<'_>,
-    ) -> Result<Vec<AccountEvent>, Rejection> {
+    #[handles(reply = balance)]
+    fn withdraw(state: &AccountState, command: &Withdraw) -> Result<Vec<AccountEvent>, Rejection> {
         require_open(state)?;
         if command.amount == 0 {
             return Err(Rejection::InvalidAmount);
@@ -166,7 +115,8 @@ impl Handles<Withdraw> for Account {
         Ok(vec![AccountEvent::Withdrew { amount: command.amount }])
     }
 
-    fn reply(state: &AccountState, _: &[AccountEvent]) -> Balance {
+    /// The reply to deposits and withdrawals: the balance after them.
+    fn balance(state: &AccountState, _: &[AccountEvent]) -> Balance {
         Balance { balance: state.balance }
     }
 }
@@ -229,15 +179,106 @@ impl PolicyOf<Account> for WelcomeBonus {
 }
 
 // ---------------------------------------------------------------------------------------------
+// LargeWithdrawals policy
+// ---------------------------------------------------------------------------------------------
+
+/// Withdrawals of at least this much raise an [`Alert`].
+pub const LARGE_WITHDRAWAL: u64 = 1_000;
+
+/// The queue alerts go to. The Worker binds it (`bank-infra`) and consumes it (`bank-worker`).
+pub const ALERTS: Binding<Queue<Alert>> = Binding::new("ALERTS");
+
+/// A large withdrawal, for someone to look at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alert {
+    pub account: String,
+    pub amount: u64,
+}
+
+pub struct LargeWithdrawals;
+
+impl Policy for LargeWithdrawals {
+    const NAME: &'static str = "LargeWithdrawals";
+}
+
+impl PolicyOf<Account> for LargeWithdrawals {
+    fn react(envelope: &Envelope<AccountEvent>, effects: &mut Effects) {
+        if let AccountEvent::Withdrew { amount } = envelope.event
+            && amount >= LARGE_WITHDRAWAL
+        {
+            effects.enqueue(ALERTS, &Alert { account: envelope.stream.id.clone(), amount });
+        }
+    }
+}
+
+/// How the Worker's queue consumer records an alert: once, however often the queue delivers it.
+pub fn record_alert(alert: &Queued<Alert>) -> Statement {
+    Statement::new(
+        "INSERT INTO alerts (id, account, amount, correlation_id) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO NOTHING",
+        [
+            alert.id.as_str().into(),
+            alert.body.account.as_str().into(),
+            alert.body.amount.into(),
+            alert.correlation_id.as_str().into(),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounts projection
+// ---------------------------------------------------------------------------------------------
+
+/// The bank's D1 database: the [`Accounts`] projection and the alerts the Worker records.
+pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
+
+/// The ledger's schema, applied by the deployment (and by `wrangler d1 migrations apply`).
+pub const MIGRATIONS: &[Migration] =
+    crucible_core::migrations!("../migrations", "0001_accounts.sql", "0002_alerts.sql");
+
+/// Every account in one table, for listing and searching (a view answers one key at a time).
+pub struct Accounts;
+
+impl Projection for Accounts {
+    const NAME: &'static str = "Accounts";
+    const DATABASE: Binding<D1> = LEDGER;
+}
+
+impl ProjectionOf<Account> for Accounts {
+    fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
+        let id = e.stream.id.as_str();
+        match &e.event {
+            AccountEvent::Opened { owner } => sql.exec(
+                "INSERT INTO accounts (id, owner, opened_at) VALUES (?1, ?2, ?3)",
+                [id.into(), owner.into(), e.at.into()],
+            ),
+            // Not idempotent, and need not be: each event is applied exactly once.
+            AccountEvent::Deposited { amount } => sql.exec(
+                "UPDATE accounts SET balance = balance + ?2, transactions = transactions + 1
+                 WHERE id = ?1",
+                [id.into(), (*amount).into()],
+            ),
+            AccountEvent::Withdrew { amount } => sql.exec(
+                "UPDATE accounts SET balance = balance - ?2, transactions = transactions + 1
+                 WHERE id = ?1",
+                [id.into(), (*amount).into()],
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------------------------
 
 /// The bank's model definition, with every definition error. Hosts load this.
 pub fn definition() -> Result<Model, Vec<DefinitionError>> {
     Model::builder("Bank")
-        .aggregate::<Account>(|a| a.handles::<Open>().handles::<Deposit>().handles::<Withdraw>())
+        .aggregate::<Account>(Account::handles_all)
         .view::<AccountSummary>(|v| v.of::<Account>())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
+        .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
+        .projection::<Accounts>(|p| p.of::<Account>())
         .build()
 }
 

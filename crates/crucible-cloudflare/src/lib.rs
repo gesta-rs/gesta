@@ -41,18 +41,22 @@
 
 mod client;
 mod config;
+mod d1;
 mod host;
 mod models;
 mod protocol;
+mod queues;
 mod router;
 mod sql;
 mod tx;
 
 pub use client::{Client, ClientError, Sent, Versioned};
 pub use config::{Config, Faults};
+pub use d1::{Bindings, error_text, query};
 pub use host::Host;
 pub use models::{ModelFn, load_model};
 pub use protocol::{CallError, ErrorBody, status_of};
+pub use queues::consume;
 pub use router::{CORRELATION_ID, IDEMPOTENCY_KEY, Router};
 pub use sql::DoSql;
 

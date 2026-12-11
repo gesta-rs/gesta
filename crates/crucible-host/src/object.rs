@@ -8,11 +8,16 @@ use crucible_core::{
 
 use crate::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary, HostError,
-    Lane, LaneReport, Note, Receipt, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue,
-    schema::STATEMENTS,
+    Lane, LaneReport, Note, Receipt, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
+    schema::{STATEMENTS, UPGRADES},
 };
 
 const DRAIN_JOB: &str = "drain";
+/// Deletes receipts older than the retention window.
+const PRUNE_JOB: &str = "prune";
+/// Receipts deleted per prune run (more are left for the next alarm).
+const PRUNE_BATCH: u64 = 5_000;
+const HOUR: Millis = 60 * 60 * 1_000;
 /// Command name used to fingerprint `record` calls (`$` cannot appear in registered names).
 const RECORD_COMMAND: &str = "$record";
 
@@ -30,6 +35,10 @@ pub struct Limits {
     pub max_backoff: Millis,
     /// Largest JSON value (state, event, reply) stored in one row. DO SQLite caps rows at 2 MB.
     pub max_value_bytes: usize,
+    /// How long an aggregate keeps a command's receipt. A command sent again within it returns
+    /// the original receipt; after it, the command is decided again. Never shorter than the
+    /// outbox's retry window (see [`Limits::retention`]).
+    pub receipt_retention: Millis,
 }
 
 impl Default for Limits {
@@ -41,6 +50,7 @@ impl Default for Limits {
             base_backoff: 1_000,
             max_backoff: 5 * 60 * 1_000,
             max_value_bytes: 1_900_000,
+            receipt_retention: 30 * 24 * HOUR,
         }
     }
 }
@@ -49,6 +59,20 @@ impl Limits {
     fn backoff(&self, attempts: u32) -> Millis {
         let doublings = attempts.saturating_sub(1).min(32);
         self.base_backoff.saturating_mul(1 << doublings).min(self.max_backoff)
+    }
+
+    /// The longest a message can wait in an outbox between its first and last delivery attempt.
+    pub fn retry_window(&self) -> Millis {
+        (1..self.max_attempts.max(1))
+            .map(|attempts| self.backoff(attempts))
+            .fold(0, Millis::saturating_add)
+    }
+
+    /// The receipt retention in force: as configured, but at least the retry window plus an hour.
+    /// A policy's command may be redelivered (its acknowledgement lost) until the retry window
+    /// ends; its receipt must still be there, or the command would take effect twice.
+    pub fn retention(&self) -> Millis {
+        self.receipt_retention.max(self.retry_window().saturating_add(HOUR))
     }
 }
 
@@ -214,7 +238,7 @@ impl Object {
         print: &str,
     ) -> Result<Option<CommandResponse>, HostError> {
         let rows = conn.query(
-            "SELECT fingerprint, version, events, reply, at FROM crucible_receipts WHERE command_id = ?1",
+            "SELECT fingerprint, version, events, reply, at, token FROM crucible_receipts WHERE command_id = ?1",
             &[command_id.into()],
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
@@ -233,6 +257,7 @@ impl Object {
                 reply: cols.json(3)?,
                 at: cols.u64(4)?,
                 duplicate: true,
+                token: cols.str(5)?.to_string(),
             },
         }))
     }
@@ -272,9 +297,10 @@ impl Object {
             )?;
         }
         let events = commit.events.len() as u64;
+        let token = Token::of_outbox(&commit.outbox).encode();
         conn.exec(
-            "INSERT INTO crucible_receipts (command_id, fingerprint, version, events, reply, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO crucible_receipts (command_id, fingerprint, version, events, reply, at, token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             &[
                 command_id.into(),
                 print.into(),
@@ -282,9 +308,18 @@ impl Object {
                 SqlValue::int(events),
                 self.encode("reply", &commit.reply)?.into(),
                 SqlValue::int(now),
+                token.as_str().into(),
             ],
         )?;
-        let alarm = self.enqueue(conn, &commit.outbox, now)?;
+        let scheduled = conn.query(
+            "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
+             ON CONFLICT (name) DO NOTHING RETURNING due_at",
+            &[PRUNE_JOB.into(), SqlValue::int(now.saturating_add(self.limits.retention()))],
+        )?;
+        let alarm = match self.enqueue(conn, &commit.outbox, now)? {
+            None if !scheduled.is_empty() => self.next_alarm(conn)?,
+            alarm => alarm,
+        };
         Ok(Applied {
             value: CommandResponse::Accepted {
                 receipt: Receipt {
@@ -295,6 +330,7 @@ impl Object {
                     reply: commit.reply,
                     at: now,
                     duplicate: false,
+                    token,
                 },
             },
             alarm,
@@ -337,6 +373,14 @@ impl Object {
             (_, Message::Event { .. }) => {
                 Err(HostError::WrongMessage { object: self.name.clone(), message: "an event" })
             }
+            (_, Message::Enqueue { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a queue message",
+            }),
+            (_, Message::Project { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "projection statements",
+            }),
         })
     }
 
@@ -400,7 +444,7 @@ impl Object {
             let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
             conn.exec(
                 "INSERT INTO crucible_outbox (target, body, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
-                &[self.model.object_name(&outgoing.target).into(), body.into(), SqlValue::int(now)],
+                &[self.model.target_name(&outgoing.target).into(), body.into(), SqlValue::int(now)],
             )?;
         }
         conn.exec(
@@ -526,6 +570,7 @@ impl Object {
             let row = next.first().ok_or_else(|| HostError::corrupt("outbox summary"))?;
             let cols = Cols::new(row, "outbox summary");
             summary.remaining = cols.u64(1)?;
+            summary.pruned = self.prune_receipts(conn, now)?;
             match cols.get(0)? {
                 SqlValue::Null => conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[DRAIN_JOB.into()])?,
                 value => {
@@ -539,6 +584,38 @@ impl Object {
             }
             Ok(Applied { value: summary, alarm: self.next_alarm(conn)? })
         })
+    }
+
+    /// If the prune job is due: delete receipts past the retention window (a batch at a time),
+    /// then schedule the job for when the oldest remaining one expires.
+    fn prune_receipts(&self, conn: &dyn SqlConn, now: Millis) -> Result<u64, HostError> {
+        let job =
+            conn.query("SELECT due_at FROM crucible_jobs WHERE name = ?1", &[PRUNE_JOB.into()])?;
+        let Some(row) = job.first() else { return Ok(0) };
+        if Cols::new(row, "prune job").u64(0)? > now {
+            return Ok(0);
+        }
+        let retention = self.limits.retention();
+        let deleted = conn.query(
+            "DELETE FROM crucible_receipts WHERE command_id IN (
+                 SELECT command_id FROM crucible_receipts WHERE at <= ?1 ORDER BY at LIMIT ?2
+             ) RETURNING command_id",
+            &[SqlValue::int(now.saturating_sub(retention)), SqlValue::int(PRUNE_BATCH)],
+        )?;
+        let oldest = conn.query("SELECT MIN(at) FROM crucible_receipts", &[])?;
+        match oldest.first().and_then(|row| row.first()) {
+            None | Some(SqlValue::Null) => {
+                conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[PRUNE_JOB.into()])?;
+            }
+            Some(value) => {
+                let at = value.as_u64().ok_or_else(|| HostError::corrupt("receipt at"))?;
+                conn.exec(
+                    "UPDATE crucible_jobs SET due_at = ?1 WHERE name = ?2",
+                    &[SqlValue::int(at.saturating_add(retention).max(now)), PRUNE_JOB.into()],
+                )?;
+            }
+        }
+        Ok(deleted.len() as u64)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -560,6 +637,34 @@ impl Object {
                 }
             };
             Ok(Snapshot { version: current.version, state: current.state })
+        })
+    }
+
+    /// Whether this view key has applied everything `token` says it was sent. True for keys the
+    /// token never reached, and for objects that are not views.
+    pub fn caught_up(&self, conn: &dyn SqlConn, token: &Token) -> Result<bool, HostError> {
+        self.guard(|| {
+            let marks = token.marks_for(&self.address);
+            if marks.is_empty() {
+                return Ok(true);
+            }
+            if !self.exists(conn)? {
+                return Ok(false);
+            }
+            for (source, seq) in marks {
+                let rows = conn.query(
+                    "SELECT seq FROM crucible_checkpoints WHERE source = ?1",
+                    &[source.to_string().into()],
+                )?;
+                let applied = match rows.first() {
+                    Some(row) => Cols::new(row, "checkpoint").u64(0)?,
+                    None => 0,
+                };
+                if applied < seq {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -729,6 +834,17 @@ impl Object {
                     format!("{}.{}:{}/{}", cols.str(1)?, cols.str(2)?, cols.str(3)?, cols.str(4)?);
                 if found != self.name {
                     return Err(HostError::Identity { expected: self.name.clone(), found });
+                }
+                if schema < SCHEMA_VERSION {
+                    for (_, statements) in UPGRADES.iter().filter(|(to, _)| *to > schema) {
+                        for statement in *statements {
+                            conn.exec(statement, &[])?;
+                        }
+                    }
+                    conn.exec(
+                        "UPDATE crucible_meta SET schema = ?1 WHERE id = 1",
+                        &[SCHEMA_VERSION.into()],
+                    )?;
                 }
             }
         }

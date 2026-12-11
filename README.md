@@ -6,23 +6,64 @@ Infrastructure-as-Code engine deploys it all. Inspired by [Alchemy](https://alch
 
 > Status: pre-alpha. Phase 0 (de-risking spikes, [`spikes/FINDINGS.md`](spikes/FINDINGS.md)), M1 (core kernel,
 > object protocol, in-memory runtime, stories, conformance suite), M2 (the Durable Object runtime, run locally under
-> `wrangler dev`), M3 (the IaC engine, proven against a fake cloud) and M4 (Cloudflare providers; the bank deployed
-> and tested on a real account) are complete. Next up is M5: macros, D1 projections and queues. The roadmap is in
-> [`docs/PLAN.md`](docs/PLAN.md).
+> `wrangler dev`), M3 (the IaC engine, proven against a fake cloud), M4 (Cloudflare providers; the bank deployed
+> and tested on a real account) and M5 (macros, D1 projections and migrations, queues, consistency tokens, receipt
+> retention, `dev` from the stack) are complete. M6 is a backlog. The roadmap is in [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/crucible-core` | Pure domain kernel: `Event`, `Command`, `Aggregate`, `Handles<C>`, views, policies, `Model` builder. No I/O, no async. Compiles to native and `wasm32`. |
-| `crates/crucible-host` | The object protocol (commit, receipts, outbox, delivery, drain) over a sync `SqlConn` trait, plus wire types. Compiles to native and `wasm32`. |
-| `crates/crucible-memory` | rusqlite-backed `SqlConn`, deterministic scheduler with seeded fault injection, and the Story test DSL. |
+| `crates/crucible-core` | Pure domain kernel: `Event`, `Command`, `Aggregate`, `Handles<C>`, views, policies, D1 projections and migrations, typed `Binding<K>` names, `Model` builder. No I/O, no async. Compiles to native and `wasm32`. |
+| `crates/crucible-macros` | `#[derive(Event)]`, `#[derive(Command)]` and `#[aggregate]`, re-exported by `crucible-core` (default `macros` feature). |
+| `crates/crucible-host` | The object protocol (commit, receipts and their retention, outbox, delivery, drain, consistency tokens) over a sync `SqlConn` trait, exactly-once D1 projection batches, and wire types. Compiles to native and `wasm32`. |
+| `crates/crucible-memory` | rusqlite-backed `SqlConn`, deterministic scheduler with seeded fault injection, in-memory D1 databases and queues, and the Story test DSL. |
 | `crates/crucible-conformance` | Fixture model and scenarios every platform must pass, behind an async `Driver` trait; `worker/` serves the fixture as a Worker for the HTTP run. |
-| `crates/crucible-cloudflare` | `export_model!` (one Durable Object class per model), DO SQLite `SqlConn`, `transactionSync` shim, alarm-driven outbox drain, typed `Client`, generic HTTP `Router`. |
+| `crates/crucible-cloudflare` | `export_model!` (one Durable Object class per model), DO SQLite `SqlConn`, `transactionSync` shim, alarm-driven outbox drain to objects, queues and D1, queue `consume`, typed `Client`, generic HTTP `Router`. |
 | `crates/crucible-iac` | Infrastructure as code: `Resource`/`Provider` traits, `Stack` with typed references between resources, plan, write-ahead apply with crash recovery, destroy, locked local state, and the shared `plan`/`deploy`/`destroy` command line. |
-| `crates/crucible-iac-cloudflare` | Cloudflare providers over the REST API: Worker script (modules, bindings, secrets, Durable Object classes, workers.dev), D1 database, queue, queue consumer; `DomainWorker` builds a model's Worker with worker-build. |
+| `crates/crucible-iac-cloudflare` | Cloudflare providers over the REST API: Worker script (modules, bindings, secrets, Durable Object classes, workers.dev), D1 database (with migrations), queue, queue consumer; `DomainWorker` builds a model's Worker with worker-build; `run` adds `dev`, which runs the stack under `wrangler dev`. |
 | `examples/bank` | Reference app used by every milestone: `bank-domain` (model and stories), `bank-worker` (the Worker), `bank-infra` (its deployment), `bank-e2e` (HTTP tests). |
 | `spikes/` | Throwaway experiments that validate platform assumptions. Not part of the workspace. |
+
+## A domain
+
+Events, commands and aggregates are plain types; macros write the trait impls:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event)]
+pub enum AccountEvent { Opened { owner: String }, Deposited { amount: u64 }, Withdrew { amount: u64 } }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
+pub struct Withdraw { pub amount: u64 }
+
+#[aggregate(state = AccountState, event = AccountEvent)]
+impl Account {
+    fn evolve(state: &mut AccountState, event: &AccountEvent) { /* fold */ }
+
+    #[handles(reply = balance)]
+    fn withdraw(state: &AccountState, command: &Withdraw) -> Result<Vec<AccountEvent>, Rejection> { /* decide */ }
+}
+```
+
+Views (state in Durable Objects, read with a consistency token from the command's receipt), policies (send commands,
+or enqueue to a Cloudflare Queue) and D1 projections (SQL computed at commit, applied exactly once) all subscribe to
+an aggregate's events. Bindings are typed constants shared by the Worker and its deployment:
+
+```rust
+pub const ALERTS: Binding<Queue<Alert>> = Binding::new("ALERTS");
+pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
+pub const MIGRATIONS: &[Migration] =
+    crucible_core::migrations!("../migrations", "0001_accounts.sql", "0002_alerts.sql");
+
+Model::builder("Bank")
+    .aggregate::<Account>(Account::handles_all)
+    .view::<AccountSummary>(|v| v.of::<Account>())
+    .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
+    .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
+    .projection::<Accounts>(|p| p.of::<Account>())   // writes to LEDGER
+    .build()
+```
 
 ## Testing
 
@@ -49,13 +90,16 @@ Every event committed, rejection made and message dead-lettered after `when` mus
 An infra program declares resources; references between them are the dependency graph:
 
 ```rust
-crucible_iac::run("bank", providers(&Api::from_env()), |stack| {
-    let ledger = stack.add("ledger", D1Database::default());
+crucible_iac_cloudflare::run("bank", |stack| {
+    let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
+    let alerts = stack.add("alerts", Queue::default());
     let api = DomainWorker::build(bank_domain::model().manifest(), "../bank-worker")
-        .d1("LEDGER_DB", &ledger)        // the database's id, known once it exists
+        .d1(LEDGER, &ledger)             // the database's id, known once it exists
+        .queue(ALERTS, &alerts)          // a Queue<Alert> binding takes only a queue
         .secret("BANK_ACCESS_KEY", key)  // state keeps only a hash
         .workers_dev(true)
         .add(stack, "api");
+    stack.add("alert-consumer", QueueConsumer::new(&alerts, &api));
     stack.output("url", api.output::<String>("url"));
 }).await
 ```
@@ -73,23 +117,28 @@ providers get the same treatment against a fake account that enforces the real A
 ### On Cloudflare, locally
 
 The same conformance suite runs over HTTP against real Durable Object SQLite under `wrangler dev`, plus end-to-end
-tests of the bank (each Worker's `wrangler.toml` has the commands):
+tests of the bank. The bank runs from its stack: `bank-infra dev` renders `.crucible/dev/{stage}/wrangler.jsonc` from
+what the stack declares (Durable Object class, D1 database and its migrations, queue producer and consumer, vars,
+secrets into `.dev.vars`), applies the migrations locally and runs `wrangler dev`. It needs no Cloudflare credentials.
 
 ```bash
 (cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787)
 CRUCIBLE_URL=http://127.0.0.1:8787 cargo test -p crucible-conformance --test http -- --ignored worker_conforms
 
-(cd examples/bank/bank-worker && npx wrangler@4 dev --port 8788)
+cargo run -p bank-infra -- dev --port 8788
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 ```
 
-Add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `wrangler dev` for a chaos run: deliveries fail
-and acknowledgements get lost, and every check must still pass (views converge, the welcome bonus is paid once).
+Add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `wrangler dev` (for the bank, after `--`) for a
+chaos run: deliveries fail and acknowledgements get lost, and every check must still pass (views converge, the welcome
+bonus is paid once, each projection row and queued alert is recorded once).
 
 ### On Cloudflare, for real
 
 `bank-infra` deploys the bank to your account: it builds `bank-worker` with worker-build and uploads it through the
-API, with its Durable Object class and a workers.dev route. Requests need `Authorization: Bearer $BANK_ACCESS_KEY`.
+API, with its Durable Object class and a workers.dev route, creates the D1 ledger and applies its migrations (recorded
+in `d1_migrations`, as wrangler does), and creates the alerts queue and its consumer. Requests need
+`Authorization: Bearer $BANK_ACCESS_KEY`.
 
 ```bash
 export CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… BANK_ACCESS_KEY=$(openssl rand -hex 32)

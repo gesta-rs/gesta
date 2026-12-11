@@ -4,7 +4,9 @@ use crucible_core::{
     Address, Aggregate, Command, CommandIdError, Handles, Json, Model, ObjectKind, SendMeta,
     StoredEvent, StreamId, View, check_command_id,
 };
-use crucible_host::{CommandRequest, CommandResponse, DeadLetter, Receipt, Snapshot};
+use crucible_host::{
+    CommandRequest, CommandResponse, DeadLetter, ReadAfter, Receipt, Snapshot, Token,
+};
 use serde::de::DeserializeOwned;
 use worker::{Env, Method, ObjectNamespace, Stub};
 
@@ -22,6 +24,7 @@ pub struct Client {
     model: Arc<Model>,
     namespace: ObjectNamespace,
     timeout: Duration,
+    read_wait: Duration,
 }
 
 /// Why a [`Client`] call failed.
@@ -90,6 +93,9 @@ impl<C: Command> fmt::Debug for Sent<C> {
 pub struct Versioned<T> {
     pub version: u64,
     pub state: T,
+    /// False only for a read after a token whose wait ran out: the state then lacks some of the
+    /// token's events.
+    pub caught_up: bool,
 }
 
 fn decode<T: DeserializeOwned>(what: &str, value: Json) -> Result<T, ClientError> {
@@ -104,8 +110,8 @@ impl Client {
         let namespace = env
             .durable_object(model.binding())
             .map_err(|e| ClientError::Binding(format!("{}: {e}", model.binding())))?;
-        let timeout = Config::from_env(env).call_timeout;
-        Ok(Self { model, namespace, timeout })
+        let config = Config::from_env(env);
+        Ok(Self { model, namespace, timeout: config.call_timeout, read_wait: config.read_wait })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -147,13 +153,27 @@ impl Client {
     /// View `V`'s state at `key`.
     pub async fn view<V: View>(&self, key: &str) -> Result<Versioned<V::State>, ClientError> {
         let snapshot = self.read(&Address::view(V::NAME, key)).await?;
-        Ok(Versioned { version: snapshot.version, state: decode(V::NAME, snapshot.state)? })
+        let state = decode(V::NAME, snapshot.state)?;
+        Ok(Versioned { version: snapshot.version, state, caught_up: true })
+    }
+
+    /// View `V`'s state at `key` once it reflects the commands whose receipts' tokens were merged
+    /// into `token` (or after the configured wait, with `caught_up: false`).
+    pub async fn view_after<V: View>(
+        &self,
+        key: &str,
+        token: &Token,
+    ) -> Result<Versioned<V::State>, ClientError> {
+        let read = self.read_after(&Address::view(V::NAME, key), token).await?;
+        let state = decode(V::NAME, read.snapshot.state)?;
+        Ok(Versioned { version: read.snapshot.version, state, caught_up: read.caught_up })
     }
 
     /// Aggregate `A`'s state for instance `id`.
     pub async fn state<A: Aggregate>(&self, id: &str) -> Result<Versioned<A::State>, ClientError> {
         let snapshot = self.read(&Address::aggregate(A::NAME, id)).await?;
-        Ok(Versioned { version: snapshot.version, state: decode(A::NAME, snapshot.state)? })
+        let state = decode(A::NAME, snapshot.state)?;
+        Ok(Versioned { version: snapshot.version, state, caught_up: true })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -184,6 +204,20 @@ impl Client {
 
     pub async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {
         self.get(target, protocol::READ).await
+    }
+
+    /// Read a view key after `token` (see [`Token`]): its object waits, up to the configured
+    /// `CRUCIBLE_READ_WAIT_MS`, until it has applied what the token lists.
+    pub async fn read_after(
+        &self,
+        target: &Address,
+        token: &Token,
+    ) -> Result<ReadAfter, ClientError> {
+        let stub = self.stub(target, Some(ObjectKind::View))?;
+        let wait = self.read_wait;
+        // Encoded tokens are URL-safe.
+        let path = format!("{}?after={}&wait={}", protocol::READ, token.encode(), wait.as_millis());
+        Ok(call::<(), ReadAfter>(&stub, Method::Get, &path, None, self.timeout + wait).await?)
     }
 
     pub async fn events(

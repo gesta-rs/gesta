@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DefinitionError,
     Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError,
-    Message, ObjectKind, Outgoing, Policy, PolicyOf, RecordInput, SendMeta, StoredEvent, StreamId,
-    View, ViewOf, WIRE_REV, json::reserved_id,
+    Message, ObjectKind, Outgoing, Policy, PolicyOf, Projection, ProjectionOf, RecordInput,
+    SendMeta, Sql, StoredEvent, StreamId, Target, View, ViewOf, WIRE_REV,
+    bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
+    json::reserved_id,
 };
 
 const DEFAULT_BINDING: &str = "DOMAIN";
@@ -86,6 +88,15 @@ struct Subscription {
     keys: KeysFn,
 }
 
+type ProjectFn = Box<dyn Fn(&StreamId, &StoredEvent) -> Result<Sql, KitError> + Send + Sync>;
+
+/// A projection reading an aggregate: evaluated at commit time, like a subscription.
+struct ProjectionSub {
+    name: &'static str,
+    database: &'static str,
+    project: ProjectFn,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Aggregates
 // ---------------------------------------------------------------------------------------------
@@ -137,6 +148,7 @@ impl<A: Aggregate> AggregateBuilder<A> {
 struct AggregateKitImpl<A: Aggregate> {
     commands: BTreeMap<&'static str, CommandFn<A>>,
     subscriptions: Vec<Subscription>,
+    projections: Vec<ProjectionSub>,
     _marker: PhantomData<fn() -> A>,
 }
 
@@ -185,10 +197,28 @@ impl<A: Aggregate> AggregateKitImpl<A> {
                 }
                 for key in (subscription.keys)(&stream, event)?.iter() {
                     outbox.push(Outgoing {
-                        target: Address::new(subscription.kind, subscription.name, key),
+                        target: Address::new(subscription.kind, subscription.name, key).into(),
                         message: Message::Event { source: stream.clone(), event: event.clone() },
                     });
                 }
+            }
+            for projection in &self.projections {
+                let sql = (projection.project)(&stream, event)?;
+                if let Some(error) = sql.error {
+                    return Err(KitError::Projection { projection: projection.name.into(), error });
+                }
+                if sql.statements.is_empty() {
+                    continue;
+                }
+                outbox.push(Outgoing {
+                    target: Target::d1(projection.database),
+                    message: Message::Project {
+                        projection: projection.name.to_string(),
+                        source: stream.clone(),
+                        seq: event.seq,
+                        statements: sql.statements,
+                    },
+                });
             }
         }
         Ok(Commit {
@@ -366,6 +396,7 @@ type ReactFn =
 pub struct PolicyBuilder<P: Policy> {
     sources: Vec<(&'static str, KeysFn, ReactFn)>,
     sends: Vec<(&'static str, &'static str)>,
+    queues: Vec<&'static str>,
     _marker: PhantomData<fn() -> P>,
 }
 
@@ -395,11 +426,19 @@ impl<P: Policy> PolicyBuilder<P> {
         self.sends.push((A::NAME, C::NAME));
         self
     }
+
+    /// Declare that this policy enqueues to `queue` (which the Worker must bind; see
+    /// [`Model::bindings`]).
+    pub fn enqueues<M: 'static>(mut self, queue: Binding<Queue<M>>) -> Self {
+        self.queues.push(queue.name());
+        self
+    }
 }
 
 struct PolicyKit<P: Policy> {
     sources: BTreeMap<&'static str, ReactFn>,
     sends: BTreeSet<(&'static str, &'static str)>,
+    queues: BTreeSet<&'static str>,
     _marker: PhantomData<fn() -> P>,
 }
 
@@ -456,7 +495,7 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
             let command_id =
                 reserved_id(&["policy", P::NAME, key, &source_name, &seq, &index.to_string()]);
             outgoing.push(Outgoing {
-                target: Address::aggregate(send.aggregate, send.id),
+                target: Address::aggregate(send.aggregate, send.id).into(),
                 message: Message::Command {
                     command: send.command.to_string(),
                     payload: send.payload,
@@ -468,6 +507,24 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
                 },
             });
         }
+        for (index, (queue, body)) in effects.enqueues.into_iter().enumerate() {
+            if !self.queues.contains(queue) {
+                return Err(KitError::UndeclaredEnqueue {
+                    policy: P::NAME.into(),
+                    queue: queue.into(),
+                });
+            }
+            let id =
+                reserved_id(&["enqueue", P::NAME, key, &source_name, &seq, &index.to_string()]);
+            outgoing.push(Outgoing {
+                target: Target::queue(queue),
+                message: Message::Enqueue {
+                    id,
+                    body,
+                    correlation_id: event.meta.correlation_id.clone(),
+                },
+            });
+        }
         Ok(outgoing)
     }
 }
@@ -476,10 +533,42 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
 // Model
 // ---------------------------------------------------------------------------------------------
 
+/// Registers the aggregates a projection reads. See [`ModelBuilder::projection`].
+pub struct ProjectionBuilder<P: Projection> {
+    sources: Vec<(&'static str, ProjectFn)>,
+    _marker: PhantomData<fn() -> P>,
+}
+
+impl<P: Projection> ProjectionBuilder<P> {
+    /// Project events of aggregate `A` with `<P as ProjectionOf<A>>::project`.
+    pub fn of<A>(mut self) -> Self
+    where
+        A: Aggregate,
+        P: ProjectionOf<A>,
+    {
+        let project: ProjectFn = Box::new(|source, event| {
+            let mut sql = Sql::default();
+            <P as ProjectionOf<A>>::project(&envelope::<A>(source, event)?, &mut sql);
+            Ok(sql)
+        });
+        self.sources.push((A::NAME, project));
+        self
+    }
+}
+
+struct ProjectionReg {
+    name: &'static str,
+    database: &'static str,
+    sources: Vec<(&'static str, ProjectFn)>,
+}
+
+type MakeAggregate =
+    Box<dyn FnOnce(Vec<Subscription>, Vec<ProjectionSub>) -> Arc<dyn AggregateKit>>;
+
 struct AggregateReg {
     name: &'static str,
     commands: Vec<&'static str>,
-    make: Box<dyn FnOnce(Vec<Subscription>) -> Arc<dyn AggregateKit>>,
+    make: MakeAggregate,
 }
 
 struct ConsumerReg {
@@ -497,6 +586,9 @@ pub struct ModelBuilder {
     binding: Option<String>,
     aggregates: Vec<AggregateReg>,
     consumers: Vec<ConsumerReg>,
+    projections: Vec<ProjectionReg>,
+    /// Bindings objects use: (name, kind, what uses it).
+    bindings: Vec<(&'static str, BindingKind, String)>,
     errors: Vec<DefinitionError>,
 }
 
@@ -547,8 +639,13 @@ impl ModelBuilder {
         self.aggregates.push(AggregateReg {
             name: A::NAME,
             commands: names,
-            make: Box::new(move |subscriptions| {
-                Arc::new(AggregateKitImpl::<A> { commands, subscriptions, _marker: PhantomData })
+            make: Box::new(move |subscriptions, projections| {
+                Arc::new(AggregateKitImpl::<A> {
+                    commands,
+                    subscriptions,
+                    projections,
+                    _marker: PhantomData,
+                })
             }),
         });
         self
@@ -596,8 +693,12 @@ impl ModelBuilder {
         let builder = configure(PolicyBuilder {
             sources: Vec::new(),
             sends: Vec::new(),
+            queues: Vec::new(),
             _marker: PhantomData,
         });
+        for queue in &builder.queues {
+            self.bindings.push((queue, BindingKind::Queue, format!("policy {}", P::NAME)));
+        }
         let mut reacts = BTreeMap::new();
         let mut sources = Vec::new();
         for (aggregate, keys, react) in builder.sources {
@@ -619,8 +720,28 @@ impl ModelBuilder {
             kit: Arc::new(PolicyKit::<P> {
                 sources: reacts,
                 sends: builder.sends.into_iter().collect(),
+                queues: builder.queues.into_iter().collect(),
                 _marker: PhantomData,
             }),
+        });
+        self
+    }
+
+    /// Keep projection `P` in its database ([`Projection::DATABASE`], which the Worker must bind).
+    pub fn projection<P: Projection>(
+        mut self,
+        configure: impl FnOnce(ProjectionBuilder<P>) -> ProjectionBuilder<P>,
+    ) -> Self {
+        let builder = configure(ProjectionBuilder { sources: Vec::new(), _marker: PhantomData });
+        self.bindings.push((
+            P::DATABASE.name(),
+            BindingKind::D1,
+            format!("projection {}", P::NAME),
+        ));
+        self.projections.push(ProjectionReg {
+            name: P::NAME,
+            database: P::DATABASE.name(),
+            sources: builder.sources,
         });
         self
     }
@@ -632,7 +753,39 @@ impl ModelBuilder {
         self.check_model(&mut errors);
         let catalogue = self.check_aggregates(&mut errors);
         self.check_consumers(&catalogue, &mut errors);
-        if errors.is_empty() { Ok(self.assemble()) } else { Err(errors) }
+        self.check_projections(&catalogue, &mut errors);
+        let bindings = self.check_bindings(&mut errors);
+        if errors.is_empty() { Ok(self.assemble(bindings)) } else { Err(errors) }
+    }
+
+    /// Check binding names and that each name is used for one kind of resource; merge the uses.
+    fn check_bindings(&self, errors: &mut Vec<DefinitionError>) -> Vec<RequiredBinding> {
+        let mut merged: BTreeMap<&str, RequiredBinding> = BTreeMap::new();
+        for (name, kind, used_by) in &self.bindings {
+            if let Err(reason) = check_binding_name(name) {
+                errors.push(DefinitionError::InvalidBindingName {
+                    name: (*name).into(),
+                    used_by: used_by.clone(),
+                    reason,
+                });
+            }
+            let entry = merged.entry(name).or_insert_with(|| RequiredBinding {
+                name: (*name).into(),
+                kind: *kind,
+                used_by: Vec::new(),
+            });
+            if entry.kind != *kind {
+                errors.push(DefinitionError::BindingKindConflict {
+                    name: (*name).into(),
+                    first: entry.kind,
+                    second: *kind,
+                });
+            }
+            if !entry.used_by.contains(used_by) {
+                entry.used_by.push(used_by.clone());
+            }
+        }
+        merged.into_values().collect()
     }
 
     /// Model-level settings. The name prefixes a JavaScript class name, so it has stricter rules
@@ -698,9 +851,36 @@ impl ModelBuilder {
         }
     }
 
+    fn check_projections(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
+        let mut seen = BTreeSet::new();
+        for reg in &self.projections {
+            let mut problem = |problem: String| {
+                errors.push(DefinitionError::Projection { name: reg.name.into(), problem });
+            };
+            if let Err(reason) = check_name(reg.name) {
+                problem(format!("invalid name: {reason}"));
+            }
+            if !seen.insert(reg.name) {
+                problem("is registered twice".into());
+            }
+            if reg.sources.is_empty() {
+                problem("reads no aggregates".into());
+            }
+            let mut sources = BTreeSet::new();
+            for &(aggregate, _) in &reg.sources {
+                if !sources.insert(aggregate) {
+                    problem(format!("reads {aggregate} twice"));
+                }
+                if !catalogue.has(aggregate) {
+                    problem(format!("reads {aggregate}, which is not registered in the model"));
+                }
+            }
+        }
+    }
+
     /// Build the model from registrations already validated: hand every aggregate the consumers
     /// subscribed to it (fan-out is computed at commit time), and file consumers by kind.
-    fn assemble(self) -> Model {
+    fn assemble(self, bindings: Vec<RequiredBinding>) -> Model {
         let mut subscriptions: BTreeMap<&'static str, Vec<Subscription>> = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut policies = BTreeMap::new();
@@ -715,12 +895,23 @@ impl ModelBuilder {
                 ObjectKind::Aggregate => None,
             };
         }
+        let mut projecting: BTreeMap<&'static str, Vec<ProjectionSub>> = BTreeMap::new();
+        let mut projections = Vec::new();
+        for reg in self.projections {
+            projections.push(reg.name);
+            for (aggregate, project) in reg.sources {
+                let sub = ProjectionSub { name: reg.name, database: reg.database, project };
+                projecting.entry(aggregate).or_default().push(sub);
+            }
+        }
+        projections.sort_unstable();
         let aggregates = self
             .aggregates
             .into_iter()
             .map(|reg| {
                 let subscribers = subscriptions.remove(reg.name).unwrap_or_default();
-                (reg.name, (reg.make)(subscribers))
+                let projections = projecting.remove(reg.name).unwrap_or_default();
+                (reg.name, (reg.make)(subscribers, projections))
             })
             .collect();
 
@@ -732,6 +923,8 @@ impl ModelBuilder {
             aggregates,
             views,
             policies,
+            projections,
+            bindings,
         }
     }
 }
@@ -757,6 +950,13 @@ impl Catalogue {
     }
 }
 
+fn binding_tag(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Queue => "queue",
+        BindingKind::D1 => "d1",
+    }
+}
+
 /// A validated domain model: the single source of truth shared by every host and by the IaC layer.
 pub struct Model {
     name: String,
@@ -765,6 +965,8 @@ pub struct Model {
     aggregates: BTreeMap<&'static str, Arc<dyn AggregateKit>>,
     views: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
+    projections: Vec<&'static str>,
+    bindings: Vec<RequiredBinding>,
 }
 
 impl Model {
@@ -775,6 +977,8 @@ impl Model {
             binding: None,
             aggregates: Vec::new(),
             consumers: Vec::new(),
+            projections: Vec::new(),
+            bindings: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -822,6 +1026,31 @@ impl Model {
         Address::parse(&self.name, object_name).filter(|a| self.contains(a))
     }
 
+    /// How an outbox names `target`: an object's name, or `queue:NAME` / `d1:NAME` for a binding
+    /// (object names start with the model name and a `.`, so the two cannot collide).
+    pub fn target_name(&self, target: &Target) -> String {
+        match target {
+            Target::Object(address) => self.object_name(address),
+            Target::Binding { kind, name } => format!("{}:{name}", binding_tag(*kind)),
+        }
+    }
+
+    /// The target an outbox row names, if this model has it.
+    pub fn parse_target(&self, text: &str) -> Option<Target> {
+        for kind in [BindingKind::Queue, BindingKind::D1] {
+            if let Some(name) =
+                text.strip_prefix(binding_tag(kind)).and_then(|r| r.strip_prefix(':'))
+            {
+                return self
+                    .bindings
+                    .iter()
+                    .any(|b| b.kind == kind && b.name == name)
+                    .then(|| Target::Binding { kind, name: name.into() });
+            }
+        }
+        self.parse_object_name(text).map(Target::Object)
+    }
+
     /// What the infrastructure layer needs to know to deploy this model.
     pub fn manifest(&self) -> Manifest {
         Manifest {
@@ -840,7 +1069,15 @@ impl Model {
                 .collect(),
             views: self.views.keys().map(|n| n.to_string()).collect(),
             policies: self.policies.keys().map(|n| n.to_string()).collect(),
+            projections: self.projections.iter().map(|n| n.to_string()).collect(),
+            bindings: self.bindings.clone(),
         }
+    }
+
+    /// The bindings this model's objects use (D1 databases projections write to, queues policies
+    /// enqueue to), by name.
+    pub fn bindings(&self) -> &[RequiredBinding] {
+        &self.bindings
     }
 }
 
@@ -866,6 +1103,11 @@ pub struct Manifest {
     pub aggregates: Vec<AggregateInfo>,
     pub views: Vec<String>,
     pub policies: Vec<String>,
+    #[serde(default)]
+    pub projections: Vec<String>,
+    /// Bindings the Worker must have, by name.
+    #[serde(default)]
+    pub bindings: Vec<RequiredBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1044,10 +1286,87 @@ mod tests {
         assert_eq!(first, again);
         let Message::Command { meta, .. } = &first[0].message else { panic!("expected command") };
         assert_eq!(meta.correlation_id, "corr");
-        assert_eq!(first[0].target, Address::aggregate("Counter", "echo"));
+        assert_eq!(first[0].target, Address::aggregate("Counter", "echo").into());
         // Policy ids live in a namespace callers cannot use, so a caller cannot pre-empt one.
         assert!(meta.command_id.starts_with(crate::RESERVED_ID_PREFIX), "{}", meta.command_id);
         assert_eq!(crate::check_command_id(&meta.command_id), Err(crate::CommandIdError::Reserved));
+    }
+
+    struct Alarm;
+
+    impl Policy for Alarm {
+        const NAME: &'static str = "Alarm";
+    }
+
+    const ALERTS: Binding<Queue<u64>> = Binding::new("ALERTS");
+    const OTHER: Binding<Queue<u64>> = Binding::new("OTHER");
+
+    impl PolicyOf<Counter> for Alarm {
+        fn react(e: &Envelope<CounterEvent>, fx: &mut Effects) {
+            let CounterEvent::Added { n } = e.event;
+            fx.enqueue(ALERTS, &u64::from(n));
+            if n > 5 {
+                fx.enqueue(OTHER, &0);
+            }
+        }
+    }
+
+    #[test]
+    fn policies_enqueue_to_declared_queues_with_stable_ids() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .policy::<Alarm>(|p| p.of::<Counter>().enqueues(ALERTS))
+            .build()
+            .unwrap();
+        assert_eq!(
+            model.manifest().bindings,
+            [RequiredBinding {
+                name: "ALERTS".into(),
+                kind: BindingKind::Queue,
+                used_by: vec!["policy Alarm".into()],
+            }]
+        );
+        let policy = model.consumer(ObjectKind::Policy, "Alarm").unwrap();
+        let source = StreamId::new("Counter", "c-1");
+        let event = |n: u32| StoredEvent {
+            seq: 3,
+            kind: "Added".into(),
+            rev: 1,
+            payload: json!({"type": "Added", "n": n}),
+            meta: EventMeta { command_id: "x".into(), correlation_id: "corr".into(), at: 0 },
+        };
+        let first = policy.apply("c-1", &mut Json::Null, &source, &event(2)).unwrap();
+        assert_eq!(first, policy.apply("c-1", &mut Json::Null, &source, &event(2)).unwrap());
+        assert_eq!(first[0].target, Target::queue("ALERTS"));
+        assert_eq!(model.target_name(&first[0].target), "queue:ALERTS");
+        assert_eq!(model.parse_target("queue:ALERTS"), Some(Target::queue("ALERTS")));
+        assert_eq!(model.parse_target("queue:NOPE"), None, "only bindings the model declares");
+        let Message::Enqueue { id, body, correlation_id } = &first[0].message else {
+            panic!("expected a queue message")
+        };
+        assert!(id.starts_with(crate::RESERVED_ID_PREFIX));
+        assert_eq!((body, correlation_id.as_str()), (&json!(2), "corr"));
+
+        // Enqueuing to a queue the policy did not declare fails the delivery.
+        let error = policy.apply("c-1", &mut Json::Null, &source, &event(9)).unwrap_err();
+        assert_eq!(
+            error,
+            KitError::UndeclaredEnqueue { policy: "Alarm".into(), queue: "OTHER".into() }
+        );
+    }
+
+    #[test]
+    fn bindings_need_valid_names_and_one_kind() {
+        const BAD: Binding<Queue<u64>> = Binding::new("no-dashes");
+        let errors = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .policy::<Alarm>(|p| p.of::<Counter>().enqueues(ALERTS).enqueues(BAD))
+            .build()
+            .unwrap_err();
+        assert!(
+            errors.iter().any(|e| matches!(e, DefinitionError::InvalidBindingName { name, .. } if name == "no-dashes")),
+            "{errors:?}"
+        );
     }
 
     #[test]

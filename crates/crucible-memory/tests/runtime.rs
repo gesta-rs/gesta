@@ -462,3 +462,92 @@ fn objects_outside_the_model_are_refused() {
     let error = memory.send(&Address::aggregate("Nope", "x"), &add("1", 1)).unwrap_err();
     assert_eq!(error, HostError::UnknownObject("Test.agg:Nope/x".into()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Objects written by an older crucible keep working.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn an_object_at_schema_1_is_upgraded_in_place() {
+    use crucible_host::{Object, SCHEMA_VERSION, SqlConn, SqlValue};
+    use crucible_memory::SqliteConn;
+
+    let model = std::sync::Arc::new(v1());
+    let db = SqliteConn::open_in_memory().unwrap();
+    let accepted = |response: CommandResponse| match response {
+        CommandResponse::Accepted { receipt } => receipt,
+        other => panic!("{other:?}"),
+    };
+    let object = Object::new(model.clone(), counter("c")).unwrap();
+    let first = accepted(object.handle(&db, &add("one", 1), 1_000).unwrap().value);
+    assert!(!first.token.is_empty(), "two views follow the counter");
+
+    // Turn it into what schema 1 wrote: receipts had no token column.
+    for statement in [
+        "CREATE TABLE old_receipts AS SELECT command_id, fingerprint, version, events, reply, at FROM crucible_receipts",
+        "DROP TABLE crucible_receipts",
+        "ALTER TABLE old_receipts RENAME TO crucible_receipts",
+        "UPDATE crucible_meta SET schema = 1",
+    ] {
+        db.exec(statement, &[]).unwrap();
+    }
+
+    // A fresh process: the object upgrades its tables before using them.
+    let object = Object::new(model, counter("c")).unwrap();
+    let again = accepted(object.handle(&db, &add("one", 1), 2_000).unwrap().value);
+    assert!(again.duplicate && again.version == 1);
+    assert_eq!(again.token, "", "receipts from before tokens have none");
+    let second = accepted(object.handle(&db, &add("two", 2), 3_000).unwrap().value);
+    assert_eq!(second.version, 2);
+    assert!(!second.token.is_empty());
+    let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
+    assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
+    assert_eq!(SCHEMA_VERSION, 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receipts are kept for the retention window, then pruned.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn receipts_are_pruned_after_the_retention_window() {
+    const DAY: u64 = 24 * 60 * 60 * 1_000;
+    let memory = Memory::new(v1());
+    let accepted = |response: CommandResponse| match response {
+        CommandResponse::Accepted { receipt } => receipt,
+        other => panic!("{other:?}"),
+    };
+    let first = accepted(memory.send(&counter("c"), &add("one", 1)).unwrap());
+    memory.settle().unwrap();
+    let start = memory.now();
+    assert!(accepted(memory.send(&counter("c"), &add("one", 1)).unwrap()).duplicate);
+
+    // Settling never jumps the clock to housekeeping: the receipt is still there tomorrow...
+    memory.advance(DAY);
+    memory.settle().unwrap();
+    assert_eq!(memory.now(), start + DAY);
+    assert!(accepted(memory.send(&counter("c"), &add("one", 1)).unwrap()).duplicate);
+
+    // ...and gone after the (default, 30-day) retention: the command is decided again.
+    memory.advance(30 * DAY);
+    memory.settle().unwrap();
+    let again = accepted(memory.send(&counter("c"), &add("one", 1)).unwrap());
+    assert!(!again.duplicate);
+    assert_eq!((first.version, again.version), (1, 2));
+}
+
+#[test]
+fn receipts_outlive_every_redelivery() {
+    let limits = Limits {
+        receipt_retention: 1,
+        max_attempts: 4,
+        base_backoff: 1_000,
+        max_backoff: 3_000,
+        ..Limits::default()
+    };
+    // Retries after 1 s, 2 s and 3 s: a redelivery can come 6 s after the first attempt.
+    assert_eq!(limits.retry_window(), 6_000);
+    assert_eq!(limits.retention(), 6_000 + 60 * 60 * 1_000);
+    let long = Limits { receipt_retention: 7 * 24 * 60 * 60 * 1_000, ..limits };
+    assert_eq!(long.retention(), long.receipt_retention);
+}

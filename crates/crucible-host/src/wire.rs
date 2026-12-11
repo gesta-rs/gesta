@@ -40,6 +40,10 @@ pub struct Receipt {
     /// True when this receipt is returned for a resend.
     #[serde(default)]
     pub duplicate: bool,
+    /// Consistency token ([`crate::Token`], encoded): read a view "after" it to see this
+    /// command's effect on it. Empty when the command's events reached no view.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
 }
 
 impl Receipt {
@@ -55,6 +59,16 @@ pub struct Snapshot {
     /// Aggregates: stream version. Consumers: number of events applied.
     pub version: u64,
     pub state: Json,
+}
+
+/// A read of a view key after a consistency token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadAfter {
+    #[serde(flatten)]
+    pub snapshot: Snapshot,
+    /// False if the wait ran out first: `snapshot` is the key's state then, without some of the
+    /// token's events.
+    pub caught_up: bool,
 }
 
 /// One outbox row on the wire. `id` is only meaningful to the sender.
@@ -96,6 +110,8 @@ pub enum Note {
     Applied,
     /// A consumer had already applied the event.
     Duplicate,
+    /// A binding (a queue) accepted the message.
+    Sent,
 }
 
 impl DeliverResponse {
@@ -204,4 +220,6 @@ pub struct DrainSummary {
     pub dead: Vec<DeadLetter>,
     /// Rows still queued after this drain.
     pub remaining: u64,
+    /// Receipts deleted because they outlived the retention window.
+    pub pruned: u64,
 }

@@ -1,5 +1,5 @@
 use crucible_core::{Address, Context, Json, SendMeta, StreamId};
-use crucible_host::{CommandRequest, CommandResponse, Receipt, Snapshot};
+use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Receipt, Snapshot, Token};
 use serde_json::json;
 
 use crate::{
@@ -65,6 +65,24 @@ async fn read_until<D: Driver>(
         last = Some(snapshot);
     }
     Err(format!("{target} never reached the expected state; last read {last:?}"))
+}
+
+/// Read after `token` until caught up, within the driver's patience (a platform's wait can run out
+/// under injected faults; it must then answer, not hang).
+async fn read_after<D: Driver>(
+    driver: &D,
+    target: &Address,
+    token: &str,
+) -> Result<Snapshot, String> {
+    let mut last = None;
+    for _ in 0..driver.patience().max(1) {
+        let ReadAfter { snapshot, caught_up } = driver.read_after(target, token).await?;
+        if caught_up {
+            return Ok(snapshot);
+        }
+        last = Some(snapshot);
+    }
+    Err(format!("{target} never caught up with the token; last read {last:?}"))
 }
 
 /// Ids unique to one scenario of one run: `{run}-{scenario}:{name}`.
@@ -225,4 +243,40 @@ pub(crate) async fn nothing_was_dead_lettered<D: Driver>(driver: &D) -> Outcome 
     ensure(dead.is_empty(), || {
         format!("{} dead letter(s):\n    {}", dead.len(), dead.join("\n    "))
     })
+}
+
+pub(crate) async fn reads_after_a_token_see_the_write<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "token");
+    let totals = <Totals as crucible_core::View>::NAME;
+    let activity = <Activity as crucible_core::View>::NAME;
+    let first = accepted(driver.send(&ledger(&id("a")), &credit(&id("c1"), 5)).await?)?;
+    ensure(!first.token.is_empty(), || {
+        format!("a command that reaches views has a token: {first:?}")
+    })?;
+
+    // No settle: the read itself waits for the delivery.
+    let seen = read_after(driver, &view(totals, &id("a")), &first.token).await?;
+    ensure(field(&seen, "balance") == json!(5) && field(&seen, "credits") == json!(1), || {
+        format!("a read after the token must see the credit: {seen:?}")
+    })?;
+
+    // Tokens merge: a fan-in key reached by two streams waits for both.
+    let second = accepted(driver.send(&ledger(&id("b")), &credit(&id("c2"), 7)).await?)?;
+    let mut both = Token::decode(&first.token).map_err(|e| e.to_string())?;
+    both.merge(&Token::decode(&second.token).map_err(|e| e.to_string())?);
+    let prefix = crate::fixture::prefix_of(&id("a")).to_string();
+    let seen = read_after(driver, &view(activity, &prefix), &both.encode()).await?;
+    ensure(field(&seen, "events") == json!(2), || {
+        format!("the fan-in key must see both: {seen:?}")
+    })?;
+
+    // A key the token never reached does not wait for it.
+    let untouched = driver.read_after(&view(totals, &id("never")), &first.token).await?;
+    ensure(untouched.caught_up && untouched.snapshot.version == 0, || {
+        format!("a key the token did not reach must answer at once: {untouched:?}")
+    })?;
+
+    // A resend returns the same token.
+    let again = accepted(driver.send(&ledger(&id("a")), &credit(&id("c1"), 5)).await?)?;
+    ensure(again.token == first.token, || format!("a resend must return the token: {again:?}"))
 }

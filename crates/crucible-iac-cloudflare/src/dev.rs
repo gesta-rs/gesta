@@ -1,0 +1,471 @@
+//! `dev`: run a stack's Worker locally under `wrangler dev`, with the bindings the stack declares.
+//!
+//! The stack program runs as for a deploy (so a [`DomainWorker`](crate::DomainWorker) is built),
+//! on a stack that says [`Stack::is_dev`]. From what it declares, `dev` renders
+//! `.crucible/dev/{stage}/wrangler.jsonc`: the Worker's main module, its Durable Object classes,
+//! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
+//! stack's consumers of those queues, and vars; secrets that have a value go to `.dev.vars`.
+//! It then applies the migrations to the local databases and runs `wrangler dev`. Local state
+//! lives in `.crucible/dev/{stage}/state`. Nothing in the account is touched.
+
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+
+use crucible_iac::{Declared, Input, Resource, Stack, StageId};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value as Json, json};
+
+use crate::{
+    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, Source, WorkerScript, api::set,
+    providers,
+};
+
+/// Where `dev` writes, relative to the working directory.
+pub const DEV_DIR: &str = ".crucible/dev";
+
+/// The wrangler `dev` runs, through npx.
+pub const WRANGLER: &str = "wrangler@4";
+
+/// What `dev` writes for one stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DevConfig {
+    /// `wrangler.jsonc`.
+    pub config: Json,
+    /// `.dev.vars`: secrets that have a value in this process.
+    pub dev_vars: Vec<(String, String)>,
+    /// Per D1 binding with migrations: the binding, its directory (under the stage's directory)
+    /// and the files to write there.
+    pub migrations: Vec<(String, String, Vec<MigrationFile>)>,
+    /// Inline modules to write (under `worker/`), when the main module is not a file.
+    pub modules: Vec<(String, String)>,
+}
+
+fn props<R: Resource + DeserializeOwned>(declared: &Declared) -> Result<R, String> {
+    serde_json::from_value(declared.props.clone())
+        .map_err(|e| format!("cannot read {} ({}): {e}", declared.fqn, declared.resource_type))
+}
+
+/// A name for a resource that exists only locally.
+fn local_name(stage: &StageId, fqn: &str) -> String {
+    format!("{}-{}-{}", stage.stack(), stage.stage(), fqn.replace('/', "-"))
+}
+
+/// The resource of type `R` that `input` references, if it is a reference.
+fn referenced<'a, R: Resource>(
+    stack: &'a Stack,
+    input: &Input<String>,
+) -> Result<Option<&'a Declared>, String> {
+    let Some(reference) = input.reference() else { return Ok(None) };
+    let declared = stack
+        .resources()
+        .iter()
+        .find(|d| d.fqn == reference.fqn)
+        .ok_or_else(|| format!("{reference} is not declared"))?;
+    if declared.resource_type != R::TYPE {
+        return Err(format!("{reference} is a {}, not a {}", declared.resource_type, R::TYPE));
+    }
+    Ok(Some(declared))
+}
+
+/// The local name of the queue `input` names: a declared [`Queue`]'s fixed name or a local one,
+/// or the literal name.
+fn queue_name(stack: &Stack, input: &Input<String>) -> Result<String, String> {
+    match referenced::<Queue>(stack, input)? {
+        Some(declared) => {
+            let queue: Queue = props(declared)?;
+            Ok(queue.name.unwrap_or_else(|| local_name(stack.stage(), &declared.fqn)))
+        }
+        None => input.get().cloned().map_err(|e| e.to_string()),
+    }
+}
+
+/// Render the local configuration for Worker `worker` (or the stack's only Worker), with paths
+/// under `dir` (absolute, so wrangler can run from anywhere).
+pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConfig, String> {
+    let scripts: Vec<&Declared> =
+        stack.resources().iter().filter(|d| d.resource_type == WorkerScript::TYPE).collect();
+    let declared = match (worker, scripts.as_slice()) {
+        (Some(fqn), _) => scripts
+            .iter()
+            .find(|d| d.fqn == fqn)
+            .ok_or_else(|| format!("the stack declares no Worker {fqn:?}"))?,
+        (None, [only]) => only,
+        (None, []) => return Err("the stack declares no Worker".into()),
+        (None, several) => {
+            let names: Vec<&str> = several.iter().map(|d| d.fqn.as_str()).collect();
+            return Err(format!(
+                "the stack declares several Workers ({}); pick one with --worker",
+                names.join(", ")
+            ));
+        }
+    };
+    let script: WorkerScript = props(declared)?;
+    let stage = stack.stage();
+
+    let mut modules = Vec::new();
+    let all_files = script.modules.iter().all(|m| matches!(m.source, Source::File { .. }));
+    let main = match script.modules.iter().find(|m| m.name == script.main_module) {
+        Some(module) => match &module.source {
+            Source::File { path, .. } if all_files => path.clone(),
+            _ => {
+                for module in &script.modules {
+                    let text = match &module.source {
+                        Source::Text(text) => text.clone(),
+                        Source::File { path, .. } => std::fs::read_to_string(path)
+                            .map_err(|e| format!("cannot read module {}: {e}", path.display()))?,
+                    };
+                    modules.push((module.name.clone(), text));
+                }
+                dir.join("worker").join(&script.main_module)
+            }
+        },
+        None => return Err(format!("{}: no module named {}", declared.fqn, script.main_module)),
+    };
+
+    let (mut objects, mut databases, mut producers) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
+    for binding in &script.bindings {
+        match binding {
+            Binding::DurableObjectNamespace { name, class_name } => {
+                objects.push(json!({ "name": name, "class_name": class_name }));
+            }
+            Binding::D1 { name, database_id } => {
+                let mut entry = json!({ "binding": name });
+                match referenced::<D1Database>(stack, database_id)? {
+                    Some(target) => {
+                        let db: D1Database = props(target)?;
+                        let local =
+                            db.name.clone().unwrap_or_else(|| local_name(stage, &target.fqn));
+                        set(&mut entry, "database_name", json!(local));
+                        set(&mut entry, "database_id", json!(local));
+                        if !db.migrations.is_empty() {
+                            let subdir = format!("migrations/{}", target.fqn.replace('/', "-"));
+                            set(&mut entry, "migrations_dir", json!(dir.join(&subdir)));
+                            migrations.push((name.clone(), subdir, db.migrations));
+                        }
+                    }
+                    None => {
+                        let id = database_id.get().map_err(|e| e.to_string())?;
+                        set(&mut entry, "database_name", json!(id));
+                        set(&mut entry, "database_id", json!(id));
+                    }
+                }
+                databases.push(entry);
+            }
+            Binding::Queue { name, queue_name: queue } => {
+                producers.push(json!({ "binding": name, "queue": queue_name(stack, queue)? }));
+            }
+            Binding::PlainText { name, text } => {
+                vars.insert(name.clone(), json!(text));
+            }
+            Binding::SecretText { name, secret } => {
+                if let Ok(value) = secret.reveal() {
+                    dev_vars.push((name.clone(), value));
+                }
+            }
+        }
+    }
+
+    let mut consumers = Vec::new();
+    for declared_consumer in
+        stack.resources().iter().filter(|d| d.resource_type == QueueConsumer::TYPE)
+    {
+        let consumer: QueueConsumer = props(declared_consumer)?;
+        let by_this_worker = consumer.script.reference().is_some_and(|r| r.fqn == declared.fqn);
+        if !by_this_worker {
+            continue;
+        }
+        let mut entry = json!({ "queue": queue_name(stack, &consumer.queue)? });
+        let settings = &consumer.settings;
+        let mut put = |key: &str, value: Option<u32>| {
+            if let Some(value) = value {
+                set(&mut entry, key, json!(value));
+            }
+        };
+        put("max_batch_size", settings.batch_size);
+        put("max_batch_timeout", settings.max_wait_time_ms.map(|ms| ms.div_ceil(1000)));
+        put("max_retries", settings.max_retries);
+        put("max_concurrency", settings.max_concurrency);
+        put("retry_delay", settings.retry_delay);
+        if let Some(dead) = &consumer.dead_letter_queue {
+            set(&mut entry, "dead_letter_queue", json!(queue_name(stack, dead)?));
+        }
+        consumers.push(entry);
+    }
+
+    let mut config = json!({
+        "name": script.name.clone().unwrap_or_else(|| local_name(stage, &declared.fqn)),
+        "main": main,
+        "compatibility_date": script.compatibility_date,
+    });
+    if !script.compatibility_flags.is_empty() {
+        set(&mut config, "compatibility_flags", json!(script.compatibility_flags));
+    }
+    if !objects.is_empty() {
+        set(&mut config, "durable_objects", json!({ "bindings": objects }));
+    }
+    if !script.durable_object_classes.is_empty() {
+        let classes = &script.durable_object_classes;
+        set(&mut config, "migrations", json!([{ "tag": "v1", "new_sqlite_classes": classes }]));
+    }
+    if !databases.is_empty() {
+        set(&mut config, "d1_databases", json!(databases));
+    }
+    if !producers.is_empty() || !consumers.is_empty() {
+        set(&mut config, "queues", json!({ "producers": producers, "consumers": consumers }));
+    }
+    if !vars.is_empty() {
+        set(&mut config, "vars", Json::Object(vars));
+    }
+    Ok(DevConfig { config, dev_vars, migrations, modules })
+}
+
+/// A `.dev.vars` value: double-quoted, with backslashes, quotes and newlines escaped.
+fn dotenv_quote(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    format!("\"{escaped}\"")
+}
+
+/// Write `rendered` under `dir`; returns the path of `wrangler.jsonc`.
+pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBuf, String> {
+    let io = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let config_path = dir.join("wrangler.jsonc");
+    let text = serde_json::to_string_pretty(&rendered.config).map_err(|e| e.to_string())?;
+    let header = format!(
+        "// Generated by crucible from stack {}, stage {}. Changes are overwritten.\n",
+        stage.stack(),
+        stage.stage()
+    );
+    std::fs::write(&config_path, header + &text + "\n").map_err(|e| io(&config_path, e))?;
+
+    let vars_path = dir.join(".dev.vars");
+    if rendered.dev_vars.is_empty() {
+        match std::fs::remove_file(&vars_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(&vars_path, e)),
+            _ => {}
+        }
+    } else {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&vars_path).map_err(|e| io(&vars_path, e))?;
+        for (name, value) in &rendered.dev_vars {
+            writeln!(file, "{name}={}", dotenv_quote(value)).map_err(|e| io(&vars_path, e))?;
+        }
+    }
+
+    for (_, subdir, files) in &rendered.migrations {
+        let path = dir.join(subdir);
+        match std::fs::remove_dir_all(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(&path, e)),
+            _ => {}
+        }
+        std::fs::create_dir_all(&path).map_err(|e| io(&path, e))?;
+        for file in files {
+            crucible_core::check_migration_name(&file.name)?;
+            let target = path.join(&file.name);
+            std::fs::write(&target, &file.sql).map_err(|e| io(&target, e))?;
+        }
+    }
+    for (name, text) in &rendered.modules {
+        let target = dir.join("worker").join(name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+        }
+        std::fs::write(&target, text).map_err(|e| io(&target, e))?;
+    }
+    Ok(config_path)
+}
+
+const USAGE: &str = "\
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
+
+Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues and
+vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.";
+
+struct DevArgs {
+    stage: Option<String>,
+    worker: Option<String>,
+    port: String,
+    render_only: bool,
+    wrangler: Vec<String>,
+}
+
+fn parse(args: &[String]) -> Result<DevArgs, String> {
+    let mut parsed = DevArgs {
+        stage: None,
+        worker: None,
+        port: "8787".into(),
+        render_only: false,
+        wrangler: Vec::new(),
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let mut value = |name: &str| iter.next().cloned().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--stage" => parsed.stage = Some(value("--stage")?),
+            "--worker" => parsed.worker = Some(value("--worker")?),
+            "--port" => parsed.port = value("--port")?,
+            "--render-only" => parsed.render_only = true,
+            "--" => {
+                parsed.wrangler = iter.cloned().collect();
+                break;
+            }
+            other => return Err(format!("unexpected argument {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+/// The command line for a Cloudflare stack: [`crucible_iac::run`]'s commands, plus `dev`.
+///
+/// ```ignore
+/// #[tokio::main(flavor = "current_thread")]
+/// async fn main() -> std::process::ExitCode {
+///     crucible_iac_cloudflare::run("bank", |stack| { /* stack.add(...) */ }).await
+/// }
+/// ```
+pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("dev") {
+        return crucible_iac::run(stack, providers(&Api::from_env()), program).await;
+    }
+    match dev(stack, args.get(1..).unwrap_or_default(), &program) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dev(
+    stack_name: &str,
+    args: &[String],
+    program: &dyn Fn(&mut Stack),
+) -> Result<ExitCode, String> {
+    let args = parse(args).map_err(|e| format!("{e}\n\n{USAGE}"))?;
+    let stage = args
+        .stage
+        .or_else(|| std::env::var("CRUCIBLE_STAGE").ok())
+        .or_else(|| std::env::var("USER").ok())
+        .ok_or("no stage: pass --stage, or set CRUCIBLE_STAGE")?;
+    let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
+    let mut stack = Stack::for_dev(stage.clone());
+    program(&mut stack);
+    if !stack.errors().is_empty() {
+        return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let dir = cwd.join(DEV_DIR).join(stage.stage());
+    let rendered = render(&stack, args.worker.as_deref(), &dir)?;
+    let config = write(&rendered, &stage, &dir)?;
+    println!("Rendered {}", config.display());
+    if args.render_only {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let persist = dir.join("state");
+    let wrangler = |args: &[&str]| {
+        let mut command = Command::new("npx");
+        command.arg("--yes").arg(WRANGLER).args(args);
+        command.arg("--config").arg(&config).arg("--persist-to").arg(&persist);
+        command
+    };
+    for (binding, _, _) in &rendered.migrations {
+        let status = wrangler(&["d1", "migrations", "apply", binding, "--local"])
+            .status()
+            .map_err(|e| format!("cannot run npx: {e}"))?;
+        if !status.success() {
+            return Err(format!("applying the migrations of {binding} failed ({status})"));
+        }
+    }
+    let status = wrangler(&["dev", "--port", &args.port])
+        .args(&args.wrangler)
+        .status()
+        .map_err(|e| format!("cannot run npx: {e}"))?;
+    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+#[cfg(test)]
+mod tests {
+    use crucible_core::Migration;
+    use crucible_iac::Secret;
+
+    use super::*;
+    use crate::{ConsumerSettings, Module};
+
+    #[test]
+    fn a_stack_renders_as_wrangler_config() {
+        let stage = StageId::new("app", "dev").unwrap();
+        let mut stack = Stack::for_dev(stage.clone());
+        let ledger = Migration { name: "0001_ledger.sql", sql: "CREATE TABLE t (id TEXT);" };
+        let db = stack.add("ledger", D1Database::default().migrations(&[ledger]));
+        let jobs = stack.add("jobs", Queue::default());
+        let named = stack.add("named", Queue::named("fixed-name"));
+        let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+            .durable_object("DOMAIN", "AppDomain")
+            .d1("LEDGER", &db)
+            .queue("JOBS", &jobs)
+            .queue("OUT", &named)
+            .var("MODE", "local")
+            .secret("KEY", Secret::new("KEY", "s3cr\"et"))
+            .secret("UNSET", Secret::new("UNSET_ELSEWHERE", "x"));
+        let script = stack.add("api", script);
+        let settings = ConsumerSettings {
+            batch_size: Some(10),
+            max_wait_time_ms: Some(1500),
+            ..ConsumerSettings::default()
+        };
+        stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(settings));
+
+        let dir = Path::new("/tmp/dev");
+        let rendered = render(&stack, None, dir).unwrap();
+        assert_eq!(
+            rendered.config,
+            json!({
+                "name": "app-dev-api",
+                "main": "/tmp/dev/worker/index.js",
+                "compatibility_date": "2026-11-01",
+                "durable_objects": { "bindings": [{ "name": "DOMAIN", "class_name": "AppDomain" }] },
+                "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AppDomain"] }],
+                "d1_databases": [{
+                    "binding": "LEDGER",
+                    "database_name": "app-dev-ledger",
+                    "database_id": "app-dev-ledger",
+                    "migrations_dir": "/tmp/dev/migrations/ledger",
+                }],
+                "queues": {
+                    "producers": [
+                        { "binding": "JOBS", "queue": "app-dev-jobs" },
+                        { "binding": "OUT", "queue": "fixed-name" },
+                    ],
+                    "consumers": [{ "queue": "app-dev-jobs", "max_batch_size": 10, "max_batch_timeout": 2 }],
+                },
+                "vars": { "MODE": "local" },
+            })
+        );
+        let mut dev_vars = rendered.dev_vars.clone();
+        dev_vars.sort();
+        assert_eq!(dev_vars[0], ("KEY".to_owned(), "s3cr\"et".to_owned()));
+        assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
+        assert_eq!(rendered.migrations[0].1, "migrations/ledger");
+        assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);
+    }
+
+    #[test]
+    fn the_worker_to_run_must_be_clear() {
+        let mut stack = Stack::for_dev(StageId::new("app", "dev").unwrap());
+        let dir = Path::new("/tmp/dev");
+        assert_eq!(render(&stack, None, dir).unwrap_err(), "the stack declares no Worker");
+        for id in ["a", "b"] {
+            stack.add(id, WorkerScript::new(Module::text("index.js", ""), "2026-11-01"));
+        }
+        assert!(render(&stack, None, dir).unwrap_err().contains("several Workers (a, b)"));
+        assert_eq!(render(&stack, Some("b"), dir).unwrap().config["name"], "app-dev-b");
+    }
+}

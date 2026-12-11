@@ -13,7 +13,7 @@ use std::{
 
 use crucible_conformance::{Driver, fixture, run_all};
 use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, DeadLetter, Snapshot};
+use crucible_host::{CommandRequest, CommandResponse, DeadLetter, ReadAfter, Snapshot};
 use serde::de::DeserializeOwned;
 
 struct Http {
@@ -101,6 +101,27 @@ impl Driver for Http {
 
     async fn read(&self, target: &Address) -> Result<Snapshot, String> {
         self.get(&format!("/_crucible/read/{}", object_path(target)))
+    }
+
+    async fn read_after(&self, target: &Address, token: &str) -> Result<ReadAfter, String> {
+        let url = format!(
+            "{}/view/{}/{}?after={}",
+            self.base,
+            segment(&target.name),
+            segment(&target.key),
+            segment(token)
+        );
+        let mut response = self.agent.get(&url).call().map_err(|e| format!("GET {url}: {e}"))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        let caught_up = match status {
+            200 => true,
+            202 => false,
+            _ => return Err(format!("GET {url}: {status} {text}")),
+        };
+        let snapshot =
+            serde_json::from_str(&text).map_err(|e| format!("GET {url}: {e}: {text}"))?;
+        Ok(ReadAfter { snapshot, caught_up })
     }
 
     async fn settle(&self) -> Result<(), String> {
@@ -200,4 +221,67 @@ fn a_panicking_decide_costs_one_request_and_nothing_else() {
     let ledger = Address::aggregate("Ledger", &id);
     let snapshot = pollster::block_on(driver.read(&ledger)).unwrap();
     assert_eq!((snapshot.version, snapshot.state["balance"].clone()), (2, serde_json::json!(7)));
+}
+
+/// A read after a token waits inside the view's Durable Object while deliveries keep arriving
+/// (requests interleave at non-storage awaits), and answers as soon as one catches it up.
+#[test]
+#[ignore = "needs the conformance Worker running (see the module docs)"]
+fn a_read_after_a_token_waits_for_the_delivery() {
+    use crucible_core::StreamId;
+    use crucible_host::{Mark, Token};
+    use std::time::Instant;
+
+    let driver = Http::from_env();
+    let ledger = format!("{}-wait:l", driver.run);
+    // The token the credit below will return: Totals/{ledger} must apply Ledger/{ledger} seq 1.
+    let mut token = Token::new();
+    token.add(Mark {
+        view: "Totals".into(),
+        key: ledger.clone(),
+        source: StreamId::new("Ledger", &ledger),
+        seq: 1,
+    });
+    let url = format!("{}/view/Totals/{}?after={}", driver.base, segment(&ledger), token.encode());
+    let started = Instant::now();
+    let read = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut response = driver.agent.get(&url).call().unwrap();
+            let status = response.status().as_u16();
+            (status, response.body_mut().read_to_string().unwrap(), started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let response = driver
+            .agent
+            .post(format!("{}/cmd/Ledger/{}/Credit", driver.base, segment(&ledger)))
+            .header("content-type", "application/json")
+            .header("idempotency-key", &format!("{ledger}:c1"))
+            .send(r#"{"amount":3}"#)
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        reader.join().unwrap()
+    });
+    let (status, body, elapsed) = read;
+    println!("read after the token: {status} in {elapsed:?}: {body}");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""credits":1"#), "{body}");
+    assert!(elapsed >= Duration::from_millis(400), "it answered before the credit: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "it waited out the clock: {elapsed:?}");
+
+    // A token nobody will satisfy runs out the wait and answers 202 with the state so far.
+    let mut never = Token::new();
+    never.add(Mark { seq: 99, ..token.marks().next().unwrap() });
+    let url = format!("{}/view/Totals/{}?after={}", driver.base, segment(&ledger), never.encode());
+    let started = Instant::now();
+    let mut response = driver.agent.get(&url).call().unwrap();
+    let elapsed = started.elapsed();
+    let body = response.body_mut().read_to_string().unwrap();
+    println!("read after an unsatisfiable token: {} in {elapsed:?}", response.status());
+    assert_eq!(response.status().as_u16(), 202, "{body}");
+    assert!(body.contains(r#""credits":1"#), "{body}");
+    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+
+    // A malformed token is refused.
+    let url = format!("{}/view/Totals/{}?after=nonsense", driver.base, segment(&ledger));
+    assert_eq!(driver.agent.get(&url).call().unwrap().status().as_u16(), 400);
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crucible_conformance::{Driver, fixture, run_all};
 use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, Snapshot};
+use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Snapshot, Token};
 use crucible_memory::{Faults, JournalEntry, Limits, Memory};
 
 struct InMemory {
@@ -32,6 +32,11 @@ impl Driver for InMemory {
 
     async fn read(&self, target: &Address) -> Result<Snapshot, String> {
         self.memory.read(target).map_err(|e| e.to_string())
+    }
+
+    async fn read_after(&self, target: &Address, token: &str) -> Result<ReadAfter, String> {
+        let token = Token::decode(token).map_err(|e| e.to_string())?;
+        self.memory.read_after(target, &token).map_err(|e| e.to_string())
     }
 
     async fn settle(&self) -> Result<(), String> {
@@ -62,7 +67,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 9);
+    assert_eq!(report.results.len(), 10);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

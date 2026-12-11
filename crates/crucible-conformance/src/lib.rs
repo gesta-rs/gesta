@@ -11,7 +11,7 @@
 use std::fmt;
 
 use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, Snapshot};
+use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Snapshot};
 
 pub mod fixture;
 mod scenarios;
@@ -29,6 +29,11 @@ pub trait Driver {
     ) -> Result<CommandResponse, String>;
 
     async fn read(&self, target: &Address) -> Result<Snapshot, String>;
+
+    /// Read a view key after a consistency token, without settling first: the platform waits
+    /// (in memory: runs deliveries) until the key has applied what the token lists, or gives up
+    /// and answers its state then with `caught_up: false`.
+    async fn read_after(&self, target: &Address, token: &str) -> Result<ReadAfter, String>;
 
     /// Let deliveries caused so far make progress. In memory: run until idle. Over HTTP: wait.
     async fn settle(&self) -> Result<(), String>;
@@ -94,6 +99,7 @@ pub async fn run_all<D: Driver>(driver: &D) -> Report {
         views_converge_across_streams,
         deliveries_keep_per_source_order,
         policy_effects_apply_once,
+        reads_after_a_token_see_the_write,
     );
     report
         .results

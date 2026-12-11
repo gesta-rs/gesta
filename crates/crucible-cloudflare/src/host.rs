@@ -1,25 +1,33 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    future::{Future, poll_fn},
+    pin::pin,
     rc::Rc,
     sync::Arc,
+    task::{Poll, Waker},
+    time::Duration,
 };
 
-use crucible_core::{Millis, Model};
+use crucible_core::{BindingKind, Millis, Model, Target};
 use crucible_host::{
-    Applied, CommandRequest, DeliverRequest, DeliverResponse, HostError, Lane, LaneReport, Object,
+    Applied, CommandRequest, DeliverRequest, DeliverResponse, HostError, ItemOutcome, Lane,
+    LaneReport, Object, ReadAfter, Token,
 };
-use futures_util::future::join_all;
+use futures_util::future::{join_all, select};
 use serde::{Serialize, de::DeserializeOwned};
 use worker::{
-    Date, Env, Method, ObjectNamespace, Request, Response, State, console_error, js_sys,
+    Date, Delay, Env, Method, ObjectNamespace, Request, Response, State, console_error, js_sys,
     worker_sys::DurableObjectStorage,
 };
 
 use crate::{
-    Config, ModelFn, load_model,
+    Config, ModelFn,
+    config::MAX_READ_WAIT,
+    d1, load_model,
     models::install_panic_hook,
     protocol::{self, Pending, RecordRequest, call, error_response, json_response, status_of},
+    queues,
     sql::DoSql,
     tx::{set_alarm, transaction},
 };
@@ -40,6 +48,36 @@ pub struct Host {
     object: RefCell<Option<Rc<Object>>>,
     draining: Cell<bool>,
     again: Cell<bool>,
+    deliveries: Deliveries,
+}
+
+/// Wakes reads waiting (after a token) for this object to apply deliveries.
+#[derive(Default)]
+struct Deliveries {
+    applied: Cell<u64>,
+    waiting: RefCell<Vec<Waker>>,
+}
+
+impl Deliveries {
+    fn applied(&self) {
+        self.applied.set(self.applied.get().wrapping_add(1));
+        for waker in self.waiting.borrow_mut().drain(..) {
+            waker.wake();
+        }
+    }
+
+    /// Resolves once a delivery is applied after this call.
+    fn next(&self) -> impl Future<Output = ()> + '_ {
+        let seen = self.applied.get();
+        poll_fn(move |cx| {
+            if self.applied.get() == seen {
+                self.waiting.borrow_mut().push(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+    }
 }
 
 // `panic = "unwind"` builds (`worker-build --panic-unwind`) require the exported class to be
@@ -48,7 +86,8 @@ pub struct Host {
 // - `object` caches an `Object` (itself only a schema-ready flag), replaced under a short borrow,
 //   and invalidated by `tx` when work fails, which a caught panic does;
 // - `draining` is reset by `DrainLease`'s `Drop`, which runs while unwinding;
-// - `again` is a hint, reset at the start of every lap.
+// - `again` is a hint, reset at the start of every lap;
+// - `deliveries` only counts and wakes: a stale count or waker costs a spurious re-check.
 impl std::panic::UnwindSafe for Host {}
 impl std::panic::RefUnwindSafe for Host {}
 
@@ -134,6 +173,7 @@ impl Host {
             object: RefCell::new(None),
             draining: Cell::new(false),
             again: Cell::new(false),
+            deliveries: Deliveries::default(),
         }
     }
 
@@ -195,11 +235,26 @@ impl Host {
                     self.tx(move |db, object| object.receive(db, &message, now))
                         .map_err(Failure::into_host)
                 });
+                if response.outcomes.iter().any(|o| matches!(o, ItemOutcome::Delivered { .. })) {
+                    self.deliveries.applied();
+                }
                 ok(&response)
             }
-            (Method::Get, protocol::READ) => {
-                ok(&self.tx(|db, object| object.read(db).map(Applied::new))?)
-            }
+            (Method::Get, protocol::READ) => match query.get("after") {
+                None => ok(&self.tx(|db, object| object.read(db).map(Applied::new))?),
+                Some(token) => {
+                    let token =
+                        Token::decode(token).map_err(|e| Failure::BadRequest(e.to_string()))?;
+                    let wait = match query.get("wait") {
+                        Some(ms) => Duration::from_millis(
+                            ms.parse()
+                                .map_err(|_| Failure::BadRequest(format!("bad wait: {ms}")))?,
+                        ),
+                        None => self.config.read_wait,
+                    };
+                    ok(&self.read_after(Rc::new(token), wait.min(MAX_READ_WAIT)).await?)
+                }
+            },
             (Method::Get, protocol::EVENTS) => {
                 let number = |name: &str, default: u64| {
                     query.get(name).map_or(Ok(default), |v| {
@@ -217,6 +272,25 @@ impl Host {
                 object.pending(db).map(|pending| Applied::new(Pending { pending }))
             })?),
             (method, path) => Err(Failure::NotFound(format!("no route {method:?} {path}"))),
+        }
+    }
+
+    /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
+    /// Deliveries keep arriving meanwhile: Durable Objects interleave requests at awaits that are
+    /// not storage operations, and each applied delivery wakes the wait for a re-check.
+    async fn read_after(&self, token: Rc<Token>, wait: Duration) -> Result<ReadAfter, Failure> {
+        let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        loop {
+            let applied = self.deliveries.next();
+            let check = token.clone();
+            let caught_up =
+                self.tx(move |db, object| object.caught_up(db, &check).map(Applied::new))?;
+            let remaining = deadline.saturating_sub(now());
+            if caught_up || remaining == 0 {
+                let snapshot = self.tx(|db, object| object.read(db).map(Applied::new))?;
+                return Ok(ReadAfter { snapshot, caught_up });
+            }
+            select(pin!(applied), pin!(Delay::from(Duration::from_millis(remaining)))).await;
         }
     }
 
@@ -251,11 +325,35 @@ impl Host {
         }
     }
 
-    /// Deliver one lane to its target in one call; the target applies the items in order.
+    /// Deliver one lane: to an object in one call (it applies the items in order), or to a queue.
     async fn deliver(&self, namespace: &ObjectNamespace, from: &str, lane: &Lane) -> LaneReport {
         let faults = self.config.faults;
         if roll(faults.fail_delivery) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
+        }
+        let target = self.model().ok().and_then(|model| model.parse_target(&lane.target));
+        match target {
+            Some(Target::Object(_)) => {}
+            Some(Target::Binding { kind: BindingKind::Queue, name }) => {
+                let report =
+                    queues::send_lane(&self.env, &name, lane, self.config.call_timeout).await;
+                return if report.failure.is_none() && roll(faults.lose_ack) {
+                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
+                } else {
+                    report
+                };
+            }
+            Some(Target::Binding { kind: BindingKind::D1, name }) => {
+                let report = d1::apply_lane(&self.env, &name, lane, self.config.call_timeout).await;
+                return if report.failure.is_none() && roll(faults.lose_ack) {
+                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
+                } else {
+                    report
+                };
+            }
+            None => {
+                return LaneReport::failed(lane, format!("unknown target {}", lane.target), false);
+            }
         }
         let stub = match namespace.get_by_name(&lane.target) {
             Ok(stub) => stub,
