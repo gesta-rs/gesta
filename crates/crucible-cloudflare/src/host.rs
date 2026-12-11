@@ -1,11 +1,9 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    future::{Future, poll_fn},
     pin::pin,
     rc::Rc,
     sync::Arc,
-    task::{Poll, Waker},
     time::Duration,
 };
 
@@ -30,6 +28,7 @@ use crate::{
     queues,
     sql::DoSql,
     tx::{set_alarm, transaction},
+    waiters::Deliveries,
 };
 
 /// After a failed drain (storage error, not a delivery failure), try again this much later.
@@ -49,35 +48,6 @@ pub struct Host {
     draining: Cell<bool>,
     again: Cell<bool>,
     deliveries: Deliveries,
-}
-
-/// Wakes reads waiting (after a token) for this object to apply deliveries.
-#[derive(Default)]
-struct Deliveries {
-    applied: Cell<u64>,
-    waiting: RefCell<Vec<Waker>>,
-}
-
-impl Deliveries {
-    fn applied(&self) {
-        self.applied.set(self.applied.get().wrapping_add(1));
-        for waker in self.waiting.borrow_mut().drain(..) {
-            waker.wake();
-        }
-    }
-
-    /// Resolves once a delivery is applied after this call.
-    fn next(&self) -> impl Future<Output = ()> + '_ {
-        let seen = self.applied.get();
-        poll_fn(move |cx| {
-            if self.applied.get() == seen {
-                self.waiting.borrow_mut().push(cx.waker().clone());
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        })
-    }
 }
 
 // `panic = "unwind"` builds (`worker-build --panic-unwind`) require the exported class to be

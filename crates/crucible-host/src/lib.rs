@@ -36,7 +36,7 @@ pub use error::HostError;
 pub use object::{Applied, Limits, Object};
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
-pub use token::{Mark, Token, TokenError};
+pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
 pub use wire::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
     DrainPlan, DrainSummary, ItemOutcome, Lane, LaneFailure, LaneReport, Note, ReadAfter, Receipt,

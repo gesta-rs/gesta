@@ -378,8 +378,8 @@ Decisions and deviations:
   `D1Database::migrations` applies the new ones in order through the query API, each in one request with its
   `INSERT INTO d1_migrations`, which is wrangler's table, so `wrangler d1 migrations apply` agrees about what ran.
 - Consistency tokens: a receipt carries a `ct1.` token listing the view marks `(view, key, source, seq)` its commit
-  reached. `GET /view/V/k?after=TOKEN&wait=MS` answers 200 once the view has caught up, 202 with the current state if
-  not, and 400 for a malformed token; `Client` reads take the token too.
+  reached. `GET /view/V/k?after=TOKEN` waits up to `CRUCIBLE_READ_WAIT_MS` and answers 200 once the view has caught
+  up, 202 with the current state if not, and 400 for a malformed token; `Client` reads take the token too.
 - Receipt retention: `Limits.receipt_retention` (default 30 days, `CRUCIBLE_RECEIPT_RETENTION_MS`). A `prune` job in
   `crucible_jobs` deletes up to 5,000 expired receipts per drain and reschedules itself for when the oldest expires.
 - `dev`: `crucible_iac_cloudflare::run` adds a `dev` command to `crucible_iac::run`. It runs the stack program on a
@@ -423,7 +423,9 @@ Decisions and deviations:
 - Object schema v2 adds the receipt's token column. Objects at v1 upgrade in place on first touch; a newer schema is
   refused.
 - View reads report `Versioned.caught_up`. The read wait defaults to 5 s (`CRUCIBLE_READ_WAIT_MS`) and is capped at
-  30 s.
+  30 s; callers cannot choose it. A waiting read holds one waker, removed when the wait ends however it ends, and
+  tokens are refused over 16 KiB or 512 marks (a commit's security review found that timed-out waits left their
+  wakers behind until the next delivery, and that a forged token's size was bounded only by the URL).
 - **Retention is floored at the outbox's retry window + 1 h** (`Limits::retention()`), so a command its sender is
   still retrying always finds its receipt. Pruning runs in `complete_drain`, so it needs no alarm of its own. Memory
   time jumps only for objects with pending deliveries; housekeeping runs after `advance`.

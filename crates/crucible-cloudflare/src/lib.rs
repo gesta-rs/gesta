@@ -49,6 +49,7 @@ mod queues;
 mod router;
 mod sql;
 mod tx;
+mod waiters;
 
 pub use client::{Client, ClientError, Sent, Versioned};
 pub use config::{Config, Faults};

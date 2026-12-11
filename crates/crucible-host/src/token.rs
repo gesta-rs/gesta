@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 /// Prefix of encoded tokens (also their format version).
 const PREFIX: &str = "ct1.";
 
+/// The longest encoded token [`Token::decode`] accepts. Tokens travel in URLs, and Cloudflare
+/// refuses URLs over 16 KiB anyway; the cap holds for every other way in too.
+pub const MAX_TOKEN_LEN: usize = 16 * 1024;
+
+/// The most marks [`Token::decode`] accepts. A read checks the marks for its key each time the
+/// key applies a delivery, so a forged token must not make that check arbitrarily long.
+pub const MAX_MARKS: usize = 512;
+
 /// One view key a command reached: it must have applied `source` up to `seq`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Mark {
@@ -114,14 +122,23 @@ impl Token {
         format!("{PREFIX}{}", base64url::encode(&json))
     }
 
+    /// Read an encoded token; refuses one longer than [`MAX_TOKEN_LEN`] or with more than
+    /// [`MAX_MARKS`] marks (a commit reaching that many view keys, or a merge of that many, needs
+    /// several reads).
     pub fn decode(text: &str) -> Result<Self, TokenError> {
         if text.is_empty() {
             return Ok(Self::new());
+        }
+        if text.len() > MAX_TOKEN_LEN {
+            return Err(TokenError("too long"));
         }
         let body = text.strip_prefix(PREFIX).ok_or(TokenError("unknown format"))?;
         let json = base64url::decode(body).ok_or(TokenError("not base64url"))?;
         let rows: Vec<(String, String, String, u64)> =
             serde_json::from_slice(&json).map_err(|_| TokenError("not a list of marks"))?;
+        if rows.len() > MAX_MARKS {
+            return Err(TokenError("too many marks"));
+        }
         let mut token = Self::new();
         for (view, key, source, seq) in rows {
             let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
@@ -218,5 +235,24 @@ mod tests {
         assert!(Token::decode("ct2.xx").is_err());
         assert!(Token::decode("ct1.!!").is_err());
         assert!(Token::decode("ct1.e30").is_err(), "{{}} is not a list");
+    }
+
+    #[test]
+    fn oversized_tokens_are_refused() {
+        // The shortest marks there are: with them the mark cap binds before the length cap.
+        let token_of = |marks: usize| {
+            let mut token = Token::new();
+            for i in 0..marks {
+                let source = StreamId::new("A", i.to_string());
+                token.add(Mark { view: String::new(), key: String::new(), source, seq: 1 });
+            }
+            token.encode()
+        };
+        let most = token_of(MAX_MARKS);
+        assert!(most.len() <= MAX_TOKEN_LEN, "{} bytes", most.len());
+        assert_eq!(Token::decode(&most).unwrap().marks().count(), MAX_MARKS);
+        assert_eq!(Token::decode(&token_of(MAX_MARKS + 1)).unwrap_err().0, "too many marks");
+        let long = format!("{PREFIX}{}", "A".repeat(MAX_TOKEN_LEN));
+        assert_eq!(Token::decode(&long).unwrap_err().0, "too long");
     }
 }
