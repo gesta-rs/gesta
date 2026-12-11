@@ -1,0 +1,69 @@
+//! # crucible-iac
+//!
+//! Infrastructure as code for Crucible apps, after Alchemy's engine: a program declares
+//! resources, the engine plans the difference from what it last deployed, and providers make the
+//! cloud match.
+//!
+//! - [`Resource`] is a kind of infrastructure: its props, and the [`Resource::Attrs`] the cloud
+//!   reports back. A [`Provider`] creates, updates and deletes it.
+//! - A [`Stack`] holds the declared resources of one [`StageId`]. Props can reference other
+//!   resources' attributes through [`Handle::output`] ([`Input::Ref`]); those references are the
+//!   dependency graph.
+//! - An [`Engine`] opens a [`Session`] (locking the stage), which [plans](Session::plan) and
+//!   [applies](Session::apply), recording [`ResourceState`] rows in a [`StateStore`].
+//!
+//! ## How a run works
+//!
+//! Each declared resource gets a [`Decision`](Action) from its state row and a provider diff:
+//! create, update, replace or nothing. When a resource's props reference something changing in
+//! the same run, the diff sees that value as [`Input::Ref`] (known after apply), and the plan shows
+//! whatever the provider decides from that.
+//!
+//! The plan is a ceiling: the apply diffs again once every value is known, and may then do less
+//! than planned but never more. A step that would now need something more destructive (an update
+//! that turns out to be a replace) is refused with [`StepResult::ExceedsPlan`], nothing is deleted
+//! in that run, and the next plan shows the replace for approval.
+//!
+//! Creates, updates and replaces run concurrently in dependency order; deletes of resources no longer declared, and of
+//! the old copies a replace leaves, run after all of them have succeeded, each after whatever
+//! referenced it.
+//!
+//! ## Crashes
+//!
+//! Before every provider call the engine writes the resource's row in an `-ing` [`Status`]
+//! (`creating`, `updating`, `replacing`, `deleting`) together with the new copy's instance id.
+//! After a crash, the next run finds the row and resumes: same instance id, so the provider can
+//! find what was half made (see [`Cx::physical_name`]), and providers are idempotent, so repeating
+//! a call that already took effect is harmless.
+//!
+//! ## The command line
+//!
+//! An infra binary hands its program to [`run`], which provides `plan`, `deploy`, `destroy`,
+//! `outputs` and `unlock` with state under [`STATE_DIR`].
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
+
+mod apply;
+mod cli;
+mod engine;
+mod input;
+mod names;
+mod plan;
+mod resource;
+mod stack;
+mod state;
+
+pub use apply::{Report, StepReport, StepResult};
+pub use cli::{Cli, STATE_DIR, run};
+pub use engine::{DEFAULT_CONCURRENCY, Engine, Error, Session};
+pub use input::{Input, REF_KEY, Reference, Unresolved};
+pub use names::{InvalidName, MAX_NAME_LEN, StageId};
+pub use plan::{Action, Plan, Step, Summary};
+pub use resource::{Cx, Diff, Prior, Provider, ProviderError, Providers, Resource};
+pub use stack::{Handle, Stack};
+pub use state::{
+    Applied, Generation, LocalFileStore, Lock, MemoryStore, ResourceState, STATE_FORMAT,
+    StateStore, Status, StoreError,
+};

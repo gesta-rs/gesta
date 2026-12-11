@@ -8,6 +8,7 @@ members = [
     "crates/crucible-conformance",
     "crates/crucible-conformance/worker",
     "crates/crucible-cloudflare",
+    "crates/crucible-iac",
     "examples/bank/bank-domain",
     "examples/bank/bank-worker",
     "examples/bank/bank-e2e",
@@ -30,6 +31,7 @@ crucible-host = { path = "crates/crucible-host" }
 crucible-memory = { path = "crates/crucible-memory" }
 crucible-conformance = { path = "crates/crucible-conformance" }
 crucible-cloudflare = { path = "crates/crucible-cloudflare" }
+crucible-iac = { path = "crates/crucible-iac" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
 worker = "0.9.0"

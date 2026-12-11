@@ -255,6 +255,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-iac"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "pollster",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "crucible-memory"
 version = "0.0.0"
 dependencies = [
