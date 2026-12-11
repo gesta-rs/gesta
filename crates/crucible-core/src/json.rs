@@ -2,6 +2,8 @@ use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
+use crate::{CommandIdError, Context};
+
 /// JSON is the boundary between typed domain code and hosts.
 pub type Json = serde_json::Value;
 
@@ -70,8 +72,50 @@ fn digest(parts: &[&[u8]]) -> String {
 }
 
 /// Fingerprint of a command, used to tell a resend (same id, same command) from a reused id.
-pub fn fingerprint(aggregate: &str, command: &str, payload: &Json) -> String {
-    digest(&[aggregate.as_bytes(), command.as_bytes(), canonical_json(payload).as_bytes()])
+///
+/// It covers everything `decide` sees except the clock and the version: the context too, so a
+/// command id reused by a different actor is refused instead of handing over the first actor's
+/// receipt.
+pub fn fingerprint(aggregate: &str, command: &str, payload: &Json, context: &Context) -> String {
+    let context: serde_json::Map<String, Json> = context.clone().into_iter().collect();
+    digest(&[
+        aggregate.as_bytes(),
+        command.as_bytes(),
+        canonical_json(payload).as_bytes(),
+        canonical_json(&Json::Object(context)).as_bytes(),
+    ])
+}
+
+/// Command ids starting with this are derived by the framework (policy effects) and refused from
+/// callers, so a caller can never claim one first and suppress the effect.
+pub const RESERVED_ID_PREFIX: &str = "~";
+
+/// The longest command id a caller may send, in bytes.
+pub const MAX_COMMAND_ID_LEN: usize = 128;
+
+/// Checks a command id supplied by a caller (an API client, an import, a test).
+///
+/// Ids must be 1..=128 bytes of printable ASCII without spaces (UUIDs, ULIDs and the like), and
+/// must not start with [`RESERVED_ID_PREFIX`].
+pub fn check_command_id(id: &str) -> Result<(), CommandIdError> {
+    if id.is_empty() {
+        return Err(CommandIdError::Empty);
+    }
+    if id.len() > MAX_COMMAND_ID_LEN {
+        return Err(CommandIdError::TooLong(id.len()));
+    }
+    if !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CommandIdError::BadCharacter);
+    }
+    if id.starts_with(RESERVED_ID_PREFIX) {
+        return Err(CommandIdError::Reserved);
+    }
+    Ok(())
+}
+
+/// A command id in the reserved namespace, derived from `parts`.
+pub(crate) fn reserved_id(parts: &[&str]) -> String {
+    format!("{RESERVED_ID_PREFIX}{}", derive_id(parts))
 }
 
 /// A deterministic 32-hex-character id derived from `parts`.
@@ -99,12 +143,16 @@ mod tests {
 
     #[test]
     fn fingerprints_ignore_key_order_but_not_values() {
-        let a = fingerprint("Account", "Deposit", &json!({"amount": 5, "memo": "x"}));
-        let b = fingerprint("Account", "Deposit", &json!({"memo": "x", "amount": 5}));
-        let c = fingerprint("Account", "Deposit", &json!({"memo": "x", "amount": 6}));
+        let none = Context::new();
+        let a = fingerprint("Account", "Deposit", &json!({"amount": 5, "memo": "x"}), &none);
+        let b = fingerprint("Account", "Deposit", &json!({"memo": "x", "amount": 5}), &none);
+        let c = fingerprint("Account", "Deposit", &json!({"memo": "x", "amount": 6}), &none);
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 64);
+        let ann = Context::from([("actor".to_string(), json!("ann"))]);
+        let d = fingerprint("Account", "Deposit", &json!({"amount": 5, "memo": "x"}), &ann);
+        assert_ne!(a, d);
     }
 
     #[test]

@@ -8,6 +8,9 @@ use crate::{Json, KitError, StreamId, json::derive_id};
 pub type Millis = u64;
 
 /// Request context captured at the edge (e.g. the authenticated actor) and passed to `decide`.
+///
+/// It is part of a command's idempotency fingerprint, so it must be the same on every resend of
+/// one command: per-attempt data such as trace ids belongs in `SendMeta::correlation_id`.
 pub type Context = BTreeMap<String, Json>;
 
 /// Something that happened. Stored forever, so its serialised form is a compatibility contract.

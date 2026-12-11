@@ -1,4 +1,4 @@
-use crucible_core::KitError;
+use crucible_core::{CommandIdError, KitError};
 
 use crate::SqlError;
 
@@ -17,6 +17,8 @@ pub enum HostError {
     SchemaTooNew { found: u32, supported: u32 },
     #[error("version conflict: expected version {expected}")]
     Conflict { expected: u64 },
+    #[error("invalid command id: {0}")]
+    InvalidCommandId(#[from] CommandIdError),
     #[error("command id {command_id} was already used for a different command")]
     CommandIdReused { command_id: String },
     #[error("{what} is {bytes} bytes, over the {limit}-byte limit")]

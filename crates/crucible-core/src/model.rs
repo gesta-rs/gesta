@@ -13,7 +13,7 @@ use crate::{
     Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DefinitionError,
     Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError,
     Message, ObjectKind, Outgoing, Policy, PolicyOf, RecordInput, SendMeta, StoredEvent, StreamId,
-    View, ViewOf, WIRE_REV, json::derive_id,
+    View, ViewOf, WIRE_REV, json::reserved_id,
 };
 
 const DEFAULT_BINDING: &str = "DOMAIN";
@@ -454,7 +454,7 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
             }
             // Same event redelivered => same command id => the target aggregate dedupes it.
             let command_id =
-                derive_id(&["policy", P::NAME, key, &source_name, &seq, &index.to_string()]);
+                reserved_id(&["policy", P::NAME, key, &source_name, &seq, &index.to_string()]);
             outgoing.push(Outgoing {
                 target: Address::aggregate(send.aggregate, send.id),
                 message: Message::Command {
@@ -1045,6 +1045,21 @@ mod tests {
         let Message::Command { meta, .. } = &first[0].message else { panic!("expected command") };
         assert_eq!(meta.correlation_id, "corr");
         assert_eq!(first[0].target, Address::aggregate("Counter", "echo"));
+        // Policy ids live in a namespace callers cannot use, so a caller cannot pre-empt one.
+        assert!(meta.command_id.starts_with(crate::RESERVED_ID_PREFIX), "{}", meta.command_id);
+        assert_eq!(crate::check_command_id(&meta.command_id), Err(crate::CommandIdError::Reserved));
+    }
+
+    #[test]
+    fn caller_command_ids_are_checked() {
+        use crate::{CommandIdError, check_command_id};
+        assert_eq!(check_command_id("4f1c-9a"), Ok(()));
+        assert_eq!(check_command_id(""), Err(CommandIdError::Empty));
+        assert_eq!(check_command_id("~mine"), Err(CommandIdError::Reserved));
+        assert_eq!(check_command_id("a b"), Err(CommandIdError::BadCharacter));
+        assert_eq!(check_command_id("é"), Err(CommandIdError::BadCharacter));
+        assert_eq!(check_command_id(&"x".repeat(128)), Ok(()));
+        assert_eq!(check_command_id(&"x".repeat(129)), Err(CommandIdError::TooLong(129)));
     }
 
     #[test]

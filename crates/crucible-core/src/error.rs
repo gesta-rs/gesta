@@ -2,6 +2,19 @@ use std::fmt;
 
 use crate::ObjectKind;
 
+/// Why a caller's command id was refused (see [`crate::check_command_id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CommandIdError {
+    #[error("command id is empty")]
+    Empty,
+    #[error("command id is {0} bytes, over the 128-byte limit")]
+    TooLong(usize),
+    #[error("command id must be printable ASCII without spaces")]
+    BadCharacter,
+    #[error("command ids starting with `~` are reserved for ids the framework derives")]
+    Reserved,
+}
+
 /// A failure inside a kit. Not a domain rejection: rejections are values returned by `decide`.
 ///
 /// A `KitError` means the stored data or the request doesn't fit the model (a bug, a bad request

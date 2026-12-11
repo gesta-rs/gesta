@@ -2,7 +2,8 @@ use std::{cell::Cell, sync::Arc};
 
 use crucible_core::{
     Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, Message, Millis,
-    Model, ObjectKind, Outgoing, RecordInput, SendMeta, StoredEvent, StreamId, fingerprint,
+    Model, ObjectKind, Outgoing, RecordInput, SendMeta, StoredEvent, StreamId, check_command_id,
+    fingerprint,
 };
 
 use crate::{
@@ -127,13 +128,15 @@ impl Object {
     // Commands
     // -----------------------------------------------------------------------------------------
 
-    /// Handle a command sent to this aggregate.
+    /// Handle a command sent to this aggregate by a caller (not by a policy: those arrive through
+    /// [`Object::receive`] with ids in the reserved namespace, which callers may not use).
     pub fn handle(
         &self,
         conn: &dyn SqlConn,
         request: &CommandRequest,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
+        check_command_id(&request.meta.command_id)?;
         self.guard(|| {
             self.handle_parts(conn, &request.command, &request.payload, &request.meta, now)
         })
@@ -147,10 +150,12 @@ impl Object {
         meta: &SendMeta,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
+        check_command_id(&meta.command_id)?;
         self.guard(|| {
             let kit = self.aggregate_kit()?;
             self.prepare(conn)?;
-            let print = fingerprint(kit.name(), RECORD_COMMAND, &Json::Array(events.to_vec()));
+            let batch = Json::Array(events.to_vec());
+            let print = fingerprint(kit.name(), RECORD_COMMAND, &batch, &meta.context);
             if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
                 return Ok(Applied::new(response));
             }
@@ -177,7 +182,7 @@ impl Object {
     ) -> Result<Applied<CommandResponse>, HostError> {
         let kit = self.aggregate_kit()?;
         self.prepare(conn)?;
-        let print = fingerprint(kit.name(), command, payload);
+        let print = fingerprint(kit.name(), command, payload, &meta.context);
         if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
             return Ok(Applied::new(response));
         }

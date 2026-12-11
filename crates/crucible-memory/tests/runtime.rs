@@ -261,6 +261,57 @@ fn counter(id: &str) -> Address {
     Address::aggregate("Counter", id)
 }
 
+fn as_actor(mut request: CommandRequest, actor: &str) -> CommandRequest {
+    request.meta.context.insert("actor".into(), json!(actor));
+    request
+}
+
+// ---------------------------------------------------------------------------------------------
+// Idempotency keys belong to whoever sent them.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn callers_cannot_use_reserved_or_malformed_command_ids() {
+    let memory = Memory::new(v1());
+    for id in ["~forged", "", "has space"] {
+        let error = memory.send(&counter("c"), &add(id, 1)).unwrap_err();
+        assert!(matches!(error, HostError::InvalidCommandId(_)), "{id:?}: {error:?}");
+        let error = memory
+            .record(
+                &StreamId::new("Counter", "c"),
+                &[json!({"type": "Added", "n": 1})],
+                &add(id, 1).meta,
+            )
+            .unwrap_err();
+        assert!(matches!(error, HostError::InvalidCommandId(_)), "{id:?}: {error:?}");
+    }
+    assert!(memory.events(&StreamId::new("Counter", "c")).unwrap().is_empty());
+}
+
+#[test]
+fn a_command_id_reused_by_another_actor_is_refused() {
+    let memory = Memory::new(v1());
+    let ann = as_actor(add("k-1", 1), "ann");
+    let CommandResponse::Accepted { receipt } = memory.send(&counter("c"), &ann).unwrap() else {
+        panic!("ann's command should be accepted");
+    };
+    assert!(!receipt.duplicate);
+
+    // Same id, same payload, different actor: not a resend, and must not reveal ann's receipt.
+    let bob = as_actor(add("k-1", 1), "bob");
+    assert_eq!(
+        memory.send(&counter("c"), &bob).unwrap(),
+        CommandResponse::CommandIdReused { command_id: "k-1".into() }
+    );
+
+    // Ann's own resend still gets her receipt.
+    let CommandResponse::Accepted { receipt } = memory.send(&counter("c"), &ann).unwrap() else {
+        panic!("ann's resend should be accepted");
+    };
+    assert!(receipt.duplicate);
+    assert_eq!(memory.events(&StreamId::new("Counter", "c")).unwrap().len(), 1);
+}
+
 // ---------------------------------------------------------------------------------------------
 
 #[test]

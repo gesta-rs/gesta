@@ -32,8 +32,11 @@ pub use domain::{
     Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, Millis, Policy,
     PolicyOf, View, ViewOf,
 };
-pub use error::{DefinitionError, KitError};
-pub use json::{Json, canonical_json, derive_id, fingerprint};
+pub use error::{CommandIdError, DefinitionError, KitError};
+pub use json::{
+    Json, MAX_COMMAND_ID_LEN, RESERVED_ID_PREFIX, canonical_json, check_command_id, derive_id,
+    fingerprint,
+};
 pub use kit::{
     AggregateKit, Commit, ConsumerKit, EventMeta, HandleInput, Handled, Message, Outgoing,
     RecordInput, SendMeta, StoredEvent,
