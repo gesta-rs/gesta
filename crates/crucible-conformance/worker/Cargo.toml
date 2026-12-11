@@ -1,0 +1,16 @@
+[package]
+name = "crucible-conformance-worker"
+description = "The conformance fixture model as a Worker, for running the suite over HTTP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crucible-cloudflare = { workspace = true }
+crucible-conformance = { workspace = true }
+worker = { workspace = true }

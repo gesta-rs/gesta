@@ -2,8 +2,8 @@
 //! and a policy that pays a welcome bonus when an account opens.
 
 use crucible_core::{
-    Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Model, Policy, PolicyOf, View,
-    ViewOf,
+    Aggregate, Command, Cx, DefinitionError, Effects, Envelope, Event, Handles, Model, Policy,
+    PolicyOf, View, ViewOf,
 };
 use serde::{Deserialize, Serialize};
 
@@ -232,14 +232,18 @@ impl PolicyOf<Account> for WelcomeBonus {
 // Model
 // ---------------------------------------------------------------------------------------------
 
-/// The bank's model. Panics only if the definition above is invalid, which the tests catch.
-pub fn model() -> Model {
-    match Model::builder("Bank")
+/// The bank's model definition, with every definition error. Hosts load this.
+pub fn definition() -> Result<Model, Vec<DefinitionError>> {
+    Model::builder("Bank")
         .aggregate::<Account>(|a| a.handles::<Open>().handles::<Deposit>().handles::<Withdraw>())
         .view::<AccountSummary>(|v| v.of::<Account>())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
         .build()
-    {
+}
+
+/// The bank's model, for stories. Panics only if [`definition`] is invalid, which the tests catch.
+pub fn model() -> Model {
+    match definition() {
         Ok(model) => model,
         Err(errors) => {
             let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();

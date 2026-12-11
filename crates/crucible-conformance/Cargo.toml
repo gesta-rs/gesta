@@ -17,3 +17,4 @@ serde_json = { workspace = true }
 [dev-dependencies]
 crucible-memory = { workspace = true }
 pollster = { workspace = true }
+ureq = { workspace = true }

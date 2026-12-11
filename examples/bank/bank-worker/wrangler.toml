@@ -1,0 +1,27 @@
+# The bank Worker, for local development (M4 deploys with crucible's own IaC instead).
+#   npx wrangler@4 dev --port 8788
+#   BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+# Chaos: add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3`.
+name = "bank"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+# panic=unwind (nightly + rust-src): a panic in decide becomes a rollback and a 500, not a trapped
+# instance. See crates/crucible-cloudflare's docs.
+command = "worker-build --release --panic-unwind"
+
+[[durable_objects.bindings]]
+name = "DOMAIN"
+class_name = "BankDomain"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BankDomain"]
+
+[vars]
+CRUCIBLE_ADMIN = "1"
+CRUCIBLE_CALL_TIMEOUT_MS = "5000"
+CRUCIBLE_MAX_ATTEMPTS = "50"
+CRUCIBLE_BASE_BACKOFF_MS = "20"
+CRUCIBLE_MAX_BACKOFF_MS = "500"

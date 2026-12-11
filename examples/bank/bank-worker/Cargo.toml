@@ -1,0 +1,16 @@
+[package]
+name = "bank-worker"
+description = "The bank example on Cloudflare: its Durable Object class and an HTTP front."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bank-domain = { workspace = true }
+crucible-cloudflare = { workspace = true }
+worker = { workspace = true }

@@ -1,0 +1,27 @@
+# Local-only Worker for the conformance suite over HTTP (admin routes on: never deploy publicly).
+#   worker-build --release && npx wrangler@4 dev --port 8787
+#   CRUCIBLE_URL=http://127.0.0.1:8787 cargo test -p crucible-conformance --test http -- --ignored
+# Chaos: add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `wrangler dev`.
+name = "crucible-conformance"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+# panic=unwind (nightly + rust-src): a panic in decide becomes a rollback and a 500, not a trapped
+# instance. See crates/crucible-cloudflare's docs.
+command = "worker-build --release --panic-unwind"
+
+[[durable_objects.bindings]]
+name = "DOMAIN"
+class_name = "ConformanceDomain"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConformanceDomain"]
+
+[vars]
+# Fail fast in tests: a hung object costs 5 s, and retries are quick and plentiful.
+CRUCIBLE_CALL_TIMEOUT_MS = "5000"
+CRUCIBLE_MAX_ATTEMPTS = "50"
+CRUCIBLE_BASE_BACKOFF_MS = "20"
+CRUCIBLE_MAX_BACKOFF_MS = "500"

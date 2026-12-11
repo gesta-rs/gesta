@@ -4,8 +4,8 @@
 //! (and each run against a persistent deployment) gets its own fan-in key.
 
 use crucible_core::{
-    Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, Policy, PolicyOf, View,
-    ViewOf,
+    Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, Policy,
+    PolicyOf, View, ViewOf,
 };
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,16 @@ impl Command for Credit {
     type Rejection = LedgerRejection;
 }
 
+/// A bug on purpose: `decide` panics. Platforms must roll back, answer (not hang), and carry on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Panic;
+
+impl Command for Panic {
+    const NAME: &'static str = "Panic";
+    type Reply = ();
+    type Rejection = LedgerRejection;
+}
+
 impl Command for Debit {
     const NAME: &'static str = "Debit";
     type Reply = Balance;
@@ -102,6 +112,15 @@ impl Handles<Credit> for Ledger {
     fn reply(state: &Balance, _: &[LedgerEvent]) -> Balance {
         state.clone()
     }
+}
+
+impl Handles<Panic> for Ledger {
+    #[allow(clippy::panic)]
+    fn decide(_: &Balance, _: &Panic, _: &Cx<'_>) -> Result<Vec<LedgerEvent>, LedgerRejection> {
+        panic!("Panic: a deliberate bug in decide")
+    }
+
+    fn reply(_: &Balance, _: &[LedgerEvent]) {}
 }
 
 impl Handles<Debit> for Ledger {
@@ -218,9 +237,22 @@ impl PolicyOf<Ledger> for Mirror {
     }
 }
 
+/// Every object that may hold an outbox after commands to ledger `id`: the ledger, its mirror,
+/// and the Mirror policy keys of both. Platforms that cannot list their objects (Durable Objects
+/// cannot) ask these for dead letters.
+pub fn senders(id: &str) -> Vec<Address> {
+    let mirror = mirror_of(id);
+    vec![
+        Address::aggregate(Ledger::NAME, id),
+        Address::policy(Mirror::NAME, id),
+        Address::aggregate(Ledger::NAME, &mirror),
+        Address::policy(Mirror::NAME, &mirror),
+    ]
+}
+
 pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {
     Model::builder(MODEL)
-        .aggregate::<Ledger>(|a| a.handles::<Credit>().handles::<Debit>())
+        .aggregate::<Ledger>(|a| a.handles::<Credit>().handles::<Debit>().handles::<Panic>())
         .view::<Totals>(|v| v.of::<Ledger>())
         .view::<Activity>(|v| v.of::<Ledger>())
         .policy::<Mirror>(|p| p.of::<Ledger>().sends::<Ledger, Credit>())

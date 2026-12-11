@@ -1,0 +1,233 @@
+use std::{fmt, sync::Arc, time::Duration};
+
+use crucible_core::{
+    Address, Aggregate, Command, CommandIdError, Handles, Json, Model, ObjectKind, SendMeta,
+    StoredEvent, StreamId, View, check_command_id,
+};
+use crucible_host::{CommandRequest, CommandResponse, DeadLetter, Receipt, Snapshot};
+use serde::de::DeserializeOwned;
+use worker::{Env, Method, ObjectNamespace, Stub};
+
+use crate::{
+    CallError, Config, ModelFn, load_model,
+    models::install_panic_hook,
+    protocol::{self, Pending, RecordRequest, call},
+};
+
+/// Reaches a model's objects from a Worker (the front, or any other Worker with the binding).
+///
+/// Every call is raced against a timeout, so a hung object (see the panic notes in the crate docs)
+/// costs the caller a 503, never a hung request.
+pub struct Client {
+    model: Arc<Model>,
+    namespace: ObjectNamespace,
+    timeout: Duration,
+}
+
+/// Why a [`Client`] call failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    #[error("{0}")]
+    Model(String),
+    #[error("binding {0}")]
+    Binding(String),
+    #[error("{0} is not part of this model")]
+    UnknownObject(String),
+    #[error(transparent)]
+    InvalidCommandId(#[from] CommandIdError),
+    #[error(transparent)]
+    Call(#[from] CallError),
+    #[error("cannot encode {0}")]
+    Encode(String),
+    #[error("cannot decode {0}")]
+    Decode(String),
+}
+
+impl ClientError {
+    /// The status the front answers with.
+    pub fn status(&self) -> u16 {
+        match self {
+            ClientError::UnknownObject(_) => 404,
+            ClientError::InvalidCommandId(_) => 400,
+            ClientError::Call(error) => error.status(),
+            ClientError::Model(_)
+            | ClientError::Binding(_)
+            | ClientError::Encode(_)
+            | ClientError::Decode(_) => 500,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        matches!(self, ClientError::Call(error) if error.retryable())
+    }
+}
+
+/// A typed command outcome.
+pub enum Sent<C: Command> {
+    Accepted {
+        reply: C::Reply,
+        receipt: Receipt,
+    },
+    Rejected(C::Rejection),
+    /// The command id was already used for a different command (or by a different actor).
+    CommandIdReused,
+}
+
+impl<C: Command> fmt::Debug for Sent<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Sent::Accepted { reply, receipt } => {
+                f.debug_struct("Accepted").field("reply", reply).field("receipt", receipt).finish()
+            }
+            Sent::Rejected(rejection) => f.debug_tuple("Rejected").field(rejection).finish(),
+            Sent::CommandIdReused => f.write_str("CommandIdReused"),
+        }
+    }
+}
+
+/// A typed read: state plus the version it reflects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Versioned<T> {
+    pub version: u64,
+    pub state: T,
+}
+
+fn decode<T: DeserializeOwned>(what: &str, value: Json) -> Result<T, ClientError> {
+    serde_json::from_value(value).map_err(|e| ClientError::Decode(format!("{what}: {e}")))
+}
+
+impl Client {
+    /// A client for `model`'s objects, through the namespace binding its manifest names.
+    pub fn new(env: &Env, model: ModelFn) -> Result<Self, ClientError> {
+        install_panic_hook();
+        let model = load_model(model).map_err(ClientError::Model)?;
+        let namespace = env
+            .durable_object(model.binding())
+            .map_err(|e| ClientError::Binding(format!("{}: {e}", model.binding())))?;
+        let timeout = Config::from_env(env).call_timeout;
+        Ok(Self { model, namespace, timeout })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn model(&self) -> &Arc<Model> {
+        &self.model
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Typed
+
+    /// Send `command` to aggregate `A`'s instance `id`.
+    pub async fn send<A, C>(
+        &self,
+        id: &str,
+        command: &C,
+        meta: SendMeta,
+    ) -> Result<Sent<C>, ClientError>
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        let payload = serde_json::to_value(command)
+            .map_err(|e| ClientError::Encode(format!("{}: {e}", C::NAME)))?;
+        let request = CommandRequest { command: C::NAME.to_string(), payload, meta };
+        Ok(match self.command(&Address::aggregate(A::NAME, id), &request).await? {
+            CommandResponse::Accepted { receipt } => {
+                let reply = decode(C::NAME, receipt.reply.clone())?;
+                Sent::Accepted { reply, receipt }
+            }
+            CommandResponse::Rejected { rejection } => Sent::Rejected(decode(C::NAME, rejection)?),
+            CommandResponse::CommandIdReused { .. } => Sent::CommandIdReused,
+        })
+    }
+
+    /// View `V`'s state at `key`.
+    pub async fn view<V: View>(&self, key: &str) -> Result<Versioned<V::State>, ClientError> {
+        let snapshot = self.read(&Address::view(V::NAME, key)).await?;
+        Ok(Versioned { version: snapshot.version, state: decode(V::NAME, snapshot.state)? })
+    }
+
+    /// Aggregate `A`'s state for instance `id`.
+    pub async fn state<A: Aggregate>(&self, id: &str) -> Result<Versioned<A::State>, ClientError> {
+        let snapshot = self.read(&Address::aggregate(A::NAME, id)).await?;
+        Ok(Versioned { version: snapshot.version, state: decode(A::NAME, snapshot.state)? })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Untyped
+
+    pub async fn command(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+    ) -> Result<CommandResponse, ClientError> {
+        check_command_id(&request.meta.command_id)?;
+        let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
+        Ok(call(&stub, Method::Post, protocol::COMMAND, Some(request), self.timeout).await?)
+    }
+
+    /// Append already-decided events to a stream (imports). Idempotent by `meta.command_id`.
+    pub async fn record(
+        &self,
+        stream: &StreamId,
+        events: Vec<Json>,
+        meta: SendMeta,
+    ) -> Result<CommandResponse, ClientError> {
+        check_command_id(&meta.command_id)?;
+        let stub = self.stub(&Address::aggregate(&stream.aggregate, &stream.id), None)?;
+        let request = RecordRequest { events, meta };
+        Ok(call(&stub, Method::Post, protocol::RECORD, Some(&request), self.timeout).await?)
+    }
+
+    pub async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {
+        self.get(target, protocol::READ).await
+    }
+
+    pub async fn events(
+        &self,
+        stream: &StreamId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, ClientError> {
+        let target = Address::aggregate(&stream.aggregate, &stream.id);
+        self.get(&target, &format!("{}?after={after}&limit={limit}", protocol::EVENTS)).await
+    }
+
+    /// Messages `target` gave up delivering, oldest first.
+    pub async fn dead_letters(&self, target: &Address) -> Result<Vec<DeadLetter>, ClientError> {
+        self.get(target, protocol::DEAD).await
+    }
+
+    /// Messages waiting in `target`'s outbox.
+    pub async fn pending(&self, target: &Address) -> Result<u64, ClientError> {
+        Ok(self.get::<Pending>(target, protocol::PENDING).await?.pending)
+    }
+
+    async fn get<R: DeserializeOwned>(
+        &self,
+        target: &Address,
+        path: &str,
+    ) -> Result<R, ClientError> {
+        let stub = self.stub(target, None)?;
+        Ok(call::<(), R>(&stub, Method::Get, path, None, self.timeout).await?)
+    }
+
+    /// The stub for `target`, refusing addresses the model doesn't define (so junk never
+    /// instantiates an object).
+    fn stub(&self, target: &Address, kind: Option<ObjectKind>) -> Result<Stub, ClientError> {
+        let defined = match target.kind {
+            ObjectKind::Aggregate => self.model.aggregate(&target.name).is_some(),
+            ObjectKind::View | ObjectKind::Policy => {
+                self.model.consumer(target.kind, &target.name).is_some()
+            }
+        };
+        let name = self.model.object_name(target);
+        if !defined || target.key.is_empty() || kind.is_some_and(|kind| kind != target.kind) {
+            return Err(ClientError::UnknownObject(name));
+        }
+        self.namespace.get_by_name(&name).map_err(|e| ClientError::Binding(e.to_string()))
+    }
+}

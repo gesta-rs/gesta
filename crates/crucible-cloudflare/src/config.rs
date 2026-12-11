@@ -1,0 +1,106 @@
+use std::{str::FromStr, time::Duration};
+
+use crucible_host::Limits;
+use worker::Env;
+
+/// Runtime settings, read from the Worker's vars. Every var is optional.
+///
+/// | var | default | |
+/// |---|---|---|
+/// | `CRUCIBLE_CALL_TIMEOUT_MS` | 10000 | per call to an object (front → object, object → object) |
+/// | `CRUCIBLE_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
+/// | `CRUCIBLE_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |
+/// | `CRUCIBLE_BASE_BACKOFF_MS` / `CRUCIBLE_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
+/// | `CRUCIBLE_LANES` / `CRUCIBLE_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
+/// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Config {
+    pub limits: Limits,
+    pub call_timeout: Duration,
+    pub drain_budget: Duration,
+    pub faults: Faults,
+}
+
+/// Injected transport faults, for chaos tests. Both are probabilities in `0.0..=1.0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Faults {
+    pub fail_delivery: f64,
+    pub lose_ack: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            call_timeout: Duration::from_secs(10),
+            drain_budget: Duration::from_secs(10),
+            faults: Faults::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn from_env(env: &Env) -> Self {
+        let read = |name: &str| env.var(name).ok().map(|value| value.to_string());
+        Self::from_vars(read)
+    }
+
+    /// Like [`Config::from_env`], reading vars through `read` (for tests).
+    pub fn from_vars(read: impl Fn(&str) -> Option<String>) -> Self {
+        fn parse<T: FromStr>(read: &impl Fn(&str) -> Option<String>, name: &str) -> Option<T> {
+            read(name).and_then(|value| value.trim().parse().ok())
+        }
+        let defaults = Self::default();
+        let limits = Limits {
+            lanes: parse(&read, "CRUCIBLE_LANES").unwrap_or(defaults.limits.lanes),
+            rows_per_lane: parse(&read, "CRUCIBLE_ROWS_PER_LANE")
+                .unwrap_or(defaults.limits.rows_per_lane),
+            max_attempts: parse(&read, "CRUCIBLE_MAX_ATTEMPTS")
+                .unwrap_or(defaults.limits.max_attempts),
+            base_backoff: parse(&read, "CRUCIBLE_BASE_BACKOFF_MS")
+                .unwrap_or(defaults.limits.base_backoff),
+            max_backoff: parse(&read, "CRUCIBLE_MAX_BACKOFF_MS")
+                .unwrap_or(defaults.limits.max_backoff),
+            ..defaults.limits
+        };
+        let millis = |name: &str, default: Duration| {
+            parse::<u64>(&read, name).map_or(default, Duration::from_millis)
+        };
+        let probability = |name: &str| {
+            parse::<f64>(&read, name).filter(|p| (0.0..=1.0).contains(p)).unwrap_or(0.0)
+        };
+        Self {
+            limits,
+            call_timeout: millis("CRUCIBLE_CALL_TIMEOUT_MS", defaults.call_timeout),
+            drain_budget: millis("CRUCIBLE_DRAIN_BUDGET_MS", defaults.drain_budget),
+            faults: Faults {
+                fail_delivery: probability("CRUCIBLE_FAULT_DELIVER"),
+                lose_ack: probability("CRUCIBLE_FAULT_ACK"),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn vars_override_defaults_and_bad_values_are_ignored() {
+        let vars: HashMap<&str, &str> = HashMap::from([
+            ("CRUCIBLE_MAX_ATTEMPTS", "50"),
+            ("CRUCIBLE_CALL_TIMEOUT_MS", " 2500 "),
+            ("CRUCIBLE_FAULT_DELIVER", "0.3"),
+            ("CRUCIBLE_FAULT_ACK", "1.5"),
+            ("CRUCIBLE_LANES", "many"),
+        ]);
+        let config = Config::from_vars(|name| vars.get(name).map(|v| v.to_string()));
+        assert_eq!(config.limits.max_attempts, 50);
+        assert_eq!(config.limits.lanes, 6);
+        assert_eq!(config.call_timeout, Duration::from_millis(2500));
+        assert_eq!(config.faults, Faults { fail_delivery: 0.3, lose_ack: 0.0 });
+        assert_eq!(Config::from_vars(|_| None), Config::default());
+    }
+}
