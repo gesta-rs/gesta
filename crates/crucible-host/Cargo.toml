@@ -1,0 +1,15 @@
+[package]
+name = "crucible-host"
+description = "Crucible's object protocol: commit, receipts, outbox, delivery and drain over a sync SQL connection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sync and platform-neutral: implemented by rusqlite (crucible-memory) and DO SQLite (crucible-cloudflare).
+[dependencies]
+crucible-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,443 @@
+//! Given / when / then specifications over [`Memory`].
+//!
+//! Panicking is this module's assertion mechanism (like `assert!`), so the crate's panic lints are
+//! relaxed here.
+#![allow(clippy::panic, clippy::expect_used)]
+
+use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
+
+use crucible_core::{
+    Address, Aggregate, Command, Context, Handles, Json, Millis, Model, SendMeta, StreamId, View,
+};
+use crucible_host::{CommandRequest, CommandResponse, Limits};
+use serde::Serialize;
+
+use crate::{Faults, JournalEntry, Memory, Origin};
+
+fn json<T: Serialize + Debug>(value: &T) -> Json {
+    serde_json::to_value(value).unwrap_or_else(|e| panic!("story: cannot encode {value:?}: {e}"))
+}
+
+fn meta(command_id: &str) -> SendMeta {
+    SendMeta {
+        command_id: command_id.to_string(),
+        correlation_id: command_id.to_string(),
+        context: Context::new(),
+    }
+}
+
+fn describe(events: &[Json]) -> String {
+    let parts: Vec<String> = events.iter().map(Json::to_string).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// The given phase of a story: build up history, then `when`.
+///
+/// ```ignore
+/// Story::new(bank_domain::model())
+///     .given::<Account>("a-1", [Event::Opened { owner: "ann".into() }])
+///     .when::<Account, Withdraw>("a-1", Withdraw { amount: 500 })
+///     .then_rejected(Rejection::InsufficientFunds { balance: 0, requested: 500 });
+/// ```
+pub struct Story {
+    memory: Memory,
+    seeded: u64,
+    sent: u64,
+}
+
+impl Story {
+    pub fn new(model: Model) -> Self {
+        Self::on(Memory::new(model))
+    }
+
+    /// Run on a prepared platform (custom limits, faults or clock).
+    pub fn on(memory: Memory) -> Self {
+        Self { memory, seeded: 0, sent: 0 }
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    pub fn at(self, now: Millis) -> Self {
+        self.memory.set_now(now);
+        self
+    }
+
+    pub fn with_faults(self, faults: Faults) -> Self {
+        self.memory.set_faults(faults);
+        self
+    }
+
+    pub fn with_limits(self, limits: Limits) -> Self {
+        self.memory.set_limits(limits).unwrap_or_else(|e| panic!("story: limits: {e}"));
+        self
+    }
+
+    /// History: append these events to `A/id` as if they had happened. Views see them; policies
+    /// do not react (history never re-triggers side effects).
+    pub fn given<A: Aggregate>(
+        mut self,
+        id: &str,
+        events: impl IntoIterator<Item = A::Event>,
+    ) -> Self {
+        self.seeded += 1;
+        let events: Vec<Json> = events.into_iter().map(|e| json(&e)).collect();
+        let stream = StreamId::new(A::NAME, id);
+        let command_id = format!("story-given-{}", self.seeded);
+        match self.memory.record(&stream, &events, &meta(&command_id)) {
+            Ok(CommandResponse::Accepted { .. }) => {}
+            other => panic!("story: given {stream} {}: {other:?}", describe(&events)),
+        }
+        self.settle("given");
+        self
+    }
+
+    /// History made by a command, which must be accepted. Policies do react to it.
+    pub fn given_command<A, C>(mut self, id: &str, command: C) -> Self
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        self.sent += 1;
+        let command_id = format!("story-cmd-{}", self.sent);
+        self.given_command_as::<A, C>(&command_id, id, command)
+    }
+
+    /// Like [`Story::given_command`] with an explicit command id.
+    pub fn given_command_as<A, C>(self, command_id: &str, id: &str, command: C) -> Self
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        match self.send::<A, C>(command_id, id, &command) {
+            CommandResponse::Accepted { .. } => {}
+            other => panic!("story: given {} {command:?} to {}/{id}: {other:?}", C::NAME, A::NAME),
+        }
+        self.settle("given");
+        self
+    }
+
+    /// Deploy a new version of the model over the same storage.
+    pub fn upgrade(self, model: Model) -> Self {
+        self.memory.upgrade(model);
+        self
+    }
+
+    /// The command under test. Everything it causes (after settling) must then be asserted.
+    pub fn when<A, C>(mut self, id: &str, command: C) -> Then<C>
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        self.sent += 1;
+        let command_id = format!("story-cmd-{}", self.sent);
+        self.when_as::<A, C>(&command_id, id, command)
+    }
+
+    /// Like [`Story::when`] with an explicit command id (resends, reused ids).
+    pub fn when_as<A, C>(self, command_id: &str, id: &str, command: C) -> Then<C>
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        let start = self.memory.journal_len();
+        let response = self.send::<A, C>(command_id, id, &command);
+        self.settle("when");
+        Then {
+            window: Some(Window {
+                story: self,
+                start,
+                response,
+                outcome_asserted: false,
+                asserted_streams: BTreeSet::new(),
+                asserted_entries: BTreeSet::new(),
+            }),
+            _command: PhantomData,
+        }
+    }
+
+    fn send<A, C>(&self, command_id: &str, id: &str, command: &C) -> CommandResponse
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        let request = CommandRequest {
+            command: C::NAME.to_string(),
+            payload: json(command),
+            meta: meta(command_id),
+        };
+        self.memory.send(&Address::aggregate(A::NAME, id), &request).unwrap_or_else(|e| {
+            panic!("story: {} {command:?} to {}/{id} failed: {e}", C::NAME, A::NAME)
+        })
+    }
+
+    fn settle(&self, phase: &str) {
+        self.memory.settle().unwrap_or_else(|e| panic!("story: settling after {phase}: {e}"));
+    }
+}
+
+struct Window {
+    story: Story,
+    start: usize,
+    response: CommandResponse,
+    outcome_asserted: bool,
+    asserted_streams: BTreeSet<StreamId>,
+    asserted_entries: BTreeSet<usize>,
+}
+
+impl Window {
+    fn entries(&self) -> Vec<(usize, JournalEntry)> {
+        let start = self.start;
+        self.story
+            .memory
+            .journal_since(start)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, entry)| (start + offset, entry))
+            .collect()
+    }
+
+    fn committed(&self, stream: &StreamId) -> Vec<Json> {
+        self.entries()
+            .into_iter()
+            .filter_map(|(_, entry)| match entry {
+                JournalEntry::Committed { stream: s, events, .. } if &s == stream => Some(events),
+                _ => None,
+            })
+            .flatten()
+            .map(|event| event.payload)
+            .collect()
+    }
+
+    /// Every event committed, rejection made and message dead-lettered after `when` must have
+    /// been asserted.
+    fn verify(&self) {
+        let mut problems = Vec::new();
+        match &self.response {
+            CommandResponse::Rejected { rejection } if !self.outcome_asserted => problems.push(format!(
+                "the command was rejected with {rejection} (assert it with then_rejected)"
+            )),
+            CommandResponse::CommandIdReused { command_id } if !self.outcome_asserted => problems.push(
+                format!("command id {command_id} was refused as reused (assert it with then_command_id_reused)"),
+            ),
+            _ => {}
+        }
+        let mut streams = BTreeSet::new();
+        for (index, entry) in self.entries() {
+            match entry {
+                JournalEntry::Committed { stream, .. } => {
+                    if !self.asserted_streams.contains(&stream) {
+                        streams.insert(stream);
+                    }
+                }
+                JournalEntry::Rejected {
+                    target,
+                    command,
+                    rejection,
+                    origin: Origin::Delivery { from },
+                } if !self.asserted_entries.contains(&index) => {
+                    problems.push(format!(
+                        "{target} rejected {command} sent by {from} with {rejection} (assert it with then_rejected_by)"
+                    ));
+                }
+                JournalEntry::DeadLettered { from, dead } => problems.push(format!(
+                    "{from} dead-lettered a message to {} after {} attempts: {}",
+                    dead.target, dead.attempts, dead.error
+                )),
+                _ => {}
+            }
+        }
+        for stream in streams {
+            problems.push(format!(
+                "{stream} committed {} (assert them with then_events)",
+                describe(&self.committed(&stream))
+            ));
+        }
+        if !problems.is_empty() {
+            panic!("story: unasserted outcomes:\n  - {}", problems.join("\n  - "));
+        }
+    }
+}
+
+/// The then phase: assertions about what `when` caused. Dropping it checks nothing was left
+/// unasserted; chaining another `when` checks first.
+pub struct Then<C: Command> {
+    window: Option<Window>,
+    _command: PhantomData<fn() -> C>,
+}
+
+impl<C: Command> Then<C> {
+    fn window(&mut self) -> &mut Window {
+        self.window.as_mut().expect("story window is present until the story ends")
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.window.as_ref().expect("story window is present until the story ends").story.memory
+    }
+
+    /// Exactly these events were committed to `A/id` after `when` (including by policies).
+    pub fn then_events<A: Aggregate>(
+        mut self,
+        id: &str,
+        events: impl IntoIterator<Item = A::Event>,
+    ) -> Self {
+        let stream = StreamId::new(A::NAME, id);
+        let expected: Vec<Json> = events.into_iter().map(|e| json(&e)).collect();
+        let window = self.window();
+        let actual = window.committed(&stream);
+        if actual != expected {
+            panic!(
+                "story: then_events {stream}:\n  expected {}\n  actual   {}",
+                describe(&expected),
+                describe(&actual)
+            );
+        }
+        window.asserted_streams.insert(stream);
+        self
+    }
+
+    /// The command was accepted with this reply.
+    pub fn then_reply(mut self, reply: C::Reply) -> Self {
+        let expected = json(&reply);
+        let window = self.window();
+        match &window.response {
+            CommandResponse::Accepted { receipt } if receipt.reply == expected => {}
+            other => panic!("story: then_reply: expected reply {expected}, got {other:?}"),
+        }
+        window.outcome_asserted = true;
+        self
+    }
+
+    /// The command was rejected with exactly this rejection.
+    pub fn then_rejected(mut self, rejection: C::Rejection) -> Self {
+        let expected = json(&rejection);
+        let window = self.window();
+        match &window.response {
+            CommandResponse::Rejected { rejection } if *rejection == expected => {}
+            other => panic!("story: then_rejected: expected rejection {expected}, got {other:?}"),
+        }
+        window.outcome_asserted = true;
+        self
+    }
+
+    /// The command id had been used for this same command: the original receipt came back.
+    pub fn then_duplicate(mut self) -> Self {
+        let window = self.window();
+        match &window.response {
+            CommandResponse::Accepted { receipt } if receipt.duplicate => {}
+            other => panic!("story: then_duplicate: expected the original receipt, got {other:?}"),
+        }
+        window.outcome_asserted = true;
+        self
+    }
+
+    /// The command id had been used for a different command, so it was refused.
+    pub fn then_command_id_reused(mut self) -> Self {
+        let window = self.window();
+        match &window.response {
+            CommandResponse::CommandIdReused { .. } => {}
+            other => panic!("story: then_command_id_reused: got {other:?}"),
+        }
+        window.outcome_asserted = true;
+        self
+    }
+
+    /// A command a policy sent to `A/id` was rejected with this rejection.
+    pub fn then_rejected_by<A, C2>(mut self, id: &str, rejection: C2::Rejection) -> Self
+    where
+        A: Handles<C2>,
+        C2: Command,
+    {
+        let target = Address::aggregate(A::NAME, id);
+        let expected = json(&rejection);
+        let window = self.window();
+        let found = window.entries().into_iter().find_map(|(index, entry)| match entry {
+            JournalEntry::Rejected {
+                target: t,
+                command,
+                rejection,
+                origin: Origin::Delivery { .. },
+            } if t == target
+                && command == C2::NAME
+                && rejection == expected
+                && !window.asserted_entries.contains(&index) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        });
+        let Some(index) = found else {
+            panic!(
+                "story: then_rejected_by: no rejection of {} on {target} with {expected}",
+                C2::NAME
+            )
+        };
+        window.asserted_entries.insert(index);
+        self
+    }
+
+    /// The view key's current state.
+    pub fn then_view<V: View>(self, key: &str, state: V::State) -> Self {
+        let expected = json(&state);
+        let address = Address::view(V::NAME, key);
+        let actual = self
+            .memory()
+            .read(&address)
+            .unwrap_or_else(|e| panic!("story: then_view {address}: {e}"))
+            .state;
+        if actual != expected {
+            panic!("story: then_view {address}:\n  expected {expected}\n  actual   {actual}");
+        }
+        self
+    }
+
+    /// The aggregate instance's current state.
+    pub fn then_state<A: Aggregate>(self, id: &str, state: A::State) -> Self {
+        let expected = json(&state);
+        let address = Address::aggregate(A::NAME, id);
+        let actual = self
+            .memory()
+            .read(&address)
+            .unwrap_or_else(|e| panic!("story: then_state {address}: {e}"))
+            .state;
+        if actual != expected {
+            panic!("story: then_state {address}:\n  expected {expected}\n  actual   {actual}");
+        }
+        self
+    }
+
+    /// Check this step, then send the next command under test.
+    pub fn when<A, C2>(mut self, id: &str, command: C2) -> Then<C2>
+    where
+        A: Handles<C2>,
+        C2: Command,
+    {
+        self.finish().when::<A, C2>(id, command)
+    }
+
+    /// Check this step, then send the next command under test with an explicit id.
+    pub fn when_as<A, C2>(mut self, command_id: &str, id: &str, command: C2) -> Then<C2>
+    where
+        A: Handles<C2>,
+        C2: Command,
+    {
+        self.finish().when_as::<A, C2>(command_id, id, command)
+    }
+
+    fn finish(&mut self) -> Story {
+        let window = self.window.take().expect("story window is present until the story ends");
+        window.verify();
+        window.story
+    }
+}
+
+impl<C: Command> Drop for Then<C> {
+    fn drop(&mut self) {
+        if let Some(window) = self.window.take()
+            && !std::thread::panicking()
+        {
+            window.verify();
+        }
+    }
+}

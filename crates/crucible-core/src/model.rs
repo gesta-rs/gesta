@@ -1,0 +1,1148 @@
+//! The model registry: typed registration at the edges, JSON kits in the middle.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+    sync::Arc,
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DefinitionError,
+    Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError,
+    Message, ObjectKind, Outgoing, Policy, PolicyOf, RecordInput, SendMeta, StoredEvent, StreamId,
+    View, ViewOf, WIRE_REV, json::derive_id,
+};
+
+const DEFAULT_BINDING: &str = "DOMAIN";
+const MAX_NAME_LEN: usize = 64;
+
+fn decode<T: DeserializeOwned>(what: impl fmt::Display, value: &Json) -> Result<T, KitError> {
+    T::deserialize(value).map_err(|e| KitError::decode(what, e))
+}
+
+fn encode<T: Serialize>(what: impl fmt::Display, value: &T) -> Result<Json, KitError> {
+    serde_json::to_value(value).map_err(|e| KitError::encode(what, e))
+}
+
+fn envelope<A: Aggregate>(
+    source: &StreamId,
+    event: &StoredEvent,
+) -> Result<Envelope<A::Event>, KitError> {
+    Ok(Envelope {
+        stream: source.clone(),
+        seq: event.seq,
+        at: event.meta.at,
+        command_id: event.meta.command_id.clone(),
+        correlation_id: event.meta.correlation_id.clone(),
+        event: decode(format_args!("{} event {}", A::NAME, event.kind), &event.payload)?,
+    })
+}
+
+/// Encodes then decodes `value`, checking the JSON is stable (what a host will store and reload).
+fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> Result<(), String> {
+    let json = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    let back: T = T::deserialize(&json).map_err(|e| e.to_string())?;
+    let again = serde_json::to_value(&back).map_err(|e| e.to_string())?;
+    if again == json { Ok(()) } else { Err(format!("{json} decoded and re-encoded as {again}")) }
+}
+
+fn check_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("must not be empty");
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err("must be at most 64 characters");
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("may only contain ASCII letters, digits, '_' and '-'");
+    }
+    Ok(())
+}
+
+fn check_model_name(name: &str) -> Result<(), &'static str> {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return Err("must start with an ASCII letter (it prefixes a JavaScript class name)"),
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("may only contain ASCII letters, digits and '_'");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Subscriptions: computed by consumers, evaluated by aggregates at commit time.
+// ---------------------------------------------------------------------------------------------
+
+type KeysFn = Box<dyn Fn(&StreamId, &StoredEvent) -> Result<Keys, KitError> + Send + Sync>;
+
+struct Subscription {
+    kind: ObjectKind,
+    name: &'static str,
+    keys: KeysFn,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------------------------
+
+enum Outcome<A: Aggregate> {
+    Rejected(Json),
+    Accepted { state: A::State, events: Vec<A::Event>, reply: Json },
+}
+
+type CommandFn<A> = Box<
+    dyn Fn(&<A as Aggregate>::State, &Json, &Cx<'_>) -> Result<Outcome<A>, KitError> + Send + Sync,
+>;
+
+/// Registers the commands an aggregate handles. See [`ModelBuilder::aggregate`].
+pub struct AggregateBuilder<A: Aggregate> {
+    commands: Vec<(&'static str, CommandFn<A>)>,
+}
+
+impl<A: Aggregate> AggregateBuilder<A> {
+    /// Route command `C` to `<A as Handles<C>>::decide`.
+    pub fn handles<C>(mut self) -> Self
+    where
+        C: Command,
+        A: Handles<C>,
+    {
+        let handler: CommandFn<A> = Box::new(|state, payload, cx| {
+            let command: C = decode(format_args!("command {}", C::NAME), payload)?;
+            match <A as Handles<C>>::decide(state, &command, cx) {
+                Err(rejection) => Ok(Outcome::Rejected(encode(
+                    format_args!("{} rejection", C::NAME),
+                    &rejection,
+                )?)),
+                Ok(events) => {
+                    let mut next = state.clone();
+                    for event in &events {
+                        A::evolve(&mut next, event);
+                    }
+                    let reply = <A as Handles<C>>::reply(&next, &events);
+                    let reply = encode(format_args!("{} reply", C::NAME), &reply)?;
+                    Ok(Outcome::Accepted { state: next, events, reply })
+                }
+            }
+        });
+        self.commands.push((C::NAME, handler));
+        self
+    }
+}
+
+struct AggregateKitImpl<A: Aggregate> {
+    commands: BTreeMap<&'static str, CommandFn<A>>,
+    subscriptions: Vec<Subscription>,
+    _marker: PhantomData<fn() -> A>,
+}
+
+impl<A: Aggregate> AggregateKitImpl<A> {
+    fn state(&self, json: Option<&Json>) -> Result<A::State, KitError> {
+        match json {
+            Some(json) => decode(format_args!("{} state", A::NAME), json),
+            None => Ok(A::initial()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit(
+        &self,
+        id: &str,
+        version: u64,
+        state: &A::State,
+        events: &[A::Event],
+        reply: Json,
+        meta: &SendMeta,
+        now: crate::Millis,
+        to_policies: bool,
+    ) -> Result<Commit, KitError> {
+        let stream = StreamId::new(A::NAME, id);
+        let event_meta = EventMeta {
+            command_id: meta.command_id.clone(),
+            correlation_id: meta.correlation_id.clone(),
+            at: now,
+        };
+        let mut stored = Vec::with_capacity(events.len());
+        for (offset, event) in (1u64..).zip(events) {
+            stored.push(StoredEvent {
+                seq: version + offset,
+                kind: event.kind().to_string(),
+                rev: event.rev(),
+                payload: encode(format_args!("{} event {}", A::NAME, event.kind()), event)?,
+                meta: event_meta.clone(),
+            });
+        }
+        // Fan-out happens here, at commit time, so deliveries are persisted with the events.
+        let mut outbox = Vec::new();
+        for event in &stored {
+            for subscription in &self.subscriptions {
+                if subscription.kind == ObjectKind::Policy && !to_policies {
+                    continue;
+                }
+                for key in (subscription.keys)(&stream, event)?.iter() {
+                    outbox.push(Outgoing {
+                        target: Address::new(subscription.kind, subscription.name, key),
+                        message: Message::Event { source: stream.clone(), event: event.clone() },
+                    });
+                }
+            }
+        }
+        Ok(Commit {
+            state: encode(format_args!("{} state", A::NAME), state)?,
+            version: version + stored.len() as u64,
+            events: stored,
+            reply,
+            outbox,
+        })
+    }
+}
+
+impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
+    fn name(&self) -> &'static str {
+        A::NAME
+    }
+
+    fn state_rev(&self) -> u32 {
+        A::STATE_REV
+    }
+
+    fn commands(&self) -> Vec<&'static str> {
+        self.commands.keys().copied().collect()
+    }
+
+    fn initial(&self) -> Result<Json, KitError> {
+        encode(format_args!("{} state", A::NAME), &A::initial())
+    }
+
+    fn handle(&self, input: HandleInput<'_>) -> Result<Handled, KitError> {
+        let command = self.commands.get(input.command).ok_or_else(|| KitError::UnknownCommand {
+            aggregate: A::NAME.to_string(),
+            command: input.command.to_string(),
+        })?;
+        let state = self.state(input.state)?;
+        let cx = Cx {
+            id: input.id,
+            version: input.version,
+            now: input.now,
+            command_id: &input.meta.command_id,
+            context: &input.meta.context,
+        };
+        match command(&state, input.payload, &cx)? {
+            Outcome::Rejected(rejection) => Ok(Handled::Rejected { rejection }),
+            Outcome::Accepted { state, events, reply } => Ok(Handled::Accepted(self.commit(
+                input.id,
+                input.version,
+                &state,
+                &events,
+                reply,
+                input.meta,
+                input.now,
+                true,
+            )?)),
+        }
+    }
+
+    fn record(&self, input: RecordInput<'_>) -> Result<Commit, KitError> {
+        let mut state = self.state(input.state)?;
+        let mut events = Vec::with_capacity(input.events.len());
+        for json in input.events {
+            let event: A::Event = decode(format_args!("{} event", A::NAME), json)?;
+            A::evolve(&mut state, &event);
+            events.push(event);
+        }
+        // History (seeded or imported) reaches views but never re-triggers policies.
+        self.commit(
+            input.id,
+            input.version,
+            &state,
+            &events,
+            Json::Null,
+            input.meta,
+            input.now,
+            false,
+        )
+    }
+
+    fn refold(&self, events: &[StoredEvent]) -> Result<Json, KitError> {
+        let mut state = A::initial();
+        for stored in events {
+            let event: A::Event =
+                decode(format_args!("{} event {}", A::NAME, stored.kind), &stored.payload)?;
+            A::evolve(&mut state, &event);
+        }
+        encode(format_args!("{} state", A::NAME), &state)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------------------------
+
+type ViewApplyFn =
+    Box<dyn Fn(&mut Json, &StreamId, &StoredEvent) -> Result<(), KitError> + Send + Sync>;
+
+/// Registers the aggregates a view reads. See [`ModelBuilder::view`].
+pub struct ViewBuilder<V: View> {
+    sources: Vec<(&'static str, KeysFn, ViewApplyFn)>,
+    _marker: PhantomData<fn() -> V>,
+}
+
+impl<V: View> ViewBuilder<V> {
+    /// Fold events of aggregate `A` with `<V as ViewOf<A>>::evolve`.
+    pub fn of<A>(mut self) -> Self
+    where
+        A: Aggregate,
+        V: ViewOf<A>,
+    {
+        let keys: KeysFn =
+            Box::new(|source, event| Ok(<V as ViewOf<A>>::keys(&envelope::<A>(source, event)?)));
+        let apply: ViewApplyFn = Box::new(|state, source, event| {
+            let envelope = envelope::<A>(source, event)?;
+            let mut typed: V::State = decode(format_args!("{} state", V::NAME), state)?;
+            <V as ViewOf<A>>::evolve(&mut typed, &envelope);
+            *state = encode(format_args!("{} state", V::NAME), &typed)?;
+            Ok(())
+        });
+        self.sources.push((A::NAME, keys, apply));
+        self
+    }
+}
+
+struct ViewKit<V: View> {
+    sources: BTreeMap<&'static str, ViewApplyFn>,
+    _marker: PhantomData<fn() -> V>,
+}
+
+impl<V: View> ConsumerKit for ViewKit<V> {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::View
+    }
+
+    fn name(&self) -> &'static str {
+        V::NAME
+    }
+
+    fn rev(&self) -> u32 {
+        V::REV
+    }
+
+    fn sources(&self) -> Vec<&'static str> {
+        self.sources.keys().copied().collect()
+    }
+
+    fn initial(&self, key: &str) -> Result<Json, KitError> {
+        encode(format_args!("{} state", V::NAME), &V::initial(key))
+    }
+
+    fn apply(
+        &self,
+        _key: &str,
+        state: &mut Json,
+        source: &StreamId,
+        event: &StoredEvent,
+    ) -> Result<Vec<Outgoing>, KitError> {
+        let apply =
+            self.sources.get(source.aggregate.as_str()).ok_or_else(|| KitError::UnknownSource {
+                consumer: V::NAME.into(),
+                aggregate: source.aggregate.clone(),
+            })?;
+        apply(state, source, event)?;
+        Ok(Vec::new())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policies
+// ---------------------------------------------------------------------------------------------
+
+type ReactFn =
+    Box<dyn Fn(&StreamId, &StoredEvent, &mut Effects) -> Result<(), KitError> + Send + Sync>;
+
+/// Registers what a policy reads and which commands it may send. See [`ModelBuilder::policy`].
+pub struct PolicyBuilder<P: Policy> {
+    sources: Vec<(&'static str, KeysFn, ReactFn)>,
+    sends: Vec<(&'static str, &'static str)>,
+    _marker: PhantomData<fn() -> P>,
+}
+
+impl<P: Policy> PolicyBuilder<P> {
+    /// React to events of aggregate `A` with `<P as PolicyOf<A>>::react`.
+    pub fn of<A>(mut self) -> Self
+    where
+        A: Aggregate,
+        P: PolicyOf<A>,
+    {
+        let keys: KeysFn =
+            Box::new(|source, event| Ok(<P as PolicyOf<A>>::keys(&envelope::<A>(source, event)?)));
+        let react: ReactFn = Box::new(|source, event, effects| {
+            <P as PolicyOf<A>>::react(&envelope::<A>(source, event)?, effects);
+            Ok(())
+        });
+        self.sources.push((A::NAME, keys, react));
+        self
+    }
+
+    /// Declare that this policy sends command `C` to aggregate `A`.
+    pub fn sends<A, C>(mut self) -> Self
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        self.sends.push((A::NAME, C::NAME));
+        self
+    }
+}
+
+struct PolicyKit<P: Policy> {
+    sources: BTreeMap<&'static str, ReactFn>,
+    sends: BTreeSet<(&'static str, &'static str)>,
+    _marker: PhantomData<fn() -> P>,
+}
+
+impl<P: Policy> ConsumerKit for PolicyKit<P> {
+    fn kind(&self) -> ObjectKind {
+        ObjectKind::Policy
+    }
+
+    fn name(&self) -> &'static str {
+        P::NAME
+    }
+
+    fn rev(&self) -> u32 {
+        1
+    }
+
+    fn sources(&self) -> Vec<&'static str> {
+        self.sources.keys().copied().collect()
+    }
+
+    fn initial(&self, _key: &str) -> Result<Json, KitError> {
+        Ok(Json::Null)
+    }
+
+    fn apply(
+        &self,
+        key: &str,
+        _state: &mut Json,
+        source: &StreamId,
+        event: &StoredEvent,
+    ) -> Result<Vec<Outgoing>, KitError> {
+        let react =
+            self.sources.get(source.aggregate.as_str()).ok_or_else(|| KitError::UnknownSource {
+                consumer: P::NAME.into(),
+                aggregate: source.aggregate.clone(),
+            })?;
+        let mut effects = Effects::default();
+        react(source, event, &mut effects)?;
+        if let Some(error) = effects.error {
+            return Err(error);
+        }
+        let source_name = source.to_string();
+        let seq = event.seq.to_string();
+        let mut outgoing = Vec::with_capacity(effects.sends.len());
+        for (index, send) in effects.sends.into_iter().enumerate() {
+            if !self.sends.contains(&(send.aggregate, send.command)) {
+                return Err(KitError::UndeclaredSend {
+                    policy: P::NAME.into(),
+                    aggregate: send.aggregate.into(),
+                    command: send.command.into(),
+                });
+            }
+            // Same event redelivered => same command id => the target aggregate dedupes it.
+            let command_id =
+                derive_id(&["policy", P::NAME, key, &source_name, &seq, &index.to_string()]);
+            outgoing.push(Outgoing {
+                target: Address::aggregate(send.aggregate, send.id),
+                message: Message::Command {
+                    command: send.command.to_string(),
+                    payload: send.payload,
+                    meta: SendMeta {
+                        command_id,
+                        correlation_id: event.meta.correlation_id.clone(),
+                        context: Context::new(),
+                    },
+                },
+            });
+        }
+        Ok(outgoing)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------------------------
+
+struct AggregateReg {
+    name: &'static str,
+    commands: Vec<&'static str>,
+    make: Box<dyn FnOnce(Vec<Subscription>) -> Arc<dyn AggregateKit>>,
+}
+
+struct ConsumerReg {
+    kind: ObjectKind,
+    name: &'static str,
+    sources: Vec<(&'static str, KeysFn)>,
+    sends: Vec<(&'static str, &'static str)>,
+    kit: Arc<dyn ConsumerKit>,
+}
+
+/// Collects aggregates, views and policies; [`ModelBuilder::build`] validates them all at once.
+pub struct ModelBuilder {
+    name: String,
+    class_name: Option<String>,
+    binding: Option<String>,
+    aggregates: Vec<AggregateReg>,
+    consumers: Vec<ConsumerReg>,
+    errors: Vec<DefinitionError>,
+}
+
+impl ModelBuilder {
+    /// Override the Durable Object class name (default `{Model}Domain`).
+    pub fn class_name(mut self, class_name: impl Into<String>) -> Self {
+        self.class_name = Some(class_name.into());
+        self
+    }
+
+    /// Override the Durable Object namespace binding name (default `DOMAIN`).
+    pub fn binding(mut self, binding: impl Into<String>) -> Self {
+        self.binding = Some(binding.into());
+        self
+    }
+
+    pub fn aggregate<A: Aggregate>(
+        mut self,
+        configure: impl FnOnce(AggregateBuilder<A>) -> AggregateBuilder<A>,
+    ) -> Self {
+        let builder = configure(AggregateBuilder { commands: Vec::new() });
+        let mut commands = BTreeMap::new();
+        let mut names = Vec::new();
+        for (name, handler) in builder.commands {
+            if let Err(reason) = check_name(name) {
+                self.errors.push(DefinitionError::InvalidCommandName {
+                    aggregate: A::NAME.into(),
+                    name: name.into(),
+                    reason,
+                });
+            }
+            if commands.insert(name, handler).is_some() {
+                self.errors.push(DefinitionError::DuplicateCommand {
+                    aggregate: A::NAME.into(),
+                    command: name.into(),
+                });
+            } else {
+                names.push(name);
+            }
+        }
+        if let Err(error) = round_trip(&A::initial()) {
+            self.errors.push(DefinitionError::InitialState {
+                kind: ObjectKind::Aggregate,
+                name: A::NAME.into(),
+                error,
+            });
+        }
+        self.aggregates.push(AggregateReg {
+            name: A::NAME,
+            commands: names,
+            make: Box::new(move |subscriptions| {
+                Arc::new(AggregateKitImpl::<A> { commands, subscriptions, _marker: PhantomData })
+            }),
+        });
+        self
+    }
+
+    pub fn view<V: View>(
+        mut self,
+        configure: impl FnOnce(ViewBuilder<V>) -> ViewBuilder<V>,
+    ) -> Self {
+        let builder = configure(ViewBuilder { sources: Vec::new(), _marker: PhantomData });
+        if let Err(error) = round_trip(&V::initial("")) {
+            self.errors.push(DefinitionError::InitialState {
+                kind: ObjectKind::View,
+                name: V::NAME.into(),
+                error,
+            });
+        }
+        let mut applies = BTreeMap::new();
+        let mut sources = Vec::new();
+        for (aggregate, keys, apply) in builder.sources {
+            if applies.insert(aggregate, apply).is_some() {
+                self.errors.push(DefinitionError::DuplicateSource {
+                    kind: ObjectKind::View,
+                    name: V::NAME.into(),
+                    aggregate: aggregate.into(),
+                });
+            } else {
+                sources.push((aggregate, keys));
+            }
+        }
+        self.consumers.push(ConsumerReg {
+            kind: ObjectKind::View,
+            name: V::NAME,
+            sources,
+            sends: Vec::new(),
+            kit: Arc::new(ViewKit::<V> { sources: applies, _marker: PhantomData }),
+        });
+        self
+    }
+
+    pub fn policy<P: Policy>(
+        mut self,
+        configure: impl FnOnce(PolicyBuilder<P>) -> PolicyBuilder<P>,
+    ) -> Self {
+        let builder = configure(PolicyBuilder {
+            sources: Vec::new(),
+            sends: Vec::new(),
+            _marker: PhantomData,
+        });
+        let mut reacts = BTreeMap::new();
+        let mut sources = Vec::new();
+        for (aggregate, keys, react) in builder.sources {
+            if reacts.insert(aggregate, react).is_some() {
+                self.errors.push(DefinitionError::DuplicateSource {
+                    kind: ObjectKind::Policy,
+                    name: P::NAME.into(),
+                    aggregate: aggregate.into(),
+                });
+            } else {
+                sources.push((aggregate, keys));
+            }
+        }
+        self.consumers.push(ConsumerReg {
+            kind: ObjectKind::Policy,
+            name: P::NAME,
+            sources,
+            sends: builder.sends.clone(),
+            kit: Arc::new(PolicyKit::<P> {
+                sources: reacts,
+                sends: builder.sends.into_iter().collect(),
+                _marker: PhantomData,
+            }),
+        });
+        self
+    }
+
+    /// Validate everything and wire subscriptions into aggregates. Returns every problem found:
+    /// those found while registering, then the model's, the aggregates' and the consumers', in order.
+    pub fn build(mut self) -> Result<Model, Vec<DefinitionError>> {
+        let mut errors = std::mem::take(&mut self.errors);
+        self.check_model(&mut errors);
+        let catalogue = self.check_aggregates(&mut errors);
+        self.check_consumers(&catalogue, &mut errors);
+        if errors.is_empty() { Ok(self.assemble()) } else { Err(errors) }
+    }
+
+    /// Model-level settings. The name prefixes a JavaScript class name, so it has stricter rules
+    /// than aggregate, view and policy names.
+    fn check_model(&self, errors: &mut Vec<DefinitionError>) {
+        if let Err(reason) = check_model_name(&self.name) {
+            errors.push(DefinitionError::InvalidModelName { name: self.name.clone(), reason });
+        }
+    }
+
+    /// Check each aggregate's name, that it handles something and that it is registered once.
+    /// Returns the catalogue of commands that consumers are checked against.
+    fn check_aggregates(&self, errors: &mut Vec<DefinitionError>) -> Catalogue {
+        let mut catalogue = Catalogue::default();
+        for reg in &self.aggregates {
+            let (kind, name) = (ObjectKind::Aggregate, reg.name);
+            if let Err(reason) = check_name(name) {
+                errors.push(DefinitionError::InvalidName { kind, name: name.into(), reason });
+            }
+            if !catalogue.register(name, &reg.commands) {
+                errors.push(DefinitionError::Duplicate { kind, name: name.into() });
+            }
+            if reg.commands.is_empty() {
+                errors.push(DefinitionError::NoCommands { aggregate: name.into() });
+            }
+        }
+        catalogue
+    }
+
+    /// Check each view's and policy's name, that it is registered once, that it reads something,
+    /// and that everything it reads and sends exists in the catalogue.
+    fn check_consumers(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
+        let mut seen = BTreeSet::new();
+        for reg in &self.consumers {
+            let (kind, name) = (reg.kind, reg.name);
+            if let Err(reason) = check_name(name) {
+                errors.push(DefinitionError::InvalidName { kind, name: name.into(), reason });
+            }
+            if !seen.insert((kind, name)) {
+                errors.push(DefinitionError::Duplicate { kind, name: name.into() });
+            }
+            if reg.sources.is_empty() {
+                errors.push(DefinitionError::NoSources { kind, name: name.into() });
+            }
+            for &(aggregate, _) in &reg.sources {
+                if !catalogue.has(aggregate) {
+                    errors.push(DefinitionError::UnknownAggregate {
+                        kind,
+                        name: name.into(),
+                        aggregate: aggregate.into(),
+                    });
+                }
+            }
+            for &(aggregate, command) in &reg.sends {
+                if !catalogue.handles(aggregate, command) {
+                    errors.push(DefinitionError::UnknownSend {
+                        policy: name.into(),
+                        aggregate: aggregate.into(),
+                        command: command.into(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Build the model from registrations already validated: hand every aggregate the consumers
+    /// subscribed to it (fan-out is computed at commit time), and file consumers by kind.
+    fn assemble(self) -> Model {
+        let mut subscriptions: BTreeMap<&'static str, Vec<Subscription>> = BTreeMap::new();
+        let mut views = BTreeMap::new();
+        let mut policies = BTreeMap::new();
+        for reg in self.consumers {
+            for (aggregate, keys) in reg.sources {
+                let subscription = Subscription { kind: reg.kind, name: reg.name, keys };
+                subscriptions.entry(aggregate).or_default().push(subscription);
+            }
+            match reg.kind {
+                ObjectKind::View => views.insert(reg.name, reg.kit),
+                ObjectKind::Policy => policies.insert(reg.name, reg.kit),
+                ObjectKind::Aggregate => None,
+            };
+        }
+        let aggregates = self
+            .aggregates
+            .into_iter()
+            .map(|reg| {
+                let subscribers = subscriptions.remove(reg.name).unwrap_or_default();
+                (reg.name, (reg.make)(subscribers))
+            })
+            .collect();
+
+        let class_name = self.class_name.unwrap_or_else(|| format!("{}Domain", self.name));
+        Model {
+            name: self.name,
+            class_name,
+            binding: self.binding.unwrap_or_else(|| DEFAULT_BINDING.to_string()),
+            aggregates,
+            views,
+            policies,
+        }
+    }
+}
+
+/// The commands each registered aggregate handles: what consumers' sources and sends are checked
+/// against.
+#[derive(Default)]
+struct Catalogue(BTreeMap<&'static str, BTreeSet<&'static str>>);
+
+impl Catalogue {
+    /// Record an aggregate's commands. Returns false if it was already registered (the later
+    /// registration replaces the earlier one).
+    fn register(&mut self, aggregate: &'static str, commands: &[&'static str]) -> bool {
+        self.0.insert(aggregate, commands.iter().copied().collect()).is_none()
+    }
+
+    fn has(&self, aggregate: &str) -> bool {
+        self.0.contains_key(aggregate)
+    }
+
+    fn handles(&self, aggregate: &str, command: &str) -> bool {
+        self.0.get(aggregate).is_some_and(|commands| commands.contains(command))
+    }
+}
+
+/// A validated domain model: the single source of truth shared by every host and by the IaC layer.
+pub struct Model {
+    name: String,
+    class_name: String,
+    binding: String,
+    aggregates: BTreeMap<&'static str, Arc<dyn AggregateKit>>,
+    views: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
+    policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
+}
+
+impl Model {
+    pub fn builder(name: impl Into<String>) -> ModelBuilder {
+        ModelBuilder {
+            name: name.into(),
+            class_name: None,
+            binding: None,
+            aggregates: Vec::new(),
+            consumers: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Name of the multiplexed Durable Object class hosting every object of this model.
+    pub fn class_name(&self) -> &str {
+        &self.class_name
+    }
+
+    /// Durable Object namespace binding name the Worker uses to reach the class.
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn aggregate(&self, name: &str) -> Option<&dyn AggregateKit> {
+        self.aggregates.get(name).map(|kit| kit.as_ref())
+    }
+
+    pub fn consumer(&self, kind: ObjectKind, name: &str) -> Option<&dyn ConsumerKit> {
+        match kind {
+            ObjectKind::View => self.views.get(name),
+            ObjectKind::Policy => self.policies.get(name),
+            ObjectKind::Aggregate => None,
+        }
+        .map(|kit| kit.as_ref())
+    }
+
+    /// Whether `address` names something this model hosts.
+    pub fn contains(&self, address: &Address) -> bool {
+        match address.kind {
+            ObjectKind::Aggregate => self.aggregates.contains_key(address.name.as_str()),
+            kind => self.consumer(kind, &address.name).is_some(),
+        }
+    }
+
+    pub fn object_name(&self, address: &Address) -> String {
+        address.object_name(&self.name)
+    }
+
+    pub fn parse_object_name(&self, object_name: &str) -> Option<Address> {
+        Address::parse(&self.name, object_name).filter(|a| self.contains(a))
+    }
+
+    /// What the infrastructure layer needs to know to deploy this model.
+    pub fn manifest(&self) -> Manifest {
+        Manifest {
+            model: self.name.clone(),
+            class_name: self.class_name.clone(),
+            binding: self.binding.clone(),
+            wire_rev: WIRE_REV,
+            aggregates: self
+                .aggregates
+                .values()
+                .map(|kit| AggregateInfo {
+                    name: kit.name().to_string(),
+                    state_rev: kit.state_rev(),
+                    commands: kit.commands().into_iter().map(str::to_string).collect(),
+                })
+                .collect(),
+            views: self.views.keys().map(|n| n.to_string()).collect(),
+            policies: self.policies.keys().map(|n| n.to_string()).collect(),
+        }
+    }
+}
+
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model")
+            .field("name", &self.name)
+            .field("class_name", &self.class_name)
+            .field("aggregates", &self.aggregates.keys().collect::<Vec<_>>())
+            .field("views", &self.views.keys().collect::<Vec<_>>())
+            .field("policies", &self.policies.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Deployment-relevant facts about a model, consumed by the IaC layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub model: String,
+    pub class_name: String,
+    pub binding: String,
+    pub wire_rev: u32,
+    pub aggregates: Vec<AggregateInfo>,
+    pub views: Vec<String>,
+    pub policies: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateInfo {
+    pub name: String,
+    pub state_rev: u32,
+    pub commands: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    use super::*;
+
+    struct Counter;
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type")]
+    enum CounterEvent {
+        Added { n: u32 },
+    }
+
+    impl Event for CounterEvent {
+        fn kind(&self) -> &'static str {
+            "Added"
+        }
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Add {
+        n: u32,
+    }
+
+    impl Command for Add {
+        const NAME: &'static str = "Add";
+        type Reply = u32;
+        type Rejection = String;
+    }
+
+    impl Aggregate for Counter {
+        const NAME: &'static str = "Counter";
+        type State = u32;
+        type Event = CounterEvent;
+
+        fn initial() -> u32 {
+            0
+        }
+
+        fn evolve(state: &mut u32, event: &CounterEvent) {
+            let CounterEvent::Added { n } = event;
+            *state += n;
+        }
+    }
+
+    impl Handles<Add> for Counter {
+        fn decide(_: &u32, cmd: &Add, _: &Cx<'_>) -> Result<Vec<CounterEvent>, String> {
+            if cmd.n == 0 { Err("zero".into()) } else { Ok(vec![CounterEvent::Added { n: cmd.n }]) }
+        }
+
+        fn reply(state: &u32, _: &[CounterEvent]) -> u32 {
+            *state
+        }
+    }
+
+    struct Total;
+
+    impl View for Total {
+        const NAME: &'static str = "Total";
+        type State = u32;
+
+        fn initial(_: &str) -> u32 {
+            0
+        }
+    }
+
+    impl ViewOf<Counter> for Total {
+        fn keys(_: &Envelope<CounterEvent>) -> Keys {
+            Keys::one("all")
+        }
+
+        fn evolve(state: &mut u32, e: &Envelope<CounterEvent>) {
+            let CounterEvent::Added { n } = e.event;
+            *state += n;
+        }
+    }
+
+    struct Echo;
+
+    impl Policy for Echo {
+        const NAME: &'static str = "Echo";
+    }
+
+    impl PolicyOf<Counter> for Echo {
+        fn react(e: &Envelope<CounterEvent>, fx: &mut Effects) {
+            if e.stream.id != "echo" {
+                fx.send::<Counter, Add>("echo", Add { n: 1 });
+            }
+        }
+    }
+
+    fn meta(id: &str) -> SendMeta {
+        SendMeta { command_id: id.into(), correlation_id: id.into(), context: Context::new() }
+    }
+
+    fn model() -> Model {
+        Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .view::<Total>(|v| v.of::<Counter>())
+            .policy::<Echo>(|p| p.of::<Counter>().sends::<Counter, Add>())
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn handle_decides_evolves_replies_and_fans_out() {
+        let model = model();
+        let kit = model.aggregate("Counter").unwrap();
+        let payload = json!({"n": 3});
+        let handled = kit
+            .handle(HandleInput {
+                id: "c-1",
+                state: None,
+                version: 0,
+                command: "Add",
+                payload: &payload,
+                meta: &meta("cmd-1"),
+                now: 42,
+            })
+            .unwrap();
+        let Handled::Accepted(commit) = handled else { panic!("expected accept") };
+        assert_eq!(commit.version, 1);
+        assert_eq!(commit.state, json!(3));
+        assert_eq!(commit.reply, json!(3));
+        assert_eq!(commit.events[0].seq, 1);
+        assert_eq!(commit.events[0].meta.at, 42);
+        let targets: Vec<String> = commit.outbox.iter().map(|o| o.target.to_string()).collect();
+        assert_eq!(targets, vec!["view:Total/all", "policy:Echo/c-1"]);
+    }
+
+    #[test]
+    fn rejections_write_nothing() {
+        let model = model();
+        let payload = json!({"n": 0});
+        let handled = model
+            .aggregate("Counter")
+            .unwrap()
+            .handle(HandleInput {
+                id: "c-1",
+                state: Some(&json!(5)),
+                version: 5,
+                command: "Add",
+                payload: &payload,
+                meta: &meta("cmd-2"),
+                now: 0,
+            })
+            .unwrap();
+        assert_eq!(handled, Handled::Rejected { rejection: json!("zero") });
+    }
+
+    #[test]
+    fn policy_command_ids_are_deterministic_per_event() {
+        let model = model();
+        let policy = model.consumer(ObjectKind::Policy, "Echo").unwrap();
+        let source = StreamId::new("Counter", "c-1");
+        let event = StoredEvent {
+            seq: 7,
+            kind: "Added".into(),
+            rev: 1,
+            payload: json!({"type": "Added", "n": 2}),
+            meta: EventMeta { command_id: "x".into(), correlation_id: "corr".into(), at: 0 },
+        };
+        let first = policy.apply("c-1", &mut Json::Null, &source, &event).unwrap();
+        let again = policy.apply("c-1", &mut Json::Null, &source, &event).unwrap();
+        assert_eq!(first, again);
+        let Message::Command { meta, .. } = &first[0].message else { panic!("expected command") };
+        assert_eq!(meta.correlation_id, "corr");
+        assert_eq!(first[0].target, Address::aggregate("Counter", "echo"));
+    }
+
+    #[test]
+    fn build_reports_every_definition_error_at_once() {
+        struct Lonely;
+        impl Policy for Lonely {
+            const NAME: &'static str = "Lonely";
+        }
+        struct Bad;
+        impl Aggregate for Bad {
+            const NAME: &'static str = "Bad/Name";
+            type State = u32;
+            type Event = CounterEvent;
+            fn initial() -> u32 {
+                0
+            }
+            fn evolve(_: &mut u32, _: &CounterEvent) {}
+        }
+        let errors = Model::builder("1bad")
+            .aggregate::<Bad>(|a| a)
+            .view::<Total>(|v| v.of::<Counter>())
+            .policy::<Lonely>(|p| p.sends::<Counter, Add>())
+            .build()
+            .unwrap_err();
+        let rendered: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(errors.len(), 6, "{rendered:#?}");
+        assert!(errors.contains(&DefinitionError::NoCommands { aggregate: "Bad/Name".into() }));
+        assert!(errors.contains(&DefinitionError::UnknownAggregate {
+            kind: ObjectKind::View,
+            name: "Total".into(),
+            aggregate: "Counter".into(),
+        }));
+        assert!(errors.contains(&DefinitionError::NoSources {
+            kind: ObjectKind::Policy,
+            name: "Lonely".into(),
+        }));
+        assert!(errors.contains(&DefinitionError::UnknownSend {
+            policy: "Lonely".into(),
+            aggregate: "Counter".into(),
+            command: "Add".into(),
+        }));
+    }
+
+    #[test]
+    fn build_reports_duplicates_and_unregistered_sends_in_order() {
+        /// Counter implements it but the model never registers it.
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Reset;
+        impl Command for Reset {
+            const NAME: &'static str = "Reset";
+            type Reply = ();
+            type Rejection = String;
+        }
+        impl Handles<Reset> for Counter {
+            fn decide(_: &u32, _: &Reset, _: &Cx<'_>) -> Result<Vec<CounterEvent>, String> {
+                Ok(Vec::new())
+            }
+            fn reply(_: &u32, _: &[CounterEvent]) {}
+        }
+
+        let errors = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>().handles::<Add>())
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .view::<Total>(|v| v.of::<Counter>().of::<Counter>())
+            .view::<Total>(|v| v.of::<Counter>())
+            .policy::<Echo>(|p| p.of::<Counter>().sends::<Counter, Reset>())
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            errors,
+            vec![
+                // Found while registering...
+                DefinitionError::DuplicateCommand {
+                    aggregate: "Counter".into(),
+                    command: "Add".into()
+                },
+                DefinitionError::DuplicateSource {
+                    kind: ObjectKind::View,
+                    name: "Total".into(),
+                    aggregate: "Counter".into(),
+                },
+                // ...then by build: aggregates first, then consumers.
+                DefinitionError::Duplicate { kind: ObjectKind::Aggregate, name: "Counter".into() },
+                DefinitionError::Duplicate { kind: ObjectKind::View, name: "Total".into() },
+                DefinitionError::UnknownSend {
+                    policy: "Echo".into(),
+                    aggregate: "Counter".into(),
+                    command: "Reset".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn manifest_names_the_durable_object_class() {
+        let manifest = model().manifest();
+        assert_eq!(manifest.class_name, "TestDomain");
+        assert_eq!(manifest.binding, "DOMAIN");
+        assert_eq!(manifest.aggregates[0].commands, vec!["Add".to_string()]);
+    }
+}

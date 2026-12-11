@@ -1,0 +1,16 @@
+# Phase 0 spikes: throwaway experiments that validate Cloudflare/workers-rs assumptions before M1.
+# Excluded from the main workspace; build with `worker-build` from spikes/do-worker.
+[workspace]
+resolver = "3"
+members = ["do-host", "do-worker", "upload"]
+
+[workspace.dependencies]
+worker = "0.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

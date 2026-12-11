@@ -1,0 +1,16 @@
+[package]
+name = "bank-domain"
+description = "Crucible's running example: bank accounts, a summary view and a welcome-bonus policy."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Platform-neutral: linked by the Worker (wasm32) and by native tests and infra.
+[dependencies]
+crucible-core = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+crucible-memory = { workspace = true }

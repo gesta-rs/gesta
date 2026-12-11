@@ -1,0 +1,58 @@
+use std::fmt;
+
+use crate::ObjectKind;
+
+/// A failure inside a kit. Not a domain rejection: rejections are values returned by `decide`.
+///
+/// A `KitError` means the stored data or the request doesn't fit the model (a bug, a bad request
+/// or an unmigrated schema). Hosts surface it as a 4xx/5xx and write nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KitError {
+    #[error("cannot decode {what}: {error}")]
+    Decode { what: String, error: String },
+    #[error("cannot encode {what}: {error}")]
+    Encode { what: String, error: String },
+    #[error("aggregate {aggregate} does not handle command {command}")]
+    UnknownCommand { aggregate: String, command: String },
+    #[error("{consumer} does not consume events from {aggregate}")]
+    UnknownSource { consumer: String, aggregate: String },
+    #[error("policy {policy} sent {command} to {aggregate} without declaring it with .sends()")]
+    UndeclaredSend { policy: String, aggregate: String, command: String },
+}
+
+impl KitError {
+    pub(crate) fn decode(what: impl fmt::Display, error: impl fmt::Display) -> Self {
+        KitError::Decode { what: what.to_string(), error: error.to_string() }
+    }
+
+    pub(crate) fn encode(what: impl fmt::Display, error: impl fmt::Display) -> Self {
+        KitError::Encode { what: what.to_string(), error: error.to_string() }
+    }
+}
+
+/// A problem with the model definition, reported by [`crate::ModelBuilder::build`] (all at once).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DefinitionError {
+    #[error("invalid model name {name:?}: {reason}")]
+    InvalidModelName { name: String, reason: &'static str },
+    #[error("invalid {kind} name {name:?}: {reason}")]
+    InvalidName { kind: ObjectKind, name: String, reason: &'static str },
+    #[error("invalid command name {name:?} on {aggregate}: {reason}")]
+    InvalidCommandName { aggregate: String, name: String, reason: &'static str },
+    #[error("{kind} {name} is registered twice")]
+    Duplicate { kind: ObjectKind, name: String },
+    #[error("aggregate {aggregate} handles no commands")]
+    NoCommands { aggregate: String },
+    #[error("aggregate {aggregate} registers command {command} twice")]
+    DuplicateCommand { aggregate: String, command: String },
+    #[error("{kind} {name} consumes no aggregates")]
+    NoSources { kind: ObjectKind, name: String },
+    #[error("{kind} {name} consumes {aggregate} twice")]
+    DuplicateSource { kind: ObjectKind, name: String, aggregate: String },
+    #[error("{kind} {name} consumes {aggregate}, which is not registered in the model")]
+    UnknownAggregate { kind: ObjectKind, name: String, aggregate: String },
+    #[error("policy {policy} declares it sends {command} to {aggregate}, which does not handle it")]
+    UnknownSend { policy: String, aggregate: String, command: String },
+    #[error("initial state of {kind} {name} does not round-trip through JSON: {error}")]
+    InitialState { kind: ObjectKind, name: String, error: String },
+}

@@ -1,0 +1,12 @@
+[package]
+name = "spike-upload"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike S0.4: upload worker-build output directly to the Cloudflare REST API (no wrangler)"
+
+[dependencies]
+anyhow = "1"
+reqwest = { version = "0.13", features = ["json", "multipart"] }
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

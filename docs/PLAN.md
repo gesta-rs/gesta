@@ -1,0 +1,269 @@
+# Plan: Crucible — a Rust DDD / CQRS / Event-Sourcing framework for Cloudflare (Alchemy-inspired)
+
+## Context
+Build a Rust framework, inspired by Alchemy v2 (TS/Effect, cloned read-only at `/Users/nickfisher/dev/opensource/alchemy`),
+for domain-driven backends using CQRS + Event Sourcing on Cloudflare: Workers serve APIs, Durable Objects (DOs) act as
+aggregates/actors, plus an Alchemy-equivalent Infrastructure-as-Code layer. Working dir
+`/Users/nickfisher/dev/opensource/cqrs-es-workers` is empty and not yet a git repo.
+
+### Decisions made with the user
+- **Name:** `crucible` (crate prefix `crucible-`; check crates.io availability before publishing).
+- **Portability:** platform-agnostic core + in-memory runtime for tests + Cloudflare adapter crate.
+- **IaC:** native Rust Resource/Provider engine (state, diff, apply) calling the Cloudflare REST API directly; wrangler
+  used only for local `dev`. Phased: Worker script (+ DO class), D1, Queue first.
+- **API style:** plain traits + enums at the core; derive macros layered on once the traits are stable.
+- **Cloudflare account:** user will export `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for real-account checks.
+
+## Research verdict: cqrs-es vs ddd_cqrs_es
+
+| | **cqrs-es 0.5.0** (serverlesstechnology) | **ddd_cqrs_es 0.3.0-rc.6** (codeitlikemiley) |
+|---|---|---|
+| Maturity | Since 2020, ~194k downloads, Apache-2.0, slow but steady (mostly dependabot) | 13 releases over 2 weeks in Jul 2026, 302 downloads, single author, MIT, AI-scaffolded |
+| Aggregate API | `async fn handle(&mut self, cmd, &Services, &EventSink)` + `apply`; Send+Sync everywhere | Pure sync decider `handle(&self, cmd) -> Result<Vec<Event>, Error>` + `apply` |
+| Runtime model | `CqrsFramework` reloads aggregate per command; queries dispatched in-process after commit, no outbox/retry | Sync `EventStore`, `ExpectedRevision`, idempotency keys, checkpointed projections, ProcessManager |
+| wasm / DO fit | Probably compiles, but `Send` bounds collide with workers-rs `!Send` futures; async decide opens the DO input gate mid-commit; reload-per-command wastes the DO's in-memory single writer | `SystemTime::now`/`Instant`/`thread::sleep` → likely panics on `wasm32-unknown-unknown`; targets WASI/Spin |
+| Worth borrowing | `EventUpcaster` over `serde_json::Value`, snapshot strategies, repository split, `TestFramework` ergonomics | sync decider, `ExpectedRevision` (→ our version fence), idempotency, checkpoints, **store contract-test helpers** (→ our conformance suite) |
+
+**Decision: neither as a dependency — write our own small core (~2–3k LOC: serde, serde_json, sha2, thiserror) and
+borrow ideas.** The value lives in the DO runtime (snapshot-per-commit, receipts, transactional outbox, alarm drain,
+ordered per-target delivery), which neither crate has; both crates' bounds fight `wasm32-unknown-unknown`.
+Alchemy's pure-kernel + platform "Kit/Store" split is the blueprint.
+
+### workers-rs (`worker` 0.9.0) constraints that shape the design
+- `SqlStorage::exec` is **synchronous** → sync decide/evolve + sync SQL = an await-free commit section.
+  `transactionSync` is not bound (PR #1153) → call it via `js_sys::Reflect` on the raw storage object (spike S0.2).
+- Rust DOs **cannot be JS-RPC targets** (PR #726) → Worker→DO and DO→DO use `stub.fetch` with JSON bodies.
+- Futures are `!Send` (PR #861) → async platform traits use RPITIT **without** `Send` bounds.
+- No tokio runtime on wasm (only `tokio::sync`); a panic aborts the isolate → keep panics off the write path.
+
+## Architecture
+
+### Workspace layout (edition 2024, resolver 3; `default-members` = native crates)
+```
+crates/
+  crucible-core          [wasm+native] domain traits, Envelope, Model builder + validation, type-erased JSON
+                                       Kits, fan-out, canonical-JSON fingerprint, Manifest. No async, no I/O.
+  crucible-bindings      [wasm+native] Binding<K> phantom-typed binding names (D1, Queue<M>, Kv, Secret). Zero deps.
+  crucible-host          [wasm+native] the object protocol over a sync `SqlConn` trait: schema, commit, receive,
+                                       drain planning, jobs, wire types; async Domain client trait (?Send).
+  crucible-memory        [native]      rusqlite `:memory:` SqlConn, deterministic single-threaded scheduler, Story DSL.
+  crucible-conformance   [native]      scenario suite run against memory AND over HTTP (wrangler dev / deployed).
+  crucible-cloudflare    [wasm]        SqlConn over worker::SqlStorage, transactionSync shim, Host (DO),
+                                       fetch transport, alarm drain, typed Client, export_model! macro.
+  crucible-iac           [native]      Resource/Provider, Input/Output, graph, plan/apply, StateStore, CLI `run()`.
+  crucible-iac-cloudflare[native]      reqwest CF client; WorkerScript, WorkersDev, D1Database, Queue, QueueConsumer;
+                                       DomainWorker composite (worker-build + Manifest).
+  crucible-macros        [M5]          derive(Event), #[command], #[aggregate] over the stable traits.
+examples/bank/
+  bank-domain  (lib, wasm+native)  model(), binding consts, stories as #[test]
+  bank-worker  (cdylib, wasm)      export_model!, HTTP routes
+  bank-infra   (bin, native)       stack program calling crucible_iac::run
+  bank-e2e     (native tests)      HTTP conformance against $BANK_URL (#[ignore] by default)
+spikes/        (excluded from workspace)
+```
+Dependency direction: `core ← host ← {memory, cloudflare}`; `bindings ← {core, cloudflare, iac-cloudflare}`;
+`iac ← iac-cloudflare → core` (Manifest only). IaC crates never depend on host/cloudflare. `worker` sits under
+`[target.'cfg(target_arch = "wasm32")'.dependencies]`.
+
+**Key refinement over Alchemy:** commit/deliver/drain logic is written once in `crucible-host` against a tiny sync
+`SqlConn` trait, implemented by rusqlite (tests) and DO SQLite (prod), so stories and conformance tests run the exact
+SQL production runs. (Alchemy keeps separate InMemory and DurableObjects implementations of its Platform.)
+
+### Core API sketch (`crucible-core`)
+All domain functions are sync associated fns — pure, no services, never cross an `.await`.
+```rust
+pub trait Event: Serialize + DeserializeOwned + Clone + Debug + 'static {
+    fn kind(&self) -> &'static str;           // persisted discriminator, stable forever
+    fn rev(&self) -> u32 { 1 }                // stored from day 1, used by upcasters later
+}
+pub trait Command: Serialize + DeserializeOwned + Debug + 'static {
+    const NAME: &'static str;
+    type Reply: Serialize + DeserializeOwned + Debug + 'static;
+    type Rejection: Serialize + DeserializeOwned + Debug + PartialEq + 'static; // never persisted
+}
+pub trait Aggregate: Sized + 'static {
+    const NAME: &'static str;
+    const STATE_REV: u32 = 1;                 // bump ⇒ snapshot discarded, state refolded from local log
+    type State: Serialize + DeserializeOwned + Clone + Debug;
+    type Event: Event;
+    fn initial() -> Self::State;
+    fn evolve(state: &mut Self::State, e: &Self::Event);
+}
+pub trait Handles<C: Command>: Aggregate {   // per-command typed reply + rejection
+    fn decide(s: &Self::State, cmd: &C, cx: &Cx<'_>) -> Result<Vec<Self::Event>, C::Rejection>;
+    fn reply(after: &Self::State, events: &[Self::Event]) -> C::Reply;
+}
+pub trait ViewOf<A: Aggregate>: View { fn keys(e: &Envelope<A::Event>) -> Keys; fn evolve(s: &mut Self::State, e: &Envelope<A::Event>); }
+pub trait PolicyOf<A: Aggregate>: Policy { fn keys(e: &Envelope<A::Event>) -> Keys; fn react(e: &Envelope<A::Event>, fx: &mut Effects); }
+// Effects::send::<Agg, Cmd>(id, cmd) (deterministic command id) | Effects::enqueue(Binding<Queue<M>>, &msg)
+
+Model::builder("Bank")
+    .aggregate::<Account>(|a| a.handles::<Open>().handles::<Deposit>().handles::<Withdraw>())
+    .view::<AccountSummary>(|v| v.of::<Account>())
+    .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
+    .build()   // Result<Model, Vec<DefinitionError>> — every error at once, like Alchemy's Kernel.make
+```
+Typed edges, erased middle: the builder monomorphises closures into `Arc<dyn AggregateKit>` / `ConsumerKit` operating
+on JSON (`HandleInput → Handled::{Rejected | Accepted{state, version, events, reply, deliveries}}`); fan-out to
+consumers is computed at commit (mirrors `alchemy/packages/domain/src/Platform.ts:284-315, 543-633`).
+`model.manifest()` → `{model, class_name, do_binding, required_bindings, wire_rev}` for the IaC layer.
+Fingerprint = sha256 of an explicitly key-sorted canonical JSON (don't rely on `serde_json::Map` order).
+
+### Cloudflare runtime (`crucible-cloudflare`)
+- **Export:** `#[durable_object]` can't wrap a generic, so a `macro_rules!` expands in the user crate:
+  `crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::model);` → a struct holding a
+  non-generic `Host` (model cached in a `thread_local!` `OnceCell`) delegating `fetch`/`alarm`. User crate depends on
+  `worker` directly (macro paths).
+- **One multiplexed DO class per model** (Alchemy's approach). Object names `Bank.agg:Account/a-1`,
+  `Bank.view:AccountSummary/a-1`, `Bank.policy:WelcomeBonus/a-1`; identity read from `state.id().name()` (works
+  for `get_by_name` ids, S0.1), recorded on first touch and asserted.
+- **Per-object SQLite tables:** `crucible_meta` (kind, name, key, version, state, state_rev, schema),
+  `crucible_events` (seq PK, kind, rev, payload, meta, command_id, at), `crucible_receipts` (command_id PK,
+  fingerprint, first/last seq, reply, token), `crucible_outbox` (id, target, body, attempts, next_at; index on
+  target,id), `crucible_checkpoints` (source PK, seq), `crucible_inbox` (views; enables local rebuild),
+  `crucible_jobs` (alarm multiplex), `crucible_dead` (dead letters).
+- **Atomic commit (one sync section, no `.await`):** receipt check (same fingerprint → stored receipt; different →
+  `CommandIdReused`) → load meta (refold if `state_rev` changed) → `kit.handle` (rejection ⇒ return, nothing
+  written) → insert events → `UPDATE meta … WHERE version = ?old` (fence) → receipt + outbox rows → upsert drain
+  job + raw (non-awaited) `setAlarm(now)`, all inside `transactionSync` called via `js_sys` (validated in S0.2:
+  commit, rollback on `Err`, rollback on panic, alarm rolled back with the tx). Implicit write coalescing is **not**
+  a fallback: it persists partial writes on `Err`/panic.
+- **Panics (S0.2):** a panic is a wasm trap that kills wasm-bindgen-futures' queue, so the request never responds
+  (>150 s in prod); the shim re-initialises the instance on the next call. So: the Worker front races every DO call
+  against a timeout (→ 503); crucible crates deny `unwrap`/`expect`/`panic`/indexing via clippy; a logging panic
+  hook; documented "decide/evolve must not panic"; `worker-build --panic-unwind` (nightly) evaluated in M6.
+- **Delivery:** alarm drains ≤6 lanes (one per target) × ≤128 rows in order via `stub.fetch(POST /deliver)` (or
+  `queue.send_batch` for Queue targets); delete-after-2xx; backoff via `next_at`; dead-letter after N attempts;
+  never drain inline (call-depth limits); never throw from `alarm()`.
+- **Consumers:** `/deliver` skips `seq <= checkpoint[source]`; views evolve + append inbox; policies `react` and
+  write effects to their own outbox with command ids `sha256(policy‖key‖source‖seq‖i)` (effectively-once).
+- **Consistency:** receipts carry a token listing the view targets this commit actually reached `(source, seq)`;
+  `GET /view/{view}/{key}?token=` waits server-side (oneshot waiters) up to a timeout, else 202 + current state.
+  This fixes the case where an `atLeast {stream, version}` read could wait forever on a key the event never routed to.
+- **Worker front:** typed `Client::from_env(&env, "DOMAIN")` → `send::<Account, Withdraw>(id, cmd, opts)` /
+  `read::<AccountSummary>(key).at_least(&token)`, plus an optional generic router
+  (`POST /cmd/{agg}/{id}/{command}` + `Idempotency-Key`; 200 receipt / 422 rejection / 409 reused).
+
+### Runtime ↔ infra bridge (Rust's answer to Alchemy's "run the program twice")
+- The native infra binary links `bank-domain` (platform-neutral) and reads `model().manifest()` for class name,
+  DO binding and required bindings — no plan-time execution of worker code needed.
+- Typed bindings are shared consts: `pub const LEDGER_DB: Binding<D1> = Binding::new("LEDGER_DB");` used as
+  `env.d1_of(LEDGER_DB)` in wasm and `worker.bind(LEDGER_DB, &db)` in infra (`Bindable<K>` ⇒ a Queue can't be bound
+  to a `Binding<D1>`; a missing required binding fails at plan time).
+- `DomainWorker` runs a pinned `worker-build --release`, collects `build/` modules (JS shim, `*_bg.wasm`) with
+  content types, hashes them into props, and computes DO migrations (`new_sqlite_classes` on first deploy; class
+  rename/delete refused unless explicitly allowed). The provider keeps `migration_tag` in attrs and sends a
+  migration (with `old_tag`) only when the class set changes: re-sending an applied one fails with 412/10079 (S0.4).
+
+### IaC engine (`crucible-iac`, native, tokio)
+```rust
+pub trait Resource: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {   // = Props
+    const TYPE: &'static str;  type Attrs: Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
+}
+#[async_trait] pub trait Provider<R: Resource>: Send + Sync + 'static {
+    fn diff(&self, news: &R, olds: &R, attrs: &R::Attrs) -> Diff;          // Noop | Update | Replace{delete_first}
+    async fn reconcile(&self, cx: &ApplyCx, news: &R, prior: Option<(&R, &R::Attrs)>) -> Result<R::Attrs>; // observe→ensure→sync
+    async fn delete(&self, cx: &ApplyCx, props: &R, attrs: &R::Attrs) -> Result<()>;          // 404 ⇒ Ok
+    async fn read(&self, cx: &ApplyCx, props: &R, attrs: &R::Attrs) -> Result<Option<R::Attrs>>; // drift (later)
+}
+```
+- `Input<T> = Value(T) | Ref(Expr)`; refs serialise as `{"$crucible":{"ref":{fqn,path}}}` sentinels; a JSON walk
+  yields DAG edges; `Handle<R>` exposes typed outputs (e.g. `db.id() -> Output<String>`).
+- Plan: run stack closure → lock + load state → diff (changes depending on a changing upstream are re-diffed at
+  apply) → orphan rows become Deletes. Provider registry keyed by `TYPE`, so `destroy` works from state alone.
+- Apply: one task per node waiting on upstream; write-ahead statuses `Creating/Updating/Replacing/Deleting` with
+  `old` snapshot → provider call → `Created`; replace = create-before-delete with a GC node after downstream updates.
+- State: `trait StateStore { lock, list, put, delete }`; `LocalFileStore` at
+  `.crucible/state/{stack}/{stage}/{fqn}.json` (tmp+rename) with an O_EXCL lock file (Alchemy has no local lock).
+  `Secret<String>` stores only a hash in state; value read from env and uploaded as `secret_text`.
+- Physical names `{stack}-{stage}-{id}-{base32(instance_id)[..8]}` (≤63 chars); Workers tagged
+  `crucible:stack/stage/fqn`. CLI is a library: `crucible_iac::run(|stack| …)` →
+  `bank-infra plan|deploy|destroy|dev|outputs --stage S [--yes]`.
+- Hand-written reqwest (rustls) Cloudflare client unwrapping `{success, errors, result}` with 429/5xx retry.
+  Endpoints: multipart `PUT /accounts/{a}/workers/scripts/{name}`, `/scripts/{name}/subdomain`,
+  `/workers/subdomain`, `/d1/database`, `/queues`, `/queues/{id}/consumers`.
+- Deferred: cycles/precreate, drift, adopt, remote state (R2 conditional put or a DO), nuke, KV/R2/routes/domains.
+
+## Milestones (Bank app as the running reference)
+Bank: `Account` aggregate (`Open`, `Deposit`, `Withdraw`; rejections `NotOpen`, `InsufficientFunds{balance,
+requested}`), `AccountSummary` view (balance, tx count), `WelcomeBonus` policy (on `Opened` → `Deposit{10}`).
+
+**Phase 0: scaffold + timeboxed spikes (in `spikes/`, each can invalidate the design)** — ✅ done 2026-12-09, all
+spikes passed locally and in production; see `spikes/FINDINGS.md`.
+- Scaffold: `git init`, workspace `Cargo.toml`, `rust-toolchain.toml`, dual MIT/Apache-2.0 license,
+  `rustup target add wasm32-unknown-unknown`, `cargo install worker-build --locked`, wrangler via `npx wrangler@4`.
+- S0.1 export: a dependency crate's `macro_rules!` emits a `#[durable_object]` wrapping a non-generic Host →
+  `worker-build --release && npx wrangler@4 dev`, `curl :8787/obj/x` → 200.
+- S0.2 atomicity (riskiest): `transactionSync` via `js_sys` — (a) `Err` from the closure rolls back,
+  (b) a panic rolls back and the next request succeeds, (c) a non-awaited `setAlarm` inside commits and fires,
+  (d) implicit coalescing as a control. Run locally and on the real account.
+- S0.3 transport: alarm drains 6 lanes × 128 rows via `stub.fetch`; chain A→B→C via alarms; no depth errors.
+- S0.4 direct upload: reqwest multipart PUT of `worker-build` output with `new_sqlite_classes` to the real
+  account; re-upload; record the `build/` file list and content types.
+- S0.5 size/cold start: core + serde_json + Bank with `opt-level="z"` + LTO; record wasm size and cold-start p50.
+
+**M1: core + host + memory + stories (native)** — ✅ done 2026-12-09. `crucible-core`, `crucible-host`,
+`crucible-memory`, `crucible-conformance`, `examples/bank/bank-domain`; 35 tests, clippy `-D warnings` clean, core/host/
+bank/conformance build for wasm32 with no tokio/mio/getrandom. Covered: resend (same receipt), `CommandIdReused`,
+`STATE_REV` refold (and the loud failure without a bump), view `REV` refold from the inbox, panic in `decide` rolls back
+and the object recovers, poison delivery dead-lettered without blocking, per-source order and exactly-once effects
+under seeded faults (failed deliveries + lost acks), unasserted events/rejections/dead letters fail stories.
+Mutation-checked: an off-by-one in consumer dedupe and a disabled receipt check are both caught.
+Decisions and deviations from the sketch above:
+- `given` (`Memory::record` / `AggregateKit::record`) fans out to views only, never policies (Alchemy parity: history
+  must not re-trigger side effects).
+- `Command::Rejection` does not require `PartialEq`; stories compare JSON.
+- Views keep an inbox (`UNIQUE(source, seq)`), which doubles as a second dedupe layer: a redelivery that slips past
+  the checkpoint fails and is retried into the dead-letter table rather than double-applied. Conformance therefore
+  checks dead letters (`Driver::dead_letters`).
+- Policy command rejections are delivered (they are domain outcomes) and journaled; stories assert them with
+  `then_rejected_by`.
+- The async `Domain` client trait moves to M2, where the Worker front needs it; conformance has its own `Driver`.
+- To validate on DO SQLite in M2: reading `sqlite_master` (used so reads never create storage), `RETURNING` (version
+  fence) and upserts; whether two alarm invocations can overlap on one object (if so, add a drain lease).
+
+**M2: Cloudflare runtime, local**: `bank-worker` with a temporary hand-written `wrangler.toml`; e2e + conformance
+over HTTP; chaos run (`CRUCIBLE_FAULT_DELIVER=0.3`) asserting views converge and the bonus applies once; a test
+route that panics inside `decide` must yield a 503 from the front within the timeout, and the next command succeeds.
+
+**M3: IaC engine with a fake in-memory provider**: create→noop, update, replace ordering, crash injection after the
+write-ahead row → recovery, orphan delete, destroy order, lock contention.
+
+**M4: Cloudflare providers + real deploy**: `WorkerScript`, `WorkersDev`, `D1Database`, `Queue`, `QueueConsumer`,
+`DomainWorker`; deploy Bank to the user's account.
+
+**M5:** `crucible-macros` (derive Event/Command, #[aggregate]); D1 projections (batched, idempotent upsert by
+`stream:seq`) + D1 migrations; Queue enqueue effects + consumer; consistency tokens end-to-end; receipt GC job
+(retention > max outbox retry window); `bank-infra dev` (renders `wrangler.jsonc` from the graph, runs wrangler dev).
+
+**M6 (backlog):** upcaster registry, durable timers/scheduled commands via `crucible_jobs`, sagas/process managers,
+backfill for consumers added after history exists, multi-aggregate Decisions (2PC), WebSocket live views
+(hibernation), crypto-shredding, drift/adopt, remote state store on a DO, interleaving explorer for stories.
+
+## Verification
+- Phase 0: the curl/assert scripts per spike, run under `npx wrangler@4 dev` and (S0.2, S0.4) on the real account;
+  findings recorded in `spikes/FINDINGS.md`, plan adjusted before M1.
+- M1: `cargo test -p crucible-core -p crucible-host -p crucible-memory -p crucible-conformance -p bank-domain`;
+  `cargo build -p bank-domain --target wasm32-unknown-unknown`;
+  `cargo tree -p crucible-core -e normal --target wasm32-unknown-unknown | grep -E 'tokio|mio|getrandom'` is empty.
+- M2: `npx wrangler@4 dev` then `BANK_URL=http://localhost:8787 cargo test -p bank-e2e -- --ignored`.
+- M3: `cargo test -p crucible-iac`.
+- M4: `cargo run -p bank-infra -- deploy --stage $USER` prints URL →
+  `BANK_URL=<url> cargo test -p bank-e2e -- --ignored` → redeploy shows `0 to change` → a code change shows exactly
+  one Worker update → `destroy --yes` → API lists no scripts/D1/queues with the stack prefix.
+
+## Top risks
+1. ~~`transactionSync` rollback semantics on wasm trap~~ — retired by S0.2 (rolls back; instance recovers).
+2. Panic = hung request + instance reset; poison deliveries — front timeout, clippy denies, dead-letter table,
+   `catch_unwind` in the memory runtime, docs; `--panic-unwind` later.
+3. ~~`#[durable_object]` path hygiene~~ retired by S0.1; `worker-build` output drift remains (pin 0.9.x).
+4. Semantic gaps in v1: consumers added after history see nothing until backfill (M6); hot view keys fan-in;
+   ~2 MB DO SQLite row cap on state blobs (enforce at commit); names are forever (rename = orphaned objects).
+5. rusqlite vs DO SQLite parity (no `BEGIN`, limited `PRAGMA`) — vanilla SQL, conformance on both.
+
+## Alchemy files to consult while implementing
+- `packages/domain/src/Platform.ts` (HandleInput/Handled/Delivery/receipt contracts, Kit/Store split)
+- `packages/domain/src/DurableObjects.ts` (commitOnce ~1502, persist ~1632, outbox queue/drain ~642-784, view ~2519, policy ~3024)
+- `packages/domain/src/Kernel.ts` (commitOf ~1222, fanOut ~984, validation ~339), `Story.ts` (make ~1250, settle ~1419)
+- `packages/alchemy/src/Provider.ts`, `Plan.ts`, `Apply.ts`, `State/LocalState.ts`, `Output.ts`
+- `packages/cloudflare/src/Workers/WorkerProvider.ts` (putWorkerScript ~961, DO migrations ~3356, ~6297)

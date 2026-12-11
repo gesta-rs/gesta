@@ -1,0 +1,102 @@
+//! # crucible-conformance
+//!
+//! What every Crucible platform must do, as scenarios over the [`fixture`] model. A platform
+//! passes by implementing [`Driver`] (front-door send, read, settle) and running [`run_all`]:
+//! in-process for `crucible-memory`, over HTTP for a Worker under `wrangler dev` or deployed.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
+
+use std::fmt;
+
+use crucible_core::Address;
+use crucible_host::{CommandRequest, CommandResponse, Snapshot};
+
+pub mod fixture;
+mod scenarios;
+
+/// How the suite reaches a platform running [`fixture::model`].
+///
+/// Futures need not be `Send` (Workers' are not).
+#[allow(async_fn_in_trait)]
+pub trait Driver {
+    /// Send a command to an aggregate instance through the platform's front door.
+    async fn send(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+    ) -> Result<CommandResponse, String>;
+
+    async fn read(&self, target: &Address) -> Result<Snapshot, String>;
+
+    /// Let deliveries caused so far make progress. In memory: run until idle. Over HTTP: wait.
+    async fn settle(&self) -> Result<(), String>;
+
+    /// Messages the platform gave up on since the run started, described for humans. Every
+    /// scenario is designed to dead-letter nothing, so any entry fails the run.
+    async fn dead_letters(&self) -> Result<Vec<String>, String>;
+
+    /// How many settle-and-check rounds an eventual check gets before failing.
+    fn patience(&self) -> u32 {
+        1
+    }
+
+    /// Prefix for every id a run touches, so runs against a persistent deployment never collide.
+    fn run_id(&self) -> String;
+}
+
+/// Each scenario's name and outcome.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub results: Vec<(&'static str, Result<(), String>)>,
+}
+
+impl Report {
+    pub fn passed(&self) -> bool {
+        self.results.iter().all(|(_, result)| result.is_ok())
+    }
+
+    pub fn failures(&self) -> Vec<(&'static str, &str)> {
+        self.results
+            .iter()
+            .filter_map(|(name, result)| result.as_ref().err().map(|e| (*name, e.as_str())))
+            .collect()
+    }
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (name, result) in &self.results {
+            match result {
+                Ok(()) => writeln!(f, "  ok    {name}")?,
+                Err(error) => writeln!(f, "  FAIL  {name}: {error}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run every scenario, in order, and report each one's outcome.
+pub async fn run_all<D: Driver>(driver: &D) -> Report {
+    let mut report = Report::default();
+    macro_rules! run {
+        ($($scenario:ident),* $(,)?) => {
+            $(report.results.push((stringify!($scenario), scenarios::$scenario(driver).await));)*
+        };
+    }
+    run!(
+        accepted_commands_reply_and_commit,
+        rejections_commit_nothing,
+        resends_return_the_original_receipt,
+        reused_command_ids_are_refused,
+        untouched_objects_read_as_initial,
+        views_converge_across_streams,
+        deliveries_keep_per_source_order,
+        policy_effects_apply_once,
+    );
+    report
+        .results
+        .push(("nothing_was_dead_lettered", scenarios::nothing_was_dead_lettered(driver).await));
+    report
+}

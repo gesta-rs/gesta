@@ -1,0 +1,14 @@
+name = "crucible-spike"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[[durable_objects.bindings]]
+name = "SPIKE"
+class_name = "SpikeObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SpikeObject"]

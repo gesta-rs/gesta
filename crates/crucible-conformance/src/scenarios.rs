@@ -1,0 +1,228 @@
+use crucible_core::{Address, Context, Json, SendMeta, StreamId};
+use crucible_host::{CommandRequest, CommandResponse, Receipt, Snapshot};
+use serde_json::json;
+
+use crate::{
+    Driver,
+    fixture::{Activity, Ledger, Mirror, Totals, mirror_of},
+};
+
+type Outcome = Result<(), String>;
+
+fn ensure(condition: bool, message: impl FnOnce() -> String) -> Outcome {
+    if condition { Ok(()) } else { Err(message()) }
+}
+
+/// A top-level field of a snapshot's JSON state (`null` if absent).
+fn field(snapshot: &Snapshot, key: &str) -> Json {
+    snapshot.state.get(key).cloned().unwrap_or(Json::Null)
+}
+
+fn ledger(id: &str) -> Address {
+    Address::aggregate(<Ledger as crucible_core::Aggregate>::NAME, id)
+}
+
+fn view(name: &str, key: &str) -> Address {
+    Address::view(name, key)
+}
+
+fn request(command_id: &str, command: &str, payload: Json) -> CommandRequest {
+    CommandRequest {
+        command: command.to_string(),
+        payload,
+        meta: SendMeta {
+            command_id: command_id.to_string(),
+            correlation_id: command_id.to_string(),
+            context: Context::new(),
+        },
+    }
+}
+
+fn credit(command_id: &str, amount: u64) -> CommandRequest {
+    request(command_id, "Credit", json!({ "amount": amount }))
+}
+
+fn accepted(response: CommandResponse) -> Result<Receipt, String> {
+    match response {
+        CommandResponse::Accepted { receipt } => Ok(receipt),
+        other => Err(format!("expected acceptance, got {other:?}")),
+    }
+}
+
+/// Settle and read until `done` holds, within the driver's patience.
+async fn read_until<D: Driver>(
+    driver: &D,
+    target: &Address,
+    done: impl Fn(&Snapshot) -> bool,
+) -> Result<Snapshot, String> {
+    let mut last = None;
+    for _ in 0..driver.patience().max(1) {
+        driver.settle().await?;
+        let snapshot = driver.read(target).await?;
+        if done(&snapshot) {
+            return Ok(snapshot);
+        }
+        last = Some(snapshot);
+    }
+    Err(format!("{target} never reached the expected state; last read {last:?}"))
+}
+
+/// Ids unique to one scenario of one run: `{run}-{scenario}:{name}`.
+fn ids<D: Driver>(driver: &D, scenario: &str) -> impl Fn(&str) -> String {
+    let prefix = format!("{}-{scenario}", driver.run_id());
+    move |name| format!("{prefix}:{name}")
+}
+
+pub(crate) async fn accepted_commands_reply_and_commit<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "accept");
+    let target = ledger(&id("l"));
+    let receipt = accepted(driver.send(&target, &credit(&id("c1"), 10)).await?)?;
+    ensure(receipt.stream == StreamId::new("Ledger", id("l")), || {
+        format!("wrong stream {receipt:?}")
+    })?;
+    ensure((receipt.version, receipt.events) == (1, 1), || {
+        format!("expected version 1 with 1 event, got {receipt:?}")
+    })?;
+    ensure(receipt.reply == json!({ "balance": 10 }), || format!("wrong reply {}", receipt.reply))?;
+    ensure(!receipt.duplicate, || "a first send is not a duplicate".into())?;
+    let snapshot = driver.read(&target).await?;
+    ensure(snapshot == Snapshot { version: 1, state: json!({ "balance": 10 }) }, || {
+        format!("wrong snapshot {snapshot:?}")
+    })
+}
+
+pub(crate) async fn rejections_commit_nothing<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "reject");
+    let target = ledger(&id("l"));
+    let response =
+        driver.send(&target, &request(&id("d1"), "Debit", json!({ "amount": 5 }))).await?;
+    let expected = json!({ "type": "Insufficient", "balance": 0, "requested": 5 });
+    ensure(response == CommandResponse::Rejected { rejection: expected }, || {
+        format!("expected an Insufficient rejection, got {response:?}")
+    })?;
+    let snapshot = driver.read(&target).await?;
+    ensure(snapshot.version == 0, || format!("a rejection must not commit: {snapshot:?}"))
+}
+
+pub(crate) async fn resends_return_the_original_receipt<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "resend");
+    let target = ledger(&id("l"));
+    let first = accepted(driver.send(&target, &credit(&id("c1"), 7)).await?)?;
+    let again = accepted(driver.send(&target, &credit(&id("c1"), 7)).await?)?;
+    ensure(again.duplicate, || format!("a resend must be flagged duplicate: {again:?}"))?;
+    ensure(Receipt { duplicate: false, ..again.clone() } == first, || {
+        format!("a resend must return the original receipt:\n  first {first:?}\n  again {again:?}")
+    })?;
+    let snapshot = driver.read(&target).await?;
+    ensure(snapshot.version == 1, || format!("a resend must not commit again: {snapshot:?}"))
+}
+
+pub(crate) async fn reused_command_ids_are_refused<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "reuse");
+    let target = ledger(&id("l"));
+    accepted(driver.send(&target, &credit(&id("c1"), 1)).await?)?;
+    let response = driver.send(&target, &credit(&id("c1"), 2)).await?;
+    ensure(response == CommandResponse::CommandIdReused { command_id: id("c1") }, || {
+        format!("expected CommandIdReused, got {response:?}")
+    })?;
+    let snapshot = driver.read(&target).await?;
+    ensure(snapshot == Snapshot { version: 1, state: json!({ "balance": 1 }) }, || {
+        format!("a refused command must not commit: {snapshot:?}")
+    })
+}
+
+pub(crate) async fn untouched_objects_read_as_initial<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "untouched");
+    let aggregate = driver.read(&ledger(&id("never"))).await?;
+    ensure(aggregate == Snapshot { version: 0, state: json!({ "balance": 0 }) }, || {
+        format!("wrong initial aggregate {aggregate:?}")
+    })?;
+    let totals = driver.read(&view(<Totals as crucible_core::View>::NAME, &id("never"))).await?;
+    ensure(totals.version == 0 && field(&totals, "credits") == json!(0), || {
+        format!("wrong initial view {totals:?}")
+    })
+}
+
+pub(crate) async fn views_converge_across_streams<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "views");
+    for ledger_name in ["a", "b", "c"] {
+        for n in 1..=4u64 {
+            let command_id = id(&format!("{ledger_name}{n}"));
+            accepted(driver.send(&ledger(&id(ledger_name)), &credit(&command_id, n)).await?)?;
+        }
+    }
+    for ledger_name in ["a", "b", "c"] {
+        let key = id(ledger_name);
+        let totals = read_until(driver, &view(<Totals as crucible_core::View>::NAME, &key), |s| {
+            field(s, "credits") == json!(4)
+        })
+        .await?;
+        ensure(
+            field(&totals, "balance") == json!(10) && field(&totals, "in_order") == json!(true),
+            || format!("{key}: wrong totals {totals:?}"),
+        )?;
+    }
+    let prefix = crate::fixture::prefix_of(&id("a")).to_string();
+    let activity =
+        read_until(driver, &view(<Activity as crucible_core::View>::NAME, &prefix), |s| {
+            field(s, "events") == json!(12)
+        })
+        .await?;
+    ensure(activity.version == 12, || format!("fan-in must apply each event once: {activity:?}"))
+}
+
+pub(crate) async fn deliveries_keep_per_source_order<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "order");
+    let target = ledger(&id("l"));
+    accepted(driver.send(&target, &credit(&id("c0"), 100)).await?)?;
+    for n in 1..=9u64 {
+        let command = if n % 3 == 0 {
+            request(&id(&format!("c{n}")), "Debit", json!({ "amount": n }))
+        } else {
+            credit(&id(&format!("c{n}")), n)
+        };
+        accepted(driver.send(&target, &command).await?)?;
+    }
+    let totals = read_until(driver, &view(<Totals as crucible_core::View>::NAME, &id("l")), |s| {
+        field(s, "last_seq") == json!(10)
+    })
+    .await?;
+    ensure(field(&totals, "in_order") == json!(true), || {
+        format!("events arrived out of order: {totals:?}")
+    })?;
+    ensure((field(&totals, "credits"), field(&totals, "debits")) == (json!(7), json!(3)), || {
+        format!("wrong counts {totals:?}")
+    })
+}
+
+pub(crate) async fn policy_effects_apply_once<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "policy");
+    let source = ledger(&id("src"));
+    let mirrored = ledger(&mirror_of(&id("src")));
+    let command = request(&id("c1"), "Credit", json!({ "amount": 5, "mirror": true }));
+    accepted(driver.send(&source, &command).await?)?;
+    let snapshot = read_until(driver, &mirrored, |s| s.version >= 1).await?;
+    ensure(snapshot == Snapshot { version: 1, state: json!({ "balance": 5 }) }, || {
+        format!(
+            "{} must credit the mirror once: {snapshot:?}",
+            <Mirror as crucible_core::Policy>::NAME
+        )
+    })?;
+
+    // A resend is deduped at the source, so the policy has nothing new to react to.
+    let again = accepted(driver.send(&source, &command).await?)?;
+    ensure(again.duplicate, || format!("expected a duplicate receipt, got {again:?}"))?;
+    driver.settle().await?;
+    let snapshot = driver.read(&mirrored).await?;
+    ensure(snapshot.version == 1, || format!("the mirror was credited twice: {snapshot:?}"))
+}
+
+/// Runs last: a correct platform never gives up on a scenario's message (a redelivery that the
+/// receiver refuses, for example, retries until it is dead-lettered).
+pub(crate) async fn nothing_was_dead_lettered<D: Driver>(driver: &D) -> Outcome {
+    driver.settle().await?;
+    let dead = driver.dead_letters().await?;
+    ensure(dead.is_empty(), || {
+        format!("{} dead letter(s):\n    {}", dead.len(), dead.join("\n    "))
+    })
+}

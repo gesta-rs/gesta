@@ -1,0 +1,11 @@
+/target
+**/target
+# worker-build output
+**/build/
+# wrangler local state
+**/.wrangler/
+**/node_modules/
+# crucible IaC local state (may contain resource ids; secrets are hashed, never stored)
+.crucible/
+.dev.vars
+.env

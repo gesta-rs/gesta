@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+# Members are listed explicitly; an unmatched glob such as "crates/*" is treated as a literal path.
+members = [
+    "crates/crucible-core",
+    "crates/crucible-host",
+    "crates/crucible-memory",
+    "crates/crucible-conformance",
+    "examples/bank/bank-domain",
+]
+# Spikes are throwaway experiments with their own toolchain needs (wasm-only, worker-build);
+# keep them out of `cargo test --workspace`.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/TODO/crucible"
+publish = false
+
+[workspace.dependencies]
+crucible-core = { path = "crates/crucible-core" }
+crucible-host = { path = "crates/crucible-host" }
+crucible-memory = { path = "crates/crucible-memory" }
+crucible-conformance = { path = "crates/crucible-conformance" }
+# Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
+worker = "0.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+pollster = "1"
+
+[profile.release]
+# Worker bundles: favour size; LTO lets wasm-opt and the linker drop unused serde monomorphisations.
+opt-level = "z"
+lto = true
+codegen-units = 1

@@ -1,0 +1,14 @@
+[package]
+name = "spike-worker"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike user crate: expands spike_host::export_host! and routes requests to objects"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The #[durable_object] macro emits `::worker::...` paths, so a user crate must depend on `worker` directly.
+worker = { workspace = true }
+spike-host = { path = "../do-host" }
