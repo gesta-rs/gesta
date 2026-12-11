@@ -1,0 +1,620 @@
+//! The Cloudflare REST API: account-scoped requests, the `{success, errors, result}` envelope,
+//! retries and pagination, over a [`Transport`] that tests can replace.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+use std::time::Duration;
+
+use futures_util::future::LocalBoxFuture;
+use serde::Deserialize;
+use serde_json::Value as Json;
+
+/// The API's base URL.
+pub const API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        })
+    }
+}
+
+/// One file of a multipart body.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Part {
+    pub name: String,
+    pub file_name: Option<String>,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Part {
+    // Never the bytes: a Worker's metadata part carries its secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Part({:?}, {}, {} bytes)", self.name, self.content_type, self.bytes.len())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    Empty,
+    Json(Json),
+    Multipart(Vec<Part>),
+}
+
+/// A request to an account-scoped endpoint. `path` follows `/accounts/{account}`, so the
+/// account id never appears in requests or errors built from them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub method: Method,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub body: Body,
+}
+
+impl Request {
+    fn new(method: Method, path: impl Into<String>, body: Body) -> Self {
+        Self { method, path: path.into(), query: Vec::new(), body }
+    }
+
+    pub fn get(path: impl Into<String>) -> Self {
+        Self::new(Method::Get, path, Body::Empty)
+    }
+
+    pub fn delete(path: impl Into<String>) -> Self {
+        Self::new(Method::Delete, path, Body::Empty)
+    }
+
+    pub fn post(path: impl Into<String>, json: Json) -> Self {
+        Self::new(Method::Post, path, Body::Json(json))
+    }
+
+    pub fn put(path: impl Into<String>, json: Json) -> Self {
+        Self::new(Method::Put, path, Body::Json(json))
+    }
+
+    pub fn patch(path: impl Into<String>, json: Json) -> Self {
+        Self::new(Method::Patch, path, Body::Json(json))
+    }
+
+    pub fn multipart(method: Method, path: impl Into<String>, parts: Vec<Part>) -> Self {
+        Self::new(method, path, Body::Multipart(parts))
+    }
+
+    #[must_use]
+    pub fn query(mut self, name: &str, value: impl ToString) -> Self {
+        self.query.push((name.to_owned(), value.to_string()));
+        self
+    }
+}
+
+/// What came back: the status, the JSON body (`null` if it was not JSON), and any
+/// `Retry-After` hint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Response {
+    pub status: u16,
+    pub body: Json,
+    pub retry_after: Option<Duration>,
+}
+
+/// Carries requests to the API. [`Http`] is the real one; tests use a fake cloud.
+pub trait Transport {
+    /// Send one request, without retrying. `Err` means no response was received (the request
+    /// may or may not have taken effect).
+    fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>>;
+
+    /// Wait before retrying.
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()>;
+}
+
+/// One entry of the envelope's `errors`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub code: u32,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// A request that did not succeed, after any retries.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub struct ApiError {
+    pub method: Method,
+    pub path: String,
+    /// The HTTP status, or 0 if no response was received.
+    pub status: u16,
+    pub errors: Vec<Message>,
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}: ", self.method, self.path)?;
+        if self.status == 0 {
+            f.write_str("no response")?;
+        } else {
+            write!(f, "HTTP {}", self.status)?;
+        }
+        for (i, e) in self.errors.iter().enumerate() {
+            let sep = if i == 0 { ": " } else { "; " };
+            if e.code == 0 {
+                write!(f, "{sep}{}", e.message)?;
+            } else {
+                write!(f, "{sep}[{}] {}", e.code, e.message)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ApiError {
+    pub fn has_code(&self, code: u32) -> bool {
+        self.errors.iter().any(|e| e.code == code)
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.status == 404
+    }
+
+    /// Whether any error message contains `text` (case-insensitive), for errors whose codes
+    /// are not documented.
+    pub fn mentions(&self, text: &str) -> bool {
+        let text = text.to_ascii_lowercase();
+        self.errors.iter().any(|e| e.message.to_ascii_lowercase().contains(&text))
+    }
+}
+
+impl From<ApiError> for crucible_iac::ProviderError {
+    fn from(e: ApiError) -> Self {
+        Self::new(e.to_string())
+    }
+}
+
+/// How failed requests are retried: throttling (429, code 971), server errors (5xx) and
+/// requests that got no response, with exponential backoff and jitter. Retrying a request that
+/// may have taken effect is safe because providers look for what an earlier attempt made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    /// Retries after the first attempt.
+    pub retries: u32,
+    pub base: Duration,
+    pub cap: Duration,
+    /// The longest `Retry-After` honoured.
+    pub hint_cap: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            retries: 6,
+            base: Duration::from_millis(250),
+            cap: Duration::from_secs(5),
+            hint_cap: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Retry {
+    /// No retries (for tests that inject every failure themselves).
+    pub fn none() -> Self {
+        Self { retries: 0, ..Self::default() }
+    }
+
+    fn delay(&self, attempt: u32, hint: Option<Duration>) -> Duration {
+        if let Some(hint) = hint {
+            return hint.min(self.hint_cap);
+        }
+        let exp = self.base.saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX));
+        // Up to 1/8 extra, from the clock: enough to spread concurrent retries apart.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let jitter = exp / 8 * (nanos % 1000) / 1000;
+        (exp + jitter).min(self.cap)
+    }
+}
+
+/// Set `key` on a JSON object (built with `json!`, so always an object).
+pub(crate) fn set(object: &mut Json, key: &str, value: Json) {
+    if let Some(map) = object.as_object_mut() {
+        map.insert(key.to_owned(), value);
+    }
+}
+
+fn retryable(response: Option<&Response>) -> bool {
+    match response {
+        None => true,
+        Some(r) => {
+            r.status == 429
+                || r.status >= 500
+                || errors_of(&r.body).iter().any(|e| e.code == 971 || e.code == 10013)
+        }
+    }
+}
+
+fn errors_of(body: &Json) -> Vec<Message> {
+    body.get("errors")
+        .and_then(|e| serde_json::from_value::<Vec<Message>>(e.clone()).ok())
+        .unwrap_or_default()
+}
+
+struct Inner {
+    transport: Box<dyn Transport>,
+    retry: Retry,
+    /// The account's workers.dev subdomain, once looked up (Cloudflare throttles repeats).
+    subdomain: RefCell<Option<String>>,
+}
+
+/// A Cloudflare account's API. Cheap to clone; clones share the transport.
+#[derive(Clone)]
+pub struct Api {
+    inner: Rc<Inner>,
+}
+
+impl fmt::Debug for Api {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Api").field("retry", &self.inner.retry).finish_non_exhaustive()
+    }
+}
+
+impl Api {
+    pub fn new(transport: impl Transport + 'static) -> Self {
+        Self::with_retry(transport, Retry::default())
+    }
+
+    pub fn with_retry(transport: impl Transport + 'static, retry: Retry) -> Self {
+        Self {
+            inner: Rc::new(Inner {
+                transport: Box::new(transport),
+                retry,
+                subdomain: RefCell::new(None),
+            }),
+        }
+    }
+
+    /// The account named by `CLOUDFLARE_ACCOUNT_ID`, with the token in `CLOUDFLARE_API_TOKEN`.
+    /// Missing variables are reported by the first request, so commands that make none (such
+    /// as `plan`) work without them.
+    pub fn from_env() -> Self {
+        Self::new(Http::from_env())
+    }
+
+    /// Send `request`, retrying as [`Retry`] says, and return the whole response body.
+    pub async fn send(&self, request: &Request) -> Result<Json, ApiError> {
+        let retry = self.inner.retry;
+        let mut attempt = 0;
+        loop {
+            let response = self.inner.transport.send(request).await;
+            let ok = response.as_ref().ok();
+            if let Some(r) = ok
+                && (200..300).contains(&r.status)
+                && r.body.get("success").and_then(Json::as_bool) != Some(false)
+            {
+                return Ok(r.body.clone());
+            }
+            if attempt < retry.retries && retryable(ok) {
+                let delay = retry.delay(attempt, ok.and_then(|r| r.retry_after));
+                self.inner.transport.sleep(delay).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(match response {
+                Ok(r) => ApiError {
+                    method: request.method,
+                    path: request.path.clone(),
+                    status: r.status,
+                    errors: errors_of(&r.body),
+                },
+                Err(message) => ApiError {
+                    method: request.method,
+                    path: request.path.clone(),
+                    status: 0,
+                    errors: vec![Message { code: 0, message }],
+                },
+            });
+        }
+    }
+
+    /// Send `request` and return the envelope's `result`.
+    pub async fn call(&self, request: &Request) -> Result<Json, ApiError> {
+        let mut body = self.send(request).await?;
+        Ok(body.get_mut("result").map(Json::take).unwrap_or(Json::Null))
+    }
+
+    /// Every item of a list endpoint, following page numbers or cursors.
+    pub async fn list(&self, request: &Request) -> Result<Vec<Json>, ApiError> {
+        let mut items = Vec::new();
+        let mut page = 1u32;
+        let mut cursor: Option<String> = None;
+        // A bound, in case an endpoint keeps answering with a next page.
+        for _ in 0..200 {
+            let mut paged = request.clone();
+            match &cursor {
+                Some(cursor) => paged = paged.query("cursor", cursor),
+                None => paged = paged.query("page", page).query("per_page", 100),
+            }
+            let body = self.send(&paged).await?;
+            let batch = body.get("result").and_then(Json::as_array).cloned().unwrap_or_default();
+            let empty = batch.is_empty();
+            items.extend(batch);
+            let info = body.get("result_info");
+            if let Some(next) =
+                info.and_then(|i| i.get("cursor")).and_then(Json::as_str).filter(|c| !c.is_empty())
+            {
+                if cursor.as_deref() == Some(next) || empty {
+                    break;
+                }
+                cursor = Some(next.to_owned());
+                continue;
+            }
+            let total = info.and_then(|i| i.get("total_pages")).and_then(Json::as_u64);
+            match total {
+                Some(total) if u64::from(page) < total && !empty => page += 1,
+                _ => break,
+            }
+        }
+        Ok(items)
+    }
+
+    /// The account's workers.dev subdomain (looked up once per `Api`).
+    pub async fn workers_subdomain(&self) -> Result<String, ApiError> {
+        if let Some(subdomain) = self.inner.subdomain.borrow().clone() {
+            return Ok(subdomain);
+        }
+        let request = Request::get("/workers/subdomain");
+        let result = self.call(&request).await?;
+        let Some(subdomain) = result.get("subdomain").and_then(Json::as_str).map(str::to_owned)
+        else {
+            return Err(ApiError {
+                method: request.method,
+                path: request.path,
+                status: 404,
+                errors: vec![Message {
+                    code: 0,
+                    message: "this account has no workers.dev subdomain; choose one in the \
+                              Cloudflare dashboard (Workers & Pages), then deploy again"
+                        .into(),
+                }],
+            });
+        };
+        *self.inner.subdomain.borrow_mut() = Some(subdomain.clone());
+        Ok(subdomain)
+    }
+
+    pub(crate) async fn pause(&self, duration: Duration) {
+        self.inner.transport.sleep(duration).await;
+    }
+}
+
+/// The real transport: HTTPS to [`API_BASE`] with a bearer token.
+pub struct Http {
+    client: reqwest::Client,
+    base: String,
+    token: Option<String>,
+    account: Option<String>,
+}
+
+impl fmt::Debug for Http {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Http")
+            .field("base", &self.base)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("account", &self.account.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Http {
+    pub fn new(token: Option<String>, account: Option<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .user_agent(concat!("crucible-iac-cloudflare/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
+        Self { client, base: API_BASE.to_owned(), token, account }
+    }
+
+    pub fn from_env() -> Self {
+        let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+        Self::new(var("CLOUDFLARE_API_TOKEN"), var("CLOUDFLARE_ACCOUNT_ID"))
+    }
+
+    async fn exchange(&self, request: &Request) -> Result<Response, String> {
+        let (Some(token), Some(account)) = (&self.token, &self.account) else {
+            return Err(
+                "set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to reach Cloudflare".into()
+            );
+        };
+        let url = format!("{}/accounts/{account}{}", self.base, request.path);
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
+            Method::Patch => reqwest::Method::PATCH,
+            Method::Delete => reqwest::Method::DELETE,
+        };
+        let mut builder = self.client.request(method, url).bearer_auth(token).query(&request.query);
+        match &request.body {
+            Body::Empty => {}
+            Body::Json(json) => {
+                builder = builder
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(json.to_string());
+            }
+            Body::Multipart(parts) => {
+                let mut form = reqwest::multipart::Form::new();
+                for part in parts {
+                    let mut file = reqwest::multipart::Part::bytes(part.bytes.clone())
+                        .mime_str(&part.content_type)
+                        .map_err(|e| format!("content type {}: {e}", part.content_type))?;
+                    if let Some(name) = &part.file_name {
+                        file = file.file_name(name.clone());
+                    }
+                    form = form.part(part.name.clone(), file);
+                }
+                builder = builder.multipart(form);
+            }
+        }
+        // `without_url`: the URL holds the account id.
+        let response = builder.send().await.map_err(|e| e.without_url().to_string())?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let text = response.text().await.map_err(|e| e.without_url().to_string())?;
+        let body = serde_json::from_str(&text).unwrap_or(Json::Null);
+        Ok(Response { status, body, retry_after })
+    }
+}
+
+impl Transport for Http {
+    fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
+        Box::pin(self.exchange(request))
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// Answers from a script, recording requests and sleeps.
+    #[derive(Default)]
+    struct Scripted {
+        answers: RefCell<VecDeque<Result<Response, String>>>,
+        seen: Rc<RefCell<Vec<Request>>>,
+        slept: Rc<RefCell<Vec<Duration>>>,
+    }
+
+    impl Transport for Scripted {
+        fn send<'a>(&'a self, r: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
+            self.seen.borrow_mut().push(r.clone());
+            let answer = self.answers.borrow_mut().pop_front().unwrap();
+            Box::pin(async move { answer })
+        }
+        fn sleep(&self, d: Duration) -> LocalBoxFuture<'static, ()> {
+            self.slept.borrow_mut().push(d);
+            Box::pin(async {})
+        }
+    }
+
+    fn ok(body: Json) -> Result<Response, String> {
+        Ok(Response { status: 200, body, retry_after: None })
+    }
+
+    fn status(status: u16, body: Json) -> Result<Response, String> {
+        Ok(Response { status, body, retry_after: None })
+    }
+
+    #[test]
+    fn throttling_and_server_errors_are_retried_and_client_errors_are_not() {
+        let t = Scripted::default();
+        let (seen, slept) = (t.seen.clone(), t.slept.clone());
+        t.answers.borrow_mut().extend([
+            Ok(Response {
+                status: 429,
+                body: Json::Null,
+                retry_after: Some(Duration::from_secs(3)),
+            }),
+            status(503, Json::Null),
+            Err("connection reset".into()),
+            ok(json!({ "success": true, "result": { "id": "x" } })),
+            status(
+                400,
+                json!({ "success": false, "errors": [{ "code": 7502, "message": "exists" }] }),
+            ),
+        ]);
+        let api = Api::new(t);
+        let result = pollster::block_on(api.call(&Request::get("/d1/database/x"))).unwrap();
+        assert_eq!(result, json!({ "id": "x" }));
+        assert_eq!(seen.borrow().len(), 4);
+        let slept = slept.borrow().clone();
+        assert_eq!(slept[0], Duration::from_secs(3), "Retry-After is honoured");
+        assert!(slept[1] >= Duration::from_millis(500) && slept[2] >= Duration::from_secs(1));
+
+        let error =
+            pollster::block_on(api.call(&Request::post("/d1/database", json!({})))).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.has_code(7502) && error.mentions("EXISTS"));
+        assert_eq!(error.to_string(), "POST /d1/database: HTTP 400: [7502] exists");
+        assert_eq!(seen.borrow().len(), 5, "a 400 is not retried");
+    }
+
+    #[test]
+    fn retries_give_up_and_report_what_went_wrong() {
+        let t = Scripted::default();
+        t.answers.borrow_mut().extend([Err("timed out".to_string()), Err("timed out".to_string())]);
+        let api = Api::with_retry(t, Retry { retries: 1, ..Retry::default() });
+        let error = pollster::block_on(api.send(&Request::get("/queues"))).unwrap_err();
+        assert_eq!(error.to_string(), "GET /queues: no response: timed out");
+        // `success: false` with a 200 is a failure too.
+        let t = Scripted::default();
+        t.answers.borrow_mut().push_back(ok(json!({ "success": false, "errors": [] })));
+        let error = pollster::block_on(Api::new(t).send(&Request::get("/x"))).unwrap_err();
+        assert_eq!(error.status, 200);
+    }
+
+    #[test]
+    fn lists_follow_pages_and_cursors() {
+        let t = Scripted::default();
+        let seen = t.seen.clone();
+        t.answers.borrow_mut().extend([
+            ok(json!({ "result": [1, 2], "result_info": { "page": 1, "total_pages": 2 } })),
+            ok(json!({ "result": [3], "result_info": { "page": 2, "total_pages": 2 } })),
+        ]);
+        let api = Api::new(t);
+        let items = pollster::block_on(api.list(&Request::get("/queues"))).unwrap();
+        assert_eq!(items, [json!(1), json!(2), json!(3)]);
+        assert!(seen.borrow()[1].query.contains(&("page".into(), "2".into())));
+
+        let t = Scripted::default();
+        let seen = t.seen.clone();
+        t.answers.borrow_mut().extend([
+            ok(json!({ "result": ["a"], "result_info": { "cursor": "c1" } })),
+            ok(json!({ "result": ["b"], "result_info": { "cursor": "" } })),
+        ]);
+        let items = pollster::block_on(Api::new(t).list(&Request::get("/x"))).unwrap();
+        assert_eq!(items, [json!("a"), json!("b")]);
+        assert!(seen.borrow()[1].query.contains(&("cursor".into(), "c1".into())));
+    }
+
+    #[test]
+    fn debug_output_hides_credentials_and_upload_contents() {
+        let http = Http::new(Some("tok-123".into()), Some("acct-456".into()));
+        let shown = format!("{http:?}");
+        assert!(!shown.contains("tok-123") && !shown.contains("acct-456"), "{shown}");
+        let part = Part {
+            name: "metadata".into(),
+            file_name: None,
+            content_type: "application/json".into(),
+            bytes: br#"{"bindings":[{"type":"secret_text","text":"s3cret"}]}"#.to_vec(),
+        };
+        let shown = format!("{:?}", Request::multipart(Method::Put, "/x", vec![part]));
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+}

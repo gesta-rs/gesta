@@ -1,0 +1,57 @@
+//! # crucible-iac-cloudflare
+//!
+//! Cloudflare resources for [`crucible_iac`], over the REST API (no wrangler):
+//!
+//! - [`WorkerScript`]: a Worker's modules, bindings (D1, queues, vars, secrets), Durable Object
+//!   classes (declared on every upload) and workers.dev route. [`DomainWorker`] declares a
+//!   Crucible model's Worker from its manifest, building it with worker-build.
+//! - [`D1Database`], [`Queue`] and [`QueueConsumer`].
+//!
+//! Register the providers with [`providers`]:
+//!
+//! ```ignore
+//! let api = Api::from_env(); // CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+//! crucible_iac::run("bank", crucible_iac_cloudflare::providers(&api), |stack| { /* … */ }).await
+//! ```
+//!
+//! Every provider observes before it acts: it finds what an earlier, interrupted attempt made
+//! (by recorded id, else by the derived name) instead of making another, so a deploy can be
+//! retried after any crash. Requests that are throttled, fail on the server or get no answer
+//! are retried with backoff.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
+
+mod api;
+mod bundle;
+mod d1;
+mod domain;
+mod queue;
+mod worker;
+
+pub use api::{
+    API_BASE, Api, ApiError, Body, Http, Message, Method, Part, Request, Response, Retry, Transport,
+};
+pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
+pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME};
+pub use domain::{COMPATIBILITY_DATE, DomainWorker};
+pub use queue::{
+    ConsumerSettings, MAX_QUEUE_NAME, Queue, QueueAttrs, QueueConsumer, QueueConsumerAttrs,
+    QueueConsumers, QueueSettings, Queues,
+};
+pub use worker::{
+    Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
+    content_type, durable_object_exports,
+};
+
+use crucible_iac::Providers;
+
+/// Every Cloudflare provider, over `api`.
+pub fn providers(api: &Api) -> Providers {
+    Providers::new()
+        .with::<WorkerScript>(WorkerScripts { api: api.clone() })
+        .with::<D1Database>(D1Databases { api: api.clone() })
+        .with::<Queue>(Queues { api: api.clone() })
+        .with::<QueueConsumer>(QueueConsumers { api: api.clone() })
+}

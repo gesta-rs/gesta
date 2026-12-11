@@ -1,0 +1,26 @@
+[package]
+name = "crucible-iac-cloudflare"
+description = "Cloudflare resources for crucible-iac: Worker scripts (with Durable Objects and workers.dev), D1 databases, Queues and their consumers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Native only. Talks to the Cloudflare REST API directly (no wrangler); HTTP runs on the caller's
+# tokio runtime.
+[dependencies]
+crucible-core = { workspace = true }
+crucible-iac = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+pollster = { workspace = true }
+tokio = { workspace = true, features = ["time", "rt", "macros"] }
+ureq = { workspace = true }

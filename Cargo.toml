@@ -9,9 +9,11 @@ members = [
     "crates/crucible-conformance/worker",
     "crates/crucible-cloudflare",
     "crates/crucible-iac",
+    "crates/crucible-iac-cloudflare",
     "examples/bank/bank-domain",
     "examples/bank/bank-worker",
     "examples/bank/bank-e2e",
+    "examples/bank/bank-infra",
 ]
 # Spikes are throwaway experiments with their own toolchain needs (wasm-only, worker-build);
 # keep them out of `cargo test --workspace`.
@@ -32,6 +34,7 @@ crucible-memory = { path = "crates/crucible-memory" }
 crucible-conformance = { path = "crates/crucible-conformance" }
 crucible-cloudflare = { path = "crates/crucible-cloudflare" }
 crucible-iac = { path = "crates/crucible-iac" }
+crucible-iac-cloudflare = { path = "crates/crucible-iac-cloudflare" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
 worker = "0.9.0"
@@ -42,6 +45,9 @@ thiserror = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 pollster = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# Cloudflare REST client for the IaC providers (rustls; multipart for Worker uploads).
+reqwest = { version = "0.13", features = ["multipart", "query"] }
+tokio = { version = "1", default-features = false }
 # Blocking HTTP client for native tests that drive Workers (wrangler dev or deployed).
 ureq = { version = "3", features = ["json"] }
 

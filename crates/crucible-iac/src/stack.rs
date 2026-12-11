@@ -44,6 +44,12 @@ impl Stack {
         &self.stage
     }
 
+    /// Report a problem found while declaring the stack, such as a failed build or a missing
+    /// secret. Planning refuses to go on, and lists it with every other problem.
+    pub fn error(&mut self, message: impl Into<String>) {
+        self.errors.push(message.into());
+    }
+
     /// Declare a resource under `id` (unique in the stack; `/` separates namespaces).
     pub fn add<R: Resource>(&mut self, id: &str, props: R) -> Handle<R> {
         let handle = Handle { fqn: id.to_owned(), _resource: PhantomData };

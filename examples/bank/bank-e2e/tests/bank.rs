@@ -4,6 +4,8 @@
 //! BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 //! ```
 //!
+//! Against a deployment (`bank-infra`), also set `BANK_ACCESS_KEY` to the key it was deployed with.
+//!
 //! Every test uses fresh account ids, so runs never collide, and waits for views to converge
 //! rather than assuming delivery timing (it must also pass under injected faults).
 
@@ -19,6 +21,8 @@ use serde_json::{Value, json};
 struct Bank {
     base: String,
     agent: ureq::Agent,
+    /// `Authorization` header value, for a deployed bank.
+    authorization: Option<String>,
 }
 
 fn bank() -> Bank {
@@ -28,7 +32,8 @@ fn bank() -> Bank {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    Bank { base: base.trim_end_matches('/').to_string(), agent }
+    let authorization = std::env::var("BANK_ACCESS_KEY").ok().map(|key| format!("Bearer {key}"));
+    Bank { base: base.trim_end_matches('/').to_string(), agent, authorization }
 }
 
 /// A unique id per call: run start (ms) plus a counter.
@@ -47,6 +52,9 @@ fn read(response: ureq::http::Response<ureq::Body>) -> (u16, Value) {
 impl Bank {
     fn post(&self, path: &str, key: Option<&str>, body: &str) -> (u16, Value) {
         let mut request = self.agent.post(format!("{}{path}", self.base));
+        if let Some(authorization) = &self.authorization {
+            request = request.header("authorization", authorization);
+        }
         if let Some(key) = key {
             request = request.header("idempotency-key", key);
         }
@@ -63,7 +71,11 @@ impl Bank {
     }
 
     fn get(&self, path: &str) -> (u16, Value) {
-        read(self.agent.get(format!("{}{path}", self.base)).call().unwrap())
+        let mut request = self.agent.get(format!("{}{path}", self.base));
+        if let Some(authorization) = &self.authorization {
+            request = request.header("authorization", authorization);
+        }
+        read(request.call().unwrap())
     }
 
     fn summary(&self, id: &str) -> Summary {
