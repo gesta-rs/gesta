@@ -660,6 +660,80 @@ fn a_client_passing_its_receipt_orders_its_next_command_after_it() {
     assert_eq!(memory.read(&counter("behind")).unwrap().version, 1, "nothing written");
 }
 
+/// One key per event: a commit of many events reaches as many view keys.
+struct PerSeq;
+
+impl View for PerSeq {
+    const NAME: &'static str = "PerSeq";
+    type State = u64;
+
+    fn initial(_: &str) -> u64 {
+        0
+    }
+}
+
+impl ViewOf<CounterV1> for PerSeq {
+    fn keys(e: &Envelope<Counted>) -> Keys {
+        Keys::one(e.seq.to_string())
+    }
+
+    fn evolve(applied: &mut u64, _: &Envelope<Counted>) {
+        *applied += 1;
+    }
+}
+
+#[test]
+fn a_commit_reaching_more_view_keys_than_a_token_lists_gets_a_flagged_token() {
+    use crucible_host::{MAX_MARKS, Token};
+    let model = Model::builder("Test")
+        .aggregate::<CounterV1>(|a| a.handles::<Add>())
+        .view::<PerSeq>(|v| v.of::<CounterV1>())
+        .build()
+        .unwrap();
+    let memory = Memory::new(model);
+    memory.set_skew(&counter("behind"), -20_000);
+    let stream = StreamId::new("Counter", "c");
+    let meta = |id: &str| SendMeta { command_id: id.into(), ..SendMeta::default() };
+    let events = |n: usize| vec![json!({ "type": "Added", "n": 1 }); n];
+    let accepted = |response: CommandResponse| match response {
+        CommandResponse::Accepted { receipt } => receipt,
+        other => panic!("{other:?}"),
+    };
+
+    // A commit whose marks fit lists them.
+    let fits = accepted(memory.record(&stream, &events(3), &meta("fits")).unwrap());
+    assert!(!fits.token_overflowed);
+    assert_eq!(Token::decode(&fits.token).unwrap().marks().count(), 3);
+
+    // One reaching more keys than fit gets a token that still decodes: the stamp alone, flagged.
+    let over = accepted(memory.record(&stream, &events(MAX_MARKS + 1), &meta("over")).unwrap());
+    let token = Token::decode(&over.token).unwrap();
+    assert!(over.token_overflowed && token.overflowed(), "{over:?}");
+    assert_eq!((token.marks().count(), token.hlc()), (0, over.hlc));
+
+    // A read after it answers at once, not caught up: it runs no delivery first.
+    let pending = memory.pending().unwrap();
+    let read = memory.read_after(&Address::view("PerSeq", "4"), &token).unwrap();
+    assert!(!read.caught_up);
+    assert_eq!(read.snapshot.version, 0);
+    assert_eq!(memory.pending().unwrap(), pending, "nothing delivered");
+    // Nor once everything is delivered: it cannot confirm anything.
+    memory.settle().unwrap();
+    let read = memory.read_after(&Address::view("PerSeq", "4"), &token).unwrap();
+    assert_eq!((read.caught_up, read.snapshot.version), (false, 1));
+
+    // A resend returns the same token, flagged.
+    let again = accepted(memory.record(&stream, &events(MAX_MARKS + 1), &meta("over")).unwrap());
+    assert!(again.duplicate && again.token_overflowed);
+    assert_eq!(again.token, over.token);
+
+    // Its stamp still orders the next command after it, on a clock 20 s behind.
+    let mut next = add("next", 1);
+    next.meta.hlc = token.hlc();
+    let next = accepted(memory.send(&counter("behind"), &next).unwrap());
+    assert!(next.hlc > over.hlc);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Upcasters: history written by older code is read in the current shape, everywhere.
 // ---------------------------------------------------------------------------------------------
@@ -983,6 +1057,66 @@ fn oversized_messages_fail_their_commit_and_lanes_are_cut_by_bytes() {
         memory.send(&counter("c"), &add(&format!("small-{n}"), 1)).unwrap();
     }
     assert_eq!(memory.settle().unwrap().alarms, 1, "one alarm drains every lane");
+}
+
+const ALERTS: crucible_core::Binding<crucible_core::bindings::Queue<String>> =
+    crucible_core::Binding::new("ALERTS");
+
+/// On `Added { n }`, enqueues a message whose body is `n` bytes.
+struct Alarm;
+
+impl Policy for Alarm {
+    const NAME: &'static str = "Alarm";
+}
+
+impl PolicyOf<CounterV1> for Alarm {
+    fn react(e: &Envelope<Counted>, effects: &mut Effects) {
+        let Counted::Added { n } = e.event;
+        effects.enqueue(ALERTS, &"x".repeat(n as usize));
+    }
+}
+
+#[test]
+fn a_queue_message_over_the_queue_limit_fails_its_commit() {
+    use crucible_host::MAX_QUEUE_MESSAGE_BYTES;
+    let model = Model::builder("Test")
+        .aggregate::<CounterV1>(|a| a.handles::<Add>())
+        .policy::<Alarm>(|p| p.of::<CounterV1>().enqueues(ALERTS))
+        .build()
+        .unwrap();
+    let memory = Memory::new(model);
+    // The envelope around a body: ids of the same length each time (seq 1–3, "m1"–"m3").
+    memory.send(&counter("c"), &add("m1", 1)).unwrap();
+    memory.settle().unwrap();
+    let queued = memory.queue("ALERTS");
+    let envelope = serde_json::to_string(&queued[0]).unwrap().len() - 1;
+
+    // Exactly at the limit is sent; a byte more is refused by the policy's commit, which the
+    // aggregate dead-letters (not retryable): nothing reaches the queue, nothing is written.
+    let most = (MAX_QUEUE_MESSAGE_BYTES - envelope) as u64;
+    memory.send(&counter("c"), &add("m2", most)).unwrap();
+    memory.send(&counter("c"), &add("m3", most + 1)).unwrap();
+    memory.settle().unwrap();
+    let bodies: Vec<usize> = memory
+        .queue("ALERTS")
+        .iter()
+        .map(|message| message.body.as_str().map_or(0, str::len))
+        .collect();
+    assert_eq!(bodies, [1, most as usize]);
+    let dead: Vec<_> = memory
+        .journal()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::DeadLettered { from, dead } => Some((from, dead.error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dead.len(), 1, "{dead:#?}");
+    assert_eq!(dead[0].0, "Test.agg:Counter/c");
+    assert!(dead[0].1.contains("a message to queue:ALERTS"), "{}", dead[0].1);
+    assert!(dead[0].1.contains(&format!("{MAX_QUEUE_MESSAGE_BYTES}-byte limit")), "{}", dead[0].1);
+    assert_eq!(memory.read(&Address::policy("Alarm", "c")).unwrap().version, 2, "m3 not applied");
+    assert_eq!(memory.pending().unwrap(), 0);
 }
 
 // ---------------------------------------------------------------------------------------------

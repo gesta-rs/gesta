@@ -2,8 +2,8 @@ use std::{cell::Cell, sync::Arc};
 
 use crucible_core::{
     Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, Message, Millis,
-    Model, ObjectKind, Outgoing, RecordInput, SendMeta, StoredEvent, StreamId, check_command_id,
-    fingerprint, hlc,
+    Model, ObjectKind, Outgoing, Queued, RecordInput, SendMeta, StoredEvent, StreamId,
+    check_command_id, fingerprint, hlc,
 };
 
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
@@ -29,6 +29,12 @@ const HOUR: Millis = 60 * 60 * 1_000;
 /// Command name used to fingerprint `record` calls (`$` cannot appear in registered names).
 const RECORD_COMMAND: &str = "$record";
 
+/// Largest message a policy may enqueue: its [`Queued`](crucible_core::Queued) envelope (id,
+/// body, correlation id) as JSON, which is what the queue lane sends. Cloudflare Queues take
+/// 128 KB a message; the margin covers the platform's own overhead. A commit that enqueues more
+/// is refused with [`HostError::TooLarge`], whatever [`Limits::max_message_bytes`] allows.
+pub const MAX_QUEUE_MESSAGE_BYTES: usize = 120 * 1024;
+
 /// Delivery and size limits. The defaults suit Durable Objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -45,7 +51,8 @@ pub struct Limits {
     /// strings over 8 MB; this leaves room for a row's other columns and for the outbox message
     /// (and a view's inbox row) that carries an event.
     pub max_value_bytes: usize,
-    /// Largest outbox message: an event or command with its envelope.
+    /// Largest outbox message: an event or command with its envelope. A queue message is also
+    /// held to [`MAX_QUEUE_MESSAGE_BYTES`].
     pub max_message_bytes: usize,
     /// Message bytes per lane per alarm (but always at least one message): bounds what a drain
     /// holds in memory and the size of one delivery request.
@@ -367,6 +374,7 @@ impl Object {
                 command_id: command_id.to_string(),
             }));
         }
+        let token = cols.str(5)?.to_string();
         Ok(Some(CommandResponse::Accepted {
             receipt: Receipt {
                 stream: self.stream()?,
@@ -376,7 +384,8 @@ impl Object {
                 reply: cols.json(3)?,
                 at: cols.u64(4)?,
                 duplicate: true,
-                token: cols.str(5)?.to_string(),
+                token_overflowed: overflowed(&token),
+                token,
                 hlc: cols.u64(6)?,
             },
         }))
@@ -475,6 +484,7 @@ impl Object {
                     reply: commit.reply,
                     at: now,
                     duplicate: false,
+                    token_overflowed: overflowed(&token),
                     token,
                     hlc: clock,
                 },
@@ -605,6 +615,20 @@ impl Object {
                     bytes: body.len(),
                     limit: self.limits.max_message_bytes,
                 });
+            }
+            // A queue takes far less than an outbox row: refuse now what the drain could only
+            // dead-letter.
+            if let Message::Enqueue { id, body, correlation_id } = &outgoing.message {
+                let queued =
+                    Queued { id: id.clone(), body, correlation_id: correlation_id.clone() };
+                let bytes = serde_json::to_string(&queued).map_err(HostError::corrupt)?.len();
+                if bytes > MAX_QUEUE_MESSAGE_BYTES {
+                    return Err(HostError::TooLarge {
+                        what: format!("a message to {}", outgoing.target),
+                        bytes,
+                        limit: MAX_QUEUE_MESSAGE_BYTES,
+                    });
+                }
             }
             conn.exec(
                 "INSERT INTO crucible_outbox (target, body, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
@@ -1348,9 +1372,14 @@ impl Object {
     }
 
     /// Whether this view key has applied everything `token` says it was sent. True for keys the
-    /// token never reached, and for objects that are not views.
+    /// token never reached, and for objects that are not views. Never true for an overflowed
+    /// token ([`Token::overflowed`]), which cannot say what was sent: platforms answer a read
+    /// after one at once, not caught up, rather than wait for what cannot happen.
     pub fn caught_up(&self, conn: &dyn SqlConn, token: &Token) -> Result<bool, HostError> {
         self.guard(|| {
+            if token.overflowed() {
+                return Ok(false);
+            }
             let marks = token.marks_for(&self.address);
             if marks.is_empty() {
                 return Ok(true);
@@ -1625,6 +1654,12 @@ impl Object {
         )?;
         Ok(meta)
     }
+}
+
+/// [`Receipt::token_overflowed`], read from the encoded token: the same for the receipt a commit
+/// returns and for the one a resend rebuilds from storage.
+fn overflowed(token: &str) -> bool {
+    Token::decode(token).is_ok_and(|token| token.overflowed())
 }
 
 /// A view's inbox row (`id, source, seq, event`) as a history entry.

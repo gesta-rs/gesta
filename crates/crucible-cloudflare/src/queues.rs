@@ -9,7 +9,7 @@
 use std::{future::Future, ops::Range, pin::pin, time::Duration};
 
 use crucible_core::{Message, Queued};
-use crucible_host::{ItemOutcome, Lane, LaneReport, Note};
+use crucible_host::{ItemOutcome, Lane, LaneReport, MAX_QUEUE_MESSAGE_BYTES, Note};
 use futures_util::future::{Either, select};
 use serde::de::DeserializeOwned;
 use worker::{Delay, Env, MessageBatch, MessageExt, console_error};
@@ -19,8 +19,6 @@ const BATCH_MESSAGES: usize = 100;
 /// Most bytes of message bodies one `send_batch` takes (the platform's limit is 256 KB; the margin
 /// covers per-message overhead).
 const BATCH_BYTES: usize = 240 * 1024;
-/// Largest body sent (the platform's limit is 128 KB a message).
-const MESSAGE_BYTES: usize = 120 * 1024;
 
 /// Send `lane` (every item a [`Message::Enqueue`]) to the queue bound as `queue`, in as few
 /// batches as the platform's limits allow, stopping at the first batch that fails.
@@ -51,9 +49,11 @@ pub(crate) async fn send_lane(
     let mut outcomes = Vec::with_capacity(messages.len());
     for range in batches(&sizes) {
         let Some(batch) = messages.get(range.clone()) else { break };
-        if range.len() == 1 && sizes.get(range.start).is_some_and(|size| *size > MESSAGE_BYTES) {
+        if range.len() == 1
+            && sizes.get(range.start).is_some_and(|size| *size > MAX_QUEUE_MESSAGE_BYTES)
+        {
             outcomes.push(ItemOutcome::failed(
-                format!("message too large for a queue (over {MESSAGE_BYTES} bytes)"),
+                format!("message too large for a queue (over {MAX_QUEUE_MESSAGE_BYTES} bytes)"),
                 false,
             ));
             break;
@@ -80,18 +80,19 @@ pub(crate) async fn send_lane(
 }
 
 /// Split messages of these sizes into consecutive batches within the platform's limits. A message
-/// over the per-message limit gets a batch of its own (and is then refused, not sent).
+/// over the per-message limit gets a batch of its own (and is then refused, not sent). Commits
+/// refuse such messages ([`MAX_QUEUE_MESSAGE_BYTES`]), so only one staged by older code can be.
 fn batches(sizes: &[usize]) -> Vec<Range<usize>> {
     let mut batches = Vec::new();
     let (mut start, mut bytes) = (0, 0usize);
     for (index, size) in sizes.iter().enumerate() {
         let full = index - start == BATCH_MESSAGES || bytes.saturating_add(*size) > BATCH_BYTES;
-        if index > start && (full || *size > MESSAGE_BYTES) {
+        if index > start && (full || *size > MAX_QUEUE_MESSAGE_BYTES) {
             batches.push(start..index);
             (start, bytes) = (index, 0);
         }
         bytes = bytes.saturating_add(*size);
-        if *size > MESSAGE_BYTES {
+        if *size > MAX_QUEUE_MESSAGE_BYTES {
             batches.push(index..index + 1);
             (start, bytes) = (index + 1, 0);
         }

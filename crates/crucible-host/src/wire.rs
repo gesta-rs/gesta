@@ -41,9 +41,16 @@ pub struct Receipt {
     #[serde(default)]
     pub duplicate: bool,
     /// Consistency token ([`crate::Token`], encoded): read a view "after" it to see this
-    /// command's effect on it. Empty when the command's events reached no view.
+    /// command's effect on it. It carries the commit's stamp, and a mark for each view key the
+    /// command's events reached (none, when they reached no view).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// True when the command's events reached more view keys than a token can list
+    /// ([`crate::MAX_MARKS`], [`crate::MAX_TOKEN_LEN`]): the token carries the stamp alone
+    /// ([`crate::Token::overflowed`]). It still orders the next command, but a read after it
+    /// answers at once, not caught up. Absent (false) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_overflowed: bool,
     /// The object's causal stamp after the command ([`crucible_core::hlc`]): its last event's,
     /// or for a command that recorded nothing, the latest before it. The token carries it too.
     #[serde(default)]

@@ -100,6 +100,7 @@ pub async fn run_all<D: Driver>(driver: &D) -> Report {
         deliveries_keep_per_source_order,
         policy_effects_apply_once,
         reads_after_a_token_see_the_write,
+        a_token_too_large_to_list_is_flagged,
     );
     report
         .results

@@ -262,7 +262,8 @@ impl Host {
 
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
     /// Deliveries keep arriving meanwhile: Durable Objects interleave requests at awaits that are
-    /// not storage operations, and each applied delivery wakes the wait for a re-check.
+    /// not storage operations, and each applied delivery wakes the wait for a re-check. An
+    /// overflowed token ([`Token::overflowed`]) never catches up: it answers at once.
     async fn read_after(&self, token: Rc<Token>, wait: Duration) -> Result<ReadAfter, Failure> {
         let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         loop {
@@ -271,7 +272,7 @@ impl Host {
             let caught_up =
                 self.tx(move |db, object| object.caught_up(db, &check).map(Applied::new))?;
             let remaining = deadline.saturating_sub(now());
-            if caught_up || remaining == 0 {
+            if caught_up || remaining == 0 || token.overflowed() {
                 let snapshot = self.tx(|db, object| object.read(db).map(Applied::new))?;
                 return Ok(ReadAfter { snapshot, caught_up });
             }

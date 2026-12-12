@@ -9,6 +9,11 @@
 //! A token also carries the causal stamp of what it was made from ([`crucible_core::hlc`]). A
 //! client that sends its next command with the token (to any aggregate) has that command's events
 //! stamped after the first command's, however far apart the two objects' clocks are.
+//!
+//! An encoded token is capped ([`MAX_MARKS`], [`MAX_TOKEN_LEN`]). A command whose events reach
+//! more view keys than fit, or a merge of that many, encodes as its stamp alone,
+//! [overflowed](Token::overflowed): it still orders the next command, but a read after it cannot
+//! tell whether a view key has caught up, so it answers at once, not caught up.
 
 use std::collections::BTreeMap;
 
@@ -21,11 +26,13 @@ const PREFIX: &str = "ct2.";
 const PREFIX_V1: &str = "ct1.";
 
 /// The longest encoded token [`Token::decode`] accepts. Tokens travel in URLs, and Cloudflare
-/// refuses URLs over 16 KiB anyway; the cap holds for every other way in too.
+/// refuses URLs over 16 KiB anyway; the cap holds for every other way in too. A token whose
+/// marks encode longer is encoded [overflowed](Token::overflowed).
 pub const MAX_TOKEN_LEN: usize = 16 * 1024;
 
 /// The most marks [`Token::decode`] accepts. A read checks the marks for its key each time the
-/// key applies a delivery, so a forged token must not make that check arbitrarily long.
+/// key applies a delivery, so a forged token must not make that check arbitrarily long. A token
+/// with more is encoded [overflowed](Token::overflowed).
 pub const MAX_MARKS: usize = 512;
 
 /// One view key a command reached: it must have applied `source` up to `seq`.
@@ -41,10 +48,12 @@ pub struct Mark {
 /// encoded ([`Token::encode`]); merge tokens to wait for several commands at once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Token {
-    /// (view, key, source) → seq.
+    /// (view, key, source) → seq. Always empty when `overflowed`.
     marks: BTreeMap<(String, String, StreamId), u64>,
     /// Causal stamp of the latest command it reflects (0: none).
     hlc: u64,
+    /// Some marks did not fit, so it lists none ([`Token::overflowed`]).
+    overflowed: bool,
 }
 
 /// The encoded form of the current format.
@@ -54,6 +63,8 @@ struct Encoded {
     hlc: u64,
     #[serde(rename = "m", default)]
     marks: Vec<(String, String, String, u64)>,
+    #[serde(rename = "o", default, skip_serializing_if = "std::ops::Not::not")]
+    overflowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -65,9 +76,18 @@ impl Token {
         Self::default()
     }
 
-    /// No marks and no stamp: reading after it never waits, sending with it orders nothing.
+    /// No marks, no stamp, not overflowed: reading after it never waits, sending with it orders
+    /// nothing.
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty() && self.hlc == 0
+        self.marks.is_empty() && self.hlc == 0 && !self.overflowed
+    }
+
+    /// Whether the token lost its marks because they did not fit an encoded token: past
+    /// [`MAX_MARKS`] marks, or past [`MAX_TOKEN_LEN`] encoded. It keeps its stamp, so it still
+    /// orders the next command. A read after it cannot tell whether a view key caught up, so it
+    /// answers at once, not caught up. Merging keeps the flag.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
     }
 
     /// The causal stamp of the latest command the token reflects (0 if it has none).
@@ -100,13 +120,22 @@ impl Token {
         token
     }
 
+    /// Also wait for `mark`. Does nothing to an [overflowed](Token::overflowed) token. A token
+    /// may hold more marks than fit an encoded one: [`Token::encode`] flags it.
     pub fn add(&mut self, mark: Mark) {
+        if self.overflowed {
+            return;
+        }
         let seq = self.marks.entry((mark.view, mark.key, mark.source)).or_insert(0);
         *seq = (*seq).max(mark.seq);
     }
 
-    /// Wait for both.
+    /// Wait for both. Overflowed if either is; its stamp is the later of the two.
     pub fn merge(&mut self, other: &Token) {
+        if other.overflowed {
+            self.overflowed = true;
+            self.marks.clear();
+        }
         for mark in other.marks() {
             self.add(mark);
         }
@@ -136,24 +165,37 @@ impl Token {
     }
 
     /// `ct2.` + base64url of `{"h": stamp, "m": [[view, key, source, seq], …]}`; empty for an
-    /// empty token.
+    /// empty token. Never what [`Token::decode`] refuses: when the marks do not fit
+    /// ([`MAX_MARKS`], [`MAX_TOKEN_LEN`]), it encodes `{"h": stamp, "m": [], "o": true}`, which decodes
+    /// [overflowed](Token::overflowed).
     pub fn encode(&self) -> String {
         if self.is_empty() {
             return String::new();
         }
-        let marks = self
-            .marks
-            .iter()
-            .map(|((view, key, source), seq)| (view.clone(), key.clone(), source.to_string(), *seq))
-            .collect();
-        // Serialising strings and integers cannot fail.
-        let json = serde_json::to_vec(&Encoded { hlc: self.hlc, marks }).unwrap_or_default();
+        if !self.overflowed && self.marks.len() <= MAX_MARKS {
+            let marks = self
+                .marks
+                .iter()
+                .map(|((view, key, source), seq)| {
+                    (view.clone(), key.clone(), source.to_string(), *seq)
+                })
+                .collect();
+            let text = Self::write(&Encoded { hlc: self.hlc, marks, overflowed: false });
+            if text.len() <= MAX_TOKEN_LEN {
+                return text;
+            }
+        }
+        Self::write(&Encoded { hlc: self.hlc, marks: Vec::new(), overflowed: true })
+    }
+
+    fn write(encoded: &Encoded) -> String {
+        // Serialising strings, integers and booleans cannot fail.
+        let json = serde_json::to_vec(encoded).unwrap_or_default();
         format!("{PREFIX}{}", base64url::encode(&json))
     }
 
-    /// Read an encoded token; refuses one longer than [`MAX_TOKEN_LEN`] or with more than
-    /// [`MAX_MARKS`] marks (a commit reaching that many view keys, or a merge of that many, needs
-    /// several reads).
+    /// Read an encoded token. Refuses one longer than [`MAX_TOKEN_LEN`] or with more than
+    /// [`MAX_MARKS`] marks: [`Token::encode`] never makes one, so it is forged or damaged.
     pub fn decode(text: &str) -> Result<Self, TokenError> {
         if text.is_empty() {
             return Ok(Self::new());
@@ -170,14 +212,14 @@ impl Token {
         let encoded = if v1 {
             let marks =
                 serde_json::from_slice(&json).map_err(|_| TokenError("not a list of marks"))?;
-            Encoded { hlc: 0, marks }
+            Encoded { hlc: 0, marks, overflowed: false }
         } else {
             serde_json::from_slice(&json).map_err(|_| TokenError("not a token"))?
         };
         if encoded.marks.len() > MAX_MARKS {
             return Err(TokenError("too many marks"));
         }
-        let mut token = Self { hlc: encoded.hlc, ..Self::new() };
+        let mut token = Self { hlc: encoded.hlc, overflowed: encoded.overflowed, ..Self::new() };
         for (view, key, source, seq) in encoded.marks {
             let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
             token.add(Mark { view, key, source, seq });
@@ -295,22 +337,82 @@ mod tests {
         assert_eq!(old.marks().count(), 1);
     }
 
+    /// Stamped 9, with a mark from source `A/{i}` for each `i` in `sources`, each with a key of
+    /// `key_len` bytes. With empty keys these are the shortest marks there are, so the mark cap
+    /// binds before the length cap.
+    fn token_of(sources: std::ops::Range<usize>, key_len: usize) -> Token {
+        let mut token = Token::new().with_hlc(9);
+        for i in sources {
+            let source = StreamId::new("A", i.to_string());
+            token.add(Mark { view: String::new(), key: "k".repeat(key_len), source, seq: 1 });
+        }
+        token
+    }
+
     #[test]
-    fn oversized_tokens_are_refused() {
-        // The shortest marks there are: with them the mark cap binds before the length cap.
-        let token_of = |marks: usize| {
-            let mut token = Token::new();
-            for i in 0..marks {
-                let source = StreamId::new("A", i.to_string());
-                token.add(Mark { view: String::new(), key: String::new(), source, seq: 1 });
-            }
-            token.encode()
+    fn tokens_whose_marks_do_not_fit_encode_their_stamp_flagged() {
+        // At the mark cap every mark is kept.
+        let most = Token::decode(&token_of(0..MAX_MARKS, 0).encode()).unwrap();
+        assert_eq!((most.marks().count(), most.overflowed()), (MAX_MARKS, false));
+
+        // At the length cap too: the one key that encodes to exactly MAX_TOKEN_LEN.
+        let unflagged_len = |key_len: usize| {
+            let marks = vec![(String::new(), "k".repeat(key_len), "A/0".into(), 1)];
+            Token::write(&Encoded { hlc: 9, marks, overflowed: false }).len()
         };
-        let most = token_of(MAX_MARKS);
-        assert!(most.len() <= MAX_TOKEN_LEN, "{} bytes", most.len());
-        assert_eq!(Token::decode(&most).unwrap().marks().count(), MAX_MARKS);
-        assert_eq!(Token::decode(&token_of(MAX_MARKS + 1)).unwrap_err().0, "too many marks");
+        let longest = (MAX_TOKEN_LEN * 3 / 4 - 64..MAX_TOKEN_LEN * 3 / 4)
+            .find(|key_len| unflagged_len(*key_len) == MAX_TOKEN_LEN)
+            .unwrap();
+        let text = token_of(0..1, longest).encode();
+        assert_eq!(text.len(), MAX_TOKEN_LEN);
+        assert!(!Token::decode(&text).unwrap().overflowed());
+
+        // One mark more, or one byte more: the stamp alone, flagged, and it still decodes.
+        for over in [token_of(0..MAX_MARKS + 1, 0), token_of(0..1, longest + 1)] {
+            assert!(!over.overflowed(), "only its encoding is flagged");
+            let text = over.encode();
+            let decoded = Token::decode(&text).unwrap();
+            assert!(decoded.overflowed() && !decoded.is_empty(), "{decoded:?}");
+            assert_eq!((decoded.marks().count(), decoded.hlc()), (0, 9));
+            assert_eq!(decoded.encode(), text, "a flagged token round-trips");
+        }
+    }
+
+    #[test]
+    fn merging_keeps_the_flag_and_the_latest_stamp() {
+        let flagged = Token::decode(&token_of(0..MAX_MARKS + 1, 0).encode()).unwrap();
+        let mut plain = Token::new().with_hlc(42);
+        plain.add(mark("Summary", "a/1", "a/1", 3));
+        let mut into_plain = plain.clone();
+        into_plain.merge(&flagged);
+        let mut into_flagged = flagged.clone();
+        into_flagged.merge(&plain);
+        for mut merged in [into_plain, into_flagged] {
+            assert!(merged.overflowed(), "{merged:?}");
+            assert_eq!((merged.marks().count(), merged.hlc()), (0, 42));
+            merged.add(mark("Summary", "a/2", "a/2", 1));
+            assert_eq!(merged.marks().count(), 0, "a flagged token takes no marks");
+            assert_eq!(Token::decode(&merged.encode()).unwrap(), merged);
+        }
+
+        // Two tokens that fit, whose merge does not: the merge encodes flagged.
+        let mut both = token_of(0..MAX_MARKS, 0);
+        both.merge(&token_of(MAX_MARKS..MAX_MARKS + 1, 0));
+        assert!(Token::decode(&both.encode()).unwrap().overflowed());
+    }
+
+    #[test]
+    fn forged_oversized_tokens_are_refused() {
+        let marks = (0..=MAX_MARKS).map(|i| (String::new(), String::new(), format!("A/{i}"), 1));
+        let forged = Token::write(&Encoded { hlc: 0, marks: marks.collect(), overflowed: false });
+        assert!(forged.len() <= MAX_TOKEN_LEN, "{} bytes", forged.len());
+        assert_eq!(Token::decode(&forged).unwrap_err().0, "too many marks");
         let long = format!("{PREFIX}{}", "A".repeat(MAX_TOKEN_LEN));
         assert_eq!(Token::decode(&long).unwrap_err().0, "too long");
+        // Marks forged into a flagged token are dropped: it lists none.
+        let marks = vec![("Summary".into(), "a/1".into(), "Account/a/1".into(), 3)];
+        let flagged = Token::write(&Encoded { hlc: 5, marks, overflowed: true });
+        let decoded = Token::decode(&flagged).unwrap();
+        assert_eq!((decoded.overflowed(), decoded.marks().count(), decoded.hlc()), (true, 0, 5));
     }
 }

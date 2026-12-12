@@ -1,5 +1,7 @@
 use crucible_core::{Address, Json, SendMeta, StreamId};
-use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Receipt, Snapshot, Token};
+use crucible_host::{
+    CommandRequest, CommandResponse, MAX_MARKS, Mark, ReadAfter, Receipt, Snapshot, Token,
+};
 use serde_json::json;
 
 use crate::{
@@ -279,4 +281,33 @@ pub(crate) async fn reads_after_a_token_see_the_write<D: Driver>(driver: &D) -> 
     // A resend returns the same token.
     let again = accepted(driver.send(&ledger(&id("a")), &credit(&id("c1"), 5)).await?)?;
     ensure(again.token == first.token, || format!("a resend must return the token: {again:?}"))
+}
+
+pub(crate) async fn a_token_too_large_to_list_is_flagged<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "overflow");
+    let totals = <Totals as crucible_core::View>::NAME;
+    let first = accepted(driver.send(&ledger(&id("a")), &credit(&id("c1"), 5)).await?)?;
+    // Merged with more marks than a token lists, it encodes its stamp alone, flagged. (A receipt
+    // gets the same from a commit reaching that many view keys; the fixture's reach two.)
+    let mut merged = Token::decode(&first.token).map_err(|e| e.to_string())?;
+    for i in 0..MAX_MARKS {
+        let other = id(&format!("other-{i}"));
+        let source = StreamId::new(<Ledger as crucible_core::Aggregate>::NAME, &other);
+        merged.add(Mark { view: totals.into(), key: other, source, seq: 1 });
+    }
+    let flagged = merged.encode();
+    let token = Token::decode(&flagged).map_err(|e| format!("the token must decode: {e}"))?;
+    ensure(token.overflowed() && token.hlc() == first.hlc, || {
+        format!("expected a flagged token carrying the stamp: {token:?}")
+    })?;
+
+    // A read after it cannot confirm anything, so it never claims to be caught up.
+    let read = driver.read_after(&view(totals, &id("a")), &flagged).await?;
+    ensure(!read.caught_up, || {
+        format!("a read after a flagged token must not be caught up: {read:?}")
+    })?;
+
+    // The credit itself is delivered as usual.
+    read_until(driver, &view(totals, &id("a")), |s| field(s, "balance") == json!(5)).await?;
+    Ok(())
 }

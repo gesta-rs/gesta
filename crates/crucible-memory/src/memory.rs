@@ -707,7 +707,8 @@ impl Memory {
 
     /// Read a view key after `token` (see [`Token`]): run alarms, earliest first, only until the
     /// key has applied what the token says it was sent. `caught_up` is false if nothing was left
-    /// to run first (the deliveries were dead-lettered).
+    /// to run first (the deliveries were dead-lettered), or at once, running nothing, for an
+    /// overflowed token ([`Token::overflowed`]).
     pub fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
@@ -715,6 +716,9 @@ impl Memory {
         let caught_up = loop {
             if inner.slot(&name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))? {
                 break true;
+            }
+            if token.overflowed() {
+                break false;
             }
             let Some(next) = inner.next_due(None) else { break false };
             alarms += 1;

@@ -35,7 +35,9 @@ pub mod wire;
 
 pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
 pub use error::{HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
-pub use object::{Applied, HistoryPage, Limits, Object, RefoldStep, SegmentPlan};
+pub use object::{
+    Applied, HistoryPage, Limits, MAX_QUEUE_MESSAGE_BYTES, Object, RefoldStep, SegmentPlan,
+};
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
 pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
