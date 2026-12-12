@@ -2,6 +2,9 @@
 //! (seen on the real API, or documented by Alchemy's providers):
 //!
 //! - names are unique per account (D1, queues); a queue takes one Worker consumer;
+//! - a new queue has Cloudflare's default settings unless its create sets some; every answer that
+//!   describes a queue (get, list, create, edit) reports them, and an edit changes only those it
+//!   sends;
 //! - an upload must bind D1 databases and queues that exist, and declare (in `exports`) every
 //!   Durable Object class the script already has, plus any its bindings name;
 //! - secrets an upload leaves out are kept until deleted;
@@ -291,12 +294,8 @@ impl Cloudflare {
                 Ok(json!([{ "results": results, "success": true, "meta": {} }]))
             }
             (Method::Get, ["queues"]) => {
-                let all: Vec<Json> = self
-                    .queues
-                    .borrow()
-                    .iter()
-                    .map(|(id, q)| json!({ "queue_id": id, "queue_name": q.name }))
-                    .collect();
+                let all: Vec<Json> =
+                    self.queues.borrow().iter().map(|(id, q)| queue_json(id, q)).collect();
                 Ok(Json::Array(all))
             }
             (Method::Post, ["queues"]) => {
@@ -305,20 +304,26 @@ impl Cloudflare {
                     return bad(11009, "queue name already taken");
                 }
                 let id = self.id("q");
-                self.queues
-                    .borrow_mut()
-                    .insert(id.clone(), Queue { name: name.clone(), settings: json!({}) });
-                Ok(json!({ "queue_id": id, "queue_name": name }))
+                let mut settings = json!({
+                    "delivery_delay": 0,
+                    "delivery_paused": false,
+                    "message_retention_period": 345_600,
+                });
+                merge(&mut settings, &body["settings"]);
+                let queue = Queue { name, settings };
+                let answer = queue_json(&id, &queue);
+                self.queues.borrow_mut().insert(id, queue);
+                Ok(answer)
             }
             (Method::Get, ["queues", id]) => match self.queues.borrow().get(*id) {
-                Some(q) => Ok(json!({ "queue_id": id, "queue_name": q.name })),
+                Some(q) => Ok(queue_json(id, q)),
                 None => not_found(11000, "queue"),
             },
             (Method::Patch, ["queues", id]) => {
                 let mut queues = self.queues.borrow_mut();
                 let Some(queue) = queues.get_mut(*id) else { return not_found(11000, "queue") };
-                queue.settings = body["settings"].clone();
-                Ok(json!({ "queue_id": id, "queue_name": queue.name }))
+                merge(&mut queue.settings, &body["settings"]);
+                Ok(queue_json(id, queue))
             }
             (Method::Delete, ["queues", id]) => {
                 let Some(name) = self.queues.borrow().get(*id).map(|q| q.name.clone()) else {
@@ -524,6 +529,17 @@ impl Cloudflare {
             Script { main, modules, bindings: bindings.clone(), classes, secrets, workers_dev },
         );
         Ok(json!({ "id": name, "etag": format!("etag-{}", self.request_count()) }))
+    }
+}
+
+fn queue_json(id: &str, queue: &Queue) -> Json {
+    json!({ "queue_id": id, "queue_name": queue.name, "settings": queue.settings })
+}
+
+/// Sets each field of `fields` (an object, or nothing) in `settings`.
+fn merge(settings: &mut Json, fields: &Json) {
+    for (field, value) in fields.as_object().into_iter().flatten() {
+        settings[field] = value.clone();
     }
 }
 
