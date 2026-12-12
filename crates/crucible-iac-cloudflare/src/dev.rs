@@ -22,8 +22,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, Source, WorkerScript,
-    api::set, providers,
+    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, Source, StoreSecret,
+    WorkerScript, api::set, providers,
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -184,6 +184,16 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
             Binding::SecretText { name, secret } => {
                 if let Ok(value) = secret.reveal() {
                     dev_vars.push((name.clone(), value));
+                }
+            }
+            // Local Secrets Store values can only be set by hand (`wrangler secrets-store`), so
+            // the value goes to `.dev.vars`, where `crucible_cloudflare::secret` falls back to it.
+            Binding::StoreSecret { name, secret_name, .. } => {
+                if let Some(target) = referenced::<StoreSecret>(stack, secret_name)? {
+                    let secret: StoreSecret = props(target)?;
+                    if let Ok(value) = secret.value.reveal() {
+                        dev_vars.push((name.clone(), value));
+                    }
                 }
             }
         }
@@ -490,7 +500,7 @@ mod tests {
     use crucible_iac::Secret;
 
     use super::*;
-    use crate::{ConsumerSettings, Module};
+    use crate::{ConsumerSettings, Module, SecretsStore};
 
     #[test]
     fn a_stack_renders_as_wrangler_config() {
@@ -501,6 +511,9 @@ mod tests {
         let jobs = stack.add("jobs", Queue::default());
         let named = stack.add("named", Queue::named("fixed-name"));
         let archive = stack.add("archive", R2Bucket::default());
+        let store = stack.add("store", SecretsStore::default());
+        let stored =
+            stack.add("stored", StoreSecret::new(&store, Secret::new("STORED", "from-the-store")));
         let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
             .durable_object("DOMAIN", "AppDomain")
             .d1("LEDGER", &db)
@@ -509,7 +522,8 @@ mod tests {
             .r2("ARCHIVE", &archive)
             .var("MODE", "local")
             .secret("KEY", Secret::new("KEY", "s3cr\"et"))
-            .secret("UNSET", Secret::new("UNSET_ELSEWHERE", "x"));
+            .secret("UNSET", Secret::new("UNSET_ELSEWHERE", "x"))
+            .store_secret("STORED", &stored);
         let script = stack.add("api", script);
         let settings = ConsumerSettings {
             batch_size: Some(10),
@@ -547,7 +561,16 @@ mod tests {
         );
         let mut dev_vars = rendered.dev_vars.clone();
         dev_vars.sort();
-        assert_eq!(dev_vars[0], ("KEY".to_owned(), "s3cr\"et".to_owned()));
+        // A Secrets Store secret goes to `.dev.vars` too, where `crucible_cloudflare::secret`
+        // finds it as a text binding.
+        assert_eq!(
+            dev_vars,
+            [
+                ("KEY".to_owned(), "s3cr\"et".to_owned()),
+                ("STORED".to_owned(), "from-the-store".to_owned()),
+                ("UNSET".to_owned(), "x".to_owned()),
+            ]
+        );
         assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
         assert_eq!(rendered.migrations[0].1, "migrations/ledger");
         assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);

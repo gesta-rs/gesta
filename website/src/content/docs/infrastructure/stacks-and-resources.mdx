@@ -109,7 +109,7 @@ A program registers its providers, one per type:
 ```
 
 `crucible_iac_cloudflare::run` registers the Cloudflare providers for you: `WorkerScript`,
-`D1Database`, `Queue`, `QueueConsumer` and `R2Bucket`. `DomainWorker` is not a resource type of its
+`D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore` and `StoreSecret`. `DomainWorker` is not a resource type of its
 own: it builds a crucible Worker and declares a `WorkerScript`. Each has a page under
 [Providers](/reference/providers/worker-script/). The engine's side of the contract is described in
 [The IaC engine](/how-it-works/iac-engine/).

@@ -36,8 +36,8 @@ them on when its `CRUCIBLE_ADMIN` var is `1`. Before the router, the bank's `fet
 ```rust snippet="examples/bank/bank-infra/src/main.rs#main"
 ```
 
-`bank-infra` hands the function that declares its stack, `bank`, to `crucible_iac_cloudflare::run`.
-That gives it a [command line](/reference/cli/): `plan`, `deploy`, `destroy`, `outputs`,
+`bank-infra` hands the function that declares its stack, `bank`, to a `Runner`, which looks
+secrets up in the environment, then in a `.env` file. That gives it a [command line](/reference/cli/): `plan`, `deploy`, `destroy`, `outputs`,
 `unprotect`, `unlock`, and `dev`, which this page uses.
 
 ## The database and the queue

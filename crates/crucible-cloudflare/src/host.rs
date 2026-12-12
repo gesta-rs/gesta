@@ -332,8 +332,9 @@ impl Host {
                     report
                 };
             }
-            // R2 buckets are archives, never outbox targets.
-            Some(Target::Binding { kind: BindingKind::R2, .. }) | None => {
+            // R2 buckets are archives and secrets are read, never outbox targets.
+            Some(Target::Binding { kind: BindingKind::R2 | BindingKind::StoreSecret, .. })
+            | None => {
                 return LaneReport::failed(lane, format!("unknown target {}", lane.target), false);
             }
         }

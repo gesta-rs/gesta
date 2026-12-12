@@ -165,6 +165,17 @@ delivery delay and four days' retention (345,600 s; at most 86,400 s on the Work
 An existing queue keeps the value it has. See
 [Queue](/reference/providers/queue/) and [QueueConsumer](/reference/providers/queue-consumer/).
 
+## Secrets Store
+
+Cloudflare's limits while Secrets Store is in beta. Crucible checks a value's size before sending
+it; the other limits are Cloudflare's to enforce.
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| stores per account | 1 | Cloudflare | none is created: [`SecretsStore`](/reference/providers/secrets-store/) adopts the account's store |
+| secrets per account | 100 | Cloudflare | the create is refused and the step fails |
+| value | 65,536 bytes | Cloudflare ([`MAX_STORE_SECRET_BYTES`](/api/crucible_iac_cloudflare/constant.MAX_STORE_SECRET_BYTES.html)) | the step fails before anything is sent |
+
 ## Names
 
 Domain names are checked when the model is built; every problem is reported at once.
@@ -186,11 +197,13 @@ Infrastructure names are checked when the stack is declared:
 | physical name | `{stack}-{stage}-{id}-{suffix}`, lowercased, other characters turned into `-`; the suffix is the instance id's first 8 characters; at most 63 characters, cutting the `{stack}-{stage}-{id}` part short, never the suffix |
 | local name (under `dev`) | `{stack}-{stage}-{id}`, with `/` turned into `-` |
 
-Worker scripts, D1 databases, queues and R2 buckets share the 63-character cap
+Worker scripts, D1 databases, queues, R2 buckets, Secrets Stores and store secrets share the
+63-character cap
 ([`MAX_SCRIPT_NAME`](/api/crucible_iac_cloudflare/constant.MAX_SCRIPT_NAME.html),
 [`MAX_DATABASE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_DATABASE_NAME.html),
 [`MAX_QUEUE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_QUEUE_NAME.html),
-[`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html)). A name you fix
+[`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html),
+[`MAX_STORE_SECRET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_STORE_SECRET_NAME.html)). A name you fix
 with `.name(..)` or `::named(..)` is used as given.
 
 ## Sealed state

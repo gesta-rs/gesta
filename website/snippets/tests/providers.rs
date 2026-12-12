@@ -3,14 +3,15 @@
 //!
 //! Nothing here reaches Cloudflare: planning and diffing send no requests.
 
-use bank_domain::{ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
+use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
 use crucible_iac::{
     Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
 };
 use crucible_iac_cloudflare::{
     Api, Binding, Bundle, COMPATIBILITY_DATE, ConsumerSettings, D1Database, D1Databases,
     DomainWorker, Http, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues,
-    R2Bucket, R2Buckets, WorkerScript, WorkerScripts, providers,
+    R2Bucket, R2Buckets, SecretsStore, StoreSecret, StoreSecrets, WorkerScript, WorkerScripts,
+    providers,
 };
 
 /// A hand-written Worker: one Durable Object class, a fetch handler and a queue handler.
@@ -68,6 +69,8 @@ fn every_provider_is_registered_under_its_type() {
     assert_eq!(Queue::TYPE, "Cloudflare.Queue");
     assert_eq!(QueueConsumer::TYPE, "Cloudflare.QueueConsumer");
     assert_eq!(R2Bucket::TYPE, "Cloudflare.R2Bucket");
+    assert_eq!(SecretsStore::TYPE, "Cloudflare.SecretsStore");
+    assert_eq!(StoreSecret::TYPE, "Cloudflare.StoreSecret");
 }
 
 // ANCHOR: worker-script
@@ -306,6 +309,54 @@ fn a_bucket_is_replaced_by_a_new_name_or_location() {
         diff(&fixed.clone().location_hint("weur"), &fixed),
         Diff::Replace { delete_first: true }
     );
+}
+
+// ANCHOR: secrets-store
+fn access_key_in_the_store(stack: &mut Stack, key: Secret) {
+    let store = stack.add("secrets", SecretsStore::default());
+    let secret = stack.add("access-key-secret", StoreSecret::new(&store, key));
+    let worker = WorkerScript::new(main_module(), "2026-11-01").store_secret(ACCESS_KEY, &secret);
+    stack.add("worker", worker);
+}
+// ANCHOR_END: secrets-store
+
+#[test]
+fn a_worker_binds_an_access_key_from_the_secrets_store() {
+    let key = Secret::new("BANK_ACCESS_KEY", "a-long-random-key-0123456789");
+    let stack = declare(|stack| access_key_in_the_store(stack, key));
+    assert_eq!(
+        plan(&stack).unwrap(),
+        [
+            "+ create secrets (Cloudflare.SecretsStore)",
+            "+ create access-key-secret (Cloudflare.StoreSecret)",
+            "+ create worker (Cloudflare.WorkerScript)",
+        ]
+    );
+    let secret: StoreSecret = props(&stack, "access-key-secret");
+    assert_eq!(secret.scopes, ["workers"]);
+    let worker: WorkerScript = props(&stack, "worker");
+    assert!(matches!(
+        &worker.bindings[..],
+        [Binding::StoreSecret { name, .. }] if name == "BANK_ACCESS_KEY"
+    ));
+}
+
+#[test]
+fn a_store_secret_is_replaced_by_a_new_name_or_store_and_updated_by_a_new_value() {
+    let provider = StoreSecrets { api: api() };
+    let current = StoreSecret {
+        store: Input::Value("store-1".into()),
+        name: None,
+        value: Secret::new("KEY", "one"),
+        scopes: vec!["workers".into()],
+    };
+    let diff = |news: &StoreSecret| provider.diff(news, &current, None);
+    let rotated = StoreSecret { value: Secret::new("KEY", "two"), ..current.clone() };
+    assert_eq!(diff(&rotated), Diff::Update);
+    assert_eq!(diff(&current.clone().scopes(&["workers", "ai_gateway"])), Diff::Update);
+    assert_eq!(diff(&current.clone().name("shared-key")), Diff::Replace { delete_first: false });
+    let moved = StoreSecret { store: Input::Value("store-2".into()), ..current.clone() };
+    assert_eq!(diff(&moved), Diff::Replace { delete_first: false });
 }
 
 /// What worker-build makes of the bank's Worker crate, without running it.

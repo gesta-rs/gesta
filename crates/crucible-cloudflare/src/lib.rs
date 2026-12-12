@@ -50,6 +50,7 @@ mod models;
 mod protocol;
 mod queues;
 mod router;
+mod secrets;
 mod sql;
 mod tx;
 mod waiters;
@@ -62,6 +63,7 @@ pub use models::{ModelFn, load_model};
 pub use protocol::{CallError, ErrorBody};
 pub use queues::consume;
 pub use router::{AFTER, CORRELATION_ID, IDEMPOTENCY_KEY, Router};
+pub use secrets::{SecretError, secret};
 pub use sql::DoSql;
 
 /// Exports `class` as the Durable Object class hosting `model`'s objects.

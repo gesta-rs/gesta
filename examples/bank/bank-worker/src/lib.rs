@@ -4,12 +4,13 @@
 //! the ledger database: `GET /accounts` (the [`bank_domain::Accounts`] projection) and
 //! `GET /alerts` (what this Worker's queue consumer recorded).
 //!
-//! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {BANK_ACCESS_KEY}`,
-//! the secret the deployment binds. Under `wrangler dev` no key is bound and the bank is open. A
-//! real app would authenticate users and pass the actor to [`Router::context`].
+//! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {key}`, where the
+//! key is what the deployment binds as [`ACCESS_KEY`] (a Worker secret, or a Secrets Store
+//! secret). Under `wrangler dev` without a key the bank is open. A real app would authenticate
+//! users and pass the actor to [`Router::context`].
 
-use bank_domain::{Alert, LEDGER, record_alert};
-use crucible_cloudflare::{Bindings, Client, Router, consume, query};
+use bank_domain::{ACCESS_KEY, Alert, LEDGER, record_alert};
+use crucible_cloudflare::{Bindings, Client, Router, SecretError, consume, query, secret};
 use crucible_core::{Queued, Statement};
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
@@ -20,12 +21,18 @@ crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::defi
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // ANCHOR: access-key-check
-    if let Ok(key) = env.secret("BANK_ACCESS_KEY") {
-        let expected = format!("Bearer {key}");
-        let given = req.headers().get("authorization")?.unwrap_or_default();
-        if !same(given.as_bytes(), expected.as_bytes()) {
-            return Response::error("unauthorized", 401);
+    match secret(&env, ACCESS_KEY).await {
+        Ok(key) => {
+            let expected = format!("Bearer {key}");
+            let given = req.headers().get("authorization")?.unwrap_or_default();
+            if !same(given.as_bytes(), expected.as_bytes()) {
+                return Response::error("unauthorized", 401);
+            }
         }
+        // Not bound: a local run without a key.
+        Err(SecretError::Missing(_)) => {}
+        // Bound but unreadable: refuse rather than serve unchecked.
+        Err(error) => return Response::error(error.to_string(), 500),
     }
     // ANCHOR_END: access-key-check
     if req.method() == Method::Get {

@@ -109,7 +109,8 @@ impl Secret {
         &self.name
     }
 
-    pub(crate) fn sha256(&self) -> &str {
+    /// The value's domain-separated sha256, as state and plans hold it: equal for equal values.
+    pub fn sha256(&self) -> &str {
         &self.sha256
     }
 

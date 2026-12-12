@@ -1030,6 +1030,7 @@ fn binding_tag(kind: BindingKind) -> &'static str {
         BindingKind::Queue => "queue",
         BindingKind::D1 => "d1",
         BindingKind::R2 => "r2",
+        BindingKind::StoreSecret => "store_secret",
     }
 }
 

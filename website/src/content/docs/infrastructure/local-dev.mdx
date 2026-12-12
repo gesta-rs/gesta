@@ -116,10 +116,15 @@ commands. A secret with a value is written to `.crucible/dev/STAGE/.dev.vars`, w
 `NAME="value"`. The file is readable only by its owner, and is removed when the Worker has no
 secrets.
 
-A secret read from the environment may be missing locally. The bank skips its access key under
-`dev` when `BANK_ACCESS_KEY` is not set, and refuses to deploy without it:
+A [Secrets Store secret](/reference/providers/store-secret/) is written there too, under its
+binding's name. wrangler's local store takes values only by hand, and `crucible_cloudflare::secret`
+reads a text binding of the same name, so the Worker's code is the same locally and deployed.
 
-```rust snippet="examples/bank/bank-infra/src/main.rs#access-key"
+A secret may be missing locally. The bank skips its access key under `dev` when no source holds
+`BANK_ACCESS_KEY`. A deploy without one makes a key of the stage's own if its state is sealed, and
+is refused otherwise:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#access-key-source"
 ```
 
 ## Local state
