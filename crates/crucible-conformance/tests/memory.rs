@@ -67,7 +67,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 10);
+    assert_eq!(report.results.len(), 11);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

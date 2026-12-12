@@ -285,3 +285,56 @@ fn a_read_after_a_token_waits_for_the_delivery() {
     let url = format!("{}/view/Totals/{}?after=nonsense", driver.base, segment(&ledger));
     assert_eq!(driver.agent.get(&url).call().unwrap().status().as_u16(), 400);
 }
+
+/// A token too large to list its marks carries its stamp alone, flagged: a read after it answers
+/// 202 at once instead of waiting out `CRUCIBLE_READ_WAIT_MS` (5 s), and `crucible-after` still
+/// takes it.
+#[test]
+#[ignore = "needs the conformance Worker running (see the module docs)"]
+fn a_flagged_token_answers_reads_at_once_and_orders_commands() {
+    use crucible_core::StreamId;
+    use crucible_host::{MAX_MARKS, Mark, Receipt, Token};
+    use std::time::Instant;
+
+    let driver = Http::from_env();
+    let ledger = format!("{}-flagged:l", driver.run);
+    let credit = |key: &str, after: Option<&str>| -> Receipt {
+        let mut request = driver
+            .agent
+            .post(format!("{}/cmd/Ledger/{}/Credit", driver.base, segment(&ledger)))
+            .header("content-type", "application/json")
+            .header("idempotency-key", key);
+        if let Some(token) = after {
+            request = request.header("crucible-after", token);
+        }
+        let mut response = request.send(r#"{"amount":3}"#).unwrap();
+        let body = response.body_mut().read_to_string().unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{body}");
+        match serde_json::from_str(&body).unwrap() {
+            CommandResponse::Accepted { receipt } => receipt,
+            other => panic!("{other:?}"),
+        }
+    };
+    let first = credit("c1", None);
+    // Merged past the mark cap: the stamp alone, flagged.
+    let mut merged = Token::decode(&first.token).unwrap();
+    for i in 0..MAX_MARKS {
+        let key = format!("{}-flagged:other-{i}", driver.run);
+        let source = StreamId::new("Ledger", &key);
+        merged.add(Mark { view: "Totals".into(), key, source, seq: 1 });
+    }
+    let flagged = merged.encode();
+    assert!(Token::decode(&flagged).unwrap().overflowed());
+
+    let url = format!("{}/view/Totals/{}?after={flagged}", driver.base, segment(&ledger));
+    let started = Instant::now();
+    let mut response = driver.agent.get(&url).call().unwrap();
+    let elapsed = started.elapsed();
+    let body = response.body_mut().read_to_string().unwrap();
+    println!("read after a flagged token: {} in {elapsed:?}", response.status());
+    assert_eq!(response.status().as_u16(), 202, "{body}");
+    assert!(elapsed < Duration::from_secs(2), "it waited: {elapsed:?}");
+
+    let second = credit("c2", Some(&flagged));
+    assert!(second.hlc > first.hlc, "{second:?}");
+}

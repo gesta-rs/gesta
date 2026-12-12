@@ -22,7 +22,7 @@ pub const AFTER: &str = "crucible-after";
 /// |---|---|
 /// | `POST /cmd/{aggregate}/{id}/{command}` + `Idempotency-Key`, body = command JSON | `200` accepted, `422` rejected, `409` id reused; body = the outcome |
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
-/// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out |
+/// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
 ///
 /// With [`Router::admin`], also the routes below. They expose every object's state: enable them
 /// only for tests and operators. `{kind}` is `agg`, `view` or `policy`.
