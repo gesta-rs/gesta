@@ -42,7 +42,9 @@ pub use api::{
 };
 pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
 pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME, MigrationFile};
-pub use dev::{DEV_DIR, DevConfig, WRANGLER, render as render_dev, run, write as write_dev};
+pub use dev::{
+    DEV_DIR, DevConfig, Runner, WRANGLER, render as render_dev, run, write as write_dev,
+};
 pub use domain::{COMPATIBILITY_DATE, DomainWorker};
 pub use names::{AnyQueue, BindingName};
 pub use queue::{

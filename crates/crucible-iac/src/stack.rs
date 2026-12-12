@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -9,6 +10,8 @@ use serde_json::Value as Json;
 use crate::input::{Input, Reference, references};
 use crate::names::{StageId, check_id};
 use crate::resource::Resource;
+use crate::secret::{Secret, SecretError};
+use crate::secrets::Secrets;
 
 /// A resource as declared: its props as JSON, references included (as [`Input::Ref`] sentinels).
 #[derive(Clone, Debug, PartialEq)]
@@ -36,9 +39,11 @@ pub struct Stack {
     resources: Vec<Declared>,
     outputs: BTreeMap<String, Json>,
     errors: Vec<String>,
+    secrets: Rc<Secrets>,
 }
 
 impl Stack {
+    /// An empty stack for `stage`, whose secrets come from the process environment.
     pub fn new(stage: StageId) -> Self {
         Self {
             stage,
@@ -46,7 +51,20 @@ impl Stack {
             resources: Vec::new(),
             outputs: BTreeMap::new(),
             errors: Vec::new(),
+            secrets: Rc::new(Secrets::env()),
         }
+    }
+
+    /// The stack with its secrets looked up in `secrets` (the run's sources) instead.
+    pub fn with_secrets(mut self, secrets: Rc<Secrets>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    /// The secret `key` holds, from the first of the run's secret sources that has it. Pass a
+    /// missing one to [`Stack::error`], or fall back to something else.
+    pub fn secret(&self, key: &str) -> Result<Secret, SecretError> {
+        self.secrets.secret(key)
     }
 
     /// A stack declared to run locally (e.g. under `wrangler dev`), never deployed.

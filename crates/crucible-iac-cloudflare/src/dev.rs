@@ -9,11 +9,14 @@
 //! lives in `.crucible/dev/{stage}/state`. Nothing in the account is touched.
 
 use std::{
-    io::Write as _,
+    io::{IsTerminal, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    rc::Rc,
 };
 
+use crucible_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
+use crucible_iac::style::{self, ColorChoice, Role, Styles};
 use crucible_iac::{Declared, Input, Resource, Stack, StageId};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
@@ -303,16 +306,20 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
 }
 
 const USAGE: &str = "\
-usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--color WHEN]
+                     [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
-buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.";
+buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.
+--color (auto, always or never) works as for the other commands, and wrangler follows it.";
 
+#[derive(Debug)]
 struct DevArgs {
     stage: Option<String>,
     worker: Option<String>,
     port: String,
     render_only: bool,
+    color: ColorChoice,
     wrangler: Vec<String>,
 }
 
@@ -322,6 +329,7 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
         worker: None,
         port: "8787".into(),
         render_only: false,
+        color: ColorChoice::Auto,
         wrangler: Vec::new(),
     };
     let mut iter = args.iter();
@@ -332,6 +340,10 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
             "--worker" => parsed.worker = Some(value("--worker")?),
             "--port" => parsed.port = value("--port")?,
             "--render-only" => parsed.render_only = true,
+            "--color" => parsed.color = value("--color")?.parse()?,
+            other if other.starts_with("--color=") => {
+                parsed.color = other.trim_start_matches("--color=").parse()?;
+            }
             "--" => {
                 parsed.wrangler = iter.cloned().collect();
                 break;
@@ -342,41 +354,98 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
     Ok(parsed)
 }
 
-/// The command line for a Cloudflare stack: [`crucible_iac::run`]'s commands, plus `dev`.
+/// A [`Runner`] with no secret sources but the environment: `Runner::new(stack).run(program)`.
+pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
+    Runner::new(stack).run(program).await
+}
+
+/// The command line for a Cloudflare stack: [`crucible_iac::Runner`]'s commands with this
+/// crate's providers, plus `dev`, which looks secrets up through the same sources.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
 /// async fn main() -> std::process::ExitCode {
-///     crucible_iac_cloudflare::run("bank", |stack| { /* stack.add(...) */ }).await
+///     crucible_iac_cloudflare::Runner::new("bank")
+///         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
+///         .run(|stack| { /* stack.add(...) */ })
+///         .await
 /// }
 /// ```
-pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("dev") {
-        return crucible_iac::run(stack, providers(&Api::from_env()), program).await;
+pub struct Runner {
+    stack: String,
+    sources: Option<Box<SourcesFn>>,
+    env_source: bool,
+}
+
+impl Runner {
+    pub fn new(stack: impl Into<String>) -> Self {
+        Self { stack: stack.into(), sources: None, env_source: true }
     }
-    match dev(stack, args.get(1..).unwrap_or_default(), &program) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
+
+    /// See [`crucible_iac::Runner::secrets`].
+    pub fn secrets(
+        mut self,
+        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+    ) -> Self {
+        self.sources = Some(Box::new(sources));
+        self
+    }
+
+    /// Leave the process environment out of the secret sources.
+    pub fn without_env(mut self) -> Self {
+        self.env_source = false;
+        self
+    }
+
+    /// Run the command the process's arguments name, and return its exit code.
+    pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) != Some("dev") {
+            let mut runner = crucible_iac::Runner::new(self.stack, providers(&Api::from_env()));
+            if let Some(sources) = self.sources {
+                runner = runner.secrets(sources);
+            }
+            if !self.env_source {
+                runner = runner.without_env();
+            }
+            return runner.run(program).await;
+        }
+        let args = match parse(args.get(1..).unwrap_or_default()) {
+            Ok(args) => args,
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        style::set_children(args.color);
+        let env = |name: &str| std::env::var(name).ok();
+        let stderr = Styles::new(args.color.enabled(&env, std::io::stderr().is_terminal()));
+        let env = self.env_source.then(Env::process);
+        match dev(&self.stack, args, &program, env, self.sources.as_deref()).await {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
-fn dev(
+async fn dev(
     stack_name: &str,
-    args: &[String],
+    args: DevArgs,
     program: &dyn Fn(&mut Stack),
+    env: Option<Env>,
+    sources: Option<&SourcesFn>,
 ) -> Result<ExitCode, String> {
-    let args = parse(args).map_err(|e| format!("{e}\n\n{USAGE}"))?;
     let stage = args
         .stage
         .or_else(|| std::env::var("CRUCIBLE_STAGE").ok())
         .or_else(|| std::env::var("USER").ok())
         .ok_or("no stage: pass --stage, or set CRUCIBLE_STAGE")?;
     let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
-    let mut stack = Stack::for_dev(stage.clone());
+    let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
+    let mut stack = Stack::for_dev(stage.clone()).with_secrets(Rc::new(secrets));
     program(&mut stack);
     if !stack.errors().is_empty() {
         return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
@@ -392,7 +461,11 @@ fn dev(
     let persist = dir.join("state");
     let wrangler = |args: &[&str]| {
         let mut command = Command::new("npx");
-        command.arg("--yes").arg(WRANGLER).args(args);
+        command
+            .arg("--yes")
+            .arg(WRANGLER)
+            .args(args)
+            .envs(style::children().child_env().iter().copied());
         command.arg("--config").arg(&config).arg("--persist-to").arg(&persist);
         command
     };
@@ -478,6 +551,19 @@ mod tests {
         assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
         assert_eq!(rendered.migrations[0].1, "migrations/ledger");
         assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);
+    }
+
+    #[test]
+    fn dev_takes_a_colour_choice() {
+        let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(parse(&args("--stage s")).unwrap().color, ColorChoice::Auto);
+        assert_eq!(parse(&args("--color never")).unwrap().color, ColorChoice::Never);
+        assert_eq!(parse(&args("--color=always")).unwrap().color, ColorChoice::Always);
+        // After `--`, it is wrangler's.
+        let passed = parse(&args("-- --color never")).unwrap();
+        assert_eq!((passed.color, passed.wrangler), (ColorChoice::Auto, args("--color never")));
+        assert!(parse(&args("--color sometimes")).unwrap_err().contains("--color"));
+        assert!(parse(&args("--color")).unwrap_err().contains("--color"));
     }
 
     #[test]

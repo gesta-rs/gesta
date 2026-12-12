@@ -80,6 +80,9 @@ binding; state and plans keep only its name and a hash (see
 stage: a new value is an update to the Worker. A secret removed from the program is deleted from the
 Worker on the next deploy.
 
+To read secrets from a dotenv file or a password manager instead, give the runner
+[secret sources](/infrastructure/secrets/).
+
 The bank's key is a long random string:
 
 ```bash

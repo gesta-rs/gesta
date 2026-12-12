@@ -5,15 +5,16 @@ sidebar:
   order: 3
 ---
 
-An infra program hands its `main` to `crucible_iac_cloudflare::run` (or `crucible_iac::run`), and gets
-this command line. The usage text below is generated from the code.
+An infra program's `main` runs a `crucible_iac_cloudflare::Runner` (or its shorthand,
+`crucible_iac_cloudflare::run`), and gets this command line. `crucible_iac::Runner` gives the same
+commands without `dev`. The usage text below is generated from the code.
 
 ## Deploying
 
 {/* generated:begin cli */}
 
 ```text
-usage: <program> <command> [--stage STAGE] [--yes]
+usage: <program> <command> [--stage STAGE] [--yes] [--color WHEN]
 
 commands:
   plan           show what a deploy would change
@@ -24,6 +25,10 @@ commands:
   unlock         remove the stage's lock after a run that died
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+
+--color is auto (the default), always or never. Under auto, output is coloured when it goes to a
+terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
+FORCE_COLOR (non-empty, not 0) turns it on.
 ```
 
 {/* generated:end cli */}
@@ -42,10 +47,12 @@ The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad
 {/* generated:begin dev */}
 
 ```text
-usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--color WHEN]
+                     [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
 buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.
+--color (auto, always or never) works as for the other commands, and wrangler follows it.
 ```
 
 {/* generated:end dev */}

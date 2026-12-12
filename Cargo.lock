@@ -322,6 +322,7 @@ dependencies = [
  "crucible-host",
  "crucible-iac",
  "crucible-iac-cloudflare",
+ "crucible-infisical",
  "crucible-memory",
  "serde",
  "serde_json",
@@ -366,6 +367,17 @@ dependencies = [
  "thiserror",
  "tokio",
  "ureq",
+]
+
+[[package]]
+name = "crucible-infisical"
+version = "0.0.0"
+dependencies = [
+ "crucible-iac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

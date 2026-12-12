@@ -137,7 +137,8 @@ A secret is passed to a resource as a `Secret`:
 ```
 
 `Secret::new(name, value)` takes the value directly; `Secret::env("VAR")` reads it from the
-environment, and fails if the variable is unset or empty. The value is kept in the running process
+environment, and fails if the variable is unset or empty. `stack.secret("KEY")` looks it up in the
+run's [secret sources](/infrastructure/secrets/). The value is kept in the running process
 only. Props, plans and state hold the secret's name and a SHA-256 hash of its value, so changing the
 value shows as an update and an unchanged value as no change.
 

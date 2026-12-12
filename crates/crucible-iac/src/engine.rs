@@ -23,6 +23,8 @@ pub enum Error {
     Invalid(Vec<String>),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Secret(#[from] crate::secret::SecretError),
     #[error("this plan is for {plan}, but the session is for {session}")]
     WrongStage { plan: String, session: String },
     #[error("the state changed since this plan was made; plan again")]

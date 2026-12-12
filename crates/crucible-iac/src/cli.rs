@@ -1,22 +1,25 @@
 //! The command line every infra program shares: `plan`, `deploy`, `destroy`, `outputs`,
 //! `unprotect`, `unlock`.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
+use std::rc::Rc;
 
-use crate::apply::{Report, StepResult};
+use crate::apply::Report;
 use crate::engine::{Engine, Error};
 use crate::names::StageId;
 use crate::plan::{Action, Plan};
 use crate::resource::Providers;
+use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn};
 use crate::stack::Stack;
 use crate::state::{LocalFileStore, StateStore};
+use crate::style::{self, ColorChoice, Role, Styles};
 
 /// Where [`run`] keeps state, relative to the working directory.
 pub const STATE_DIR: &str = ".crucible/state";
 
 const USAGE: &str = "\
-usage: <program> <command> [--stage STAGE] [--yes]
+usage: <program> <command> [--stage STAGE] [--yes] [--color WHEN]
 
 commands:
   plan           show what a deploy would change
@@ -26,41 +29,121 @@ commands:
   unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
   unlock         remove the stage's lock after a run that died
 
-The stage is --stage, else $CRUCIBLE_STAGE, else $USER.";
+The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
 
-/// Run the command line for `program` with state under [`STATE_DIR`], reading the process's
-/// arguments, environment and terminal. Call it from your infra binary's `main`:
+--color is auto (the default), always or never. Under auto, output is coloured when it goes to a
+terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
+FORCE_COLOR (non-empty, not 0) turns it on.";
+
+/// A [`Runner`] with no secret sources but the environment: `Runner::new(stack,
+/// providers).run(program)`.
+pub async fn run(stack: &str, providers: Providers, program: impl Fn(&mut Stack)) -> ExitCode {
+    Runner::new(stack, providers).run(program).await
+}
+
+/// The command line of an infra binary, with state under [`STATE_DIR`]. It reads the process's
+/// arguments, environment and terminal. Build one in `main`:
 ///
 /// ```ignore
 /// #[tokio::main]
 /// async fn main() -> std::process::ExitCode {
-///     crucible_iac::run("bank", providers(), |stack| { /* stack.add(...) */ }).await
+///     crucible_iac::Runner::new("bank", providers())
+///         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
+///         .run(|stack| { /* stack.add(...) */ })
+///         .await
 /// }
 /// ```
 ///
 /// Interrupting a deploy is safe: the next run resumes from the state written ahead of each
 /// provider call (after `unlock`, since the interrupted run could not release its lock).
-pub async fn run(stack: &str, providers: Providers, program: impl Fn(&mut Stack)) -> ExitCode {
-    let engine = Engine::new(LocalFileStore::new(STATE_DIR), providers);
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = Cli { stack, engine: &engine, program: &program };
-    let code = cli
-        .run(
-            &args,
-            &|name| std::env::var(name).ok(),
-            &mut std::io::stdin().lock(),
-            &mut std::io::stdout(),
-        )
-        .await;
-    ExitCode::from(code)
+pub struct Runner {
+    stack: String,
+    providers: Providers,
+    sources: Option<Box<SourcesFn>>,
+    env_source: bool,
+}
+
+impl Runner {
+    pub fn new(stack: impl Into<String>, providers: Providers) -> Self {
+        Self { stack: stack.into(), providers, sources: None, env_source: true }
+    }
+
+    /// Where [`Stack::secret`] looks after the environment: `sources` builds a stage's list, in
+    /// order. A source may read its own credentials from the ones before it.
+    pub fn secrets(
+        mut self,
+        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+    ) -> Self {
+        self.sources = Some(Box::new(sources));
+        self
+    }
+
+    /// Leave the process environment out of the secret sources.
+    pub fn without_env(mut self) -> Self {
+        self.env_source = false;
+        self
+    }
+
+    /// Run the command the process's arguments name, and return its exit code.
+    pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
+        let engine = Engine::new(LocalFileStore::new(STATE_DIR), self.providers);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut cli =
+            Cli::new(&self.stack, &engine, &program).terminal(std::io::stdout().is_terminal());
+        if let Some(sources) = &self.sources {
+            cli = cli.secrets(sources.as_ref());
+        }
+        if !self.env_source {
+            cli = cli.without_env();
+        }
+        let code = cli
+            .run(
+                &args,
+                |name| std::env::var(name).ok(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            )
+            .await;
+        ExitCode::from(code)
+    }
 }
 
 /// The command line over any engine, with its inputs and outputs injected (for tests, or for
 /// embedding in a larger tool).
 pub struct Cli<'a, S> {
-    pub stack: &'a str,
-    pub engine: &'a Engine<S>,
-    pub program: &'a dyn Fn(&mut Stack),
+    stack: &'a str,
+    engine: &'a Engine<S>,
+    program: &'a dyn Fn(&mut Stack),
+    terminal: bool,
+    sources: Option<&'a SourcesFn>,
+    env_source: bool,
+}
+
+impl<'a, S> Cli<'a, S> {
+    /// The command line for stack `stack`, deploying `program` with `engine`.
+    pub fn new(stack: &'a str, engine: &'a Engine<S>, program: &'a dyn Fn(&mut Stack)) -> Self {
+        Self { stack, engine, program, terminal: false, sources: None, env_source: true }
+    }
+
+    /// Where [`Stack::secret`] looks after the environment: `sources` builds a stage's list, in
+    /// order. Every command but `unlock` prepares them before it reads state.
+    pub fn secrets(mut self, sources: &'a SourcesFn) -> Self {
+        self.sources = Some(sources);
+        self
+    }
+
+    /// Leave the environment out of the secret sources.
+    pub fn without_env(mut self) -> Self {
+        self.env_source = false;
+        self
+    }
+
+    /// Whether the output [`Cli::run`] writes to is a terminal, which `--color auto` colours.
+    /// Default: not a terminal.
+    pub fn terminal(mut self, terminal: bool) -> Self {
+        self.terminal = terminal;
+        self
+    }
 }
 
 struct Args {
@@ -69,10 +152,12 @@ struct Args {
     target: Option<String>,
     stage: Option<String>,
     yes: bool,
+    color: ColorChoice,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut command, mut target, mut stage, mut yes) = (None, None, None, false);
+    let mut color = ColorChoice::Auto;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -82,6 +167,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             other if other.starts_with("--stage=") => {
                 stage = other.strip_prefix("--stage=").map(str::to_owned);
+            }
+            "--color" => color = iter.next().ok_or("--color needs a value")?.parse()?,
+            other if other.starts_with("--color=") => {
+                color = other.trim_start_matches("--color=").parse()?;
             }
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             other if command.is_none() => command = Some(other.to_owned()),
@@ -95,49 +184,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if command == "unprotect" && target.is_none() {
         return Err("unprotect needs the id of a resource".into());
     }
-    Ok(Args { command, target, stage, yes })
+    Ok(Args { command, target, stage, yes, color })
 }
 
-fn print_report(out: &mut dyn Write, report: &Report) {
-    let width = report.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
-    for step in report.changes() {
-        let result = match &step.result {
-            StepResult::Done => "done".to_owned(),
-            StepResult::Failed(e) => format!("FAILED: {e}"),
-            StepResult::Blocked { by } => format!("blocked by {by}"),
-            StepResult::Deferred => "deferred (an earlier step failed)".to_owned(),
-            StepResult::ExceedsPlan { needs } => format!(
-                "NOT DONE: it would {}, which the plan did not show; plan again to review it",
-                needs.to_string().trim_start_matches(|c: char| !c.is_alphabetic())
-            ),
-        };
-        let _ = writeln!(out, "  {:<28} {:<width$}  {result}", step.action.to_string(), step.fqn);
-    }
-    let count = |f: &dyn Fn(&StepResult) -> bool| report.changes().filter(|s| f(&s.result)).count();
-    let _ = write!(
-        out,
-        "{} done, {} failed, {} blocked, {} deferred",
-        count(&|r| *r == StepResult::Done),
-        count(&|r| matches!(r, StepResult::Failed(_))),
-        count(&|r| matches!(r, StepResult::Blocked { .. })),
-        count(&|r| *r == StepResult::Deferred),
-    );
-    let replan = count(&|r| matches!(r, StepResult::ExceedsPlan { .. }));
-    if replan > 0 {
-        let _ = write!(out, ", {replan} need a new plan");
-    }
-    let _ = writeln!(out, ".");
-    print_outputs(out, &report.outputs);
+fn print_report(out: &mut dyn Write, report: &Report, styles: Styles) {
+    let _ = write!(out, "{}", report.render(styles));
+    print_outputs(out, &report.outputs, styles);
 }
 
 fn print_outputs(
     out: &mut dyn Write,
     outputs: &std::collections::BTreeMap<String, serde_json::Value>,
+    styles: Styles,
 ) {
     if outputs.is_empty() {
         return;
     }
-    let _ = writeln!(out, "Outputs:");
+    let _ = writeln!(out, "{}", styles.paint(Role::Heading, "Outputs:"));
     for (name, value) in outputs {
         let _ = writeln!(out, "  {name} = {value}");
     }
@@ -152,13 +215,15 @@ fn confirm(input: &mut dyn BufRead, out: &mut dyn Write, question: &str) -> bool
 
 impl<S: StateStore> Cli<'_, S> {
     /// Run one command; returns the exit code: 0 success, 1 failure or cancelled, 2 bad usage.
+    /// `env` is the environment: it picks the stage and colour, and is the first secret source.
     pub async fn run(
         &self,
         args: &[String],
-        env: &dyn Fn(&str) -> Option<String>,
+        env: impl Fn(&str) -> Option<String> + 'static,
         input: &mut dyn BufRead,
         out: &mut dyn Write,
     ) -> u8 {
+        let env: Rc<Lookup> = Rc::new(env);
         let args = match parse(args) {
             Ok(args) => args,
             Err(e) => {
@@ -179,10 +244,12 @@ impl<S: StateStore> Cli<'_, S> {
                 return 2;
             }
         };
-        match self.command(&args, &stage, input, out).await {
+        style::set_children(args.color);
+        let styles = Styles::new(args.color.enabled(&*env, self.terminal));
+        match self.command(&args, &stage, &env, input, out, styles).await {
             Ok(code) => code,
             Err(e) => {
-                let _ = writeln!(out, "error: {e}");
+                let _ = writeln!(out, "{} {e}", styles.paint(Role::Error, "error:"));
                 1
             }
         }
@@ -192,8 +259,10 @@ impl<S: StateStore> Cli<'_, S> {
         &self,
         args: &Args,
         stage: &StageId,
+        env: &Rc<Lookup>,
         input: &mut dyn BufRead,
         out: &mut dyn Write,
+        styles: Styles,
     ) -> Result<u8, Error> {
         if args.command == "unlock" {
             let removed = self.engine.store().force_unlock(stage)?;
@@ -208,6 +277,11 @@ impl<S: StateStore> Cli<'_, S> {
             );
             return Ok(0);
         }
+        let env = self.env_source.then(|| {
+            let env = env.clone();
+            Env::from_fn(move |key| env(key))
+        });
+        let secrets = Rc::new(Secrets::for_stage(stage, env, self.sources).await?);
         let session = self.engine.open(stage)?;
         if let Some(fqn) = args.target.as_deref().filter(|_| args.command == "unprotect") {
             let question = format!("Let plans delete or replace {fqn} in {stage}?");
@@ -227,13 +301,13 @@ impl<S: StateStore> Cli<'_, S> {
             );
             return Ok(if done { 0 } else { 1 });
         }
-        let mut stack = session.stack();
+        let mut stack = session.stack().with_secrets(secrets);
         (self.program)(&mut stack);
         let plan: Plan = match args.command.as_str() {
             "plan" | "deploy" => session.plan(&stack)?,
             "destroy" => session.plan_destroy()?,
             "outputs" => {
-                print_outputs(out, &session.outputs(&stack)?);
+                print_outputs(out, &session.outputs(&stack)?, styles);
                 return Ok(0);
             }
             other => {
@@ -241,7 +315,7 @@ impl<S: StateStore> Cli<'_, S> {
                 return Ok(2);
             }
         };
-        let _ = write!(out, "{plan}");
+        let _ = write!(out, "{}", plan.render(styles));
         if args.command == "plan" || !plan.has_changes() {
             return Ok(0);
         }
@@ -257,7 +331,7 @@ impl<S: StateStore> Cli<'_, S> {
             return Ok(1);
         }
         let report = session.apply(&plan).await?;
-        print_report(out, &report);
+        print_report(out, &report, styles);
         Ok(if report.succeeded() { 0 } else { 1 })
     }
 }

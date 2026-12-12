@@ -17,7 +17,8 @@ separate tool to install.
 `crucible_iac_cloudflare::run` takes the stack's name and a function that declares it. It reads the
 command line (`plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`, `dev`), registers the
 Cloudflare providers, and keeps state on disk. The commands are listed on the
-[command line](/reference/cli/) page.
+[command line](/reference/cli/) page. `crucible_iac_cloudflare::Runner` does the same and also takes
+[secret sources](/infrastructure/secrets/).
 
 ## Declaring resources
 

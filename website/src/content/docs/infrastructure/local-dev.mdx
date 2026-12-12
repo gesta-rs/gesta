@@ -12,7 +12,7 @@ needs no Cloudflare credentials and touches nothing in the account.
 cargo run -p bank-infra -- dev --port 8788
 ```
 
-`dev` is added by `crucible_iac_cloudflare::run`. Its usage is on the
+`dev` is added by `crucible_iac_cloudflare::Runner` and its shorthand, `run`. Its usage is on the
 [command line](/reference/cli/) page.
 
 ## What it does
@@ -111,7 +111,8 @@ cargo run -p bank-infra -- dev --port 8788 -- --var CRUCIBLE_FAULT_DELIVER:0.3
 
 ## Secrets
 
-A secret with a value is written to `.crucible/dev/STAGE/.dev.vars`, which wrangler reads, as
+`dev` looks secrets up through the same [secret sources](/infrastructure/secrets/) as the other
+commands. A secret with a value is written to `.crucible/dev/STAGE/.dev.vars`, which wrangler reads, as
 `NAME="value"`. The file is readable only by its owner, and is removed when the Worker has no
 secrets.
 

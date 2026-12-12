@@ -36,6 +36,20 @@ pub enum SecretError {
          applies it"
     )]
     Unknown(String),
+    #[error("no secret source holds {key} ({})", tried_list(tried))]
+    NotFound { key: String, tried: Vec<String> },
+    /// A source failed: `origin` is its [`describe`](crate::secrets::SecretSource::describe).
+    /// The message never holds a secret's value.
+    #[error("{origin}: {message}")]
+    Failed { origin: String, message: String },
+}
+
+fn tried_list(sources: &[String]) -> String {
+    if sources.is_empty() {
+        "there are no sources".to_owned()
+    } else {
+        format!("tried: {}", sources.join(", "))
+    }
 }
 
 fn digest(value: &str) -> String {
@@ -45,12 +59,31 @@ fn digest(value: &str) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Note `value` as secret, so [`redact`] hides it. Returns its digest.
+pub(crate) fn remember(value: &str) -> String {
+    let sha256 = digest(value);
+    VALUES.lock().unwrap_or_else(PoisonError::into_inner).insert(sha256.clone(), value.to_owned());
+    sha256
+}
+
+/// `text` with every secret value this process has seen replaced by `[redacted]`, longest first
+/// (so a value containing another is hidden whole).
+pub fn redact(text: &str) -> String {
+    let mut values: Vec<String> = VALUES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values.iter().fold(text.to_owned(), |text, value| text.replace(value.as_str(), "[redacted]"))
+}
+
 impl Secret {
     /// A secret called `name` (shown in plans and errors) with `value`.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
-        let value = value.into();
-        let sha256 = digest(&value);
-        VALUES.lock().unwrap_or_else(PoisonError::into_inner).insert(sha256.clone(), value);
+        let sha256 = remember(&value.into());
         Self { name: name.into(), sha256 }
     }
 

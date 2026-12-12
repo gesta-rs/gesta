@@ -53,11 +53,13 @@ mod names;
 mod plan;
 mod resource;
 mod secret;
+pub mod secrets;
 mod stack;
 mod state;
+pub mod style;
 
 pub use apply::{Report, StepReport, StepResult};
-pub use cli::{Cli, STATE_DIR, run};
+pub use cli::{Cli, Runner, STATE_DIR, run};
 pub use engine::{DEFAULT_CONCURRENCY, Engine, Error, Session};
 pub use input::{Input, REF_KEY, Reference, Unresolved};
 pub use names::{InvalidName, MAX_NAME_LEN, StageId};
@@ -69,3 +71,4 @@ pub use state::{
     Applied, Generation, LocalFileStore, Lock, MemoryStore, ResourceState, STATE_FORMAT,
     StateStore, Status, StoreError,
 };
+pub use style::{ColorChoice, Role, Styles};

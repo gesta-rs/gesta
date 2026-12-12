@@ -23,6 +23,7 @@ use crate::stack::Declared;
 use crate::state::{
     Applied, Generation, ResourceState, STATE_FORMAT, StateStore, Status, StoreError,
 };
+use crate::style::{Role, Styles};
 
 /// How one step of a run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +71,52 @@ impl Report {
     /// Steps that did something or did not succeed (everything but resources left unchanged).
     pub fn changes(&self) -> impl Iterator<Item = &StepReport> {
         self.steps.iter().filter(|s| s.action != Action::Noop || s.result != StepResult::Done)
+    }
+
+    /// What each step did, and a count of the results, painted with `styles`. The outputs are not
+    /// included.
+    pub fn render(&self, styles: Styles) -> String {
+        let width = self.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
+        let mut text = String::new();
+        for step in self.changes() {
+            let (role, result) = match &step.result {
+                StepResult::Done => (Role::Success, "done".to_owned()),
+                StepResult::Failed(e) => (Role::Error, format!("FAILED: {e}")),
+                StepResult::Blocked { by } => (Role::Warning, format!("blocked by {by}")),
+                StepResult::Deferred => {
+                    (Role::Warning, "deferred (an earlier step failed)".to_owned())
+                }
+                StepResult::ExceedsPlan { needs } => (
+                    Role::Error,
+                    format!(
+                        "NOT DONE: it would {}, which the plan did not show; plan again to review it",
+                        needs.to_string().trim_start_matches(|c: char| !c.is_alphabetic())
+                    ),
+                ),
+            };
+            let action =
+                styles.paint(step.action.role(), format!("{:<28}", step.action.to_string()));
+            text.push_str(&format!(
+                "  {action} {:<width$}  {}\n",
+                step.fqn,
+                styles.paint(role, result)
+            ));
+        }
+        let count =
+            |f: &dyn Fn(&StepResult) -> bool| self.changes().filter(|s| f(&s.result)).count();
+        text.push_str(&format!(
+            "{} done, {} failed, {} blocked, {} deferred",
+            count(&|r| *r == StepResult::Done),
+            count(&|r| matches!(r, StepResult::Failed(_))),
+            count(&|r| matches!(r, StepResult::Blocked { .. })),
+            count(&|r| *r == StepResult::Deferred),
+        ));
+        let replan = count(&|r| matches!(r, StepResult::ExceedsPlan { .. }));
+        if replan > 0 {
+            text.push_str(&format!(", {replan} need a new plan"));
+        }
+        text.push_str(".\n");
+        text
     }
 }
 

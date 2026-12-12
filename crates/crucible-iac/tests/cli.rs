@@ -2,7 +2,11 @@
 
 mod support;
 
-use crucible_iac::{Cli, Stack};
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use crucible_iac::secrets::{DotEnv, Env, SecretSource};
+use crucible_iac::{Cli, Stack, StageId};
 use support::*;
 
 fn program(stack: &mut Stack) {
@@ -18,14 +22,201 @@ fn cli(world: &World, args: &str, answer: &str) -> (u8, String) {
 }
 
 fn cli_with(world: &World, program: &dyn Fn(&mut Stack), args: &str, answer: &str) -> (u8, String) {
+    run_cli(world, program, args, Opts { answer, ..Opts::default() })
+}
+
+/// Run `args` with `env` (plus `USER=test`) as the whole environment, writing to a terminal or not.
+fn cli_styled(world: &World, args: &str, env: &[(&str, &str)], terminal: bool) -> (u8, String) {
+    run_cli(world, &program, args, Opts { env, terminal, ..Opts::default() })
+}
+
+type Sources = dyn Fn(&StageId) -> Vec<Box<dyn SecretSource>>;
+
+/// How a test runs the command line.
+#[derive(Default)]
+struct Opts<'a> {
+    /// Typed at any prompt.
+    answer: &'a str,
+    /// The whole environment, plus `USER=test`.
+    env: &'a [(&'a str, &'a str)],
+    terminal: bool,
+    sources: Option<&'a Sources>,
+    without_env: bool,
+}
+
+fn run_cli(world: &World, program: &dyn Fn(&mut Stack), args: &str, opts: Opts) -> (u8, String) {
     let engine = world.engine();
-    let cli = Cli { stack: "app", engine: &engine, program };
+    let mut cli = Cli::new("app", &engine, program).terminal(opts.terminal);
+    if let Some(sources) = opts.sources {
+        cli = cli.secrets(sources);
+    }
+    if opts.without_env {
+        cli = cli.without_env();
+    }
     let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
-    let env = |name: &str| (name == "USER").then(|| "test".to_owned());
-    let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+    let env: Vec<(String, String)> =
+        opts.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let env = move |name: &str| {
+        let found = env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+        found.or_else(|| (name == "USER").then(|| "test".to_owned()))
+    };
+    let mut input = std::io::Cursor::new(opts.answer.as_bytes().to_vec());
     let mut out = Vec::new();
-    let code = pollster::block_on(cli.run(&args, &env, &mut input, &mut out));
+    let code = pollster::block_on(cli.run(&args, env, &mut input, &mut out));
     (code, String::from_utf8(out).unwrap())
+}
+
+/// A fresh directory for one test's files.
+fn scratch(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crucible-cli-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const TOKEN: &str = "CRUCIBLE_TEST_TOKEN";
+
+/// Run `args` with a program that only looks up [`TOKEN`]; returns the exit code, the output, and
+/// what the lookup gave the program (its value, or its error), if the program ran.
+fn token(world: &World, args: &str, opts: Opts) -> (u8, String, Option<Result<String, String>>) {
+    let seen = RefCell::new(None);
+    let program = |stack: &mut Stack| {
+        let found = stack.secret(TOKEN).map(|s| s.reveal().unwrap()).map_err(|e| e.to_string());
+        *seen.borrow_mut() = Some(found);
+    };
+    let (code, out) = run_cli(world, &program, args, opts);
+    (code, out, seen.into_inner())
+}
+
+#[test]
+fn the_environment_comes_first_then_the_sources_in_order() {
+    let world = World::default();
+    let file = scratch("order").join(".env");
+    std::fs::write(&file, format!("{TOKEN}=from-file\n")).unwrap();
+    let sources = move |_: &StageId| -> Vec<Box<dyn SecretSource>> {
+        let other = Env::from_fn(|key| (key == TOKEN).then(|| "from-other".to_owned()));
+        vec![DotEnv::file(&file).into(), other.into()]
+    };
+    let env = &[(TOKEN, "from-env")];
+    let opts = || Opts { env, sources: Some(&sources), ..Opts::default() };
+
+    let (code, out, seen) = token(&world, "plan --stage test", opts());
+    assert_eq!((code, seen), (0, Some(Ok("from-env".into()))), "{out}");
+    let (_, _, seen) = token(&world, "plan --stage test", Opts { without_env: true, ..opts() });
+    assert_eq!(seen, Some(Ok("from-file".into())));
+}
+
+#[test]
+fn each_stage_builds_its_own_sources() {
+    let world = World::default();
+    let sources = |stage: &StageId| -> Vec<Box<dyn SecretSource>> {
+        let value = format!("for-{}", stage.stage());
+        vec![Env::from_fn(move |key| (key == TOKEN).then(|| value.clone())).into()]
+    };
+    for stage in ["a", "b"] {
+        let opts = Opts { sources: Some(&sources), ..Opts::default() };
+        let (_, out, seen) = token(&world, &format!("plan --stage {stage}"), opts);
+        assert_eq!(seen, Some(Ok(format!("for-{stage}"))), "{out}");
+    }
+}
+
+#[test]
+fn a_secret_no_source_holds_names_every_source_tried() {
+    let world = World::default();
+    let (_, _, seen) = token(&world, "plan --stage test", Opts::default());
+    let error = seen.unwrap().unwrap_err();
+    assert_eq!(error, format!("no secret source holds {TOKEN} (tried: env)"));
+}
+
+#[test]
+fn a_source_that_fails_to_load_stops_the_run_before_the_program() {
+    let world = World::default();
+    let file = scratch("broken").join(".env");
+    std::fs::write(&file, "OK=1\nnot a line with hunter2\n").unwrap();
+    let sources =
+        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+    let opts = || Opts { sources: Some(&sources), ..Opts::default() };
+
+    let (code, out, seen) = token(&world, "plan --stage test", opts());
+    assert_eq!((code, seen), (1, None), "{out}");
+    assert!(out.starts_with("error: dotenv ") && out.contains(".env: line 2: "), "{out}");
+    assert!(!out.contains("hunter2"), "{out}");
+    // Unlocking needs no secrets.
+    let (code, out, _) = token(&world, "unlock --stage test", opts());
+    assert_eq!(code, 0, "{out}");
+}
+
+/// `text` without its ANSI colour sequences.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(|c| *c == 'm');
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+#[test]
+fn colour_follows_the_flag_then_the_environment_then_the_terminal() {
+    let world = World::default();
+    let coloured = |args: &str, env: &[(&str, &str)], terminal: bool| {
+        let (code, out) = cli_styled(&world, args, env, terminal);
+        assert_eq!(code, 0, "{args} {env:?}: {out}");
+        out.contains('\u{1b}')
+    };
+    let plan = "plan --stage test";
+    assert!(!coloured(plan, &[], false), "auto, not a terminal");
+    assert!(coloured(plan, &[], true), "auto, a terminal");
+    assert!(!coloured(plan, &[("TERM", "dumb")], true), "a dumb terminal");
+    assert!(!coloured(plan, &[("NO_COLOR", "1")], true), "NO_COLOR");
+    assert!(coloured(plan, &[("NO_COLOR", "")], true), "an empty NO_COLOR is unset");
+    assert!(coloured(plan, &[("FORCE_COLOR", "1")], false), "FORCE_COLOR");
+    assert!(coloured(plan, &[("CLICOLOR_FORCE", "1")], false), "CLICOLOR_FORCE");
+    assert!(!coloured(plan, &[("FORCE_COLOR", "0")], false), "FORCE_COLOR=0 forces nothing");
+    assert!(!coloured(plan, &[("NO_COLOR", "1"), ("FORCE_COLOR", "1")], true), "NO_COLOR wins");
+    assert!(
+        coloured("plan --stage test --color always", &[("NO_COLOR", "1")], false),
+        "the flag wins"
+    );
+    assert!(!coloured("plan --stage test --color never", &[("FORCE_COLOR", "1")], true));
+    assert!(coloured("plan --stage test --color=always", &[], false));
+    assert!(coloured("plan --stage test --color auto", &[], true));
+}
+
+#[test]
+fn a_coloured_plan_is_the_plain_plan_with_escapes() {
+    let world = World::default();
+    let (_, plain) = cli_styled(&world, "plan --stage test", &[], false);
+    let (_, coloured) = cli_styled(&world, "plan --stage test --color always", &[], false);
+    assert_eq!(strip_ansi(&coloured), plain);
+    assert!(coloured.contains("\u{1b}[32m+ create"), "creates are green: {coloured:?}");
+}
+
+#[test]
+fn a_coloured_report_is_the_plain_report_with_escapes() {
+    let deploy = |args: &str| {
+        let world = World::default();
+        world.cloud.fail(Op::Reconcile, "logs", When::Before);
+        cli_styled(&world, args, &[], false)
+    };
+    let (code, plain) = deploy("deploy --stage test --yes");
+    assert_eq!(code, 1, "{plain}");
+    let (_, coloured) = deploy("deploy --stage test --yes --color always");
+    assert_eq!(strip_ansi(&coloured), plain);
+    assert!(coloured.contains("\u{1b}[31mFAILED"), "failures are red: {coloured:?}");
+}
+
+#[test]
+fn an_unknown_colour_is_bad_usage() {
+    for args in ["plan --stage test --color sometimes", "plan --stage test --color"] {
+        let (code, out) = cli_styled(&World::default(), args, &[], false);
+        assert_eq!(code, 2, "{args}: {out}");
+        assert!(out.contains("--color"), "{args}: {out}");
+    }
 }
 
 #[test]
