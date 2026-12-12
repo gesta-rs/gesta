@@ -59,6 +59,7 @@ name = "bank-domain"
 version = "0.0.0"
 dependencies = [
  "crucible-core",
+ "crucible-host",
  "crucible-memory",
  "serde",
  "serde_json",
@@ -69,6 +70,7 @@ name = "bank-e2e"
 version = "0.0.0"
 dependencies = [
  "bank-domain",
+ "crucible-core",
  "serde_json",
  "ureq",
 ]
@@ -299,6 +301,8 @@ version = "0.0.0"
 dependencies = [
  "crucible-cloudflare",
  "crucible-conformance",
+ "crucible-core",
+ "serde_json",
  "worker",
 ]
 

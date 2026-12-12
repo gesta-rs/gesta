@@ -254,8 +254,9 @@ fn the_platform_underneath_a_story() {
     };
     assert_eq!((receipt.version, receipt.events), (1, 1));
 
-    // `Opened` waits in the outbox for the view, both policies and the projection.
-    assert_eq!(memory.pending().unwrap(), 4);
+    // `Opened` waits in the outbox for the view, the three policies and the projection, beside
+    // the account's listing in the backfill directory.
+    assert_eq!(memory.pending().unwrap(), 6);
     let settled = memory.settle().unwrap();
     assert!(settled.delivered > 0);
     assert_eq!(memory.read(&account).unwrap().state, json!({ "owner": "ann", "balance": 10 }));

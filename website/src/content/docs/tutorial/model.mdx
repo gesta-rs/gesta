@@ -28,7 +28,8 @@ aggregate's name is part of every object's name, so it never changes.
 ```
 
 An event is a fact. `#[derive(Event)]` names each variant's kind after it (`Opened`, `Deposited`,
-`Withdrew`) and gives it revision 1. Every event is stored forever with its kind and revision, so
+`Withdrew`, and the two sides of a transfer, `TransferredOut` and `TransferredIn`) and gives it
+revision 1. Every event is stored forever with its kind and revision, so
 its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
 `{"type": "Deposited", "amount": 100}`.
 
@@ -56,7 +57,8 @@ stored. Sending the same command again decides it again.
 
 A command is a request with a typed reply and a typed rejection. `#[derive(Command)]` reads both
 from `#[command(reply = …, rejection = …)]`. Each defaults to `()`, so `Open` replies with nothing.
-The command's wire name is its type's name: `Open`, `Deposit`, `Withdraw`.
+The command's wire name is its type's name: `Open`, `Deposit`, `Withdraw`, `Transfer`,
+`ReceiveTransfer`.
 
 ## Evolve
 
@@ -79,8 +81,9 @@ here `Withdraw`. It decides: it returns the events to commit, or a rejection. `r
 rejects a command to an account nobody opened with `NotOpen`. A rejection writes nothing.
 
 A handler is pure, like `evolve`: no clock, no randomness, no I/O. When it needs the time or the
-command's id, it takes a third parameter, `cx: &Cx`. The bank's `open` and `deposit` handlers
-follow the same pattern.
+command's id, it takes a third parameter, `cx: &Cx`. The bank's other handlers follow the same
+pattern; `transfer` and `receive_transfer` come back with the policy that links them
+([Transfers](/tutorial/views-and-policies/#a-policy-between-accounts)).
 
 ## The reply
 
@@ -106,9 +109,10 @@ add each part.
 
 ## What you have now
 
-- `AccountEvent`: three kinds of fact, stored forever.
+- `AccountEvent`: five kinds of fact, stored forever.
 - `AccountState`, folded from them by `evolve`.
-- `Open`, `Deposit` and `Withdraw`, each with a typed reply and the `Rejection` type.
+- `Open`, `Deposit`, `Withdraw`, `Transfer` and `ReceiveTransfer`, each with a typed reply and the
+  `Rejection` type.
 - Handlers that decide each command, purely.
 - A model holding the `Account` aggregate.
 

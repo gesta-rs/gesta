@@ -18,6 +18,9 @@ use worker::Env;
 /// | `CRUCIBLE_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
 /// | `CRUCIBLE_SEGMENT_ROWS` / `CRUCIBLE_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
 /// | `CRUCIBLE_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
+/// | `CRUCIBLE_DISCOVER_ROWS` | 1000 | history rows one backfill discovery step routes; discovery also pauses while a view key or projection it fills has this many messages pending |
+/// | `CRUCIBLE_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
+/// | `CRUCIBLE_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 /// | `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
 /// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +90,10 @@ impl Config {
                 .unwrap_or(defaults.limits.segment_bytes),
             refold_pages: parse(&read, "CRUCIBLE_REFOLD_PAGES")
                 .unwrap_or(defaults.limits.refold_pages),
+            discover_rows: parse(&read, "CRUCIBLE_DISCOVER_ROWS")
+                .unwrap_or(defaults.limits.discover_rows),
+            feed_page: parse(&read, "CRUCIBLE_FEED_PAGE").unwrap_or(defaults.limits.feed_page),
+            merge_rows: parse(&read, "CRUCIBLE_MERGE_ROWS").unwrap_or(defaults.limits.merge_rows),
             ..defaults.limits
         };
         let millis = |name: &str, default: Duration| {

@@ -17,7 +17,10 @@ fn the_account_alone_makes_a_model() {
     assert_eq!(manifest.class_name, "BankDomain");
     assert_eq!(manifest.aggregates.len(), 1);
     assert_eq!(manifest.aggregates[0].name, "Account");
-    assert_eq!(manifest.aggregates[0].commands, ["Deposit", "Open", "Withdraw"]);
+    assert_eq!(
+        manifest.aggregates[0].commands,
+        ["Deposit", "Open", "ReceiveTransfer", "Transfer", "Withdraw"]
+    );
 }
 
 #[test]

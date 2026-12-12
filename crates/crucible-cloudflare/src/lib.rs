@@ -59,7 +59,7 @@ pub use config::{Config, Faults};
 pub use d1::{Bindings, error_text, query};
 pub use host::Host;
 pub use models::{ModelFn, load_model};
-pub use protocol::{CallError, ErrorBody};
+pub use protocol::{CallError, ErrorBody, MAX_TOUCH_IDS};
 pub use queues::consume;
 pub use router::{AFTER, CORRELATION_ID, IDEMPOTENCY_KEY, Router};
 pub use sql::DoSql;

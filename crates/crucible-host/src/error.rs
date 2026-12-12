@@ -6,6 +6,9 @@ use crate::SqlError;
 pub const STORAGE_FULL_RETRY: Millis = 30_000;
 /// How long a sender waits before retrying an object that is refolding its state.
 pub const REFOLDING_RETRY: Millis = 5_000;
+/// How long a sender waits before retrying an object whose build does not know a backfill
+/// target yet (a rollout in progress).
+pub const BUILD_RETRY: Millis = 30_000;
 
 /// Why an object could not process a request. The platform rolls the transaction back.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -52,6 +55,14 @@ pub enum HostError {
     Archive(String),
     #[error("{object} cannot accept {message}")]
     WrongMessage { object: String, message: &'static str },
+    /// A backfill message names a target this object's build does not route to: an older
+    /// build, during a rollout. Senders retry later without counting attempts.
+    #[error("{object} does not route to {target} in this build")]
+    UnknownTarget { object: String, target: String },
+    /// A backfill run was asked to start with another plan than the one it has: the consumer
+    /// changed under the same name. Rename it to rebuild it.
+    #[error("the run of {target} has another plan: rename the consumer to rebuild it")]
+    PlanChanged { target: String },
     #[error("corrupt storage: {0}")]
     Corrupt(String),
     #[error("panicked: {0}")]
@@ -69,10 +80,15 @@ impl HostError {
             | HostError::WrongMessage { .. }
             | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
             HostError::UnknownObject(_) => 404,
-            HostError::Conflict { .. } | HostError::CommandIdReused { .. } => 409,
+            HostError::Conflict { .. }
+            | HostError::CommandIdReused { .. }
+            | HostError::PlanChanged { .. } => 409,
             HostError::TooLarge { .. } => 413,
             HostError::StorageFull { .. } => 507,
-            HostError::Sql(_) | HostError::Archive(_) | HostError::Refolding { .. } => 503,
+            HostError::Sql(_)
+            | HostError::Archive(_)
+            | HostError::Refolding { .. }
+            | HostError::UnknownTarget { .. } => 503,
             HostError::Kit(_)
             | HostError::Identity { .. }
             | HostError::SchemaTooNew { .. }
@@ -94,6 +110,7 @@ impl HostError {
         match self {
             HostError::StorageFull { .. } => Some(STORAGE_FULL_RETRY),
             HostError::Refolding { .. } => Some(REFOLDING_RETRY),
+            HostError::UnknownTarget { .. } => Some(BUILD_RETRY),
             _ => None,
         }
     }

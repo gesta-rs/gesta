@@ -13,7 +13,9 @@ use std::{
 
 use crucible_conformance::{Driver, Failure, fixture, run_all};
 use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, DeadLetter, ReadAfter, Snapshot};
+use crucible_host::{
+    CommandRequest, CommandResponse, DeadLetter, ReadAfter, RunStatus, Snapshot, Touched,
+};
 use serde::de::DeserializeOwned;
 
 struct Http {
@@ -68,6 +70,40 @@ impl Http {
         serde_json::from_str(&text)
             .map_err(|e| failed("GET", &url, status, &format!("{e}: {text}")))
     }
+
+    fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        expect: u16,
+    ) -> Result<T, Failure> {
+        let url = format!("{}{path}", self.base);
+        let mut response = self
+            .agent
+            .post(&url)
+            .header("content-type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| no_answer("POST", &url, e))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().map_err(|e| no_answer("POST", &url, e))?;
+        if status != expect {
+            return Err(failed("POST", &url, status, &text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| failed("POST", &url, status, &format!("{e}: {text}")))
+    }
+}
+
+/// `view:Name` as the admin routes spell it: `view/Name`.
+fn run_path(target: &str) -> String {
+    let (kind, name) = target.split_once(':').unwrap_or(("", target));
+    format!("/_crucible/backfill/{kind}/{}", segment(name))
+}
+
+/// The answer of the conformance Worker's `/id/…` route.
+#[derive(serde::Deserialize)]
+struct ObjectId {
+    id: String,
 }
 
 /// A request that got no answer.
@@ -151,6 +187,28 @@ impl Driver for Http {
     async fn settle(&self) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
         Ok(())
+    }
+
+    async fn backfill(&self, target: &str) -> Result<RunStatus, Failure> {
+        self.post(&run_path(target), &serde_json::Value::Null, 202)
+    }
+
+    async fn backfill_status(&self, target: &str) -> Result<RunStatus, Failure> {
+        self.get(&run_path(target))
+    }
+
+    async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure> {
+        let mut ids = Vec::with_capacity(targets.len());
+        for target in targets {
+            let path = format!(
+                "/id?kind={}&name={}&key={}",
+                target.kind.tag(),
+                segment(&target.name),
+                segment(&target.key)
+            );
+            ids.push(self.get::<ObjectId>(&path)?.id);
+        }
+        self.post("/_crucible/touch", &serde_json::json!({ "ids": ids }), 200)
     }
 
     async fn dead_letters(&self) -> Result<Vec<String>, String> {

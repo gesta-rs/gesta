@@ -31,6 +31,13 @@ Register the view with one `of::<A>()` per aggregate it reads:
 `.view::<SkuSummary>(|v| v.of::<Item>().of::<Order>())`. Like `decide`, `keys` and `evolve` are
 pure and must not panic.
 
+A view that reads one aggregate and keeps the default `keys`, so each key is fed by one instance,
+should say so: `.view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())`. Backfill then
+streams each instance's history to its own key instead of merging sources
+([Backfill](/concepts/backfill/#two-paths)). The builder refuses `keyed_by_source()` on a view that
+reads more than one aggregate, and a commit that routes such a view's event to another key fails
+with `500`, naming the view.
+
 ## Specify it with a story
 
 ```rust snippet="website/snippets/tests/concepts.rs#view-story"
@@ -77,14 +84,13 @@ between them: `SkuSummary/sku-1` may apply an item's reservation before the orde
 `SkuSummary` gives the same state either way, because each field comes from one aggregate.
 [Ordering](/concepts/ordering/) explains what is guaranteed.
 
-:::note
-A view registered after history exists sees only events committed after it. Backfilling a view
-from history is planned for M8 ([roadmap](/project/roadmap/)).
-:::
+A view registered after history exists is filled from that history by
+[backfill](/concepts/backfill/), then kept live.
 
 ## Hot keys
 
 Each key is one object, and one object handles about 1,000 requests a second. A key fed by many
 streams, such as a warehouse-wide total, is a hot key: every event it applies is one delivery to
 that object and one inbox row. Archiving bounds the key's storage, not its throughput. Partition
-such a key, by day, region or hash, and sum the parts when you read.
+such a key, by day, region or hash, and sum the parts when you read. A backfill run lists merge keys
+fed by more than 1,000 instances under `hot` in its status.

@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `crucible_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -16,6 +16,9 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
             "ALTER TABLE crucible_receipts ADD COLUMN hlc INTEGER NOT NULL DEFAULT 0",
         ],
     ),
+    // Catch-up cursors. The upgrade also marks every route of the running build live
+    // (`Object::prepare`): history before it reached the consumers that existed then.
+    (4, &[]),
 ];
 
 /// Run one at a time (Durable Objects bind parameters only to the last statement of a batch).
@@ -107,6 +110,139 @@ pub(crate) const STATEMENTS: &[&str] = &[
         rev INTEGER NOT NULL,
         through INTEGER NOT NULL,
         state TEXT NOT NULL
+    )",
+    // Aggregates: one catch-up cursor per route (a view or projection this instance delivers to,
+    // `view:{Name}` or `projection:{Name}`). `lagging`: history is missing there; discovery has
+    // read it through position `through`, and commits drop their deliveries to it. `holding` and
+    // `live`: every event through version `seq` has been routed (`holding` keeps those after
+    // `through` in `crucible_held`).
+    // `staged`: the last outbox row discovery staged for it, until delivered; `discovered`: the
+    // events discovery routed to it.
+    "CREATE TABLE IF NOT EXISTS crucible_routed (
+        target TEXT PRIMARY KEY,
+        state TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        through INTEGER NOT NULL,
+        staged INTEGER NOT NULL DEFAULT 0,
+        discovered INTEGER NOT NULL DEFAULT 0
+    )",
+    // Aggregates: when the instance queued its listing in the directory.
+    "CREATE TABLE IF NOT EXISTS crucible_listed (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        at INTEGER NOT NULL
+    )",
+    // Aggregates: who waits for a report once a route has caught up: a directory node for a run's
+    // pass, or (pass 0) the run itself, joined by this instance. `go`: a merge target's go pass
+    // (or a `Settled`, sender ''): send `Go` to the keys fed or held for once caught up, and
+    // report once each has merged.
+    "CREATE TABLE IF NOT EXISTS crucible_pokes (
+        target TEXT NOT NULL,
+        pass INTEGER NOT NULL,
+        sender TEXT NOT NULL,
+        go INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (target, pass, sender)
+    )",
+    // Aggregates: the keys of a merge target this instance fed history to (`pushed` events, the
+    // last `last_pushed`; `more` if it stopped at the feed page), until each answers `Merged`.
+    // `go`: `Go` sent.
+    "CREATE TABLE IF NOT EXISTS crucible_fed (
+        target TEXT NOT NULL,
+        key TEXT NOT NULL,
+        pushed INTEGER NOT NULL DEFAULT 0,
+        last_pushed INTEGER NOT NULL DEFAULT 0,
+        more INTEGER NOT NULL DEFAULT 0,
+        go INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (target, key)
+    )",
+    // Aggregates: deliveries to a merge target's keys made while the route holds, in order. They
+    // move to the outbox when the barrier has passed.
+    "CREATE TABLE IF NOT EXISTS crucible_held (
+        id INTEGER PRIMARY KEY,
+        route TEXT NOT NULL,
+        target TEXT NOT NULL,
+        body TEXT NOT NULL
+    )",
+    // View keys: where the merge stands (`waiting`, `merging`, `done`; no row: `new`), and
+    // whether the run was told the key is hot.
+    "CREATE TABLE IF NOT EXISTS crucible_merging (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state TEXT NOT NULL,
+        hot INTEGER NOT NULL DEFAULT 0
+    )",
+    // View keys: each source's feed. History through `cursor` was pushed or pulled; `until` (from
+    // `FeedEnd`) is where it ends; `more`: history after `cursor` is still to pull.
+    "CREATE TABLE IF NOT EXISTS crucible_feeds (
+        source TEXT PRIMARY KEY,
+        until INTEGER,
+        cursor INTEGER NOT NULL DEFAULT 0,
+        more INTEGER NOT NULL DEFAULT 0
+    )",
+    // View keys: the sources that sent `Go`, to answer `Merged`.
+    "CREATE TABLE IF NOT EXISTS crucible_gos (
+        source TEXT PRIMARY KEY
+    )",
+    // View keys: events buffered for the merge, history (from feeds and pulls) and live (arriving
+    // while the key waits or merges), applied in `(hlc, source, seq)` order.
+    "CREATE TABLE IF NOT EXISTS crucible_merge (
+        source TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        hlc INTEGER NOT NULL,
+        history INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        PRIMARY KEY (source, seq)
+    )",
+    "CREATE INDEX IF NOT EXISTS crucible_merge_order ON crucible_merge (hlc, source, seq)",
+    // Directory nodes: per merge target, `asked` (this leaf sent the run `Begin`) or `passed`
+    // (the run's barrier has passed).
+    "CREATE TABLE IF NOT EXISTS crucible_barrier (
+        target TEXT PRIMARY KEY,
+        state TEXT NOT NULL
+    )",
+    // Runs: keys reported hot.
+    "CREATE TABLE IF NOT EXISTS crucible_hot (
+        key TEXT PRIMARY KEY,
+        feeds INTEGER NOT NULL
+    )",
+    // Directory nodes: the instances listed here.
+    "CREATE TABLE IF NOT EXISTS crucible_dir (
+        id TEXT PRIMARY KEY
+    )",
+    // Directory nodes and runs: the passes served, where to report them, and what they found.
+    "CREATE TABLE IF NOT EXISTS crucible_pass (
+        target TEXT NOT NULL,
+        pass INTEGER NOT NULL,
+        parent TEXT NOT NULL,
+        began INTEGER NOT NULL,
+        finished INTEGER,
+        sources INTEGER NOT NULL DEFAULT 0,
+        events INTEGER NOT NULL DEFAULT 0,
+        keys INTEGER NOT NULL DEFAULT 0,
+        go INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (target, pass)
+    )",
+    // ... and the children and instances each pass still waits for.
+    "CREATE TABLE IF NOT EXISTS crucible_waits (
+        target TEXT NOT NULL,
+        pass INTEGER NOT NULL,
+        child TEXT NOT NULL,
+        PRIMARY KEY (target, pass, child)
+    )",
+    // Runs: the plan and where the run stands; `sources` and `events` count the sources that
+    // joined it directly.
+    "CREATE TABLE IF NOT EXISTS crucible_run (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        plan TEXT NOT NULL,
+        state TEXT NOT NULL,
+        pass INTEGER NOT NULL,
+        began INTEGER NOT NULL,
+        finished INTEGER,
+        sources INTEGER NOT NULL DEFAULT 0,
+        events INTEGER NOT NULL DEFAULT 0,
+        keys INTEGER NOT NULL DEFAULT 0
+    )",
+    // Runs: sources that joined it and have not reported.
+    "CREATE TABLE IF NOT EXISTS crucible_late (
+        source TEXT PRIMARY KEY
     )",
     // Everyone: messages that could not be delivered.
     "CREATE TABLE IF NOT EXISTS crucible_dead (

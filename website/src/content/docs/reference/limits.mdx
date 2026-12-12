@@ -92,6 +92,23 @@ finds its receipt.
 A deferred refusal (`507` or `503` refolding) does not count as an attempt.
 [Status codes](/reference/status-codes/#between-objects) lists which failures are retried.
 
+### Backfill
+
+[Backfill](/concepts/backfill/) explains what these bound.
+
+| limit | default | set by | what it bounds |
+|---|---|---|---|
+| history rows per discovery step | 1,000 | var `CRUCIBLE_DISCOVER_ROWS` | one transaction of an instance reading its history for a new consumer; discovery also pauses while the consumer has this many messages pending from the instance |
+| events per feed page | 100 | var `CRUCIBLE_FEED_PAGE` | what an instance pushes to a merge key during discovery, and what one pull answers |
+| events merged per step | 200 | var `CRUCIBLE_MERGE_ROWS` | one transaction of a merge key applying its buffer |
+| feeds before a key is hot | 1,000 | fixed | a merge key fed by more instances is listed under `hot` in its run's status (the first 20) |
+| directory fan-out | 16 children, instances at depth 2, a leaf splits past 256 | fixed | a walk visits 273 nodes per aggregate type |
+| object ids per touch | 100 | fixed (`MAX_TOUCH_IDS`) | one `POST /_crucible/touch` |
+| retry after an object on an older build refuses a backfill message | 30 s | fixed | the sender retries without counting an attempt |
+
+A merge key buffers at most one feed page per instance that feeds it, plus the live events that
+reach it while it merges. The buffer counts toward its storage budget.
+
 ## Tokens and ids
 
 | limit | value | set by | at the limit |

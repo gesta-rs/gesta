@@ -1,6 +1,6 @@
 use crucible_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
 use crucible_host::{CommandRequest, CommandResponse, Token};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use worker::{Method, Request, Response};
 
 use crate::{
@@ -35,6 +35,9 @@ pub const AFTER: &str = "crucible-after";
 /// | `GET /_crucible/pending/{kind}/{name}/{key}` | `200` `{pending}`: messages waiting in its outbox |
 /// | `GET /_crucible/storage/{kind}/{name}/{key}` | `200` `{bytes}`: the storage it uses |
 /// | `GET /_crucible/events/{aggregate}/{id}?after=&limit=` | `200` its history after `after` (default 0), at most `limit` events (default 1000), as stored: archived segments, then local rows |
+/// | `POST /_crucible/backfill/{view\|projection}/{name}` | `202` the backfill run's status, once started (or, over a complete run, another round begun); safe to repeat. `409` if the run has another plan, `404` for an unknown consumer |
+/// | `GET /_crucible/backfill/{view\|projection}/{name}` | `200` the run's status: `idle`, `discovering`, `merging` or `complete`, each pass's counts and times, late sources, up to 20 hot keys |
+/// | `POST /_crucible/touch`, body `{"ids": [...]}` | `200` `{touched, missing}`: wakes each object by its Durable Object id, at most 100; an id with no object behind it creates none |
 ///
 /// Ids and keys are URL path segments: percent-encode them (they may contain `/`). An id or key
 /// that makes an object name over [`crucible_core::MAX_OBJECT_NAME_LEN`] bytes (1,024, counting
@@ -124,6 +127,17 @@ impl<'a> Router<'a> {
                 let query = url.query_pairs().into_owned().collect::<Vec<_>>();
                 self.admin_route(rest, &query).await
             }
+            (Method::Post, ["_crucible", "backfill", kind @ ("view" | "projection"), name])
+                if self.admin =>
+            {
+                let status = self.client.backfill(&format!("{kind}:{name}")).await?;
+                json_response(&status, 202).map_err(|e| Failure::BadRequest(e.to_string()))
+            }
+            (Method::Post, ["_crucible", "touch"]) if self.admin => {
+                let ids: TouchRequest = serde_json::from_value(body(&mut req).await?)
+                    .map_err(|e| Failure::BadRequest(format!("body: {e}")))?;
+                ok(&self.client.touch(&ids.ids).await?)
+            }
             (method, _) => Err(Failure::NotFound(format!("no route {method:?} {}", url.path()))),
         }
     }
@@ -173,6 +187,9 @@ impl<'a> Router<'a> {
         };
         match rest {
             ["manifest"] => ok(&self.client.model().manifest()),
+            ["backfill", kind @ ("view" | "projection"), name] => {
+                ok(&self.client.backfill_status(&format!("{kind}:{name}")).await?)
+            }
             ["events", aggregate, id @ ..] if !id.is_empty() => {
                 let stream = StreamId::new(*aggregate, id.join("/"));
                 let limit = usize::try_from(number("limit", 1_000)?).unwrap_or(usize::MAX);
@@ -197,6 +214,12 @@ impl<'a> Router<'a> {
             _ => Err(Failure::NotFound("no such admin route".into())),
         }
     }
+}
+
+/// The body of `POST /_crucible/touch`.
+#[derive(Deserialize)]
+struct TouchRequest {
+    ids: Vec<String>,
 }
 
 fn ok(value: &impl Serialize) -> Result<Response, Failure> {

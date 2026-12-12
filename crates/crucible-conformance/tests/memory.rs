@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use crucible_conformance::{Driver, Failure, fixture, run_all};
 use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, HostError, ReadAfter, Snapshot, Token};
+use crucible_host::{
+    CommandRequest, CommandResponse, HostError, ReadAfter, RunStatus, Snapshot, Token, Touched,
+};
 use crucible_memory::{Faults, JournalEntry, Limits, Memory};
 
 struct InMemory {
@@ -48,6 +50,27 @@ impl Driver for InMemory {
         self.memory.settle().map(|_| ()).map_err(|e| e.to_string())
     }
 
+    async fn backfill(&self, target: &str) -> Result<RunStatus, Failure> {
+        self.memory.backfill(target).map_err(failure)
+    }
+
+    async fn backfill_status(&self, target: &str) -> Result<RunStatus, Failure> {
+        self.memory.backfill_status(target).map_err(failure)
+    }
+
+    /// Memory reaches objects by name only: touching one by name stands in for its id.
+    async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure> {
+        let mut touched = Touched::default();
+        for target in targets {
+            if self.memory.touch(target).map_err(failure)? {
+                touched.touched += 1;
+            } else {
+                touched.missing += 1;
+            }
+        }
+        Ok(touched)
+    }
+
     async fn dead_letters(&self) -> Result<Vec<String>, String> {
         Ok(self
             .memory
@@ -72,7 +95,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 12);
+    assert_eq!(report.results.len(), 15);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

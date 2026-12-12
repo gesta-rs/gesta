@@ -2,7 +2,9 @@
 
 use std::ops::RangeInclusive;
 
-use crucible_core::{Json, Message, Millis, SendMeta, StreamId};
+use crucible_core::{
+    Control, Counts, Json, Message, Millis, Plan, SendMeta, StoredEvent, StreamId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::HostError;
@@ -70,6 +72,13 @@ pub struct Snapshot {
     /// Aggregates: stream version. Consumers: number of events applied.
     pub version: u64,
     pub state: Json,
+    /// A view key still merging history from a backfill: `state` is the prefix applied so far.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub merging: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A read of a view key after a consistency token.
@@ -80,6 +89,91 @@ pub struct ReadAfter {
     /// False if the wait ran out first: `snapshot` is the key's state then, without some of the
     /// token's events.
     pub caught_up: bool,
+}
+
+/// Where a consumer's backfill run stands ([`crate::Object::run_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// No run has started.
+    Idle,
+    /// A pass is walking the directory, or sources that joined have not reported.
+    Discovering,
+    /// A merge target's go pass: its barrier has passed, and keys merge what was fed to them.
+    Merging,
+    /// Every source has caught up.
+    Complete,
+}
+
+/// One pass of a run: when it began and finished, and what the directory reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassStatus {
+    pub pass: u64,
+    /// A merge target's second pass: its barrier has passed, and sources send `Go`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub go: bool,
+    pub began: Millis,
+    pub finished: Option<Millis>,
+    pub counts: Counts,
+}
+
+/// A consumer's backfill run, as `GET /_crucible/backfill/…` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStatus {
+    pub target: String,
+    pub state: RunState,
+    pub plan: Option<Plan>,
+    pub began: Option<Millis>,
+    pub finished: Option<Millis>,
+    pub passes: Vec<PassStatus>,
+    /// Sources that joined the run (they found the target lagging) and have not reported.
+    pub late: u64,
+    /// What the sources that joined directly reported.
+    pub joined: Counts,
+    /// Keys with more feeds than the hot-key threshold, the first 20 reported. Partition such a
+    /// key (by day, region or hash) and sum the parts on read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot: Vec<HotKey>,
+}
+
+/// What waking many objects found ([`crate::Object::touch`] on each): how many exist and were
+/// woken, and how many had no object behind them (nothing was created for those).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Touched {
+    pub touched: u64,
+    pub missing: u64,
+}
+
+/// A merge key fed by many sources ([`RunStatus::hot`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotKey {
+    pub key: String,
+    pub feeds: u64,
+}
+
+/// A merge key's request for a source's history (`/pull`): the target's events for `key` after
+/// `after` and through `until`, at most `limit` of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub target: String,
+    /// The key's object name.
+    pub key: String,
+    pub source: StreamId,
+    pub after: u64,
+    pub until: u64,
+    pub limit: usize,
+}
+
+/// A source's answer to a [`PullRequest`]: the events it found for the key, how far it read,
+/// and whether that reached `until`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullAnswer {
+    pub source: StreamId,
+    /// The request's `after`: the key stores the answer only if this is still its cursor.
+    pub after: u64,
+    pub events: Vec<StoredEvent>,
+    pub reached: u64,
+    pub done: bool,
 }
 
 /// One outbox row on the wire. `id` is only meaningful to the sender.
@@ -146,6 +240,10 @@ pub enum Note {
     Duplicate,
     /// A binding (a queue) accepted the message.
     Sent,
+    /// Backfill messages for the sender, applied as it completes the delivery, once: a node or
+    /// instance that answers a pass at once (`Report`), a leaf that knows a listed instance's
+    /// barrier has passed (`Settled`).
+    Answered { answers: Vec<Control> },
 }
 
 impl DeliverResponse {
@@ -194,6 +292,9 @@ pub struct LaneReport {
     pub target: String,
     pub delivered: Vec<i64>,
     pub failure: Option<LaneFailure>,
+    /// What delivered messages were answered with ([`Note::Answered`]), by message id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<(i64, Control)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,10 +310,20 @@ pub struct LaneFailure {
 impl LaneReport {
     /// Pair a lane with the receiver's outcomes. Items past the outcomes stay queued.
     pub fn from_outcomes(lane: &Lane, outcomes: &[ItemOutcome]) -> Self {
-        let mut report = Self { target: lane.target.clone(), delivered: Vec::new(), failure: None };
+        let mut report = Self {
+            target: lane.target.clone(),
+            delivered: Vec::new(),
+            failure: None,
+            answers: Vec::new(),
+        };
         for (item, outcome) in lane.items.iter().zip(outcomes) {
             match outcome {
-                ItemOutcome::Delivered { .. } => report.delivered.push(item.id),
+                ItemOutcome::Delivered { note } => {
+                    report.delivered.push(item.id);
+                    if let Note::Answered { answers } = note {
+                        report.answers.extend(answers.iter().map(|a| (item.id, a.clone())));
+                    }
+                }
                 ItemOutcome::Failed { error, retryable, defer } => {
                     report.failure = Some(LaneFailure {
                         id: item.id,
@@ -232,6 +343,7 @@ impl LaneReport {
         Self {
             target: lane.target.clone(),
             delivered: Vec::new(),
+            answers: Vec::new(),
             failure: lane.items.first().map(|item| LaneFailure {
                 id: item.id,
                 error: error.into(),

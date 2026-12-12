@@ -1,6 +1,6 @@
 ---
 title: Views and policies
-description: Add the AccountSummary view and the WelcomeBonus policy to the bank, and specify both with stories.
+description: Add the AccountSummary view and the WelcomeBonus and Transfers policies to the bank, and specify them with stories.
 sidebar:
   order: 3
 ---
@@ -43,9 +43,11 @@ command id, and the account takes it once.
 ```
 
 `definition` is the bank's whole model. `.view::<AccountSummary>(|v| v.of::<Account>())` subscribes
-the view to the account's events. `.policy::<WelcomeBonus>(…)` subscribes the policy, and `sends`
-declares the commands it may send: sending any other is an error. The archive, the second policy
-and the projection come in later pages. The stories build this model with `bank_domain::model()`,
+the view to the account's events. `keyed_by_source` declares that each summary is fed by one account,
+its own, so a summary added after accounts have history gets it account by account
+([backfill](/concepts/backfill/)). `.policy::<WelcomeBonus>(…)` subscribes the policy, and
+`sends` declares the commands it may send: sending any other is an error. `Transfers` comes later on
+this page; the archive, `LargeWithdrawals` and the projection come in later pages. The stories build this model with `bank_domain::model()`,
 which panics if it is invalid.
 
 ## A story for both
@@ -76,11 +78,31 @@ policy skips an event it already applied; a command it sends twice carries the s
 account returns the first receipt. Over 20 seeds, the bonus is paid once every time. `with_limits`
 raises `max_attempts` (10 by default) so that no delivery is dead-lettered.
 
+## A policy between accounts
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#transfers"
+```
+
+A transfer touches two accounts, and a command reaches one. `Transfer` commits `TransferredOut` on
+the paying account. `Transfers` reacts by sending the other account `ReceiveTransfer`, which commits
+`TransferredIn` there. Each account stays its own consistency boundary: for a moment the money has
+left one and not reached the other, and the policy makes sure it arrives, once.
+
+## A story for a transfer
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#transfer-story"
+```
+
+The first `when` moves 30 from `ann.1` to `bob.1`: the story runs the policy's delivery before it
+checks, so both accounts show their side. The second asks for more than `ann.1` holds and is
+rejected. A rejected transfer commits nothing, so the policy has nothing to react to.
+
 ## What you have now
 
 - `AccountSummary`, a view with one key per account.
 - `WelcomeBonus`, a policy that deposits 10 into every new account, once.
-- Both registered in the bank's model.
+- `Transfers`, a policy that carries money from one account to another.
+- All three registered in the bank's model.
 - Stories that check them, with and without faults.
 
 The concepts in depth: [Views](/concepts/views/), [Policies](/concepts/policies/), and how

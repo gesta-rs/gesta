@@ -2,7 +2,7 @@
 title: Upgrading state
 description: When to bump STATE_REV or a view's REV, how old events are upcast, what clients see during a refold, and how the bank rolls a bump out.
 sidebar:
-  order: 5
+  order: 6
 ---
 
 Events are stored forever and never rewritten. What changes is the code that reads them: how an
@@ -28,8 +28,9 @@ command fails, and nothing is written. Changing `evolve` without changing the sh
 so the bump is up to you.
 
 A view refolds each key from that key's own inbox: the events it applied. A bump cannot move events
-to other keys, so changing a view's `keys` is not a revision. Rebuilding a view from history through
-backfill is [planned](/project/roadmap/).
+to other keys, so changing a view's `keys` is not a revision. To rebuild a view from history with
+new `keys`, give it a new name: [backfill](/concepts/backfill/#rebuild-a-consumer-by-renaming-it)
+fills it from every instance's history.
 
 ## Bumping `STATE_REV`
 

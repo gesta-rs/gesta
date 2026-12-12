@@ -51,6 +51,9 @@ is the outcome: a receipt when accepted, the rejection when rejected. Each recei
 | `GET /_crucible/pending/{kind}/{name}/{key}` | `200` `{pending}`: messages waiting in its outbox |
 | `GET /_crucible/storage/{kind}/{name}/{key}` | `200` `{bytes}`: the storage it uses |
 | `GET /_crucible/events/{aggregate}/{id}?after=&limit=` | `200` its history after `after` (default 0), at most `limit` events (default 1000), as stored: archived segments, then local rows |
+| `POST /_crucible/backfill/{view\|projection}/{name}` | `202` the backfill run's status, once started (or, over a complete run, another round begun); safe to repeat. `409` if the run has another plan, `404` for an unknown consumer |
+| `GET /_crucible/backfill/{view\|projection}/{name}` | `200` the run's status: `idle`, `discovering`, `merging` or `complete`, each pass's counts and times, late sources, up to 20 hot keys |
+| `POST /_crucible/touch`, body `{"ids": [...]}` | `200` `{touched, missing}`: wakes each object by its Durable Object id, at most 100; an id with no object behind it creates none |
 
 {/* generated:end admin-routes */}
 

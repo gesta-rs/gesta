@@ -26,6 +26,12 @@ impl SqliteConn {
     pub(crate) fn rollback(&self) -> Result<(), SqlError> {
         self.conn.execute_batch("ROLLBACK").map_err(err)
     }
+
+    /// Rows written since the database opened (rolled-back writes included): unchanged means
+    /// nothing was written.
+    pub(crate) fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
 }
 
 fn to_value(value: &SqlValue) -> Value {

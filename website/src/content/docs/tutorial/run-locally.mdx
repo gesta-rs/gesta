@@ -17,7 +17,9 @@ You need the [toolchain](/start/install/), including worker-build and Node.
 
 `export_model!` exports one Durable Object class that hosts every object of the model: each
 account, each summary key, each policy key. The class must be the model's class name, `BankDomain`.
-`bank_domain::definition` builds the model; the Worker builds it once per isolate.
+`MODEL` is the function that builds the model, `bank_domain::definition`; the Worker builds it once
+per isolate. A build with the `late-consumers` feature uses `definition_with_late_consumers`
+instead, which adds consumers that [backfill](/concepts/backfill/) fills from the accounts' history.
 
 ## Serve the routes
 

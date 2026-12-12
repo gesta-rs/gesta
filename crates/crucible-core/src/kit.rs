@@ -68,6 +68,109 @@ pub enum Message {
     Enqueue { id: String, body: Json, correlation_id: String },
     /// What a projection made of event `seq` of `source`, for its database.
     Project { projection: String, source: StreamId, seq: u64, statements: Vec<Statement> },
+    /// Backfill's own messages, between aggregates, directory nodes and runs. Domain code never
+    /// sees them.
+    Control { control: Control },
+}
+
+/// Backfill's messages ([`Message::Control`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Control {
+    /// An aggregate instance, for a directory node to list. `moved` when a splitting node hands
+    /// it down to a child. `holding`: the merge targets a new instance holds its deliveries for,
+    /// until its leaf knows their barrier has passed.
+    List {
+        id: String,
+        moved: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holding: Vec<Plan>,
+    },
+    /// Pass `pass` of `target`'s run, sent down the directory to every instance; `from` is
+    /// where to report. A `go` pass follows a merge target's discovery: the barrier has passed.
+    Pass {
+        target: String,
+        pass: u64,
+        from: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        go: bool,
+    },
+    /// A pass done at and below `from`, sent up.
+    Report { report: Report },
+    /// Start `plan`'s run if absent ([`Joiner`] says who asks).
+    Begin { plan: Plan, by: Joiner },
+    /// The run of `target` has passed its barrier: a holding instance releases the deliveries it
+    /// held, sends `Go` to the keys it fed, and turns live. From a run to a leaf or a source, and
+    /// from a leaf to the instances it lists.
+    Settled { target: String },
+    /// History a lagging source pushes to a merge target's key, before its barrier.
+    Feed { source: StreamId, event: StoredEvent },
+    /// The end of `source`'s feed to a key: its history runs through `until`, and if
+    /// `more_after` is set, the key must pull what follows that `seq`.
+    FeedEnd { source: StreamId, until: u64, more_after: Option<u64> },
+    /// The barrier has passed for `source`: the key may merge, and answers `Merged` once done.
+    Go { source: StreamId },
+    /// Key `key` of `target` has merged every feed's history.
+    Merged { target: String, key: String },
+    /// Key `key` has more feeds than the hot-key threshold.
+    Hot { key: String, feeds: u64 },
+}
+
+/// Who sends a run [`Control::Begin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Joiner {
+    /// The admin route: another pass over a complete run.
+    Admin,
+    /// A source that found the target lagging: the run waits for its report.
+    Source(String),
+    /// A leaf listing a new instance that holds for the target, with no pass of the run seen:
+    /// answered `Settled` once the run's barrier has passed.
+    Leaf(String),
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// What a pass found at and below an object ([`Control::Report`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub target: String,
+    pub pass: u64,
+    /// The object reporting.
+    pub from: String,
+    pub counts: Counts,
+}
+
+/// A pass's counts, summed up the directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    /// Instances that reported.
+    pub sources: u64,
+    /// Events their discovery routed to the target.
+    pub events: u64,
+    /// Keys of a merge target their discovery fed.
+    #[serde(default)]
+    pub keys: u64,
+}
+
+impl Counts {
+    pub fn add(&mut self, other: Counts) {
+        self.sources = self.sources.saturating_add(other.sources);
+        self.events = self.events.saturating_add(other.events);
+        self.keys = self.keys.saturating_add(other.keys);
+    }
+}
+
+/// What a run backfills: a route target, its path, and the aggregate types that feed it
+/// ([`crate::Model::plan`]). A run refuses a `Begin` with another plan: the consumer changed
+/// under the same name, and must be renamed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub target: String,
+    pub path: Path,
+    pub aggregates: Vec<String>,
 }
 
 /// Where an outbox message goes: an object of the model, or one of the Worker's bindings.
@@ -118,6 +221,56 @@ impl From<Address> for Target {
 pub struct Outgoing {
     pub target: Target,
     pub message: Message,
+}
+
+impl Outgoing {
+    /// The route this delivery belongs to ([`Route::target`]): `view:{Name}` for a view's,
+    /// `projection:{Name}` for a projection's, `None` for a policy's or a command.
+    pub fn route(&self) -> Option<String> {
+        match (&self.target, &self.message) {
+            (_, Message::Project { projection, .. }) => Some(Route::projection(projection)),
+            (Target::Object(address), Message::Event { .. })
+                if address.kind == crate::ObjectKind::View =>
+            {
+                Some(Route::view(&address.name))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How backfill brings a consumer up to date with history it missed ([`Route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Path {
+    /// Each key is fed by one source: a view declared
+    /// [`keyed_by_source`](crate::ViewBuilder::keyed_by_source), or a projection. The source
+    /// sends its history down its own lane, then switches the route to live.
+    Stream,
+    /// A key may be fed by several sources: their histories are merged at the key in stamp
+    /// order.
+    Merge,
+}
+
+/// A view or projection an aggregate delivers to, which backfill can bring up to date. Policies
+/// have none: they act on new events only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// `view:{Name}` or `projection:{Name}`.
+    pub target: String,
+    pub path: Path,
+    /// A projection's database binding, whose lane (`d1:{NAME}`) carries its statements.
+    pub database: Option<&'static str>,
+}
+
+impl Route {
+    pub fn view(name: &str) -> String {
+        format!("view:{name}")
+    }
+
+    pub fn projection(name: &str) -> String {
+        format!("projection:{name}")
+    }
 }
 
 /// What a queue consumer receives for a message a policy enqueued: decode a queue batch as
@@ -202,6 +355,13 @@ pub trait AggregateKit: Send + Sync {
     /// `event` brought up to the current revision of its kind ([`crate::upcast`]), for readers
     /// of history outside the kit (the host's history reader, archives).
     fn upcast(&self, event: StoredEvent) -> Result<StoredEvent, KitError>;
+    /// The views and projections this aggregate delivers to, by target.
+    fn routes(&self) -> Vec<Route>;
+    /// What `event`, of instance `id` and at its current revision ([`Self::upcast`]), delivers
+    /// to route `target` alone: exactly what the commit that stored it would have sent there.
+    /// Backfill routes history with it.
+    fn route(&self, target: &str, id: &str, event: &StoredEvent)
+    -> Result<Vec<Outgoing>, KitError>;
 }
 
 /// A view or a policy, erased to JSON.

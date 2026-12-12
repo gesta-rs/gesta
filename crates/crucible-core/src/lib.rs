@@ -25,6 +25,7 @@ extern crate self as crucible_core;
 
 mod address;
 pub mod bindings;
+pub mod directory;
 mod domain;
 mod error;
 pub mod hlc;
@@ -50,8 +51,9 @@ pub use json::{
     fingerprint,
 };
 pub use kit::{
-    AggregateKit, Commit, ConsumerKit, EventMeta, HandleInput, Handled, Message, Outgoing, Queued,
-    RecordInput, SendMeta, StoredEvent, Target,
+    AggregateKit, Commit, ConsumerKit, Control, Counts, EventMeta, HandleInput, Handled, Joiner,
+    Message, Outgoing, Path, Plan, Queued, RecordInput, Report, Route, SendMeta, StoredEvent,
+    Target,
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,

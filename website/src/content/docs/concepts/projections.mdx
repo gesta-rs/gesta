@@ -82,7 +82,6 @@ recorded with `given` is projected too.
 In a Worker, query the database with `crucible_cloudflare::query`, passing the database from
 `env.d1_of(WAREHOUSE)`.
 
-:::note
-A projection registered after history exists sees only events committed after it. Backfilling it
-from history is planned for M8 ([roadmap](/project/roadmap/)).
-:::
+A projection registered after history exists is filled from that history by
+[backfill](/concepts/backfill/): each instance streams its history down its database lane, and the
+fence applies each statement once, as it does live.

@@ -777,66 +777,76 @@ Decisions and deviations:
   - The bank's access key works through the Secrets Store on the real account.
 
 **M8: Interleaving explorer, directory, catch-up and backfill** — planned.
+Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (it wins where the two differ).
 - **The explorer comes first**, because it is the proof tool for this milestone, M10 and M13.
-  - In `crucible-memory`, `Story::explore(bounds)` runs a story under many schedules. A schedule orders the pending
-    deliveries and alarm firings, and injects duplicates, lost acks and crashes. A crash drops memory and keeps SQL.
-  - Small stories are explored exhaustively up to the bounds. Deliveries to different objects commute, so only
-    same-target orders need permuting.
-  - Larger stories are explored by seeded random walks.
-  - A failure reports the shortest schedule it found, as a replayable trace.
+  - `crucible_memory::explore::Explorer` runs a scenario under many schedules. A step is one lane delivery, one
+    background transaction or fetch, one pull, one scripted client action, or one object moving to another build
+    (so rollouts and rollbacks are schedules). Faults: a failed delivery, a lost ack, a crash before or after a
+    step (memory dropped, SQL kept).
+  - Stateless re-execution, as loom does. Bounded depth-first search (deviations, faults, crashes, depth) with
+    sleep sets: steps on disjoint objects commute. Iterative deepening reports the smallest failing budget first.
+  - Larger scenarios run as seeded random walks, shrunk on failure. A failure prints a replayable trace.
+  - Every schedule is checked: convergence to the fault-free run, exactly-once, merge order, token reads,
+    run status, liveness.
   - Alchemy's explorer differs: it reads TypeScript and asks z3 for inputs. Ours explores schedules. Symbolic inputs
     stay deferred.
-- **Directory.** Every aggregate instance and view key lists itself after its first write, through an outbox job,
-  in a tree of directory objects (Alchemy: hashed paths, fan-out 16, depth 2).
-  - Deployments that predate it: `crucible directory seed` lists the namespace's object ids over REST and pokes each
-    one. Each object reads its name from `crucible_meta` and lists itself.
 - **Catch-up cursors** (Alchemy `CatchUp.ts`).
-  - Each source keeps a routed cursor per consumer generation.
-  - A consumer that is new to a source with history is lagging. Live routing skips it, and backfill delivers its
-    history.
-  - The page that reaches the source's version switches the cursor to live in the same transaction, so there is no
-    gap and no overlap.
-  - Sources that predate catch-up treat existing consumers as caught up.
+  - Each aggregate instance keeps a cursor per target (`view:Name`, `projection:Name`): lagging, holding or live.
+  - A target new to a source with history is lagging. Its live deliveries are dropped (token marks are computed
+    first, so reads wait for backfill), and the source discovers its history.
+  - The discovery step that reaches the version switches the cursor in the same transaction: no gap, no overlap.
+  - A cursor behind the version (a rollback, a consumer removed and re-added) turns lagging from where it was.
+  - The schema v4 upgrade marks existing targets live: deploy M8 before adding a consumer that needs history.
   - **Policies are never backfilled**: a new policy acts on new events only.
-- **Backfill runs.** Each consumer generation gets a run object.
-  - It walks the directory in bounded pages, with up to 6 relays per node and backoff when overloaded.
-  - Per source instance, a scanner reads history through the M6 reader (archives, then the tail, upcast).
-  - The scanner routes events with the consumer's `keys` and pushes them to the consumer keys.
-  - Applies to views and to D1 projections (the fence makes a replay exactly-once).
+- **Discovery.** The source scans its own history in bounded background steps through the M6 reader (archives,
+  then the tail, upcast), routing each event for the lagging target only. Commands commit between steps. Flow
+  control keeps about two pages per target in the outbox.
+- **Two paths.**
+  - **Stream:** views declared `keyed_by_source()` and projections. History streams down the source's lane, then
+    the source switches to live. Checkpoints and the projection fence work unchanged.
+  - **Merge:** any other view (below).
+- **Directory.** Aggregate instances list themselves through their outbox, at their first commit or on the v4
+  upgrade, in a tree of directory objects per aggregate type (Alchemy's hashed paths, fan-out 16, depth 2, leaves
+  split past 256). The shape is fixed, so a walk never waits for links.
+  - Deployments that predate it: `crucible directory seed` (after M7) lists the namespace's object ids over REST and
+    posts them to `/_crucible/touch`. An object reached by id reads its name from `crucible_meta`, and a stray id
+    writes nothing.
+- **Backfill runs.** One run object per consumer. A source with a lagging target and
+  `POST /_crucible/backfill/{kind}/{name}` both send `Begin`, which inserts the run only if absent. A changed plan
+  under the same name is refused: rename the consumer to rebuild it.
+  - A run moves in passes (`discover`, then `go` for merge targets). Directory nodes relay each pass down to their
+    children and instances and report back up. A listing that arrives after a pass passed is handled as late.
 - **Ordered merge** (Alchemy's design, ordered by M6's stamps instead of wall clock).
   - **Why it is needed.** Live delivery reorders sources by delivery latency, which is milliseconds to minutes. A
     backfill without a merge reorders them by the length of the whole history: source A's years, then B's. Views
     that depend on order (timelines, "latest N", first-to-X, thresholds on running totals) would come out unlike the
     live-built view, and differently on every rebuild.
-  - **Consumers keyed by their own source** need no merge. Each key reads its source's history itself, in one pass.
-  - **Any other consumer** takes two passes with a barrier:
-    1. discovery establishes, for each key, the set of feeds (sources with history routed to it);
-    2. the key runs a streaming k-way merge: it applies the smallest `(hlc, stream, seq)` among its feeds' heads,
-       and pulls a feed's next page when that feed's buffer empties.
-
-    It never applies past a feed that is unfinished and has nothing buffered.
+  - **Feeds.** Discovery pushes each key the first 100 events of each source's share, then the key pulls the rest
+    through read-only calls. A key's buffer is bounded by its feeds times the page.
+  - **The barrier.** `discover` completes only when every feed is delivered; `Go` then starts each key's merge.
+  - **The merge** applies the smallest `(hlc, stream, seq)` among its feeds' heads. It never applies past a feed
+    that has history left and nothing buffered.
   - **The resulting order** puts causes before effects across sources, is identical between rebuilds, and stays
     close to commit order. Events stored before M6 order by wall clock, so only approximately causally.
-  - **Live during the merge.** A live delivery that reaches a key still merging (its source switched to live before
-    the key applied up to it) is held in the merge until its turn (Alchemy's `held`).
-  - **Buffer size.** A key's buffer is bounded by its feeds times the page size, and counts toward M6's storage
-    budget. A key fed by very many sources (a bank-wide total) is a hot key, live as well (one object handles about
-    1,000 requests a second). Partition it by day, region or hash, and sum the parts on read; the run warns about
-    such keys.
-  - A view's `REV` bump can rebuild as a new generation through backfill. Local inbox refold stays the default.
-  - Progress: `crucible backfill status`, and an admin route. Failures can be resumed.
+  - **Live during the merge.** Until the barrier passes a source (its `go`), its live deliveries carry `held`, and
+    the key holds them in the merge until their turn (Alchemy's `held`). A new instance holds too, until its leaf
+    says the barrier has passed, so a key never applies new events before older history.
+  - **Hot keys.** A key fed by very many sources (a bank-wide total) is hot, live as well (one object handles about
+    1,000 requests a second). Partition it by day, region or hash, and sum the parts on read; the run reports keys
+    with more than 1,000 feeds.
+  - Progress: `GET /_crucible/backfill/{kind}/{name}`, and `crucible backfill status` after M7.
 - Verification:
-  - The explorer proves, within bounds (2–3 sources × a few events, with crashes), that the switch to live neither
-    loses nor duplicates.
-  - A switch one page early is found, with a minimal trace.
-  - What every key applies while backfilling is sorted by `(hlc, stream, seq)`.
-  - Mutation: applying before the barrier is caught.
-  - A timeline view is rebuilt over choreographed history (transfers through policies, with per-object clock skew).
-    It lists every cause before its effect, and two rebuilds give identical state.
-  - The bank gains a new view and projection after history exists, including archived history:
+  - The explorer is proven on M6 first: a reintroduced M6 bug is found.
+  - Within bounds (2–3 sources × a few events, with crashes and rollouts), the switch to live neither loses nor
+    duplicates, and every key applies history in `(hlc, stream, seq)` order.
+  - Mutations caught with minimal traces: a switch one page early, marks computed after the drop, no `held`,
+    `Go` before feeds are delivered, applying before the barrier, a pull accepted at the wrong cursor.
+  - A timeline view (`OwnerActivity`) is rebuilt over choreographed history (transfers through policies, with
+    per-object clock skew). It lists every cause before its effect, and two rebuilds give identical state.
+  - The bank gains a merge view, a keyed view and a projection after history exists, including archived history:
     - in memory;
     - under `wrangler dev` (~10k accounts);
-    - on the real account.
+    - on the real account, starting from a stage deployed with `main`'s build and seeded.
 
     The backfilled result equals a live-built one, including under chaos.
 

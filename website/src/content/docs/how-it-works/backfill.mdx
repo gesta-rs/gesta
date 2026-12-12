@@ -1,0 +1,142 @@
+---
+title: Backfill
+description: How a consumer added after history exists is filled exactly once and in order, and how a run knows it is done, through cursors, discovery, the directory, passes and the merge.
+sidebar:
+  order: 8
+---
+
+Backfill makes three promises about a view or projection added after its aggregates have history
+([Backfill](/concepts/backfill/) shows how to use it):
+
+- **Exactly once.** The consumer receives every event of every instance once: no gap between history
+  and live events, and no overlap.
+- **In order.** On the stream path, each key receives its source's events in `seq` order. On the
+  merge path, each key applies its sources' history in causal-stamp order, and no new event before
+  older history.
+- **Done means done.** A complete run means every instance in the directory has delivered its
+  history, and every merge key has applied it.
+
+Each holds because of one mechanism below. All of them run in the object protocol
+(`crucible-host`), the same on Durable Objects and in memory.
+
+## Cursors and the switch to live
+
+Each aggregate instance keeps one cursor per target in `crucible_routed`: its state (`lagging`,
+`holding` or `live`), the version it has routed through, and, while lagging, how far discovery has
+read. Every commit looks at the cursors of the targets the running build routes to:
+
+| Cursor | The commit's deliveries to that target |
+|---|---|
+| none, and the instance has no history | inserted `live` (or `holding` for a merge view); delivered as usual |
+| none, and the instance has history | inserted `lagging` from 0; dropped, and discovery scheduled |
+| `live` or `holding`, at the version before the commit | delivered (`holding`: kept back in `crucible_held`), and the cursor moves on |
+| `live` or `holding`, behind that version | turned `lagging` from where it stopped: a build that did not route the target committed in between |
+| `lagging` | dropped: discovery will read those events from history |
+
+The receipt's consistency-token marks are computed before lagging deliveries are dropped, so a read
+after the token waits for the backfill.
+
+**Discovery** is a background job in the instance. One step is one transaction: read up to
+`discover_rows` rows of history after the cursor through the M6 reader (archived segments are
+fetched between transactions), upcast them, route each for this one target with the same pure `keys`
+or `project` a live commit runs, stage the result, and advance the cursor. The step whose page
+reaches the instance's version switches the cursor to `live` (or `holding`) in the same transaction.
+Commits and steps are transactions on one object, so each event is either at or below a step's
+version, and discovered, or committed after the switch, and delivered live. That is the exactly-once
+argument: no event falls between the two, and none is in both.
+
+Discovery stages only while the target has fewer than `discover_rows` messages pending, and pauses
+at the storage high watermark. An instance holds about two pages per target, however long its
+history.
+
+## The two paths
+
+On the **stream path** (projections, and views declared `keyed_by_source()`), discovery stages plain
+deliveries into the instance's outbox lane for the target. The lane drains in order, so the
+consumer sees history, then live events, in `seq` order. Checkpoint dedupe and the projection fence
+work unchanged: to the consumer, backfill is a slow live feed. A view that declares
+`keyed_by_source()` and routes an event to another key fails that commit with `500`, naming the
+view, rather than break ordering silently.
+
+On the **merge path**, discovery stages **feeds**: for each key, the first `feed_page` events of
+the instance's share, then a `FeedEnd` with the position the share ends at. The key pulls the rest
+later (below).
+
+## The directory
+
+Every aggregate instance lists itself once, through its outbox, in a tree of directory objects per
+aggregate type: `Bank.dir:Account/` is the root. A node's path is a prefix of the instance's hash,
+in hex. The root and depth-1 nodes always have 16 children, instances list at depth 2, and a leaf
+that lists more than 256 instances splits into 16 children by the next digit. The shape is fixed, so
+a walk never waits for a node to link itself in: a walk visits 273 nodes per aggregate type, and an
+empty node answers at once without writing anything.
+
+An instance lists itself at its first commit. One written before the directory existed lists itself
+when it upgrades, on first touch. `POST /_crucible/touch` reaches the rest by Durable Object id: an
+object reached by id reads its name from its own `crucible_meta`, and an id with no object behind it
+writes nothing.
+
+## Runs and passes
+
+Each consumer has one run object, `Bank.run:view/OwnerActivity`. `Begin` carries the run's plan and
+inserts the run only if it is absent, so a source that finds the target lagging and the admin route
+can both send it. A `Begin` with another plan is refused with `409`.
+
+A run moves in passes, each sent down every tree and reported back up:
+
+| Pass | Down the tree | An instance reports when |
+|---|---|---|
+| `discover` | each node forwards it to its children and listed instances | its cursor is `live` or `holding`, and everything it staged for the target is delivered |
+| `go` (merge views) | each node records that the barrier has passed | it has released what it held, sent `Go` to every key it fed, and each key has answered `Merged` |
+
+A node records the pass, waits for every child and instance, then reports up through its outbox with
+counts (sources, events, keys). The run finishes a pass when every root has reported, then starts
+the next or completes. An instance poked twice reports twice; that is harmless, and a miss is not.
+
+An instance listed after a pass went by its leaf is **late**: the leaf replays the passes it recorded
+to it, so a run never completes without an instance its tree knows of. A new instance on a merge
+view starts `holding`, and its listing names the views it holds for. Its leaf answers `Settled` if it
+has seen the run's `go` pass, and the instance releases what it held and turns live.
+
+## The merge
+
+A key of a merge view is `new`, `waiting`, `merging` or `done`:
+
+| State | Enters on | Does with a delivery |
+|---|---|---|
+| `new` | (start) | a feed: buffers it, turns `waiting`; a plain delivery: applies it, turns `done` |
+| `waiting` | its first feed | buffers it |
+| `merging` | its first `Go` | buffers it; the merge applies it in turn |
+| `done` | the merge finishing | applies it at once |
+
+The **barrier** is the `discover` pass completing: by then every feed is in every key's buffer. Only
+then does any instance send `Go`, and until then every instance that fed a key holds its new events
+for it. So when a key starts merging, it has every source it will ever merge, and no new event has
+reached it.
+
+The merge applies the buffer in `(stamp, stream, seq)` order, up to `merge_rows` events per
+transaction. Within one source, stamps rise with `seq`, so each feed is sorted, and taking the
+smallest head across feeds is one total order. A feed with history left and nothing buffered blocks
+the merge, because its next event could be smaller than anything buffered: the key first **pulls**
+the next page from the source. A pull is a read-only call to the source (`/pull`), made between
+transactions; history up to the feed's end never changes, so a retried or late answer is harmless,
+and the key keeps an answer only if the feed's cursor has not moved. When every feed's history is
+applied, the key answers `Merged` to each source that sent `Go`, and is `done`.
+
+Each application writes the key's inbox and checkpoint as a live delivery does, so dedupe, tokens
+and a later [refold](/how-it-works/archive-and-refold/) work unchanged. A key buffers at most one page
+per feed of history, plus live events that arrive while it waits; the buffer counts toward its
+storage budget, and at the high watermark the key defers deliveries (`507`) instead of failing them.
+A key fed by more than `hot_feeds` (1,000) instances tells the run, which lists it under `hot`.
+
+## Crash safety, and how it was checked
+
+Every step above is one transaction or one read-only call, and every message between objects goes
+through an outbox: retried, and applied once. A crash between two steps leaves a state the next
+alarm resumes from. The same machinery as the rest of the runtime proves it
+([Crash safety](/how-it-works/crash-safety/)), and the
+[interleaving explorer](/guides/exploring-schedules/) runs the backfill scenarios in
+`crucible-memory/tests/backfill.rs` and `merge.rs` under every schedule within bounds, with failed
+deliveries, lost acknowledgements and crashes before and after any step. Each schedule must converge
+to the same state as the default schedule, apply every source's events once and in order, and never
+report a run complete before it is.

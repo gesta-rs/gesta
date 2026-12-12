@@ -34,15 +34,16 @@ mod token;
 pub mod wire;
 
 pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
-pub use error::{HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
+pub use error::{BUILD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
 pub use object::{
-    Applied, HistoryPage, Limits, MAX_QUEUE_MESSAGE_BYTES, Object, RefoldStep, SegmentPlan,
+    Applied, Cursor, DiscoverStep, HistoryPage, Limits, MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object,
+    PullStep, RefoldStep, SegmentPlan, Work,
 };
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
 pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
 pub use wire::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
-    DrainPlan, DrainSummary, ItemOutcome, Lane, LaneFailure, LaneReport, Note, ReadAfter, Receipt,
-    Snapshot,
+    DrainPlan, DrainSummary, HotKey, ItemOutcome, Lane, LaneFailure, LaneReport, Note, PassStatus,
+    PullAnswer, PullRequest, ReadAfter, Receipt, RunState, RunStatus, Snapshot, Touched,
 };

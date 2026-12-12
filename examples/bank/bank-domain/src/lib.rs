@@ -1,11 +1,18 @@
-//! A small bank: accounts you open, deposit into and withdraw from; a per-account summary view;
-//! a policy that pays a welcome bonus when an account opens; one that raises an alert on a queue
-//! when a large amount is withdrawn; and a projection listing every account in a D1 database.
-//! Old history is archived to an R2 bucket.
+//! A small bank: accounts you open, deposit into, withdraw from and transfer between; a
+//! per-account summary view; a policy that pays a welcome bonus when an account opens; one that
+//! credits the other account of a transfer; one that raises an alert on a queue when a large
+//! amount is withdrawn; and a projection listing every account in a D1 database. Old history is
+//! archived to an R2 bucket.
+//!
+//! [`late_consumers`] are consumers that arrive after accounts have history, which backfill
+//! fills: [`OwnerActivity`], [`AccountTotals`] and the [`Movements`] projection.
+//! [`definition_with_late_consumers`] is the bank with them; `bank-worker` deploys it when built
+//! with its `late-consumers` feature.
 
 use crucible_core::{
-    Command, DefinitionError, Effects, Envelope, Event, Migration, Model, Policy, PolicyOf,
-    Projection, ProjectionOf, Queued, Sql, Statement, View, ViewOf, aggregate,
+    Command, DefinitionError, Effects, Envelope, Event, Keys, Migration, Model, ModelBuilder,
+    Policy, PolicyOf, Projection, ProjectionOf, Queued, Sql, SqlArg, Statement, View, ViewOf,
+    aggregate,
     bindings::{Binding, D1, Queue, R2},
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +42,8 @@ pub enum AccountEvent {
     Opened { owner: String },
     Deposited { amount: u64 },
     Withdrew { amount: u64 },
+    TransferredOut { to: String, amount: u64 },
+    TransferredIn { from: String, amount: u64 },
 }
 // ANCHOR_END: account-events
 
@@ -81,6 +90,21 @@ pub struct Deposit {
 pub struct Withdraw {
     pub amount: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
+pub struct Transfer {
+    pub to: String,
+    pub amount: u64,
+}
+
+/// Sent by [`Transfers`]: the other side of a [`Transfer`].
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
+pub struct ReceiveTransfer {
+    pub from: String,
+    pub amount: u64,
+}
 // ANCHOR_END: commands
 
 fn require_open(state: &AccountState) -> Result<(), Rejection> {
@@ -96,8 +120,11 @@ impl Account {
             AccountEvent::Deposited { amount } => {
                 state.balance = state.balance.saturating_add(*amount)
             }
-            AccountEvent::Withdrew { amount } => {
+            AccountEvent::Withdrew { amount } | AccountEvent::TransferredOut { amount, .. } => {
                 state.balance = state.balance.saturating_sub(*amount)
+            }
+            AccountEvent::TransferredIn { amount, .. } => {
+                state.balance = state.balance.saturating_add(*amount)
             }
         }
     }
@@ -137,6 +164,32 @@ impl Account {
     }
     // ANCHOR_END: withdraw
 
+    // ANCHOR: transfer
+    #[handles(reply = balance)]
+    fn transfer(state: &AccountState, command: &Transfer) -> Result<Vec<AccountEvent>, Rejection> {
+        require_open(state)?;
+        if command.amount == 0 {
+            return Err(Rejection::InvalidAmount);
+        }
+        if command.amount > state.balance {
+            return Err(Rejection::InsufficientFunds {
+                balance: state.balance,
+                requested: command.amount,
+            });
+        }
+        Ok(vec![AccountEvent::TransferredOut { to: command.to.clone(), amount: command.amount }])
+    }
+
+    /// Always accepted: the money left the other account, so it lands here, open or not.
+    #[handles(reply = balance)]
+    fn receive_transfer(
+        _: &AccountState,
+        command: &ReceiveTransfer,
+    ) -> Result<Vec<AccountEvent>, Rejection> {
+        Ok(vec![AccountEvent::TransferredIn { from: command.from.clone(), amount: command.amount }])
+    }
+    // ANCHOR_END: transfer
+
     // ANCHOR: balance-reply
     /// The reply to deposits and withdrawals: the balance after them.
     fn balance(state: &AccountState, _: &[AccountEvent]) -> Balance {
@@ -175,11 +228,11 @@ impl ViewOf<Account> for AccountSummary {
     fn evolve(summary: &mut Summary, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
             AccountEvent::Opened { owner } => summary.owner = Some(owner.clone()),
-            AccountEvent::Deposited { amount } => {
+            AccountEvent::Deposited { amount } | AccountEvent::TransferredIn { amount, .. } => {
                 summary.balance = summary.balance.saturating_add(*amount);
                 summary.transactions += 1;
             }
-            AccountEvent::Withdrew { amount } => {
+            AccountEvent::Withdrew { amount } | AccountEvent::TransferredOut { amount, .. } => {
                 summary.balance = summary.balance.saturating_sub(*amount);
                 summary.transactions += 1;
             }
@@ -208,6 +261,28 @@ impl PolicyOf<Account> for WelcomeBonus {
     }
 }
 // ANCHOR_END: welcome-bonus
+
+// ---------------------------------------------------------------------------------------------
+// Transfers policy
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: transfers
+/// The other side of a transfer: money that left one account is received by the other.
+pub struct Transfers;
+
+impl Policy for Transfers {
+    const NAME: &'static str = "Transfers";
+}
+
+impl PolicyOf<Account> for Transfers {
+    fn react(envelope: &Envelope<AccountEvent>, effects: &mut Effects) {
+        if let AccountEvent::TransferredOut { to, amount } = &envelope.event {
+            let from = envelope.stream.id.clone();
+            effects.send::<Account, ReceiveTransfer>(to, ReceiveTransfer { from, amount: *amount });
+        }
+    }
+}
+// ANCHOR_END: transfers
 
 // ---------------------------------------------------------------------------------------------
 // LargeWithdrawals policy
@@ -271,8 +346,12 @@ pub fn record_alert(alert: &Queued<Alert>) -> Statement {
 pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
 
 /// The ledger's schema, applied by the deployment (and by `wrangler d1 migrations apply`).
-pub const MIGRATIONS: &[Migration] =
-    crucible_core::migrations!("../migrations", "0001_accounts.sql", "0002_alerts.sql");
+pub const MIGRATIONS: &[Migration] = crucible_core::migrations!(
+    "../migrations",
+    "0001_accounts.sql",
+    "0002_alerts.sql",
+    "0003_movements.sql"
+);
 // ANCHOR_END: ledger
 
 // ANCHOR: accounts-projection
@@ -293,16 +372,18 @@ impl ProjectionOf<Account> for Accounts {
                 [id.into(), owner.into(), e.at.into()],
             ),
             // Not idempotent, and need not be: each event is applied exactly once.
-            AccountEvent::Deposited { amount } => sql.exec(
-                "UPDATE accounts SET balance = balance + ?2, transactions = transactions + 1
+            AccountEvent::Deposited { amount } | AccountEvent::TransferredIn { amount, .. } => sql
+                .exec(
+                    "UPDATE accounts SET balance = balance + ?2, transactions = transactions + 1
+                     WHERE id = ?1",
+                    [id.into(), (*amount).into()],
+                ),
+            AccountEvent::Withdrew { amount } | AccountEvent::TransferredOut { amount, .. } => sql
+                .exec(
+                    "UPDATE accounts SET balance = balance - ?2, transactions = transactions + 1
                  WHERE id = ?1",
-                [id.into(), (*amount).into()],
-            ),
-            AccountEvent::Withdrew { amount } => sql.exec(
-                "UPDATE accounts SET balance = balance - ?2, transactions = transactions + 1
-                 WHERE id = ?1",
-                [id.into(), (*amount).into()],
-            ),
+                    [id.into(), (*amount).into()],
+                ),
         }
     }
 }
@@ -324,13 +405,160 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
     Model::builder("Bank")
         .archive(ARCHIVE)
         .aggregate::<Account>(Account::handles_all)
-        .view::<AccountSummary>(|v| v.of::<Account>())
+        .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
+        .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
         .projection::<Accounts>(|p| p.of::<Account>())
         .build()
 }
 // ANCHOR_END: model
+
+// ---------------------------------------------------------------------------------------------
+// Late consumers
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: late-consumers
+/// The consumers that arrive after accounts have history. Added to a running bank, they are
+/// filled by backfill: [`AccountTotals`] and [`Movements`] account by account, [`OwnerActivity`]
+/// by merging each owner's accounts in causal order.
+pub fn late_consumers(bank: ModelBuilder) -> ModelBuilder {
+    bank.view::<OwnerActivity>(|v| v.of::<Account>())
+        .view::<AccountTotals>(|v| v.of::<Account>().keyed_by_source())
+        .projection::<Movements>(|p| p.of::<Account>())
+}
+// ANCHOR_END: late-consumers
+
+/// The bank ([`definition`]) with its [`late_consumers`]: what `bank-worker` deploys when built
+/// with its `late-consumers` feature, and what stories add to a bank with history.
+pub fn definition_with_late_consumers() -> Result<Model, Vec<DefinitionError>> {
+    late_consumers(builder()).build()
+}
+
+/// [`definition`]'s builder, to extend: the stories check that the two build the same model.
+pub fn builder() -> ModelBuilder {
+    Model::builder("Bank")
+        .archive(ARCHIVE)
+        .aggregate::<Account>(Account::handles_all)
+        .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
+        .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
+        .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
+        .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
+        .projection::<Accounts>(|p| p.of::<Account>())
+}
+
+/// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
+/// an id without a `.` is its owner's only account. (Only `Opened` carries the owner, and a
+/// view's keys see one event at a time.)
+pub fn owner_of(account: &str) -> &str {
+    account.split_once('.').map_or(account, |(owner, _)| owner)
+}
+
+// ANCHOR: owner-activity
+/// Every event of one owner's accounts, in the order they happened: a transfer between two of
+/// them lists the money leaving before it arrives. Keyed by owner, so 2–5 accounts feed a key.
+pub struct OwnerActivity;
+
+/// One line of an owner's activity: an event of one of the owner's accounts, and its stamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Line {
+    pub account: String,
+    pub seq: u64,
+    pub stamp: u64,
+    pub event: AccountEvent,
+}
+
+impl View for OwnerActivity {
+    const NAME: &'static str = "OwnerActivity";
+    type State = Vec<Line>;
+
+    fn initial(_: &str) -> Vec<Line> {
+        Vec::new()
+    }
+}
+
+impl ViewOf<Account> for OwnerActivity {
+    fn keys(envelope: &Envelope<AccountEvent>) -> Keys {
+        Keys::one(owner_of(&envelope.stream.id))
+    }
+
+    fn evolve(lines: &mut Vec<Line>, envelope: &Envelope<AccountEvent>) {
+        lines.push(Line {
+            account: envelope.stream.id.clone(),
+            seq: envelope.seq,
+            stamp: envelope.hlc,
+            event: envelope.event.clone(),
+        });
+    }
+}
+// ANCHOR_END: owner-activity
+
+/// Money in and out of one account, by kind. Keyed by source: each account fills its own key.
+pub struct AccountTotals;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    pub deposited: u64,
+    pub withdrawn: u64,
+    pub transferred_in: u64,
+    pub transferred_out: u64,
+}
+
+impl View for AccountTotals {
+    const NAME: &'static str = "AccountTotals";
+    type State = Totals;
+
+    fn initial(_: &str) -> Totals {
+        Totals::default()
+    }
+}
+
+impl ViewOf<Account> for AccountTotals {
+    fn evolve(totals: &mut Totals, envelope: &Envelope<AccountEvent>) {
+        match &envelope.event {
+            AccountEvent::Opened { .. } => {}
+            AccountEvent::Deposited { amount } => totals.deposited += amount,
+            AccountEvent::Withdrew { amount } => totals.withdrawn += amount,
+            AccountEvent::TransferredIn { amount, .. } => totals.transferred_in += amount,
+            AccountEvent::TransferredOut { amount, .. } => totals.transferred_out += amount,
+        }
+    }
+}
+
+/// Every movement of money, one row each, in the ledger's `movements` table.
+pub struct Movements;
+
+impl Projection for Movements {
+    const NAME: &'static str = "Movements";
+    const DATABASE: Binding<D1> = LEDGER;
+}
+
+impl ProjectionOf<Account> for Movements {
+    fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
+        let (amount, counterparty) = match &e.event {
+            AccountEvent::Opened { .. } => return,
+            AccountEvent::Deposited { amount } | AccountEvent::Withdrew { amount } => {
+                (*amount, None)
+            }
+            AccountEvent::TransferredOut { to: other, amount }
+            | AccountEvent::TransferredIn { from: other, amount } => {
+                (*amount, Some(other.as_str()))
+            }
+        };
+        sql.exec(
+            "INSERT INTO movements (account, seq, kind, amount, counterparty, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            [
+                e.stream.id.as_str().into(),
+                e.seq.into(),
+                e.event.kind().into(),
+                amount.into(),
+                counterparty.map_or(SqlArg::Null, SqlArg::from),
+                e.at.into(),
+            ],
+        );
+    }
+}
 
 /// The bank's model, for stories. Panics only if [`definition`] is invalid, which the tests catch.
 pub fn model() -> Model {

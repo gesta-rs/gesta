@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DefinitionError,
     Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError,
-    Message, ObjectKind, Outgoing, Policy, PolicyOf, Projection, ProjectionOf, RecordInput,
-    SendMeta, Sql, StoredEvent, StreamId, Target, View, ViewOf, WIRE_REV,
+    Message, ObjectKind, Outgoing, Path, Plan, Policy, PolicyOf, Projection, ProjectionOf,
+    RecordInput, Route, SendMeta, Sql, StoredEvent, StreamId, Target, View, ViewOf, WIRE_REV,
     bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
     json::reserved_id,
 };
@@ -106,6 +106,33 @@ struct Subscription {
     kind: ObjectKind,
     name: &'static str,
     keys: KeysFn,
+    /// A view declared [`ViewBuilder::keyed_by_source`]: every key is the event's stream id.
+    keyed_by_source: bool,
+}
+
+impl Subscription {
+    /// What `event` of `stream` delivers to this subscriber: one message per key.
+    fn deliver(
+        &self,
+        stream: &StreamId,
+        event: &StoredEvent,
+        outbox: &mut Vec<Outgoing>,
+    ) -> Result<(), KitError> {
+        for key in (self.keys)(stream, event)?.iter() {
+            if self.keyed_by_source && key != stream.id {
+                return Err(KitError::KeyedBySource {
+                    view: self.name.into(),
+                    stream: stream.to_string(),
+                    key: key.into(),
+                });
+            }
+            outbox.push(Outgoing {
+                target: Address::new(self.kind, self.name, key).into(),
+                message: Message::Event { source: stream.clone(), event: event.clone() },
+            });
+        }
+        Ok(())
+    }
 }
 
 type ProjectFn = Box<dyn Fn(&StreamId, &StoredEvent) -> Result<Sql, KitError> + Send + Sync>;
@@ -115,6 +142,33 @@ struct ProjectionSub {
     name: &'static str,
     database: &'static str,
     project: ProjectFn,
+}
+
+impl ProjectionSub {
+    /// The statements `event` of `stream` projects, as one message on the database's lane.
+    fn deliver(
+        &self,
+        stream: &StreamId,
+        event: &StoredEvent,
+        outbox: &mut Vec<Outgoing>,
+    ) -> Result<(), KitError> {
+        let sql = (self.project)(stream, event)?;
+        if let Some(error) = sql.error {
+            return Err(KitError::Projection { projection: self.name.into(), error });
+        }
+        if !sql.statements.is_empty() {
+            outbox.push(Outgoing {
+                target: Target::d1(self.database),
+                message: Message::Project {
+                    projection: self.name.to_string(),
+                    source: stream.clone(),
+                    seq: event.seq,
+                    statements: sql.statements,
+                },
+            });
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,30 +270,10 @@ impl<A: Aggregate> AggregateKitImpl<A> {
                 if subscription.kind == ObjectKind::Policy && !to_policies {
                     continue;
                 }
-                for key in (subscription.keys)(&stream, event)?.iter() {
-                    outbox.push(Outgoing {
-                        target: Address::new(subscription.kind, subscription.name, key).into(),
-                        message: Message::Event { source: stream.clone(), event: event.clone() },
-                    });
-                }
+                subscription.deliver(&stream, event, &mut outbox)?;
             }
             for projection in &self.projections {
-                let sql = (projection.project)(&stream, event)?;
-                if let Some(error) = sql.error {
-                    return Err(KitError::Projection { projection: projection.name.into(), error });
-                }
-                if sql.statements.is_empty() {
-                    continue;
-                }
-                outbox.push(Outgoing {
-                    target: Target::d1(projection.database),
-                    message: Message::Project {
-                        projection: projection.name.to_string(),
-                        source: stream.clone(),
-                        seq: event.seq,
-                        statements: sql.statements,
-                    },
-                });
+                projection.deliver(&stream, event, &mut outbox)?;
             }
         }
         Ok(Commit {
@@ -362,6 +396,40 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
         event.rev = rev;
         Ok(event)
     }
+
+    fn routes(&self) -> Vec<Route> {
+        let views = self.subscriptions.iter().filter(|s| s.kind == ObjectKind::View).map(|s| {
+            let path = if s.keyed_by_source { Path::Stream } else { Path::Merge };
+            Route { target: Route::view(s.name), path, database: None }
+        });
+        let projections = self.projections.iter().map(|p| Route {
+            target: Route::projection(p.name),
+            path: Path::Stream,
+            database: Some(p.database),
+        });
+        views.chain(projections).collect()
+    }
+
+    fn route(
+        &self,
+        target: &str,
+        id: &str,
+        event: &StoredEvent,
+    ) -> Result<Vec<Outgoing>, KitError> {
+        let stream = StreamId::new(A::NAME, id);
+        let mut outbox = Vec::new();
+        for subscription in &self.subscriptions {
+            if subscription.kind == ObjectKind::View && Route::view(subscription.name) == target {
+                subscription.deliver(&stream, event, &mut outbox)?;
+            }
+        }
+        for projection in &self.projections {
+            if Route::projection(projection.name) == target {
+                projection.deliver(&stream, event, &mut outbox)?;
+            }
+        }
+        Ok(outbox)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -374,10 +442,21 @@ type ViewApplyFn =
 /// Registers the aggregates a view reads. See [`ModelBuilder::view`].
 pub struct ViewBuilder<V: View> {
     sources: Vec<(&'static str, KeysFn, ViewApplyFn)>,
+    keyed_by_source: bool,
     _marker: PhantomData<fn() -> V>,
 }
 
 impl<V: View> ViewBuilder<V> {
+    /// Declare that each key is fed by one source: the event's own stream, whose id is the key
+    /// (as [`ViewOf::keys`] defaults to). Backfill then sends each source's history down its own
+    /// lane, in order, instead of merging sources at the key. The builder refuses it on a view
+    /// that reads more than one aggregate, and a key other than the stream id fails the commit
+    /// (500, naming the view).
+    pub fn keyed_by_source(mut self) -> Self {
+        self.keyed_by_source = true;
+        self
+    }
+
     /// Fold events of aggregate `A` with `<V as ViewOf<A>>::evolve`.
     pub fn of<A>(mut self) -> Self
     where
@@ -632,6 +711,7 @@ struct AggregateReg {
 struct ConsumerReg {
     kind: ObjectKind,
     name: &'static str,
+    keyed_by_source: bool,
     sources: Vec<(&'static str, KeysFn)>,
     sends: Vec<(&'static str, &'static str)>,
     kit: Arc<dyn ConsumerKit>,
@@ -729,7 +809,11 @@ impl ModelBuilder {
         mut self,
         configure: impl FnOnce(ViewBuilder<V>) -> ViewBuilder<V>,
     ) -> Self {
-        let builder = configure(ViewBuilder { sources: Vec::new(), _marker: PhantomData });
+        let builder = configure(ViewBuilder {
+            sources: Vec::new(),
+            keyed_by_source: false,
+            _marker: PhantomData,
+        });
         if let Err(error) = round_trip(&V::initial("")) {
             self.errors.push(DefinitionError::InitialState {
                 kind: ObjectKind::View,
@@ -753,6 +837,7 @@ impl ModelBuilder {
         self.consumers.push(ConsumerReg {
             kind: ObjectKind::View,
             name: V::NAME,
+            keyed_by_source: builder.keyed_by_source,
             sources,
             sends: Vec::new(),
             kit: Arc::new(ViewKit::<V> { sources: applies, _marker: PhantomData }),
@@ -789,6 +874,7 @@ impl ModelBuilder {
         self.consumers.push(ConsumerReg {
             kind: ObjectKind::Policy,
             name: P::NAME,
+            keyed_by_source: false,
             sources,
             sends: builder.sends.clone(),
             kit: Arc::new(PolicyKit::<P> {
@@ -904,6 +990,16 @@ impl ModelBuilder {
             if reg.sources.is_empty() {
                 errors.push(DefinitionError::NoSources { kind, name: name.into() });
             }
+            if reg.keyed_by_source && reg.sources.len() > 1 {
+                errors.push(DefinitionError::KeyedBySource {
+                    view: name.into(),
+                    aggregates: reg
+                        .sources
+                        .iter()
+                        .map(|(aggregate, _)| aggregate.to_string())
+                        .collect(),
+                });
+            }
             for &(aggregate, _) in &reg.sources {
                 if !catalogue.has(aggregate) {
                     errors.push(DefinitionError::UnknownAggregate {
@@ -960,13 +1056,18 @@ impl ModelBuilder {
         let mut policies = BTreeMap::new();
         for reg in self.consumers {
             for (aggregate, keys) in reg.sources {
-                let subscription = Subscription { kind: reg.kind, name: reg.name, keys };
+                let subscription = Subscription {
+                    kind: reg.kind,
+                    name: reg.name,
+                    keys,
+                    keyed_by_source: reg.keyed_by_source,
+                };
                 subscriptions.entry(aggregate).or_default().push(subscription);
             }
             match reg.kind {
                 ObjectKind::View => views.insert(reg.name, reg.kit),
                 ObjectKind::Policy => policies.insert(reg.name, reg.kit),
-                ObjectKind::Aggregate => None,
+                ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run => None,
             };
         }
         let mut projecting: BTreeMap<&'static str, Vec<ProjectionSub>> = BTreeMap::new();
@@ -1088,17 +1189,41 @@ impl Model {
         match kind {
             ObjectKind::View => self.views.get(name),
             ObjectKind::Policy => self.policies.get(name),
-            ObjectKind::Aggregate => None,
+            ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run => None,
         }
         .map(|kit| kit.as_ref())
     }
 
-    /// Whether `address` names something this model hosts.
+    /// Whether `address` names something this model hosts: an aggregate, a consumer, an
+    /// aggregate type's directory node, or the run of a view or projection.
     pub fn contains(&self, address: &Address) -> bool {
         match address.kind {
-            ObjectKind::Aggregate => self.aggregates.contains_key(address.name.as_str()),
+            ObjectKind::Aggregate | ObjectKind::Directory => {
+                self.aggregates.contains_key(address.name.as_str())
+            }
+            ObjectKind::Run => {
+                address.run_target().is_some_and(|target| self.plan(&target).is_some())
+            }
             kind => self.consumer(kind, &address.name).is_some(),
         }
+    }
+
+    /// What backfilling route target `target` (`view:Name` or `projection:Name`) involves: its
+    /// path and the aggregate types that feed it. `None` if no aggregate routes to it.
+    pub fn plan(&self, target: &str) -> Option<Plan> {
+        let mut plan: Option<Plan> = None;
+        for (name, kit) in &self.aggregates {
+            let Some(route) = kit.routes().into_iter().find(|r| r.target == target) else {
+                continue;
+            };
+            let plan = plan.get_or_insert_with(|| Plan {
+                target: route.target.clone(),
+                path: route.path,
+                aggregates: Vec::new(),
+            });
+            plan.aggregates.push((*name).to_string());
+        }
+        plan
     }
 
     pub fn object_name(&self, address: &Address) -> String {
@@ -1338,6 +1463,211 @@ mod tests {
         assert_eq!(commit.events[0].meta.hlc, 9_000);
         let targets: Vec<String> = commit.outbox.iter().map(|o| o.target.to_string()).collect();
         assert_eq!(targets, vec!["view:Total/all", "policy:Echo/c-1"]);
+    }
+
+    /// The counter's own total, one key per counter.
+    struct Own;
+
+    impl View for Own {
+        const NAME: &'static str = "Own";
+        type State = u32;
+
+        fn initial(_: &str) -> u32 {
+            0
+        }
+    }
+
+    impl ViewOf<Counter> for Own {
+        fn evolve(state: &mut u32, e: &Envelope<CounterEvent>) {
+            let CounterEvent::Added { n } = e.event;
+            *state += n;
+        }
+    }
+
+    /// Claims to be keyed by source, but keys by parity.
+    struct Parity;
+
+    impl View for Parity {
+        const NAME: &'static str = "Parity";
+        type State = u32;
+
+        fn initial(_: &str) -> u32 {
+            0
+        }
+    }
+
+    impl ViewOf<Counter> for Parity {
+        fn keys(e: &Envelope<CounterEvent>) -> Keys {
+            let CounterEvent::Added { n } = e.event;
+            Keys::one(if n % 2 == 0 { "even" } else { "odd" })
+        }
+
+        fn evolve(state: &mut u32, _: &Envelope<CounterEvent>) {
+            *state += 1;
+        }
+    }
+
+    struct Tally;
+
+    impl Projection for Tally {
+        const NAME: &'static str = "Tally";
+        const DATABASE: Binding<crate::bindings::D1> = Binding::new("DB");
+    }
+
+    impl ProjectionOf<Counter> for Tally {
+        fn project(e: &Envelope<CounterEvent>, sql: &mut Sql) {
+            let CounterEvent::Added { n } = e.event;
+            sql.exec("INSERT INTO tally (n) VALUES (?1)", [i64::from(n).into()]);
+        }
+    }
+
+    fn add(kit: &dyn AggregateKit, id: &str, n: u32) -> Result<Commit, KitError> {
+        let payload = json!({ "n": n });
+        let handled = kit.handle(HandleInput {
+            id,
+            state: None,
+            version: 0,
+            command: "Add",
+            payload: &payload,
+            meta: &meta("cmd"),
+            now: 42,
+            hlc: 9_000,
+        })?;
+        let Handled::Accepted(commit) = handled else { panic!("expected accept") };
+        Ok(commit)
+    }
+
+    #[test]
+    fn routes_name_each_view_and_projection_and_route_as_the_commit_did() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .view::<Total>(|v| v.of::<Counter>())
+            .view::<Own>(|v| v.of::<Counter>().keyed_by_source())
+            .policy::<Echo>(|p| p.of::<Counter>().sends::<Counter, Add>())
+            .projection::<Tally>(|p| p.of::<Counter>())
+            .build()
+            .unwrap();
+        let kit = model.aggregate("Counter").unwrap();
+        let routes: Vec<(String, Path, Option<&str>)> =
+            kit.routes().into_iter().map(|r| (r.target, r.path, r.database)).collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("view:Total".into(), Path::Merge, None),
+                ("view:Own".into(), Path::Stream, None),
+                ("projection:Tally".into(), Path::Stream, Some("DB")),
+            ]
+        );
+        // Each route gets from `route` exactly the deliveries the commit staged for it; the
+        // policy's belong to no route.
+        let commit = add(kit, "c-1", 3).unwrap();
+        let event = commit.events.first().unwrap();
+        for (target, _, _) in &routes {
+            let staged: Vec<&Outgoing> =
+                commit.outbox.iter().filter(|o| o.route().as_ref() == Some(target)).collect();
+            let routed = kit.route(target, "c-1", event).unwrap();
+            assert_eq!(routed.iter().collect::<Vec<_>>(), staged, "{target}");
+            assert_eq!(routed.len(), 1, "{target}");
+        }
+        let unrouted: Vec<String> = commit
+            .outbox
+            .iter()
+            .filter(|o| o.route().is_none())
+            .map(|o| o.target.to_string())
+            .collect();
+        assert_eq!(unrouted, vec!["policy:Echo/c-1"]);
+        assert!(kit.route("view:Nope", "c-1", event).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_plan_names_every_aggregate_feeding_a_target_and_the_model_hosts_its_run() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .aggregate::<Other>(|a| a.handles::<Add>())
+            .view::<Own>(|v| v.of::<Counter>().of::<Other>())
+            .projection::<Tally>(|p| p.of::<Counter>())
+            .build()
+            .unwrap();
+        let merged = model.plan("view:Own").unwrap();
+        assert_eq!(
+            (merged.path, merged.aggregates),
+            (Path::Merge, vec!["Counter".into(), "Other".into()])
+        );
+        let stream = model.plan("projection:Tally").unwrap();
+        assert_eq!((stream.path, stream.aggregates), (Path::Stream, vec!["Counter".into()]));
+        assert!(model.plan("view:Nope").is_none());
+
+        let run = |target| Address::run(target).unwrap();
+        assert!(model.contains(&run("view:Own")));
+        assert!(!model.contains(&run("view:Nope")));
+        assert!(model.contains(&Address::directory("Other", "3f")));
+        assert!(!model.contains(&Address::directory("Nope", "")));
+        assert_eq!(model.object_name(&run("projection:Tally")), "Test.run:projection/Tally");
+    }
+
+    #[test]
+    fn a_view_keyed_by_source_reads_one_aggregate_and_keys_by_stream() {
+        let errors = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .aggregate::<Other>(|a| a.handles::<Add>())
+            .view::<Own>(|v| v.of::<Counter>().of::<Other>().keyed_by_source())
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            errors,
+            vec![DefinitionError::KeyedBySource {
+                view: "Own".into(),
+                aggregates: vec!["Counter".into(), "Other".into()],
+            }]
+        );
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .view::<Parity>(|v| v.of::<Counter>().keyed_by_source())
+            .build()
+            .unwrap();
+        let error = add(model.aggregate("Counter").unwrap(), "c-1", 3).unwrap_err();
+        assert_eq!(
+            error,
+            KitError::KeyedBySource {
+                view: "Parity".into(),
+                stream: "Counter/c-1".into(),
+                key: "odd".into()
+            }
+        );
+    }
+
+    /// A second aggregate with the counter's events.
+    struct Other;
+
+    impl Aggregate for Other {
+        const NAME: &'static str = "Other";
+        type State = u32;
+        type Event = CounterEvent;
+
+        fn initial() -> u32 {
+            0
+        }
+
+        fn evolve(state: &mut u32, event: &CounterEvent) {
+            Counter::evolve(state, event);
+        }
+    }
+
+    impl Handles<Add> for Other {
+        fn decide(_: &u32, cmd: &Add, cx: &Cx<'_>) -> Result<Vec<CounterEvent>, String> {
+            <Counter as Handles<Add>>::decide(&0, cmd, cx)
+        }
+
+        fn reply(state: &u32, _: &[CounterEvent]) -> u32 {
+            *state
+        }
+    }
+
+    impl ViewOf<Other> for Own {
+        fn evolve(state: &mut u32, e: &Envelope<CounterEvent>) {
+            let CounterEvent::Added { n } = e.event;
+            *state += n;
+        }
     }
 
     #[test]

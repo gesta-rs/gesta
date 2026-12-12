@@ -19,6 +19,16 @@ pub(crate) const EVENTS: &str = "/events";
 pub(crate) const DEAD: &str = "/dead";
 pub(crate) const PENDING: &str = "/pending";
 pub(crate) const STORAGE: &str = "/storage";
+/// A merge key asks a source for its next page of history ([`crucible_host::PullRequest`]).
+pub(crate) const PULL: &str = "/pull";
+/// A run: start it, or another round over a complete one (the admin route).
+pub(crate) const BEGIN: &str = "/begin";
+/// A run: where it stands.
+pub(crate) const RUN: &str = "/run";
+/// Wake an object (an aggregate upgrades, lists itself and starts any discovery it needs).
+pub(crate) const TOUCH: &str = "/touch";
+/// Most object ids one touch request takes.
+pub const MAX_TOUCH_IDS: usize = 100;
 
 /// The body of every non-2xx response, from objects and from the front.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +51,12 @@ pub(crate) struct RecordRequest {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub pending: u64,
+}
+
+/// Whether a touched object exists ([`crucible_host::Object::touch`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct TouchAnswer {
+    pub touched: bool,
 }
 
 /// An object's storage in use, as `databaseSize` reports it.

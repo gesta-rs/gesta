@@ -69,5 +69,5 @@ history: `SkuSummary` counts the order, and `Fulfilment` does not reserve stock 
 `given_command` sends a real command instead, and the policy reacts. The same rule holds outside
 tests, so old events never re-run side effects.
 
-A policy registered after history exists acts on new events only. Policies are never backfilled,
-even once backfill for views and projections lands in M8.
+A policy registered after history exists acts on new events only. Unlike views and projections,
+policies are never [backfilled](/concepts/backfill/).

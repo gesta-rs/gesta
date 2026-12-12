@@ -492,6 +492,7 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
         "ALTER TABLE crucible_events DROP COLUMN hlc",
         "DROP TABLE crucible_segments",
         "DROP TABLE crucible_refold",
+        "DROP TABLE crucible_routed",
         "UPDATE crucible_meta SET schema = 1",
     ] {
         db.exec(statement, &[]).unwrap();
@@ -507,7 +508,7 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
 
     // The event from before stamps reads as stamped at its wall-clock time; the new one follows.
     let events = object.events(&db, 0, 10).unwrap();
@@ -1034,6 +1035,10 @@ fn a_full_object_refuses_writes_until_it_has_room_and_nothing_dead_letters() {
 #[test]
 fn oversized_messages_fail_their_commit_and_lanes_are_cut_by_bytes() {
     let memory = Memory::new(v1());
+    // The instance's first commit lists it in the directory (a message that carries the merge
+    // views it holds for); once that is delivered, a commit sends only the view's message.
+    memory.send(&counter("c"), &add("first", 1)).unwrap();
+    memory.settle().unwrap();
     // An event fits a row, but the message carrying it to a view does not: nothing is written.
     let tight = Limits { max_message_bytes: 200, ..Limits::default() };
     memory.set_limits(tight).unwrap();
@@ -1042,7 +1047,7 @@ fn oversized_messages_fail_their_commit_and_lanes_are_cut_by_bytes() {
         matches!(&error, HostError::TooLarge { what, .. } if what.starts_with("a message to view:")),
         "{error:?}"
     );
-    assert_eq!(memory.read(&counter("c")).unwrap().version, 0);
+    assert_eq!(memory.read(&counter("c")).unwrap().version, 1);
 
     // Lanes stop at `lane_bytes` (but always carry one message): one alarm per message here.
     memory.set_limits(Limits { lane_bytes: 1, ..Limits::default() }).unwrap();
@@ -1050,7 +1055,7 @@ fn oversized_messages_fail_their_commit_and_lanes_are_cut_by_bytes() {
         memory.send(&counter("c"), &add(&format!("small-{n}"), 1)).unwrap();
     }
     let settled = memory.settle().unwrap();
-    assert_eq!(memory.read(&Address::view("Trail", "all")).unwrap().version, 5);
+    assert_eq!(memory.read(&Address::view("Trail", "all")).unwrap().version, 6);
     assert!(settled.alarms >= 5, "{settled:?}");
     memory.set_limits(Limits::default()).unwrap();
     for n in 5..10 {

@@ -1,0 +1,99 @@
+---
+title: Exploring schedules
+description: The interleaving explorer runs a scenario under every order of its deliveries and background steps within bounds, with faults and crashes, and checks every outcome.
+sidebar:
+  order: 2
+---
+
+A [story](/guides/testing-with-stories/) checks one schedule: the order `settle` happens to deliver
+in. Bugs that depend on order live in the others. The explorer, `crucible_memory::Explorer`, runs a
+scenario under every schedule within bounds, with failed deliveries, lost acknowledgements and
+crashes, and checks each outcome.
+
+## Explore a scenario
+
+```rust snippet="examples/bank/bank-domain/tests/explore.rs#explore-transfer"
+```
+
+`explore` runs the closure once per schedule, each time on a fresh `Memory`. What the closure does
+through `world.memory()` and settles is setup: here, two open accounts and a deposit. What it does
+through `world` is the schedule's client steps: here, the transfer. `check` runs at the end of every
+schedule. This search covers 417 schedules in about 12 seconds in a debug build, and prints:
+
+```text
+417 schedules (29 pruned, 0 walks), up to 13 steps, in 12.62s
+```
+
+## Steps
+
+The explorer picks the next step at every point. A step is one of:
+
+- **a delivery**: one outbox lane planned, delivered to its target and completed;
+- **a background step**: one transaction or archive call of a refold, an archive, a backfill
+  discovery or a merge, or one pull;
+- **an upgrade**: one object moving to a build that `world.rollout(model)` started;
+- **a client step**: the scenario's next action through `world` (`send`, `read`, `read_after`,
+  `rollout`, `backfill`, `advance`).
+
+A delivery may fail before the target sees it, or lose its acknowledgement after the target
+committed. Any step may crash the object before or after it: memory is dropped, SQL is kept.
+
+## Bounds
+
+The scenario above searches with `Bounds { deviations: 1, faults: 1, crashes: 0, depth: 200 }`.
+The default schedule runs client steps first, then the step due longest, then by object name. A
+schedule may depart from it at `deviations` points, carry `faults` delivery faults and `crashes`
+crashes, and must settle within `depth` steps. The defaults are 2, 1, 1 and 500.
+
+The search is depth-first, re-running the scenario from scratch for each schedule, as loom does.
+Steps that touch different objects commute, so it explores one order of them and counts the rest as
+`pruned`. It deepens one level at a time, so the first failure it reports has the fewest deviations,
+faults and crashes. `EXPLORE_DEVIATIONS`, `EXPLORE_FAULTS`, `EXPLORE_CRASHES` and `EXPLORE_DEPTH`
+override a test's bounds, to search wider than `cargo test` does.
+
+## What every schedule is checked for
+
+- It settles within `depth` steps.
+- Every view key applies each source's events once, and in `seq` order.
+- It converges: its end state equals the default schedule's.
+- The scenario's `check`s hold at the end, and its `invariant`s after every step.
+
+## When the outcome depends on the schedule
+
+A first draft of the scenario above opened the accounts inside the schedule. The explorer failed it
+after 10,682 schedules:
+
+```text
+did not converge to the default schedule's state: /objects/Bank.agg:Account/bob.1/events/1/1:
+  expected "TransferredIn", found "Deposited"
+replay with Explorer::replay("15:1,21:2", ..)
+steps:
+    1  client sends Open to Bank.agg:Account/ann.1
+    2  client sends Open to Bank.agg:Account/bob.1
+    …
+```
+
+Bob's welcome bonus and ann's transfer both reach bob's account, and either may arrive first. Both
+orders are correct, so the scenario was wrong, not the bank. There are two fixes. Settle what is not
+under test before the schedule starts, as the final scenario does. Or keep it in the schedule and
+pass `fingerprint`, which tells convergence to compare only what must not depend on the order, such
+as the balances.
+
+A failure prints its trace: the choices that were not the default, as `point:option`.
+`Explorer::replay(trace, scenario)` runs that one schedule again, with every check, so a failure can
+be debugged like any test.
+
+## Random walks
+
+`walks(n, bounds)` adds `n` seeded random walks after the search, each within its own, larger
+bounds: for scenarios too big to search exhaustively. `seed` (or `EXPLORE_SEED`) picks the first
+seed, and `EXPLORE_WALKS` the number. A failing walk is shrunk to fewer deviations, faults and crashes
+before it is reported.
+
+## Rollouts and backfill
+
+`world.rollout(model)` starts moving objects to another build, and each object's move is a step of
+its own, so old and new builds run side by side. `world.rolled_out()` waits for the last object.
+`world.backfill(target)` starts a [backfill](/concepts/backfill/) run. The runtime's own suites in
+`crates/crucible-memory/tests/` (`explore.rs`, `backfill.rs`, `merge.rs`) explore archiving, refolds
+under racing commands, rollouts and rollbacks, and backfill runs this way.

@@ -1,20 +1,28 @@
 //! The bank on Cloudflare: [`bank_domain`]'s objects in one Durable Object class, behind
 //! Crucible's generic HTTP routes (`POST /cmd/Account/{id}/{Open|Deposit|Withdraw}` with an
-//! `Idempotency-Key`, `GET /view/AccountSummary/{id}[?after=<token>]`), plus two routes reading
-//! the ledger database: `GET /accounts` (the [`bank_domain::Accounts`] projection) and
-//! `GET /alerts` (what this Worker's queue consumer recorded).
+//! `Idempotency-Key`, `GET /view/AccountSummary/{id}[?after=<token>]`), plus routes reading the
+//! ledger database: `GET /accounts` (the [`bank_domain::Accounts`] projection), `GET /alerts`
+//! (what this Worker's queue consumer recorded) and `GET /movements?account={id}` (one account's
+//! rows of the [`bank_domain::Movements`] projection, which the `late-consumers` build keeps).
 //!
 //! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {BANK_ACCESS_KEY}`,
 //! the secret the deployment binds. Under `wrangler dev` no key is bound and the bank is open. A
 //! real app would authenticate users and pass the actor to [`Router::context`].
 
 use bank_domain::{Alert, LEDGER, record_alert};
-use crucible_cloudflare::{Bindings, Client, Router, consume, query};
+use crucible_cloudflare::{Bindings, Client, ModelFn, Router, consume, query};
 use crucible_core::{Queued, Statement};
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
+/// The model this build deploys. The `late-consumers` feature adds consumers to a bank whose
+/// accounts already have history ([`bank_domain::late_consumers`]), which backfill fills.
+#[cfg(not(feature = "late-consumers"))]
+const MODEL: ModelFn = bank_domain::definition;
+#[cfg(feature = "late-consumers")]
+const MODEL: ModelFn = bank_domain::definition_with_late_consumers;
+
 // ANCHOR: export-model
-crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::definition);
+crucible_cloudflare::export_model!(class = BankDomain, model = MODEL);
 // ANCHOR_END: export-model
 
 #[event(fetch)]
@@ -36,15 +44,29 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             "/alerts" => Some("SELECT id, account, amount FROM alerts ORDER BY id DESC LIMIT 100"),
             _ => None,
         };
-        if let Some(sql) = listing {
-            return match query(&env.d1_of(LEDGER)?, &Statement::new(sql, [])).await {
+        let statement = match (listing, req.path().as_str()) {
+            (Some(sql), _) => Some(Statement::new(sql, [])),
+            (None, "/movements") => {
+                let url = req.url()?;
+                let account = url.query_pairs().find(|(name, _)| name == "account");
+                let account = account.map(|(_, id)| id.into_owned()).unwrap_or_default();
+                Some(Statement::new(
+                    "SELECT account, seq, kind, amount, counterparty FROM movements
+                     WHERE account = ?1 ORDER BY seq",
+                    [account.into()],
+                ))
+            }
+            (None, _) => None,
+        };
+        if let Some(statement) = statement {
+            return match query(&env.d1_of(LEDGER)?, &statement).await {
                 Ok(rows) => Response::from_json(&rows),
                 Err(error) => Response::error(error, 500),
             };
         }
     }
     // ANCHOR: router
-    let client = match Client::new(&env, bank_domain::definition) {
+    let client = match Client::new(&env, MODEL) {
         Ok(client) => client,
         Err(error) => return Response::error(error.to_string(), 500),
     };

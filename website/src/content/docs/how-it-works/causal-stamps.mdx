@@ -94,9 +94,9 @@ to 15 minutes in both directions, under failed deliveries and lost acknowledgeme
   either order, and may carry equal stamps.
 - **The order deliveries arrive in.** A view key applies each source's events in `seq` order, but
   events from two sources arrive in whatever order their lanes deliver them. Stamps record causal
-  order; they do not hold back an effect until its cause has been applied. Holding deliveries until
-  their causes are covered, and merging backfilled histories in stamp order, are
-  [planned](/project/roadmap/).
+  order; they do not hold back an effect until its cause has been applied. Holding live deliveries
+  until their causes are covered is [planned](/project/roadmap/). Backfill already merges history
+  in stamp order ([Backfill](/how-it-works/backfill/#the-merge)).
 - **Order between a client's commands to different aggregates** when the client does not pass its
   token.
 

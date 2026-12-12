@@ -51,6 +51,10 @@ pub enum ObjectKind {
     Aggregate,
     View,
     Policy,
+    /// A node of an aggregate type's directory ([`crate::directory`]): framework code only.
+    Directory,
+    /// A consumer's backfill run: framework code only.
+    Run,
 }
 
 impl ObjectKind {
@@ -60,6 +64,8 @@ impl ObjectKind {
             ObjectKind::Aggregate => "agg",
             ObjectKind::View => "view",
             ObjectKind::Policy => "policy",
+            ObjectKind::Directory => "dir",
+            ObjectKind::Run => "run",
         }
     }
 
@@ -68,6 +74,8 @@ impl ObjectKind {
             "agg" => Some(ObjectKind::Aggregate),
             "view" => Some(ObjectKind::View),
             "policy" => Some(ObjectKind::Policy),
+            "dir" => Some(ObjectKind::Directory),
+            "run" => Some(ObjectKind::Run),
             _ => None,
         }
     }
@@ -105,6 +113,22 @@ impl Address {
 
     pub fn policy(name: impl Into<String>, key: impl Into<String>) -> Self {
         Self::new(ObjectKind::Policy, name, key)
+    }
+
+    /// The directory node of aggregate type `aggregate` at `path` (`""`: the root).
+    pub fn directory(aggregate: impl Into<String>, path: impl Into<String>) -> Self {
+        Self::new(ObjectKind::Directory, aggregate, path)
+    }
+
+    /// The backfill run of a route target (`view:Name` or `projection:Name`): `run:view/Name`.
+    pub fn run(target: &str) -> Option<Self> {
+        let (kind, name) = target.split_once(':')?;
+        matches!(kind, "view" | "projection").then(|| Self::new(ObjectKind::Run, kind, name))
+    }
+
+    /// The route target of a run's address: `view:Name` or `projection:Name`.
+    pub fn run_target(&self) -> Option<String> {
+        (self.kind == ObjectKind::Run).then(|| format!("{}:{}", self.name, self.key))
     }
 
     /// The stream this address writes, if it is an aggregate.

@@ -74,15 +74,20 @@ A stamp too far ahead is refused. A command whose stamp is more than 60,000 ms a
 object's clock (`max_drift`) fails with 400, so a forged or broken stamp cannot drag clocks into the
 future.
 
+## Stamps and backfill
+
+Live delivery applies stamps nowhere: a key applies each source's events in `seq` order, and
+sources in the order their deliveries arrive. Backfill does use them. A view key fed by several
+instances merges their histories by stamp, then stream, then `seq`, so a cause is applied before its
+effect ([Backfill](/concepts/backfill/#two-paths)).
+
 ## What stamps do not do yet
 
-Today, stamps record causal order; nothing waits on them. Three milestones build on them:
+Two milestones build on stamps for live traffic:
 
-- **M8**: backfill new views and projections from history, merging each key's sources by stamp, so
-  causes are applied before effects.
 - **M10**: causal holds for live views. A view key holds a delivery until it has applied every cause
   routed to it, so it never shows an effect before its cause.
 - **M13**: decisions across several aggregates, with atomic visibility. A view never shows part of a
   decision.
 
-None of these exist yet. See the [roadmap](/project/roadmap/).
+Neither exists yet. See the [roadmap](/project/roadmap/).

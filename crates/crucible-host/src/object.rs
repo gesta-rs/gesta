@@ -3,10 +3,17 @@ use std::{cell::Cell, sync::Arc};
 use crucible_core::{
     Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, MAX_OBJECT_NAME_LEN,
     Message, Millis, Model, ObjectKind, Outgoing, Queued, RecordInput, SendMeta, StoredEvent,
-    StreamId, check_command_id, fingerprint, hlc,
+    StreamId, check_command_id, directory::Shape, fingerprint, hlc,
 };
 
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
+
+mod control;
+mod discover;
+mod merge;
+
+pub use discover::{Cursor, DiscoverStep};
+pub use merge::{MergeStep, PullStep};
 
 use crate::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary, HostError,
@@ -88,6 +95,20 @@ pub struct Limits {
     pub segment_bytes: usize,
     /// Refold pages per alarm: bounds an alarm's work while a long history is refolded.
     pub refold_pages: usize,
+    /// History rows one discovery step routes ([`Object::discover`]), or one pull reads
+    /// ([`Object::pull`]); discovery also waits while a route has this many messages pending in
+    /// the outbox.
+    pub discover_rows: usize,
+    /// Events discovery pushes to a merge key per source before the key must pull the rest, and
+    /// the most one pull answers.
+    pub feed_page: usize,
+    /// Events a merge applies per transaction ([`Object::merge`]).
+    pub merge_rows: usize,
+    /// Feeds above which a merge key tells its run it is hot. Platforms keep the default.
+    pub hot_feeds: u64,
+    /// The backfill directory's shape. Platforms keep the default: changing it once nodes exist
+    /// would strand every listing. Tests shrink it.
+    pub directory: Shape,
 }
 
 impl Default for Limits {
@@ -109,6 +130,11 @@ impl Default for Limits {
             segment_rows: 10_000,
             segment_bytes: 16_000_000,
             refold_pages: 16,
+            discover_rows: 1_000,
+            feed_page: 100,
+            merge_rows: 200,
+            hot_feeds: 1_000,
+            directory: Shape::default(),
         }
     }
 }
@@ -174,6 +200,16 @@ pub enum RefoldStep {
     Done,
 }
 
+/// What an object's alarm would do now ([`Object::work`]): the lanes whose head is due and the
+/// background jobs due (refold, archive), each with the time it fell due, and when the next
+/// piece of work falls due.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Work {
+    pub lanes: Vec<(String, Millis)>,
+    pub background: Vec<(String, Millis)>,
+    pub next_at: Option<Millis>,
+}
+
 /// A method's result plus the alarm the platform must arm in the same transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Applied<T> {
@@ -229,6 +265,26 @@ impl Object {
             .parse_object_name(object_name)
             .ok_or_else(|| HostError::UnknownObject(object_name.to_string()))?;
         Self::new(model, address)
+    }
+
+    /// The object a database already holds, read from its identity row: how a platform that
+    /// reached an object by id, not by name, learns which object it is. `None` if the database
+    /// holds none; nothing is written either way, so a stray id never creates an object.
+    pub fn stored(model: Arc<Model>, conn: &dyn SqlConn) -> Result<Option<Self>, HostError> {
+        let tables = conn.query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'crucible_meta'",
+            &[],
+        )?;
+        if tables.is_empty() {
+            return Ok(None);
+        }
+        let rows = conn.query("SELECT kind, name, key FROM crucible_meta WHERE id = 1", &[])?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let cols = Cols::new(row, "meta");
+        let kind = cols.str(0)?;
+        let kind = ObjectKind::from_tag(kind)
+            .ok_or_else(|| HostError::corrupt(format!("object kind {kind}")))?;
+        Self::new(model, Address::new(kind, cols.str(1)?, cols.str(2)?)).map(Some)
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -443,7 +499,11 @@ impl Object {
             )?;
         }
         let events = commit.events.len() as u64;
+        // Marks before lagging routes' deliveries are dropped: a read after the token waits
+        // until backfill has applied the write.
         let token = Token::of_outbox(&commit.outbox).with_hlc(clock).encode();
+        let (outbox, discovering) =
+            self.route_commit(conn, before, commit.version, commit.outbox, now)?;
         conn.exec(
             "INSERT INTO crucible_receipts (command_id, fingerprint, version, events, reply, at, token, hlc)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -463,8 +523,8 @@ impl Object {
              ON CONFLICT (name) DO NOTHING RETURNING due_at",
             &[PRUNE_JOB.into(), SqlValue::int(now.saturating_add(self.limits.retention()))],
         )?;
-        let mut alarm = match self.enqueue(conn, &commit.outbox, now)? {
-            None if !scheduled.is_empty() => self.next_alarm(conn)?,
+        let mut alarm = match self.enqueue(conn, &outbox, now)? {
+            None if !scheduled.is_empty() || discovering => self.next_alarm(conn)?,
             alarm => alarm,
         };
         if self.schedule_archive(conn, now)? {
@@ -542,6 +602,7 @@ impl Object {
                 object: self.name.clone(),
                 message: "projection statements",
             }),
+            (_, Message::Control { control }) => self.control(conn, control, now),
         })
     }
 
@@ -554,49 +615,16 @@ impl Object {
     ) -> Result<Applied<Note>, HostError> {
         let kit = self.consumer_kit()?;
         self.prepare(conn)?;
-        let current = self.load_consumer(conn, kit)?;
-        let source_text = source.to_string();
-        let checkpoint = conn.query(
-            "SELECT seq FROM crucible_checkpoints WHERE source = ?1",
-            &[source_text.as_str().into()],
-        )?;
-        if let Some(row) = checkpoint.first()
-            && event.seq <= Cols::new(row, "checkpoint").u64(0)?
-        {
+        if self.is_duplicate(conn, source, event.seq)? {
             return Ok(Applied::new(Note::Duplicate));
         }
-        self.check_storage(conn)?;
-
-        let mut state = current.state;
-        let outgoing = kit.apply(&self.address.key, &mut state, source, event)?;
-        if kit.kind() == ObjectKind::View {
-            let stored = serde_json::to_string(event).map_err(HostError::corrupt)?;
-            // The id is the view's version after this row, so ids stay contiguous (and are
-            // never reused) when old rows are archived.
-            conn.exec(
-                "INSERT INTO crucible_inbox (id, source, seq, event) VALUES (?1, ?2, ?3, ?4)",
-                &[
-                    SqlValue::int(current.version + 1),
-                    source_text.as_str().into(),
-                    SqlValue::int(event.seq),
-                    stored.into(),
-                ],
-            )?;
+        // A view key waiting for, or merging, a backfill's history buffers live deliveries.
+        if self.is_merge_key()
+            && let Some(buffered) = self.buffer_unless_done(conn, source, event, now)?
+        {
+            return Ok(buffered);
         }
-        conn.exec(
-            "UPDATE crucible_meta SET version = version + 1, state = ?1, hlc = MAX(hlc, ?2) WHERE id = 1",
-            &[self.encode("state", &state)?.into(), SqlValue::int(event.meta.stamp())],
-        )?;
-        conn.exec(
-            "INSERT INTO crucible_checkpoints (source, seq) VALUES (?1, ?2)
-             ON CONFLICT (source) DO UPDATE SET seq = excluded.seq",
-            &[source_text.into(), SqlValue::int(event.seq)],
-        )?;
-        let mut alarm = self.enqueue(conn, &outgoing, now)?;
-        if self.schedule_archive(conn, now)? {
-            alarm = self.next_alarm(conn)?;
-        }
-        Ok(Applied { value: Note::Applied, alarm })
+        self.apply_events(conn, kit, &[(source.clone(), event.clone())], now)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -616,47 +644,58 @@ impl Object {
             return Ok(None);
         }
         for outgoing in outbox {
-            // A view or policy key from `keys`, or an aggregate id a policy sends to.
-            if let Some(address) = outgoing.target.object() {
-                self.model.check_object_name(address).map_err(|error| HostError::TooLarge {
-                    what: format!("the object name of {}", error.address),
-                    bytes: error.bytes,
-                    limit: MAX_OBJECT_NAME_LEN,
-                })?;
-            }
-            let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
-            if body.len() > self.limits.max_message_bytes {
-                return Err(HostError::TooLarge {
-                    what: format!("a message to {}", outgoing.target),
-                    bytes: body.len(),
-                    limit: self.limits.max_message_bytes,
-                });
-            }
-            // A queue takes far less than an outbox row: refuse now what the drain could only
-            // dead-letter.
-            if let Message::Enqueue { id, body, correlation_id } = &outgoing.message {
-                let queued =
-                    Queued { id: id.clone(), body, correlation_id: correlation_id.clone() };
-                let bytes = serde_json::to_string(&queued).map_err(HostError::corrupt)?.len();
-                if bytes > MAX_QUEUE_MESSAGE_BYTES {
-                    return Err(HostError::TooLarge {
-                        what: format!("a message to {}", outgoing.target),
-                        bytes,
-                        limit: MAX_QUEUE_MESSAGE_BYTES,
-                    });
-                }
-            }
+            let (target, body) = self.outbox_row(outgoing)?;
             conn.exec(
                 "INSERT INTO crucible_outbox (target, body, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
-                &[self.model.target_name(&outgoing.target).into(), body.into(), SqlValue::int(now)],
+                &[target.into(), body.into(), SqlValue::int(now)],
             )?;
         }
+        self.schedule_drain(conn, now)?;
+        self.next_alarm(conn)
+    }
+
+    /// An outbox row's lane and body, refused with [`HostError::TooLarge`] if the platform could
+    /// never deliver it.
+    fn outbox_row(&self, outgoing: &Outgoing) -> Result<(String, String), HostError> {
+        // A view or policy key from `keys`, or an aggregate id a policy sends to.
+        if let Some(address) = outgoing.target.object() {
+            self.model.check_object_name(address).map_err(|error| HostError::TooLarge {
+                what: format!("the object name of {}", error.address),
+                bytes: error.bytes,
+                limit: MAX_OBJECT_NAME_LEN,
+            })?;
+        }
+        let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
+        if body.len() > self.limits.max_message_bytes {
+            return Err(HostError::TooLarge {
+                what: format!("a message to {}", outgoing.target),
+                bytes: body.len(),
+                limit: self.limits.max_message_bytes,
+            });
+        }
+        // A queue takes far less than an outbox row: refuse now what the drain could only
+        // dead-letter.
+        if let Message::Enqueue { id, body, correlation_id } = &outgoing.message {
+            let queued = Queued { id: id.clone(), body, correlation_id: correlation_id.clone() };
+            let bytes = serde_json::to_string(&queued).map_err(HostError::corrupt)?.len();
+            if bytes > MAX_QUEUE_MESSAGE_BYTES {
+                return Err(HostError::TooLarge {
+                    what: format!("a message to {}", outgoing.target),
+                    bytes,
+                    limit: MAX_QUEUE_MESSAGE_BYTES,
+                });
+            }
+        }
+        Ok((self.model.target_name(&outgoing.target), body))
+    }
+
+    fn schedule_drain(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
         conn.exec(
             "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
              ON CONFLICT (name) DO UPDATE SET due_at = MIN(due_at, excluded.due_at)",
             &[DRAIN_JOB.into(), SqlValue::int(now)],
         )?;
-        self.next_alarm(conn)
+        Ok(())
     }
 
     /// Refuse to write once storage reaches the budget ([`Limits::storage_budget`]).
@@ -688,6 +727,7 @@ impl Object {
                 return Ok(Applied::new(DrainPlan::default()));
             }
             self.prepare(conn)?;
+            let discovering = self.check_routes(conn, now)?;
             // A lane is due when its *head* is due: later rows never overtake a backed-off head.
             let heads = conn.query(
                 "SELECT o.target FROM crucible_outbox o
@@ -698,35 +738,113 @@ impl Object {
             )?;
             let mut plan = DrainPlan::default();
             for head in &heads {
-                let target = Cols::new(head, "outbox head").str(0)?.to_string();
-                // Sizes first, so a lane of large messages is cut at `lane_bytes` without
-                // loading the messages past the cut.
-                let sizes = conn.query(
-                    "SELECT id, length(body) FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT ?2",
-                    &[target.as_str().into(), SqlValue::int(self.limits.rows_per_lane as u64)],
-                )?;
-                let (mut last, mut bytes) = (None, 0usize);
-                for row in &sizes {
-                    let cols = Cols::new(row, "outbox size");
-                    bytes = bytes.saturating_add(usize::try_from(cols.u64(1)?).unwrap_or(usize::MAX));
-                    if last.is_some() && bytes > self.limits.lane_bytes {
-                        break;
-                    }
-                    last = Some(cols.i64(0)?);
+                let target = Cols::new(head, "outbox head").str(0)?;
+                if let Some(lane) = self.lane(conn, target)? {
+                    plan.lanes.push(lane);
                 }
-                let Some(last) = last else { continue };
-                let rows = conn.query(
-                    "SELECT id, body FROM crucible_outbox WHERE target = ?1 AND id <= ?2 ORDER BY id",
-                    &[target.as_str().into(), last.into()],
-                )?;
-                let mut items = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    let cols = Cols::new(row, "outbox row");
-                    items.push(DeliverItem { id: cols.i64(0)?, message: cols.decode(1)? });
-                }
-                plan.lanes.push(Lane { target, items });
             }
-            Ok(Applied::new(plan))
+            let alarm = if discovering { self.next_alarm(conn)? } else { None };
+            Ok(Applied { value: plan, alarm })
+        })
+    }
+
+    /// The lane to `target` as [`Object::plan_drain`] would plan it, if its head is due: for
+    /// schedulers that deliver one lane at a time (crucible-memory's explorer). Complete it with
+    /// [`Object::complete_drain`].
+    pub fn plan_lane(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+        target: &str,
+    ) -> Result<Applied<Option<Lane>>, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(Applied::new(None));
+            }
+            self.prepare(conn)?;
+            let discovering = self.check_routes(conn, now)?;
+            let alarm = if discovering { self.next_alarm(conn)? } else { None };
+            let head = conn.query(
+                "SELECT next_at FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT 1",
+                &[target.into()],
+            )?;
+            let due = match head.first() {
+                Some(row) => Cols::new(row, "outbox head").u64(0)? <= now,
+                None => false,
+            };
+            let lane = if due { self.lane(conn, target)? } else { None };
+            Ok(Applied { value: lane, alarm })
+        })
+    }
+
+    /// Up to `rows_per_lane` messages to `target`, in order, cut at `lane_bytes`.
+    fn lane(&self, conn: &dyn SqlConn, target: &str) -> Result<Option<Lane>, HostError> {
+        // Sizes first, so a lane of large messages is cut at `lane_bytes` without loading the
+        // messages past the cut.
+        let sizes = conn.query(
+            "SELECT id, length(body) FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT ?2",
+            &[target.into(), SqlValue::int(self.limits.rows_per_lane as u64)],
+        )?;
+        let (mut last, mut bytes) = (None, 0usize);
+        for row in &sizes {
+            let cols = Cols::new(row, "outbox size");
+            bytes = bytes.saturating_add(usize::try_from(cols.u64(1)?).unwrap_or(usize::MAX));
+            if last.is_some() && bytes > self.limits.lane_bytes {
+                break;
+            }
+            last = Some(cols.i64(0)?);
+        }
+        let Some(last) = last else { return Ok(None) };
+        let rows = conn.query(
+            "SELECT id, body FROM crucible_outbox WHERE target = ?1 AND id <= ?2 ORDER BY id",
+            &[target.into(), last.into()],
+        )?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let cols = Cols::new(row, "outbox row");
+            items.push(DeliverItem { id: cols.i64(0)?, message: cols.decode(1)? });
+        }
+        Ok(Some(Lane { target: target.to_string(), items }))
+    }
+
+    /// What this object's alarm would do at `now`, one piece at a time: for schedulers that
+    /// interleave alarm steps across objects (crucible-memory's explorer). Receipt pruning is
+    /// housekeeping and never counts.
+    pub fn work(&self, conn: &dyn SqlConn, now: Millis) -> Result<Work, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(Work::default());
+            }
+            let heads = conn.query(
+                "SELECT o.target, o.next_at FROM crucible_outbox o
+                 WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.target = o.target)
+                 ORDER BY o.id",
+                &[],
+            )?;
+            let mut work = Work::default();
+            for head in &heads {
+                let cols = Cols::new(head, "outbox head");
+                let at = cols.u64(1)?;
+                if at <= now {
+                    work.lanes.push((cols.str(0)?.to_string(), at));
+                } else {
+                    work.next_at = Some(work.next_at.map_or(at, |next| next.min(at)));
+                }
+            }
+            let jobs = conn.query(
+                "SELECT name, due_at FROM crucible_jobs WHERE name NOT IN (?1, ?2) ORDER BY due_at",
+                &[DRAIN_JOB.into(), PRUNE_JOB.into()],
+            )?;
+            for job in &jobs {
+                let cols = Cols::new(job, "job");
+                let at = cols.u64(1)?;
+                if at <= now {
+                    work.background.push((cols.str(0)?.to_string(), at));
+                } else {
+                    work.next_at = Some(work.next_at.map_or(at, |next| next.min(at)));
+                }
+            }
+            Ok(work)
         })
     }
 
@@ -746,8 +864,19 @@ impl Object {
             self.prepare(conn)?;
             for report in reports {
                 for id in &report.delivered {
-                    conn.exec("DELETE FROM crucible_outbox WHERE id = ?1", &[(*id).into()])?;
+                    let deleted = conn.query(
+                        "DELETE FROM crucible_outbox WHERE id = ?1 RETURNING id",
+                        &[(*id).into()],
+                    )?;
+                    if deleted.is_empty() {
+                        continue;
+                    }
                     summary.delivered += 1;
+                    // The receiver's answers (a backfill report, a `Settled`), applied once: with
+                    // the row.
+                    for (_, answer) in report.answers.iter().filter(|(answered, _)| answered == id) {
+                        self.control(conn, answer, now)?;
+                    }
                 }
                 let Some(failure) = &report.failure else { continue };
                 let rows = conn.query(
@@ -804,6 +933,10 @@ impl Object {
                 }
             }
 
+            if summary.delivered > 0 || !summary.dead.is_empty() {
+                self.resume_discovery(conn, now)?;
+                self.settle_pokes(conn, now)?;
+            }
             let next = conn.query(
                 "SELECT MIN(o.next_at), (SELECT COUNT(*) FROM crucible_outbox) FROM crucible_outbox o
                  WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.target = o.target)",
@@ -869,7 +1002,7 @@ impl Object {
         match self.address.kind {
             ObjectKind::Aggregate => Some(Log::Events),
             ObjectKind::View => Some(Log::Inbox),
-            ObjectKind::Policy => None,
+            ObjectKind::Policy | ObjectKind::Directory | ObjectKind::Run => None,
         }
     }
 
@@ -1319,6 +1452,8 @@ impl Object {
                         kit.apply(&self.address.key, &mut state, &entry.source, &entry.event)?;
                     }
                 }
+                // Framework objects keep no log, and never refold.
+                ObjectKind::Directory | ObjectKind::Run => {}
             }
             conn.exec(
                 "INSERT INTO crucible_refold (id, rev, through, state) VALUES (1, ?1, ?2, ?3)
@@ -1373,17 +1508,22 @@ impl Object {
     /// and is not created.
     pub fn read(&self, conn: &dyn SqlConn) -> Result<Snapshot, HostError> {
         self.guard(|| {
+            if matches!(self.address.kind, ObjectKind::Directory | ObjectKind::Run) {
+                return self.read_framework(conn);
+            }
             if !self.exists(conn)? {
-                return Ok(Snapshot { version: 0, state: self.initial_state()? });
+                return Ok(Snapshot { version: 0, state: self.initial_state()?, merging: false });
             }
             self.prepare(conn)?;
             let current = match self.address.kind {
                 ObjectKind::Aggregate => self.load_aggregate(conn, self.aggregate_kit()?)?,
-                ObjectKind::View | ObjectKind::Policy => {
-                    self.load_consumer(conn, self.consumer_kit()?)?
-                }
+                _ => self.load_consumer(conn, self.consumer_kit()?)?,
             };
-            Ok(Snapshot { version: current.version, state: current.state })
+            Ok(Snapshot {
+                version: current.version,
+                state: current.state,
+                merging: self.merging(conn)?,
+            })
         })
     }
 
@@ -1477,6 +1617,25 @@ impl Object {
         })
     }
 
+    /// Messages waiting in the outbox, by lane (target name).
+    pub fn lanes(&self, conn: &dyn SqlConn) -> Result<Vec<(String, u64)>, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(Vec::new());
+            }
+            let rows = conn.query(
+                "SELECT target, COUNT(*) FROM crucible_outbox GROUP BY target ORDER BY target",
+                &[],
+            )?;
+            rows.iter()
+                .map(|row| {
+                    let cols = Cols::new(row, "lane");
+                    Ok((cols.str(0)?.to_string(), cols.u64(1)?))
+                })
+                .collect()
+        })
+    }
+
     // -----------------------------------------------------------------------------------------
     // Internals
     // -----------------------------------------------------------------------------------------
@@ -1513,6 +1672,8 @@ impl Object {
             ObjectKind::View | ObjectKind::Policy => {
                 self.consumer_kit()?.initial(&self.address.key)?
             }
+            ObjectKind::Directory => serde_json::json!({ "split": false }),
+            ObjectKind::Run => Json::Null,
         })
     }
 
@@ -1520,6 +1681,7 @@ impl Object {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.state_rev(),
             ObjectKind::View | ObjectKind::Policy => self.consumer_kit()?.rev(),
+            ObjectKind::Directory | ObjectKind::Run => 0,
         })
     }
 
@@ -1592,6 +1754,9 @@ impl Object {
                         for statement in *statements {
                             conn.exec(statement, &[])?;
                         }
+                    }
+                    if schema < 4 {
+                        self.mark_routes_live(conn)?;
                     }
                     conn.exec(
                         "UPDATE crucible_meta SET schema = ?1 WHERE id = 1",

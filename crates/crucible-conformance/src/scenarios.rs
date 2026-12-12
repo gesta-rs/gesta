@@ -1,6 +1,7 @@
 use crucible_core::{Address, Json, MAX_OBJECT_NAME_LEN, SendMeta, StreamId};
 use crucible_host::{
-    CommandRequest, CommandResponse, MAX_MARKS, Mark, ReadAfter, Receipt, Snapshot, Token,
+    CommandRequest, CommandResponse, MAX_MARKS, Mark, ReadAfter, Receipt, RunState, RunStatus,
+    Snapshot, Token, Touched,
 };
 use serde_json::json;
 
@@ -69,6 +70,24 @@ async fn read_until<D: Driver>(
     Err(format!("{target} never reached the expected state; last read {last:?}"))
 }
 
+/// Settle and ask for `target`'s backfill run until `done` holds, within the driver's patience.
+async fn run_until<D: Driver>(
+    driver: &D,
+    target: &str,
+    done: impl Fn(&RunStatus) -> bool,
+) -> Result<RunStatus, String> {
+    let mut last = None;
+    for _ in 0..driver.patience().max(1) {
+        driver.settle().await?;
+        let status = driver.backfill_status(target).await?;
+        if done(&status) {
+            return Ok(status);
+        }
+        last = Some(status);
+    }
+    Err(format!("{target}'s run never reached the expected state; last status {last:?}"))
+}
+
 /// Read after `token` until caught up, within the driver's patience (a platform's wait can run out
 /// under injected faults; it must then answer, not hang).
 async fn read_after<D: Driver>(
@@ -106,9 +125,10 @@ pub(crate) async fn accepted_commands_reply_and_commit<D: Driver>(driver: &D) ->
     ensure(receipt.reply == json!({ "balance": 10 }), || format!("wrong reply {}", receipt.reply))?;
     ensure(!receipt.duplicate, || "a first send is not a duplicate".into())?;
     let snapshot = driver.read(&target).await?;
-    ensure(snapshot == Snapshot { version: 1, state: json!({ "balance": 10 }) }, || {
-        format!("wrong snapshot {snapshot:?}")
-    })
+    ensure(
+        snapshot == Snapshot { version: 1, state: json!({ "balance": 10 }), merging: false },
+        || format!("wrong snapshot {snapshot:?}"),
+    )
 }
 
 pub(crate) async fn rejections_commit_nothing<D: Driver>(driver: &D) -> Outcome {
@@ -146,17 +166,19 @@ pub(crate) async fn reused_command_ids_are_refused<D: Driver>(driver: &D) -> Out
         format!("expected CommandIdReused, got {response:?}")
     })?;
     let snapshot = driver.read(&target).await?;
-    ensure(snapshot == Snapshot { version: 1, state: json!({ "balance": 1 }) }, || {
-        format!("a refused command must not commit: {snapshot:?}")
-    })
+    ensure(
+        snapshot == Snapshot { version: 1, state: json!({ "balance": 1 }), merging: false },
+        || format!("a refused command must not commit: {snapshot:?}"),
+    )
 }
 
 pub(crate) async fn untouched_objects_read_as_initial<D: Driver>(driver: &D) -> Outcome {
     let id = ids(driver, "untouched");
     let aggregate = driver.read(&ledger(&id("never"))).await?;
-    ensure(aggregate == Snapshot { version: 0, state: json!({ "balance": 0 }) }, || {
-        format!("wrong initial aggregate {aggregate:?}")
-    })?;
+    ensure(
+        aggregate == Snapshot { version: 0, state: json!({ "balance": 0 }), merging: false },
+        || format!("wrong initial aggregate {aggregate:?}"),
+    )?;
     let totals = driver.read(&view(<Totals as crucible_core::View>::NAME, &id("never"))).await?;
     ensure(totals.version == 0 && field(&totals, "credits") == json!(0), || {
         format!("wrong initial view {totals:?}")
@@ -222,12 +244,15 @@ pub(crate) async fn policy_effects_apply_once<D: Driver>(driver: &D) -> Outcome 
     let command = request(&id("c1"), "Credit", json!({ "amount": 5, "mirror": true }));
     accepted(driver.send(&source, &command).await?)?;
     let snapshot = read_until(driver, &mirrored, |s| s.version >= 1).await?;
-    ensure(snapshot == Snapshot { version: 1, state: json!({ "balance": 5 }) }, || {
-        format!(
-            "{} must credit the mirror once: {snapshot:?}",
-            <Mirror as crucible_core::Policy>::NAME
-        )
-    })?;
+    ensure(
+        snapshot == Snapshot { version: 1, state: json!({ "balance": 5 }), merging: false },
+        || {
+            format!(
+                "{} must credit the mirror once: {snapshot:?}",
+                <Mirror as crucible_core::Policy>::NAME
+            )
+        },
+    )?;
 
     // A resend is deduped at the source, so the policy has nothing new to react to.
     let again = accepted(driver.send(&source, &command).await?)?;
@@ -376,4 +401,71 @@ fn summary<T>(result: &Result<T, Failure>) -> String {
         Ok(_) => "a success".into(),
         Err(failure) => failure.to_string(),
     }
+}
+
+/// `Activity` merges many ledgers at one key, so a new ledger holds what it routes there until
+/// the view's backfill run has passed its barrier. The run starts by itself, completes with the
+/// go pass last, and the key applies every event once.
+pub(crate) async fn merge_views_backfill_by_themselves<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "merge");
+    for name in ["a", "b", "c"] {
+        accepted(driver.send(&ledger(&id(name)), &credit(&id(&format!("{name}1")), 5)).await?)?;
+    }
+    let prefix = crate::fixture::prefix_of(&id("a")).to_string();
+    let activity =
+        read_until(driver, &view(<Activity as crucible_core::View>::NAME, &prefix), |s| {
+            field(s, "events") == json!(3)
+        })
+        .await?;
+    ensure(activity.version == 3, || format!("each event applies once: {activity:?}"))?;
+    let status = run_until(driver, "view:Activity", |s| s.state == RunState::Complete).await?;
+    ensure(status.passes.last().is_some_and(|pass| pass.go), || {
+        format!("a merge run ends with its go pass: {status:?}")
+    })
+}
+
+/// Starting a backfill again, by hand, over consumers that are up to date: a stream view
+/// (`Totals`, keyed by source) and a merge view (`Activity`). Both runs complete, and no key
+/// changes: history already delivered is never delivered twice.
+pub(crate) async fn a_repeated_backfill_changes_nothing<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "again");
+    let source = ledger(&id("a"));
+    accepted(driver.send(&source, &credit(&id("c1"), 7)).await?)?;
+    accepted(driver.send(&source, &credit(&id("c2"), 8)).await?)?;
+    let totals = view(<Totals as crucible_core::View>::NAME, &id("a"));
+    let prefix = crate::fixture::prefix_of(&id("a")).to_string();
+    let activity = view(<Activity as crucible_core::View>::NAME, &prefix);
+    let totals_before = read_until(driver, &totals, |s| field(s, "credits") == json!(2)).await?;
+    let activity_before = read_until(driver, &activity, |s| field(s, "events") == json!(2)).await?;
+    for target in ["view:Totals", "view:Activity"] {
+        let started = driver.backfill(target).await?;
+        ensure(started.state != RunState::Idle, || format!("{target} did not start: {started:?}"))?;
+        run_until(driver, target, |s| s.state == RunState::Complete).await?;
+    }
+    driver.settle().await?;
+    let (totals_after, activity_after) =
+        (driver.read(&totals).await?, driver.read(&activity).await?);
+    ensure(totals_after == totals_before, || {
+        format!("totals changed: {totals_before:?} -> {totals_after:?}")
+    })?;
+    ensure(activity_after == activity_before, || {
+        format!("activity changed: {activity_before:?} -> {activity_after:?}")
+    })
+}
+
+/// Objects woken by id (how operators reach objects that predate the directory): one that
+/// exists is touched; an id with no object behind it is missing, and touching it creates none.
+pub(crate) async fn objects_are_touched_by_id<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "touch");
+    let existing = ledger(&id("l"));
+    accepted(driver.send(&existing, &credit(&id("c1"), 3)).await?)?;
+    let never = ledger(&id("never"));
+    let touched = driver.touch(&[existing, never.clone()]).await?;
+    ensure(touched == Touched { touched: 1, missing: 1 }, || {
+        format!("expected one touched and one missing, got {touched:?}")
+    })?;
+    let again = driver.touch(&[never]).await?;
+    ensure(again == Touched { touched: 0, missing: 1 }, || {
+        format!("a touch must not create the object it misses: {again:?}")
+    })
 }

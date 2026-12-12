@@ -3,6 +3,10 @@
 //! Ids look like `{prefix}:{name}`. The `Activity` view is keyed by the prefix, so each scenario
 //! (and each run against a persistent deployment) gets its own fan-in key.
 //!
+//! The two views take backfill's two paths: `Totals` is keyed by source (each ledger feeds its own
+//! key, in stream order), `Activity` merges many ledgers at one key (a new ledger holds what it
+//! routes there until `Activity`'s backfill run has passed its barrier).
+//!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
 //! so a Worker rebuilt with it refolds both from their history.
@@ -205,7 +209,7 @@ impl Handles<Debit> for Ledger {
     }
 }
 
-/// Per-ledger totals, plus a check that events arrived in stream order.
+/// Per-ledger totals, plus a check that events arrived in stream order. Keyed by source.
 pub struct Totals;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,7 +324,7 @@ pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {
         .aggregate::<Ledger>(|a| {
             a.handles::<Credit>().handles::<Debit>().handles::<Panic>().handles::<Bulk>()
         })
-        .view::<Totals>(|v| v.of::<Ledger>())
+        .view::<Totals>(|v| v.of::<Ledger>().keyed_by_source())
         .view::<Activity>(|v| v.of::<Ledger>())
         .policy::<Mirror>(|p| p.of::<Ledger>().sends::<Ledger, Credit>())
         .build()

@@ -11,7 +11,7 @@
 use std::fmt;
 
 use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Snapshot};
+use crucible_host::{CommandRequest, CommandResponse, ReadAfter, RunStatus, Snapshot, Touched};
 
 pub mod fixture;
 mod scenarios;
@@ -41,6 +41,18 @@ pub trait Driver {
     /// Messages the platform gave up on since the run started, described for humans. Every
     /// scenario is designed to dead-letter nothing, so any entry fails the run.
     async fn dead_letters(&self) -> Result<Vec<String>, String>;
+
+    /// Start the backfill run of `target` (`view:{Name}` or `projection:{Name}`), or another
+    /// round over a complete one. Over HTTP: `POST /_crucible/backfill/…`.
+    async fn backfill(&self, target: &str) -> Result<RunStatus, Failure>;
+
+    /// Where the backfill run of `target` stands. Over HTTP: `GET /_crucible/backfill/…`.
+    async fn backfill_status(&self, target: &str) -> Result<RunStatus, Failure>;
+
+    /// Wake objects by their platform id, not by name: over HTTP, each address's Durable
+    /// Object id posted to `/_crucible/touch`. An address with no object behind it is missing,
+    /// and stays without one.
+    async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure>;
 
     /// How many settle-and-check rounds an eventual check gets before failing.
     fn patience(&self) -> u32 {
@@ -124,6 +136,9 @@ pub async fn run_all<D: Driver>(driver: &D) -> Report {
         reads_after_a_token_see_the_write,
         a_token_too_large_to_list_is_flagged,
         object_names_over_1024_bytes_are_refused,
+        merge_views_backfill_by_themselves,
+        a_repeated_backfill_changes_nothing,
+        objects_are_touched_by_id,
     );
     report
         .results

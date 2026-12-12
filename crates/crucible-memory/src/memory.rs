@@ -7,19 +7,21 @@ use std::{
 };
 
 use crucible_core::{
-    Address, BindingKind, Json, Message, Migration, Millis, Model, Queued, SendMeta, SqlArg,
-    Statement, StoredEvent, StreamId, Target,
+    Address, BindingKind, Joiner, Json, Message, Migration, Millis, Model, ObjectKind, Queued,
+    SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
 };
 use crucible_host::{
-    Applied, Archive, CommandRequest, CommandResponse, DeadLetter, HistoryEntry, HistoryPage,
-    HostError, ItemOutcome, Lane, LaneReport, Limits, Note, Object, ReadAfter, Receipt, RefoldStep,
-    SegmentRef, Snapshot, Token, projections,
+    Applied, Archive, ArchiveError, CommandRequest, CommandResponse, Cursor, DeadLetter,
+    DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, Lane, LaneReport, Limits,
+    MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter, Receipt, RefoldStep,
+    RunStatus, SegmentPlan, SegmentRef, Snapshot, Token, Work, projections,
 };
 
 use crate::{
     EPOCH, SqliteConn,
     archive::{ArchiveFaults, MemoryArchive},
     d1::FakeD1,
+    explore::{Fault, Step},
 };
 
 /// Upper bound on alarms per `settle`, to turn a policy loop into an error instead of a hang.
@@ -104,6 +106,65 @@ struct Slot {
     alarm: Option<Millis>,
     /// The object's clock when this slot was last handed out ([`Inner::slot`]).
     now: Millis,
+    /// The build this object runs: the model's latest, unless a rollout has not reached it yet
+    /// ([`Memory::begin_rollout`]).
+    model: Arc<Model>,
+    /// What its background work does next, held in memory between steps as an isolate holds it
+    /// across awaits (the explorer's steps only; a crash or an upgrade loses it).
+    next: Option<Continuation>,
+    /// Its outbox heads and jobs, whenever due, as of a count of writes
+    /// ([`SqliteConn::total_changes`]): the explorer asks at every step.
+    work: Option<(u64, Work)>,
+    /// The most events a view key's merge buffer held after a commit ([`Memory::merge_peak`]).
+    merge_peak: u64,
+}
+
+/// The rest of a background job that spans steps: a fetch the refold asked for, a segment
+/// planned or written and not yet sealed.
+enum Continuation {
+    /// Read the segment the refold asked for.
+    RefoldFetch(SegmentRef),
+    /// Fold the segment read (`None`: not in the archive), or back off if the read failed.
+    RefoldFold(SegmentRef, Result<Option<Vec<u8>>, String>),
+    /// Read the segment discovery asked for.
+    DiscoverFetch(SegmentRef),
+    /// Route pages of the segment read (`None`: missing or unreadable, which discovery waits
+    /// out), kept while discovery has more to read.
+    DiscoverRoute(SegmentRef, Option<Vec<u8>>),
+    /// Write the planned segment.
+    ArchivePut(SegmentPlan),
+    /// Seal the segment if it was written, else back off.
+    ArchiveSeal(SegmentPlan, bool),
+    /// Ask the source for the history the merge asked for.
+    MergePull(PullRequest),
+    /// Merge on, with the source's answer.
+    MergeApply(PullAnswer),
+}
+
+/// The background jobs' names, as the host stores them.
+const REFOLD: &str = "refold";
+const DISCOVER: &str = "discover";
+const MERGE: &str = "merge";
+
+/// The order an alarm runs background jobs in: refold, discover, merge, then archive.
+fn job_rank(job: &str) -> u8 {
+    match job {
+        REFOLD => 0,
+        DISCOVER => 1,
+        MERGE => 2,
+        _ => 3,
+    }
+}
+
+impl Continuation {
+    fn job(&self) -> &'static str {
+        match self {
+            Self::RefoldFetch(_) | Self::RefoldFold(..) => REFOLD,
+            Self::DiscoverFetch(_) | Self::DiscoverRoute(..) => DISCOVER,
+            Self::ArchivePut(_) | Self::ArchiveSeal(..) => "archive",
+            Self::MergePull(_) | Self::MergeApply(_) => MERGE,
+        }
+    }
 }
 
 fn panic_message(panic: &(dyn Any + Send)) -> String {
@@ -145,6 +206,10 @@ impl Slot {
         });
         match committed {
             Ok(applied) => {
+                if self.object.address().kind == ObjectKind::View {
+                    let held = self.object.merge_buffer(&self.db).unwrap_or(0);
+                    self.merge_peak = self.merge_peak.max(held);
+                }
                 if let Some(at) = applied.alarm {
                     self.alarm = Some(at);
                 }
@@ -170,6 +235,20 @@ impl Slot {
         })
     }
 
+    /// Its outbox heads and jobs, whenever due ([`Object::work`] at the end of time), read
+    /// again only after something was written.
+    fn work(&mut self) -> Result<Work, HostError> {
+        let changes = self.db.total_changes();
+        if let Some((at, work)) = &self.work
+            && *at == changes
+        {
+            return Ok(work.clone());
+        }
+        let work = self.object.work(&self.db, Millis::MAX)?;
+        self.work = Some((changes, work.clone()));
+        Ok(work)
+    }
+
     fn committed_events(&mut self, receipt: &Receipt) -> Result<Vec<StoredEvent>, HostError> {
         if receipt.duplicate || receipt.events == 0 {
             return Ok(Vec::new());
@@ -183,6 +262,9 @@ impl Slot {
 struct Inner {
     model: Arc<Model>,
     objects: BTreeMap<String, Slot>,
+    /// Objects the running build no longer hosts, storage and all, as Cloudflare keeps an
+    /// orphaned Durable Object's: a later build that hosts them again finds them as they were.
+    orphans: BTreeMap<String, Slot>,
     now: Millis,
     limits: Limits,
     faults: Faults,
@@ -200,6 +282,9 @@ struct Inner {
     steps: usize,
     /// The step an injected crash strikes, and where.
     crash: Option<(usize, Crash)>,
+    /// A delivery fault the explorer forces on the next delivery ([`Fault::Fail`],
+    /// [`Fault::LostAck`]), consumed by it.
+    forced: Option<Fault>,
 }
 
 impl Inner {
@@ -215,9 +300,26 @@ impl Inner {
         let slot = match self.objects.entry(name.to_string()) {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),
             btree_map::Entry::Vacant(entry) => {
-                let object = Object::from_name(self.model.clone(), name)?.with_limits(self.limits);
-                let db = SqliteConn::open_in_memory()?;
-                entry.insert(Slot { db, object, alarm: None, now })
+                let model = self.model.clone();
+                let object = Object::from_name(model.clone(), name)?.with_limits(self.limits);
+                let slot = match self.orphans.remove(name) {
+                    Some(orphan) => Slot { object, model, next: None, ..orphan },
+                    None => {
+                        let db = SqliteConn::open_in_memory()?;
+                        let merge_peak = 0;
+                        Slot {
+                            db,
+                            object,
+                            alarm: None,
+                            now,
+                            model,
+                            next: None,
+                            work: None,
+                            merge_peak,
+                        }
+                    }
+                };
+                entry.insert(slot)
             }
         };
         slot.now = now;
@@ -235,6 +337,28 @@ impl Inner {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         ((z >> 11) as f64 / (1u64 << 53) as f64) < probability
+    }
+
+    /// Whether this delivery fails before the receiver sees it: forced by the explorer, or
+    /// rolled against [`Faults::fail_delivery`].
+    fn fails(&mut self) -> bool {
+        if self.forced == Some(Fault::Fail) {
+            self.forced = None;
+            return true;
+        }
+        let probability = self.faults.fail_delivery;
+        self.roll(probability)
+    }
+
+    /// Whether this delivery's acknowledgement is lost: forced, or rolled against
+    /// [`Faults::lose_ack`].
+    fn loses_ack(&mut self) -> bool {
+        if self.forced == Some(Fault::LostAck) {
+            self.forced = None;
+            return true;
+        }
+        let probability = self.faults.lose_ack;
+        self.roll(probability)
     }
 
     fn journal_response(
@@ -312,12 +436,20 @@ impl Inner {
             // Whatever it did stays done; whatever it answered is lost.
             let _ = run(self);
         }
-        let object = Object::from_name(self.model.clone(), name)?.with_limits(self.limits);
-        let now = self.now;
-        let slot = self.slot(name)?;
-        slot.object = object;
-        slot.alarm = Some(now);
+        self.restart(name)?;
         Ok(None)
+    }
+
+    /// The isolate hosting `name` dies: its memory is lost, its storage kept, and its alarm
+    /// fires again.
+    fn restart(&mut self, name: &str) -> Result<(), HostError> {
+        let now = self.now;
+        let limits = self.limits;
+        let slot = self.slot(name)?;
+        slot.object = Object::from_name(slot.model.clone(), name)?.with_limits(limits);
+        slot.alarm = Some(now);
+        slot.next = None;
+        Ok(())
     }
 
     /// Archive one segment if the object's archive job is due: plan, write, seal (or back off).
@@ -380,11 +512,108 @@ impl Inner {
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
         }
-        // A crash during the refold ends the alarm there.
-        if self.run_refold(name)? {
+        // A crash during the refold, discovery or merge ends the alarm there.
+        if self.run_refold(name)? && self.run_discover(name)? && self.run_merge(name)? {
             self.run_archive(name)?;
         }
         Ok(summary.delivered)
+    }
+
+    /// Discovery until it waits or is done, each page a step, and each archived segment read
+    /// once, then kept while there are pages of it to route. `false` if a crash ended the alarm.
+    fn run_discover(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        // No step (and no crash point) unless discovery is due.
+        let work = self.slot(name)?.work()?;
+        if !work.background.iter().any(|(job, at)| job == DISCOVER && *at <= now) {
+            return Ok(true);
+        }
+        let mut fetched: Option<(SegmentRef, Option<Vec<u8>>)> = None;
+        loop {
+            let step = self.step(name, |inner| {
+                let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                inner.slot(name)?.tx(|db, object| object.discover(db, page, now))
+            })?;
+            match step {
+                None => return Ok(false),
+                Some(DiscoverStep::Fetch(segment)) => {
+                    let read = self.step(name, |inner| {
+                        Ok(projections::ready(inner.archive.get(&segment.key)))
+                    })?;
+                    let Some(read) = read else { return Ok(false) };
+                    fetched = Some((segment, read.and_then(Result::ok).flatten()));
+                }
+                Some(DiscoverStep::More) => {}
+                Some(DiscoverStep::Idle | DiscoverStep::Done | DiscoverStep::Waiting) => {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    /// The merge until it is done or waits, each transaction and each pull a step. `false` if a
+    /// crash ended the alarm.
+    fn run_merge(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        let work = self.slot(name)?.work()?;
+        if !work.background.iter().any(|(job, at)| job == MERGE && *at <= now) {
+            return Ok(true);
+        }
+        let mut pulled: Option<PullAnswer> = None;
+        loop {
+            let answer = pulled.take();
+            let step = self.step(name, |inner| {
+                inner.slot(name)?.tx(|db, object| object.merge(db, answer.as_ref(), now))
+            })?;
+            match step {
+                None => return Ok(false),
+                Some(MergeStep::Pull(request)) => {
+                    let Some(answer) = self.step(name, |inner| inner.pull(&request))? else {
+                        return Ok(false);
+                    };
+                    match answer {
+                        Some(answer) => pulled = Some(answer),
+                        None => {
+                            self.slot(name)?.tx(|db, object| object.pull_failed(db, now))?;
+                            return Ok(true);
+                        }
+                    }
+                }
+                Some(MergeStep::More) => {}
+                Some(MergeStep::Idle | MergeStep::Done) => return Ok(true),
+            }
+        }
+    }
+
+    /// A merge key's pull, made at its source: `None` if an archived segment it needs cannot be
+    /// read (the merge waits, as on Cloudflare).
+    fn pull(&mut self, request: &PullRequest) -> Result<Option<PullAnswer>, HostError> {
+        let source =
+            Address::aggregate(request.source.aggregate.as_str(), request.source.id.as_str());
+        let name = self.model.object_name(&source);
+        let mut fetched: Option<(SegmentRef, Option<Vec<u8>>)> = None;
+        loop {
+            let read = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+            let step =
+                self.slot(&name)?.tx(|db, object| object.pull(db, request, read).map(Applied::new));
+            match step {
+                Ok(PullStep::Answer(answer)) => return Ok(Some(answer)),
+                Ok(PullStep::Fetch(segment)) => {
+                    if fetched.as_ref().is_some_and(|(held, _)| *held == segment) {
+                        return Ok(None);
+                    }
+                    let bytes = projections::ready(self.archive.get(&segment.key))
+                        .and_then(Result::ok)
+                        .flatten();
+                    if bytes.is_none() {
+                        return Ok(None);
+                    }
+                    fetched = Some((segment, bytes));
+                }
+                Err(HostError::Archive(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Up to [`Limits::refold_pages`] pages of a background refold. An archived page is two
@@ -434,9 +663,219 @@ impl Inner {
         Ok(true)
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Steps, for the explorer: an alarm cut into the pieces an isolate runs between awaits.
+    // -----------------------------------------------------------------------------------------
+
+    /// Every step enabled now, each with the time it fell due: per object, its continuation if
+    /// it has one, else its first due job (a refold before archiving, as the alarm runs them);
+    /// every lane whose head is due; and an upgrade if a rollout has not reached it yet.
+    pub(crate) fn enabled(&mut self) -> Result<Vec<(Step, Millis)>, HostError> {
+        let now = self.now;
+        let latest = self.model.clone();
+        let mut steps = Vec::new();
+        for (name, slot) in &mut self.objects {
+            if !Arc::ptr_eq(&slot.model, &latest) {
+                steps.push((Step::Upgrade { object: name.clone() }, 0));
+            }
+            if let Some(next) = &slot.next {
+                let job = next.job().to_string();
+                steps.push((Step::Background { object: name.clone(), job }, 0));
+            }
+            let work = slot.work()?;
+            for (to, at) in &work.lanes {
+                if *at <= now {
+                    steps.push((Step::Deliver { from: name.clone(), to: to.clone() }, *at));
+                }
+            }
+            if slot.next.is_none() {
+                let mut jobs: Vec<&(String, Millis)> =
+                    work.background.iter().filter(|(_, at)| *at <= now).collect();
+                jobs.sort_by_key(|(job, at)| (job_rank(job), *at));
+                if let Some((job, at)) = jobs.first() {
+                    steps.push((Step::Background { object: name.clone(), job: job.clone() }, *at));
+                }
+            }
+        }
+        Ok(steps)
+    }
+
+    /// When the next step that is not enabled yet falls due (a backed-off lane, a job waiting
+    /// out a retry), ignoring receipt pruning.
+    pub(crate) fn next_at(&mut self) -> Result<Option<Millis>, HostError> {
+        let now = self.now;
+        let mut next: Option<Millis> = None;
+        for slot in self.objects.values_mut() {
+            let work = slot.work()?;
+            let times = work.lanes.iter().chain(&work.background).map(|(_, at)| *at);
+            if let Some(at) = times.filter(|at| *at > now).min() {
+                next = Some(next.map_or(at, |next| next.min(at)));
+            }
+        }
+        Ok(next)
+    }
+
+    /// Take one step, with `fault` if given. A crash restarts the isolate: its memory (a job's
+    /// continuation) is lost, its storage kept.
+    pub(crate) fn run_step(&mut self, step: &Step, fault: Option<Fault>) -> Result<(), HostError> {
+        match step {
+            Step::Client => Ok(()),
+            Step::Deliver { from, to } => self.deliver_step(from, to, fault),
+            Step::Background { object, job } => {
+                if fault == Some(Fault::CrashBefore) {
+                    return self.restart(object);
+                }
+                self.background_step(object, job)?;
+                if fault == Some(Fault::CrashAfter) {
+                    self.restart(object)?;
+                }
+                Ok(())
+            }
+            Step::Upgrade { object } => {
+                let model = self.model.clone();
+                let limits = self.limits;
+                match Object::from_name(model.clone(), object) {
+                    Ok(next) => {
+                        let slot = self.slot(object)?;
+                        slot.object = next.with_limits(limits);
+                        slot.model = model;
+                        slot.next = None;
+                    }
+                    // The new build no longer hosts it: orphaned, as on Cloudflare.
+                    Err(_) => {
+                        if let Some(mut slot) = self.objects.remove(object) {
+                            slot.next = None;
+                            self.orphans.insert(object.clone(), slot);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// One lane: planned, delivered, completed. A crash after delivering loses the sender's
+    /// record of it, so the lane is delivered again.
+    fn deliver_step(
+        &mut self,
+        from: &str,
+        to: &str,
+        fault: Option<Fault>,
+    ) -> Result<(), HostError> {
+        let now = self.now;
+        if fault == Some(Fault::CrashBefore) {
+            return self.restart(from);
+        }
+        let lane = self.slot(from)?.tx(|db, object| object.plan_lane(db, now, to))?;
+        let Some(lane) = lane else { return Ok(()) };
+        self.forced = fault.filter(|fault| matches!(fault, Fault::Fail | Fault::LostAck));
+        let report = self.deliver_lane(from, &lane);
+        self.forced = None;
+        if fault == Some(Fault::CrashAfter) {
+            return self.restart(from);
+        }
+        let summary =
+            self.slot(from)?.tx(|db, object| object.complete_drain(db, &[report], now))?;
+        for dead in summary.dead {
+            self.journal.push(JournalEntry::DeadLettered { from: from.to_string(), dead });
+        }
+        Ok(())
+    }
+
+    /// One transaction or archive call of `name`'s background work: its continuation, else
+    /// the first step of `job`.
+    fn background_step(&mut self, name: &str, job: &str) -> Result<(), HostError> {
+        let now = self.now;
+        let next = self.slot(name)?.next.take();
+        let next = match next {
+            None => {
+                if job == REFOLD {
+                    match self.slot(name)?.run_refold_step(None, now)? {
+                        RefoldStep::Fetch(segment) => Some(Continuation::RefoldFetch(segment)),
+                        RefoldStep::Idle | RefoldStep::More | RefoldStep::Done => None,
+                    }
+                } else if job == DISCOVER {
+                    match self.slot(name)?.tx(|db, object| object.discover(db, None, now))? {
+                        DiscoverStep::Fetch(segment) => Some(Continuation::DiscoverFetch(segment)),
+                        _ => None,
+                    }
+                } else if job == MERGE {
+                    match self.slot(name)?.tx(|db, object| object.merge(db, None, now))? {
+                        MergeStep::Pull(request) => Some(Continuation::MergePull(request)),
+                        _ => None,
+                    }
+                } else {
+                    self.slot(name)?
+                        .tx(|db, object| object.plan_archive(db, now))?
+                        .map(Continuation::ArchivePut)
+                }
+            }
+            Some(Continuation::RefoldFetch(segment)) => {
+                let read = projections::ready(self.archive.get(&segment.key))
+                    .unwrap_or_else(|| Err(ArchiveError("would wait".into())))
+                    .map_err(|error| error.to_string());
+                Some(Continuation::RefoldFold(segment, read))
+            }
+            Some(Continuation::RefoldFold(segment, Ok(bytes))) => {
+                let fetched = (segment, bytes);
+                match self.slot(name)?.run_refold_step(Some(&fetched), now)? {
+                    RefoldStep::Fetch(segment) => Some(Continuation::RefoldFetch(segment)),
+                    RefoldStep::Idle | RefoldStep::More | RefoldStep::Done => None,
+                }
+            }
+            // A page that could not be read (missing, corrupt): back off, as on Cloudflare.
+            Some(Continuation::RefoldFold(_, Err(_))) => {
+                self.slot(name)?.tx(|db, object| object.refold_failed(db, now))?;
+                None
+            }
+            Some(Continuation::DiscoverFetch(segment)) => {
+                let read = projections::ready(self.archive.get(&segment.key));
+                Some(Continuation::DiscoverRoute(segment, read.and_then(Result::ok).flatten()))
+            }
+            Some(Continuation::DiscoverRoute(segment, bytes)) => {
+                let fetched = Some((&segment, bytes.as_deref()));
+                match self.slot(name)?.tx(|db, object| object.discover(db, fetched, now))? {
+                    DiscoverStep::Fetch(segment) => Some(Continuation::DiscoverFetch(segment)),
+                    DiscoverStep::More => Some(Continuation::DiscoverRoute(segment, bytes)),
+                    _ => None,
+                }
+            }
+            Some(Continuation::MergePull(request)) => match self.pull(&request)? {
+                Some(answer) => Some(Continuation::MergeApply(answer)),
+                None => {
+                    self.slot(name)?.tx(|db, object| object.pull_failed(db, now))?;
+                    None
+                }
+            },
+            Some(Continuation::MergeApply(answer)) => {
+                match self.slot(name)?.tx(|db, object| object.merge(db, Some(&answer), now))? {
+                    MergeStep::Pull(request) => Some(Continuation::MergePull(request)),
+                    _ => None,
+                }
+            }
+            Some(Continuation::ArchivePut(plan)) => {
+                let put = self.archive.put(&plan.segment.key, plan.bytes.clone(), plan.sha256());
+                let written = projections::ready(put).is_some_and(|written| written.is_ok());
+                Some(Continuation::ArchiveSeal(plan, written))
+            }
+            Some(Continuation::ArchiveSeal(plan, written)) => {
+                let slot = self.slot(name)?;
+                if written {
+                    slot.tx(|db, object| object.seal_segment(db, &plan.segment, now))?;
+                } else {
+                    slot.tx(|db, object| object.archive_failed(db, now))?;
+                }
+                None
+            }
+        };
+        self.slot(name)?.next = next;
+        Ok(())
+    }
+
     /// The in-memory transport: deliver a lane's messages in order, one transaction each.
     fn deliver_lane(&mut self, from: &str, lane: &Lane) -> LaneReport {
-        match self.model.parse_target(&lane.target) {
+        let model = self.objects.get(from).map_or_else(|| self.model.clone(), |s| s.model.clone());
+        match model.parse_target(&lane.target) {
             Some(Target::Object(_)) => self.deliver_to_object(from, lane),
             Some(Target::Binding { kind: BindingKind::Queue, name }) => {
                 self.deliver_to_queue(from, &name, lane)
@@ -461,7 +900,7 @@ impl Inner {
 
     /// The same code the Durable Object host runs, against an in-memory SQLite database.
     fn deliver_to_d1(&mut self, name: &str, lane: &Lane) -> LaneReport {
-        if self.roll(self.faults.fail_delivery) {
+        if self.fails() {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let report = match self.database(name) {
@@ -470,7 +909,7 @@ impl Inner {
             }),
             Err(error) => LaneReport::failed(lane, error.to_string(), true),
         };
-        if report.failure.is_none() && self.roll(self.faults.lose_ack) {
+        if report.failure.is_none() && self.loses_ack() {
             return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
         }
         report
@@ -478,7 +917,7 @@ impl Inner {
 
     /// Queues accept a batch whole: like `sendBatch`, all of it or (a fault) none of it.
     fn deliver_to_queue(&mut self, from: &str, queue: &str, lane: &Lane) -> LaneReport {
-        if self.roll(self.faults.fail_delivery) {
+        if self.fails() {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let mut outcomes = Vec::with_capacity(lane.items.len());
@@ -499,7 +938,7 @@ impl Inner {
             });
             outcomes.push(ItemOutcome::Delivered { note: Note::Sent });
         }
-        if self.roll(self.faults.lose_ack) {
+        if self.loses_ack() {
             return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
         }
         LaneReport::from_outcomes(lane, &outcomes)
@@ -509,7 +948,7 @@ impl Inner {
         let now = self.clock(&lane.target);
         let mut outcomes = Vec::with_capacity(lane.items.len());
         for item in &lane.items {
-            if self.roll(self.faults.fail_delivery) {
+            if self.fails() {
                 outcomes.push(ItemOutcome::failed("injected fault: delivery failed", true));
                 break;
             }
@@ -527,7 +966,7 @@ impl Inner {
                 outcomes.push(ItemOutcome::failed(error.to_string(), true));
                 break;
             }
-            if self.roll(self.faults.lose_ack) {
+            if self.loses_ack() {
                 outcomes.push(ItemOutcome::failed("injected fault: acknowledgement lost", true));
                 break;
             }
@@ -551,7 +990,7 @@ impl Inner {
             Note::Rejected { rejection, .. } => {
                 CommandResponse::Rejected { rejection: rejection.clone() }
             }
-            Note::Applied | Note::Duplicate | Note::Sent => return Ok(()),
+            Note::Applied | Note::Duplicate | Note::Sent | Note::Answered { .. } => return Ok(()),
         };
         self.journal_response(target, &address, command, &response, origin)
     }
@@ -577,6 +1016,7 @@ impl Memory {
                 limits: Limits::default(),
                 faults: Faults::default(),
                 rng: 0,
+                orphans: BTreeMap::new(),
                 journal: Vec::new(),
                 queues: BTreeMap::new(),
                 databases: BTreeMap::new(),
@@ -584,6 +1024,7 @@ impl Memory {
                 archive: MemoryArchive::default(),
                 steps: 0,
                 crash: None,
+                forced: None,
             }),
         }
     }
@@ -624,24 +1065,32 @@ impl Memory {
     pub fn set_limits(&self, limits: Limits) -> Result<(), HostError> {
         let mut inner = self.inner.borrow_mut();
         inner.limits = limits;
-        let model = inner.model.clone();
         for (name, slot) in &mut inner.objects {
-            slot.object = Object::from_name(model.clone(), name)?.with_limits(limits);
+            slot.object = Object::from_name(slot.model.clone(), name)?.with_limits(limits);
         }
         Ok(())
     }
 
-    /// Deploy a new version of the model over the same storage (objects it no longer hosts are
-    /// dropped, as a renamed aggregate's Durable Objects would be orphaned).
+    /// Deploy a new version of the model over the same storage. Objects it no longer hosts are
+    /// orphaned, as a removed consumer's Durable Objects are on Cloudflare: kept, unreachable,
+    /// and found as they were by a later build that hosts them again.
     pub fn upgrade(&self, model: Model) {
         let mut inner = self.inner.borrow_mut();
         let model = Arc::new(model);
         let limits = inner.limits;
         let objects = std::mem::take(&mut inner.objects);
-        for (name, mut slot) in objects {
-            if let Ok(object) = Object::from_name(model.clone(), &name) {
-                slot.object = object.with_limits(limits);
-                inner.objects.insert(name, slot);
+        let orphans = std::mem::take(&mut inner.orphans);
+        for (name, mut slot) in objects.into_iter().chain(orphans) {
+            slot.next = None;
+            match Object::from_name(model.clone(), &name) {
+                Ok(object) => {
+                    slot.object = object.with_limits(limits);
+                    slot.model = model.clone();
+                    inner.objects.insert(name, slot);
+                }
+                Err(_) => {
+                    inner.orphans.insert(name, slot);
+                }
             }
         }
         inner.model = model;
@@ -878,6 +1327,218 @@ impl Memory {
 
     pub fn journal(&self) -> Vec<JournalEntry> {
         self.inner.borrow().journal.clone()
+    }
+
+    /// Everything observable, in a form that reads the same whatever order it was reached in:
+    /// each written object's state and version (an aggregate's events too, without their
+    /// times), dead letters per object, every D1 table's rows, the ids each queue received, and
+    /// the archive's keys. Two runs that converged have equal fingerprints.
+    pub fn fingerprint(&self) -> Result<Json, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let names: Vec<String> = inner.objects.keys().cloned().collect();
+        let mut objects = serde_json::Map::new();
+        let mut dead = serde_json::Map::new();
+        for name in names {
+            let slot = inner.slot(&name)?;
+            let snapshot = slot.tx(|db, object| object.read(db).map(Applied::new))?;
+            let letters = slot.tx(|db, object| object.dead_letters(db).map(Applied::new))?;
+            if !letters.is_empty() {
+                dead.insert(name.clone(), Json::from(letters.len()));
+            }
+            if snapshot.version == 0 {
+                continue;
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("state".into(), snapshot.state);
+            entry.insert("version".into(), Json::from(snapshot.version));
+            if slot.object.address().kind == ObjectKind::Aggregate {
+                let events: Vec<Json> = inner
+                    .history(&name)?
+                    .into_iter()
+                    .map(|entry| {
+                        let event = entry.event;
+                        serde_json::json!([
+                            event.seq,
+                            event.kind,
+                            event.rev,
+                            event.payload,
+                            event.meta.command_id
+                        ])
+                    })
+                    .collect();
+                entry.insert("events".into(), Json::Array(events));
+            }
+            objects.insert(name, Json::Object(entry));
+        }
+        let mut databases = serde_json::Map::new();
+        for (name, db) in &inner.databases {
+            let dump = db
+                .dump()
+                .map_err(|error| MemoryError::Database { database: name.clone(), error })?;
+            databases.insert(name.clone(), dump);
+        }
+        let queues: serde_json::Map<String, Json> = inner
+            .queues
+            .iter()
+            .map(|(name, messages)| {
+                let ids: std::collections::BTreeSet<&str> =
+                    messages.iter().map(|message| message.id.as_str()).collect();
+                (name.clone(), serde_json::json!(ids))
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "objects": objects,
+            "dead": dead,
+            "databases": databases,
+            "queues": queues,
+            "archive": inner.archive.keys(),
+        }))
+    }
+
+    /// What breaks exactly-once or per-source order in any consumer's inbox: an event applied
+    /// twice, or before an earlier event of its source. Empty when every inbox is in order.
+    pub fn inbox_violations(&self) -> Result<Vec<String>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let names: Vec<String> = inner.objects.keys().cloned().collect();
+        let mut violations = Vec::new();
+        for name in names {
+            if inner.slot(&name)?.object.address().kind != ObjectKind::View {
+                continue;
+            }
+            let mut last: BTreeMap<String, u64> = BTreeMap::new();
+            for entry in inner.history(&name)? {
+                let source = entry.source.to_string();
+                let seq = entry.event.seq;
+                if let Some(&before) = last.get(&source)
+                    && seq <= before
+                {
+                    violations.push(format!(
+                        "{name} applied {source} #{seq} at position {} after #{before}",
+                        entry.position
+                    ));
+                }
+                last.insert(source, seq);
+            }
+        }
+        Ok(violations)
+    }
+
+    /// Steps enabled now, each with the time it fell due ([`crate::Explorer`]).
+    pub(crate) fn enabled(&self) -> Result<Vec<(Step, Millis)>, HostError> {
+        self.inner.borrow_mut().enabled()
+    }
+
+    /// Take one step ([`crate::Explorer`]).
+    pub(crate) fn take(&self, step: &Step, fault: Option<Fault>) -> Result<(), HostError> {
+        self.inner.borrow_mut().run_step(step, fault)
+    }
+
+    /// Whether every object runs the build last rolled out ([`crate::World::rolled_out`]).
+    pub(crate) fn rolled_out(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.objects.values().all(|slot| Arc::ptr_eq(&slot.model, &inner.model))
+    }
+
+    /// Move the clock to the next step that is waiting (a backoff). False if none is.
+    pub(crate) fn wait(&self) -> Result<bool, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        match inner.next_at()? {
+            Some(at) => {
+                inner.now = inner.now.max(at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Start rolling out `model`: objects created from now on run it, and each existing one
+    /// moves to it at its own `Upgrade` step ([`crate::Explorer`]).
+    pub(crate) fn begin_rollout(&self, model: Arc<Model>) {
+        self.inner.borrow_mut().model = model;
+    }
+
+    /// Whether `target` has applied what `token` says it was sent, without running anything.
+    pub(crate) fn caught_up(&self, target: &Address, token: &Token) -> Result<bool, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))
+    }
+
+    /// Read every object, as clients eventually do: one whose new build must refold first
+    /// schedules the refold. True if any did.
+    pub(crate) fn touch_all(&self) -> Result<bool, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let names: Vec<String> = inner.objects.keys().cloned().collect();
+        let mut refolding = false;
+        for name in names {
+            match inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new)) {
+                Ok(_) => {}
+                Err(HostError::Refolding { .. }) => refolding = true,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(refolding)
+    }
+
+    /// Start the backfill run of `target` (`view:Name` or `projection:Name`) if there is none,
+    /// or another pass over a complete one, as the admin route does. Refused with
+    /// [`HostError::PlanChanged`] if the run has another plan.
+    pub fn backfill(&self, target: &str) -> Result<RunStatus, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let model = inner.model.clone();
+        let unknown = || HostError::UnknownObject(target.to_string());
+        let plan = model.plan(target).ok_or_else(unknown)?;
+        let run = Address::run(target).ok_or_else(unknown)?;
+        let (name, now) = (model.object_name(&run), inner.now);
+        inner.slot(&name)?.tx(|db, object| object.begin(db, &plan, &Joiner::Admin, now))
+    }
+
+    /// Where the backfill run of `target` stands.
+    pub fn backfill_status(&self, target: &str) -> Result<RunStatus, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let run = Address::run(target).ok_or_else(|| HostError::UnknownObject(target.into()))?;
+        let name = inner.model.object_name(&run);
+        inner.slot(&name)?.tx(|db, object| object.run_status(db).map(Applied::new))
+    }
+
+    /// Wake an object without a request ([`Object::touch`]): false if it does not exist.
+    pub fn touch(&self, target: &Address) -> Result<bool, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let (name, now) = (inner.model.object_name(target), inner.now);
+        inner.slot(&name)?.tx(|db, object| object.touch(db, now))
+    }
+
+    /// The messages one object has waiting in its outbox, by lane ([`Object::lanes`]).
+    pub fn lanes(&self, target: &Address) -> Result<Vec<(String, u64)>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.lanes(db).map(Applied::new))
+    }
+
+    /// The most events the view key at `target` held in its merge buffer
+    /// ([`Object::merge_buffer`]) at the end of any transaction so far: what a backfill's merge
+    /// costs it in storage. 0 for an object never loaded.
+    pub fn merge_peak(&self, target: &Address) -> u64 {
+        let inner = self.inner.borrow();
+        let name = inner.model.object_name(target);
+        inner.objects.get(&name).map_or(0, |slot| slot.merge_peak)
+    }
+
+    /// An aggregate instance's catch-up cursors, by route ([`Cursor`]).
+    pub fn cursors(&self, target: &Address) -> Result<BTreeMap<String, Cursor>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.cursors(db).map(Applied::new))
+    }
+
+    /// Dead letters across every object.
+    pub(crate) fn dead_letter_count(&self) -> Result<usize, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let mut count = 0;
+        for slot in inner.objects.values_mut() {
+            count += slot.tx(|db, object| object.dead_letters(db).map(Applied::new))?.len();
+        }
+        Ok(count)
     }
 
     pub fn journal_len(&self) -> usize {

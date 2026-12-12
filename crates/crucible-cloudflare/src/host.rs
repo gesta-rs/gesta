@@ -7,10 +7,11 @@ use std::{
     time::Duration,
 };
 
-use crucible_core::{BindingKind, Millis, Model, Target};
+use crucible_core::{Address, BindingKind, Joiner, Millis, Model, Plan, Target};
 use crucible_host::{
-    Applied, Archive, CommandRequest, DeliverRequest, DeliverResponse, HistoryPage, HostError,
-    ItemOutcome, Lane, LaneReport, Object, ReadAfter, RefoldStep, SegmentPlan, SegmentRef, Token,
+    Applied, Archive, CommandRequest, DeliverRequest, DeliverResponse, DiscoverStep, HistoryPage,
+    HostError, ItemOutcome, Lane, LaneReport, MergeStep, Object, PullAnswer, PullRequest, PullStep,
+    ReadAfter, RefoldStep, SegmentPlan, SegmentRef, Token,
 };
 use futures_util::future::{join_all, select};
 use serde::{Serialize, de::DeserializeOwned};
@@ -25,7 +26,9 @@ use crate::{
     config::MAX_READ_WAIT,
     d1, load_model,
     models::install_panic_hook,
-    protocol::{self, Pending, RecordRequest, Storage, call, error_response, json_response},
+    protocol::{
+        self, Pending, RecordRequest, Storage, TouchAnswer, call, error_response, json_response,
+    },
     queues,
     sql::DoSql,
     tx::{set_alarm, transaction},
@@ -38,8 +41,10 @@ const DRAIN_RETRY_MS: Millis = 5_000;
 /// The Durable Object side: one instance per object (aggregate instance, view key, policy key),
 /// all of one class per model. Use it through [`crate::export_model!`].
 ///
-/// The object learns its identity from `state.id().name()`, so it must be addressed by name
-/// (`namespace.get_by_name`), which is what [`crate::Client`] does.
+/// The object learns its identity from `state.id().name()`, so it is addressed by name
+/// (`namespace.get_by_name`), which is what [`crate::Client`] does. The one exception is
+/// [`crate::Client::touch`], which reaches objects by id: such an instance reads its identity from
+/// its own database, and one with nothing stored answers `touched: false` and stays empty.
 pub struct Host {
     state: State,
     env: Env,
@@ -241,6 +246,24 @@ impl Host {
                 let events: Vec<_> = entries.into_iter().map(|entry| entry.event).collect();
                 ok(&events)
             }
+            (Method::Post, protocol::BEGIN) => {
+                let plan: Plan = body(req).await?;
+                ok(&self.tx(move |db, object| object.begin(db, &plan, &Joiner::Admin, now))?)
+            }
+            (Method::Get, protocol::RUN) => {
+                ok(&self.tx(|db, object| object.run_status(db).map(Applied::new))?)
+            }
+            (Method::Post, protocol::TOUCH) => {
+                let touched = match self.object_if_any()? {
+                    Some(_) => self.tx(move |db, object| object.touch(db, now))?,
+                    None => false,
+                };
+                ok(&TouchAnswer { touched })
+            }
+            (Method::Post, protocol::PULL) => {
+                let request: PullRequest = body(req).await?;
+                ok(&self.answer_pull(Rc::new(request)).await?)
+            }
             (Method::Get, protocol::DEAD) => {
                 ok(&self.tx(|db, object| object.dead_letters(db).map(Applied::new))?)
             }
@@ -424,14 +447,49 @@ impl Host {
         Ok(self.object()?.read_segment(&segment, bytes.as_deref(), after, limit)?)
     }
 
+    /// A merge key's pull ([`Object::pull`]): read-only. An archived range is read from the
+    /// archive between the two steps; one that cannot be read fails the pull, and the key
+    /// retries later.
+    async fn answer_pull(&self, request: Rc<PullRequest>) -> Result<PullAnswer, Failure> {
+        let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
+        loop {
+            let (asked, page) = (request.clone(), fetched.clone());
+            let step = self.tx(move |db, object| {
+                let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                object.pull(db, &asked, page).map(Applied::new)
+            })?;
+            let segment = match step {
+                PullStep::Answer(answer) => return Ok(answer),
+                PullStep::Fetch(segment) => segment,
+            };
+            if fetched.as_ref().is_some_and(|held| held.0 == segment) {
+                return Err(Failure::Host(HostError::Archive(format!(
+                    "segment {} asked for twice",
+                    segment.key
+                ))));
+            }
+            let archive = self.archive()?.ok_or_else(|| {
+                Failure::Host(HostError::Archive("archived history, but no archive bound".into()))
+            })?;
+            let bytes = archive
+                .get(&segment.key)
+                .await
+                .map_err(|e| Failure::Host(HostError::Archive(e.to_string())))?;
+            fetched = Some(Rc::new((segment, bytes)));
+        }
+    }
+
     /// After a drain: the background jobs, each bounded per alarm. A refold first (commands
-    /// wait for it), then archiving, while time is left. Either reschedules itself if unfinished.
+    /// wait for it), then backfill discovery, a view key's merge and archiving, while time is
+    /// left. Each reschedules itself if unfinished.
     async fn background(&self) -> Result<(), Failure> {
         let started = now();
         let archive = self.archive()?;
         self.refold(archive.as_ref()).await?;
-        let Some(archive) = archive else { return Ok(()) };
         let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
+        self.discover(archive.as_ref(), started, budget).await?;
+        self.merge(started, budget).await?;
+        let Some(archive) = archive else { return Ok(()) };
         while now().saturating_sub(started) < budget {
             if !self.archive_segment(&archive).await? {
                 break;
@@ -477,6 +535,86 @@ impl Host {
         Ok(())
     }
 
+    /// Discovery while time is left: a page per step, each archived segment read once and kept
+    /// while it has pages to route. Discovery pauses itself (a full lane, the storage mark, a
+    /// segment it could not read) until a later alarm.
+    async fn discover(
+        &self,
+        archive: Option<&R2Archive>,
+        started: Millis,
+        budget: Millis,
+    ) -> Result<(), Failure> {
+        let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
+        while now().saturating_sub(started) < budget {
+            let (at, page) = (now(), fetched.clone());
+            let step = self.tx(move |db, object| {
+                let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                object.discover(db, page, at)
+            })?;
+            match step {
+                DiscoverStep::More => {}
+                DiscoverStep::Fetch(segment) => {
+                    // A segment that cannot be read is passed on as missing: discovery waits it
+                    // out, and never skips it.
+                    let bytes = match archive {
+                        Some(archive) => archive.get(&segment.key).await.unwrap_or_else(|error| {
+                            console_error!("{}: archive read failed: {error}", self.label());
+                            None
+                        }),
+                        None => None,
+                    };
+                    fetched = Some(Rc::new((segment, bytes)));
+                }
+                DiscoverStep::Idle | DiscoverStep::Done | DiscoverStep::Waiting => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// A view key's merge while time is left: a step applies buffered events; a step that needs
+    /// a source's next page asks the source (`/pull`) and is taken again with the answer. A
+    /// pull that fails defers the merge; it never skips history.
+    async fn merge(&self, started: Millis, budget: Millis) -> Result<(), Failure> {
+        let mut pulled: Option<Rc<PullAnswer>> = None;
+        while now().saturating_sub(started) < budget {
+            let (at, answer) = (now(), pulled.take());
+            let step = self.tx(move |db, object| object.merge(db, answer.as_deref(), at))?;
+            match step {
+                MergeStep::More => {}
+                MergeStep::Pull(request) => match self.pull(&request).await {
+                    Ok(answer) => pulled = Some(Rc::new(answer)),
+                    Err(error) => {
+                        console_error!(
+                            "{}: pull from {} failed, retrying later: {error}",
+                            self.label(),
+                            request.source
+                        );
+                        let at = now();
+                        self.tx(move |db, object| object.pull_failed(db, at))?;
+                        break;
+                    }
+                },
+                MergeStep::Idle | MergeStep::Done => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the source a pull names for its next page.
+    async fn pull(&self, request: &PullRequest) -> Result<PullAnswer, String> {
+        let model = self.model().map_err(|failure| failure.describe())?;
+        let source =
+            Address::aggregate(request.source.aggregate.as_str(), request.source.id.as_str());
+        let stub = self
+            .namespace()
+            .map_err(|failure| failure.describe())?
+            .get_by_name(&model.object_name(&source))
+            .map_err(|error| error.to_string())?;
+        call(&stub, Method::Post, protocol::PULL, Some(request), self.config.call_timeout)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Archive one segment if the archive job is due: plan, write, seal (or back off). Returns
     /// whether it sealed one.
     async fn archive_segment(&self, archive: &R2Archive) -> Result<bool, Failure> {
@@ -502,16 +640,28 @@ impl Host {
     }
 
     fn object(&self) -> Result<Rc<Object>, Failure> {
+        self.object_if_any()?.ok_or_else(|| {
+            Failure::NotFound("no object has this id (address objects by name)".into())
+        })
+    }
+
+    /// The object this instance hosts: named by its id, or, for an instance reached by id, by
+    /// its own database's identity row. `None` for an id with no object behind it.
+    fn object_if_any(&self) -> Result<Option<Rc<Object>>, Failure> {
         if let Some(object) = self.object.borrow().as_ref() {
-            return Ok(object.clone());
+            return Ok(Some(object.clone()));
         }
-        let name = self.state.id().name().ok_or_else(|| {
-            Failure::BadRequest("objects must be addressed by name (get_by_name)".into())
-        })?;
-        let object =
-            Rc::new(Object::from_name(self.model()?, &name)?.with_limits(self.config.limits));
+        let model = self.model()?;
+        let object = match self.state.id().name() {
+            Some(name) => Object::from_name(model, &name)?,
+            None => match Object::stored(model, &DoSql::new(self.state.storage().sql()))? {
+                Some(object) => object,
+                None => return Ok(None),
+            },
+        };
+        let object = Rc::new(object.with_limits(self.config.limits));
         *self.object.borrow_mut() = Some(object.clone());
-        Ok(object)
+        Ok(Some(object))
     }
 
     fn model(&self) -> Result<Arc<Model>, Failure> {

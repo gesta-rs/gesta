@@ -81,6 +81,25 @@ impl FakeD1 {
         Ok(results)
     }
 
+    /// Every table but `d1_migrations`, by name, with its rows sorted: the same data reads the
+    /// same whatever order it was written in.
+    pub(crate) fn dump(&self) -> Result<Json, String> {
+        let tables = self.run(&[Statement::new(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+               AND name NOT LIKE 'sqlite_%' AND name <> 'd1_migrations' ORDER BY name",
+            [],
+        )])?;
+        let mut dump = serde_json::Map::new();
+        for table in tables.into_iter().flatten() {
+            let Some(name) = table.get("name").and_then(Json::as_str) else { continue };
+            let rows = self.run(&[Statement::new(format!("SELECT * FROM \"{name}\""), [])])?;
+            let mut rows: Vec<Json> = rows.into_iter().flatten().collect();
+            rows.sort_by_cached_key(Json::to_string);
+            dump.insert(name.to_string(), Json::Array(rows));
+        }
+        Ok(Json::Object(dump))
+    }
+
     /// Run statements in one transaction (D1's `batch`).
     pub(crate) fn transaction(&self, statements: &[Statement]) -> Result<Vec<Vec<Json>>, String> {
         self.conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;

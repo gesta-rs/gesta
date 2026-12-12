@@ -56,6 +56,8 @@ pub enum KitError {
         hint = if read > current { " (stored by newer code)" } else { " (no upcaster)" }
     )]
     Revision { aggregate: String, kind: String, stored: u32, read: u32, current: u32 },
+    #[error("view {view} is keyed by source, but routed an event of {stream} to key {key:?}")]
+    KeyedBySource { view: String, stream: String, key: String },
 }
 
 impl KitError {
@@ -101,4 +103,8 @@ pub enum DefinitionError {
     Projection { name: String, problem: String },
     #[error("aggregate {aggregate}'s events: {problem}")]
     Upcasters { aggregate: String, problem: String },
+    #[error(
+        "view {view} is keyed by source but reads {aggregates:?}: a key fed by one source reads one aggregate"
+    )]
+    KeyedBySource { view: String, aggregates: Vec<String> },
 }

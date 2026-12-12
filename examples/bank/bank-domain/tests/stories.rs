@@ -2,7 +2,8 @@
 
 use bank_domain::{
     ALERTS, Account, AccountEvent::*, AccountSummary, Alert, Balance, Deposit, LARGE_WITHDRAWAL,
-    LEDGER, MIGRATIONS, Open, Rejection, Summary, WELCOME_BONUS, Withdraw, model, record_alert,
+    LEDGER, MIGRATIONS, Open, Rejection, Summary, Transfer, WELCOME_BONUS, Withdraw,
+    definition_with_late_consumers, model, record_alert,
 };
 use crucible_memory::{Faults, Limits, Story, Then};
 use serde_json::json;
@@ -23,7 +24,7 @@ fn the_model_is_valid() {
     let manifest = model().manifest();
     assert_eq!(manifest.class_name, "BankDomain");
     assert_eq!(manifest.views, vec!["AccountSummary"]);
-    assert_eq!(manifest.policies, vec!["LargeWithdrawals", "WelcomeBonus"]);
+    assert_eq!(manifest.policies, vec!["LargeWithdrawals", "Transfers", "WelcomeBonus"]);
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!(
         bindings,
@@ -34,6 +35,14 @@ fn the_model_is_valid() {
         ]
     );
     assert_eq!(manifest.projections, vec!["Accounts"]);
+
+    assert_eq!(bank_domain::builder().build().unwrap().manifest(), manifest);
+    // The bank with its late consumers is the same bank, plus them.
+    let late = definition_with_late_consumers().unwrap().manifest();
+    assert_eq!(late.views, vec!["AccountSummary", "AccountTotals", "OwnerActivity"]);
+    assert_eq!(late.projections, vec!["Accounts", "Movements"]);
+    let late_bindings: Vec<_> = late.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
+    assert_eq!((late.policies, late_bindings), (manifest.policies, bindings));
 }
 
 // ANCHOR: alert-story
@@ -126,6 +135,22 @@ fn withdrawing_more_than_the_balance_is_rejected() {
         .then_events::<Account>("a-1", []);
 }
 // ANCHOR_END: rejected
+
+// ANCHOR: transfer-story
+#[test]
+fn a_transfer_moves_money_to_the_other_account() {
+    bank()
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("bob.1", [opened("bob")])
+        .when::<Account, Transfer>("ann.1", Transfer { to: "bob.1".into(), amount: 30 })
+        .then_reply(Balance { balance: 70 })
+        .then_events::<Account>("ann.1", [TransferredOut { to: "bob.1".into(), amount: 30 }])
+        .then_events::<Account>("bob.1", [TransferredIn { from: "ann.1".into(), amount: 30 }])
+        .when::<Account, Transfer>("ann.1", Transfer { to: "bob.1".into(), amount: 71 })
+        .then_rejected(Rejection::InsufficientFunds { balance: 70, requested: 71 })
+        .then_events::<Account>("ann.1", []);
+}
+// ANCHOR_END: transfer-story
 
 #[test]
 fn commands_to_an_unopened_account_are_rejected() {

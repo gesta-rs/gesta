@@ -5,7 +5,8 @@ use crucible_core::{
     ObjectNameTooLong, SendMeta, StoredEvent, StreamId, View, check_command_id,
 };
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, ReadAfter, Receipt, Snapshot, Token,
+    CommandRequest, CommandResponse, DeadLetter, ReadAfter, Receipt, RunStatus, Snapshot, Token,
+    Touched,
 };
 use serde::de::DeserializeOwned;
 use worker::{Env, Method, ObjectNamespace, Stub};
@@ -13,7 +14,7 @@ use worker::{Env, Method, ObjectNamespace, Stub};
 use crate::{
     CallError, Config, ModelFn, load_model,
     models::install_panic_hook,
-    protocol::{self, Pending, RecordRequest, Storage, call},
+    protocol::{self, MAX_TOUCH_IDS, Pending, RecordRequest, Storage, TouchAnswer, call},
 };
 
 /// Reaches a model's objects from a Worker (the front, or any other Worker with the binding).
@@ -48,6 +49,10 @@ pub enum ClientError {
     Encode(String),
     #[error("cannot decode {0}")]
     Decode(String),
+    #[error("not an object id: {0}")]
+    BadId(String),
+    #[error("too many {what}: at most {limit}")]
+    TooMany { what: &'static str, limit: usize },
 }
 
 impl ClientError {
@@ -55,7 +60,10 @@ impl ClientError {
     pub fn status(&self) -> u16 {
         match self {
             ClientError::UnknownObject(_) => 404,
-            ClientError::InvalidCommandId(_) | ClientError::ObjectNameTooLong(_) => 400,
+            ClientError::InvalidCommandId(_)
+            | ClientError::ObjectNameTooLong(_)
+            | ClientError::BadId(_)
+            | ClientError::TooMany { .. } => 400,
             ClientError::Call(error) => error.status(),
             ClientError::Model(_)
             | ClientError::Binding(_)
@@ -257,6 +265,68 @@ impl Client {
         Ok(self.get::<Storage>(target, protocol::STORAGE).await?.bytes)
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Backfill
+
+    /// Start the backfill run of `target` (`view:{Name}` or `projection:{Name}`), or another
+    /// round over a complete one. Safe to repeat: a run under way is left as it is. Refused with
+    /// `409` if the run has another plan (the model changed what feeds `target`).
+    pub async fn backfill(&self, target: &str) -> Result<RunStatus, ClientError> {
+        let (run, plan) = self.run(target)?;
+        let stub = self.stub(&run, Some(ObjectKind::Run))?;
+        Ok(call(&stub, Method::Post, protocol::BEGIN, Some(&plan), self.timeout).await?)
+    }
+
+    /// Where the backfill run of `target` stands.
+    pub async fn backfill_status(&self, target: &str) -> Result<RunStatus, ClientError> {
+        let (run, _) = self.run(target)?;
+        self.get(&run, protocol::RUN).await
+    }
+
+    fn run(&self, target: &str) -> Result<(Address, crucible_core::Plan), ClientError> {
+        let unknown = || ClientError::UnknownObject(target.to_string());
+        let plan = self.model.plan(target).ok_or_else(unknown)?;
+        let run = Address::run(target).ok_or_else(unknown)?;
+        Ok((run, plan))
+    }
+
+    /// `target`'s Durable Object id (as [`Client::touch`] takes it). Computing it creates nothing.
+    pub fn id_of(&self, target: &Address) -> Result<String, ClientError> {
+        let name = self.model.object_name(target);
+        if !self.model.contains(target) || target.key.is_empty() {
+            return Err(ClientError::UnknownObject(name));
+        }
+        self.model.check_object_name(target)?;
+        let id =
+            self.namespace.id_from_name(&name).map_err(|e| ClientError::Binding(e.to_string()))?;
+        Ok(id.to_string())
+    }
+
+    /// Wake objects by their Durable Object ids (at most [`MAX_TOUCH_IDS`]): each that exists
+    /// upgrades, an aggregate lists itself in the backfill directory and starts any discovery it
+    /// needs. An id with no object behind it creates none and counts as missing.
+    pub async fn touch(&self, ids: &[String]) -> Result<Touched, ClientError> {
+        if ids.len() > MAX_TOUCH_IDS {
+            return Err(ClientError::TooMany { what: "object ids", limit: MAX_TOUCH_IDS });
+        }
+        let mut touched = Touched::default();
+        for id in ids {
+            let stub = self
+                .namespace
+                .id_from_string(id)
+                .and_then(|id| id.get_stub())
+                .map_err(|e| ClientError::BadId(format!("{id}: {e}")))?;
+            let answer: TouchAnswer =
+                call::<(), _>(&stub, Method::Post, protocol::TOUCH, None, self.timeout).await?;
+            if answer.touched {
+                touched.touched += 1;
+            } else {
+                touched.missing += 1;
+            }
+        }
+        Ok(touched)
+    }
+
     async fn get<R: DeserializeOwned>(
         &self,
         target: &Address,
@@ -270,12 +340,7 @@ impl Client {
     /// instantiates an object) and ones whose object name is too long for the object to learn it
     /// (the object would answer `400` without knowing which it is).
     fn stub(&self, target: &Address, kind: Option<ObjectKind>) -> Result<Stub, ClientError> {
-        let defined = match target.kind {
-            ObjectKind::Aggregate => self.model.aggregate(&target.name).is_some(),
-            ObjectKind::View | ObjectKind::Policy => {
-                self.model.consumer(target.kind, &target.name).is_some()
-            }
-        };
+        let defined = self.model.contains(target);
         let name = self.model.object_name(target);
         if !defined || target.key.is_empty() || kind.is_some_and(|kind| kind != target.kind) {
             return Err(ClientError::UnknownObject(name));
