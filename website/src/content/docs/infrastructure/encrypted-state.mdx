@@ -182,7 +182,8 @@ cargo run -p bank-infra -- state show --stage prod
 ```
 
 `state show` prints every row, opened, as one JSON object keyed by resource id. `state show ID` prints
-one row. Secret values the run has seen are replaced by `[redacted]`.
+one row. A [generated secret](/infrastructure/secrets/#generated-secrets)'s value is shown as
+`(secret)`, and other secret values the run has seen are replaced by `[redacted]`.
 
 ## Crash safety
 

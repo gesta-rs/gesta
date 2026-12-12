@@ -31,7 +31,7 @@ commands:
   plan           show what a deploy would change
   deploy         apply the program's resources (asks first unless --yes)
   destroy        delete everything this stage deployed (asks first unless --yes)
-  outputs        print the stack's outputs from the current state
+  outputs        print the stack's outputs from the current state (--reveal: secret ones too)
   unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
   unlock         remove the stage's lock after a run that died
 
@@ -200,6 +200,8 @@ struct Args {
     stage: Option<String>,
     yes: bool,
     color: ColorChoice,
+    /// `outputs --reveal`: print secret outputs' values.
+    reveal: bool,
 }
 
 enum StateCommand {
@@ -220,7 +222,7 @@ const COMMANDS: [&str; 7] =
     ["plan", "deploy", "destroy", "outputs", "unprotect", "unlock", "state"];
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let (mut stage, mut yes, mut color) = (None, false, ColorChoice::Auto);
+    let (mut stage, mut yes, mut color, mut reveal) = (None, false, ColorChoice::Auto, false);
     let (mut write, mut add, mut remove, mut rotate) = (None, false, None, false);
     let mut positional = Vec::new();
     let mut iter = args.iter();
@@ -243,6 +245,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 remove = Some(iter.next().ok_or("--remove needs the id of a key")?.clone())
             }
             "--rotate-data-key" => rotate = true,
+            "--reveal" => reveal = true,
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             other => positional.push(other.to_owned()),
         }
@@ -287,25 +290,38 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if add || rotate || remove.is_some() {
         return Err("--add, --remove and --rotate-data-key are options of state rekey".into());
     }
-    Ok(Args { command, target, state, stage, yes, color })
+    if reveal && command != "outputs" {
+        return Err("--reveal is an option of outputs".into());
+    }
+    Ok(Args { command, target, state, stage, yes, color, reveal })
 }
 
 fn print_report(out: &mut dyn Write, report: &Report, styles: Styles) {
     let _ = write!(out, "{}", report.render(styles));
-    print_outputs(out, &report.outputs, styles);
+    print_outputs(out, &report.outputs, styles, false);
 }
 
+/// Print `outputs`, secret ones as `(secret)` unless `reveal`.
 fn print_outputs(
     out: &mut dyn Write,
     outputs: &std::collections::BTreeMap<String, serde_json::Value>,
     styles: Styles,
+    reveal: bool,
 ) {
     if outputs.is_empty() {
         return;
     }
     let _ = writeln!(out, "{}", styles.paint(Role::Heading, "Outputs:"));
     for (name, value) in outputs {
-        let _ = writeln!(out, "  {name} = {value}");
+        let shown = match secret::secret_in(value) {
+            None => value.to_string(),
+            Some(secret) if reveal => match secret.reveal() {
+                Ok(value) => serde_json::Value::String(value).to_string(),
+                Err(_) => "(secret, not known to this run)".to_owned(),
+            },
+            Some(_) => "(secret)".to_owned(),
+        };
+        let _ = writeln!(out, "  {name} = {shown}");
     }
 }
 
@@ -565,7 +581,7 @@ impl<S: StateStore> Cli<'_, S> {
             "plan" | "deploy" => session.plan(&stack)?,
             "destroy" => session.plan_destroy()?,
             "outputs" => {
-                print_outputs(out, &session.outputs(&stack)?, styles);
+                print_outputs(out, &session.outputs(&stack)?, styles, args.reveal);
                 return Ok(0);
             }
             other => {
@@ -635,7 +651,8 @@ impl<S: StateStore> Cli<'_, S> {
                 Ok(0)
             }
             StateCommand::Show(id) => {
-                let rows = session.rows()?;
+                let mut rows = session.rows()?;
+                rows.iter_mut().for_each(crate::generated::redact_row);
                 let shown = match id {
                     None => serde_json::Value::Object(
                         rows.iter()

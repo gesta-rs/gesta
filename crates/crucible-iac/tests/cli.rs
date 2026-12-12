@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::secrets::{Command, DotEnv, Env, SecretSource};
-use crucible_iac::{Cli, Stack, StageId, StateStore};
+use crucible_iac::{Cli, GeneratedSecret, Stack, StageId, StateStore};
 use support::*;
 
 fn program(stack: &mut Stack) {
@@ -506,6 +506,48 @@ fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
     let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
     assert_eq!(code, 0, "{out}");
     assert!(out.starts_with("Plan for app/test"), "{out}");
+}
+
+fn with_secret_output(stack: &mut Stack) {
+    let key = stack.generated_secret("key", GeneratedSecret::default());
+    stack.output_secret("access_key", &key);
+}
+
+#[test]
+fn a_secret_output_is_shown_only_with_reveal_and_state_show_hides_it() {
+    let world = World::default();
+    let key = new_key();
+    let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
+    let run = |args: &str| run_cli(&world, &with_secret_output, args, with_env(&env));
+
+    // Before a deploy, the generated secret has no value to show.
+    let (code, out) = run("outputs --reveal --stage test");
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("access_key"), "{out}");
+
+    let (code, out) = run("deploy --stage test -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.ends_with("Outputs:\n  access_key = (secret)\n"), "{out}");
+    let engine = world.engine().with_state_key(StateKey::new(Key::parse(&key).unwrap()));
+    let row = engine.read(&stage()).unwrap().into_iter().find(|r| r.fqn == "key").unwrap();
+    let value = row.props["value"].as_str().unwrap().to_owned();
+    assert!(!out.contains(&value), "{out}");
+
+    let (code, out) = run("outputs --stage test");
+    assert_eq!((code, out.as_str()), (0, "Outputs:\n  access_key = (secret)\n"));
+    let (code, out) = run("outputs --reveal --stage test");
+    assert_eq!((code, out), (0, format!("Outputs:\n  access_key = \"{value}\"\n")));
+
+    for args in ["state show --stage test", "state show key --stage test"] {
+        let (code, out) = run(args);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(&value), "{out}");
+        assert!(out.contains("\"value\": \"(secret)\""), "{out}");
+    }
+
+    let (code, out) = run("plan --reveal --stage test");
+    assert_eq!(code, 2, "{out}");
+    assert!(out.starts_with("--reveal is an option of outputs"), "{out}");
 }
 
 #[test]

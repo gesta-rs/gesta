@@ -133,7 +133,7 @@ Unlocked bank/dev.
 
 `unlock` does not ask. On a stage that was not locked it prints `bank/dev was not locked.`
 
-## Secrets are never stored
+## Secrets in state
 
 A secret is passed to a resource as a `Secret`:
 
@@ -145,6 +145,9 @@ environment, and fails if the variable is unset or empty. `stack.secret("KEY")` 
 run's [secret sources](/infrastructure/secrets/). The value is kept in the running process
 only. Props, plans and state hold the secret's name and a SHA-256 hash of its value, so changing the
 value shows as an update and an unchanged value as no change.
+
+A [generated secret](/infrastructure/secrets/#generated-secrets) is the one value state keeps: its
+row holds it, which is why it needs sealed state.
 
 The hash is not salted. Use long random values for secrets, never short or guessable ones.
 

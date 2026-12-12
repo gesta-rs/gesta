@@ -15,9 +15,9 @@ use crucible_core::bindings::{Binding, D1, Queue as QueueOf, R2};
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::secrets::{Command, DotEnv, SecretSource};
 use crucible_iac::{
-    Cli, Cx, Diff, Engine, Input, LocalFileStore, Lock, MemoryStore, Prior, Provider,
-    ProviderError, Providers, Resource, ResourceState, Secret, Stack, StageId, StateStore, Status,
-    StoreError,
+    Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Prior,
+    Provider, ProviderError, Providers, Resource, ResourceState, Secret, Stack, StageId,
+    StateStore, Status, StoreError,
 };
 use crucible_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
@@ -970,6 +970,42 @@ async fn a_secret_comes_from_the_first_source_that_holds_it() {
     assert_eq!(code, 1);
     assert!(out.ends_with("  - no secret source holds API_KEY (tried: env)\n"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ANCHOR: generated-secret
+fn with_generated_key(stack: &mut Stack) {
+    let key = stack.generated_secret("api-key", GeneratedSecret::bytes(32));
+    stack.output_secret("api_key", &key);
+    let api = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01");
+    stack.add("api", api.secret("API_KEY", key));
+}
+// ANCHOR_END: generated-secret
+
+#[tokio::test]
+async fn a_generated_secret_is_planned_without_its_value_and_needs_sealed_state() {
+    async fn plan(engine: &Engine<MemoryStore>, key: Option<String>) -> (u8, String) {
+        let cli = Cli::new("shop", engine, &with_generated_key);
+        let env = move |name: &str| key.clone().filter(|_| name == "CRUCIBLE_STATE_KEY");
+        let mut out = Vec::new();
+        let args = ["plan", "--stage", "dev"].map(str::to_owned);
+        let code = cli.run(&args, env, &mut std::io::empty(), &mut out).await;
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    let sealed = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    let (code, out) = plan(&sealed, Some(Key::generate().unwrap().encode())).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("+ create                     api-key  Crucible.GeneratedSecret"),
+        "{out}"
+    );
+    assert!(out.contains("+ create                     api      Cloudflare.WorkerScript"), "{out}");
+
+    let plain = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    let (code, out) = plan(&plain, None).await;
+    assert_eq!(code, 1);
+    assert!(out.contains("generated secret \"api-key\" needs sealed state"), "{out}");
+    assert!(out.contains("secret output \"api_key\" needs sealed state"), "{out}");
 }
 
 // ---- protecting resources ------------------------------------------------------------------

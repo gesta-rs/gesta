@@ -48,6 +48,7 @@
 mod apply;
 mod cli;
 mod engine;
+mod generated;
 mod input;
 mod names;
 mod plan;
@@ -62,12 +63,15 @@ pub mod style;
 pub use apply::{Report, StepReport, StepResult};
 pub use cli::{Cli, PromptFn, Runner, STATE_DIR, run};
 pub use engine::{DEFAULT_CONCURRENCY, Engine, Error, Session};
+pub use generated::{
+    GeneratedSecret, GeneratedSecretAttrs, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES,
+};
 pub use input::{Input, REF_KEY, Reference, Unresolved};
 pub use names::{InvalidName, MAX_NAME_LEN, StageId};
 pub use plan::{Action, Plan, Step, Summary};
 pub use resource::{Cx, Diff, Prior, Provider, ProviderError, Providers, Resource};
 pub use seal::Sealing;
-pub use secret::{Secret, SecretError};
+pub use secret::{SECRET_KEY, Secret, SecretError};
 pub use stack::{Declared, Handle, Stack};
 pub use state::{
     Applied, Generation, LocalFileStore, Lock, MemoryStore, ResourceState, STATE_FORMAT,

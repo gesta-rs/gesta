@@ -204,6 +204,7 @@ with `.name(..)` or `::named(..)` is used as given.
 | Argon2id cost of a new passphrase | 64 MiB, 3 passes, 1 lane, 16-byte salt | fixed | — |
 | Argon2id cost read from a keyring | at most 1 GiB, 16 passes, 16 lanes | fixed | the keyring is refused |
 | row and wrapping nonces | 24 random bytes each (XChaCha20-Poly1305) | fixed | — |
+| generated secret | 16 to 1024 random bytes, 32 by default | `GeneratedSecret::bytes(n)` ([`MIN_GENERATED_BYTES`](/api/crucible_iac/constant.MIN_GENERATED_BYTES.html), [`MAX_GENERATED_BYTES`](/api/crucible_iac/constant.MAX_GENERATED_BYTES.html)) | the plan is refused |
 
 A passphrase keeps the cost and salt of its first wrapping, so its id stays the same when it wraps a
 new data key.

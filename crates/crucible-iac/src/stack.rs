@@ -7,11 +7,13 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde_json::Value as Json;
 
+use crate::generated::{GeneratedSecret, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES, generate};
 use crate::input::{Input, Reference, references};
 use crate::names::{StageId, check_id};
 use crate::resource::Resource;
-use crate::secret::{Secret, SecretError};
+use crate::secret::{SECRET_KEY, Secret, SecretError};
 use crate::secrets::Secrets;
+use crate::state::ResourceState;
 
 /// A resource as declared: its props as JSON, references included (as [`Input::Ref`] sentinels).
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +42,12 @@ pub struct Stack {
     outputs: BTreeMap<String, Json>,
     errors: Vec<String>,
     secrets: Rc<Secrets>,
+    /// Whether the stage's state is sealed, so secrets may be kept in it.
+    sealed: bool,
+    /// The generated secrets in state, by fqn: a later run declaring the same one gets its value.
+    stored: BTreeMap<String, GeneratedSecret>,
+    /// The generated secrets declared, by the SHA-256 of their value.
+    generated: BTreeMap<String, String>,
 }
 
 impl Stack {
@@ -52,7 +60,23 @@ impl Stack {
             outputs: BTreeMap::new(),
             errors: Vec::new(),
             secrets: Rc::new(Secrets::env()),
+            sealed: false,
+            stored: BTreeMap::new(),
+            generated: BTreeMap::new(),
         }
+    }
+
+    /// The stack for a stage whose state is sealed or not, and holds `rows`.
+    pub(crate) fn from_state(stage: StageId, sealed: bool, rows: &[ResourceState]) -> Self {
+        crate::generated::remember_values(rows);
+        let stored = rows
+            .iter()
+            .filter(|row| row.resource_type == GeneratedSecret::TYPE)
+            .filter_map(|row| {
+                Some((row.fqn.clone(), serde_json::from_value(row.props.clone()).ok()?))
+            })
+            .collect();
+        Self { sealed, stored, ..Self::new(stage) }
     }
 
     /// The stack with its secrets looked up in `secrets` (the run's sources) instead.
@@ -106,13 +130,20 @@ impl Stack {
                 return handle;
             }
         };
-        let upstream = match self.upstream_of(id, &props) {
+        let mut upstream = match self.upstream_of(id, &props) {
             Ok(upstream) => upstream,
             Err(e) => {
                 self.errors.push(e);
                 return handle;
             }
         };
+        // A generated secret in the props: apply it first, so its value is kept before use.
+        for fqn in self.generated_in(&props) {
+            if !upstream.contains(&fqn) {
+                upstream.push(fqn);
+            }
+        }
+        upstream.sort();
         self.resources.push(Declared {
             fqn: id.to_owned(),
             resource_type: R::TYPE,
@@ -136,6 +167,84 @@ impl Stack {
         }
     }
 
+    /// Whether the stage's state is sealed, which [`Stack::generated_secret`] and
+    /// [`Stack::output_secret`] need. Only a stack from
+    /// [`Session::stack`](crate::Session::stack) can be.
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Declare a secret of random bytes under `id`, made on the first deploy and kept in the
+    /// stage's sealed state. Every later run returns the same [`Secret`], until its size or
+    /// [rotation](GeneratedSecret::rotation) changes: then a new value replaces it, and the
+    /// resources using it are updated.
+    ///
+    /// Resources whose props hold the secret depend on it, so its value is in state before any
+    /// provider is given it. Plans, reports and `state show` never print it; to read it, publish
+    /// it with [`Stack::output_secret`]. A stage whose state is not sealed refuses it: a value kept
+    /// in state must be sealed there.
+    pub fn generated_secret(&mut self, id: &str, secret: GeneratedSecret) -> Secret {
+        if !self.sealed {
+            self.errors.push(format!(
+                "generated secret {id:?} needs sealed state: its value is kept in the state of \
+                 {}, so seal it first (see state seal)",
+                self.stage
+            ));
+        }
+        let bytes = secret.size();
+        if !(MIN_GENERATED_BYTES..=MAX_GENERATED_BYTES).contains(&bytes) {
+            self.errors.push(format!(
+                "generated secret {id:?} has {bytes} bytes; it needs {MIN_GENERATED_BYTES} to \
+                 {MAX_GENERATED_BYTES}"
+            ));
+            return Secret::new(id, String::new());
+        }
+        let stored = self.stored.get(id).filter(|stored| stored.same_kind(&secret));
+        let value = match stored {
+            Some(stored) => stored.value().to_owned(),
+            None => generate(bytes).unwrap_or_else(|e| {
+                self.errors.push(format!("cannot generate secret {id:?}: {e}"));
+                String::new()
+            }),
+        };
+        let handle = Secret::new(id, value.clone());
+        self.add(id, secret.with_value(value));
+        self.generated.insert(handle.sha256().to_owned(), id.to_owned());
+        handle
+    }
+
+    /// Publish `secret` after deploying. Reports and the `outputs` command show it as
+    /// `(secret)`; `outputs --reveal` prints its value. A generated secret is published once it
+    /// is deployed. Its JSON is `{"$crucible:secret": {"name", "sha256"}}` ([`SECRET_KEY`]),
+    /// without the value; [`Secret::reveal`] gets that in the process that ran the program.
+    /// Refused on a stage whose state is not sealed, like [`Stack::generated_secret`].
+    pub fn output_secret(&mut self, name: &str, secret: &Secret) {
+        if !self.sealed {
+            self.errors.push(format!(
+                "secret output {name:?} needs sealed state: outputs will be kept in the state of \
+                 {}, so seal it first (see state seal)",
+                self.stage
+            ));
+            return;
+        }
+        // A generated secret's output resolves from its row, so it exists once that does.
+        let value = match self.generated.get(secret.sha256()) {
+            Some(fqn) => serde_json::to_value(Input::<Secret>::Ref(Reference {
+                fqn: fqn.clone(),
+                path: vec!["secret".to_owned()],
+            })),
+            None => serde_json::to_value(secret),
+        };
+        match value {
+            Ok(value) => {
+                let mut output = serde_json::Map::new();
+                output.insert(SECRET_KEY.to_owned(), value);
+                self.outputs.insert(name.to_owned(), Json::Object(output));
+            }
+            Err(e) => self.errors.push(format!("cannot encode output {name:?}: {e}")),
+        }
+    }
+
     /// Publish a value after deploying, e.g. a URL. It may contain [`Handle::output`] references.
     pub fn output(&mut self, name: &str, value: impl Serialize) {
         match serde_json::to_value(value) {
@@ -147,6 +256,27 @@ impl Stack {
             },
             Err(e) => self.errors.push(format!("cannot encode output {name:?}: {e}")),
         }
+    }
+
+    /// The generated secrets declared here whose [`Secret`] appears in `json`.
+    fn generated_in(&self, json: &Json) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut stack = vec![json];
+        while let Some(json) = stack.pop() {
+            match json {
+                Json::Object(map) => {
+                    let sha256 = map.get("sha256").and_then(Json::as_str);
+                    let fqn = sha256.and_then(|sha256| self.generated.get(sha256));
+                    match fqn.filter(|_| map.len() == 2 && map.contains_key("name")) {
+                        Some(fqn) => found.push(fqn.clone()),
+                        None => stack.extend(map.values()),
+                    }
+                }
+                Json::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+        found
     }
 
     fn upstream_of(&self, who: &str, json: &Json) -> Result<Vec<String>, String> {

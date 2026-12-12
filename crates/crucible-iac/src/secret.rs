@@ -59,6 +59,16 @@ fn digest(value: &str) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The key of a secret output's JSON, `{"$crucible:secret": {"name", "sha256"}}`
+/// ([`Stack::output_secret`](crate::Stack::output_secret)): the secret, without its value.
+pub const SECRET_KEY: &str = "$crucible:secret";
+
+/// The secret an output holds, if it is a secret output.
+pub(crate) fn secret_in(output: &serde_json::Value) -> Option<Secret> {
+    let map = output.as_object().filter(|map| map.len() == 1)?;
+    serde_json::from_value(map.get(SECRET_KEY)?.clone()).ok()
+}
+
 /// Note `value` as secret, so [`redact`] hides it. Returns its digest.
 pub(crate) fn remember(value: &str) -> String {
     let sha256 = digest(value);
@@ -97,6 +107,10 @@ impl Secret {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
     }
 
     /// The value, for a provider to send where it belongs. Never log it.

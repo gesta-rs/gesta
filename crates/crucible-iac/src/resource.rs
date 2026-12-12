@@ -235,10 +235,19 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 /// The providers a run can use, keyed by [`Resource::TYPE`]. Destroy and orphan deletes find
 /// providers from the type stored in state, so a provider must stay registered for as long as
 /// any resource of its type may exist.
-#[derive(Default)]
+///
+/// The engine's own resource types are registered from the start:
+/// [`GeneratedSecret`](crate::GeneratedSecret).
 pub struct Providers {
     by_type: BTreeMap<&'static str, Box<dyn Erased>>,
     duplicates: Vec<&'static str>,
+}
+
+impl Default for Providers {
+    fn default() -> Self {
+        let none = Self { by_type: BTreeMap::new(), duplicates: Vec::new() };
+        none.with::<crate::GeneratedSecret>(crate::generated::Generator)
+    }
 }
 
 impl Providers {

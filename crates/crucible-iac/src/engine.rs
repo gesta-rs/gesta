@@ -162,9 +162,18 @@ impl<S: StateStore> Session<'_, S> {
         &self.stage
     }
 
-    /// An empty stack for this session's stage, for the program to fill in.
+    /// An empty stack for this session's stage, for the program to fill in. It knows whether the
+    /// stage is sealed, and the values of the generated secrets in its state
+    /// ([`Stack::generated_secret`]).
     pub fn stack(&self) -> Stack {
-        Stack::new(self.stage.clone())
+        match self.rows() {
+            Ok(rows) => Stack::from_state(self.stage.clone(), self.keyring.is_some(), &rows),
+            Err(e) => {
+                let mut stack = Stack::new(self.stage.clone());
+                stack.error(format!("cannot read the state of {}: {e}", self.stage));
+                stack
+            }
+        }
     }
 
     /// What opening the stage did about sealing.
