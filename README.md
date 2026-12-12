@@ -8,7 +8,7 @@ Infrastructure-as-Code engine deploys it all. Inspired by [Alchemy](https://alch
 > object protocol, in-memory runtime, stories, conformance suite), M2 (the Durable Object runtime, run locally under
 > `wrangler dev`), M3 (the IaC engine, proven against a fake cloud), M4 (Cloudflare providers; the bank deployed
 > and tested on a real account) and M5 (macros, D1 projections and migrations, queues, consistency tokens, receipt
-> retention, `dev` from the stack) are complete. M6 is a backlog. The roadmap is in [`docs/PLAN.md`](docs/PLAN.md).
+> retention, `dev` from the stack) are complete. M6–M14 are planned. The roadmap is in [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Layout
 

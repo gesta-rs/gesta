@@ -131,7 +131,7 @@ Fingerprint = sha256 of an explicitly key-sorted canonical JSON (don't rely on `
 - **Panics (S0.2):** a panic is a wasm trap that kills wasm-bindgen-futures' queue, so the request never responds
   (>150 s in prod); the shim re-initialises the instance on the next call. So: the Worker front races every DO call
   against a timeout (→ 503); crucible crates deny `unwrap`/`expect`/`panic`/indexing via clippy; a logging panic
-  hook; documented "decide/evolve must not panic"; `worker-build --panic-unwind` (nightly) evaluated in M6.
+  hook; documented "decide/evolve must not panic"; `worker-build --panic-unwind` (nightly), adopted in M2.
 - **Delivery:** alarm drains ≤6 lanes (one per target) × ≤128 rows in order via `stub.fetch(POST /deliver)` (or
   `queue.send_batch` for Queue targets); delete-after-2xx; backoff via `next_at`; dead-letter after N attempts;
   never drain inline (call-depth limits); never throw from `alarm()`.
@@ -441,16 +441,541 @@ Decisions and deviations:
 - `dev` renders one Worker per run (`--worker` picks among several). Local resource names are
   `{stack}-{stage}-{fqn}`; local state lives in `.crucible/dev/{stage}/state`. `Stack::for_dev` / `is_dev()` lets a
   program drop deploy-only requirements (the bank's access key) and use fast retries.
-- `Manifest.projections` was added (`serde(default)`). The async `Domain` client trait is deferred again, to M6.
+- `Manifest.projections` was added (`serde(default)`). The async `Domain` client trait is deferred again (now M10).
 - Known limits:
-  - A projection added after history exists sees only new events (backfill is M6, as for views and policies).
+  - A projection added after history exists sees only new events (backfill is M8, as for views; policies never
+    backfill).
   - A migration dropped from the list stays applied; nothing is reverted.
   - Queue consumers must dedupe by `id` themselves.
   - Projection batches are capped by the lane's 128 rows, not by D1's statement or size limits.
 
-**M6 (backlog):** upcaster registry, durable timers/scheduled commands via `crucible_jobs`, sagas/process managers,
-backfill for consumers added after history exists, multi-aggregate Decisions (2PC), WebSocket live views
-(hibernation), crypto-shredding, drift/adopt, remote state store on a DO, interleaving explorer for stories.
+## Roadmap after M5 (planned 2026-12-11)
+Scope: the old M6 backlog plus five additions. The backlog was:
+- upcasters
+- durable timers
+- sagas
+- backfill
+- multi-aggregate decisions (2PC)
+- WebSocket live views
+- crypto-shredding
+- drift/adopt
+- remote state on a DO
+- an interleaving explorer
+
+The five additions are large event journals, encrypted state, stack references, colored CLI output and external
+secret sources.
+
+Choices made with the user:
+- "Encrypted state" means the **IaC state**. Cloudflare already encrypts Durable Object storage at rest, and
+  crypto-shredding covers application-level encryption of domain data.
+- Old history leaves an object as an **R2 archive that is read back**, so a rebuilt consumer sees full detail.
+  Alchemy's compaction rollups are deferred.
+- The first secret sources are **env, dotenv, a command runner, Infisical and Cloudflare Secrets Store**.
+- Runtime and IaC milestones **interleave**. Large journals come first, because backfill replays history.
+- **Ordering across sources** (decided 2026-12-11, after reading why Alchemy sorts its backfill). There are three
+  guarantees, each built on the one before:
+  - per-source order (today);
+  - causal order: a cause is applied before its effect. Hybrid logical clocks arrive in M6, the ordered backfill
+    merge in M8, and causal holds for live views in M10;
+  - atomic visibility: a view never shows part of a multi-aggregate decision (M13).
+
+  Live delivery still promises no order between unrelated sources. Alchemy promises per-source order live, and
+  only approximately causal order (by wall clock) when rebuilding.
+
+| Milestone | Track | Needs |
+|---|---|---|
+| M6 History at scale: guards, watermarks, upcasters, bounded refold, R2 archive, HLC stamps | runtime | — |
+| M7 Colors, secret sources, encrypted state | IaC | — |
+| M8 Interleaving explorer, directory, catch-up, backfill with an ordered merge | runtime | M6 (history reader, upcasters, HLC) |
+| M9 Remote state on a Durable Object, stack references | IaC | M7 (encryption, secret sources) |
+| M10 Durable timers, sagas, causal holds, the async `Domain` client | runtime | M6 (HLC), M8 (explorer) |
+| M11 Drift, adopt, nuke, protect/retain, class renames | IaC | M9 |
+| M12 Crypto-shredding | runtime | M6 (archive rewrite), M7 (Secrets Store binding for the root key) |
+| M13 Multi-aggregate decisions (2PC) with atomic visibility | runtime | M8 (explorer, merge), M10 (marks, holds) |
+| M14 Live views over hibernatable WebSockets | runtime | — |
+
+Crypto-shredding comes before 2PC and live views: the more plaintext history and archives exist, the harder
+encryption is to retrofit. Every milestone ends as the earlier ones did:
+- offline tests (memory runtime, fakes, crash and fault suites, mutation checks);
+- the bank under `wrangler dev`;
+- the real account wherever Cloudflare is involved;
+- a "done" section here.
+
+**Platform facts behind the roadmap** (checked 2026-12-11; sources in the M6–M14 notes):
+- **SQLite-backed Durable Objects:**
+  - Storage: 10 GB per object on Paid (10⁹-byte GB), 1 GB on Free.
+  - Size limits: 8 MB per row, string or BLOB (the docs and workerd agree). The 2 MB figure in older copies is
+    D1's limit.
+  - SQL limits: 100 KB per statement, 100 bound parameters.
+  - A full object fails writes with `SQLITE_FULL`; reads and `DELETE` still work.
+  - `sql.databaseSize` is `(page_count − freelist_count) × page_size`, so deleting rows shrinks it as pages empty.
+    There is no `VACUUM`.
+  - In workers-rs: `SqlStorage::database_size()`.
+- **Alarms:** 30 s of CPU per invocation by default, raised with `limits.cpu_ms` up to 5 min. 15 min of wall clock.
+  One alarm per object, never concurrent. workers-rs's `alarm()` cannot see `retryCount`.
+- **Listing objects:** the REST endpoint `GET …/durable_objects/namespaces/{id}/objects` returns
+  `{id, hasStoredData}`, paginated (`limit` ≤ 10,000 plus a cursor). Ids cannot be turned back into names, but each
+  object records its own name in `crucible_meta`.
+- **R2 from workers-rs:**
+  - `Bucket` supports get (with ranges), put (with a sha256 checksum and `only_if` on ETags), list, delete and
+    multipart.
+  - Limits: a single PUT up to ~5 GiB; one write per second per key.
+  - Strongly consistent.
+- **Hibernatable WebSockets:** `#[durable_object]` binds `websocket_message/close/error`, but the trait's defaults are
+  `unimplemented!()`, and `State`'s socket methods `unwrap()` JS errors. Per object: 32,768 sockets, 10 tags, 16 KB
+  attachments.
+- **Secrets Store** (open beta):
+  - One store per account.
+  - Values cannot be read back through the API.
+  - Worker binding: `{type: "secrets_store_secret", name, store_id, secret_name}`, read with an async
+    `env.secret_store(name)?.get()`.
+- **Durable Object classes** can be renamed and transferred through the declarative `exports` map (since
+  2026-06-30). The entry states are:
+  - `renamed` + `renamed_to`;
+  - `transferred` + `transferred_to`;
+  - `expecting-transfer` + `transfer_from`;
+  - `deleted`.
+
+  `exports` and tag-based `migrations` cannot be mixed.
+- **Colour conventions:**
+  - A non-empty `NO_COLOR` turns colour off.
+  - `CLICOLOR_FORCE` and `FORCE_COLOR` (non-empty) force it on.
+  - Otherwise colour follows the TTY.
+
+**M6: History at scale (large journals)** — planned.
+
+*Why.* An object fails long before 10 GB:
+- A `STATE_REV` bump refolds the whole log in one query and one transaction (`Object::load_aggregate`).
+- A view's `REV` bump reads its whole inbox.
+
+Both are bounded by the isolate's memory and the 30 s CPU limit. Hot view keys, whose inbox takes rows from every
+source, fill fastest.
+
+Scope:
+- **Commit guards.** Caps on each event payload, the state snapshot and outbox bodies:
+  - defaults below the 8 MB row limit with a margin, and configurable;
+  - D1 projection statements are kept under D1's 2 MB and 100 KB limits.
+
+  A commit over a cap fails cleanly (`HostError::TooLarge` → 413, nothing written) instead of failing in the
+  platform mid-transaction.
+- **Storage watermarks.** After each write, compare `databaseSize` with a budget (default 9 × 10⁹ bytes,
+  `CRUCIBLE_STORAGE_BUDGET`; memory uses `page_count − freelist_count`).
+  - Above the soft mark: log, and schedule archiving.
+  - Above the hard mark: refuse commands and deliveries with 507 + `Retry-After`. Senders retry a 507 without
+    counting it toward `max_attempts`. Reads and archiving carry on.
+  - `SQLITE_FULL` is never reached inside a commit.
+- **Upcasters.**
+  - A registry per event kind: `rev n → n+1` functions over JSON (builder, plus `#[event(rev = 3, upcast = …)]`
+    sugar).
+  - The model refuses to build if a revision has no path to the current one.
+  - Applied in one place, the decoding of a `StoredEvent`, so refold, consumers, history reads and archives all see
+    the current shape.
+  - Storage is never rewritten.
+  - Stories gain `given_stored(kind, rev, json)`.
+- **Bounded refold.** A `refold` job folds pages (bounded by rows and bytes) into a staging row holding
+  `through_seq`.
+  - Until it finishes, commands answer 503 + `Retry-After`: the new code cannot read the old state.
+  - Histories small enough and entirely local still refold inline, as today.
+  - Views refold their inbox the same way.
+- **R2 archive** (opt-in per model: `ModelBuilder::archive(Binding<R2>)`).
+  - What is sealed: aggregates seal their oldest events into segments, and views seal their inbox. A local tail stays
+    behind (configurable).
+  - Segment format: JSON Lines of rows exactly as stored (stored `rev`, payload text). Compressed with pure-Rust gzip
+    (`miniz_oxide`), if the wasm growth is acceptable. Byte-for-byte deterministic. Keyed by
+    `{model}/{object-hash}/{first:020}-{last:020}`.
+  - Each step is bounded and idempotent:
+    1. PUT with a sha256 checksum;
+    2. one transaction records the segment in `crucible_segments` (first, last, key, sha256, bytes, count) and
+       deletes the rows.
+
+    A crash anywhere converges: the retry rewrites identical bytes.
+  - Object schema v3 adds `crucible_segments` and the staging row.
+- **History reader.** A resumable cursor over segments, then the local tail, with upcasting and checksum
+  verification.
+  - It sits behind an async `Archive` trait:
+    - memory: a map with fault injection (lost put acks, failed or corrupt gets);
+    - Cloudflare: the R2 binding.
+  - Used by refold, the admin `events` read and M8's backfill.
+  - A missing or corrupt segment is a loud, retried error, never skipped.
+  - Nothing async enters the sync commit section: commands touch only the snapshot and the tail.
+- **Hybrid logical clocks (HLC).** Every event gets a causal stamp, alongside `at`, which stays business time.
+  - Encoding: a `u64` of 48 bits of milliseconds and a 16-bit counter.
+  - Every object keeps its own clock in `crucible_meta`.
+  - A commit stamps its events from `max(now, own + 1, incoming + 1)`, consecutively. `incoming` is the largest stamp
+    the command carries.
+  - Stamps travel with what is sent:
+    - deliveries carry their event's stamp;
+    - commands that policies, sagas and timers send carry the stamp of the event that triggered them;
+    - receipts and consistency tokens carry one, so a client that passes its token gets a later stamp.
+  - Consumers advance their clocks on every delivery.
+  - The guarantee: a cause always has a smaller stamp than its effect, across objects and machines, regardless of
+    clock skew.
+  - Drift: a client's token stamped more than `max_drift` (default 60 s) ahead of the local clock is refused, so a
+    forged token cannot drag clocks into the future. Internal messages over the bound are logged.
+  - Exposed as `Envelope::hlc`.
+  - Schema v3 adds the column. Events stored earlier get `at` shifted left 16 bits (counter 0).
+  - **It lands now, ahead of its readers (M8, M10, M13): only events stored after it get a causal stamp, so history
+    written in the meantime could only be ordered by wall clock.**
+- **IaC:**
+  - `R2Bucket` provider (create, delete), `Binding<R2>`, and `.r2(BINDING, &bucket)`;
+  - `dev` renders `r2_buckets`;
+  - `Stack::protect(&handle)` refuses to destroy a resource. The archive bucket holds history, so the bank protects
+    it.
+  - Deleting a non-empty bucket needs an explicit `force_destroy` prop (test stages set it).
+
+  This pulls protect forward from the deferred list; retain follows in M11.
+
+Verification:
+- **Memory:**
+  - A 200k-event stream under tiny budgets: archive, then refold after a `STATE_REV` bump, through archives.
+  - A view's inbox is archived, then refolded after a `REV` bump.
+  - Upcasters run over archived old revisions.
+  - Crashing at every step of archiving and refolding converges, and history reads return exactly what was
+    committed.
+  - Mutation checks are caught:
+    - deleting rows before the PUT is confirmed;
+    - skipping the checksum;
+    - a refold that skips a segment.
+  - Across chains (policy, then command, then commit, then the next policy), with clocks skewed per object in either
+    direction, every effect's stamp is larger than its cause's.
+  - Mutation: dropping `incoming` from the stamp is caught.
+- **`wrangler dev`:** ~1M events (~1 GB) are written into one aggregate and one hot view key, under a small budget.
+  - `databaseSize` stays under the budget.
+  - Refold completes in bounded alarm turns.
+  - Bank e2e stays green.
+- **Real account:**
+  - A smaller run archives to R2 and refolds.
+  - `destroy` refuses the protected bucket.
+  - Cleanup leaves nothing.
+
+**M7: Colors, secret sources, encrypted state** — planned.
+- **Colour.** One styling module in `crucible-iac`, used for plan symbols, statuses, warnings and errors. Precedence:
+  1. `--color auto|always|never`;
+  2. `NO_COLOR` (non-empty means never);
+  3. `CLICOLOR_FORCE` or `FORCE_COLOR` (non-empty and not `0` means always);
+  4. auto: the stream is a TTY and `TERM` is not `dumb`.
+
+  stdout and stderr are decided separately. The decision is passed on to child processes (worker-build,
+  wrangler). Plain output stays byte-identical to today's, so golden tests are unchanged.
+- **Secret sources.**
+  - `trait SecretSource { async fn load(&self, keys) …; fn describe() }`.
+  - An ordered list on the stack: the first source that has a key wins, and env is first unless disabled.
+  - `stack.secret("BANK_ACCESS_KEY")?` resolves through that list.
+  - State keeps `{name, sha256}`, as now.
+  - Sources:
+    - **Env**.
+    - **DotEnv**: quotes, escapes, `export`, comments.
+    - **Command**: runs e.g. `op read op://…`, `vault kv get -field=…`, `aws secretsmanager …` or `doppler secrets
+      get …`. stdout is trimmed. Values are never logged, and stderr is redacted. Has a timeout.
+    - **Infisical** (a native REST client, new crate `crucible-infisical`):
+      - auth: `INFISICAL_TOKEN`, or universal-auth client id/secret exchanged for an access token that is refreshed
+        on a 401;
+      - `INFISICAL_API_URL` for self-hosted instances;
+      - selection: project, environment (mapped from the stage), path;
+      - secret references expanded by the server;
+      - one fetch per environment per run;
+      - tested against a fake server, plus an opt-in live test;
+      - API version to be verified when implemented; OIDC for CI is deferred.
+- **Cloudflare Secrets Store.**
+  - `SecretsStore`: adopts the account's single store, or creates one.
+  - `StoreSecret{store, name, value: Secret, scopes}`: values are written but cannot be read back, so changes are
+    detected by the sha256 in props.
+  - A `secrets_store_secret` binding (`Binding<StoreSecret>`), read in the Worker through a panic-free wrapper over
+    `env.secret_store(…)`.
+  - `dev`: verify how `wrangler dev` supplies local values, and fall back to `.dev.vars`.
+- **Encrypted state.** Whole-row envelope encryption in the store layer, so every store (local now, remote in M9)
+  holds only ciphertext.
+  - Keys:
+    - each stage has a random data key, wrapped by a key-encryption key;
+    - the KEK comes from `CRUCIBLE_STATE_KEY` through any secret source (Infisical included), or from a passphrase
+      via Argon2id with stored parameters;
+    - the wrapped key and its KEK id are kept in a plaintext `_keyring.json`.
+  - Rows are sealed with XChaCha20-Poly1305 (pure Rust), with AAD `crucible-state-v1\0{stack}\0{stage}\0{fqn}`, so
+    rows cannot be swapped between resources or stages.
+  - Failures: a wrong key or a tampered row fails authentication with a clear error, and nothing is written.
+  - Rotation: `state rekey` rewraps the data key. `--rotate-data-key` re-seals every row under the lock, crash-safely,
+    with both keys valid until it finishes.
+  - Upgrades: a plaintext store is sealed on its first locked write.
+  - `state show` decrypts for inspection, with secrets redacted.
+  - The lock file stays plaintext (holder only).
+- **Secrets in state, which encryption makes possible.**
+  - `Secret::generate(name, bytes)` is created once and kept sealed in state. The bank's access key can be generated
+    instead of exported.
+  - Secret outputs (`stack.output_secret`).
+  - Both are refused while encryption is not configured: no plaintext secrets at rest.
+- **Differences from Alchemy:**
+  - Alchemy seals only secret fields (AES-GCM, so plans stay readable).
+  - Its Durable Object store re-encrypts whole records server-side with unauthenticated AES-CTR, which once turned a
+    key mix-up into silently "absent" state.
+  - Its passphrase cannot be rotated.
+- Verification:
+  - Rows on disk hold no known plaintext.
+  - These are refused:
+    - a wrong key;
+    - a tampered row;
+    - rows swapped between fqns or stages.
+  - Crashing `rekey` at each write converges.
+  - The M3 and M4 crash and fault suites pass on an encrypted store.
+  - The env matrix decides colour as specified.
+  - A real `plan` is coloured in a TTY, and plain under `NO_COLOR` or a pipe.
+  - Infisical works against a fake server and live (opt-in).
+  - The bank's access key works through the Secrets Store on the real account.
+
+**M8: Interleaving explorer, directory, catch-up and backfill** — planned.
+- **The explorer comes first**, because it is the proof tool for this milestone, M10 and M13.
+  - In `crucible-memory`, `Story::explore(bounds)` runs a story under many schedules. A schedule orders the pending
+    deliveries and alarm firings, and injects duplicates, lost acks and crashes. A crash drops memory and keeps SQL.
+  - Small stories are explored exhaustively up to the bounds. Deliveries to different objects commute, so only
+    same-target orders need permuting.
+  - Larger stories are explored by seeded random walks.
+  - A failure reports the shortest schedule it found, as a replayable trace.
+  - Alchemy's explorer differs: it reads TypeScript and asks z3 for inputs. Ours explores schedules. Symbolic inputs
+    stay deferred.
+- **Directory.** Every aggregate instance and view key lists itself after its first write, through an outbox job,
+  in a tree of directory objects (Alchemy: hashed paths, fan-out 16, depth 2).
+  - Deployments that predate it: `crucible directory seed` lists the namespace's object ids over REST and pokes each
+    one. Each object reads its name from `crucible_meta` and lists itself.
+- **Catch-up cursors** (Alchemy `CatchUp.ts`).
+  - Each source keeps a routed cursor per consumer generation.
+  - A consumer that is new to a source with history is lagging. Live routing skips it, and backfill delivers its
+    history.
+  - The page that reaches the source's version switches the cursor to live in the same transaction, so there is no
+    gap and no overlap.
+  - Sources that predate catch-up treat existing consumers as caught up.
+  - **Policies are never backfilled**: a new policy acts on new events only.
+- **Backfill runs.** Each consumer generation gets a run object.
+  - It walks the directory in bounded pages, with up to 6 relays per node and backoff when overloaded.
+  - Per source instance, a scanner reads history through the M6 reader (archives, then the tail, upcast).
+  - The scanner routes events with the consumer's `keys` and pushes them to the consumer keys.
+  - Applies to views and to D1 projections (the fence makes a replay exactly-once).
+- **Ordered merge** (Alchemy's design, ordered by M6's stamps instead of wall clock).
+  - **Why it is needed.** Live delivery reorders sources by delivery latency, which is milliseconds to minutes. A
+    backfill without a merge reorders them by the length of the whole history: source A's years, then B's. Views
+    that depend on order (timelines, "latest N", first-to-X, thresholds on running totals) would come out unlike the
+    live-built view, and differently on every rebuild.
+  - **Consumers keyed by their own source** need no merge. Each key reads its source's history itself, in one pass.
+  - **Any other consumer** takes two passes with a barrier:
+    1. discovery establishes, for each key, the set of feeds (sources with history routed to it);
+    2. the key runs a streaming k-way merge: it applies the smallest `(hlc, stream, seq)` among its feeds' heads,
+       and pulls a feed's next page when that feed's buffer empties.
+
+    It never applies past a feed that is unfinished and has nothing buffered.
+  - **The resulting order** puts causes before effects across sources, is identical between rebuilds, and stays
+    close to commit order. Events stored before M6 order by wall clock, so only approximately causally.
+  - **Live during the merge.** A live delivery that reaches a key still merging (its source switched to live before
+    the key applied up to it) is held in the merge until its turn (Alchemy's `held`).
+  - **Buffer size.** A key's buffer is bounded by its feeds times the page size, and counts toward M6's storage
+    budget. A key fed by very many sources (a bank-wide total) is a hot key, live as well (one object handles about
+    1,000 requests a second). Partition it by day, region or hash, and sum the parts on read; the run warns about
+    such keys.
+  - A view's `REV` bump can rebuild as a new generation through backfill. Local inbox refold stays the default.
+  - Progress: `crucible backfill status`, and an admin route. Failures can be resumed.
+- Verification:
+  - The explorer proves, within bounds (2–3 sources × a few events, with crashes), that the switch to live neither
+    loses nor duplicates.
+  - A switch one page early is found, with a minimal trace.
+  - What every key applies while backfilling is sorted by `(hlc, stream, seq)`.
+  - Mutation: applying before the barrier is caught.
+  - A timeline view is rebuilt over choreographed history (transfers through policies, with per-object clock skew).
+    It lists every cause before its effect, and two rebuilds give identical state.
+  - The bank gains a new view and projection after history exists, including archived history:
+    - in memory;
+    - under `wrangler dev` (~10k accounts);
+    - on the real account.
+
+    The backfilled result equals a live-built one, including under chaos.
+
+**M9: Remote state on a Durable Object, and stack references** — planned.
+- **Async `StateStore`.** The trait becomes async (RPITIT); `LocalFileStore` wraps its file I/O.
+- **`DurableStateStore`.** A small Rust state Worker, with one object per (stack, stage) plus an index object.
+  - It stores only rows sealed by M7. The fqns are visible; the props are not.
+  - **Leases with fencing tokens:**
+    - `lock(holder, ttl)` returns a lease, and heartbeats renew it;
+    - every write presents the lease, and a stale one is refused, so a deployer that paused past its TTL cannot
+      clobber state;
+    - each row also has a revision for compare-and-swap.
+
+    Alchemy's Durable Object store has no lock; its bucket stores use leases.
+  - Auth: a bearer token from a secret source, uploaded as the Worker's secret, compared in constant time.
+  - Bootstrap: `crucible state init` deploys the store with crucible's own providers, from a local bootstrap state.
+    A protocol version is checked by clients.
+  - Moving and selecting the store:
+    - `state migrate --to …` moves a stage between stores, holding both locks;
+    - `CRUCIBLE_STATE` selects the store.
+- **Stack references.**
+  - Deploy persists the stage's resolved outputs as a sealed record; destroy deletes it.
+  - `stack.reference("billing", "prod")?.output::<String>("url")` returns an `Input<T>`, resolved at plan time. The
+    plan shows the value (secret outputs redacted).
+  - A missing stack or output is a plan error.
+  - References resolve within one store, as in Alchemy.
+  - Dependents are not redeployed automatically: their next `plan` shows the change.
+- Verification:
+  - Two stacks share the remote store, and `ops` reads the bank's url.
+  - A concurrent deploy is refused, and an expired lease cannot write.
+  - The crash and fault suites pass through a fault-injecting transport.
+  - On the real account: init; deploy with remote state; reference it from a second stack; destroy both;
+    `state destroy`.
+
+**M10: Durable timers, sagas, and the async `Domain` client** — planned.
+- **Timers.**
+  - `fx.schedule(after|at, …)` from policies and sagas, and `cx.schedule_self(after, cmd)` from `decide`.
+  - Each timer is an outbox row with a future `next_at`, which the drain already honours. Its command id is
+    deterministic, so a redelivery never schedules twice.
+  - `fx.cancel(key)` removes a timer that has not fired.
+  - Stories already travel in time.
+- **Sagas**: a new object kind `saga:Name/key`, declared with `#[saga]`.
+  - It has typed state, a `start` event, and correlated `on::<A>` handlers (keyed like policies).
+  - `on_timeout`, plus `on_reply` / `on_rejection` for commands it sent: the drain feeds each outcome back as a
+    local step.
+  - Compensation is explicit steps.
+  - Exactly-once comes from checkpoints, as for views.
+  - A finished saga is pruned after retention.
+
+  This is a deterministic state machine. Alchemy's sagas are Effect workflows (`Activity`, `DurableClock`,
+  `withCompensation`), whose replay model does not suit Rust.
+- **Causal holds: live views never show an effect before its cause.**
+  - The problem: each (source, target) pair is its own lane, so A's delivery to a view can lag behind the chain
+    A → policy → B → view. The view then shows `Credited` before `Debited`.
+  - Marks carry the dependency:
+    - a delivery to a policy or saga carries its trigger's marks, the `(target, source, seq)` the trigger was routed
+      to (M5 tokens already compute these at commit);
+    - commands sent in reaction carry them on, merged with any they inherited, so the dependency is transitive
+      across chains;
+    - a client can opt in for its own commands with `send(…).after(&token)`.
+  - Marks stay small: per-source order means only the highest `seq` per (target, source) matters, so marks collapse
+    to one per pair. Above 512, the oldest by stamp are dropped and logged; the guarantee then weakens, and that is
+    documented.
+  - At commit, each of the new events' deliveries to a view key carries the marks addressed to that key.
+  - The key **holds** a delivery whose marks its checkpoints do not cover yet.
+    - It stores and acks the delivery, so the source's lane is not blocked.
+    - It applies held deliveries as soon as they are covered, keeping per-source order.
+  - D1 projections add a guard to the batch that checks `crucible_projections`. An uncovered batch is retried, and
+    the retry does not count as an attempt.
+  - Stuck causes: when a source dead-letters a delivery that a key is waiting on, it tells the key. The key
+    dead-letters what waits on it, with that reason, so both can be replayed together. Nothing is applied out of
+    order silently.
+  - On by default. `.unordered()` opts out a view whose result does not depend on order (a counter).
+  - Queues are out of scope: their consumers order and dedupe themselves.
+- **`Domain` trait** (deferred since M2): `send`, `read` and `read_after`, implemented by the Cloudflare `Client`, the
+  memory runtime and a native HTTP client. Conformance's separate `Driver` goes away.
+- **Bank:** a `Transfer` saga that debits, then credits, refunds if the credit is rejected, and times out.
+- Verification:
+  - The saga is explored with crashes and duplicates.
+  - Timers are tested under time travel.
+  - The explorer checks, in every schedule, that no view key applies an effect before a cause routed to it, through
+    chains of three steps (policy and saga) with redeliveries.
+  - These are caught:
+    - Mutation: dropping inherited marks at a commit.
+    - A dead-lettered cause dead-letters what waits on it.
+  - Transfer e2e runs under `wrangler dev`, with chaos, and on the real account. Faults aimed only at the
+    account-to-view lanes leave the transfer timeline in causal order.
+
+**M11: Operations: drift, adopt, nuke, protect/retain, class renames** — planned.
+- **Drift.** `read` for every provider.
+  - `crucible drift [--repair]` compares live resources with stored attrs and props. With `--repair` it reconciles
+    to the last-deployed props, and a resource that is missing is recreated with its instance id.
+  - `plan --refresh`.
+
+  Follows Alchemy's `Drift.ts`.
+- **Adopt.** An existing resource that crucible does not own (no matching tags or state) is refused with
+  `OwnedBySomeoneElse` unless `--adopt` is given.
+- **Nuke.** `crucible nuke --stack S --stage T` deletes what crucible created for a stage, without state: Workers by
+  tag, D1, queues and R2 by name prefix.
+  - Dry-run by default, and protected resources are skipped.
+  - Deliberately scoped, because the account holds unrelated scripts. Alchemy's nuke is account-wide.
+- **Policies.** `retain` (forget instead of delete) completes M6's `protect`.
+- **Durable Object classes** are renamed and transferred through the `exports` states.
+  - Removing a class stays refused unless `delete_class` explicitly accepts the data loss.
+  - Moving a class between Workers takes the two-deploy `expecting-transfer` → `transferred` sequence.
+- Verification:
+  - Drift is introduced out-of-band through the API, then detected and repaired.
+  - Adoption is refused, then accepted.
+  - Nuke after deleting the state files removes exactly the stage's resources.
+  - A renamed class keeps its objects' data, on the real account.
+
+**M12: Crypto-shredding** — planned.
+- **`Sealed<T>`** (Alchemy `Vault.ts`). A value is plain text until a command carries it in.
+  - The host seals it under the subject's data key before anything is stored.
+  - `decide`, `evolve`, views and projections carry the ciphertext and cannot read it.
+  - Authorized reads unseal it at the edge (`client.reveal`).
+- **Keys.**
+  - Where they live:
+    - when the subject is the aggregate itself, its keys live in that object, so sealing stays synchronous;
+    - other subjects' keys live in sharded key objects and are fetched (and cached) before the sync commit section.
+  - The root key comes from a Secrets Store binding (M7) or a Worker secret.
+  - Randomness comes from `crypto.getRandomValues`, confined to `crucible-cloudflare`. Core stays deterministic, and
+    memory uses a seeded RNG.
+- **`forget(subject)`** deletes the key and leaves a tombstone, so a late command cannot recreate it. Every copy
+  becomes unreadable ciphertext: events, R2 archives, outbox, views, D1 rows and receipts.
+- **Rewrite** (Alchemy `Rewrite.ts`). Pure per-event handlers seal or drop fields in existing history, including
+  archived segments: a new segment generation is swapped into the index, then the old one is deleted. This
+  retrofits history written before M12.
+- Verification:
+  - After `forget`, scans of DO SQLite, R2 and D1 find no known plaintext.
+  - The explorer covers a command racing a forget.
+  - Crashing a rewrite at each step converges.
+
+**M13: Multi-aggregate decisions (2PC)** — planned.
+- A `Decision` reads several aggregate instances and records events on each, atomically. The protocol follows
+  Alchemy's `Decision.ts` / `TwoPhase.ts`:
+  - The first instance read is the primary. It holds the decision, then prepares the others, each of which checks
+    its version and keeps an intent that blocks its other commands.
+  - The primary commits in one local transaction: that is the commit point. It then delivers the outcome.
+  - Every step is idempotent. Only the primary decides, never a clock.
+  - The primary's alarm drives recovery, and participants can ask it for the outcome.
+  - A prepared participant blocks other commands only until the primary resolves.
+- **Atomic visibility in views** (in the spirit of RAMP transactions). Ordering is not enough: a "bank total" view
+  fed by both accounts would show the money missing between the two parts, which defeats choosing a decision over a
+  saga.
+  - The marks:
+    - routing is pure, so at its commit point the primary computes the decision's marks: every part's
+      `(target, source, seq)`;
+    - the outcome delivered to each participant carries them;
+    - each participant attaches, to its part's deliveries, the marks for that target.
+  - A view key holds a part until every part routed to it has arrived. It then applies them in one transaction, in
+    `(hlc, stream, seq)` order. Reads never see part of a decision.
+  - In M8's merge, a decision's parts count as one entry, at the stamp of its last part.
+  - Policies still react to each part on its own.
+  - Sagas expose their in-between states by design: the documented trade-off.
+- **Bank:** `Transfer` as a decision, beside M10's saga, with documented trade-offs.
+- Verification:
+  - Explored exhaustively for 2–3 participants with crashes.
+  - The explorer checks that no read of a view key observes a strict subset of a decision's parts routed to it.
+  - Under concurrent transfers by decision, the bank total read at any moment is constant. The saga version may
+    show money in flight, as documented.
+  - These mutations are caught:
+    - a participant committing its intent without the primary's commit;
+    - a view applying a part as soon as it arrives.
+  - Chaos e2e.
+
+**M14: Live views over hibernatable WebSockets** — planned.
+- **Connections.**
+  - `GET /view/V/k/watch` is upgraded after the Worker front's auth check.
+  - The view's object accepts the socket with tags, and an attachment holds the subscriber's last version.
+  - It accepts `after=TOKEN`, so a watch starts once the view has caught up.
+- **Pushes.** After each delivery, the object pushes `{version, state}`. A reconnect resumes from its version
+  without gaps.
+  - Pushes follow what the key applies, so watchers inherit M10's causal order and M13's atomic visibility. A held
+    delivery is pushed when it is applied, not when it arrives.
+- **Panic-free sockets.** `export_model!` implements all three socket handlers, because the trait's defaults panic.
+  Socket calls go through `js_sys`, like `transactionSync`, because workers-rs's wrappers `unwrap()`.
+- **Clients:** `Client::watch`, and a native client for e2e.
+- **Limits.** 32,768 sockets per object. Fan-out for a hot key is documented and deferred.
+- Verification:
+  - Bank e2e watches an account summary while deposits flow.
+  - A reconnect resumes without gaps.
+  - Sockets survive hibernation under `wrangler dev`.
+
+**Still deferred after M14:**
+- compaction rollups;
+- symbolic (input) exploration;
+- saved plans (sealed by M7);
+- KV, routes and custom domains;
+- cycles and precreate;
+- OIDC machine identities for Infisical;
+- native Vault and AWS Secrets Manager clients (the command runner covers them);
+- fan-out for hot view keys;
+- stable `--panic-unwind`.
 
 ## Verification
 - Phase 0: the curl/assert scripts per spike, run under `npx wrangler@4 dev` and (S0.2, S0.4) on the real account;
@@ -469,9 +994,21 @@ backfill for consumers added after history exists, multi-aggregate Decisions (2P
 2. Panics: handled by building Workers with `--panic-unwind` (500 + rollback). Residual risks: a floating nightly
    (worker-build hardcodes `nightly`), and abort builds still trap (documented in `crucible-cloudflare`).
 3. ~~`#[durable_object]` path hygiene~~ retired by S0.1; `worker-build` output drift remains (pin 0.9.x).
-4. Semantic gaps in v1: consumers added after history see nothing until backfill (M6); hot view keys fan-in;
-   ~2 MB DO SQLite row cap on state blobs (enforce at commit); names are forever (rename = orphaned objects).
+4. Semantic gaps in v1:
+   - consumers added after history see nothing until backfill (M8);
+   - an effect can reach a view before its cause until causal holds land (M10);
+   - hot view keys fan in (partition them; the M8 merge warns);
+   - the 8 MB DO SQLite row limit on state blobs (enforced at commit in M6; D1 rows stay at 2 MB);
+   - an object's 10 GB (M6);
+   - names are forever (rename = orphaned objects; class renames in M11).
 5. rusqlite vs DO SQLite parity (no `BEGIN`, limited `PRAGMA`) — vanilla SQL, conformance on both.
+6. Ordering machinery (M6, M8, M10, M13):
+   - Held deliveries add latency whenever a cause is late.
+   - A dead-lettered cause dead-letters whatever waits on it.
+   - A long chain of reactions can exceed the 512-mark cap and lose its guarantee.
+   - HLC stamps depend on bounded drift: a far-future stamp is refused from clients and logged internally.
+
+   The explorer checks the guarantees; metrics report hold times.
 
 ## Alchemy files to consult while implementing
 - `packages/domain/src/Platform.ts` (HandleInput/Handled/Delivery/receipt contracts, Kit/Store split)
@@ -479,3 +1016,20 @@ backfill for consumers added after history exists, multi-aggregate Decisions (2P
 - `packages/domain/src/Kernel.ts` (commitOf ~1222, fanOut ~984, validation ~339), `Story.ts` (make ~1250, settle ~1419)
 - `packages/alchemy/src/Provider.ts`, `Plan.ts`, `Apply.ts`, `State/LocalState.ts`, `Output.ts`
 - `packages/cloudflare/src/Workers/WorkerProvider.ts` (putWorkerScript ~961, DO migrations ~3356, ~6297)
+- Roadmap:
+  - domain (`packages/domain/src/`):
+    - `Backfill.ts` and `CatchUp.ts` (directory, runs, scanners, cursors);
+    - `Compaction.ts`;
+    - `Decision.ts` and `TwoPhase.ts`;
+    - `Saga.ts`;
+    - `Vault.ts`, `KeyWrap.ts`, `RootKeyWrap.ts` and `Rewrite.ts`;
+    - `Watch.ts`.
+  - IaC:
+    - `packages/alchemy/src/State/StateEncryption.ts` and `PassphraseEncryption.ts`;
+    - `State/BucketState.ts` (leases);
+    - `Ref.ts` and `Output.ts` (~604–874, stack refs);
+    - `Apply.ts` (~394–428, persisted outputs);
+    - `Drift.ts` and `AdoptPolicy.ts`;
+    - `packages/cloudflare/src/StateStore/` and `SecretsStore/`;
+    - `R2/Bucket.ts`;
+    - `packages/infisical/src/SecretsProvider.ts`.
