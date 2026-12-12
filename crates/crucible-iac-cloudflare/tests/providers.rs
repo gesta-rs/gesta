@@ -8,7 +8,7 @@ use crucible_core::{BindingKind, Manifest, Migration, RequiredBinding};
 use crucible_iac::{Action, Secret, Stack, StepResult};
 use crucible_iac_cloudflare::{
     Api, Bundle, ConsumerSettings, D1Database, DomainWorker, Module, Queue, QueueConsumer,
-    R2Bucket, WorkerScript,
+    QueueSettings, R2Bucket, WorkerScript,
 };
 use support::*;
 
@@ -34,6 +34,11 @@ fn batch(size: u32) -> ConsumerSettings {
     ConsumerSettings { batch_size: Some(size), ..ConsumerSettings::default() }
 }
 
+/// Messages wait 30 s before delivery and are kept a day: not Cloudflare's defaults.
+fn delayed() -> QueueSettings {
+    QueueSettings { delivery_delay: Some(30), message_retention_period: Some(86_400) }
+}
+
 const ACCOUNTS: Migration =
     Migration { name: "0001_accounts.sql", sql: "CREATE TABLE accounts (id TEXT);" };
 const ALERTS: Migration =
@@ -51,13 +56,13 @@ fn v1(stack: &mut Stack) {
 }
 
 /// The database moves (a create-first replace the Worker follows, migrated afresh), the Worker
-/// gets new code and a second Durable Object class and loses its secret, the consumer takes
-/// smaller batches, and the bucket may be deleted with its objects (an update that sends nothing
-/// but a check).
+/// gets new code and a second Durable Object class and loses its secret, the queue delays and
+/// keeps messages differently, the consumer takes smaller batches, and the bucket may be deleted
+/// with its objects (an update that sends nothing but a check).
 fn v2(stack: &mut Stack) {
     let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
     let db = stack.add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS]));
-    let jobs = stack.add("jobs", Queue::default());
+    let jobs = stack.add("jobs", Queue::default().settings(delayed()));
     let script = stack.add(
         "worker",
         worker("v2, longer", &archive, &db, &jobs).durable_object("SECOND", "Second"),
@@ -65,13 +70,14 @@ fn v2(stack: &mut Stack) {
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
 
-/// The queue takes a fixed name: a replace that the Worker's binding and the consumer follow. The
-/// database gets a second migration (an update in place).
+/// The queue takes a fixed name: a replace that the Worker's binding and the consumer follow, and
+/// a new queue that needs its settings sent after the create. The database gets a second
+/// migration (an update in place).
 fn v3(stack: &mut Stack) {
     let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
     let db = stack
         .add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS, ALERTS]));
-    let jobs = stack.add("jobs", Queue::named("jobs"));
+    let jobs = stack.add("jobs", Queue::named("jobs").settings(delayed()));
     let script = stack.add(
         "worker",
         worker("v2, longer", &archive, &db, &jobs).durable_object("SECOND", "Second"),
@@ -127,7 +133,7 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         [
             "consumer app-test-jobs <- app-test-worker {\"batch_size\":10}",
             "d1 app-test-db hint=None migrations=[\"0001_accounts.sql\"]",
-            "queue app-test-jobs {}",
+            "queue app-test-jobs {\"delivery_delay\":0,\"delivery_paused\":false,\"message_retention_period\":345600}",
             "r2 app-test-archive objects=3",
             "script app-test-worker main=23b classes={\"Counter\"} bindings=[\"COUNTER->do Counter\", \
              \"DB->d1 app-test-db\", \"JOBS->queue app-test-jobs\", \"ARCHIVE->r2 app-test-archive\", \
@@ -147,7 +153,7 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         [
             ("archive", Action::Update),
             ("db", Action::Replace { delete_first: false }),
-            ("jobs", Action::Noop),
+            ("jobs", Action::Update),
             ("worker", Action::Update),
             ("consumer", Action::Update),
         ]
@@ -168,6 +174,14 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         shape.iter().filter(|s| s.starts_with("d1 ")).collect::<Vec<_>>(),
         // The new database was migrated before the Worker moved to it.
         ["d1 app-test-db hint=Some(\"weur\") migrations=[\"0001_accounts.sql\"]"]
+    );
+    // The queue's settings changed in place; the one the props leave alone kept its value.
+    assert!(
+        shape.contains(
+            &"queue app-test-jobs {\"delivery_delay\":30,\"delivery_paused\":false,\"message_retention_period\":86400}"
+                .to_owned()
+        ),
+        "{shape:#?}"
     );
 
     let (plan, report) = run(&world.engine(), Some(&v3)).unwrap();
@@ -193,7 +207,13 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         shape.contains(&"consumer jobs <- app-test-worker {\"batch_size\":5}".to_owned()),
         "{shape:#?}"
     );
-    assert_eq!(shape.iter().filter(|s| s.starts_with("queue ")).count(), 1, "{shape:#?}");
+    // The new queue has its settings; the old one is gone.
+    assert_eq!(
+        shape.iter().filter(|s| s.starts_with("queue ")).collect::<Vec<_>>(),
+        [
+            "queue jobs {\"delivery_delay\":30,\"delivery_paused\":false,\"message_retention_period\":86400}"
+        ],
+    );
     assert!(
         shape.contains(
             &"d1 app-test-db hint=Some(\"weur\") migrations=[\"0001_accounts.sql\", \"0002_alerts.sql\"]"
@@ -212,6 +232,7 @@ fn every_failed_request_recovers_on_the_next_run() {
     let (counts, shapes) = reference();
     let mut runs = 0;
     let mut recovered_in_run = Vec::new();
+    let mut faulted = Vec::new();
     for (step, &count) in counts.iter().enumerate() {
         for at in 0..count {
             for when in [When::Before, When::After] {
@@ -223,6 +244,7 @@ fn every_failed_request_recovers_on_the_next_run() {
                 world.cloud.fail(index, when);
                 let (_, report) = run(&world.engine(), program(&SCRIPT[step])).unwrap();
                 world.cloud.calm();
+                faulted.push(world.cloud.requests.borrow()[index].clone());
                 if report.succeeded() {
                     // The provider recovered within the run (a lost answer to a create, found
                     // again by name): the account must already be right.
@@ -254,6 +276,9 @@ fn every_failed_request_recovers_on_the_next_run() {
     // Every request of every step, failing before and after it took effect.
     assert_eq!(runs, 2 * counts.iter().sum::<usize>());
     assert!(runs > 60, "{counts:?}");
+    // Among them the settings sent after a queue's create: refused, the next run finds the new
+    // queue by name with no attributes recorded, and must still send them.
+    assert!(faulted.iter().any(|r| r.starts_with("PATCH /queues/")), "{faulted:#?}");
     // Only lost answers recover in the run; a refused request always fails it.
     assert!(recovered_in_run.iter().all(|r| r.ends_with("(After)")), "{recovered_in_run:#?}");
     println!("{runs} faulted runs; recovered within the run: {recovered_in_run:#?}");

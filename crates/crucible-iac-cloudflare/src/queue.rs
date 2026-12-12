@@ -12,13 +12,15 @@ use crate::worker::WorkerScript;
 /// The longest queue name crucible derives.
 pub const MAX_QUEUE_NAME: usize = 63;
 
-/// Queue settings; `None` means Cloudflare's default.
+/// Queue settings. A setting left `None` is Cloudflare's to choose: a new queue takes Cloudflare's
+/// default, and an existing queue keeps the value it has.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueSettings {
-    /// Seconds before a sent message can be delivered (default 0).
+    /// Seconds before a sent message can be delivered (Cloudflare's default: 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_delay: Option<u32>,
-    /// Seconds an undelivered message is kept (default 345600, four days).
+    /// Seconds an undelivered message is kept (Cloudflare's default: 345600, four days; at most
+    /// 86400 on the Workers Free plan).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_retention_period: Option<u32>,
 }
@@ -63,35 +65,46 @@ pub struct Queues {
     pub api: Api,
 }
 
-fn queue_attrs(json: &Json) -> Option<QueueAttrs> {
-    Some(QueueAttrs {
-        id: json.get("queue_id").and_then(Json::as_str)?.to_owned(),
-        name: json.get("queue_name").and_then(Json::as_str)?.to_owned(),
+/// A queue as the API reports it. Every answer that describes a queue (get, list, create, edit)
+/// carries its `settings`.
+struct Observed {
+    attrs: QueueAttrs,
+    settings: Option<Json>,
+}
+
+fn observed(json: &Json) -> Option<Observed> {
+    Some(Observed {
+        attrs: QueueAttrs {
+            id: json.get("queue_id").and_then(Json::as_str)?.to_owned(),
+            name: json.get("queue_name").and_then(Json::as_str)?.to_owned(),
+        },
+        settings: json.get("settings").cloned(),
     })
 }
 
-fn settings_body(settings: &QueueSettings) -> Json {
-    json!({
-        "settings": {
-            "delivery_delay": settings.delivery_delay.unwrap_or(0),
-            "message_retention_period": settings.message_retention_period.unwrap_or(345_600),
-        }
-    })
+/// The `PATCH` body that gives a queue reporting `reported` the settings `wanted` sets, or `None`
+/// when it already has every one of them. Settings `wanted` leaves unset are neither compared nor
+/// sent.
+fn settings_patch(wanted: &QueueSettings, reported: Option<&Json>) -> Option<Json> {
+    let Json::Object(wanted) = json!(wanted) else { return None };
+    let differs =
+        wanted.iter().any(|(field, value)| reported.and_then(|r| r.get(field)) != Some(value));
+    differs.then(|| json!({ "settings": wanted }))
 }
 
 impl Queues {
-    async fn by_id(&self, id: &str) -> Result<Option<QueueAttrs>, ApiError> {
+    async fn by_id(&self, id: &str) -> Result<Option<Observed>, ApiError> {
         match self.api.call(&Request::get(format!("/queues/{id}"))).await {
-            Ok(found) => Ok(queue_attrs(&found)),
+            Ok(found) => Ok(observed(&found)),
             Err(e) if e.is_not_found() || e.has_code(11000) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// The list endpoint has no name filter, so this reads every page.
-    async fn by_name(&self, name: &str) -> Result<Option<QueueAttrs>, ApiError> {
+    async fn by_name(&self, name: &str) -> Result<Option<Observed>, ApiError> {
         let found = self.api.list(&Request::get("/queues")).await?;
-        Ok(found.iter().filter_map(queue_attrs).find(|q| q.name == name))
+        Ok(found.iter().filter_map(observed).find(|q| q.attrs.name == name))
     }
 }
 
@@ -114,6 +127,7 @@ impl Provider<Queue> for Queues {
         prior: Option<Prior<'_, Queue>>,
     ) -> Result<QueueAttrs, ProviderError> {
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_QUEUE_NAME));
+        // Observe: by the recorded id, else by name (an interrupted create recorded no id).
         let mut found = None;
         if let Some(prior) = &prior {
             found = self.by_id(&prior.attrs.id).await?;
@@ -121,13 +135,13 @@ impl Provider<Queue> for Queues {
         if found.is_none() {
             found = self.by_name(&name).await?;
         }
-        let created = found.is_none();
+        // Ensure it exists.
         let queue = match found {
             Some(queue) => queue,
             None => {
                 match self.api.call(&Request::post("/queues", json!({ "queue_name": name }))).await
                 {
-                    Ok(created) => queue_attrs(&created).ok_or_else(|| {
+                    Ok(created) => observed(&created).ok_or_else(|| {
                         ProviderError::new(format!("creating queue {name}: no queue_id"))
                     })?,
                     // An earlier attempt may have created it after all.
@@ -135,16 +149,12 @@ impl Provider<Queue> for Queues {
                 }
             }
         };
-        let settings_changed = prior.as_ref().is_some_and(|p| p.props.settings != news.settings);
-        if settings_changed || (created && news.settings != QueueSettings::default()) {
-            self.api
-                .call(&Request::patch(
-                    format!("/queues/{}", queue.id),
-                    settings_body(&news.settings),
-                ))
-                .await?;
+        // Sync the settings it reports, however it was found: a run that stopped between the
+        // create and this `PATCH` resumes with a queue found by name and still at the defaults.
+        if let Some(body) = settings_patch(&news.settings, queue.settings.as_ref()) {
+            self.api.call(&Request::patch(format!("/queues/{}", queue.attrs.id), body)).await?;
         }
-        Ok(queue)
+        Ok(queue.attrs)
     }
 
     async fn delete(
@@ -158,7 +168,7 @@ impl Provider<Queue> for Queues {
             None => {
                 let name = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_QUEUE_NAME));
                 match self.by_name(&name).await? {
-                    Some(found) => found.id,
+                    Some(found) => found.attrs.id,
                     None => return Ok(()),
                 }
             }
