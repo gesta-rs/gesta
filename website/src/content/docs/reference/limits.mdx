@@ -193,6 +193,21 @@ Worker scripts, D1 databases, queues and R2 buckets share the 63-character cap
 [`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html)). A name you fix
 with `.name(..)` or `::named(..)` is used as given.
 
+## Sealed state
+
+[Encrypted state](/infrastructure/encrypted-state/) keys and their costs:
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| state key | 32 bytes, base64url (43 characters, padding allowed) | fixed | any other value is refused: `CRUCIBLE_STATE_KEY is not a key` |
+| new passphrase | at least 8 characters | fixed ([`MIN_PASSPHRASE_CHARS`](/api/crucible_iac/seal/constant.MIN_PASSPHRASE_CHARS.html)) | refused, nothing written |
+| Argon2id cost of a new passphrase | 64 MiB, 3 passes, 1 lane, 16-byte salt | fixed | — |
+| Argon2id cost read from a keyring | at most 1 GiB, 16 passes, 16 lanes | fixed | the keyring is refused |
+| row and wrapping nonces | 24 random bytes each (XChaCha20-Poly1305) | fixed | — |
+
+A passphrase keeps the cost and salt of its first wrapping, so its id stays the same when it wraps a
+new data key.
+
 ## Deploys
 
 | limit | value | set by |

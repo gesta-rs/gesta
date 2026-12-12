@@ -322,11 +322,22 @@ fn a_crash_after_the_provider_created_something_does_not_duplicate_it() {
 /// nothing leaked, and nothing left to do.
 #[test]
 fn every_crash_point_recovers() {
+    every_crash_point_recovers_in(World::default);
+}
+
+/// The same over a sealed store: the first write of the script also seals the stage.
+#[test]
+fn every_crash_point_recovers_sealed() {
+    every_crash_point_recovers_in(World::sealed);
+}
+
+fn every_crash_point_recovers_in(new_world: fn() -> World) {
     let shapes = reference_shapes();
+    let sealed = new_world().key.is_some();
     let mut crashes = 0;
     for (i, step) in SCRIPT.iter().enumerate() {
         for writes in 0.. {
-            let world = World::default();
+            let world = new_world();
             for earlier in &SCRIPT[..i] {
                 run(&world.engine(), program(earlier)).unwrap();
             }
@@ -355,19 +366,29 @@ fn every_crash_point_recovers() {
     // Every write of the script: v1 creates 3 resources (2 writes each: `creating`, `created`);
     // v2 replaces (2), updates (2), creates (2), cleans up the old copy (1) and deletes an orphan
     // (`deleting`, then the row's removal: 2); v3's delete-first replace writes `replacing`, the
-    // old copy's removal and `created` (3); destroy deletes 3 resources (2 each).
-    assert_eq!(crashes, 6 + 9 + 3 + 6);
+    // old copy's removal and `created` (3); destroy deletes 3 resources (2 each). Sealed, v1's
+    // first write is the keyring of the stage it seals.
+    assert_eq!(crashes, 6 + 9 + 3 + 6 + usize::from(sealed));
 }
 
 /// Fail every provider call of every step, before it takes effect and after (the answer lost),
 /// then rerun: each must converge like an unfaulted run.
 #[test]
 fn every_provider_failure_recovers_on_the_next_run() {
+    every_provider_failure_recovers_in(World::default);
+}
+
+#[test]
+fn every_provider_failure_recovers_on_the_next_run_sealed() {
+    every_provider_failure_recovers_in(World::sealed);
+}
+
+fn every_provider_failure_recovers_in(new_world: fn() -> World) {
     let shapes = reference_shapes();
     let mut faults = 0;
     for (i, step) in SCRIPT.iter().enumerate() {
         let calls: BTreeSet<(String, bool)> = {
-            let world = World::default();
+            let world = new_world();
             for earlier in &SCRIPT[..i] {
                 run(&world.engine(), program(earlier)).unwrap();
             }
@@ -380,7 +401,7 @@ fn every_provider_failure_recovers_on_the_next_run() {
             let op = if *is_delete { Op::Delete } else { Op::Reconcile };
             for when in [When::Before, When::After] {
                 let at = format!("step {i}, {op:?} {fqn} failing {when:?}");
-                let world = World::default();
+                let world = new_world();
                 for earlier in &SCRIPT[..i] {
                     run(&world.engine(), program(earlier)).unwrap();
                 }
@@ -473,7 +494,7 @@ fn stale_plans_and_plans_for_other_stages_are_refused() {
     // Someone changes the state behind the plan's back.
     let mut row = world.row("logs");
     row.props["tags"] = json!(["changed"]);
-    world.store.put(&stage(), &row).unwrap();
+    world.put_row(&row);
     let stale = pollster::block_on(session.apply(&plan));
     assert!(matches!(stale, Err(Error::StalePlan)), "{stale:?}");
 
@@ -495,33 +516,6 @@ fn a_stage_is_locked_while_a_session_is_open() {
     drop(engine.open(&other).unwrap());
     drop(first);
     assert!(engine.open(&stage()).is_ok());
-}
-
-/// A fresh directory under the system temp dir, removed on drop (even when a test panics).
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let nanos =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        Self(
-            std::env::temp_dir()
-                .join(format!("crucible-iac-{name}-{}-{nanos}", std::process::id())),
-        )
-    }
-}
-
-impl std::ops::Deref for TempDir {
-    type Target = std::path::Path;
-    fn deref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[test]
@@ -552,9 +546,13 @@ fn local_state_files_round_trip_and_lock_across_stores() {
 
     // A second store on the same directory sees the same state, and the same lock.
     let (store_a, store_b) = (LocalFileStore::new(&*dir), LocalFileStore::new(&*dir));
-    let rows = store_b.list(&stage()).unwrap();
+    let rows = world.engine_on(&store_b).read(&stage()).unwrap();
     assert_eq!(
         rows.iter().map(|r| r.fqn.as_str()).collect::<Vec<_>>(),
+        ["media/photos", "media/thumbs"]
+    );
+    assert_eq!(
+        store_b.list(&stage()).unwrap().keys().collect::<Vec<_>>(),
         ["media/photos", "media/thumbs"]
     );
     let lock = store_a.lock(&stage(), "first").unwrap();
@@ -597,7 +595,8 @@ fn rows_from_a_newer_format_are_refused() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     row["format"] = json!(crucible_iac::STATE_FORMAT + 1);
     std::fs::write(&path, row.to_string()).unwrap();
-    assert!(matches!(store.list(&stage()), Err(StoreError::Corrupt { .. })));
+    let refused = world.engine_on(&store).read(&stage());
+    assert!(matches!(refused, Err(StoreError::Corrupt { .. })), "{refused:?}");
 }
 
 #[test]

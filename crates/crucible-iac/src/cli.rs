@@ -1,7 +1,8 @@
 //! The command line every infra program shares: `plan`, `deploy`, `destroy`, `outputs`,
-//! `unprotect`, `unlock`.
+//! `unprotect`, `unlock`, and the `state` commands that seal state and change its keys.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -10,7 +11,12 @@ use crate::engine::{Engine, Error};
 use crate::names::StageId;
 use crate::plan::{Action, Plan};
 use crate::resource::Providers;
-use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn};
+use crate::seal::{
+    Key, KeyWrapper, Keyring, NEW_STATE_KEY, NEW_STATE_PASSPHRASE, Passphrase, STATE_KEY,
+    STATE_PASSPHRASE, SealError, Sealing, StateKey,
+};
+use crate::secret;
+use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn, parse_dotenv};
 use crate::stack::Stack;
 use crate::state::{LocalFileStore, StateStore};
 use crate::style::{self, ColorChoice, Role, Styles};
@@ -29,7 +35,21 @@ commands:
   unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
   unlock         remove the stage's lock after a run that died
 
+  state keygen [--write FILE]    print a new state key, or append it to a dotenv file
+  state seal                     seal the stage's state now
+  state rekey                    replace every key that opens it (asks first unless --yes)
+  state rekey --add              add a key that opens it
+  state rekey --remove ID        remove a key (asks first unless --yes; never the last)
+  state rekey --rotate-data-key  seal every row again under a new data key
+  state show [ID]                print the state's rows (or one), opened, as JSON
+
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+
+State is sealed (encrypted) once CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE is set, in the
+environment or any secret source: the next run seals it, and every later run needs one of them.
+At a terminal, a sealed stage asks for its passphrase, and state seal asks for a new one when
+neither is set. state rekey takes the new key from CRUCIBLE_NEW_STATE_KEY or
+CRUCIBLE_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
 
 --color is auto (the default), always or never. Under auto, output is coloured when it goes to a
 terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
@@ -93,6 +113,10 @@ impl Runner {
         if let Some(sources) = &self.sources {
             cli = cli.secrets(sources.as_ref());
         }
+        let prompt = |question: &str| rpassword::prompt_password(question);
+        if std::io::stdin().is_terminal() {
+            cli = cli.passphrase_prompt(&prompt);
+        }
         if !self.env_source {
             cli = cli.without_env();
         }
@@ -108,6 +132,9 @@ impl Runner {
     }
 }
 
+/// Asks for a passphrase without echoing it, showing the question given.
+pub type PromptFn<'a> = dyn Fn(&str) -> std::io::Result<String> + 'a;
+
 /// The command line over any engine, with its inputs and outputs injected (for tests, or for
 /// embedding in a larger tool).
 pub struct Cli<'a, S> {
@@ -117,12 +144,29 @@ pub struct Cli<'a, S> {
     terminal: bool,
     sources: Option<&'a SourcesFn>,
     env_source: bool,
+    prompt: Option<&'a PromptFn<'a>>,
 }
 
 impl<'a, S> Cli<'a, S> {
     /// The command line for stack `stack`, deploying `program` with `engine`.
     pub fn new(stack: &'a str, engine: &'a Engine<S>, program: &'a dyn Fn(&mut Stack)) -> Self {
-        Self { stack, engine, program, terminal: false, sources: None, env_source: true }
+        Self {
+            stack,
+            engine,
+            program,
+            terminal: false,
+            sources: None,
+            env_source: true,
+            prompt: None,
+        }
+    }
+
+    /// How to ask someone at a terminal for a passphrase: to open a sealed stage when no
+    /// source holds its key or passphrase, and for a new one in `state seal` and `state rekey`.
+    /// Without it (the default), nothing is asked.
+    pub fn passphrase_prompt(mut self, prompt: &'a PromptFn<'a>) -> Self {
+        self.prompt = Some(prompt);
+        self
     }
 
     /// Where [`Stack::secret`] looks after the environment: `sources` builds a stage's list, in
@@ -150,14 +194,34 @@ struct Args {
     command: String,
     /// The resource `unprotect` names.
     target: Option<String>,
+    /// What `state` does.
+    state: Option<StateCommand>,
     stage: Option<String>,
     yes: bool,
     color: ColorChoice,
 }
 
+enum StateCommand {
+    Keygen { write: Option<PathBuf> },
+    Seal,
+    Rekey(Rekey),
+    Show(Option<String>),
+}
+
+enum Rekey {
+    Replace,
+    Add,
+    Remove(String),
+    Rotate,
+}
+
+const COMMANDS: [&str; 7] =
+    ["plan", "deploy", "destroy", "outputs", "unprotect", "unlock", "state"];
+
 fn parse(args: &[String]) -> Result<Args, String> {
-    let (mut command, mut target, mut stage, mut yes) = (None, None, None, false);
-    let mut color = ColorChoice::Auto;
+    let (mut stage, mut yes, mut color) = (None, false, ColorChoice::Auto);
+    let (mut write, mut add, mut remove, mut rotate) = (None, false, None, false);
+    let mut positional = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -172,19 +236,57 @@ fn parse(args: &[String]) -> Result<Args, String> {
             other if other.starts_with("--color=") => {
                 color = other.trim_start_matches("--color=").parse()?;
             }
-            other if other.starts_with('-') => return Err(format!("unknown option {other}")),
-            other if command.is_none() => command = Some(other.to_owned()),
-            other if command.as_deref() == Some("unprotect") && target.is_none() => {
-                target = Some(other.to_owned());
+            "--write" => write = Some(PathBuf::from(iter.next().ok_or("--write needs a file")?)),
+            "--add" => add = true,
+            "--remove" => {
+                remove = Some(iter.next().ok_or("--remove needs the id of a key")?.clone())
             }
-            other => return Err(format!("unexpected argument {other}")),
+            "--rotate-data-key" => rotate = true,
+            other if other.starts_with('-') => return Err(format!("unknown option {other}")),
+            other => positional.push(other.to_owned()),
         }
     }
-    let command: String = command.ok_or("no command given")?;
-    if command == "unprotect" && target.is_none() {
-        return Err("unprotect needs the id of a resource".into());
+    let mut positional = positional.into_iter();
+    let command = positional.next().ok_or("no command given")?;
+    if !COMMANDS.contains(&command.as_str()) {
+        return Err(format!("unknown command {command}"));
     }
-    Ok(Args { command, target, stage, yes, color })
+    let mut target = None;
+    let mut state = None;
+    if command == "unprotect" {
+        target = Some(positional.next().ok_or("unprotect needs the id of a resource")?);
+    }
+    if command == "state" {
+        let sub = positional.next().ok_or("state needs a command: keygen, seal, rekey or show")?;
+        state = Some(match sub.as_str() {
+            "keygen" => StateCommand::Keygen { write: write.take() },
+            "seal" => StateCommand::Seal,
+            "rekey" => StateCommand::Rekey(match (add, remove.take(), rotate) {
+                (false, None, false) => Rekey::Replace,
+                (true, None, false) => Rekey::Add,
+                (false, Some(id), false) => Rekey::Remove(id),
+                (false, None, true) => Rekey::Rotate,
+                _ => {
+                    return Err(
+                        "state rekey takes one of --add, --remove and --rotate-data-key".into()
+                    );
+                }
+            }),
+            "show" => StateCommand::Show(positional.next()),
+            other => return Err(format!("unknown state command {other}")),
+        });
+        (add, rotate) = (false, false);
+    }
+    if let Some(extra) = positional.next() {
+        return Err(format!("unexpected argument {extra}"));
+    }
+    if write.is_some() {
+        return Err("--write is an option of state keygen".into());
+    }
+    if add || rotate || remove.is_some() {
+        return Err("--add, --remove and --rotate-data-key are options of state rekey".into());
+    }
+    Ok(Args { command, target, state, stage, yes, color })
 }
 
 fn print_report(out: &mut dyn Write, report: &Report, styles: Styles) {
@@ -213,6 +315,103 @@ fn confirm(input: &mut dyn BufRead, out: &mut dyn Write, question: &str) -> bool
     input.read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
 }
 
+/// Keys and passphrases, with how to name them in a question.
+#[derive(Default)]
+struct Keys {
+    wrappers: Vec<Box<dyn KeyWrapper>>,
+    labels: Vec<String>,
+    passphrase: bool,
+}
+
+impl Keys {
+    /// What `key_var` and `passphrase_var` hold, in the secret sources.
+    fn from_sources(secrets: &Secrets, key_var: &str, pass_var: &str) -> Result<Self, Error> {
+        let mut keys = Self::default();
+        if let Some(text) = secrets.get(key_var)? {
+            let key = Key::parse(&text)
+                .map_err(|e| SealError::Invalid(format!("{key_var} is not a key: {e}")))?;
+            let key = StateKey::new(key);
+            keys.labels.push(key.id().to_owned());
+            keys.wrappers.push(Box::new(key));
+        }
+        if let Some(text) = secrets.get(pass_var)? {
+            keys.push_passphrase(text);
+        }
+        Ok(keys)
+    }
+
+    fn push_passphrase(&mut self, text: String) {
+        secret::remember(&text);
+        self.wrappers.push(Box::new(Passphrase::new(text)));
+        self.labels.push("the new passphrase".into());
+        self.passphrase = true;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.wrappers.is_empty()
+    }
+
+    fn refs(&self) -> Vec<&dyn KeyWrapper> {
+        self.wrappers.iter().map(|k| &**k as &dyn KeyWrapper).collect()
+    }
+}
+
+fn ask(prompt: &PromptFn<'_>, question: &str) -> Result<String, SealError> {
+    prompt(question).map_err(|e| SealError::Invalid(format!("cannot read a passphrase: {e}")))
+}
+
+/// A new passphrase, typed twice.
+fn new_passphrase(prompt: &PromptFn<'_>, stage: &StageId) -> Result<String, SealError> {
+    let first = ask(prompt, &format!("New passphrase for {stage}: "))?;
+    secret::remember(&first);
+    if ask(prompt, "Again: ")? != first {
+        return Err(SealError::Refused("the passphrases differ; nothing changed".into()));
+    }
+    Ok(first)
+}
+
+fn holds(keyring: Option<&Keyring>) -> String {
+    keyring.map(|k| k.wrapper_ids().join(", ")).unwrap_or_default()
+}
+
+/// `state keygen`: print a new key, or append it to the dotenv file `write`.
+fn keygen(write: Option<&Path>, out: &mut dyn Write) -> Result<(), SealError> {
+    let key = Key::generate()?;
+    let Some(path) = write else {
+        let _ = writeln!(out, "{}", key.encode());
+        return Ok(());
+    };
+    let shown = path.display();
+    let failed = |e: std::io::Error| SealError::Invalid(format!("{shown}: {e}; nothing written"));
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(failed(e)),
+    };
+    let vars = parse_dotenv(&existing)
+        .map_err(|e| SealError::Invalid(format!("{shown}: {e}; nothing written")))?;
+    if vars.contains_key(STATE_KEY) {
+        return Err(SealError::Refused(format!(
+            "{shown} already sets {STATE_KEY}; nothing written"
+        )));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(failed)?;
+    let separator = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    let line = format!("{separator}{STATE_KEY}={}\n", key.encode());
+    file.write_all(line.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
+    let _ = writeln!(
+        out,
+        "Wrote a new state key ({}) to {shown}. Keep a copy: without it, a stage sealed with it \
+         cannot be read.",
+        StateKey::new(key).id()
+    );
+    Ok(())
+}
+
 impl<S: StateStore> Cli<'_, S> {
     /// Run one command; returns the exit code: 0 success, 1 failure or cancelled, 2 bad usage.
     /// `env` is the environment: it picks the stage and colour, and is the first secret source.
@@ -231,6 +430,16 @@ impl<S: StateStore> Cli<'_, S> {
                 return 2;
             }
         };
+        if let Some(StateCommand::Keygen { write }) = &args.state {
+            let styles = Styles::new(args.color.enabled(&*env, self.terminal));
+            return match keygen(write.as_deref(), out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    let _ = writeln!(out, "{} {e}", styles.paint(Role::Error, "error:"));
+                    1
+                }
+            };
+        }
         let Some(stage) =
             args.stage.clone().or_else(|| env("CRUCIBLE_STAGE")).or_else(|| env("USER"))
         else {
@@ -282,7 +491,51 @@ impl<S: StateStore> Cli<'_, S> {
             Env::from_fn(move |key| env(key))
         });
         let secrets = Rc::new(Secrets::for_stage(stage, env, self.sources).await?);
-        let session = self.engine.open(stage)?;
+        let mut keys = Keys::from_sources(&secrets, STATE_KEY, STATE_PASSPHRASE)?;
+        let keyring = match self.engine.store().keyring(stage)? {
+            Some(bytes) => Some(Keyring::parse(stage, &bytes)?),
+            None => None,
+        };
+        let sealing = matches!(args.state, Some(StateCommand::Seal));
+        if keys.is_empty() {
+            match (&keyring, self.prompt) {
+                (Some(keyring), Some(prompt)) if keyring.has_passphrase() => {
+                    keys.push_passphrase(ask(prompt, &format!("Passphrase for {stage}: "))?);
+                }
+                (None, Some(prompt)) if sealing => {
+                    keys.push_passphrase(new_passphrase(prompt, stage)?);
+                }
+                (None, None) if sealing => {
+                    return Err(SealError::NoKey(format!(
+                        "no key to seal {stage} with: set {STATE_KEY} (state keygen makes one) or \
+                         {STATE_PASSPHRASE}, or run at a terminal to type a passphrase"
+                    ))
+                    .into());
+                }
+                _ => {}
+            }
+        }
+        let mut session = self.engine.open_with(stage, &keys.refs())?;
+        if session.sealing() == Sealing::SealedNow {
+            let _ = writeln!(
+                out,
+                "Sealed the state of {stage} ({} rows); its keyring holds {}.",
+                session.rows()?.len(),
+                holds(session.keyring())
+            );
+        }
+        if let Some(state) = &args.state {
+            return self.state_command(
+                state,
+                args.yes,
+                &mut session,
+                &secrets,
+                keys,
+                input,
+                out,
+                styles,
+            );
+        }
         if let Some(fqn) = args.target.as_deref().filter(|_| args.command == "unprotect") {
             let question = format!("Let plans delete or replace {fqn} in {stage}?");
             if !args.yes && !confirm(input, out, &question) {
@@ -333,5 +586,116 @@ impl<S: StateStore> Cli<'_, S> {
         let report = session.apply(&plan).await?;
         print_report(out, &report, styles);
         Ok(if report.succeeded() { 0 } else { 1 })
+    }
+
+    /// The keys `state rekey` and `state rekey --add` wrap the data key under.
+    fn new_keys(&self, secrets: &Secrets, stage: &StageId) -> Result<Keys, Error> {
+        let mut keys = Keys::from_sources(secrets, NEW_STATE_KEY, NEW_STATE_PASSPHRASE)?;
+        if keys.is_empty() {
+            let Some(prompt) = self.prompt else {
+                return Err(SealError::NoKey(format!(
+                    "no new key: set {NEW_STATE_KEY} or {NEW_STATE_PASSPHRASE}, or run at a \
+                     terminal to type a passphrase"
+                ))
+                .into());
+            };
+            keys.push_passphrase(new_passphrase(prompt, stage)?);
+        }
+        Ok(keys)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn state_command(
+        &self,
+        command: &StateCommand,
+        yes: bool,
+        session: &mut crate::engine::Session<'_, S>,
+        secrets: &Secrets,
+        mut keys: Keys,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        styles: Styles,
+    ) -> Result<u8, Error> {
+        let stage = session.stage().clone();
+        match command {
+            StateCommand::Keygen { .. } => Ok(2),
+            StateCommand::Seal => {
+                if session.sealing() == Sealing::Sealed {
+                    let _ = writeln!(
+                        out,
+                        "The state of {stage} is already sealed; its keyring holds {}.",
+                        holds(session.keyring())
+                    );
+                }
+                Ok(0)
+            }
+            StateCommand::Show(id) => {
+                let rows = session.rows()?;
+                let shown = match id {
+                    None => serde_json::Value::Object(
+                        rows.iter()
+                            .map(|r| (r.fqn.clone(), serde_json::to_value(r).unwrap_or_default()))
+                            .collect(),
+                    ),
+                    Some(id) => match rows.iter().find(|r| &r.fqn == id) {
+                        Some(row) => serde_json::to_value(row).unwrap_or_default(),
+                        None => {
+                            let error = styles.paint(Role::Error, "error:");
+                            let _ = writeln!(out, "{error} {stage} has no row {id}");
+                            return Ok(1);
+                        }
+                    },
+                };
+                let text = serde_json::to_string_pretty(&shown).unwrap_or_default();
+                let _ = writeln!(out, "{}", secret::redact(&text));
+                Ok(0)
+            }
+            StateCommand::Rekey(Rekey::Remove(id)) => {
+                let question = format!("Remove {id} from the keyring of {stage}?");
+                if !yes && !confirm(input, out, &question) {
+                    let _ = writeln!(out, "Cancelled; nothing changed.");
+                    return Ok(1);
+                }
+                session.remove_key(id)?;
+                let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                Ok(0)
+            }
+            StateCommand::Rekey(Rekey::Add) => {
+                let new = self.new_keys(secrets, &stage)?;
+                session.add_keys(&new.refs())?;
+                let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                Ok(0)
+            }
+            StateCommand::Rekey(Rekey::Replace) => {
+                let new = self.new_keys(secrets, &stage)?;
+                let question = format!(
+                    "Replace every key that opens {stage} with {}?",
+                    new.labels.join(" and ")
+                );
+                if !yes && !confirm(input, out, &question) {
+                    let _ = writeln!(out, "Cancelled; nothing changed.");
+                    return Ok(1);
+                }
+                session.rekey(&new.refs())?;
+                let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                Ok(0)
+            }
+            StateCommand::Rekey(Rekey::Rotate) => {
+                // The new data key is wrapped like the old one: a passphrase wrapping needs it.
+                let wants = session.keyring().is_some_and(Keyring::has_passphrase);
+                if let Some(prompt) = self.prompt.filter(|_| wants && !keys.passphrase) {
+                    keys.push_passphrase(ask(prompt, &format!("Passphrase for {stage}: "))?);
+                }
+                let old = session.keyring().map(|k| k.active.clone()).unwrap_or_default();
+                session.rotate_data_key(&keys.refs())?;
+                let new = session.keyring().map(|k| k.active.clone()).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "Sealed the {} rows of {stage} under a new data key, {new}, and dropped {old}.",
+                    session.rows()?.len()
+                );
+                Ok(0)
+            }
+        }
     }
 }

@@ -229,6 +229,15 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
 
 #[test]
 fn every_failed_request_recovers_on_the_next_run() {
+    every_failed_request_recovers_in(World::default);
+}
+
+#[test]
+fn every_failed_request_recovers_on_the_next_run_sealed() {
+    every_failed_request_recovers_in(World::sealed);
+}
+
+fn every_failed_request_recovers_in(new_world: fn() -> World) {
     let (counts, shapes) = reference();
     let mut runs = 0;
     let mut recovered_in_run = Vec::new();
@@ -236,7 +245,7 @@ fn every_failed_request_recovers_on_the_next_run() {
     for (step, &count) in counts.iter().enumerate() {
         for at in 0..count {
             for when in [When::Before, When::After] {
-                let world = World::default();
+                let world = new_world();
                 for p in &SCRIPT[..step] {
                     assert!(run(&world.engine(), program(p)).unwrap().1.succeeded());
                 }
@@ -286,9 +295,19 @@ fn every_failed_request_recovers_on_the_next_run() {
 
 #[test]
 fn every_crash_point_recovers() {
+    every_crash_point_recovers_in(World::default);
+}
+
+/// The same over a sealed store: the first write also seals the stage.
+#[test]
+fn every_crash_point_recovers_sealed() {
+    every_crash_point_recovers_in(World::sealed);
+}
+
+fn every_crash_point_recovers_in(new_world: fn() -> World) {
     let (_, shapes) = reference();
     let writes = {
-        let world = World::default();
+        let world = new_world();
         let crashing = Crashing::after(&world.store, usize::MAX);
         let api = world.api();
         let engine = world.engine_on(&crashing, &api);
@@ -298,7 +317,7 @@ fn every_crash_point_recovers() {
         usize::MAX - crashing.writes_left()
     };
     for crash_at in 0..writes {
-        let world = World::default();
+        let world = new_world();
         let crashing = Crashing::after(&world.store, crash_at);
         let api = world.api();
         let engine = world.engine_on(&crashing, &api);

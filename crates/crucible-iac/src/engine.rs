@@ -10,8 +10,11 @@ use crate::input::{pick, resolve};
 use crate::names::{StageId, new_instance_id};
 use crate::plan::{Plan, plan};
 use crate::resource::Providers;
+use crate::seal::{
+    KeyWrapper, Keyring, OpenKeyring, SealError, Sealing, finish_stage, open_stage, read_stage,
+};
 use crate::stack::Stack;
-use crate::state::{Lock, ResourceState, StateStore, StoreError};
+use crate::state::{Codec, Lock, ResourceState, StateStore, StoreError};
 
 /// Concurrent provider calls by default.
 pub const DEFAULT_CONCURRENCY: usize = 8;
@@ -25,6 +28,8 @@ pub enum Error {
     Store(#[from] StoreError),
     #[error(transparent)]
     Secret(#[from] crate::secret::SecretError),
+    #[error(transparent)]
+    Seal(#[from] SealError),
     #[error("this plan is for {plan}, but the session is for {session}")]
     WrongStage { plan: String, session: String },
     #[error("the state changed since this plan was made; plan again")]
@@ -37,6 +42,7 @@ pub struct Engine<S> {
     providers: Providers,
     concurrency: usize,
     new_id: Box<dyn Fn(&str) -> String>,
+    keys: Vec<Box<dyn KeyWrapper>>,
 }
 
 impl<S: StateStore> Engine<S> {
@@ -46,7 +52,20 @@ impl<S: StateStore> Engine<S> {
             providers,
             concurrency: DEFAULT_CONCURRENCY,
             new_id: Box::new(new_instance_id),
+            keys: Vec::new(),
         }
+    }
+
+    /// Open stages with `key` too. A plaintext stage opened with a key is sealed, under every
+    /// key the engine has; a sealed stage opens with any key its keyring holds. See
+    /// [`crate::seal`].
+    pub fn with_state_key(mut self, key: impl KeyWrapper + 'static) -> Self {
+        self.keys.push(Box::new(key));
+        self
+    }
+
+    fn wrappers<'k>(&'k self, keys: &[&'k dyn KeyWrapper]) -> Vec<&'k dyn KeyWrapper> {
+        self.keys.iter().map(|k| &**k as &dyn KeyWrapper).chain(keys.iter().copied()).collect()
     }
 
     /// At most `n` provider calls at once (at least 1).
@@ -67,13 +86,32 @@ impl<S: StateStore> Engine<S> {
     }
 
     /// Lock `stage` for this session. Fails with [`StoreError::Locked`] while another session
-    /// (here or in another process) holds it.
+    /// (here or in another process) holds it. With the engine's keys, a plaintext stage is
+    /// sealed, and a sealing or rotation a crash interrupted is finished; every row must open,
+    /// or nothing is written and the error names the row.
     pub fn open(&self, stage: &StageId) -> Result<Session<'_, S>, StoreError> {
+        self.open_with(stage, &[])
+    }
+
+    /// [`Engine::open`] with `keys` as well as the engine's own.
+    pub fn open_with(
+        &self,
+        stage: &StageId,
+        keys: &[&dyn KeyWrapper],
+    ) -> Result<Session<'_, S>, StoreError> {
         let since =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let holder = format!("process {} (since unix time {since})", std::process::id());
         let lock = self.store.lock(stage, &holder)?;
-        Ok(Session { engine: self, stage: stage.clone(), _lock: lock })
+        let (keyring, sealing) = open_stage(&self.store, stage, &self.wrappers(keys))?;
+        let codec = Codec::new(stage, keyring.as_ref().map(OpenKeyring::sealer));
+        Ok(Session { engine: self, stage: stage.clone(), codec, keyring, sealing, _lock: lock })
+    }
+
+    /// The stage's rows, sorted by fqn, opened with the engine's keys, without taking the lock or
+    /// writing anything.
+    pub fn read(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+        read_stage(&self.store, stage, &self.wrappers(&[]))
     }
 }
 
@@ -81,6 +119,9 @@ impl<S: StateStore> Engine<S> {
 pub struct Session<'e, S> {
     engine: &'e Engine<S>,
     stage: StageId,
+    codec: Codec,
+    keyring: Option<OpenKeyring>,
+    sealing: Sealing,
     _lock: Lock<'e>,
 }
 
@@ -100,11 +141,74 @@ impl<S: StateStore> Session<'_, S> {
         Stack::new(self.stage.clone())
     }
 
+    /// What opening the stage did about sealing.
+    pub fn sealing(&self) -> Sealing {
+        self.sealing
+    }
+
+    /// The stage's keyring, if its state is sealed.
+    pub fn keyring(&self) -> Option<&Keyring> {
+        self.keyring.as_ref().map(OpenKeyring::keyring)
+    }
+
+    fn open_keyring(&self) -> Result<OpenKeyring, Error> {
+        let not_sealed = || {
+            SealError::Refused(format!("the state of {} is not sealed; seal it first", self.stage))
+        };
+        Ok(self.keyring.clone().ok_or_else(not_sealed)?)
+    }
+
+    /// Write `ring` as the stage's keyring, and seal and open with it from now on.
+    fn keep(&mut self, ring: OpenKeyring) -> Result<(), Error> {
+        self.engine.store.put_keyring(&self.stage, &ring.keyring().to_bytes()?)?;
+        self.codec = Codec::new(&self.stage, Some(ring.sealer()));
+        self.keyring = Some(ring);
+        Ok(())
+    }
+
+    /// Wrap the data key under `keys` too (`state rekey --add`). One keyring write.
+    pub fn add_keys(&mut self, keys: &[&dyn KeyWrapper]) -> Result<(), Error> {
+        let mut ring = self.open_keyring()?;
+        ring.add(keys)?;
+        self.keep(ring)
+    }
+
+    /// Wrap the data key under `keys` only, so no other key opens the stage (`state rekey`).
+    /// One keyring write.
+    pub fn rekey(&mut self, keys: &[&dyn KeyWrapper]) -> Result<(), Error> {
+        let mut ring = self.open_keyring()?;
+        ring.replace(keys)?;
+        self.keep(ring)
+    }
+
+    /// Drop the key with wrapper id `id` (`state rekey --remove`); refused for the last one.
+    /// One keyring write.
+    pub fn remove_key(&mut self, id: &str) -> Result<(), Error> {
+        let mut ring = self.open_keyring()?;
+        ring.remove(id)?;
+        self.keep(ring)
+    }
+
+    /// Seal every row under a new data key and drop the old one (`state rekey
+    /// --rotate-data-key`). The new key is wrapped by the same keys as the old, so the engine's
+    /// keys and `keys` must open every one of the old key's wrappings. Writes the keyring with
+    /// both keys, each row, then the keyring without the old key; until the last write both
+    /// keys open rows, and a crash converges on the next locked run.
+    pub fn rotate_data_key(&mut self, keys: &[&dyn KeyWrapper]) -> Result<(), Error> {
+        let mut ring = self.open_keyring()?;
+        ring.rotate(&self.engine.wrappers(keys))?;
+        self.engine.store.put_keyring(&self.stage, &ring.keyring().to_bytes()?)?;
+        finish_stage(&self.engine.store, &self.stage, &mut ring)?;
+        self.codec = Codec::new(&self.stage, Some(ring.sealer()));
+        self.keyring = Some(ring);
+        Ok(())
+    }
+
     /// The current state rows, sorted by fqn.
     pub fn rows(&self) -> Result<Vec<ResourceState>, Error> {
-        let mut rows = self.engine.store.list(&self.stage)?;
-        rows.sort_by(|a, b| a.fqn.cmp(&b.fqn));
-        Ok(rows)
+        let stored = self.engine.store.list(&self.stage)?;
+        let rows = stored.iter().map(|(fqn, bytes)| self.codec.decode(fqn, bytes));
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn check_stage(&self, stage: &StageId) -> Result<(), Error> {
@@ -136,8 +240,8 @@ impl<S: StateStore> Session<'_, S> {
             return Err(Error::StalePlan);
         }
         let engine = self.engine;
-        Ok(apply(&engine.store, &engine.providers, &*engine.new_id, engine.concurrency, plan)
-            .await?)
+        let store = (&engine.store, &self.codec);
+        Ok(apply(store, &engine.providers, &*engine.new_id, engine.concurrency, plan).await?)
     }
 
     /// Lift a resource's protection in state ([`Stack::protect`]), so a plan may delete or
@@ -148,7 +252,7 @@ impl<S: StateStore> Session<'_, S> {
             return Ok(false);
         };
         row.protected = false;
-        self.engine.store.put(&self.stage, &row)?;
+        self.engine.store.put(&self.stage, &row.fqn, &self.codec.encode(&row)?)?;
         Ok(true)
     }
 

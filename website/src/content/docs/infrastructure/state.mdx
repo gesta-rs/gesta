@@ -63,12 +63,16 @@ characters; this example uses short fixed ones.
 
 Empty and false fields are left out.
 
+A [sealed](/infrastructure/encrypted-state/) stage keeps the same files, each holding the row
+encrypted instead, and a `.keyring.json` beside them that holds the key to open them.
+
 Each file is written to a temporary file, synced, then renamed over the row, so a crash leaves the
 old row or the new one, never a torn one. On Unix the files are readable only by their owner and
 the directories are `0700`.
 
 :::caution
-`.crucible/` belongs in `.gitignore`. State holds the ids of everything a stage owns.
+`.crucible/` belongs in `.gitignore`. State holds the ids of everything a stage owns, unless it is
+[sealed](/infrastructure/encrypted-state/).
 :::
 
 State is kept on the machine that runs the program. Remote state on a Durable Object, which several
@@ -107,8 +111,8 @@ recording what it did.
 
 ## The lock
 
-A run takes the stage's lock before it reads state: every command takes it except `unlock`, and
-`plan` does too. The lock is a `.lock` file in the stage's directory, created only if it does not
+A run takes the stage's lock before it reads state: every command takes it except `unlock` and
+`state keygen`, and `plan` does too. The lock is a `.lock` file in the stage's directory, created only if it does not
 exist, holding who took it. It is removed when the run ends.
 
 A second run on the same stage fails at once. For the bank's `dev` stage:

@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use crucible_core::Migration;
 use crucible_core::bindings::{Binding, D1, Queue as QueueOf, R2};
+use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::secrets::{Command, DotEnv, SecretSource};
 use crucible_iac::{
     Cli, Cx, Diff, Engine, Input, LocalFileStore, Lock, MemoryStore, Prior, Provider,
@@ -528,7 +529,8 @@ impl World {
     }
 
     fn row(&self, fqn: &str) -> ResourceState {
-        self.store.list(&dev()).unwrap().into_iter().find(|r| r.fqn == fqn).unwrap()
+        let rows = self.engine_on(&self.store).read(&dev()).unwrap();
+        rows.into_iter().find(|r| r.fqn == fqn).unwrap()
     }
 }
 
@@ -784,16 +786,23 @@ impl StateStore for Crashing<'_> {
     fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder)
     }
-    fn list(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage)
     }
-    fn put(&self, stage: &StageId, row: &ResourceState) -> Result<(), StoreError> {
+    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, row)
+        self.inner.put(stage, fqn, row)
     }
     fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn)
+    }
+    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage)
+    }
+    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_keyring(stage, keyring)
     }
     fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
         self.inner.force_unlock(stage)
@@ -868,7 +877,9 @@ fn secrets_are_kept_as_a_name_and_a_hash() {
 fn sources(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
     vec![
         DotEnv::file(format!(".env.{}", stage.stage())).optional().into(),
-        Command::new("op", ["read", "op://shop/{key}/credential"]).into(),
+        Command::new("op", ["read", "op://shop/{key}/credential"])
+            .keys(["API_KEY", "STRIPE_KEY"])
+            .into(),
     ]
 }
 // ANCHOR_END: sources
@@ -889,7 +900,38 @@ fn an_infisical_source_reads_the_stage_s_environment() {
 #[test]
 fn sources_are_built_per_stage() {
     let described: Vec<String> = sources(&dev()).iter().map(|s| s.describe()).collect();
-    assert_eq!(described, ["dotenv .env.dev", "command op read op://shop/{key}/credential"]);
+    assert_eq!(
+        described,
+        ["dotenv .env.dev", "command op read op://shop/{key}/credential (for API_KEY, STRIPE_KEY)"]
+    );
+}
+
+// ---- sealed state --------------------------------------------------------------------------
+
+/// An engine whose stages are sealed with `key`, as a library uses one without the command line.
+fn sealed_engine(key: &str) -> Result<Engine<MemoryStore>, crucible_iac::seal::SealError> {
+    // ANCHOR: state-key
+    let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()))
+        .with_state_key(StateKey::new(Key::parse(key)?));
+    // ANCHOR_END: state-key
+    Ok(engine)
+}
+
+#[test]
+fn an_engine_with_a_state_key_seals_what_it_writes() {
+    let key = Key::generate().unwrap().encode();
+    let engine = sealed_engine(&key).unwrap();
+    let session = engine.open(&dev()).unwrap();
+    assert_eq!(session.sealing(), crucible_iac::Sealing::SealedNow);
+    drop(session);
+    assert!(engine.store().keyring(&dev()).unwrap().is_some());
+    // Another key opens nothing.
+    let other = Key::generate().unwrap().encode();
+    let wrong = sealed_engine(&other).unwrap();
+    let keyring = engine.store().keyring(&dev()).unwrap().unwrap();
+    wrong.store().put_keyring(&dev(), &keyring).unwrap();
+    let error = wrong.open(&dev()).unwrap_err().to_string();
+    assert!(error.contains("does not open the keyring of shop/dev"), "{error}");
 }
 
 // ANCHOR: stack-secret

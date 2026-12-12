@@ -1,0 +1,417 @@
+//! Sealed state through the engine: sealing a stage, refusing what fails authentication, and
+//! converging after a crash at every write.
+
+mod support;
+
+use std::collections::BTreeMap;
+
+use crucible_iac::seal::{Key, Passphrase, StateKey};
+use crucible_iac::{
+    Engine, LocalFileStore, MemoryStore, ResourceState, Sealing, Stack, StageId, StateStore,
+    StoreError,
+};
+use support::*;
+
+fn app(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 128 });
+    stack.add("logs", Bucket::new("us"));
+}
+
+/// Everything the store holds for the stage: its rows and its keyring, as bytes.
+fn snapshot(store: &MemoryStore) -> (BTreeMap<String, Vec<u8>>, Option<Vec<u8>>) {
+    (store.list(&stage()).unwrap(), store.keyring(&stage()).unwrap())
+}
+
+fn sealed_engine<'w>(world: &'w World, key: &Key) -> Engine<&'w MemoryStore> {
+    world.engine().with_state_key(StateKey::new(key.clone()))
+}
+
+/// The error opening the stage gives, and a check that it wrote nothing.
+fn refusal(world: &World, engine: &Engine<&MemoryStore>) -> String {
+    let before = snapshot(&world.store);
+    let error = engine.open(&stage()).expect_err("opening should fail");
+    assert_eq!(snapshot(&world.store), before, "a refused open wrote: {error}");
+    let text = error.to_string();
+    assert!(text.contains("app/test"), "the error should name the stage: {text}");
+    text
+}
+
+#[test]
+fn a_key_seals_a_plaintext_stage_on_its_next_run() {
+    let world = World::default();
+    deploy(&world, &app);
+    let plain = world.rows();
+    assert!(world.store.keyring(&stage()).unwrap().is_none());
+
+    let key = Key::generate().unwrap();
+    let engine = sealed_engine(&world, &key);
+    let session = engine.open(&stage()).unwrap();
+    assert_eq!(session.sealing(), Sealing::SealedNow);
+    assert_eq!(session.rows().unwrap(), plain);
+    drop(session);
+
+    let (rows, keyring) = snapshot(&world.store);
+    assert_eq!(rows.len(), 3);
+    for (fqn, bytes) in &rows {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.starts_with(r#"{"sealed":1,"dek":"d1","#), "{fqn}: {text}");
+    }
+    let keyring: serde_json::Value = serde_json::from_slice(&keyring.unwrap()).unwrap();
+    assert_eq!(keyring["sealing"], false);
+    assert_eq!(keyring["data_keys"][0]["wrappings"][0]["wrapper"], StateKey::new(key.clone()).id());
+
+    // Later runs open it, and change nothing more to do so.
+    let before = snapshot(&world.store);
+    let session = engine.open(&stage()).unwrap();
+    assert_eq!(session.sealing(), Sealing::Sealed);
+    drop(session);
+    assert_eq!(snapshot(&world.store), before);
+    assert_eq!(engine.read(&stage()).unwrap(), plain);
+}
+
+#[test]
+fn a_sealed_world_deploys_and_destroys_like_a_plain_one() {
+    let world = World::sealed();
+    let (_, report) = deploy(&world, &app);
+    assert!(report.succeeded(), "{report:#?}");
+    assert_settled(&world, Some(&app));
+    let (rows, keyring) = snapshot(&world.store);
+    assert!(keyring.is_some());
+    assert!(rows.values().all(|r| r.starts_with(br#"{"sealed":1,"#)));
+    run(&world.engine(), None).unwrap();
+    assert_settled(&world, None);
+    assert!(world.cloud.shape().is_empty());
+}
+
+#[test]
+fn sealed_files_hold_no_known_plaintext() {
+    let dir = TempDir::new("sealed-files");
+    let store = LocalFileStore::new(&*dir);
+    let world = World::sealed();
+    let named = |stack: &mut Stack| {
+        app(stack);
+        stack.add(
+            "archive",
+            Bucket { name: Some("the-archive-bucket".into()), ..Bucket::new("eu") },
+        );
+    };
+    run(&world.engine_on(&store), Some(&named)).unwrap();
+    let rows = world.engine_on(&store).read(&stage()).unwrap();
+    // Whatever the rows hold, other than their fqns (which name the files). Each is long enough
+    // that random base64 holds it by chance with negligible probability.
+    let mut known: Vec<String> =
+        ["Fake.Bucket", "Fake.Function", "the-archive-bucket", "resource_type"]
+            .map(String::from)
+            .to_vec();
+    for row in &rows {
+        known.push(row.instance_id.clone());
+        let attrs = row.attrs.as_ref().unwrap();
+        known.push(attrs["name"].as_str().unwrap().to_owned());
+    }
+    let stage_dir = store.stage_dir(&stage());
+    let mut files = 0;
+    for entry in std::fs::read_dir(&stage_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for word in &known {
+            assert!(!text.contains(word.as_str()), "{} holds {word:?}:\n{text}", path.display());
+        }
+        files += 1;
+    }
+    // Four rows and the keyring; the lock is gone with the session.
+    assert_eq!(files, 5);
+    assert!(stage_dir.join(".keyring.json").exists());
+    assert_eq!(world.engine_on(&store).read(&stage()).unwrap(), rows);
+}
+
+#[test]
+fn a_resource_named_like_the_keyring_is_just_a_row() {
+    let dir = TempDir::new("keyring-name");
+    let store = LocalFileStore::new(&*dir);
+    let world = World::sealed();
+    let program = |stack: &mut Stack| {
+        stack.add("_keyring", Bucket::new("eu"));
+    };
+    let (_, report) = run(&world.engine_on(&store), Some(&program)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let rows = world.engine_on(&store).read(&stage()).unwrap();
+    assert_eq!(rows.iter().map(|r| r.fqn.as_str()).collect::<Vec<_>>(), ["_keyring"]);
+    assert!(store.keyring(&stage()).unwrap().is_some());
+}
+
+#[test]
+fn a_sealed_stage_needs_a_key_that_opens_its_keyring() {
+    let world = World::sealed();
+    deploy(&world, &app);
+    let ids = StateKey::new(world.key.clone().unwrap()).id().to_owned();
+
+    // Engines with no key, or only others: the world's own engines hold the right one.
+    let bare = || Engine::new(&world.store, world.providers());
+    let text = refusal(&world, &bare());
+    assert!(text.contains("CRUCIBLE_STATE_KEY") && text.contains(&ids), "{text}");
+
+    let wrong = Key::generate().unwrap();
+    let text = refusal(&world, &bare().with_state_key(StateKey::new(wrong.clone())));
+    assert!(text.contains(StateKey::new(wrong).id()) && text.contains(&ids), "{text}");
+
+    let text = refusal(&world, &bare().with_state_key(Passphrase::with_cost("x", 256, 1, 1)));
+    assert!(text.contains("passphrase") && text.contains(&ids), "{text}");
+}
+
+#[test]
+fn rows_that_were_changed_moved_or_left_plaintext_are_refused() {
+    let world = World::sealed();
+    deploy(&world, &app);
+    let (rows, _) = snapshot(&world.store);
+    let (photos, logs) = (rows["photos"].clone(), rows["logs"].clone());
+
+    let flipped = {
+        let mut envelope: serde_json::Value = serde_json::from_slice(&photos).unwrap();
+        let text = envelope["ciphertext"].as_str().unwrap();
+        let first = if text.starts_with('A') { "B" } else { "A" };
+        envelope["ciphertext"] = format!("{first}{}", &text[1..]).into();
+        serde_json::to_vec(&envelope).unwrap()
+    };
+    let plaintext = serde_json::to_vec(&world.engine().read(&stage()).unwrap()[0]).unwrap();
+    let cases: [(&str, &str, Vec<u8>, &str); 3] = [
+        ("a changed row", "photos", flipped, "failed authentication"),
+        ("a row moved to another fqn", "photos", logs.clone(), "failed authentication"),
+        ("a plaintext row", "logs", plaintext, "is plaintext"),
+    ];
+    for (case, fqn, bytes, expected) in cases {
+        world.store.put(&stage(), fqn, &bytes).unwrap();
+        let text = refusal(&world, &world.engine());
+        assert!(text.contains(expected) && text.contains(fqn), "{case}: {text}");
+        let failed = world.engine().read(&stage());
+        assert!(matches!(failed, Err(StoreError::Seal(_))), "{case}: {failed:?}");
+        world.store.put(&stage(), "photos", &photos).unwrap();
+        world.store.put(&stage(), "logs", &logs).unwrap();
+    }
+    world.engine().open(&stage()).unwrap();
+}
+
+#[test]
+fn rows_and_keyrings_from_another_stage_are_refused() {
+    let world = World::sealed();
+    deploy(&world, &app);
+    let other = StageId::new("app", "other").unwrap();
+    let engine = world.engine();
+    drop(engine.open(&other).unwrap()); // sealed, with its own data key, under the same key
+    let (rows, keyring) = snapshot(&world.store);
+
+    // A row copied from the test stage into the other one.
+    world.store.put(&other, "photos", &rows["photos"]).unwrap();
+    let error = engine.open(&other).err().unwrap().to_string();
+    assert!(error.contains("app/other") && error.contains("photos"), "{error}");
+    assert!(error.contains("failed authentication"), "{error}");
+    world.store.delete(&other, "photos").unwrap();
+
+    // The test stage's keyring and rows copied whole into the other one.
+    world.store.put_keyring(&other, keyring.as_ref().unwrap()).unwrap();
+    for (fqn, bytes) in &rows {
+        world.store.put(&other, fqn, bytes).unwrap();
+    }
+    let error = engine.open(&other).err().unwrap().to_string();
+    assert!(error.contains("app/other") && error.contains("failed authentication"), "{error}");
+}
+
+#[test]
+fn a_sealed_row_in_a_stage_without_a_keyring_is_refused() {
+    let world = World::sealed();
+    deploy(&world, &app);
+    let (rows, _) = snapshot(&world.store);
+    let plain = World::default();
+    for (fqn, bytes) in &rows {
+        plain.store.put(&stage(), fqn, bytes).unwrap();
+    }
+    let error = plain.engine().open(&stage()).err().unwrap().to_string();
+    assert!(error.contains("sealed") && error.contains("no keyring"), "{error}");
+}
+
+/// Crash at every write of sealing a stage that has rows, then open it again: each run ends
+/// with every row sealed, the keyring finished, and the rows unchanged.
+#[test]
+fn every_crash_while_sealing_converges() {
+    let mut crashes = 0;
+    for writes in 0.. {
+        let world = World::default();
+        deploy(&world, &app);
+        let plain = world.rows();
+        let key = Key::generate().unwrap();
+        let crashing = Crashing::after(&world.store, writes);
+        let crashed = world.engine_on(&crashing).with_state_key(StateKey::new(key.clone()));
+        match crashed.open(&stage()) {
+            Ok(session) => {
+                assert_eq!(session.sealing(), Sealing::SealedNow);
+                break;
+            }
+            Err(StoreError::Io { .. }) => crashes += 1,
+            Err(e) => panic!("crash after {writes} writes: {e}"),
+        }
+        let engine = sealed_engine(&world, &key);
+        let session = engine.open(&stage()).unwrap();
+        let at = format!("crash after {writes} writes");
+        assert_eq!(session.rows().unwrap(), plain, "{at}");
+        drop(session);
+        let (rows, keyring) = snapshot(&world.store);
+        assert!(rows.values().all(|r| r.starts_with(br#"{"sealed":1,"#)), "{at}");
+        let keyring: serde_json::Value = serde_json::from_slice(&keyring.unwrap()).unwrap();
+        assert_eq!(keyring["sealing"], false, "{at}");
+    }
+    // The sealing mark, three rows, and the finished keyring.
+    assert_eq!(crashes, 5);
+}
+
+#[test]
+fn an_empty_stage_is_sealed_in_one_write() {
+    let world = World::default();
+    let key = Key::generate().unwrap();
+    let crashing = Crashing::after(&world.store, 1);
+    let engine = world.engine_on(&crashing).with_state_key(StateKey::new(key));
+    assert_eq!(engine.open(&stage()).unwrap().sealing(), Sealing::SealedNow);
+    assert_eq!(crashing.writes_left(), 0);
+}
+
+#[test]
+fn a_session_reports_a_plain_stage() {
+    let world = World::default();
+    deploy(&world, &app);
+    let engine = world.engine();
+    let session = engine.open(&stage()).unwrap();
+    assert_eq!(session.sealing(), Sealing::Plain);
+    let rows: Vec<ResourceState> = session.rows().unwrap();
+    assert_eq!(rows.len(), 3);
+}
+
+// ---- changing the keys --------------------------------------------------------------------
+
+/// Whether `key` alone opens the stage.
+fn opens(world: &World, key: &dyn KeyWrapperBox) -> bool {
+    key.engine(world).open(&stage()).is_ok()
+}
+
+/// A key wrapper that can make an engine holding only itself.
+trait KeyWrapperBox {
+    fn engine<'w>(&self, world: &'w World) -> Engine<&'w MemoryStore>;
+}
+
+impl KeyWrapperBox for Key {
+    fn engine<'w>(&self, world: &'w World) -> Engine<&'w MemoryStore> {
+        Engine::new(&world.store, world.providers()).with_state_key(StateKey::new(self.clone()))
+    }
+}
+
+impl KeyWrapperBox for &str {
+    fn engine<'w>(&self, world: &'w World) -> Engine<&'w MemoryStore> {
+        Engine::new(&world.store, world.providers()).with_state_key(passphrase(self))
+    }
+}
+
+fn passphrase(text: &str) -> Passphrase {
+    Passphrase::with_cost(text, 256, 1, 1)
+}
+
+#[test]
+fn keys_are_added_removed_and_replaced_in_one_write_each() {
+    let world = World::sealed();
+    deploy(&world, &app);
+    let old = world.key.clone().unwrap();
+    let new = Key::generate().unwrap();
+    let engine = world.engine();
+
+    // Each change is one keyring write: a crash before it changes nothing.
+    let crashing = Crashing::after(&world.store, 0);
+    let crashed = world.engine_on(&crashing);
+    let mut session = crashed.open(&stage()).unwrap();
+    let failed = session.add_keys(&[&StateKey::new(new.clone())]);
+    assert!(matches!(failed, Err(crucible_iac::Error::Store(StoreError::Io { .. }))), "{failed:?}");
+    drop(session);
+    assert!(opens(&world, &old) && !opens(&world, &new));
+
+    let mut session = engine.open(&stage()).unwrap();
+    session.add_keys(&[&StateKey::new(new.clone())]).unwrap();
+    drop(session);
+    assert!(opens(&world, &old) && opens(&world, &new));
+
+    let mut session = engine.open(&stage()).unwrap();
+    let old_id = StateKey::new(old.clone()).id().to_owned();
+    session.remove_key(&old_id).unwrap();
+    assert_eq!(session.keyring().unwrap().wrapper_ids(), [StateKey::new(new.clone()).id()]);
+    let last = session.remove_key(StateKey::new(new.clone()).id());
+    assert!(last.unwrap_err().to_string().contains("the only key"));
+    drop(session);
+    assert!(!opens(&world, &old) && opens(&world, &new));
+
+    let session_engine = new.engine(&world);
+    let mut session = session_engine.open(&stage()).unwrap();
+    session.rekey(&[&passphrase("team passphrase")]).unwrap();
+    drop(session);
+    assert!(!opens(&world, &new) && opens(&world, &"team passphrase"));
+    assert_eq!("team passphrase".engine(&world).read(&stage()).unwrap().len(), 3);
+}
+
+#[test]
+fn a_plain_stage_has_no_keys_to_change() {
+    let world = World::default();
+    deploy(&world, &app);
+    let engine = world.engine();
+    let mut session = engine.open(&stage()).unwrap();
+    let refused = session.add_keys(&[&StateKey::new(Key::generate().unwrap())]);
+    assert!(refused.unwrap_err().to_string().contains("not sealed"));
+    assert!(world.store.keyring(&stage()).unwrap().is_none());
+}
+
+/// Crash at every write of a data key rotation, then open the stage again: each run ends with
+/// every row under the new data key, the old one dropped, and the rows unchanged.
+#[test]
+fn every_crash_while_rotating_the_data_key_converges() {
+    let mut crashes = 0;
+    for writes in 0.. {
+        let world = World::sealed();
+        deploy(&world, &app);
+        let rows = world.rows();
+        let crashing = Crashing::after(&world.store, writes);
+        let crashed = world.engine_on(&crashing);
+        let mut session = crashed.open(&stage()).unwrap();
+        match session.rotate_data_key(&[]) {
+            Ok(()) => {
+                assert_eq!(session.keyring().unwrap().active, "d2");
+                break;
+            }
+            Err(crucible_iac::Error::Store(StoreError::Io { .. })) => crashes += 1,
+            Err(e) => panic!("crash after {writes} writes: {e}"),
+        }
+        drop(session);
+        let at = format!("crash after {writes} writes");
+        let engine = world.engine();
+        let session = engine.open(&stage()).unwrap();
+        assert_eq!(session.rows().unwrap(), rows, "{at}");
+        let keyring = session.keyring().unwrap().clone();
+        drop(session);
+        assert_eq!(keyring.data_keys.len(), 1, "{at}");
+        let dek = format!(r#""dek":"{}""#, keyring.active);
+        for (fqn, bytes) in world.store.list(&stage()).unwrap() {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains(&dek), "{at}: {fqn} {text}");
+        }
+    }
+    // The keyring with the new key, three rows, and the keyring without the old one.
+    assert_eq!(crashes, 5);
+}
+
+#[test]
+fn a_rotation_needs_every_key_that_wraps_the_data_key() {
+    let world = World::sealed();
+    deploy(&world, &app);
+    let engine = world.engine();
+    let mut session = engine.open(&stage()).unwrap();
+    session.add_keys(&[&passphrase("team passphrase")]).unwrap();
+    let before = snapshot(&world.store);
+    let refused = session.rotate_data_key(&[]).unwrap_err().to_string();
+    assert!(refused.contains("passphrase:"), "{refused}");
+    assert_eq!(snapshot(&world.store), before);
+    session.rotate_data_key(&[&passphrase("team passphrase")]).unwrap();
+    drop(session);
+    assert!(opens(&world, &"team passphrase") && opens(&world, &world.key.clone().unwrap()));
+}

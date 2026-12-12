@@ -20,9 +20,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::{
-    Engine, Error, Lock, MemoryStore, Plan, Report, ResourceState, Stack, StageId, StateStore,
-    StoreError,
+    Engine, Error, Lock, MemoryStore, Plan, Report, Stack, StageId, StateStore, StoreError,
 };
 use crucible_iac_cloudflare::{Api, Body, Method, Request, Response, Retry, Transport, providers};
 use futures_util::future::LocalBoxFuture;
@@ -641,16 +641,23 @@ impl StateStore for Crashing<'_> {
     fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder)
     }
-    fn list(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage)
     }
-    fn put(&self, stage: &StageId, row: &ResourceState) -> Result<(), StoreError> {
+    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, row)
+        self.inner.put(stage, fqn, row)
     }
     fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn)
+    }
+    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage)
+    }
+    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_keyring(stage, keyring)
     }
     fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
         self.inner.force_unlock(stage)
@@ -667,9 +674,16 @@ pub struct World {
     pub cloud: std::rc::Rc<Cloudflare>,
     pub store: MemoryStore,
     ids: std::rc::Rc<Cell<u64>>,
+    /// The state key every engine made here opens the stage with: a sealed world.
+    pub key: Option<Key>,
 }
 
 impl World {
+    /// A world whose state is sealed with a random key.
+    pub fn sealed() -> Self {
+        Self { key: Some(Key::generate().unwrap()), ..Self::default() }
+    }
+
     /// The API, without retries: tests inject every failure themselves.
     pub fn api(&self) -> Api {
         Api::with_retry(Fake(self.cloud.clone()), Retry::none())
@@ -677,11 +691,15 @@ impl World {
 
     pub fn engine_on<S: StateStore>(&self, store: S, api: &Api) -> Engine<S> {
         let ids = self.ids.clone();
-        Engine::new(store, providers(api)).with_instance_ids(move |_| {
+        let engine = Engine::new(store, providers(api)).with_instance_ids(move |_| {
             ids.set(ids.get() + 1);
             // Eight characters, like real suffixes, so `base` strips them.
             format!("i{:07}", ids.get())
-        })
+        });
+        match &self.key {
+            Some(key) => engine.with_state_key(StateKey::new(key.clone())),
+            None => engine,
+        }
     }
 
     pub fn engine(&self) -> Engine<&MemoryStore> {

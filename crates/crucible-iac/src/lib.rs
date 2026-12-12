@@ -52,6 +52,7 @@ mod input;
 mod names;
 mod plan;
 mod resource;
+pub mod seal;
 mod secret;
 pub mod secrets;
 mod stack;
@@ -59,12 +60,13 @@ mod state;
 pub mod style;
 
 pub use apply::{Report, StepReport, StepResult};
-pub use cli::{Cli, Runner, STATE_DIR, run};
+pub use cli::{Cli, PromptFn, Runner, STATE_DIR, run};
 pub use engine::{DEFAULT_CONCURRENCY, Engine, Error, Session};
 pub use input::{Input, REF_KEY, Reference, Unresolved};
 pub use names::{InvalidName, MAX_NAME_LEN, StageId};
 pub use plan::{Action, Plan, Step, Summary};
 pub use resource::{Cx, Diff, Prior, Provider, ProviderError, Providers, Resource};
+pub use seal::Sealing;
 pub use secret::{Secret, SecretError};
 pub use stack::{Declared, Handle, Stack};
 pub use state::{

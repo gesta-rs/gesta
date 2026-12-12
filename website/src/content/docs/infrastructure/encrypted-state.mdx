@@ -1,0 +1,203 @@
+---
+title: Encrypted state
+description: Seal a stage's state with a key or a passphrase so its files hold only ciphertext, then change the keys, rotate the data key and read sealed rows.
+sidebar:
+  order: 7
+---
+
+A stage's [state](/infrastructure/state/) can be **sealed**: every row is encrypted, and only a key
+or passphrase you keep opens it. A copied state directory, a backup or a stray commit then shows
+which resources a stage has, and nothing else.
+
+## Seal a stage
+
+```bash
+cargo run -p bank-infra -- state keygen --write .env.prod
+```
+
+```text
+Wrote a new state key (key:3f9a1c2d4e5f6a7b) to .env.prod. Keep a copy: without it, a stage sealed with it cannot be read.
+```
+
+`state keygen` makes a random key and appends `CRUCIBLE_STATE_KEY=…` to the file, creating it
+readable only by you. It refuses a file that already sets `CRUCIBLE_STATE_KEY`. Without `--write`, it
+prints the key. It needs no stage and no key.
+
+The key is looked up like any secret: in the environment, then in the runner's
+[secret sources](/infrastructure/secrets/). A runner with a `DotEnv` source for `.env.{stage}` finds
+this one on `prod`. The bank's runner reads only the environment, so export the variable there. The
+next run of any command on the stage seals it:
+
+```text
+Sealed the state of bank/prod (5 rows); its keyring holds key:3f9a1c2d4e5f6a7b.
+```
+
+From then on, every command needs the key, except `unlock` and `state keygen`. Without it, a run
+stops before the program runs:
+
+```text
+error: the state of bank/prod is sealed, and no key was given: set CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE (its keyring holds key:3f9a1c2d4e5f6a7b)
+```
+
+`state seal` seals a stage at once, and says so if it already is.
+
+## Keys and passphrases
+
+| variable | holds |
+|---|---|
+| `CRUCIBLE_STATE_KEY` | a key: 32 random bytes in base64url (43 characters), as `state keygen` makes |
+| `CRUCIBLE_STATE_PASSPHRASE` | a passphrase of at least 8 characters, stretched with Argon2id |
+| `CRUCIBLE_NEW_STATE_KEY`, `CRUCIBLE_NEW_STATE_PASSPHRASE` | what `state rekey` adds or replaces the keys with |
+
+A key suits CI and a secrets manager. A passphrase suits a person at a terminal. A stage can be
+opened by several of each: a team passphrase and a CI key, say.
+
+When no source holds either variable, a stage whose keyring holds a passphrase asks for it at a
+terminal: `Passphrase for bank/prod: `. Typing is not echoed. `state seal`, with neither set, asks for
+a new passphrase twice. Nothing is asked when the input is not a terminal.
+
+A value from any source is hidden from output, like every secret. A [`Command`](/infrastructure/secrets/#commands)
+source is asked for both names on every run, so limit it to the names it holds with `.keys`.
+
+## What a sealed stage keeps
+
+Each row file holds an envelope instead of the row:
+
+```json
+{"sealed":1,"dek":"d1","nonce":"…","ciphertext":"…"}
+```
+
+File names still show resource ids, and the `.lock` file still names its holder. Beside the rows,
+`.keyring.json` holds the stage's **data key**, the key rows are sealed with, encrypted once for
+each key or passphrase that opens it:
+
+```json
+{
+  "format": 1,
+  "active": "d1",
+  "sealing": false,
+  "data_keys": [
+    {
+      "id": "d1",
+      "wrappings": [
+        { "wrapper": "key:3f9a1c2d4e5f6a7b", "nonce": "…", "ciphertext": "…" },
+        {
+          "wrapper": "passphrase:81c0e2b4d6f8a1c3",
+          "argon2id": { "salt": "…", "m_kib": 65536, "t": 3, "p": 1 },
+          "nonce": "…",
+          "ciphertext": "…"
+        }
+      ]
+    }
+  ],
+  "mac": "…"
+}
+```
+
+The keyring holds no key in the clear. A wrapper's id is a hash, safe to show: it names which key or
+passphrase a wrapping belongs to. The `mac` authenticates the rest of the file with the data key, so
+an edited keyring is refused like an edited row.
+
+## What is refused
+
+A row is sealed with its stack, stage and id as associated data. It opens only as that row of that
+stage, and only unchanged. Each of these fails authentication:
+
+- a wrong key or passphrase;
+- a row changed by even one byte;
+- a row copied to another resource id, or into another stage;
+- a keyring copied from another stage;
+- a plaintext row in a sealed stage.
+
+The error names the stage and the row (or the keyring), and the run writes nothing:
+
+```text
+error: the row archive of bank/prod failed authentication: a wrong key, a changed file, or one moved from another resource or stage
+```
+
+Every row is checked when a run opens the stage, before the program runs.
+
+## Change the keys
+
+| command | does |
+|---|---|
+| `state rekey --add` | adds the new key or passphrase; the others still open the stage |
+| `state rekey --remove ID` | removes the key or passphrase with that id; refused for the last one |
+| `state rekey` | replaces every key and passphrase with the new one |
+
+Each takes the current key to open the stage, and the new one from `CRUCIBLE_NEW_STATE_KEY` or
+`CRUCIBLE_NEW_STATE_PASSPHRASE` (or asks for a new passphrase at a terminal). `--remove` and the
+replacing `state rekey` ask first, unless `--yes` is given. Each writes the keyring once, so a crash
+leaves the old keys or the new ones. Each prints what opens the stage now:
+
+```text
+The keyring of bank/prod holds key:3f9a1c2d4e5f6a7b, passphrase:81c0e2b4d6f8a1c3.
+```
+
+Changing keys does not touch the rows: the data key stays the same. Someone who kept a copy of the
+data key could still read state sealed with it. To be rid of it, rotate it.
+
+## Rotate the data key
+
+```bash
+cargo run -p bank-infra -- state rekey --rotate-data-key --stage prod
+```
+
+```text
+Sealed the 5 rows of bank/prod under a new data key, d2, and dropped d1.
+```
+
+The new data key is wrapped by the same keys and passphrases as the old one, so the run needs all of
+them: at a terminal, it asks for a passphrase it was not given.
+
+The rotation writes the keyring holding both data keys, then each row sealed again, then the keyring
+without the old key. Until the last write, rows open under either key. A run that stops part way
+leaves that keyring behind, and the next run on the stage finishes the rotation before anything
+else.
+
+## Read sealed state
+
+```bash
+cargo run -p bank-infra -- state show --stage prod
+```
+
+`state show` prints every row, opened, as one JSON object keyed by resource id. `state show ID` prints
+one row. Secret values the run has seen are replaced by `[redacted]`.
+
+## Crash safety
+
+Sealing a stage with rows writes the keyring marked `"sealing": true`, then each row sealed, then the
+keyring unmarked. Until the mark is gone, plaintext rows are accepted; after it, a plaintext row is
+refused as tampering. A run that stops part way leaves the mark, and the next run with a key finishes
+sealing. A stage with no rows yet is sealed in one write.
+
+The engine's test suites crash at every one of these writes and check that the next run converges.
+Its crash and fault suites, and the Cloudflare providers' suites, also run over sealed stores.
+
+## In a library
+
+A program that drives the engine without the command line gives it the key directly:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#state-key"
+```
+
+`Engine::with_state_key` takes any [`KeyWrapper`](/api/crucible_iac/seal/trait.KeyWrapper.html):
+a `StateKey` or a `Passphrase`. A plaintext stage opened by such an engine is sealed, and a sealed
+one opens with any key its keyring holds. `Session::rekey`, `add_keys`, `remove_key` and
+`rotate_data_key` are what the `state rekey` commands call.
+
+## How it works
+
+| part | how |
+|---|---|
+| data key | 32 random bytes per stage, from the operating system |
+| rows | XChaCha20-Poly1305 with a random 24-byte nonce, and `crucible-state-v1\0{stack}\0{stage}\0{fqn}` as associated data |
+| wrappings | XChaCha20-Poly1305, with `crucible-keyring-v1\0{stack}\0{stage}\0{data key id}` |
+| keyring `mac` | XChaCha20-Poly1305 under the active data key, over an empty message, with the keyring's fields as associated data |
+| key id | `key:` and the first 16 hex digits of SHA-256 over a fixed prefix and the key |
+| passphrase | Argon2id, 64 MiB, 3 passes, 1 lane, a random 16-byte salt kept in the wrapping |
+| passphrase id | `passphrase:` and the first 16 hex digits of SHA-256 over a fixed prefix and the stretched key |
+
+The ciphers come from the RustCrypto crates, in pure Rust. A keyring that asks for an Argon2id cost
+above 1 GiB, 16 passes or 16 lanes is refused, so a changed keyring cannot exhaust the machine. Keys
+are wiped from memory when dropped.

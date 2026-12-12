@@ -261,10 +261,15 @@ fn double_quoted(text: &str) -> Result<(String, &str), &'static str> {
 /// `{key}` in any argument is replaced by the key. Standard output, less one trailing newline,
 /// is the value. A non-zero exit is an error that shows the command's standard error with every
 /// secret value seen so far replaced by `[redacted]`.
+///
+/// Every run asks its sources for `CRUCIBLE_STATE_KEY` and `CRUCIBLE_STATE_PASSPHRASE` (see
+/// [`crate::seal`]). A command that fails for a name it does not hold should be limited to the
+/// names it does, with [`Command::keys`].
 pub struct Command {
     program: String,
     args: Vec<String>,
     timeout: Duration,
+    keys: Option<Vec<String>>,
     cache: RefCell<BTreeMap<String, String>>,
 }
 
@@ -280,8 +285,15 @@ impl Command {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
             timeout: Duration::from_secs(30),
+            keys: None,
             cache: RefCell::default(),
         }
+    }
+
+    /// Ask this command only for `keys`: for any other key it holds nothing, and is not run.
+    pub fn keys(mut self, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.keys = Some(keys.into_iter().map(Into::into).collect());
+        self
     }
 
     /// How long one run may take before it is killed. Default: 30 s.
@@ -358,10 +370,17 @@ impl SecretSource for Command {
     fn describe(&self) -> String {
         let line: Vec<&str> =
             std::iter::once(&self.program).chain(&self.args).map(String::as_str).collect();
-        secret::redact(&format!("command {}", line.join(" ")))
+        let only = match &self.keys {
+            Some(keys) => format!(" (for {})", keys.join(", ")),
+            None => String::new(),
+        };
+        secret::redact(&format!("command {}{only}", line.join(" ")))
     }
 
     fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        if self.keys.as_ref().is_some_and(|keys| !keys.iter().any(|k| k == key)) {
+            return Ok(None);
+        }
         if let Some(value) = self.cache.borrow().get(key) {
             return Ok(Some(value.clone()));
         }
@@ -571,6 +590,18 @@ mod tests {
         assert_eq!(source.get("A").unwrap().as_deref(), Some("value-of-A"));
         assert_eq!(source.get("B").unwrap().as_deref(), Some("value-of-B"));
         assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_limited_to_some_keys_is_not_run_for_others() {
+        let counter = scratch("limited").join("runs");
+        let source = sh(&format!("echo run >> '{}'; exit 1", counter.display())).keys(["A"]);
+        assert_eq!(source.get("CRUCIBLE_STATE_KEY").unwrap(), None);
+        assert!(!counter.exists());
+        assert!(source.get("A").is_err());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 1);
+        assert!(source.describe().ends_with(" (for A)"), "{}", source.describe());
     }
 
     #[cfg(unix)]

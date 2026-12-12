@@ -21,7 +21,7 @@ use crate::plan::{Action, Decision, Plan, decide};
 use crate::resource::{Cx, Erased, Providers};
 use crate::stack::Declared;
 use crate::state::{
-    Applied, Generation, ResourceState, STATE_FORMAT, StateStore, Status, StoreError,
+    Applied, Codec, Generation, ResourceState, STATE_FORMAT, StateStore, Status, StoreError,
 };
 use crate::style::{Role, Styles};
 
@@ -189,6 +189,7 @@ async fn run_graph<'a>(
 
 struct Run<'a, S> {
     store: &'a S,
+    codec: &'a Codec,
     providers: &'a Providers,
     stage: &'a StageId,
     new_id: &'a dyn Fn(&str) -> String,
@@ -211,7 +212,7 @@ impl<S: StateStore> Run<'_, S> {
     }
 
     fn put(&self, row: &ResourceState) -> Result<(), StoreError> {
-        self.store.put(self.stage, row)?;
+        self.store.put(self.stage, &row.fqn, &self.codec.encode(row)?)?;
         self.rows.borrow_mut().insert(row.fqn.clone(), row.clone());
         Ok(())
     }
@@ -426,7 +427,7 @@ impl<S: StateStore> Run<'_, S> {
 }
 
 pub(crate) async fn apply<S: StateStore>(
-    store: &S,
+    (store, codec): (&S, &Codec),
     providers: &Providers,
     new_id: &dyn Fn(&str) -> String,
     concurrency: usize,
@@ -434,6 +435,7 @@ pub(crate) async fn apply<S: StateStore>(
 ) -> Result<Report, StoreError> {
     let run = Run {
         store,
+        codec,
         providers,
         stage: &plan.stage,
         new_id,

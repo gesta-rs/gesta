@@ -55,6 +55,9 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   its sources in order, and the first that holds the key wins.
 - **Write-ahead state**: each resource's row is written before every provider call, so an
   interrupted run resumes. **Protect**: a protected resource is never deleted or replaced.
+- **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
+  The **keyring** (`.keyring.json`) holds the data key wrapped by each **key-encryption key**: a
+  state key or a passphrase.
 
 # Repository map
 

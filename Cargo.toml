@@ -52,9 +52,23 @@ pollster = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Cloudflare REST client for the IaC providers (rustls; multipart for Worker uploads).
 reqwest = { version = "0.13", features = ["multipart", "query"] }
+# Sealed IaC state (crucible-iac only: native).
+argon2 = "0.6"
+base64 = "0.23"
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+rpassword = "7"
+zeroize = "1"
 tokio = { version = "1", default-features = false }
 # Blocking HTTP client for native tests that drive Workers (wrangler dev or deployed).
 ureq = { version = "3", features = ["json"] }
+
+# Argon2id stretches a passphrase over 64 MiB; unoptimised, that takes seconds in tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 # Worker bundles: favour size; LTO lets wasm-opt and the linker drop unused serde monomorphisations.
