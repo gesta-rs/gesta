@@ -704,6 +704,8 @@ Decisions and deviations:
   - A hot view key still takes one inbox row per event. Archiving bounds its storage, not its throughput.
 
 **M7: Colors, secret sources, encrypted state** — planned.
+Design: `docs/superpowers/specs/2026-12-12-m7-secrets-and-state-design.md` (approved 2026-12-12), which refines this
+entry.
 - **Colour.** One styling module in `crucible-iac`, used for plan symbols, statuses, warnings and errors. Precedence:
   1. `--color auto|always|never`;
   2. `NO_COLOR` (non-empty means never);
@@ -714,8 +716,10 @@ Decisions and deviations:
   wrangler). Plain output stays byte-identical to today's, so golden tests are unchanged.
 - **Secret sources.**
   - `trait SecretSource { async fn load(&self, keys) …; fn describe() }`.
-  - An ordered list on the stack: the first source that has a key wins, and env is first unless disabled.
-  - `stack.secret("BANK_ACCESS_KEY")?` resolves through that list.
+  - An ordered list on a `Runner`, outside the stack program and built per stage, so sources load before state is
+    read and the state key can come from any of them. The first source that has a key wins, and env is first
+    unless disabled.
+  - `stack.secret("BANK_ACCESS_KEY")` is a sync lookup through that list.
   - State keeps `{name, sha256}`, as now.
   - Sources:
     - **Env**.
@@ -743,8 +747,13 @@ Decisions and deviations:
   - Keys:
     - each stage has a random data key, wrapped by a key-encryption key;
     - the KEK comes from `CRUCIBLE_STATE_KEY` through any secret source (Infisical included), or from a passphrase
-      via Argon2id with stored parameters;
-    - the wrapped key and its KEK id are kept in a plaintext `_keyring.json`.
+      via Argon2id with stored parameters; a sealed stage prompts for its passphrase in a terminal when no source
+      has one;
+    - the user stores the KEK, never crucible: `state keygen` prints one, and `--write FILE` appends it to a dotenv
+      file;
+    - KEKs implement a `KeyWrapper` trait, and a keyring may hold the data key under several (a team passphrase and
+      a CI key), so a KMS can be added later without a format change;
+    - the wrapped keys and their KEK ids are kept in a plaintext `_keyring.json`.
   - Rows are sealed with XChaCha20-Poly1305 (pure Rust), with AAD `crucible-state-v1\0{stack}\0{stage}\0{fqn}`, so
     rows cannot be swapped between resources or stages.
   - Failures: a wrong key or a tampered row fails authentication with a clear error, and nothing is written.
@@ -773,8 +782,9 @@ Decisions and deviations:
   - The M3 and M4 crash and fault suites pass on an encrypted store.
   - The env matrix decides colour as specified.
   - A real `plan` is coloured in a TTY, and plain under `NO_COLOR` or a pipe.
-  - Infisical works against a fake server and live (opt-in).
-  - The bank's access key works through the Secrets Store on the real account.
+  - Infisical works against a fake server. Its live test is opt-in, and recorded as not run until an account exists.
+  - The bank's access key works through the Secrets Store against the fake account and under `wrangler dev`. The
+    real-account test is opt-in, and recorded as not run until the account and token have Secrets Store access.
 
 **M8: Interleaving explorer, directory, catch-up and backfill** — planned.
 - **The explorer comes first**, because it is the proof tool for this milestone, M10 and M13.
@@ -1029,6 +1039,7 @@ Decisions and deviations:
 - cycles and precreate;
 - OIDC machine identities for Infisical;
 - native Vault and AWS Secrets Manager clients (the command runner covers them);
+- KMS key wrappers for sealed state (AWS KMS, GCP KMS, Azure Key Vault, Vault Transit), behind M7's `KeyWrapper`;
 - fan-out for hot view keys;
 - stable `--panic-unwind`.
 
