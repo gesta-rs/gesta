@@ -1,0 +1,88 @@
+---
+title: Projections
+description: A projection turns events into SQL when the aggregate commits, and applies it to a D1 database exactly once, in order.
+sidebar:
+  order: 5
+---
+
+A projection keeps tables in a D1 database from events. A view answers one key at a time; a
+projection's tables can be listed, filtered and joined.
+
+## Define a projection
+
+```rust snippet="website/snippets/tests/concepts.rs#projection"
+```
+
+`Projection` names the projection and the database it writes to, a `Binding<D1>`
+([Bindings](/concepts/bindings/)). `ProjectionOf<A>::project` turns one event into SQL statements
+with `sql.exec(sql, params)`, or into none if the event does not matter to it. Parameters use `?1`,
+`?2`, … placeholders, and convert from strings, integers, `bool`, `f64` and `Option`.
+
+Register the projection with the aggregates it reads:
+`.projection::<StockTable>(|p| p.of::<Item>())`.
+
+## SQL is computed at commit
+
+`project` is pure, like `decide`, and runs inside the aggregate's commit. It computes SQL and runs
+none. The statements are stored in the aggregate's outbox in the same transaction as the event, and
+applied to D1 afterwards.
+
+The commit also checks each statement against D1's limits: its SQL text, its number of parameters,
+each parameter's size, and integers JavaScript can hold exactly. A statement over a limit fails the
+command (500) and nothing is written, so a projection never jams its lane with SQL that D1 would
+refuse. [Limits](/reference/limits/) has the numbers.
+
+A read of the database right after a command may not show it yet. Consistency tokens cover views,
+not projections.
+
+## Applied exactly once, in order
+
+Each aggregate instance delivers its projection statements itself, in stream order. Every delivery
+runs in one D1 transaction: first a fence that advances the checkpoint of (projection, stream) to
+the event's `seq`, then the event's statements. A delivery sent again finds the checkpoint already
+there and is refused whole. So statements need not be idempotent: `available = available + ?2` is
+fine.
+
+```rust snippet="website/snippets/tests/concepts.rs#projection-faults"
+```
+
+The faults fail deliveries and lose acknowledgements, so the same statements are sent more than
+once. The table still adds every quantity once. The checkpoints live in a table named
+`crucible_projections`, in the projection's own database.
+
+A statement that fails is retried with backoff, and dead-lettered after `max_attempts` (10 by
+default). The stream's later events wait behind it, to keep its order.
+[Outbox and delivery](/how-it-works/outbox-and-delivery/) describes the drain.
+
+## Migrations
+
+```rust snippet="website/snippets/tests/concepts.rs#migrations"
+```
+
+A projection's tables come from migrations: SQL applied in name order, each once, before the
+Worker runs. Each applied migration is recorded by name in `d1_migrations`, the table
+`wrangler d1 migrations apply` uses, so either tool can apply them. A migration's name is a file
+name of ASCII letters, digits, `_`, `-` and `.`, ending in `.sql`.
+
+In a crate, `migrations!` embeds migration files at compile time, from a directory relative to the
+calling file: `migrations!("../migrations", "0001_stock.sql", "0002_restocks.sql")`. A deployment
+applies them with `D1Database::default().migrations(MIGRATIONS)`
+([D1 database](/reference/providers/d1-database/)). A migration that was applied cannot change: add
+another.
+
+## Specify it with a story
+
+```rust snippet="website/snippets/tests/concepts.rs#projection-story"
+```
+
+`with_database` (in `warehouse()`) creates an in-memory stand-in for D1 and applies the migrations.
+`then_rows` runs a query against it and asserts the rows, as JSON objects keyed by column. History
+recorded with `given` is projected too.
+
+In a Worker, query the database with `crucible_cloudflare::query`, passing the database from
+`env.d1_of(WAREHOUSE)`.
+
+:::note
+A projection registered after history exists sees only events committed after it. Backfilling it
+from history is planned for M8 ([roadmap](/project/roadmap/)).
+:::

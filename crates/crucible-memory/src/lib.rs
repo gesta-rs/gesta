@@ -5,8 +5,9 @@
 //! by a deterministic single-threaded scheduler over a virtual clock, with optional seeded fault
 //! injection (failed deliveries, lost acknowledgements).
 //!
-//! [`Story`] layers given / when / then specifications on top: every event committed and every
-//! rejection after `when` must be asserted, or the story fails.
+//! [`Story`] layers given / when / then specifications on top: every event committed, rejection
+//! made (the command's or a policy's) and message enqueued after `when` must be asserted, and any
+//! dead letter fails the story.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)

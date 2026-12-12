@@ -1,0 +1,277 @@
+# crucible
+
+Crucible is a Rust framework for domain-driven backends built with CQRS and event sourcing, running on
+Cloudflare. A model's aggregates, views and policies live in Durable Objects, one SQLite database each;
+Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
+Cloudflare REST API. It is inspired by [Alchemy](https://alchemy.run) (TypeScript and Effect), whose
+design we borrow from where it fits and depart from where Rust or our guarantees call for it.
+
+The same object protocol runs on Durable Object SQLite in production and on rusqlite in tests, so
+stories and conformance tests exercise the exact SQL production runs.
+
+Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`website/`](website/).
+
+# Concepts
+
+**Domain** (`crucible-core`, `crucible-host`):
+
+- **Model**: the domain's aggregates, views, policies and projections, and the bindings they use.
+  Built with `Model::builder`, which reports every definition error at once.
+- **Object**: one instance of an aggregate, view or policy, hosted by one Durable Object with its own
+  SQLite database. Named `{Model}.{agg|view|policy}:{Name}/{key}`.
+- **Aggregate**: the consistency boundary. `decide` turns a command into events (or a rejection);
+  `evolve` folds an event into state. Both are pure and synchronous.
+- **Event**: a fact, stored forever with its `kind` and `rev`. **Command**: a request, with a typed
+  reply and rejection. A rejection is never stored.
+- **View**: state built from events, keyed by `keys`. It keeps an **inbox** of what it applied, so it
+  can be rebuilt. **Policy**: reacts to events by sending commands or enqueuing messages.
+- **Projection**: SQL computed at commit (pure, like `decide`) and applied to D1 exactly once.
+- **Binding**: a typed name (`Binding<D1>`, `Binding<Queue<M>>`, `Binding<R2>`) shared by the domain,
+  the Worker and the deployment.
+- **Receipt**: what an accepted command returns; resending a command id returns the same receipt.
+  **Consistency token**: carried by a receipt; a read after it waits until the views it reached
+  caught up.
+- **Outbox** and **lanes**: each commit writes what it must deliver; the alarm drains it, one lane
+  per target, in order, retried with backoff and dead-lettered after `max_attempts`.
+- **Stamp** (HLC): a causal timestamp on every event; a cause always has a smaller stamp than its
+  effect.
+- **Revision**: `STATE_REV` (an aggregate's state shape) or a view's `REV`. A bump **refolds** state
+  from history. **Upcaster**: turns a stored event of an older `rev` into the current shape on read.
+- **Archive**: old history sealed into **segments** in R2 and read back for refolds and history reads.
+- **Storage budget**: the bytes an object may use; at it, writes are refused with 507 until
+  archiving makes room.
+
+**Infrastructure** (`crucible-iac`, `crucible-iac-cloudflare`):
+
+- **Resource**: a type of thing deployed, with **props** (desired state) and **attrs** (what the cloud
+  reports). **Provider**: implements `diff`, `reconcile` and `delete` for one resource type.
+- **Stack**: the resources a program declares; references between them (`Input::Ref`) are the
+  dependency graph. **Stage**: one deployed copy of a stack (`dev`, `prod`, `$USER`).
+- **Instance id**: stable across updates, new on a replace; part of the **physical name**
+  `{stack}-{stage}-{id}-{instance}`.
+- **Stable attrs**: attrs an update never changes, so plans can resolve references to them.
+- **Plan ceiling**: a deploy may do less than its plan showed, never more.
+- **Write-ahead state**: each resource's row is written before every provider call, so an
+  interrupted run resumes. **Protect**: a protected resource is never deleted or replaced.
+
+# Repository map
+
+| Path | Target | Job |
+|---|---|---|
+| `crates/crucible-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
+| `crates/crucible-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
+| `crates/crucible-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens. |
+| `crates/crucible-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL. |
+| `crates/crucible-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
+| `crates/crucible-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
+| `crates/crucible-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
+| `crates/crucible-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`. |
+| `examples/bank` | both | The reference app: domain, Worker, infra, end-to-end tests. Every milestone proves itself on it. |
+| `website` | Node + native | The docs site (Starlight); `website/snippets` is the `crucible-docs` crate. |
+| `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
+
+Dependencies point one way: `core ← host ← {memory, cloudflare}`, and `iac ← iac-cloudflare → core`
+(for the manifest only). The IaC crates never depend on the runtime crates. `core`, `host` and the
+bank's domain must build for `wasm32-unknown-unknown` with no tokio, mio or getrandom.
+
+Tests live beside what they test: unit tests in modules, `crates/*/tests/` for suites, the bank's
+stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a running Worker.
+
+# Engineering doctrine
+
+## Domain and runtime
+
+- **Domain functions are pure and synchronous**: `decide`, `evolve`, `keys`, `react`, `project`. No
+  clock (use `Cx::now`), no randomness, no I/O. They run inside the commit's transaction.
+- **Nothing async enters the commit section.** Durable Object SQL is synchronous and the commit runs in
+  `transactionSync`. Work that needs I/O (fetching an archive segment) happens between transactions,
+  in bounded, idempotent steps.
+- **No panics on the write path.** Library crates deny `unwrap`, `expect`, `panic!` and indexing
+  outside tests. Workers build with `worker-build --panic-unwind`, so a panicking `decide` rolls back
+  and answers 500 instead of trapping the instance. Document that domain code must not panic.
+- **SQL runs on rusqlite and Durable Object SQLite alike**: plain SQLite with `?N` placeholders. No
+  `BEGIN`, `PRAGMA`, `ATTACH` or `VACUUM` in shared SQL (Durable Objects refuse them); a platform's
+  `SqlConn` supplies what they would (transactions, `database_size`). Prefer one `MIN` or `MAX` per
+  subquery: `SELECT MIN(x), MAX(x)` scans the table, a lone `MIN(x)` is one index seek.
+- **Integers stored in Durable Object SQLite stay below 2^53**: they reach JavaScript as doubles.
+- **Everything a client sends is untrusted**: command ids (the `~` prefix is reserved for policies),
+  tokens (capped at 16 KiB and 512 marks), stamps (refused beyond `max_drift`), sizes and counts.
+  Validate in shared code (`crucible-host`), never in one platform.
+- **Stored history is never rewritten.** Shape changes go through revisions and upcasters; object
+  schema changes bump `SCHEMA_VERSION` and upgrade in place on first touch, refusing newer schemas.
+- **Behaviour that could differ by platform belongs in the conformance suite**, which runs in memory
+  and over HTTP against the conformance Worker.
+- **Caps fail cleanly before the platform does**: values, messages, commits and storage are checked
+  before writing (`TooLarge` → 413, `StorageFull` → 507), never left to fail mid-transaction.
+
+## Crash safety
+
+- Every multi-step operation is **write-ahead and idempotent**: record the intent, take each step so
+  that repeating it is harmless, and converge on retry. Examples: archiving (plan, put, seal), refold
+  (staged row), IaC apply (status rows before provider calls).
+- **Prove it by crashing at every step.** `Memory::crash_at(step, Crash::Before | Crash::After)`
+  crashes an object around each background step (every archive and refold transaction, every archive
+  write and read); commands and deliveries are covered by rollback and by `Faults` (failed
+  deliveries, lost acks). The IaC suites crash the state store at every write and fail every
+  provider call before and after it takes effect. Each run must converge to the uncrashed result,
+  with nothing duplicated or leaked. A new multi-step operation adds its steps to this machinery.
+- **Mutation-check new safety mechanisms**: break the mechanism on purpose, confirm a named test
+  fails, restore it, and record the result in the milestone's done section.
+
+## Infrastructure providers
+
+Follow Alchemy's reconciler doctrine:
+
+- `reconcile` is **one observe → ensure → sync flow** for create, update and resume alike. Never
+  branch the body into "create" and "update". Observed cloud state is authoritative; stored attrs are
+  a cache of stable identifiers.
+- `delete` is **idempotent**: a resource that is already gone is success.
+- **Eventual consistency is retried with bounded backoff**, and a lost answer to a create is recovered
+  by finding the resource by its physical name.
+- `diff` returns `Noop`, `Update` or `Replace { delete_first }`. Declare `STABLE_ATTRS`. The apply
+  re-diffs with every value known and refuses a step more destructive than planned.
+- **Changes that destroy data are refused or explicit**: removing a Durable Object class is refused;
+  deleting a non-empty bucket needs `force_destroy`; `Stack::protect` blocks deletes and replaces.
+- **Physical names are derived** from stack, stage, id and instance id. Never from time or randomness.
+- Every provider runs against the fake account in `crates/crucible-iac-cloudflare/tests/providers.rs`
+  (which enforces the real API's rules, with fault and crash suites) and in the live test.
+
+# Verification ladder
+
+Every milestone climbs all three rungs, and so does any change to runtime or provider behaviour.
+
+**1. Offline**
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p crucible-cloudflare -p bank-worker -p crucible-conformance-worker \
+  --target wasm32-unknown-unknown --all-targets -- -D warnings
+cargo test --workspace
+```
+
+**2. Under `wrangler dev`** (local workerd, no credentials)
+
+```bash
+(cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787)
+cargo test -p crucible-conformance --test http -- --ignored
+
+cargo run -p bank-infra -- dev --port 8788
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+```
+
+Chaos: add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `wrangler dev` (after
+`--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/crucible-conformance/tests/scale.rs`
+(its docs list the `SCALE_*` knobs).
+
+**3. The real account** (needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `BANK_ACCESS_KEY` for the bank)
+
+```bash
+cargo run -p bank-infra -- deploy --stage <stage> --yes
+BANK_URL=<url> cargo test -p bank-e2e -- --ignored
+cargo run -p bank-infra -- destroy --stage <stage> --yes
+cargo test -p crucible-iac-cloudflare --test live -- --ignored
+```
+
+Footguns:
+
+- Set `X_LOCAL_OBSERVABILITY=false` for long or large `wrangler dev` runs: wrangler's local trace store
+  grows by hundreds of MB and slows the run several times over.
+- Pass the port to `dev` (`bank-infra dev --port 8788`), not after `--`: `dev` already sets one.
+- Use `--persist-to <dir>` to keep (or isolate) local state between `wrangler dev` runs.
+- A first deploy's workers.dev URL can answer 404 for a few seconds while the route propagates.
+
+# Cloudflare account safety
+
+- **Touch only what crucible created**: resources whose names start with the stack's
+  `{stack}-{stage}-` prefix. The account holds unrelated Workers, buckets and databases: never modify
+  them, and never print their names.
+- **Never print secrets or identifiers**: not `CLOUDFLARE_API_TOKEN`, not `CLOUDFLARE_ACCOUNT_ID`, not
+  the account's workers.dev subdomain (write `<subdomain>`), not access keys. Pass a token to `curl`
+  on stdin (`curl -K -`), never on the command line.
+- **Leave nothing behind**: destroy every stage a run deployed, then list scripts, D1 databases,
+  queues and R2 buckets through the REST API and confirm none with the prefix remains.
+- Run against the real account only as part of an agreed milestone step.
+- Never commit `.env`, `.dev.vars`, access keys or `.crucible/` state.
+
+# Keeping docs current
+
+## Sources of truth
+
+| What | Where | Notes |
+|---|---|---|
+| API (types, functions, their contracts) | rustdoc in the crates | Published on the site under `/api/` |
+| Using crucible: tutorial, concepts, guides, reference, how it works | `website/src/content/docs/` | Starlight pages, `.mdx` |
+| Configuration vars, HTTP routes and headers, CLI usage | the code's own docs (`Config`, `Router`, `USAGE`) | Rendered into the reference pages by `crucible-docs` |
+| Roadmap, decisions, milestone results | `docs/PLAN.md` | Rendered into the site at build time |
+| Phase 0 findings | `spikes/FINDINGS.md` | Rendered into the site at build time |
+| The front door: pitch, status, quick commands | `README.md` | Links into the site; holds no depth of its own |
+
+Never keep a second copy of anything in this table. Link to it, include it, or generate from it.
+
+## Update docs in the same commit as the change
+
+| A change to… | Also update |
+|---|---|
+| A public type, function or behaviour | its rustdoc; the concept or guide page that explains it |
+| A guarantee (ordering, exactly-once, crash safety, limits) | the "How it works" page that states it, and the concept page |
+| A `CRUCIBLE_*` var | `Config`'s table in `config.rs`, then `UPDATE_DOCS=1 cargo test -p crucible-docs` |
+| An HTTP route, header or status | `Router`'s docs (or the header constant's), regenerate, and `reference/status-codes.mdx` |
+| A CLI command or flag | the `USAGE` text, regenerate, and the infrastructure page it belongs to |
+| A provider (new, or new props) | its page under `reference/providers/`, and the infrastructure pages it affects |
+| A limit or default | `reference/limits.mdx` and wherever the number is explained |
+| Code a page includes by anchor | keep the anchor; if the code's meaning changed, reread the page around it |
+| The toolchain or setup | `start/install.mdx` and the README |
+| A finished milestone | PLAN.md's done section (results with numbers, decisions and deviations), the README's status line |
+
+The roadmap page is generated from PLAN.md's milestone lines (`**M7: Title** — planned.`); keep that
+format.
+
+## Rules for pages
+
+- **Rust comes from compiled code.** Include it with an empty fenced block,
+  ```` ```rust snippet="path/from/repo/root.rs#anchor" ```` and mark the region in the file with
+  `// ANCHOR: anchor` and `// ANCHOR_END: anchor`. Code the bank does not show goes in
+  `website/snippets/tests/<section>.rs`, as tests. Inline Rust is only for fragments that cannot
+  compile alone, such as a `diff` of one change.
+- **Never edit a generated region** (`{/* generated:begin NAME */}` … `{/* generated:end NAME */}`) or a
+  rendered page (`project/plan.md`, `project/roadmap.md`, `project/findings.md`). Change the source.
+- **Link with absolute paths**: `/concepts/views/`, `/reference/limits/#storage`. The build fails on a
+  broken link or anchor.
+- **Every page has** `title`, `description` and `sidebar.order` in its frontmatter.
+- In `.mdx`, `{`, `}` and `<` outside code are syntax: put them in code spans or escape them.
+
+## Checks
+
+```bash
+cargo test --workspace                # includes the generated-reference test and the pages' code
+(cd website && npm run check)         # fast: every page compiles, every snippet resolves
+(cd website && npm run build)         # full: rustdoc, the site, link and anchor validation
+```
+
+A change is done when all three pass. `npm run dev` previews the site at http://localhost:4321.
+
+# Writing standard
+
+For the docs site, rustdoc, PLAN.md and commit messages alike:
+
+- **Short, declarative sentences.** One idea per paragraph. Say what is true now; history belongs in
+  PLAN.md.
+- **Concrete over abstract**: names, numbers, defaults, status codes. "Refused with 507 until
+  archiving makes room", not "handles storage pressure gracefully".
+- **No marketing**: no "powerful", "seamless", "blazing". Cut any sentence that restates the code
+  above it.
+- **Code first**: show the snippet, then explain what it does in prose.
+- **Use the glossary's terms** consistently (object, not actor; stamp, not timestamp).
+- **Tutorials teach one concept per step**: one `##` heading, one snippet (or `diff`), one short
+  explanation. If you write "two things just happened" or a numbered list explaining one snippet,
+  split the step. Lists are for recaps and genuinely list-shaped content.
+
+# Milestones and commits
+
+- A milestone is planned in PLAN.md first (scope and verification), built on a branch named
+  `m<N>-<slug>`, verified up the ladder, and closed with a "done" section in PLAN.md before merging.
+- `main` moves by fast-forward. There is no remote yet.
+- Commit only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are short and
+  imperative. The body says what changed and how it was verified.
+- When the project has a remote and releases, add pull request and release-note conventions here.

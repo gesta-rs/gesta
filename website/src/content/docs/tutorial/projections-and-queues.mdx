@@ -1,0 +1,117 @@
+---
+title: Projections and queues
+description: Keep every account in a D1 table with the Accounts projection, and raise large-withdrawal alerts on a queue that the Worker consumes.
+sidebar:
+  order: 4
+---
+
+A view answers for one key at a time. To list every account, the bank keeps a table in a D1
+database, the ledger: a projection. And when someone withdraws a large amount, a policy puts an
+alert on a Cloudflare Queue, which the bank's Worker consumes.
+
+## The ledger's schema
+
+```sql snippet="examples/bank/bank-domain/migrations/0001_accounts.sql"
+```
+
+The ledger's tables come from migrations: plain SQL files in `bank-domain/migrations/`, applied in
+order. The deployment applies each new one once and records it in `d1_migrations`, the table
+`wrangler d1 migrations apply` uses, so the two tools agree. Never edit a migration that has been
+applied: the deployment refuses it. Add a new file instead.
+
+## Name the database
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#ledger"
+```
+
+`LEDGER` is a typed binding name, a `Binding<D1>`. The domain, the Worker and the deployment share
+it, and only a D1 database can be bound to it. `migrations!` embeds the files at compile time, in
+the order listed. A story checks that the list matches the directory.
+
+## A projection
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#accounts-projection"
+```
+
+`Accounts` is a projection into `LEDGER`. `project` turns an event into SQL statements with `?N`
+parameters. It runs when the account commits, and is pure, like `decide`. The statements travel
+through the account's outbox and are applied to D1 exactly once, in stream order, so they need not
+be idempotent: `balance = balance + ?2` is safe. The model registers it with
+`.projection::<Accounts>(|p| p.of::<Account>())` (see
+[Register them](/tutorial/views-and-policies/#register-them)).
+
+## Test the projection
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#accounts-projection-story"
+```
+
+`then_rows` runs a query against the ledger's stand-in and asserts the rows it returns. Both
+accounts are there, each with its welcome bonus, and `a-1` with its withdrawal. Another story,
+`projections_apply_each_event_exactly_once_despite_faults`, deposits under faults and checks that
+the balance is exact.
+
+## An alert for a queue
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#alerts"
+```
+
+`ALERTS` is a `Binding<Queue<Alert>>`: a queue that carries `Alert` messages, and only a queue can
+be bound to it. Withdrawals of `LARGE_WITHDRAWAL`, 1,000, or more raise an alert.
+
+## Enqueue from a policy
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#large-withdrawals"
+```
+
+`LargeWithdrawals` reacts to a large `Withdrew` with `effects.enqueue`. The message leaves through
+the policy's outbox once its reaction commits, retried until the queue accepts it. Its id is
+derived from the policy, its key, the event and the message's index, so a redelivered event
+enqueues the same id again. The model declares the queue with
+`.policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))`.
+
+## Test the alert
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#alert-story"
+```
+
+`then_enqueued` asserts the messages a queue received after `when`, once each. A withdrawal of 999
+raises nothing; one of 1,000 raises an alert. An enqueued message is an outcome like an event, so a
+story that leaves one unasserted fails.
+
+## The alerts table
+
+```sql snippet="examples/bank/bank-domain/migrations/0002_alerts.sql"
+```
+
+The Worker records each alert in the ledger too, keyed by the message's id.
+
+## Record an alert once
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#record-alert"
+```
+
+Queues deliver at least once, so a consumer must expect a message twice. `record_alert` inserts the
+alert under its message id, and `ON CONFLICT (id) DO NOTHING` ignores a repeat. It lives in the
+domain crate, so a story, `the_consumer_records_each_alert_once`, runs it on every message
+delivered, duplicates included.
+
+## Consume the queue
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#queue-consumer"
+```
+
+The Worker's queue handler decodes each message as a `Queued<Alert>`: the alert, its id and its
+correlation id. `consume` acknowledges a message when the handler returns `Ok`, and lets the queue
+retry it on `Err`. A message that does not decode is logged and acknowledged, since retrying cannot
+fix it. The stack makes this Worker the queue's consumer in [Run it locally](/tutorial/run-locally/).
+
+## What you have now
+
+- The ledger's migrations, embedded in the domain.
+- `Accounts`, a projection that lists every account, applied exactly once.
+- `LargeWithdrawals`, a policy that enqueues an `Alert` for withdrawals of 1,000 or more.
+- A queue consumer in the Worker that records each alert once.
+- Stories for all of it.
+
+The concepts in depth: [Projections](/concepts/projections/), [Queues](/concepts/queues/) and
+[Bindings](/concepts/bindings/). Next, [run the bank locally](/tutorial/run-locally/).

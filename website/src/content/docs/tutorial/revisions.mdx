@@ -1,0 +1,132 @@
+---
+title: Revisions
+description: Bump the bank's state revision and deploy it, see what clients get while state refolds, and change an event's shape with an upcaster.
+sidebar:
+  order: 7
+---
+
+Stored events never change, but the code that reads them does. When the state's shape or the code
+that folds it changes, its revision goes up and crucible refolds the state from history. When an
+event's shape changes, an upcaster reads the old events in the new shape. This page does both.
+
+## The bank's revision
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#revision"
+```
+
+`REVISION` is both the account's `state_rev` and the summary view's `REV`. Bump a revision when the
+state's shape or the code folding it changes: each object then discards its stored state and
+refolds it from history. The bank's `rev2` feature bumps `REVISION` to 2 without changing any
+logic, to test refolding on a real deployment.
+
+## Build the Worker with it
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#build-features"
+```
+
+`BANK_FEATURES` lists cargo features for the Worker's build, and `BuildOptions.features` passes them
+to worker-build. `bank-worker`'s `rev2` feature turns on `bank-domain/rev2`.
+
+## Deploy the bump
+
+```bash
+BANK_FEATURES=rev2 cargo run -p bank-infra -- deploy --stage $USER
+```
+
+```text
+Plan for bank/<stage>:
+  ~ update                     api             Cloudflare.WorkerScript
+0 to create, 1 to update, 0 to replace, 0 to delete, 4 unchanged.
+```
+
+The bump is a new build of the Worker and nothing else: one update. Set the same archive knobs as
+the deploy before, if you set any. Each object refolds the next time it is used: by a command, a
+delivery or a read.
+
+## What clients see
+
+```http
+HTTP/1.1 503 Service Unavailable
+retry-after: 5
+
+{"error":"refolding state: 0 of 62 folded (status 503)","retryable":true,"defer":5000}
+```
+
+An object whose history fits in one page and is all still local refolds within the request that
+finds it stale, and nobody notices. A page is at most `CRUCIBLE_SEGMENT_ROWS` rows (10,000) and
+`CRUCIBLE_SEGMENT_BYTES` (16 MB). A longer or archived history refolds in the background, up to
+`CRUCIBLE_REFOLD_PAGES` pages (16) per alarm. Until it is done, commands, deliveries and reads of
+that object answer 503 with `Retry-After: 5`, and the error says how far it got: here, 0 of the 62
+events an account of the long-history test holds. Messages between objects are retried without
+counting an attempt, so none is dead-lettered.
+
+## Retry until it is done
+
+```rust snippet="examples/bank/bank-e2e/tests/bank.rs#refold-wait"
+```
+
+The long-history test reads the account through the admin route `/_crucible/read/agg/Account/{id}`
+and waits through the 503s. A client does the same: it waits as long as `Retry-After` says, then
+sends the same request again. A command resent with the same idempotency key is safe. The
+[Long history](/tutorial/history/) page runs this test across a `rev2` deploy.
+
+## A new revision of an event
+
+```rust snippet="website/snippets/tests/tutorial.rs#revised-event"
+```
+
+The bank has no upcaster, so the next steps use a revised account, kept as tests in
+`website/snippets/tests/tutorial.rs`. Accounts gain a currency: `Opened` gets a `currency` field,
+and its revision becomes 2. `upcast = [opened_v1]` lists the upcasters from each older revision in
+order, here the one from 1 to 2. The derive refuses a revision without an upcaster from each older
+one.
+
+## The upcaster
+
+```rust snippet="website/snippets/tests/tutorial.rs#upcaster"
+```
+
+An upcaster turns a payload stored at one revision into the next. Accounts opened before the change
+were all in euros, so `opened_v1` adds a `currency` of `EUR`. It works on the stored JSON, so no type
+for the old shape has to survive. It returns an error, rather than panic, for a payload it cannot
+read.
+
+Every read of a stored event runs the upcasters from its stored revision to the current one: the
+aggregate's fold, deliveries to views and policies, refolds and archived segments alike. A model
+refuses to build if a revision of a kind has no path to the current one.
+
+## The state changes too
+
+```rust snippet="website/snippets/tests/tutorial.rs#revised-state"
+```
+
+The account's state gains the currency too. Its shape changed, so `state_rev` goes to 2: each
+account discards its stored state and refolds it from its events, upcast on the way. A new event
+revision alone, folded into the same state, would need no bump.
+
+## Test it with a story
+
+```rust snippet="website/snippets/tests/tutorial.rs#upcaster-story"
+```
+
+`given_stored` writes an event as older code stored it: its kind, its revision and its JSON
+payload. The account reads it through the upcaster, so its state has a currency, `EUR`.
+
+## Stored history is never rewritten
+
+```rust snippet="website/snippets/tests/tutorial.rs#stored-as-is"
+```
+
+Upcasters run on every read, never on storage: the stored `Opened` is still revision 1, without a
+currency. History reads return events exactly as they were stored, with their revision.
+
+## What you have now
+
+- A revision bump deployed as one Worker update.
+- Clients that wait through 503 and `Retry-After` while a long history refolds.
+- An event with a second revision, and the upcaster that reads the first.
+- A state revision bumped with it, and a story that runs over old history.
+
+The concepts in depth: [Revisions and upcasters](/concepts/revisions-and-upcasters/),
+[Upgrading state](/guides/upgrading-state/) and
+[Archive and refold](/how-it-works/archive-and-refold/). Next, [long history](/tutorial/history/).

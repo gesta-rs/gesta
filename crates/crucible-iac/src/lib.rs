@@ -39,7 +39,7 @@
 //! ## The command line
 //!
 //! An infra binary hands its program to [`run`], which provides `plan`, `deploy`, `destroy`,
-//! `outputs` and `unlock` with state under [`STATE_DIR`].
+//! `outputs`, `unprotect` and `unlock` with state under [`STATE_DIR`].
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)

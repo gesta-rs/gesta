@@ -1,0 +1,110 @@
+---
+title: Protecting resources
+description: Stack::protect keeps a resource from ever being deleted or replaced by a plan, until you lift it on purpose.
+sidebar:
+  order: 4
+---
+
+Some resources hold data that a deploy must never lose: an app's history in its R2 archive, a
+database of record. Protect them.
+
+## Protect a resource
+
+```rust snippet="website/snippets/tests/infrastructure.rs#protect"
+```
+
+`Stack::protect(&handle)` marks a declared resource as protected. Deploying records the mark in
+[state](/infrastructure/state/). Protecting a resource that already exists shows in the plan and
+calls no provider:
+
+```text
+Plan for shop/dev:
+    protect                    photos  Example.Bucket
+0 to create, 0 to update, 0 to replace, 0 to delete, 2 unchanged.
+```
+
+## What it refuses
+
+No plan may delete or replace a protected resource. Updates in place are still allowed.
+
+`destroy` refuses before deleting anything, even the resources that are not protected:
+
+```text
+error: the stack is invalid:
+  - "photos" is protected, and would be destroyed; to delete it, unprotect it first (deploy it without `protect`, or run `unprotect`)
+```
+
+So does a program that no longer declares it:
+
+```text
+error: the stack is invalid:
+  - "photos" is protected, and is no longer declared; to delete it, unprotect it first (deploy it without `protect`, or run `unprotect`)
+```
+
+And so does a change that needs a replace, such as a bucket moving to another region:
+
+```text
+error: the stack is invalid:
+  - "photos" is protected, and its change needs a replace, which deletes its current copy; unprotect it first (deploy without `protect`, or run `unprotect`)
+```
+
+The check uses both the program and state: a resource is treated as protected if either says so.
+Removing `protect` and making a destructive change in the same deploy is still refused.
+
+## Lifting protection
+
+There are two ways, both on purpose and both visible.
+
+Deploy the program without `stack.protect(..)` for that resource. The plan shows the change and no
+provider is called:
+
+```text
+Plan for shop/dev:
+    unprotect                  photos  Example.Bucket
+0 to create, 0 to update, 0 to replace, 0 to delete, 2 unchanged.
+```
+
+Or run `unprotect` with the resource's id. This changes state only, so it works for a resource the
+program no longer declares, and before a `destroy`:
+
+```bash
+cargo run -p bank-infra -- unprotect archive --stage alice
+```
+
+```text
+Let plans delete or replace archive in bank/alice? [y/N] y
+Unprotected archive in bank/alice. A deploy that protects it again will.
+```
+
+The next deploy of a program that still protects the resource marks it protected again. An id that
+is not a protected resource of the stage prints `… is not a protected resource of …; nothing
+changed.` and exits with 1.
+
+## Protection and `force_destroy`
+
+Protection decides whether a plan may delete a resource. For an R2 bucket, `force_destroy` decides
+what the delete does with the bucket's objects.
+
+R2 refuses to delete a bucket that holds objects, and so does the `R2Bucket` provider:
+
+```text
+FAILED: bucket <name> is not empty, and R2 keeps a bucket that holds objects; to delete its objects with it, set `force_destroy` and deploy before deleting it
+```
+
+With `force_destroy(true)` the provider deletes the objects first, then the bucket. The flag is
+read from the last deployed props, so it must be deployed before the delete.
+
+The bank combines the two for its archive:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#archive-bucket"
+```
+
+On every stage the archive is protected, so `destroy` refuses until you run `unprotect archive`.
+After that, on any stage but `prod`, `destroy` empties the bucket and deletes it. On `prod`,
+`force_destroy` is never set: even after `unprotect`, deleting the archive fails while it holds
+history, and the history stays.
+
+:::note
+Protection is checked when the plan is made; `force_destroy` acts during the delete. A protected
+bucket with `force_destroy` set is safe until it is unprotected.
+:::

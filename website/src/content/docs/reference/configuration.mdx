@@ -1,0 +1,54 @@
+---
+title: Configuration
+description: The Worker vars that tune crucible's runtime, and their defaults.
+sidebar:
+  order: 1
+---
+
+Crucible's runtime reads its settings from the Worker's vars. Every var is optional: one that is
+missing, or does not parse, takes its default.
+
+A stack sets them on the Worker with `.var(name, value)`. The bank retries faster under `dev`, so its
+tests under injected faults converge in seconds:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#dev-vars"
+```
+
+For a one-off local run, pass `--var NAME:VALUE` to `wrangler dev` (after `--` when you run it
+through [`dev`](/reference/cli/)).
+
+## Vars
+
+This table is generated from the docs of `crucible_cloudflare::Config`.
+
+{/* generated:begin configuration */}
+
+| var | default | what it sets |
+|---|---|---|
+| `CRUCIBLE_CALL_TIMEOUT_MS` | 10000 | per call to an object (front → object, object → object) |
+| `CRUCIBLE_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
+| `CRUCIBLE_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |
+| `CRUCIBLE_BASE_BACKOFF_MS` / `CRUCIBLE_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
+| `CRUCIBLE_LANES` / `CRUCIBLE_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
+| `CRUCIBLE_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
+| `CRUCIBLE_STORAGE_BUDGET` | 9000000000 | bytes an object may store; at the budget it refuses commands and deliveries with 507 (retried later without counting attempts) until archiving makes room |
+| `CRUCIBLE_MAX_COMMIT_BYTES` | 500000000 | most storage one commit may add (its events, receipt and outbox messages, with their indexes); a larger one is refused with 413. With the budget, it must stay under the platform's 10 GB |
+| `CRUCIBLE_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
+| `CRUCIBLE_SEGMENT_ROWS` / `CRUCIBLE_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
+| `CRUCIBLE_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
+| `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
+| `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
+
+{/* generated:end configuration */}
+
+## How they fit together
+
+- **Storage.** The soft mark is 70% of `CRUCIBLE_STORAGE_BUDGET`. Above it, an object archives at
+  once, including the rows `CRUCIBLE_ARCHIVE_KEEP` would otherwise keep. A commit admitted below the
+  budget can cross it by at most `CRUCIBLE_MAX_COMMIT_BYTES`, so keep the two together under the
+  platform's 10 GB per object. See [History, storage and the archive](/concepts/history-and-storage/).
+- **Receipts.** `CRUCIBLE_RECEIPT_RETENTION_MS` never drops below the outbox's retry window plus an
+  hour, so a command its sender is still retrying always finds its receipt.
+- **Reads.** `CRUCIBLE_READ_WAIT_MS` is capped at 30 seconds, whatever it is set to.
+- **Faults.** `CRUCIBLE_FAULT_DELIVER` and `CRUCIBLE_FAULT_ACK` exist for [chaos runs](/guides/chaos-runs/).
+  Leave them at 0 anywhere else.

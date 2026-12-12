@@ -1,0 +1,112 @@
+---
+title: Revisions and upcasters
+description: Bump a revision to refold state from history; add an upcaster to read events stored in an older shape.
+sidebar:
+  order: 9
+---
+
+Stored history is never rewritten. Two tools change how it is read instead:
+
+- a **revision**, an aggregate's `STATE_REV` or a view's `REV`, says the state's shape or the code
+  that folds it changed. The state is rebuilt from history: a **refold**.
+- an **upcaster** turns an event stored in an older shape into the current one, every time it is
+  read.
+
+## `STATE_REV`
+
+An aggregate stores a snapshot of its state with the `STATE_REV` that wrote it. When the running
+code's `STATE_REV` is different, the object discards the snapshot and refolds the state from its
+events before it handles anything.
+
+```rust snippet="website/snippets/tests/concepts.rs#state-rev"
+```
+
+`ItemV2` also counts deliveries, so its state has a new shape, and `state_rev = 2`. It keeps the
+name `Item`, so it reads the same objects. In an application you change `Item` itself; here both
+versions exist so that one test can run them in turn.
+
+```rust snippet="website/snippets/tests/concepts.rs#refold-story"
+```
+
+`upgrade` deploys the new model over the same storage. The first command finds the snapshot stale,
+refolds the two events recorded before it, then applies its own: three deliveries.
+
+Bump `STATE_REV` whenever the state's type or `evolve` changes. Without the bump, the object keeps
+its old snapshot. If the snapshot no longer decodes as the new type, every command fails (500) and
+writes nothing. If it still decodes, it is kept as it is, and the change never sees the history
+before it.
+
+## A view's `REV`
+
+A view works the same way, with `REV` on `View`. Each key refolds from its own
+[inbox](/concepts/views/): the events it applied, in the order it applied them.
+
+```diff
+ impl View for SkuSummary {
+     const NAME: &'static str = "SkuSummary";
++    const REV: u32 = 2;
+     type State = Sku;
+```
+
+Bump it when the state's type or `evolve` changes. A refold does not route events again: each key
+refolds what it applied, so a change to `keys` applies to new events only. Policies keep no state,
+so they never refold, and never react to old events again.
+
+## Long histories refold in the background
+
+A history that fits in one page, and is all in the object, is refolded inside the request that
+finds the state stale. A page is at most `segment_rows` rows (10,000 by default) and
+`segment_bytes` bytes (16,000,000). A longer history, or one partly archived, is refolded in the
+background:
+
+```rust snippet="website/snippets/tests/concepts.rs#background-refold"
+```
+
+This example drives the in-memory platform with the
+[helpers](/concepts/aggregates/#sending-commands-directly) `memory` and `send`, and sets the page to
+10 rows so that 12 events are a long history.
+
+Until the refold is done, the object refuses commands, deliveries and reads as "refolding": 503
+over HTTP, with `retry-after: 5`. Senders inside the domain retry without counting attempts, so
+nothing is dead-lettered meanwhile. The object's alarm folds `refold_pages` pages a run (16 by
+default) into a staged state, then swaps it in. Progress is stored, so a crash or restart carries on
+where it stopped ([Archive and refold](/how-it-works/archive-and-refold/)).
+
+## Upcasters
+
+```rust snippet="website/snippets/tests/concepts.rs#upcaster"
+```
+
+`#[event(rev = 2, upcast = [received_v1])]` says `Received` is at revision 2, and `received_v1`
+turns a revision 1 payload into a revision 2 one. An upcaster takes the stored JSON payload and
+returns the next revision's, or an error message. A kind at revision N lists N − 1 upcasters, from
+revision 1 upward, in order. The derive refuses anything else at compile time, and the attribute
+goes on the variant it upcasts.
+
+Every event is stored with its kind and revision. Each time it is read, by its aggregate, a view, a
+policy, a projection or a refold, an older revision runs through the upcasters in turn. The stored
+event stays as it was written.
+
+```rust snippet="website/snippets/tests/concepts.rs#given-stored"
+```
+
+`given_stored` records an event as older code stored it: its kind, revision and payload. The
+aggregate reads it at revision 2, from supplier `unknown`.
+
+An upcaster changes how events read, not how state folds. If `evolve` or the state's type changes
+too, bump `STATE_REV` as well.
+
+## Revisions that cannot be read
+
+A model refuses to build when an event kind is at a revision with no upcaster from an older one.
+With the derive this is a compile error. A hand-written `Event` implementation lists its kinds'
+revisions in `Event::revisions`, and `build` reports the gap:
+
+```text
+aggregate Named's events: Renamed has no upcaster from rev 1, so events stored at rev 1 cannot be read
+```
+
+The reverse is refused too. An event stored at a revision newer than the running code is an error
+("stored by newer code"), never misread. Roll code back only to a version that knows every revision
+it will find. An upcaster that returns an error fails the read, naming the aggregate, kind and
+revision.

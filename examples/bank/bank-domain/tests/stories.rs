@@ -11,10 +11,12 @@ fn opened(owner: &str) -> bank_domain::AccountEvent {
     Opened { owner: owner.into() }
 }
 
+// ANCHOR: bank-story
 /// The bank, with its ledger database migrated.
 fn bank() -> Story {
     Story::new(model()).with_database(LEDGER, MIGRATIONS)
 }
+// ANCHOR_END: bank-story
 
 #[test]
 fn the_model_is_valid() {
@@ -34,6 +36,7 @@ fn the_model_is_valid() {
     assert_eq!(manifest.projections, vec!["Accounts"]);
 }
 
+// ANCHOR: alert-story
 #[test]
 fn a_large_withdrawal_raises_an_alert() {
     bank()
@@ -46,7 +49,9 @@ fn a_large_withdrawal_raises_an_alert() {
         .then_events::<Account>("a-1", [Withdrew { amount: LARGE_WITHDRAWAL }])
         .then_enqueued(ALERTS, [Alert { account: "a-1".into(), amount: LARGE_WITHDRAWAL }]);
 }
+// ANCHOR_END: alert-story
 
+// ANCHOR: unasserted-alert
 #[test]
 #[should_panic(expected = "queue ALERTS received")]
 fn an_unasserted_alert_fails_the_story() {
@@ -56,6 +61,7 @@ fn an_unasserted_alert_fails_the_story() {
         .then_reply(Balance { balance: 3_000 })
         .then_events::<Account>("a-1", [Withdrew { amount: 2_000 }]);
 }
+// ANCHOR_END: unasserted-alert
 
 #[test]
 fn alerts_are_enqueued_once_per_withdrawal_under_faults() {
@@ -80,6 +86,7 @@ fn alerts_are_enqueued_once_per_withdrawal_under_faults() {
     assert!(redelivered > 0, "the faults never made the outbox send an alert twice");
 }
 
+// ANCHOR: welcome-bonus-story
 #[test]
 fn opening_an_account_pays_the_welcome_bonus() {
     bank()
@@ -91,7 +98,9 @@ fn opening_an_account_pays_the_welcome_bonus() {
             Summary { owner: Some("ann".into()), balance: WELCOME_BONUS, transactions: 1 },
         );
 }
+// ANCHOR_END: welcome-bonus-story
 
+// ANCHOR: history-no-bonus
 #[test]
 fn history_does_not_retrigger_the_bonus() {
     // `given` events reach views but never policies: no second bonus, nothing to assert.
@@ -105,7 +114,9 @@ fn history_does_not_retrigger_the_bonus() {
             Summary { owner: Some("ann".into()), balance: 105, transactions: 2 },
         );
 }
+// ANCHOR_END: history-no-bonus
 
+// ANCHOR: rejected
 #[test]
 fn withdrawing_more_than_the_balance_is_rejected() {
     bank()
@@ -114,6 +125,7 @@ fn withdrawing_more_than_the_balance_is_rejected() {
         .then_rejected(Rejection::InsufficientFunds { balance: 100, requested: 500 })
         .then_events::<Account>("a-1", []);
 }
+// ANCHOR_END: rejected
 
 #[test]
 fn commands_to_an_unopened_account_are_rejected() {
@@ -122,6 +134,7 @@ fn commands_to_an_unopened_account_are_rejected() {
         .then_rejected(Rejection::NotOpen);
 }
 
+// ANCHOR: chain-whens
 #[test]
 fn stories_chain_whens() {
     bank()
@@ -132,7 +145,9 @@ fn stories_chain_whens() {
         .then_reply(Balance { balance: 30 })
         .then_events::<Account>("a-1", [Withdrew { amount: 20 }]);
 }
+// ANCHOR_END: chain-whens
 
+// ANCHOR: resend
 #[test]
 fn resending_a_command_returns_the_original_receipt() {
     bank()
@@ -147,6 +162,7 @@ fn resending_a_command_returns_the_original_receipt() {
             bank_domain::AccountState { owner: Some("ann".into()), balance: 50 },
         );
 }
+// ANCHOR_END: resend
 
 #[test]
 fn reusing_a_command_id_for_a_different_command_is_refused() {
@@ -158,6 +174,7 @@ fn reusing_a_command_id_for_a_different_command_is_refused() {
         .then_events::<Account>("a-1", []);
 }
 
+// ANCHOR: unasserted-event
 #[test]
 #[should_panic(expected = "unasserted")]
 fn an_unasserted_event_fails_the_story() {
@@ -165,6 +182,7 @@ fn an_unasserted_event_fails_the_story() {
         .given::<Account>("a-1", [opened("ann")])
         .when::<Account, Deposit>("a-1", Deposit { amount: 5 });
 }
+// ANCHOR_END: unasserted-event
 
 #[test]
 #[should_panic(expected = "then_events Account/a-1")]
@@ -197,6 +215,7 @@ fn wrong_events_fail_the_story() {
         .then_events::<Account>("a-1", [Deposited { amount: 6 }]);
 }
 
+// ANCHOR: bonus-under-faults
 #[test]
 fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
     // Deliveries fail or lose their acknowledgement half the time; redeliveries must be deduped
@@ -213,11 +232,13 @@ fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
             );
     }
 }
+// ANCHOR_END: bonus-under-faults
 
 // ---------------------------------------------------------------------------------------------
 // The Accounts projection and recorded alerts, in the ledger database.
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: accounts-projection-story
 const ACCOUNTS: &str = "SELECT id, owner, balance, transactions FROM accounts ORDER BY id";
 
 #[test]
@@ -241,6 +262,7 @@ fn the_accounts_projection_lists_every_account() {
             ],
         );
 }
+// ANCHOR_END: accounts-projection-story
 
 #[test]
 fn history_reaches_projections() {

@@ -1,0 +1,117 @@
+---
+title: The model
+description: Define the bank's Account aggregate, with its events, commands, replies and rejections, and register it in a model.
+sidebar:
+  order: 1
+---
+
+This tutorial builds the bank in `examples/bank/`, one concept at a time. The bank keeps accounts
+that you open, deposit into and withdraw from. By the end you will have run it locally and on your
+Cloudflare account.
+
+The domain lives in `bank-domain/src/lib.rs`. The crate has no I/O and no async code, so the same
+code runs in native tests and in the Worker (`wasm32-unknown-unknown`). This page builds its core:
+the `Account` aggregate.
+
+## The aggregate
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#account"
+```
+
+An aggregate is a marker type; its state is a separate type. Each account is one object: one
+Durable Object with its own SQLite database, named `Bank.agg:Account/a-1` for account `a-1`. The
+aggregate's name is part of every object's name, so it never changes.
+
+## Events
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#account-events"
+```
+
+An event is a fact. `#[derive(Event)]` names each variant's kind after it (`Opened`, `Deposited`,
+`Withdrew`) and gives it revision 1. Every event is stored forever with its kind and revision, so
+its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
+`{"type": "Deposited", "amount": 100}`.
+
+## State
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#account-state"
+```
+
+The state is what the account's events fold into. Its `Default` is the state before any event: no
+owner, so the account is not open. The object stores the state after every commit, so it must
+serialise.
+
+## Rejections
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#rejection"
+```
+
+A rejection is a command's refusal, and part of its contract like the reply. Rejections are never
+stored. Sending the same command again decides it again.
+
+## Commands
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#commands"
+```
+
+A command is a request with a typed reply and a typed rejection. `#[derive(Command)]` reads both
+from `#[command(reply = …, rejection = …)]`. Each defaults to `()`, so `Open` replies with nothing.
+The command's wire name is its type's name: `Open`, `Deposit`, `Withdraw`.
+
+## Evolve
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#evolve"
+```
+
+`#[aggregate]` on an `impl` block of `Account` implements the aggregate. `state` and `event` name
+its types; `state_rev` is the state's revision, which [Revisions](/tutorial/revisions/) bumps. The
+block must have `evolve`, which folds one event into the state. It runs on every commit and every
+refold, so it is pure and synchronous, and it must not panic: the bank's arithmetic saturates
+instead of overflowing.
+
+## Decide
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#withdraw"
+```
+
+`#[handles]` makes a function the aggregate's handler for the command type of its second parameter,
+here `Withdraw`. It decides: it returns the events to commit, or a rejection. `require_open`
+rejects a command to an account nobody opened with `NotOpen`. A rejection writes nothing.
+
+A handler is pure, like `evolve`: no clock, no randomness, no I/O. When it needs the time or the
+command's id, it takes a third parameter, `cx: &Cx`. The bank's `open` and `deposit` handlers
+follow the same pattern.
+
+## The reply
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#balance-reply"
+```
+
+`#[handles(reply = balance)]` names the function that computes a command's reply, from the state
+after its events. Deposits and withdrawals reply with the new balance. A handler without `reply =`
+replies with the reply type's `Default`: for `Open`, `()`.
+
+## Register it in a model
+
+```rust snippet="website/snippets/tests/tutorial.rs#model-account"
+```
+
+`Model::builder` collects a model's aggregates, views, policies and projections.
+`Account::handles_all`, which `#[aggregate]` writes, registers every `#[handles]` function. `build`
+checks the whole model and returns every `DefinitionError` it finds at once, not only the first.
+The model's name, `Bank`, also names its Durable Object class: `BankDomain`.
+
+The bank's own model, `bank_domain::definition`, registers more than the account. The next pages
+add each part.
+
+## What you have now
+
+- `AccountEvent`: three kinds of fact, stored forever.
+- `AccountState`, folded from them by `evolve`.
+- `Open`, `Deposit` and `Withdraw`, each with a typed reply and the `Rejection` type.
+- Handlers that decide each command, purely.
+- A model holding the `Account` aggregate.
+
+The concepts in depth: [Aggregates](/concepts/aggregates/) and
+[Models and objects](/concepts/models-and-objects/). Next, specify the account's behaviour with
+[stories](/tutorial/stories/).

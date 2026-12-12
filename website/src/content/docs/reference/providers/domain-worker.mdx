@@ -1,0 +1,108 @@
+---
+title: DomainWorker
+description: A crucible model's Worker, built with worker-build and declared from the model's manifest.
+sidebar:
+  order: 6
+---
+
+`DomainWorker` declares the Worker that hosts a crucible model: a crate that calls
+`crucible_cloudflare::export_model!`. It builds the crate with worker-build, then adds a
+[`WorkerScript`](/reference/providers/worker-script/) whose Durable Object class and binding come
+from the model's manifest, so the deployment and the model cannot drift apart.
+
+`DomainWorker` is not a resource type of its own. What it adds to the stack is a
+`Cloudflare.WorkerScript`, planned, applied and deleted like any other.
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#domain-worker"
+```
+
+`DomainWorker::from_bundle` takes the manifest and a bundle built some other way; this page's test
+builds one in memory. A real deployment builds the Worker crate instead, as the bank does:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#worker"
+```
+
+`DomainWorker::build` takes the manifest and the Worker crate's directory. `BANK_FEATURES` is the
+bank's own way to pass Cargo features to the build.
+
+`.add(stack, id)` declares the script under `id` and returns its handle, as `stack.add` does.
+With `DomainWorker::build`, `.add` also runs the build, so every `plan` and `deploy` builds the
+Worker first.
+
+The manifest names the model's Durable Object class (`BankDomain`) and its namespace binding
+(`DOMAIN`). The script defines that class, stored in SQLite, and binds it. `.d1`, `.queue` and `.r2`
+bind the resources the model uses, under the model's typed binding names. `.var` sets a
+[`CRUCIBLE_*` var](/reference/configuration/#vars) or any other plain-text var.
+
+## Options
+
+| method | default | sets |
+|---|---|---|
+| `.build_options(BuildOptions)` | release, `--panic-unwind`, no features | how worker-build runs; `build` only |
+| `.compatibility_date(date)` | `"2026-11-01"` ([`COMPATIBILITY_DATE`](/api/crucible_iac_cloudflare/constant.COMPATIBILITY_DATE.html)) | the script's compatibility date |
+| `.d1(binding, &database)` | none | a D1 binding, by the database's id |
+| `.queue(binding, &queue)` | none | a queue producer binding, by the queue's name |
+| `.r2(binding, &bucket)` | none | an R2 binding, by the bucket's name |
+| `.var(name, text)` | none | a plain-text var |
+| `.secret(name, Secret)` | none | a secret |
+| `.workers_dev(bool)` | `false` | serve the script on workers.dev |
+
+The script's name is always derived from the stack, stage and id, and observability is on. The
+compatibility date is the one crucible's runtime is tested with; change it only to test another.
+
+Each option becomes a [`WorkerScript` prop](/reference/providers/worker-script/#props), and
+changes follow its rules. A rebuilt Worker is a change to `modules`, which uploads the script again.
+
+## Checks
+
+`.add` checks the Worker against the manifest. Each problem becomes a stack error, and the plan
+fails with all of them at once:
+
+```rust snippet="website/snippets/tests/providers.rs#domain-worker-unbound"
+```
+
+```text
+the stack is invalid:
+  - api: the model needs R2 bucket binding ARCHIVE (the history archive); bind it with .r2(..)
+  - api: the model needs D1 database binding LEDGER (projection Accounts); bind it with .d1(..)
+```
+
+- Every binding the model requires (its projections' databases, its policies' queues, its
+  archive's bucket) must be bound, with the right kind. A binding of another kind fails with
+  `binding {name} must be a {kind}`.
+- The bundle must export the model's class. A Worker whose `export_model!` names another class
+  fails with `the Worker does not export the model's Durable Object class {class}`.
+- A failed build is reported the same way, with worker-build's error.
+
+## Building
+
+`DomainWorker::build` runs `worker-build` in the crate's directory and reads its `build/`
+directory. `index.js` is the main module; every other `.js`, `.mjs` and `.wasm` file beside it is
+an imported module. Each file is hashed when it is read. The apply refuses to upload a file that
+changed after the plan.
+
+worker-build must be 0.9.x (`cargo install worker-build@0.9 --locked`), the version
+`crucible-cloudflare`'s `worker` dependency is built against. Another version fails the build.
+
+| `BuildOptions` field | default | flag |
+|---|---|---|
+| `release` | `true` | `--release` |
+| `panic_unwind` | `true` | `--panic-unwind` |
+| `features` | none | `. --features a,b`, passed on to `cargo build` |
+
+:::caution
+Keep `panic_unwind` on. With it, a panic in domain code rolls back the commit and answers `500`.
+Without it, the panic traps the wasm instance, and the request never answers. It needs a nightly
+toolchain with `rust-src`; see [Install](/start/install/).
+:::
+
+## Attributes
+
+Those of [`WorkerScript`](/reference/providers/worker-script/#attributes). `url` is set when
+`workers_dev` is on.
+
+Rustdoc: [`DomainWorker`](/api/crucible_iac_cloudflare/struct.DomainWorker.html),
+[`Bundle`](/api/crucible_iac_cloudflare/struct.Bundle.html),
+[`BuildOptions`](/api/crucible_iac_cloudflare/struct.BuildOptions.html).

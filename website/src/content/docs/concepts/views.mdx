@@ -1,0 +1,88 @@
+---
+title: Views
+description: Views build keyed state from events, one object per key, and keep an inbox of what they applied so they can be rebuilt.
+sidebar:
+  order: 3
+---
+
+A view builds state from events. It is keyed, and each key is its own object with its own state. A
+view can read the events of several aggregates.
+
+## Define a view
+
+```rust snippet="website/snippets/tests/concepts.rs#view"
+```
+
+`View` names the view and its state type, and gives each key's initial state. `ViewOf<A>` says how
+the view reads aggregate `A`'s events:
+
+- `keys` routes an event to the keys it updates. By default it is the aggregate instance's id, so
+  an item's events go to the key of its SKU. `SkuSummary` routes an order's `Placed` to the SKU it
+  orders. `Keys::none()` skips an event, and `Keys::many(…)` sends it to several keys.
+- `evolve` applies one event to one key's state.
+
+Both receive the event in an `Envelope`, which says where it came from: its `stream` (aggregate and
+id), its `seq` in that stream, when it was committed (`at`), its causal stamp (`hlc`), and the
+command and correlation ids of the command that produced it.
+
+Register the view with one `of::<A>()` per aggregate it reads:
+`.view::<SkuSummary>(|v| v.of::<Item>().of::<Order>())`. Like `decide`, `keys` and `evolve` are
+pure and must not panic.
+
+## Specify it with a story
+
+```rust snippet="website/snippets/tests/concepts.rs#view-story"
+```
+
+`then_view` asserts a key's state once the command, and everything it caused, has settled. Here the
+order reaches `SkuSummary/sku-1` from `Order/o-1`, and the reservation from `Item/sku-1`.
+
+## Read a view
+
+```rust snippet="website/snippets/tests/concepts.rs#read-view"
+```
+
+A read returns a key's state and its version: the number of events the key has applied. A key no
+event has reached reads as its initial state, at version 0. Over HTTP:
+
+```http
+GET /view/SkuSummary/sku-1
+```
+
+```json
+{ "version": 2, "state": { "available": 7, "orders": 0 } }
+```
+
+From a Worker, `Client::view::<SkuSummary>("sku-1")` returns the same, typed.
+
+A view is updated after the command commits, by a delivery from the aggregate's outbox, so a read
+right after a command may not show it yet. To read your own write, read after the receipt's
+[consistency token](/concepts/consistency-tokens/).
+
+## The inbox
+
+A view key applies each event once. It keeps a checkpoint per source stream, and skips an event at
+or below its source's checkpoint, so a delivery repeated after a lost acknowledgement changes
+nothing.
+
+It also keeps an **inbox**: every event it applied, in the order it applied them. When the view's
+`REV` changes, each key rebuilds its state from its own inbox
+([Revisions and upcasters](/concepts/revisions-and-upcasters/)). With an archive, old inbox rows
+move to R2 as old events do ([History and storage](/concepts/history-and-storage/)).
+
+Events from one stream reach a key in `seq` order. Events from different streams have no order
+between them: `SkuSummary/sku-1` may apply an item's reservation before the order that caused it.
+`SkuSummary` gives the same state either way, because each field comes from one aggregate.
+[Ordering](/concepts/ordering/) explains what is guaranteed.
+
+:::note
+A view registered after history exists sees only events committed after it. Backfilling a view
+from history is planned for M8 ([roadmap](/project/roadmap/)).
+:::
+
+## Hot keys
+
+Each key is one object, and one object handles about 1,000 requests a second. A key fed by many
+streams, such as a warehouse-wide total, is a hot key: every event it applies is one delivery to
+that object and one inbox row. Archiving bounds the key's storage, not its throughput. Partition
+such a key, by day, region or hash, and sum the parts when you read.

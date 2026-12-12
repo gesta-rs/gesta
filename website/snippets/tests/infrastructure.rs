@@ -1,0 +1,1093 @@
+//! Code the Infrastructure pages include.
+//!
+//! The Cloudflare programs are planned against a [`MemoryStore`] with the real providers: planning
+//! sends no requests, so no account is needed. Everything that applies runs against a small fake
+//! cloud defined here, through the same engine and command line a real deploy uses.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
+
+use crucible_core::Migration;
+use crucible_core::bindings::{Binding, D1, Queue as QueueOf, R2};
+use crucible_iac::{
+    Cli, Cx, Diff, Engine, Input, LocalFileStore, Lock, MemoryStore, Prior, Provider,
+    ProviderError, Providers, Resource, ResourceState, Secret, Stack, StageId, StateStore, Status,
+    StoreError,
+};
+use crucible_iac_cloudflare::{
+    Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
+    write_dev,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+// ---- a Cloudflare program ------------------------------------------------------------------
+
+/// An order sent to the email queue.
+#[derive(Debug, Serialize, Deserialize)]
+struct Email {
+    order: String,
+}
+
+// ANCHOR: bindings
+const DB: Binding<D1> = Binding::new("DB");
+const EMAILS: Binding<QueueOf<Email>> = Binding::new("EMAILS");
+const UPLOADS: Binding<R2> = Binding::new("UPLOADS");
+
+const SCHEMA: Migration =
+    Migration { name: "0001_orders.sql", sql: "CREATE TABLE orders (id TEXT PRIMARY KEY);" };
+// ANCHOR_END: bindings
+
+const WORKER_JS: &str = "export class Carts { async fetch() { return new Response('cart') } }
+export default { async fetch() { return new Response('hi') }, async queue() {} }";
+
+// ANCHOR: program
+fn shop(stack: &mut Stack) {
+    let orders = stack.add("orders", D1Database::default().migrations(&[SCHEMA]));
+    let emails = stack.add("emails", Queue::default());
+    let uploads = stack.add("uploads", R2Bucket::default());
+    let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+        .durable_object("CARTS", "Carts")
+        .d1(DB, &orders)
+        .queue(EMAILS, &emails)
+        .r2(UPLOADS, &uploads)
+        .var("GREETING", "hello")
+        .workers_dev(true);
+    let api = stack.add("api", worker);
+    stack.add("email-sender", QueueConsumer::new(&emails, &api));
+    stack.output("url", api.output::<String>("url"));
+}
+// ANCHOR_END: program
+
+mod binary {
+    use super::*;
+
+    // ANCHOR: main
+    #[tokio::main(flavor = "current_thread")]
+    async fn main() -> ExitCode {
+        crucible_iac_cloudflare::run("shop", shop).await
+    }
+    // ANCHOR_END: main
+
+    #[test]
+    fn the_program_is_a_binary_main() {
+        let _: fn() -> ExitCode = main;
+    }
+}
+
+fn dev() -> StageId {
+    StageId::new("shop", "dev").unwrap()
+}
+
+#[test]
+fn a_program_declares_resources_and_the_references_between_them() {
+    let mut stack = Stack::new(dev());
+    shop(&mut stack);
+    assert!(stack.errors().is_empty(), "{:?}", stack.errors());
+
+    // ANCHOR: graph
+    let upstream: Vec<(&str, Vec<&str>)> = stack
+        .resources()
+        .iter()
+        .map(|r| (r.fqn.as_str(), r.upstream.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(
+        upstream,
+        [
+            ("orders", vec![]),
+            ("emails", vec![]),
+            ("uploads", vec![]),
+            ("api", vec!["emails", "orders", "uploads"]),
+            ("email-sender", vec!["api", "emails"]),
+        ]
+    );
+    // ANCHOR_END: graph
+
+    // A reference is a JSON sentinel in the props until the engine resolves it.
+    let api = &stack.resources()[3];
+    assert_eq!(
+        api.props["bindings"][1],
+        json!({ "type": "d1", "name": "DB",
+                "database_id": { "$crucible:ref": { "fqn": "orders", "path": ["id"] } } })
+    );
+}
+
+#[test]
+fn a_first_plan_creates_everything_and_needs_no_account() {
+    // Planning only diffs: no provider call, so the API needs no token here.
+    let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    let session = engine.open(&dev()).unwrap();
+    let mut stack = session.stack();
+    shop(&mut stack);
+    let plan = session.plan(&stack).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+Plan for shop/dev:
+  + create                     orders        Cloudflare.D1Database
+  + create                     emails        Cloudflare.Queue
+  + create                     uploads       Cloudflare.R2Bucket
+  + create                     api           Cloudflare.WorkerScript
+  + create                     email-sender  Cloudflare.QueueConsumer
+5 to create, 0 to update, 0 to replace, 0 to delete, 0 unchanged.
+"
+    );
+}
+
+#[test]
+fn mistakes_are_reported_together_when_planning() {
+    let mut elsewhere = Stack::new(dev());
+    let foreign = elsewhere.add("elsewhere", Queue::default());
+    let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    let session = engine.open(&dev()).unwrap();
+    let mut stack = session.stack();
+    stack.add("bad id", Queue::default());
+    stack.add("emails", Queue::default());
+    stack.add("emails", Queue::default());
+    let api =
+        stack.add("api", WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01"));
+    stack.add("sender", QueueConsumer::new(&foreign, &api));
+    let error = session.plan(&stack).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "\
+the stack is invalid:
+  - invalid resource id \"bad id\": may only contain ASCII letters, digits, '-' and '_'
+  - resource \"emails\" is declared twice
+  - sender references \"elsewhere\", which is not declared before it"
+    );
+}
+
+// ---- a resource and its provider, in a fake cloud ------------------------------------------
+
+/// Something in the fake cloud: a bucket, or a site or trigger on a bucket.
+#[derive(Clone, Debug)]
+struct Thing {
+    kind: &'static str,
+    name: String,
+    bucket: Option<String>,
+    setting: String,
+}
+
+/// A fake cloud. Like a real one, it refuses to delete a bucket something still uses, so an
+/// engine that ordered work wrongly would fail here.
+#[derive(Default)]
+struct Cloud {
+    things: RefCell<BTreeMap<String, Thing>>,
+    next_id: Cell<u32>,
+    /// What took effect, in order: `"create bucket photos"`.
+    log: RefCell<Vec<String>>,
+    /// Resources whose next call fails before it takes effect.
+    failing: RefCell<BTreeSet<String>>,
+}
+
+impl Cloud {
+    fn fail_next(&self, fqn: &str) {
+        self.failing.borrow_mut().insert(fqn.to_owned());
+    }
+
+    fn check(&self, cx: &Cx) -> Result<(), ProviderError> {
+        if self.failing.borrow_mut().remove(cx.fqn()) {
+            return Err(ProviderError::new("the cloud is unavailable"));
+        }
+        Ok(())
+    }
+
+    /// The thing with `id` if it exists, else the one called `name`.
+    fn find(&self, id: Option<&str>, name: &str) -> Option<String> {
+        let things = self.things.borrow();
+        id.filter(|id| things.contains_key(*id))
+            .map(str::to_owned)
+            .or_else(|| things.iter().find(|(_, t)| t.name == name).map(|(id, _)| id.clone()))
+    }
+
+    fn thing(&self, id: &str) -> Option<Thing> {
+        self.things.borrow().get(id).cloned()
+    }
+
+    fn create(&self, cx: &Cx, thing: Thing) -> Result<String, ProviderError> {
+        if let Some(bucket) = &thing.bucket
+            && self.thing(bucket).is_none()
+        {
+            return Err(ProviderError::new(format!("no bucket {bucket}")));
+        }
+        self.next_id.set(self.next_id.get() + 1);
+        let id = format!("{}{}", &thing.kind[..1], self.next_id.get());
+        self.log.borrow_mut().push(format!("create {} {}", thing.kind, cx.fqn()));
+        self.things.borrow_mut().insert(id.clone(), thing);
+        Ok(id)
+    }
+
+    fn update(&self, cx: &Cx, id: &str, bucket: Option<String>, setting: &str) {
+        if let Some(thing) = self.things.borrow_mut().get_mut(id) {
+            thing.bucket = bucket;
+            thing.setting = setting.to_owned();
+            self.log.borrow_mut().push(format!("update {} {}", thing.kind, cx.fqn()));
+        }
+    }
+
+    fn delete(&self, cx: &Cx, id: Option<&str>, name: &str) -> Result<(), ProviderError> {
+        let Some(id) = self.find(id, name) else { return Ok(()) };
+        if let Some((_, user)) =
+            self.things.borrow().iter().find(|(_, t)| t.bucket.as_deref() == Some(id.as_str()))
+        {
+            return Err(ProviderError::new(format!("{name} is in use by {}", user.name)));
+        }
+        if let Some(thing) = self.things.borrow_mut().remove(&id) {
+            self.log.borrow_mut().push(format!("delete {} {}", thing.kind, cx.fqn()));
+        }
+        Ok(())
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.borrow_mut())
+    }
+}
+
+// ANCHOR: resource
+/// A storage bucket. The type is its props: what a program declares.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Bucket {
+    region: String,
+    /// A fixed name; by default one is derived from the stack, stage and id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// What the cloud reports once a bucket exists.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct BucketAttrs {
+    id: String,
+    name: String,
+}
+
+impl Resource for Bucket {
+    const TYPE: &'static str = "Example.Bucket";
+    type Attrs = BucketAttrs;
+}
+// ANCHOR_END: resource
+
+impl Bucket {
+    fn new(region: &str) -> Self {
+        Self { region: region.into(), name: None }
+    }
+}
+
+// ANCHOR: provider
+struct Buckets(Rc<Cloud>);
+
+impl Provider<Bucket> for Buckets {
+    // An update never changes these, so plans can resolve references to them.
+    const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
+
+    fn diff(&self, news: &Bucket, olds: &Bucket, _attrs: Option<&BucketAttrs>) -> Diff {
+        if news.region == olds.region && news.name == olds.name {
+            return Diff::of(news, olds);
+        }
+        // A bucket cannot move. A fixed name cannot be held twice, so that copy goes first.
+        Diff::Replace { delete_first: news.name.is_some() && news.name == olds.name }
+    }
+
+    async fn reconcile(
+        &self,
+        cx: &Cx,
+        news: &Bucket,
+        prior: Option<Prior<'_, Bucket>>,
+    ) -> Result<BucketAttrs, ProviderError> {
+        self.0.check(cx)?;
+        // Observe: the recorded bucket, else one an interrupted run made under this name.
+        let name = news.name.clone().unwrap_or_else(|| cx.physical_name(63));
+        let found = self.0.find(prior.map(|p| p.attrs.id.as_str()), &name);
+        // Ensure it exists.
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let bucket = Thing {
+                    kind: "bucket",
+                    name: name.clone(),
+                    bucket: None,
+                    setting: news.region.clone(),
+                };
+                self.0.create(cx, bucket)?
+            }
+        };
+        // Sync: a region cannot change in place (the diff plans a replace instead).
+        Ok(BucketAttrs { id, name })
+    }
+
+    async fn delete(
+        &self,
+        cx: &Cx,
+        props: &Bucket,
+        attrs: Option<&BucketAttrs>,
+    ) -> Result<(), ProviderError> {
+        self.0.check(cx)?;
+        let name = props.name.clone().unwrap_or_else(|| cx.physical_name(63));
+        // A bucket that is already gone is success.
+        self.0.delete(cx, attrs.map(|a| a.id.as_str()), &name)
+    }
+}
+// ANCHOR_END: provider
+
+/// A site served from a bucket. It can switch buckets in place.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Site {
+    bucket: Input<String>,
+    title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SiteAttrs {
+    id: String,
+    url: String,
+}
+
+impl Resource for Site {
+    const TYPE: &'static str = "Example.Site";
+    type Attrs = SiteAttrs;
+}
+
+struct Sites(Rc<Cloud>);
+
+impl Provider<Site> for Sites {
+    const STABLE_ATTRS: &'static [&'static str] = &["id", "url"];
+
+    async fn reconcile(
+        &self,
+        cx: &Cx,
+        news: &Site,
+        prior: Option<Prior<'_, Site>>,
+    ) -> Result<SiteAttrs, ProviderError> {
+        self.0.check(cx)?;
+        let bucket = news.bucket.get()?.clone();
+        let name = cx.physical_name(63);
+        let id = match self.0.find(prior.map(|p| p.attrs.id.as_str()), &name) {
+            Some(id) => {
+                self.0.update(cx, &id, Some(bucket), &news.title);
+                id
+            }
+            None => {
+                let site = Thing {
+                    kind: "site",
+                    name: name.clone(),
+                    bucket: Some(bucket),
+                    setting: news.title.clone(),
+                };
+                self.0.create(cx, site)?
+            }
+        };
+        Ok(SiteAttrs { id, url: format!("https://{name}.example") })
+    }
+
+    async fn delete(
+        &self,
+        cx: &Cx,
+        _props: &Site,
+        attrs: Option<&SiteAttrs>,
+    ) -> Result<(), ProviderError> {
+        self.0.check(cx)?;
+        self.0.delete(cx, attrs.map(|a| a.id.as_str()), &cx.physical_name(63))
+    }
+}
+
+/// Fires on uploads to one bucket. The cloud cannot move a trigger to another bucket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Trigger {
+    bucket: Input<String>,
+    event: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TriggerAttrs {
+    id: String,
+}
+
+impl Resource for Trigger {
+    const TYPE: &'static str = "Example.Trigger";
+    type Attrs = TriggerAttrs;
+}
+
+struct Triggers(Rc<Cloud>);
+
+impl Provider<Trigger> for Triggers {
+    fn diff(&self, news: &Trigger, olds: &Trigger, _attrs: Option<&TriggerAttrs>) -> Diff {
+        match &news.bucket {
+            // Not known yet: this provider leaves the decision to the apply.
+            Input::Ref(_) => Diff::of(news, olds),
+            bucket if *bucket != olds.bucket => Diff::Replace { delete_first: false },
+            _ => Diff::of(news, olds),
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        cx: &Cx,
+        news: &Trigger,
+        prior: Option<Prior<'_, Trigger>>,
+    ) -> Result<TriggerAttrs, ProviderError> {
+        self.0.check(cx)?;
+        let bucket = news.bucket.get()?.clone();
+        let name = cx.physical_name(63);
+        let id = match self.0.find(prior.map(|p| p.attrs.id.as_str()), &name) {
+            Some(id) => {
+                if self.0.thing(&id).and_then(|t| t.bucket).as_deref() != Some(bucket.as_str()) {
+                    return Err(ProviderError::new("a trigger cannot move to another bucket"));
+                }
+                self.0.update(cx, &id, Some(bucket), &news.event);
+                id
+            }
+            None => {
+                let trigger = Thing {
+                    kind: "trigger",
+                    name,
+                    bucket: Some(bucket),
+                    setting: news.event.clone(),
+                };
+                self.0.create(cx, trigger)?
+            }
+        };
+        Ok(TriggerAttrs { id })
+    }
+
+    async fn delete(
+        &self,
+        cx: &Cx,
+        _props: &Trigger,
+        attrs: Option<&TriggerAttrs>,
+    ) -> Result<(), ProviderError> {
+        self.0.check(cx)?;
+        self.0.delete(cx, attrs.map(|a| a.id.as_str()), &cx.physical_name(63))
+    }
+}
+
+/// The fake cloud, a state store, and instance ids `i0001`, `i0002`, … shared by every engine.
+#[derive(Default)]
+struct World {
+    cloud: Rc<Cloud>,
+    store: MemoryStore,
+    ids: Rc<Cell<u32>>,
+}
+
+impl World {
+    // ANCHOR: providers
+    fn providers(&self) -> Providers {
+        Providers::new()
+            .with::<Bucket>(Buckets(self.cloud.clone()))
+            .with::<Site>(Sites(self.cloud.clone()))
+            .with::<Trigger>(Triggers(self.cloud.clone()))
+    }
+    // ANCHOR_END: providers
+
+    fn engine_on<S: StateStore>(&self, store: S) -> Engine<S> {
+        let ids = self.ids.clone();
+        Engine::new(store, self.providers()).with_instance_ids(move |_| {
+            ids.set(ids.get() + 1);
+            format!("i{:04}", ids.get())
+        })
+    }
+
+    /// Run the command line (`args`, with `--stage dev`) for `program`, answering `y`.
+    async fn cli(&self, program: &dyn Fn(&mut Stack), args: &str) -> (u8, String) {
+        self.cli_on(&self.store, program, args).await
+    }
+
+    async fn cli_on<S: StateStore>(
+        &self,
+        store: S,
+        program: &dyn Fn(&mut Stack),
+        args: &str,
+    ) -> (u8, String) {
+        let engine = self.engine_on(store);
+        let cli = Cli { stack: "shop", engine: &engine, program };
+        let args: Vec<String> =
+            args.split_whitespace().chain(["--stage", "dev"]).map(str::to_owned).collect();
+        let mut input = std::io::Cursor::new(b"y\n".to_vec());
+        let mut out = Vec::new();
+        let code = cli.run(&args, &|_| None, &mut input, &mut out).await;
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    fn row(&self, fqn: &str) -> ResourceState {
+        self.store.list(&dev()).unwrap().into_iter().find(|r| r.fqn == fqn).unwrap()
+    }
+}
+
+// ---- plan and apply ------------------------------------------------------------------------
+
+// ANCHOR: v1
+fn v1(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.add("site", Site { bucket: photos.output("id"), title: "Shop".into() });
+    stack.add("logs", Bucket::new("eu"));
+    stack.add("archive", Bucket { name: Some("shop-archive".into()), ..Bucket::new("eu") });
+    stack.add("assets", Bucket::new("eu"));
+}
+// ANCHOR_END: v1
+
+// ANCHOR: v2
+fn v2(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("us")); // moves: a replace
+    stack.add("site", Site { bucket: photos.output("id"), title: "Shop".into() });
+    // logs is gone: a delete
+    stack.add("archive", Bucket { name: Some("shop-archive".into()), ..Bucket::new("us") });
+    stack.add("assets", Bucket::new("eu")); // unchanged
+    stack.add("cache", Bucket::new("eu")); // new: a create
+}
+// ANCHOR_END: v2
+
+#[tokio::test]
+async fn a_plan_shows_every_kind_of_change() {
+    let world = World::default();
+    let (code, _) = world.cli(&v1, "deploy --yes").await;
+    assert_eq!(code, 0);
+    let (code, out) = world.cli(&v1, "deploy").await;
+    assert_eq!((code, out.as_str()), (0, "Plan for shop/dev:\n  No changes (5 unchanged).\n"));
+
+    let (code, out) = world.cli(&v2, "plan").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  ± replace                    photos   Example.Bucket
+  ~ update                     site     Example.Site  (known after apply: photos.id)
+  ± replace (delete first)     archive  Example.Bucket
+  + create                     cache    Example.Bucket
+  - delete                     logs     Example.Bucket
+1 to create, 1 to update, 2 to replace, 1 to delete, 1 unchanged.
+"
+    );
+}
+
+#[tokio::test]
+async fn a_deploy_applies_in_dependency_order_and_deletes_last() {
+    let world = World::default();
+    world.cli(&v1, "deploy --yes").await;
+    world.cloud.take_log();
+
+    let (code, out) = world.cli(&v2, "deploy --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.ends_with(
+            "\
+  ± replace                    photos   done
+  ~ update                     site     done
+  ± replace (delete first)     archive  done
+  + create                     cache    done
+  - delete                     logs     done
+  - delete 1 old copy          photos   done
+6 done, 0 failed, 0 blocked, 0 deferred.
+"
+        ),
+        "{out}"
+    );
+    let log = world.cloud.take_log();
+    let at = |entry: &str| log.iter().position(|l| l == entry).unwrap_or_else(|| panic!("{log:?}"));
+    // The new photos bucket exists before the site moves to it; the old one goes after.
+    assert!(at("create bucket photos") < at("update site site"));
+    assert!(at("update site site") < at("delete bucket photos"));
+    // A fixed name: the old archive is deleted before the new one is made.
+    assert!(at("delete bucket archive") < at("create bucket archive"));
+    // Deletes come last.
+    assert!(at("create bucket cache") < at("delete bucket logs"));
+}
+
+fn uploads_on(region: &'static str) -> impl Fn(&mut Stack) {
+    move |stack: &mut Stack| {
+        let photos = stack.add("photos", Bucket::new(region));
+        stack.add("on-upload", Trigger { bucket: photos.output("id"), event: "put".into() });
+    }
+}
+
+#[tokio::test]
+async fn the_plan_is_a_ceiling() {
+    let world = World::default();
+    world.cli(&uploads_on("eu"), "deploy --yes").await;
+
+    // The trigger's provider cannot see the new bucket's id, so it plans an update. Once the id
+    // is known, the trigger needs a replace: more than planned, so it is not done.
+    let (code, out) = world.cli(&uploads_on("us"), "deploy --yes").await;
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  ± replace                    photos     Example.Bucket
+  ~ update                     on-upload  Example.Trigger  (known after apply: photos.id)
+0 to create, 1 to update, 1 to replace, 0 to delete, 0 unchanged.
+  ± replace                    photos     done
+  ~ update                     on-upload  NOT DONE: it would replace, which the plan did not show; plan again to review it
+  - delete 1 old copy          photos     deferred (an earlier step failed)
+1 done, 0 failed, 0 blocked, 1 deferred, 1 need a new plan.
+"
+    );
+
+    // The next plan knows the id, and shows the replace for approval.
+    let (code, out) = world.cli(&uploads_on("us"), "plan").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  ± replace                    on-upload  Example.Trigger
+  - delete 1 old copy          photos     Example.Bucket
+0 to create, 0 to update, 1 to replace, 0 to delete, 1 with old copies to delete, 1 unchanged.
+"
+    );
+    let (code, _) = world.cli(&uploads_on("us"), "deploy --yes").await;
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn a_failure_blocks_what_depends_on_it_and_defers_deletes() {
+    let world = World::default();
+    world.cli(&v1, "deploy --yes").await;
+
+    world.cloud.fail_next("photos");
+    let (code, out) = world.cli(&v2, "deploy --yes").await;
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.ends_with(
+            "\
+  ± replace                    photos   FAILED: the cloud is unavailable
+  ~ update                     site     blocked by photos
+  ± replace (delete first)     archive  done
+  + create                     cache    done
+  - delete                     logs     deferred (an earlier step failed)
+  - delete 1 old copy          photos   deferred (an earlier step failed)
+2 done, 1 failed, 1 blocked, 2 deferred.
+"
+        ),
+        "{out}"
+    );
+
+    // The next run picks up where this one stopped.
+    let (code, out) = world.cli(&v2, "plan").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  ± replace                    photos   Example.Bucket  (resuming: left Replacing)
+  ~ update                     site     Example.Site  (known after apply: photos.id)
+  - delete                     logs     Example.Bucket
+  - delete 1 old copy          photos   Example.Bucket
+0 to create, 1 to update, 1 to replace, 1 to delete, 1 with old copies to delete, 3 unchanged.
+"
+    );
+    let (code, out) = world.cli(&v2, "deploy --yes").await;
+    assert_eq!(code, 0, "{out}");
+}
+
+// ---- state ---------------------------------------------------------------------------------
+
+/// A fresh directory under the system's temporary directory, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("crucible-docs-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn state_is_one_file_per_resource() {
+    let dir = TempDir::new("state");
+    let world = World::default();
+    let store = LocalFileStore::new(dir.0.join(".crucible/state"));
+    let nested = |stack: &mut Stack| {
+        let photos = stack.add("photos", Bucket::new("eu"));
+        stack.add("web/site", Site { bucket: photos.output("id"), title: "Shop".into() });
+    };
+    let (code, out) = world.cli_on(&store, &nested, "deploy --yes").await;
+    assert_eq!(code, 0, "{out}");
+
+    let stage_dir = dir.0.join(".crucible/state/shop/dev");
+    let mut files: Vec<String> = std::fs::read_dir(&stage_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["photos.json", "web.site.json"]);
+    assert_eq!(
+        std::fs::read_to_string(stage_dir.join("web.site.json")).unwrap(),
+        r#"{
+  "format": 1,
+  "fqn": "web/site",
+  "resource_type": "Example.Site",
+  "instance_id": "i0002",
+  "status": "created",
+  "props": {
+    "bucket": "b1",
+    "title": "Shop"
+  },
+  "attrs": {
+    "id": "s2",
+    "url": "https://shop-dev-web-site-i0002.example"
+  },
+  "upstream": [
+    "photos"
+  ]
+}"#
+    );
+}
+
+/// A store whose writes fail after the first `writes`, as if the process died there.
+struct Crashing<'a> {
+    inner: &'a MemoryStore,
+    writes: Cell<usize>,
+}
+
+impl Crashing<'_> {
+    fn write(&self) -> Result<(), StoreError> {
+        match self.writes.get() {
+            0 => Err(StoreError::Io { at: "memory".into(), message: "the process died".into() }),
+            n => {
+                self.writes.set(n - 1);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl StateStore for Crashing<'_> {
+    fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+        self.inner.lock(stage, holder)
+    }
+    fn list(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+        self.inner.list(stage)
+    }
+    fn put(&self, stage: &StageId, row: &ResourceState) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put(stage, row)
+    }
+    fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.delete(stage, fqn)
+    }
+    fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
+        self.inner.force_unlock(stage)
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_deploy_resumes_without_duplicating() {
+    let world = World::default();
+    let program = |stack: &mut Stack| {
+        stack.add("photos", Bucket::new("eu"));
+    };
+    // ANCHOR: crash
+    // The `creating` row is written, the bucket is made, and the process dies before it can
+    // record `created`.
+    let crashing = Crashing { inner: &world.store, writes: Cell::new(1) };
+    let (code, out) = world.cli_on(&crashing, &program, "deploy --yes").await;
+    assert_eq!(code, 1, "{out}");
+    let row = world.row("photos");
+    assert_eq!((row.status, row.attrs), (Status::Creating, None));
+
+    // The next run resumes with the same instance id, so the provider finds the bucket by its
+    // name instead of making a second one.
+    let (code, out) = world.cli(&program, "deploy --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(
+        "+ create                     photos  Example.Bucket  (resuming: left Creating)"
+    ));
+    assert_eq!(world.row("photos").instance_id, row.instance_id);
+    assert_eq!(world.cloud.take_log(), ["create bucket photos"]);
+    // ANCHOR_END: crash
+}
+
+#[tokio::test]
+async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
+    let dir = TempDir::new("lock");
+    let world = World::default();
+    let store = LocalFileStore::new(dir.0.join(".crucible/state"));
+    // A run that died holding the lock.
+    std::mem::forget(world.engine_on(&store).open(&dev()).unwrap());
+
+    let (code, out) = world.cli_on(&store, &v1, "plan").await;
+    assert_eq!(code, 1, "{out}");
+    assert!(out.starts_with("error: shop/dev is locked by process "), "{out}");
+    assert!(
+        out.ends_with(
+            "/.crucible/state/shop/dev/.lock); if that run is no longer running, unlock it\n"
+        ),
+        "{out}"
+    );
+
+    let (code, out) = world.cli_on(&store, &v1, "unlock").await;
+    assert_eq!((code, out.as_str()), (0, "Unlocked shop/dev.\n"));
+    assert_eq!(world.cli_on(&store, &v1, "plan").await.0, 0);
+}
+
+#[test]
+fn secrets_are_kept_as_a_name_and_a_hash() {
+    // ANCHOR: secret
+    let key = Secret::new("API_KEY", "a-long-random-value-0123456789");
+    let worker =
+        WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01").secret("API_KEY", key);
+    let props = serde_json::to_string(&worker).unwrap();
+    assert!(props.contains(r#""secret":{"name":"API_KEY","sha256":""#));
+    assert!(!props.contains("a-long-random-value"));
+    // ANCHOR_END: secret
+}
+
+// ---- protecting resources ------------------------------------------------------------------
+
+// ANCHOR: protect
+fn protected(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.protect(&photos);
+    stack.add("logs", Bucket::new("eu"));
+}
+// ANCHOR_END: protect
+
+#[tokio::test]
+async fn a_protected_resource_is_never_deleted_or_replaced() {
+    let world = World::default();
+    let (code, out) = world.cli(&protected, "plan").await;
+    assert_eq!(code, 0);
+    // A new resource is simply created; state records it as protected.
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  + create                     photos  Example.Bucket
+  + create                     logs    Example.Bucket
+2 to create, 0 to update, 0 to replace, 0 to delete, 0 unchanged.
+"
+    );
+    let (code, _) = world.cli(&protected, "deploy --yes").await;
+    assert_eq!(code, 0);
+    assert!(world.row("photos").protected);
+
+    // Destroy refuses, and deletes nothing at all.
+    let (code, out) = world.cli(&protected, "destroy --yes").await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        "error: the stack is invalid:\n  - \"photos\" is protected, and would be destroyed; to \
+         delete it, unprotect it first (deploy it without `protect`, or run `unprotect`)\n"
+    );
+
+    // So does dropping its declaration, and a change that needs a replace.
+    let only_logs = |stack: &mut Stack| {
+        stack.add("logs", Bucket::new("eu"));
+    };
+    let (code, out) = world.cli(&only_logs, "deploy --yes").await;
+    assert_eq!(code, 1);
+    assert!(out.contains("\"photos\" is protected, and is no longer declared"), "{out}");
+    let moved = |stack: &mut Stack| {
+        let photos = stack.add("photos", Bucket::new("us"));
+        stack.protect(&photos);
+        stack.add("logs", Bucket::new("eu"));
+    };
+    let (code, out) = world.cli(&moved, "plan").await;
+    assert_eq!(code, 1);
+    assert!(
+        out.contains(
+            "\"photos\" is protected, and its change needs a replace, which deletes its current copy"
+        ),
+        "{out}"
+    );
+    // Dropping `protect` in the same deploy does not help: state still says protected.
+    let moved_unprotected = |stack: &mut Stack| {
+        stack.add("photos", Bucket::new("us"));
+        stack.add("logs", Bucket::new("eu"));
+    };
+    let (code, out) = world.cli(&moved_unprotected, "plan").await;
+    assert_eq!(code, 1);
+    assert!(out.contains("\"photos\" is protected, and its change needs a replace"), "{out}");
+    assert_eq!(world.cloud.things.borrow().len(), 2);
+}
+
+#[tokio::test]
+async fn protection_is_lifted_by_a_deploy_without_it_or_by_unprotect() {
+    let world = World::default();
+    world.cli(&protected, "deploy --yes").await;
+    world.cloud.take_log();
+
+    // A deploy without `protect` lifts it, and calls no provider.
+    let unprotected = |stack: &mut Stack| {
+        stack.add("photos", Bucket::new("eu"));
+        stack.add("logs", Bucket::new("eu"));
+    };
+    let (code, out) = world.cli(&unprotected, "deploy --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.starts_with(
+            "Plan for shop/dev:\n    unprotect                  photos  Example.Bucket\n"
+        ),
+        "{out}"
+    );
+    assert!(world.cloud.take_log().is_empty());
+
+    // `unprotect ID` lifts it in state, for destroy or for a resource no longer declared.
+    let (code, out) = world.cli(&protected, "plan").await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+    protect                    photos  Example.Bucket
+0 to create, 0 to update, 0 to replace, 0 to delete, 2 unchanged.
+"
+    );
+    world.cli(&protected, "deploy --yes").await;
+    let (code, out) = world.cli(&protected, "unprotect photos").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "Let plans delete or replace photos in shop/dev? [y/N] Unprotected photos in shop/dev. \
+         A deploy that protects it again will.\n"
+    );
+    let (code, out) = world.cli(&protected, "destroy --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert!(world.cloud.things.borrow().is_empty());
+}
+
+fn history(stack: &mut Stack) {
+    // Production history is never deleted with its bucket; other stages' may be.
+    let disposable = stack.stage().stage() != "prod";
+    let archive = stack.add("archive", R2Bucket::default().force_destroy(disposable));
+    stack.protect(&archive);
+}
+
+#[test]
+fn production_history_is_protected_and_never_force_destroyed() {
+    for (stage, force_destroy) in [("prod", false), ("dev", true)] {
+        let mut stack = Stack::new(StageId::new("shop", stage).unwrap());
+        history(&mut stack);
+        let archive = &stack.resources()[0];
+        assert!(archive.protected);
+        let props: R2Bucket = serde_json::from_value(archive.props.clone()).unwrap();
+        assert_eq!(props.force_destroy, force_destroy, "{stage}");
+    }
+}
+
+// ---- local dev -----------------------------------------------------------------------------
+
+fn keyed(stack: &mut Stack) {
+    let mut worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01");
+    match Secret::env("SHOP_API_KEY") {
+        Ok(key) => worker = worker.secret("API_KEY", key),
+        // Locally the Worker may run without it.
+        Err(_) if stack.is_dev() => {}
+        Err(e) => stack.error(e.to_string()),
+    }
+    stack.add("api", worker.workers_dev(true));
+}
+
+#[test]
+fn a_deploy_needs_the_secret_and_dev_does_not() {
+    // SHOP_API_KEY is not set in the test's environment.
+    let mut deployed = Stack::new(dev());
+    keyed(&mut deployed);
+    assert_eq!(
+        deployed.errors(),
+        ["the environment variable SHOP_API_KEY is not set (it holds a secret)"]
+    );
+    let mut local = Stack::for_dev(dev());
+    keyed(&mut local);
+    assert!(local.errors().is_empty());
+}
+
+#[test]
+fn secrets_with_a_value_go_to_dev_vars() {
+    let mut stack = Stack::for_dev(dev());
+    let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+        .secret("API_KEY", Secret::new("API_KEY", "local-only-key"));
+    stack.add("api", worker);
+    let rendered = render_dev(&stack, None, std::path::Path::new("/tmp/dev")).unwrap();
+    assert_eq!(rendered.dev_vars, [("API_KEY".to_owned(), "local-only-key".to_owned())]);
+    assert!(rendered.config.get("vars").is_none());
+}
+
+#[test]
+fn dev_renders_the_stack_as_wrangler_config() {
+    let mut stack = Stack::for_dev(dev());
+    shop(&mut stack);
+    let dir = std::path::Path::new("/work/shop/.crucible/dev/dev");
+    let rendered = render_dev(&stack, None, dir).unwrap();
+    assert_eq!(
+        rendered.config,
+        json!({
+            "name": "shop-dev-api",
+            "main": "/work/shop/.crucible/dev/dev/worker/index.js",
+            "compatibility_date": "2026-11-01",
+            "durable_objects": { "bindings": [{ "name": "CARTS", "class_name": "Carts" }] },
+            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Carts"] }],
+            "d1_databases": [{
+                "binding": "DB",
+                "database_name": "shop-dev-orders",
+                "database_id": "shop-dev-orders",
+                "migrations_dir": "/work/shop/.crucible/dev/dev/migrations/orders",
+            }],
+            "queues": {
+                "producers": [{ "binding": "EMAILS", "queue": "shop-dev-emails" }],
+                "consumers": [{ "queue": "shop-dev-emails" }],
+            },
+            "r2_buckets": [{ "binding": "UPLOADS", "bucket_name": "shop-dev-uploads" }],
+            "vars": { "GREETING": "hello" },
+        })
+    );
+    assert_eq!(rendered.migrations[0].0, "DB");
+    assert!(rendered.dev_vars.is_empty());
+}
+
+#[test]
+fn dev_writes_its_files_under_crucible_dev() {
+    let root = TempDir::new("dev");
+    let dir = root.0.join(".crucible/dev/dev");
+    let mut stack = Stack::for_dev(dev());
+    shop(&mut stack);
+    let rendered = render_dev(&stack, None, &dir).unwrap();
+    let config = write_dev(&rendered, &dev(), &dir).unwrap();
+    assert_eq!(config, dir.join("wrangler.jsonc"));
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.clone()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path.strip_prefix(&dir).unwrap().display().to_string());
+            }
+        }
+    }
+    files.sort();
+    assert_eq!(files, ["migrations/orders/0001_orders.sql", "worker/index.js", "wrangler.jsonc"]);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.starts_with(
+        "// Generated by crucible from stack shop, stage dev. Changes are overwritten.\n{"
+    ));
+
+    // A secret with a value goes to `.dev.vars`, readable only by its owner.
+    let mut stack = Stack::for_dev(dev());
+    let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+        .secret("API_KEY", Secret::new("API_KEY", "local-only-key"));
+    stack.add("api", worker);
+    let rendered = render_dev(&stack, None, &dir).unwrap();
+    write_dev(&rendered, &dev(), &dir).unwrap();
+    let vars = dir.join(".dev.vars");
+    assert_eq!(std::fs::read_to_string(&vars).unwrap(), "API_KEY=\"local-only-key\"\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&vars).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+}

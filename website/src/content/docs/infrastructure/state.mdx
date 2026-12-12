@@ -1,0 +1,148 @@
+---
+title: State
+description: Where the engine records what it deployed, how an interrupted run resumes, the stage lock, and what state never holds.
+sidebar:
+  order: 3
+---
+
+The engine records what it deployed in **state**: one row per resource, with its props, the
+attributes the cloud reported, and where it is in its lifecycle. Plans are made by comparing the
+program with state.
+
+## Where state lives
+
+State is a directory under the directory you run the program from:
+
+```text
+.crucible/state/{stack}/{stage}/
+```
+
+Each resource is one JSON file, named after its id with `/` written as `.`. A stack with `photos`
+and `web/site` keeps `photos.json` and `web.site.json`. Run the program from the same directory
+every time, or it will not find its state and will plan to create everything again.
+
+`web.site.json` after a deploy:
+
+```json
+{
+  "format": 1,
+  "fqn": "web/site",
+  "resource_type": "Example.Site",
+  "instance_id": "i0002",
+  "status": "created",
+  "props": {
+    "bucket": "b1",
+    "title": "Shop"
+  },
+  "attrs": {
+    "id": "s2",
+    "url": "https://shop-dev-web-site-i0002.example"
+  },
+  "upstream": [
+    "photos"
+  ]
+}
+```
+
+`props` are stored resolved: the reference to `photos.id` is replaced by the id it had. `upstream`
+lists the resources this one referred to, which must outlive it. A real instance id is 16
+characters; this example uses short fixed ones.
+
+| field | holds |
+|---|---|
+| `format` | the row format, `1`; a row with a newer format is refused rather than misread |
+| `fqn`, `resource_type` | the resource's id and type |
+| `instance_id` | the current copy's [instance id](/infrastructure/stacks-and-resources/#physical-names) |
+| `status` | where the resource is in its lifecycle (below) |
+| `props`, `attrs` | what was applied, and what the cloud reported |
+| `upstream` | the resources these props referred to |
+| `prior` | while updating: what was applied before the update began |
+| `old` | copies left by a replace, still to be deleted |
+| `delete_first` | while replacing: delete the old copies before creating the new one |
+| `protected` | no plan may delete or replace it |
+
+Empty and false fields are left out.
+
+Each file is written to a temporary file, synced, then renamed over the row, so a crash leaves the
+old row or the new one, never a torn one. On Unix the files are readable only by their owner and
+the directories are `0700`.
+
+:::caution
+`.crucible/` belongs in `.gitignore`. State holds the ids of everything a stage owns.
+:::
+
+State is kept on the machine that runs the program. Remote state on a Durable Object, which several
+machines could share, is [planned](/project/roadmap/).
+
+## Write-ahead
+
+Before every provider call, the engine writes the row with an `-ing` status that says what is about
+to happen. After the call it writes the outcome:
+
+| before the call | after it |
+|---|---|
+| `creating` | `created` |
+| `updating` (with `prior`) | `updated` |
+| `replacing` (with `old`) | `replaced`, then the old copies are deleted |
+| `deleting` | the row is removed |
+
+A row left in an `-ing` status after a crash says exactly what may be half done.
+
+## Resuming
+
+The next run reads those rows and finishes the work. The plan marks such a step
+`(resuming: left Creating)`, and the provider is called again with the same instance id, so the
+same physical name. A provider's `reconcile` looks for what it may already have made under that
+name before it creates anything.
+
+```rust snippet="website/snippets/tests/infrastructure.rs#crash"
+```
+
+The engine's own test suites crash the state store at each of its writes, and fail every provider
+call before and after it takes effect. Every run converges on the uncrashed result, with nothing
+created twice and nothing leaked.
+
+If the state store itself fails during a run, the engine stops at once: it cannot carry on without
+recording what it did.
+
+## The lock
+
+A run takes the stage's lock before it reads state: every command takes it except `unlock`, and
+`plan` does too. The lock is a `.lock` file in the stage's directory, created only if it does not
+exist, holding who took it. It is removed when the run ends.
+
+A second run on the same stage fails at once. For the bank's `dev` stage:
+
+```text
+error: bank/dev is locked by process 4242 (since unix time 1797050000) (at .crucible/state/bank/dev/.lock); if that run is no longer running, unlock it
+```
+
+A run that was killed leaves its lock behind. Once you are sure no run is still going, remove it:
+
+```bash
+cargo run -p bank-infra -- unlock --stage dev
+```
+
+```text
+Unlocked bank/dev.
+```
+
+`unlock` does not ask. On a stage that was not locked it prints `bank/dev was not locked.`
+
+## Secrets are never stored
+
+A secret is passed to a resource as a `Secret`:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#secret"
+```
+
+`Secret::new(name, value)` takes the value directly; `Secret::env("VAR")` reads it from the
+environment, and fails if the variable is unset or empty. The value is kept in the running process
+only. Props, plans and state hold the secret's name and a SHA-256 hash of its value, so changing the
+value shows as an update and an unchanged value as no change.
+
+The hash is not salted. Use long random values for secrets, never short or guessable ones.
+
+How the Cloudflare providers upload secrets, and how `dev` passes them to `wrangler dev`, is
+described on the [Worker script](/reference/providers/worker-script/) page and in
+[Local `dev`](/infrastructure/local-dev/#secrets).

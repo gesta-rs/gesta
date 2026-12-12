@@ -1,0 +1,66 @@
+---
+title: What is crucible
+description: A Rust framework for event-sourced backends on Cloudflare, and the deployment engine that ships them.
+sidebar:
+  order: 1
+---
+
+Crucible is a Rust framework for domain-driven backends built with CQRS and event sourcing. It runs
+on Cloudflare: each aggregate instance, view key and policy key is a Durable Object with its own
+SQLite database, and a Worker serves the HTTP API. A native Rust infrastructure-as-code engine
+deploys the whole thing through the Cloudflare REST API.
+
+## The domain is plain Rust
+
+You write the domain as types and pure functions. An aggregate's `decide` turns a command into
+events or a rejection; its `evolve` folds an event into state. Views build state from events, and
+policies react to them by sending commands or enqueuing messages. None of it does I/O, so all of it
+is tested in memory:
+
+```rust snippet="website/snippets/tests/start.rs#story"
+```
+
+That story runs the same object protocol, and the same SQL, that runs in production. It fails if
+the command leads to an event, rejection or queue message it does not assert, or to any dead
+letter.
+
+## The runtime keeps the promises
+
+Crucible's runtime turns those functions into a system with guarantees you can state:
+
+- **One transaction per command.** Events, state, the receipt and everything the commit must
+  deliver are written together, or not at all. A panicking `decide` rolls back and answers 500.
+- **Idempotent commands.** Resending a command id returns the first receipt.
+- **Exactly-once effects.** Views and D1 projections apply each event once, and a policy's commands
+  take effect once, through retries, lost acknowledgements and crashes.
+- **Read your writes.** A receipt carries a consistency token; a view read after it waits until the
+  view has caught up.
+- **Causal stamps.** Every event carries a hybrid logical clock stamp, and a cause's stamp is
+  smaller than its effect's.
+- **Long histories.** Old history moves to R2 and is read back for rebuilds; an object refuses
+  writes with 507 before it reaches the platform's 10 GB.
+
+[How it works](/how-it-works/object-protocol/) explains each one, and the tests that prove it.
+
+## Deployment is part of the framework
+
+An infra program declares the Worker, its D1 databases, queues and R2 buckets, and the references
+between them. `plan` shows the difference from the last deploy; `deploy` applies it in dependency
+order, writing state ahead of every call so an interrupted run resumes. The same program runs the
+stack locally under `wrangler dev`, with no credentials. See [Stacks and resources](/infrastructure/stacks-and-resources/).
+
+## Status
+
+Crucible is pre-alpha. Milestones M1 to M6 are built and verified on a real Cloudflare account:
+the domain kernel, the Durable Object runtime, the IaC engine and its Cloudflare providers, D1
+projections, queues, consistency tokens and history at scale. Secret sources, backfill, sagas,
+multi-aggregate decisions and live views are planned. See the [roadmap](/project/roadmap/).
+
+Crucible is inspired by [Alchemy](https://alchemy.run), a TypeScript framework with the same goals,
+and borrows its designs where they fit.
+
+## Where to go next
+
+- [Install](/start/install/) the toolchain, then run the bank in the [quick start](/start/quick-start/).
+- Build the bank step by step in the [tutorial](/tutorial/model/).
+- Read the [concepts](/concepts/models-and-objects/) for what each piece of a model does.

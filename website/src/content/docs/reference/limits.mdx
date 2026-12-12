@@ -1,0 +1,195 @@
+---
+title: Limits and defaults
+description: Every limit crucible enforces and every default it ships, with the number, where it is set, and the platform limit behind it.
+sidebar:
+  order: 5
+---
+
+Each table gives a limit's default, where it is set, and what happens at it. "Var" means a
+`CRUCIBLE_*` Worker var ([Configuration](/reference/configuration/#vars)). "`Limits`" means a field
+of [`crucible_host::Limits`](/api/crucible_host/struct.Limits.html) with no var: tests set it with
+`Story::with_limits` or `Memory::set_limits`, and a deployed Worker keeps the default. "Fixed" means
+a constant in the code.
+
+Byte counts are decimal: 1 MB is 1,000,000 bytes and 1 GB is 10⁹ bytes. KiB is 1,024 bytes.
+
+## Storage
+
+The platform gives each object one SQLite database:
+
+- **10 GB per object** on the Workers Paid plan (10⁹-byte GB), 1 GB on the Free plan. A full object
+  fails writes with `SQLITE_FULL`; reads and deletes still work.
+- **8 MB per row, string or BLOB.**
+- **100 KB per SQL statement and 100 bound parameters.**
+- **Integers reach JavaScript as doubles**, so stored integers stay below 2⁵³.
+
+crucible refuses a write before the platform would:
+
+| limit | default | set by | at the limit |
+|---|---|---|---|
+| storage budget | 9,000,000,000 bytes | var `CRUCIBLE_STORAGE_BUDGET` | at or over it, commands and deliveries answer `507` with `Retry-After: 30`; reads, drains and archiving carry on |
+| soft mark | 70% of the budget (6,300,000,000 bytes) | derived from the budget | over it, archiving runs at once and archives the kept tail too |
+| storage one commit may add | 500,000,000 bytes | var `CRUCIBLE_MAX_COMMIT_BYTES` | `413`, nothing written |
+| one stored value (a state, event or reply as JSON) | 4,000,000 bytes | `Limits::max_value_bytes` | `413`, nothing written |
+
+The budget is checked before each command and delivery, so a commit admitted below it can pass it
+by at most the commit cap. The defaults sum to 9.5 GB, under the platform's 10 GB, so `SQLITE_FULL`
+never happens inside a commit. Raise one and lower the other to keep that true. On the Free plan's
+1 GB, set both well below it.
+
+A commit is measured with the database's own size before and after, inside the transaction. It
+counts the events, the receipt, the outbox messages and their indexes: what the platform counts.
+
+The value cap is half of the 8 MB row limit. It leaves room for the row's other columns, and for
+the outbox message and view inbox row that carry the same event.
+
+### Archive and refold
+
+Archiving applies to models with an archive
+([`ModelBuilder::archive`](/api/crucible_core/struct.ModelBuilder.html#method.archive)). The page
+limits apply to every refold, archive or not. [History and storage](/concepts/history-and-storage/)
+explains both.
+
+| limit | default | set by | what it bounds |
+|---|---|---|---|
+| rows kept locally | 1,000 | var `CRUCIBLE_ARCHIVE_KEEP` | an object archives once it has `segment_rows` more than this |
+| rows per segment or history page | 10,000 | var `CRUCIBLE_SEGMENT_ROWS` | one archive segment, one refold step, one history read |
+| bytes per segment or page | 16,000,000 | var `CRUCIBLE_SEGMENT_BYTES` | the same, by size; always at least one row |
+| refold pages per alarm | 16 | var `CRUCIBLE_REFOLD_PAGES` | an alarm's work during a background refold |
+| wait after a failed archive write or refold step | 30 s | fixed | when the alarm tries again |
+
+A revision bump refolds within the request only when the history has no archived segments and fits
+in one page. Otherwise commands, deliveries and reads answer `503` with `Retry-After: 5` until the
+background refold finishes.
+
+R2 accepts one write per second per key and a single `PUT` of about 5 GiB. Segment keys are unique,
+and segments stay far below that size.
+
+## Messages and delivery
+
+| limit | default | set by | what it bounds |
+|---|---|---|---|
+| one outbox message (an event or command with its envelope) | 7,000,000 bytes | `Limits::max_message_bytes` | over it, the commit is refused with `413` |
+| lanes drained at once | 6 | var `CRUCIBLE_LANES` | targets one alarm delivers to concurrently |
+| messages per lane | 128 | var `CRUCIBLE_ROWS_PER_LANE` | what one alarm delivers to one target |
+| bytes per lane | 8,000,000 | `Limits::lane_bytes` | the same, by size: one delivery request, and what a drain holds in memory; always at least one message |
+| attempts | 10 | var `CRUCIBLE_MAX_ATTEMPTS` | then the message is dead-lettered |
+| first retry delay | 1,000 ms | var `CRUCIBLE_BASE_BACKOFF_MS` | doubles per attempt |
+| longest retry delay | 300,000 ms | var `CRUCIBLE_MAX_BACKOFF_MS` | the cap on the doubling |
+| drain budget | 10,000 ms | var `CRUCIBLE_DRAIN_BUDGET_MS` | how long one alarm drains before handing over to the next |
+| wait after a failed drain | 5 s | fixed | when the alarm runs again |
+| call timeout | 10,000 ms | var `CRUCIBLE_CALL_TIMEOUT_MS` | each call from the front to an object, or from one object to another |
+| receipt retention | 2,592,000,000 ms (30 days) | var `CRUCIBLE_RECEIPT_RETENTION_MS` | how long a resent command returns its first receipt |
+| receipts pruned per drain | 5,000 | fixed | the work one alarm spends on expired receipts |
+
+The delay before attempt `n + 1` is `base × 2^(n−1)`, capped at the longest delay. With the
+defaults, the nine retries wait 1, 2, 4, 8, 16, 32, 64, 128 and 256 s: a retry window of 511 s.
+
+Receipts are kept for at least the retry window plus one hour (4,111 s with the defaults), whatever
+`CRUCIBLE_RECEIPT_RETENTION_MS` says. A policy's command that is still being retried therefore always
+finds its receipt.
+
+A deferred refusal (`507` or `503` refolding) does not count as an attempt.
+[Status codes](/reference/status-codes/#between-objects) lists which failures are retried.
+
+## Tokens and ids
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| command id (`Idempotency-Key`) | 1 to 128 bytes of printable ASCII, no spaces | fixed ([`MAX_COMMAND_ID_LEN`](/api/crucible_core/constant.MAX_COMMAND_ID_LEN.html)) | `400` |
+| reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/crucible_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
+| consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/crucible_host/constant.MAX_TOKEN_LEN.html)) | `400` |
+| marks in one token | 512 | fixed ([`MAX_MARKS`](/api/crucible_host/constant.MAX_MARKS.html)) | `400` |
+| read wait after a token | 5,000 ms | var `CRUCIBLE_READ_WAIT_MS` | `202` with the state so far |
+| longest read wait | 30,000 ms | fixed | a larger `CRUCIBLE_READ_WAIT_MS` is cut to it |
+| clock drift | 60,000 ms | `Limits::max_drift` | a command whose `crucible-after` stamp is further ahead of the object's clock answers `400` |
+
+Command ids are scoped to one aggregate instance: the same key may name different commands on two
+instances.
+
+A stamp is milliseconds since the Unix epoch shifted left by 10 bits
+([`LOGICAL_BITS`](/api/crucible_core/hlc/constant.LOGICAL_BITS.html)), plus a counter. That gives
+1,024 stamps per millisecond before the counter carries into the millisecond part, and keeps every
+stamp below 2⁵³ until the year 2248. [Causal stamps](/how-it-works/causal-stamps/) explains them.
+
+## D1
+
+Projection statements are checked when the commit computes them, against D1's limits:
+
+| limit | value | at the limit |
+|---|---|---|
+| SQL per statement | 100,000 bytes | the commit fails with `500`, nothing written |
+| bound parameters per statement | 100 | the same |
+| one text or blob parameter | 2,000,000 bytes | the same |
+| integer parameters | within ±(2⁵³ − 1) ([`MAX_SAFE_INTEGER`](/api/crucible_core/constant.MAX_SAFE_INTEGER.html)) | the same |
+| real parameters | finite | the same |
+
+The failure is `KitError::Projection` and is not retryable: the projection's code must change.
+
+Migration file names use ASCII letters, digits, `_`, `-` and `.`, end in `.sql` and do not start
+with `.` ([`check_migration_name`](/api/crucible_core/fn.check_migration_name.html)). Applied
+migrations are recorded in the `d1_migrations` table, as wrangler records them.
+
+## Queues
+
+A policy's queue message is wrapped in an envelope (`Queued`: its id, its body and its correlation
+id) and sent in batches:
+
+| limit | value | platform limit | at the limit |
+|---|---|---|---|
+| one message, as sent | 120 KiB (122,880 bytes) | 128 KB | dead-lettered at once, not retried |
+| messages per batch | 100 | 100 | the next batch |
+| bytes per batch | 240 KiB | 256 KB | the next batch |
+
+:::caution
+The 120 KiB queue limit is checked at delivery, not at commit. A commit may enqueue a message up to
+`max_message_bytes` (7 MB); the commit succeeds and the message is then dead-lettered. Keep queue
+messages small, or put large payloads in D1 or R2 and enqueue a reference.
+:::
+
+Queues and consumers you declare take Cloudflare's defaults for any setting left unset: no
+delivery delay and four days' retention (345,600 s) for a queue. See
+[Queue](/reference/providers/queue/) and [QueueConsumer](/reference/providers/queue-consumer/).
+
+## Names
+
+Domain names are checked when the model is built; every problem is reported at once.
+
+| name | rule |
+|---|---|
+| model | starts with an ASCII letter; then ASCII letters, digits and `_` (it prefixes the Durable Object class, `{Model}Domain` by default) |
+| aggregate, view, policy, projection, command | 1 to 64 characters: ASCII letters, digits, `_` and `-` |
+| binding | a JavaScript identifier: starts with an ASCII letter or `_`; then ASCII letters, digits and `_` |
+| object key (aggregate id, view key) | not empty; no other limit is checked |
+
+Infrastructure names are checked when the stack is declared:
+
+| name | rule |
+|---|---|
+| stack, stage | 1 to 64 characters: ASCII letters, digits, `-` and `_` ([`MAX_NAME_LEN`](/api/crucible_iac/constant.MAX_NAME_LEN.html)) |
+| resource id | segments of up to 64 such characters, joined by `/` for namespaces (`api/worker`) |
+| instance id | 16 base32 characters (80 bits), new for each copy of a resource |
+| physical name | `{stack}-{stage}-{id}-{suffix}`, lowercased, other characters turned into `-`; the suffix is the instance id's first 8 characters; at most 63 characters, cutting the `{stack}-{stage}-{id}` part short, never the suffix |
+| local name (under `dev`) | `{stack}-{stage}-{id}`, with `/` turned into `-` |
+
+Worker scripts, D1 databases, queues and R2 buckets share the 63-character cap
+([`MAX_SCRIPT_NAME`](/api/crucible_iac_cloudflare/constant.MAX_SCRIPT_NAME.html),
+[`MAX_DATABASE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_DATABASE_NAME.html),
+[`MAX_QUEUE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_QUEUE_NAME.html),
+[`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html)). A name you fix
+with `.name(..)` or `::named(..)` is used as given.
+
+## Deploys
+
+| limit | value | set by |
+|---|---|---|
+| resources applied at once | 8 | fixed ([`DEFAULT_CONCURRENCY`](/api/crucible_iac/constant.DEFAULT_CONCURRENCY.html)) |
+| Cloudflare API retries | 6 after the first attempt | [`Retry`](/api/crucible_iac_cloudflare/struct.Retry.html) |
+| retry delay | 250 ms, doubling, capped at 5 s, plus up to 1/8 jitter | `Retry` |
+| longest `Retry-After` honoured | 60 s | `Retry` |
+| one API request | 120 s timeout | fixed |
+| listing | 100 per page, at most 200 pages | fixed |
+
+The API client retries requests that got no answer, `429`, `5xx`, and Cloudflare error codes 971
+(throttled) and 10013. Each provider adds its own bounded retries for eventual consistency; its
+page under [Providers](/reference/providers/worker-script/) lists them.

@@ -1,0 +1,152 @@
+---
+title: Deploying
+description: Credentials, stages, secrets, redeploys, destroying a stage and checking that nothing was left behind.
+sidebar:
+  order: 4
+---
+
+An infra program deploys straight to Cloudflare through its REST API. Wrangler is only used for
+local [`dev`](/infrastructure/local-dev/). The [tutorial](/tutorial/deploy/) walks through one
+deploy of the bank; this page is the whole procedure.
+
+## Credentials
+
+```bash
+export CLOUDFLARE_API_TOKEN=...
+export CLOUDFLARE_ACCOUNT_ID=...
+```
+
+The program reads both from the environment when it first calls the API. Making a plan calls no
+API, so `plan` and `dev` run without them.
+
+Create an API token for the account in the Cloudflare dashboard. It must be allowed to edit what the
+stack creates: Workers scripts and their workers.dev routes, D1 databases, queues and R2 buckets. It
+must also be able to read the account's workers.dev subdomain, which the Worker's URL is built
+from.
+
+The account needs a workers.dev subdomain before a Worker can be served on it. Without one, the
+deploy fails with `this account has no workers.dev subdomain; choose one in the Cloudflare dashboard
+(Workers & Pages), then deploy again`.
+
+:::caution
+Never commit the token, the account id, `.dev.vars` or `.crucible/`. Never paste the token on a
+command line, where other users of the machine can see it. Pass it on standard input, as the
+examples below do.
+:::
+
+## Stages
+
+Every command takes `--stage NAME`, else `$CRUCIBLE_STAGE`, else `$USER`. Give each person their
+own stage, and keep `prod` for production. Each stage has its own resources, named
+`{stack}-{stage}-…`, its own state and its own lock.
+
+State is kept in `.crucible/state/{stack}/{stage}/` on the machine that deployed. Deploy each stage
+from one place. A second machine with no state would plan to create everything again, and create a
+second copy under new instance ids. Remote state, shared between machines, is
+[planned](/project/roadmap/).
+
+## First deploy
+
+```bash
+cargo run -p bank-infra -- plan --stage alice
+cargo run -p bank-infra -- deploy --stage alice
+```
+
+`plan` shows what would change and changes nothing. `deploy` shows the same plan and asks before
+applying it; `--yes` skips the question. A `DomainWorker` is built with worker-build whenever the
+program runs, so the first command takes a minute. How the plan is applied, and what happens when a
+step fails, is in [Plan and apply](/infrastructure/plan-and-apply/).
+
+The deploy ends with the stack's outputs. The bank's is its URL:
+
+```text
+Outputs:
+  url = "https://bank-alice-api-<instance>.<subdomain>.workers.dev"
+```
+
+A first deploy's workers.dev URL can answer 404 for a few seconds while its route propagates.
+
+## Secrets
+
+A secret is declared with `Secret::env("VAR")`, which reads the value from the environment when the
+program runs:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#access-key"
+```
+
+Set the variable for every command that runs the program. The Worker gets the value as a secret
+binding; state and plans keep only its name and a hash (see
+[State](/infrastructure/state/#secrets-are-never-stored)). Keep the same value across deploys of a
+stage: a new value is an update to the Worker. A secret removed from the program is deleted from the
+Worker on the next deploy.
+
+The bank's key is a long random string:
+
+```bash
+export BANK_ACCESS_KEY=$(openssl rand -hex 32)
+```
+
+## Redeploying
+
+Run `deploy` again after any change. With nothing changed the plan says so and there is nothing to
+confirm:
+
+```text
+Plan for bank/alice:
+  No changes (5 unchanged).
+```
+
+New Worker code, vars, bindings or secrets update the Worker in place, and its Durable Objects keep
+their storage. Adding a Durable Object class is an ordinary update. Removing one is refused, because
+it would delete the class's data:
+
+```text
+removing Durable Object classes ["BankDomain"] from script bank-alice-api-<instance> would delete their data; crucible does not do that (yet). Keep them declared, or destroy the script
+```
+
+A model change that alters an aggregate's state or a view's shape needs a revision bump: see
+[Upgrading state](/guides/upgrading-state/).
+
+## Destroying a stage
+
+```bash
+cargo run -p bank-infra -- destroy --stage alice
+```
+
+`destroy` deletes everything in the stage's state, after asking. A [protected](/infrastructure/protecting-resources/)
+resource makes it refuse before anything is deleted. The bank protects its archive, so destroying a
+bank stage takes two commands:
+
+```bash
+cargo run -p bank-infra -- unprotect archive --stage alice
+cargo run -p bank-infra -- destroy --stage alice
+```
+
+On every stage but `prod`, the archive is deployed with `force_destroy`, so `destroy` empties the
+bucket before deleting it.
+
+## Checking that nothing is left
+
+After a destroy, list what the account still holds under the stage's prefix. The prefix is
+`{stack}-{stage}-`, lowercased, with any other character turned into `-`: `bank-alice-`.
+
+The examples use [jq](https://jqlang.org/). `cf` sends the token to curl on standard input, so it
+never appears in the process list:
+
+```bash
+cf() {
+  printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sK - "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID$1"
+}
+prefix=bank-alice-
+cf /workers/scripts | jq -r --arg p "$prefix" '.result[].id | select(startswith($p))'
+cf /d1/database     | jq -r --arg p "$prefix" '.result[].name | select(startswith($p))'
+cf /queues          | jq -r --arg p "$prefix" '.result[].queue_name | select(startswith($p))'
+cf /r2/buckets      | jq -r --arg p "$prefix" '.result.buckets[].name | select(startswith($p))'
+```
+
+Each command should print nothing. The lists come in pages: in an account with many resources,
+check the later pages too.
+
+Only ever touch names with your stack's prefix. An account usually holds Workers, databases and
+buckets that have nothing to do with your stack.

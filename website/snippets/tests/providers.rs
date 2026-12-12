@@ -1,0 +1,401 @@
+//! The provider reference pages' code (`reference/providers/`): each resource declared in a stack
+//! and planned against an empty state, and the diffs each page's props table states.
+//!
+//! Nothing here reaches Cloudflare: planning and diffing send no requests.
+
+use bank_domain::{ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
+use crucible_iac::{
+    Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
+};
+use crucible_iac_cloudflare::{
+    Api, Binding, Bundle, COMPATIBILITY_DATE, ConsumerSettings, D1Database, D1Databases,
+    DomainWorker, Http, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues,
+    R2Bucket, R2Buckets, WorkerScript, WorkerScripts, providers,
+};
+
+/// A hand-written Worker: one Durable Object class, a fetch handler and a queue handler.
+const WORKER_JS: &str = r#"import { DurableObject } from "cloudflare:workers";
+export class Counter extends DurableObject {}
+export default {
+  async fetch() { return new Response("hello"); },
+  async queue(batch) { batch.ackAll(); },
+};
+"#;
+
+fn main_module() -> Module {
+    Module::text("index.js", WORKER_JS)
+}
+
+fn stage() -> StageId {
+    StageId::new("bank", "dev").unwrap()
+}
+
+/// An API with no credentials: any request would fail, and none is sent.
+fn api() -> Api {
+    Api::new(Http::new(None, None))
+}
+
+/// Declare `program` on a stack for `bank/dev`.
+fn declare(program: impl FnOnce(&mut Stack)) -> Stack {
+    let mut stack = Stack::new(stage());
+    program(&mut stack);
+    stack
+}
+
+/// Plan `stack` against an empty state: one line per step.
+fn plan(stack: &Stack) -> Result<Vec<String>, Error> {
+    let engine = Engine::new(MemoryStore::default(), providers(&api()));
+    let session = engine.open(&stage())?;
+    let plan = session.plan(stack)?;
+    Ok(plan
+        .steps()
+        .iter()
+        .map(|step| format!("{} {} ({})", step.action, step.fqn, step.resource_type))
+        .collect())
+}
+
+/// The props `id` was declared with.
+fn props<R: Resource>(stack: &Stack, id: &str) -> R {
+    let declared = stack.resources().iter().find(|r| r.fqn == id).unwrap();
+    assert_eq!(declared.resource_type, R::TYPE);
+    serde_json::from_value(declared.props.clone()).unwrap()
+}
+
+#[test]
+fn every_provider_is_registered_under_its_type() {
+    assert_eq!(WorkerScript::TYPE, "Cloudflare.WorkerScript");
+    assert_eq!(D1Database::TYPE, "Cloudflare.D1Database");
+    assert_eq!(Queue::TYPE, "Cloudflare.Queue");
+    assert_eq!(QueueConsumer::TYPE, "Cloudflare.QueueConsumer");
+    assert_eq!(R2Bucket::TYPE, "Cloudflare.R2Bucket");
+}
+
+// ANCHOR: worker-script
+fn site(stack: &mut Stack, api_key: Secret) {
+    let db = stack.add("db", D1Database::default());
+    let jobs = stack.add("jobs", Queue::default());
+    let files = stack.add("files", R2Bucket::default());
+    let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+        .durable_object("COUNTER", "Counter")
+        .d1("DB", &db)
+        .queue("JOBS", &jobs)
+        .r2("FILES", &files)
+        .var("GREETING", "hello")
+        .secret("API_KEY", api_key)
+        .workers_dev(true);
+    let worker = stack.add("worker", worker);
+    stack.output("url", worker.output::<String>("url"));
+}
+// ANCHOR_END: worker-script
+
+#[test]
+fn a_worker_script_binds_what_the_stack_declares() {
+    let stack = declare(|stack| site(stack, Secret::new("API_KEY", "test-key-0123456789abcdef")));
+    assert_eq!(
+        plan(&stack).unwrap(),
+        [
+            "+ create db (Cloudflare.D1Database)",
+            "+ create jobs (Cloudflare.Queue)",
+            "+ create files (Cloudflare.R2Bucket)",
+            "+ create worker (Cloudflare.WorkerScript)",
+        ]
+    );
+    let worker: WorkerScript = props(&stack, "worker");
+    assert_eq!(worker.name, None, "derived from the stack, stage and id");
+    assert_eq!(worker.durable_object_classes, ["Counter"]);
+    assert!(worker.observability && worker.workers_dev);
+    assert!(worker.compatibility_flags.is_empty());
+    let names: Vec<&str> = worker.bindings.iter().map(Binding::name).collect();
+    assert_eq!(names, ["COUNTER", "DB", "JOBS", "FILES", "GREETING", "API_KEY"]);
+    // State and plans hold the secret's name and hash, never its value.
+    assert!(!stack.resources()[3].props.to_string().contains("test-key"));
+}
+
+#[test]
+fn a_worker_script_is_replaced_only_when_its_name_changes() {
+    let provider = WorkerScripts { api: api() };
+    let diff = |news: &WorkerScript, olds: &WorkerScript| provider.diff(news, olds, None);
+    let v1 = WorkerScript::new(main_module(), "2026-11-01").durable_object("COUNTER", "Counter");
+    let v2 = v1.clone().module(Module::text("util.js", "export const two = 2;"));
+    assert_eq!(diff(&v1, &v1), Diff::Noop);
+    assert_eq!(diff(&v2, &v1), Diff::Update);
+    assert_eq!(diff(&v1.clone().durable_object("SECOND", "Second"), &v1), Diff::Update);
+    assert_eq!(diff(&v1.clone().workers_dev(true), &v1), Diff::Update);
+    assert_eq!(diff(&v1.clone().observability(false), &v1), Diff::Update);
+    assert_eq!(diff(&v1.clone().compatibility_flag("nodejs_compat"), &v1), Diff::Update);
+    let named = v1.clone().name("bank-api");
+    assert_eq!(diff(&named, &v1), Diff::Replace { delete_first: false });
+    assert_eq!(
+        diff(&named.clone().name("bank-api-2"), &named),
+        Diff::Replace { delete_first: false }
+    );
+}
+
+#[test]
+fn a_database_with_migrations() {
+    let stack = declare(|stack| {
+        // ANCHOR: d1-database
+        let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
+        let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+            .d1(LEDGER, &ledger);
+        stack.add("worker", worker);
+        // ANCHOR_END: d1-database
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        ["+ create ledger (Cloudflare.D1Database)", "+ create worker (Cloudflare.WorkerScript)"]
+    );
+    let ledger: D1Database = props(&stack, "ledger");
+    let names: Vec<&str> = ledger.migrations.iter().map(|m| m.name.as_str()).collect();
+    let expected: Vec<&str> = MIGRATIONS.iter().map(|m| m.name).collect();
+    assert_eq!(names, expected);
+    assert_eq!((ledger.name, ledger.location_hint), (None, None));
+}
+
+#[test]
+fn a_database_is_updated_only_by_new_migrations() {
+    let provider = D1Databases { api: api() };
+    let diff = |news: &D1Database, olds: &D1Database| provider.diff(news, olds, None);
+    let derived = D1Database::default();
+    assert_eq!(diff(&derived.clone().migrations(MIGRATIONS), &derived), Diff::Update);
+    let moved = derived.clone().location_hint("weur");
+    assert_eq!(diff(&moved, &derived), Diff::Replace { delete_first: false });
+    let fixed = D1Database::named("ledger");
+    assert_eq!(diff(&fixed, &derived), Diff::Replace { delete_first: false });
+    assert_eq!(
+        diff(&fixed.clone().location_hint("weur"), &fixed),
+        Diff::Replace { delete_first: true }
+    );
+}
+
+#[test]
+fn a_queue_with_settings() {
+    let stack = declare(|stack| {
+        // ANCHOR: queue
+        let settings = QueueSettings {
+            message_retention_period: Some(24 * 60 * 60),
+            ..QueueSettings::default()
+        };
+        let alerts = stack.add("alerts", Queue::default().settings(settings));
+        let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+            .queue(ALERTS, &alerts);
+        stack.add("worker", worker);
+        // ANCHOR_END: queue
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        ["+ create alerts (Cloudflare.Queue)", "+ create worker (Cloudflare.WorkerScript)"]
+    );
+    let alerts: Queue = props(&stack, "alerts");
+    assert_eq!(alerts.settings.message_retention_period, Some(86_400));
+    assert_eq!(alerts.settings.delivery_delay, None);
+}
+
+#[test]
+fn a_queue_is_updated_by_settings_and_replaced_by_a_new_name() {
+    let provider = Queues { api: api() };
+    let diff = |news: &Queue, olds: &Queue| provider.diff(news, olds, None);
+    let queue = Queue::default();
+    let delayed = queue
+        .clone()
+        .settings(QueueSettings { delivery_delay: Some(5), ..QueueSettings::default() });
+    assert_eq!(diff(&delayed, &queue), Diff::Update);
+    assert_eq!(diff(&Queue::named("alerts"), &queue), Diff::Replace { delete_first: false });
+}
+
+#[test]
+fn a_consumer_with_a_dead_letter_queue() {
+    let stack = declare(|stack| {
+        // ANCHOR: queue-consumer
+        let alerts = stack.add("alerts", Queue::default());
+        let failed = stack.add("failed-alerts", Queue::default());
+        let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+            .queue(ALERTS, &alerts);
+        let worker = stack.add("worker", worker);
+        let settings = ConsumerSettings {
+            batch_size: Some(10),
+            max_wait_time_ms: Some(1_000),
+            max_retries: Some(3),
+            ..ConsumerSettings::default()
+        };
+        let consumer =
+            QueueConsumer::new(&alerts, &worker).settings(settings).dead_letter_queue(&failed);
+        stack.add("alert-consumer", consumer);
+        // ANCHOR_END: queue-consumer
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        [
+            "+ create alerts (Cloudflare.Queue)",
+            "+ create failed-alerts (Cloudflare.Queue)",
+            "+ create worker (Cloudflare.WorkerScript)",
+            "+ create alert-consumer (Cloudflare.QueueConsumer)",
+        ]
+    );
+    let consumer = &stack.resources()[3];
+    assert_eq!(consumer.upstream, ["alerts", "failed-alerts", "worker"]);
+}
+
+#[test]
+fn a_consumer_is_replaced_when_its_queue_or_script_changes() {
+    let provider = QueueConsumers { api: api() };
+    let diff = |news: &QueueConsumer, olds: &QueueConsumer| provider.diff(news, olds, None);
+    let resolved = |queue: &str, script: &str| QueueConsumer {
+        queue: Input::from(queue),
+        script: Input::from(script),
+        settings: ConsumerSettings::default(),
+        dead_letter_queue: None,
+    };
+    let current = resolved("queue-1", "worker");
+    let smaller = current
+        .clone()
+        .settings(ConsumerSettings { batch_size: Some(5), ..ConsumerSettings::default() });
+    assert_eq!(diff(&smaller, &current), Diff::Update);
+    let with_dlq =
+        QueueConsumer { dead_letter_queue: Some(Input::from("failed")), ..current.clone() };
+    assert_eq!(diff(&with_dlq, &current), Diff::Update);
+    // Another queue can take a consumer while the old one still has its own.
+    assert_eq!(
+        diff(&resolved("queue-2", "worker"), &current),
+        Diff::Replace { delete_first: false }
+    );
+    assert_eq!(diff(&resolved("queue-1", "other"), &current), Diff::Replace { delete_first: true });
+    // A queue or script being replaced in the same run: planned as the worst case.
+    let mut stack = Stack::new(stage());
+    let queue = stack.add("alerts", Queue::default());
+    let worker = stack.add("worker", WorkerScript::new(main_module(), "2026-11-01"));
+    let unknown = QueueConsumer::new(&queue, &worker);
+    assert_eq!(diff(&unknown, &current), Diff::Replace { delete_first: true });
+}
+
+#[test]
+fn a_protected_archive_bucket() {
+    let stack = declare(|stack| {
+        // ANCHOR: r2-bucket
+        // Production history is never deleted with its bucket; other stages' may be.
+        let disposable = stack.stage().stage() != "prod";
+        let archive = stack.add("archive", R2Bucket::default().force_destroy(disposable));
+        stack.protect(&archive);
+        let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
+            .r2(ARCHIVE, &archive);
+        stack.add("worker", worker);
+        // ANCHOR_END: r2-bucket
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        ["+ create archive (Cloudflare.R2Bucket)", "+ create worker (Cloudflare.WorkerScript)"]
+    );
+    let archive: R2Bucket = props(&stack, "archive");
+    assert!(archive.force_destroy, "the stage is dev");
+    assert!(stack.resources()[0].protected);
+}
+
+#[test]
+fn a_bucket_is_replaced_by_a_new_name_or_location() {
+    let provider = R2Buckets { api: api() };
+    let diff = |news: &R2Bucket, olds: &R2Bucket| provider.diff(news, olds, None);
+    let derived = R2Bucket::default();
+    assert_eq!(diff(&derived.clone().force_destroy(true), &derived), Diff::Update);
+    assert_eq!(
+        diff(&derived.clone().location_hint("weur"), &derived),
+        Diff::Replace { delete_first: false }
+    );
+    let fixed = R2Bucket::named("bank-archive");
+    assert_eq!(diff(&fixed, &derived), Diff::Replace { delete_first: false });
+    assert_eq!(
+        diff(&fixed.clone().location_hint("weur"), &fixed),
+        Diff::Replace { delete_first: true }
+    );
+}
+
+/// What worker-build makes of the bank's Worker crate, without running it.
+fn bank_bundle() -> Bundle {
+    Bundle {
+        main_module: "index.js".into(),
+        modules: vec![
+            Module::text(
+                "index.js",
+                "import w from \"./index_bg.wasm\"; export { a as BankDomain };",
+            ),
+            Module::text("index_bg.wasm", "\0asm"),
+        ],
+        exports: vec!["BankDomain".into()],
+    }
+}
+
+#[test]
+fn the_banks_worker_from_its_manifest() {
+    let bundle = bank_bundle();
+    let stack = declare(|stack| {
+        // ANCHOR: domain-worker
+        let model = bank_domain::model();
+        let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
+        let alerts = stack.add("alerts", Queue::default());
+        let archive = stack.add("archive", R2Bucket::default());
+        let api = DomainWorker::from_bundle(model.manifest(), bundle)
+            .d1(LEDGER, &ledger)
+            .queue(ALERTS, &alerts)
+            .r2(ARCHIVE, &archive)
+            .var("CRUCIBLE_READ_WAIT_MS", "2000")
+            .workers_dev(true)
+            .add(stack, "api");
+        stack.add("alert-consumer", QueueConsumer::new(&alerts, &api));
+        stack.output("url", api.output::<String>("url"));
+        // ANCHOR_END: domain-worker
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        [
+            "+ create ledger (Cloudflare.D1Database)",
+            "+ create alerts (Cloudflare.Queue)",
+            "+ create archive (Cloudflare.R2Bucket)",
+            "+ create api (Cloudflare.WorkerScript)",
+            "+ create alert-consumer (Cloudflare.QueueConsumer)",
+        ]
+    );
+    let api: WorkerScript = props(&stack, "api");
+    assert_eq!(api.durable_object_classes, ["BankDomain"]);
+    assert_eq!(
+        api.bindings[0],
+        Binding::DurableObjectNamespace { name: "DOMAIN".into(), class_name: "BankDomain".into() }
+    );
+    let names: Vec<&str> = api.bindings.iter().map(Binding::name).collect();
+    assert_eq!(names, ["DOMAIN", "LEDGER", "ALERTS", "ARCHIVE", "CRUCIBLE_READ_WAIT_MS"]);
+    assert_eq!(api.compatibility_date, COMPATIBILITY_DATE);
+    assert_eq!(api.main_module, "index.js");
+    assert!(api.observability && api.workers_dev);
+}
+
+#[test]
+fn a_domain_worker_missing_a_binding_fails_the_plan() {
+    let bundle = bank_bundle();
+    let stack = declare(|stack| {
+        // ANCHOR: domain-worker-unbound
+        let model = bank_domain::model();
+        let alerts = stack.add("alerts", Queue::default());
+        DomainWorker::from_bundle(model.manifest(), bundle)
+            .queue(ALERTS, &alerts)
+            .add(stack, "api");
+        // ANCHOR_END: domain-worker-unbound
+    });
+    let error = plan(&stack).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "api: the model needs D1 database binding LEDGER (projection Accounts); bind it with .d1(..)"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("api: the model needs R2 bucket binding ARCHIVE"), "{error}");
+    println!("{error}");
+
+    // A bundle that does not export the model's class is refused too.
+    let other = Bundle { exports: vec!["OtherDomain".into()], ..bank_bundle() };
+    let stack = declare(|stack| {
+        DomainWorker::from_bundle(bank_domain::model().manifest(), other).add(stack, "api");
+    });
+    let error = plan(&stack).unwrap_err().to_string();
+    assert!(
+        error.contains("does not export the model's Durable Object class BankDomain"),
+        "{error}"
+    );
+}

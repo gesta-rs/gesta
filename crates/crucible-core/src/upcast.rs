@@ -14,7 +14,9 @@
 //! }
 //!
 //! fn opened_v1(mut payload: Json) -> Result<Json, String> {
-//!     payload["currency"] = "EUR".into();
+//!     // Return an error rather than panic on a payload that is not an object.
+//!     let fields = payload.as_object_mut().ok_or("Opened is not an object")?;
+//!     fields.insert("currency".into(), "EUR".into());
 //!     Ok(payload)
 //! }
 //! ```

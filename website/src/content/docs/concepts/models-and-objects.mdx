@@ -1,0 +1,97 @@
+---
+title: Models and objects
+description: A model declares a domain's aggregates, views, policies and projections; each instance of them runs as an object with its own SQLite database.
+sidebar:
+  order: 1
+---
+
+A model is a whole domain: its aggregates, views, policies and projections, and the bindings they
+use. Each instance of an aggregate, view or policy runs as an **object**: one Durable Object with
+its own SQLite database.
+
+The pages in this section build a small warehouse. Items hold stock, orders reserve it, a view sums
+up each SKU, a projection keeps a stock table in D1, and a policy asks for restocks on a queue. Every
+example is a test in `website/snippets/tests/concepts.rs`.
+
+## Define a model
+
+```rust snippet="website/snippets/tests/concepts.rs#define-model"
+```
+
+`Model::builder` takes the model's name. Each call after it registers one part:
+
+| call | registers |
+|---|---|
+| `aggregate::<A>(…)` | an aggregate and the commands it handles ([Aggregates](/concepts/aggregates/)) |
+| `view::<V>(…)` | a view, with one `of::<A>()` per aggregate it reads ([Views](/concepts/views/)) |
+| `policy::<P>(…)` | a policy, what it reads, the commands it sends and the queues it enqueues to ([Policies](/concepts/policies/)) |
+| `projection::<P>(…)` | a D1 projection and the aggregates it reads ([Projections](/concepts/projections/)) |
+| `archive(BUCKET)` | the R2 bucket old history moves to ([History and storage](/concepts/history-and-storage/)) |
+
+`build` checks the whole model and returns it, or every problem it found. Hosts load a model
+through a function of this shape, `fn() -> Result<Model, Vec<DefinitionError>>`, so a Worker can
+report every problem at once. Tests unwrap it.
+
+Names are part of every stored object's name, so they are forever: renaming an aggregate orphans
+its data. Renaming the Durable Object class is planned for M11 ([roadmap](/project/roadmap/)).
+
+## Definition errors are reported together
+
+```rust snippet="website/snippets/tests/concepts.rs#definition-errors"
+```
+
+`build` does not stop at the first mistake. It refuses a model with:
+
+- a model name that does not start with an ASCII letter followed by letters, digits or `_` (it
+  prefixes a JavaScript class name);
+- an aggregate, view, policy, projection or command name that is not 1 to 64 ASCII letters, digits,
+  `_` or `-`;
+- a part registered twice, or a command registered twice on one aggregate;
+- an aggregate that handles no commands;
+- a view, policy or projection that reads no aggregate, or one the model does not register;
+- a policy that declares it sends a command its target does not handle;
+- an initial state that does not round-trip through JSON;
+- a binding name that is not a JavaScript identifier, or one name used for two kinds of resource
+  ([Bindings](/concepts/bindings/));
+- an event type missing an upcaster ([Revisions and upcasters](/concepts/revisions-and-upcasters/)).
+
+[Limits](/reference/limits/) lists every naming rule.
+
+## Objects
+
+```rust snippet="website/snippets/tests/concepts.rs#object-names"
+```
+
+An object is one aggregate instance, one view key or one policy key. Its name is
+`{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view` or `policy`. The key is the aggregate
+instance's id, or the key a view or policy routed an event to. A key may contain `/`.
+
+An object is the only writer of its database. Every change to it runs in one SQLite transaction:
+the new state, the events or applied event, and every message the change must deliver to other
+objects, written to its **outbox**. Objects share nothing else. [The object
+protocol](/how-it-works/object-protocol/) describes what each kind stores and how they talk.
+
+## One Durable Object class per model
+
+On Cloudflare, every object of a model is an instance of one Durable Object class. The model's
+Worker exports it with `export_model!`, as the bank's Worker does:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#export-model"
+```
+
+`class` must be the model's class name: `{Model}Domain` by default, or what
+`ModelBuilder::class_name` sets. The Worker reaches the class through a Durable Object namespace
+binding, `DOMAIN` by default (`ModelBuilder::binding`). It addresses each object by its name, so one
+name always reaches the same Durable Object.
+
+## The manifest
+
+```rust snippet="website/snippets/tests/concepts.rs#manifest"
+```
+
+`Model::manifest` lists what a deployment needs to know: the class name and its namespace binding,
+each aggregate with its `STATE_REV` and commands, the views, policies and projections, and the
+bindings the Worker must have. `DomainWorker` declares the Worker from it
+([Stacks and resources](/infrastructure/stacks-and-resources/)), and refuses a stack that leaves a
+binding out ([Bindings](/concepts/bindings/)). With admin routes on, a Worker serves it at
+`GET /_crucible/manifest`.

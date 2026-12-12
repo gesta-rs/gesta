@@ -1,0 +1,150 @@
+---
+title: Upgrading state
+description: When to bump STATE_REV or a view's REV, how old events are upcast, what clients see during a refold, and how the bank rolls a bump out.
+sidebar:
+  order: 5
+---
+
+Events are stored forever and never rewritten. What changes is the code that reads them: how an
+aggregate folds its state, how a view builds its own, and the shape of the events themselves.
+Crucible handles each with a revision.
+
+## When to bump a revision
+
+Each object keeps a snapshot of its state, so it does not fold its whole history on every request.
+The snapshot was made by the old code. When the new code would fold history into something
+different, the snapshot is stale and must be rebuilt from the events: a **refold**.
+
+| change | do |
+|---|---|
+| an aggregate's state type changes shape | bump its `STATE_REV` |
+| an aggregate's `evolve` folds events differently | bump its `STATE_REV` |
+| a view's state type or `evolve` changes | bump its `REV` |
+| an event's shape changes | bump the event's `rev` and add an upcaster |
+| a new command, or a change to `decide` only | nothing: the state is the same |
+
+Changing the state's shape without a bump fails loudly: the old snapshot no longer decodes, the
+command fails, and nothing is written. Changing `evolve` without changing the shape does not fail,
+so the bump is up to you.
+
+A view refolds each key from that key's own inbox: the events it applied. A bump cannot move events
+to other keys, so changing a view's `keys` is not a revision. Rebuilding a view from history through
+backfill is [planned](/project/roadmap/).
+
+## Bumping `STATE_REV`
+
+A player's state was a total of points:
+
+```rust snippet="website/snippets/tests/guides.rs#player-v1"
+```
+
+The next version also counts games. The state changes shape, so `state_rev` goes from the default,
+1, to 2:
+
+```rust snippet="website/snippets/tests/guides.rs#player-v2"
+```
+
+An aggregate written by hand sets `const STATE_REV: u32 = 2;` in its `Aggregate` impl. A view sets
+`const REV: u32` in its `View` impl.
+
+`Story::upgrade` deploys the new model over the same storage, so a story can test the upgrade:
+
+```rust snippet="website/snippets/tests/guides.rs#upgrade-story"
+```
+
+The first command after the upgrade finds the snapshot at revision 1, refolds the three events with
+the new `evolve`, and decides against the result.
+
+## What clients see during a refold
+
+A short history is refolded inside the first request that finds the snapshot stale. A history is
+short when none of it is archived and it fits in one page: at most `segment_rows` rows (10,000 by
+default) and `segment_bytes` bytes (16 MB).
+
+A longer or archived history is refolded in the background, a few pages per alarm
+(`CRUCIBLE_REFOLD_PAGES`, 16 by default). Until it is done, the object refuses commands, reads and
+deliveries with "not yet":
+
+```rust snippet="website/snippets/tests/guides.rs#background-refold"
+```
+
+Over HTTP the refusal is a 503 with the progress, and a `retry-after` header of 5 seconds:
+
+```http
+HTTP/1.1 503 Service Unavailable
+retry-after: 5
+
+{"error":"refolding state: 0 of 25 folded","retryable":true,"defer":5000}
+```
+
+A client retries after the delay. The bank's end-to-end test waits like this:
+
+```rust snippet="examples/bank/bank-e2e/tests/bank.rs#refold-wait"
+```
+
+Deliveries from other objects wait the same way. A refusal with a delay does not count as one of
+the message's attempts, so a refold never dead-letters anything. A view refolds each key from its
+inbox, the events it applied, in the same bounded steps.
+
+For scale: under `wrangler dev`, after a revision bump, the conformance Worker's ledger refolded
+1,000,000 events, nearly all of them archived, in 9 seconds, and its activity view in 20.
+
+## Reading old events
+
+An event that changes shape gets a new revision, `rev`, and an **upcaster** from the old one:
+
+```rust snippet="website/snippets/tests/guides.rs#upcaster"
+```
+
+Every event is stored with its kind and revision. Each time one is read, by a refold, a delivery to
+a view or policy, or a history read, the upcasters run from its stored revision to the current one.
+`#[event(rev = 3, upcast = [from_1, from_2])]` lists one upcaster per older revision, oldest first.
+
+An upcaster takes the stored JSON and returns the next revision's JSON. Return an error rather than
+panic on a payload you do not expect.
+
+`given_stored` puts an event into a story exactly as older code stored it:
+
+```rust snippet="website/snippets/tests/guides.rs#upcast-story"
+```
+
+A model refuses to build if a stored revision has no path to the current one, with
+`Scored has no upcaster from rev 1, so events stored at rev 1 cannot be read`. An event stored by
+newer code than is running is refused rather than misread.
+
+## Rolling out behind a feature
+
+The bank tests a revision bump on real deployments without changing its logic. Its revision is a
+constant chosen by a Cargo feature:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#revision"
+```
+
+```toml
+# bank-domain/Cargo.toml
+[features]
+rev2 = []
+
+# bank-worker/Cargo.toml
+[features]
+rev2 = ["bank-domain/rev2"]
+```
+
+`Account` uses it as `state_rev = REVISION`, and `AccountSummary` as `const REV: u32 = REVISION`.
+The infra program passes features from `BANK_FEATURES` to the Worker's build:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#build-features"
+```
+
+Deploying with the feature is one update to the Worker:
+
+```bash
+BANK_FEATURES=rev2 cargo run -p bank-infra -- deploy --stage alice
+```
+
+Every account and summary then refolds on first touch. On a real Cloudflare account, an account
+with 62 events, 50 of them archived in five segments, answered 503 `refolding state: 0 of 62
+folded`, then 200 with the refolded summary.
+
+The same pattern suits a real change: ship the new state type and `evolve` behind a feature, test it
+with stories and `Story::upgrade`, deploy it to a development stage, then make it the default.

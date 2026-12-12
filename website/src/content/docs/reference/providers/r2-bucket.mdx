@@ -1,0 +1,94 @@
+---
+title: R2Bucket
+description: An R2 bucket, such as a model's history archive, and how deleting one that holds objects is refused.
+sidebar:
+  order: 5
+---
+
+`R2Bucket` creates an R2 bucket. It registers as `Cloudflare.R2Bucket`. A model with an archive
+seals old history into one; see [History and storage](/concepts/history-and-storage/).
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#r2-bucket"
+```
+
+`R2Bucket::default()` derives the bucket's name from the stack, stage and id.
+`R2Bucket::named("bank-archive")` fixes it instead; bucket names are unique per account.
+
+`.force_destroy(true)` lets a delete empty the bucket first. Here only stages other than `prod`
+set it. `stack.protect(&archive)` refuses to delete or replace the bucket at all, on every stage.
+`.r2(ARCHIVE, &archive)` binds it to a Worker by name, under the model's `Binding<R2>`.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `name` | `Option<String>` | derived from stack, stage and id | replace |
+| `location_hint` | `Option<String>` | none: R2 places it | replace |
+| `force_destroy` | `bool` | `false` | update; changes nothing in the account |
+
+`location_hint` is one of `wnam`, `enam`, `weur`, `eeur`, `apac` or `oc`, sent at creation as
+`locationHint`.
+
+A replace creates the new bucket before deleting the old one, except when a fixed `name` stays the
+same and only the location changes. Two buckets cannot share a name, so that replace deletes
+first. Either way, the old bucket's objects are not copied: the new bucket starts empty.
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `name` | `String` | yes | the bucket's name, which Worker bindings name |
+
+## Reconcile
+
+The provider checks whether the bucket exists by name and creates it if not. R2's "already exists,
+and you own it" (code 10004) counts as created. Any other create error is followed by a second
+check: an earlier attempt whose answer was lost may have created it.
+
+## Delete
+
+R2 refuses to delete a bucket that holds objects (code 10008), and so does this provider unless
+`force_destroy` is set:
+
+```text
+bucket {name} is not empty, and R2 keeps a bucket that holds objects; to delete its objects with
+it, set `force_destroy` and deploy before deleting it
+```
+
+With `force_destroy`, the delete first empties the bucket: it lists up to 1,000 objects, deletes
+them in one request, and repeats until a listing comes back empty. Then it deletes the bucket. A
+bucket that is already gone (`404` or code 10006) is success.
+
+:::caution
+`force_destroy` acts from the props of the last deploy, not the ones being declared. To delete a
+non-empty bucket, deploy with `force_destroy(true)` first, then destroy or remove it.
+:::
+
+A protected bucket is never deleted or replaced, whatever `force_destroy` says. See
+[Protecting resources](/infrastructure/protecting-resources/).
+
+## Eventual consistency
+
+A writer can outlive the emptying: a Durable Object's alarm may finish an archive segment while
+its Worker is being deleted. When the bucket delete then answers 10008, a `force_destroy` delete
+empties the bucket again and retries, up to 5 times, 2 s apart.
+
+A Worker that binds a just-created bucket may not see it at once. That retry lives in
+[`WorkerScript`](/reference/providers/worker-script/#eventual-consistency).
+
+## Cloudflare API
+
+All paths are under `/accounts/{account_id}`.
+
+| call | when |
+|---|---|
+| `GET /r2/buckets/{name}` | check whether it exists |
+| `POST /r2/buckets` | create |
+| `GET /r2/buckets/{name}/objects?per_page=1000` | empty, with `force_destroy` |
+| `DELETE /r2/buckets/{name}/objects` (a JSON array of keys) | empty, with `force_destroy` |
+| `DELETE /r2/buckets/{name}` | delete |
+
+Rustdoc: [`R2Bucket`](/api/crucible_iac_cloudflare/struct.R2Bucket.html),
+[`R2Buckets`](/api/crucible_iac_cloudflare/struct.R2Buckets.html).

@@ -2,16 +2,20 @@
 //!
 //! Cloudflare resources for [`crucible_iac`], over the REST API (no wrangler):
 //!
-//! - [`WorkerScript`]: a Worker's modules, bindings (D1, queues, vars, secrets), Durable Object
-//!   classes (declared on every upload) and workers.dev route. [`DomainWorker`] declares a
+//! - [`WorkerScript`]: a Worker's modules, bindings (D1, queues, R2, vars, secrets), Durable
+//!   Object classes (declared on every upload) and workers.dev route. [`DomainWorker`] declares a
 //!   Crucible model's Worker from its manifest, building it with worker-build.
-//! - [`D1Database`], [`Queue`] and [`QueueConsumer`].
+//! - [`D1Database`] (with migrations), [`Queue`], [`QueueConsumer`] and [`R2Bucket`].
 //!
-//! Register the providers with [`providers`]:
+//! An infra program hands its stack to [`run`], which registers every provider ([`providers`])
+//! over an [`Api`] configured from `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (only
+//! commands that call the API need them), and adds `dev` to `crucible_iac`'s commands:
 //!
 //! ```ignore
-//! let api = Api::from_env(); // CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
-//! crucible_iac::run("bank", crucible_iac_cloudflare::providers(&api), |stack| { /* … */ }).await
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> std::process::ExitCode {
+//!     crucible_iac_cloudflare::run("bank", |stack| { /* stack.add(...) */ }).await
+//! }
 //! ```
 //!
 //! Every provider observes before it acts: it finds what an earlier, interrupted attempt made

@@ -152,8 +152,8 @@ impl Token {
     }
 
     /// Read an encoded token; refuses one longer than [`MAX_TOKEN_LEN`] or with more than
-    /// [`MAX_MARKS`] marks (a commit reaching that many view keys, or a merge of that many, needs
-    /// several reads).
+    /// [`MAX_MARKS`] marks. Encoding is not capped: a commit whose events reach more than
+    /// [`MAX_MARKS`] view keys gets a receipt token that this refuses.
     pub fn decode(text: &str) -> Result<Self, TokenError> {
         if text.is_empty() {
             return Ok(Self::new());

@@ -1,0 +1,144 @@
+---
+title: The IaC engine
+description: How crucible-iac builds a dependency graph from references, plans with values it cannot know yet, and applies the plan with state written ahead of every provider call.
+sidebar:
+  order: 8
+---
+
+`crucible-iac` compares the resources a program declares with what the stage last deployed, plans
+the difference, and applies it through providers. It writes each resource's state before every
+provider call, so a run interrupted at any point resumes where it stopped. How to write a stack is
+on [Stacks and resources](/infrastructure/stacks-and-resources/); this page is how the engine
+works.
+
+## The graph comes from references
+
+A resource's props can use another resource's attribute: `handle.output("id")` makes an
+`Input::Ref`. Its path is keys and array indices joined by `.`. In the props' JSON, a reference is a
+one-entry object:
+
+```text
+{"$crucible:ref": {"fqn": "db", "path": ["id"]}}
+```
+
+Walking a resource's props for these objects yields its upstream resources: those edges are the
+dependency graph. A handle exists only once `Stack::add` returns it, so a reference can only point
+at a resource declared earlier. Declaration order is a topological order, and a cycle cannot be
+written.
+
+## Planning
+
+For each declared resource, the plan resolves the props and asks the resource's provider to diff
+them against the state row:
+
+| State row | Diff | Action |
+|---|---|---|
+| none | — | create |
+| `created`, `updated` or `replaced` | `Noop` / `Update` | nothing / update |
+| any but `deleting` | `Replace { delete_first }` | replace, create-first or delete-first |
+| left in an `-ing` status | — | resume that step (see below) |
+
+Rows the program no longer declares become deletes. Declared rows that still hold old copies from a
+replace become cleanups.
+
+The plan collects every problem before it answers: a missing provider, a resource whose type
+changed, a reference to an attribute that does not exist, a replace or delete of a protected
+resource. All of them are reported at once, and nothing is applied.
+
+### Values not known yet
+
+A reference resolves at plan time only if its upstream's attributes cannot change in this run:
+the upstream is unchanged, or it is being updated and the reference's first path key is one of the
+provider's `STABLE_ATTRS` (ids and names an update never changes). Any other reference stays an
+`Input::Ref` in the props the provider diffs, and the plan shows the value as known after apply.
+The provider decides what an unknown value means: a field that would force a replace can return
+`Replace` up front, so the plan shows it.
+
+## The plan is a ceiling
+
+The apply diffs every resource again, with every value known. It may then do less than planned,
+never more. Actions are ranked:
+
+```text
+nothing  <  create, update  <  replace (create first)  <  replace (delete first)  <  delete
+```
+
+A step that now needs a higher rank than its plan showed is refused with `ExceedsPlan` before
+anything is written for it. That run deletes nothing, and the next plan shows the larger change for
+approval.
+
+An apply also refuses a plan whose state rows changed after it was made (`StalePlan`).
+
+## Write-ahead state
+
+```rust snippet="website/snippets/tests/how_it_works.rs#write-ahead"
+```
+
+`Notes` is a test provider over an in-memory cloud. Its first call makes the note, then fails, as a
+run that crashed after the call would. The row written before the call survives, and the next run
+resumes from it.
+
+Each resource has one row in the state store. Before every provider call, the engine writes the row
+in an `-ing` status, with the instance id of the copy the call is about. After the call succeeds, it
+writes the settled status. A row found in an `-ing` status says exactly what may be half done.
+
+| Status | Written | A run that finds it |
+|---|---|---|
+| `creating` | before creating a copy | creates again with the same instance id |
+| `created` | after the create | has nothing to resume |
+| `updating` | before an update, with the baseline it started from | updates again from that baseline |
+| `updated` | after the update | has nothing to resume |
+| `replacing` | before creating a new copy, with the old copies listed | resumes the same new copy, or starts another if the props now need a further replace |
+| `replaced` | after the new copy exists, while old copies remain | deletes the old copies |
+| `deleting` | before deleting a resource no longer declared | deletes again; if the resource is declared again, creates it with the same instance id |
+
+Resuming with the same instance id is what makes a retry safe. The copy's physical name,
+`{stack}-{stage}-{fqn}-{suffix}`, is derived from that id, so the provider finds what the crashed
+call made instead of making a second one. Deletes treat "already gone" as success.
+
+## Replacing
+
+A replace makes a new copy with a new instance id. By default it creates the new copy first: phase 1
+creates it, and dependents that reference it are updated to the new copy's attributes in the same
+phase. The old copy is deleted in phase 2, once nothing points at it. Removing the last old copy
+settles the row from `replaced` to `created` in the same write, so no crash can strand it.
+
+When the two copies cannot coexist, such as a resource with a fixed name, the provider's diff says
+`delete_first`. The old copies are then deleted before the new one is created, each removal recorded
+in the row as it happens.
+
+## Two phases
+
+**Phase 1** converges the declared resources in dependency order, up to 8 at once
+(`DEFAULT_CONCURRENCY`). A resource starts when everything it references has succeeded. If an
+upstream fails, the resource is reported as blocked, and not attempted.
+
+**Phase 2** deletes the resources no longer declared and the old copies that replaces left. It
+runs only if every phase-1 step succeeded; otherwise its steps are deferred to the next run. Each
+row is deleted after the rows being deleted that reference it.
+
+A failed state store write stops the run at once, as a crash would. The next run resumes from the
+rows.
+
+## Destroy from state alone
+
+A destroy plans from the state rows and the registered providers, not from the program. Each row
+records its resource type, which finds its provider, and its props, attributes and upstream
+resources, which are all a delete needs. Every row becomes a delete, ordered after the rows that
+reference it. A protected row is refused, as in any plan.
+
+## The lock
+
+Opening a session locks the stage. A second run on the same stage fails with `Locked`, naming the
+holder: the process id and when it took the lock. The local store keeps rows as
+`.crucible/state/{stack}/{stage}/{fqn}.json`, written through a temporary file, synced and renamed,
+readable only by the owner. Its lock is a `.lock` file created exclusively.
+
+A run that dies cannot release its lock. `unlock` removes it; the next run then resumes from the
+rows. See [State](/infrastructure/state/).
+
+## Protect
+
+`Stack::protect(&handle)` is stored in the resource's row. A plan that would replace, delete or
+destroy a protected resource is refused. Deploying without `protect` lifts it, and so does
+`unprotect ID`. See [Protecting resources](/infrastructure/protecting-resources/).

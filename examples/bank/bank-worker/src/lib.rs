@@ -13,10 +13,13 @@ use crucible_cloudflare::{Bindings, Client, Router, consume, query};
 use crucible_core::{Queued, Statement};
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
+// ANCHOR: export-model
 crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::definition);
+// ANCHOR_END: export-model
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    // ANCHOR: access-key-check
     if let Ok(key) = env.secret("BANK_ACCESS_KEY") {
         let expected = format!("Bearer {key}");
         let given = req.headers().get("authorization")?.unwrap_or_default();
@@ -24,6 +27,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             return Response::error("unauthorized", 401);
         }
     }
+    // ANCHOR_END: access-key-check
     if req.method() == Method::Get {
         let listing = match req.path().as_str() {
             "/accounts" => Some(
@@ -39,6 +43,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             };
         }
     }
+    // ANCHOR: router
     let client = match Client::new(&env, bank_domain::definition) {
         Ok(client) => client,
         Err(error) => return Response::error(error.to_string(), 500),
@@ -46,8 +51,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     // Admin routes (every object's state, dead letters) only when the deployment opts in.
     let admin = env.var("CRUCIBLE_ADMIN").is_ok_and(|v| v.to_string() == "1");
     Router::new(&client).admin(admin).serve(req).await
+    // ANCHOR_END: router
 }
 
+// ANCHOR: queue-consumer
 /// Record each alert [`bank_domain::LargeWithdrawals`] raised, once (the queue may deliver one
 /// more than once; the insert ignores an id it has seen).
 #[event(queue)]
@@ -60,6 +67,7 @@ async fn queue(batch: MessageBatch<serde_json::Value>, env: Env, _ctx: Context) 
     .await;
     Ok(())
 }
+// ANCHOR_END: queue-consumer
 
 /// Compare without revealing, through timing, how much of a guess was right.
 fn same(given: &[u8], expected: &[u8]) -> bool {

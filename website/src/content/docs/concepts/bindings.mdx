@@ -1,0 +1,65 @@
+---
+title: Bindings
+description: Typed binding names, shared by the domain, the Worker and the infrastructure, and checked when the model builds and when the stack is declared.
+sidebar:
+  order: 7
+---
+
+A binding is how a Worker reaches a resource: a name in its `env`. Crucible types each name by the
+kind of resource it names, and the domain, the Worker and the infrastructure share one constant.
+
+```rust snippet="website/snippets/tests/concepts.rs#bindings"
+```
+
+| type | names | used by |
+|---|---|---|
+| `Binding<D1>` | a D1 database | a projection's `DATABASE` |
+| `Binding<Queue<M>>` | a queue whose messages are `M`, sent as JSON | a policy's `enqueue` |
+| `Binding<R2>` | an R2 bucket | the model's history archive |
+
+A binding name is a JavaScript identifier: an ASCII letter or `_`, then ASCII letters, digits or `_`.
+
+## One constant, three users
+
+The domain uses the constants in its definitions: `StockTable` writes to `WAREHOUSE`, `LowStock`
+enqueues to `RESTOCK`, and the model archives to `ARCHIVE`.
+
+The Worker opens resources by the same constants, with the `crucible_cloudflare::Bindings` trait on
+`Env`: `env.d1_of(WAREHOUSE)` and `env.queue_of(RESTOCK)`. The archive bucket is opened by the
+runtime itself.
+
+The infrastructure binds resources under them:
+
+```rust snippet="website/snippets/tests/concepts.rs#bind-in-stack"
+```
+
+The kind is checked at compile time: `.d1(RESTOCK, &database)` does not compile, because `RESTOCK`
+names a queue. `.d1`, `.queue` and `.r2` also accept a plain string, which is checked only against
+the manifest. This test builds the Worker from a stand-in bundle; an infra program uses
+`DomainWorker::build(manifest, crate_dir)`, which runs worker-build
+([Domain worker](/reference/providers/domain-worker/)).
+
+## The model lists what it needs
+
+```rust snippet="website/snippets/tests/concepts.rs#required-bindings"
+```
+
+`Model::bindings`, and the manifest's `bindings`, list every binding the model's objects use: its
+name, its kind, and what uses it. `DomainWorker::add` checks the Worker against that list. A binding
+the Worker leaves out, or binds to the wrong kind of resource, is a stack error, and planning refuses
+to go on. The test above leaves out `ARCHIVE`, so the stack reports:
+
+```text
+api: the model needs R2 bucket binding ARCHIVE (the history archive); bind it with .r2(..)
+```
+
+A forgotten binding fails the plan, before anything is deployed, rather than the first request that
+needs it.
+
+## One name, one kind
+
+```rust snippet="website/snippets/tests/concepts.rs#binding-conflict"
+```
+
+A model may use one binding in several places, such as two projections writing to one database,
+but always as one kind of resource. `build` refuses a name used as two kinds.

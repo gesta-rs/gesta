@@ -258,8 +258,8 @@ impl Window {
             .collect()
     }
 
-    /// Every event committed, rejection made, message enqueued and message dead-lettered after
-    /// `when` must have been asserted.
+    /// Every event committed, rejection made and message enqueued after `when` must have been
+    /// asserted, and no message may have been dead-lettered.
     fn verify(&self) {
         let mut problems = Vec::new();
         match &self.response {

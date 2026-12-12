@@ -1,0 +1,131 @@
+---
+title: Quick start
+description: Run the bank example locally, send it commands and read a view after them.
+sidebar:
+  order: 3
+---
+
+The repository's bank example is a small but complete crucible app: an `Account` aggregate, an
+`AccountSummary` view, a welcome-bonus policy, a D1 ledger and a queue of alerts. This page runs it
+on your machine. You need the [toolchain](/start/install/), and no Cloudflare account.
+
+## Run the stories
+
+The bank's domain is specified by stories that run in memory:
+
+```bash
+cargo test -p bank-domain
+```
+
+## Start the bank
+
+`bank-infra` is the bank's infra program. Its `dev` command renders a wrangler config from the
+stack, migrates the local D1 ledger and starts `wrangler dev`:
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+```
+
+The first run builds the Worker, which takes a minute. The bank is ready when wrangler prints
+`Ready on http://localhost:8788`.
+
+## Open an account
+
+In another terminal, send the `Open` command to account `a-1`. Every command carries an
+`Idempotency-Key`, its command id:
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/cmd/Account/a-1/Open \
+  -H 'idempotency-key: open-a-1' -d '{"owner":"ann"}'
+```
+
+The answer is the command's receipt (the token is shortened here):
+
+```json
+{
+  "outcome": "accepted",
+  "receipt": {
+    "stream": { "aggregate": "Account", "id": "a-1" },
+    "command_id": "open-a-1",
+    "version": 1,
+    "events": 1,
+    "reply": null,
+    "at": 1797049176967,
+    "duplicate": false,
+    "token": "ct2.eyJoIjoxODQw…",
+    "hlc": 1840178357214208
+  }
+}
+```
+
+The account's stream is at version 1, after one event. `Open` has no reply.
+
+## Deposit, and read after it
+
+Deposit 250:
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/cmd/Account/a-1/Deposit \
+  -H 'idempotency-key: deposit-1' -d '{"amount":250}'
+```
+
+The receipt's `reply` is `{"balance":250}`. Its `token` names the view keys the deposit reached.
+Read the account's summary after it:
+
+```bash
+curl -s "http://127.0.0.1:8788/view/AccountSummary/a-1?after=TOKEN"
+```
+
+```json
+{ "version": 3, "state": { "balance": 260, "owner": "ann", "transactions": 2 } }
+```
+
+The read waited until the view had applied the deposit. The balance is 260, not 250: opening the
+account triggered the welcome-bonus policy, which deposited 10 after your deposit committed. The
+view's `version` counts the three events it applied.
+
+## Send it again
+
+Resend the same deposit, with the same idempotency key. The answer is the first receipt, with
+`"duplicate": true`; nothing is deposited twice.
+
+## Be refused
+
+Withdraw more than the balance:
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/cmd/Account/a-1/Withdraw \
+  -H 'idempotency-key: withdraw-1' -d '{"amount":1000}'
+```
+
+```json
+{ "outcome": "rejected", "rejection": { "balance": 260, "requested": 1000, "type": "InsufficientFunds" } }
+```
+
+The status is 422. A rejection writes nothing.
+
+## Query the ledger
+
+The `Accounts` projection keeps a table in the D1 ledger, which the bank serves at `/accounts`:
+
+```bash
+curl -s http://127.0.0.1:8788/accounts
+```
+
+```json
+[{ "balance": 260, "id": "a-1", "owner": "ann", "transactions": 2 }]
+```
+
+## Run the end-to-end tests
+
+With the bank still running:
+
+```bash
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+```
+
+## Next
+
+- Build the bank yourself in the [tutorial](/tutorial/model/), starting with its model.
+- See every route and status on the [HTTP API](/reference/http-api/) page.
+- Deploy it to your account: [Deploying to Cloudflare](/guides/deploying/).

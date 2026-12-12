@@ -1,0 +1,88 @@
+---
+title: Views and policies
+description: Add the AccountSummary view and the WelcomeBonus policy to the bank, and specify both with stories.
+sidebar:
+  order: 3
+---
+
+The `Account` aggregate answers commands, one account at a time. A view folds its events into state
+shaped for reading. A policy reacts to them by sending commands. This page adds one of each.
+
+## A view
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#account-summary"
+```
+
+`AccountSummary` is a view. Its state, `Summary`, starts from `initial` for each key. Each key is
+its own object, `Bank.view:AccountSummary/a-1`, with its own database. `REV` is the view's revision,
+as `state_rev` is the aggregate's.
+
+## Fold events into it
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#account-summary-evolve"
+```
+
+`ViewOf<Account>` says how the view folds the account's events. Each event arrives in an
+`Envelope`: the event with its stream, sequence number, time and causal stamp. The view's `keys`
+choose which keys an event updates. By default that is the account's id, so each account has its
+own summary. The view keeps an inbox of the events it applied, so it can be rebuilt from them.
+
+## A policy
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#welcome-bonus"
+```
+
+`WelcomeBonus` is a policy. When an account opens, it sends that account a `Deposit` of
+`WELCOME_BONUS`, 10. A policy receives events at least once, in order per key. Each command it sends
+gets an id derived from the policy, its key and the event, so a redelivered event sends the same
+command id, and the account takes it once.
+
+## Register them
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#model"
+```
+
+`definition` is the bank's whole model. `.view::<AccountSummary>(|v| v.of::<Account>())` subscribes
+the view to the account's events. `.policy::<WelcomeBonus>(…)` subscribes the policy, and `sends`
+declares the commands it may send: sending any other is an error. The archive, the second policy
+and the projection come in later pages. The stories build this model with `bank_domain::model()`,
+which panics if it is invalid.
+
+## A story for both
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#welcome-bonus-story"
+```
+
+Opening the account commits `Opened`. The policy reacts, and its `Deposit` commits a `Deposited` to
+the same stream. A story runs every delivery before it checks, so `then_events` lists both events.
+`then_view` asserts the summary's state.
+
+## History does not set off policies
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#history-no-bonus"
+```
+
+Events from `given` reach views, but never policies: history does not trigger side effects again.
+So there is no second bonus here, and nothing more to assert.
+
+## Exactly once, under faults
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#bonus-under-faults"
+```
+
+`with_faults` fails 30% of deliveries and loses 30% of acknowledgements, from a seed, so each run
+is reproducible. A lost acknowledgement makes the account deliver `Opened` to the policy again. The
+policy skips an event it already applied; a command it sends twice carries the same id, so the
+account returns the first receipt. Over 20 seeds, the bonus is paid once every time. `with_limits`
+raises `max_attempts` (10 by default) so that no delivery is dead-lettered.
+
+## What you have now
+
+- `AccountSummary`, a view with one key per account.
+- `WelcomeBonus`, a policy that deposits 10 into every new account, once.
+- Both registered in the bank's model.
+- Stories that check them, with and without faults.
+
+The concepts in depth: [Views](/concepts/views/), [Policies](/concepts/policies/), and how
+messages travel in [Outbox and delivery](/how-it-works/outbox-and-delivery/). Next, a
+[projection and a queue](/tutorial/projections-and-queues/).

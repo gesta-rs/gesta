@@ -284,6 +284,7 @@ fn a_long_history_reads_back_whole_and_in_order() {
             assert_eq!(status, 200, "deposit {n}: {body}");
         }
     }
+    // ANCHOR: refold-wait
     // A bumped revision answers 503 until its background refold is done.
     let deadline = Instant::now() + patience() * 6;
     let state = loop {
@@ -297,7 +298,9 @@ fn a_long_history_reads_back_whole_and_in_order() {
             _ => panic!("{account}: {status} {body}"),
         }
     };
+    // ANCHOR_END: refold-wait
     assert_eq!(state["state"]["balance"], json!(WELCOME_BONUS + deposits), "{state}");
+    // ANCHOR: history-pages
     // Page through the history, archived segments first: every event, once, in order.
     let mut seqs = Vec::new();
     loop {
@@ -313,4 +316,5 @@ fn a_long_history_reads_back_whole_and_in_order() {
     let expected: Vec<u64> = (1..=deposits + 2).collect();
     assert_eq!(seqs, expected, "account {id}");
     println!("account {id}: {} events read back", seqs.len());
+    // ANCHOR_END: history-pages
 }

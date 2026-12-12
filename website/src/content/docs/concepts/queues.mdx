@@ -1,0 +1,93 @@
+---
+title: Queues
+description: Policies enqueue messages to Cloudflare Queues; delivery is at least once, and consumers dedupe by the message id.
+sidebar:
+  order: 6
+---
+
+A queue carries messages out of the domain, to a Worker that sends an email, calls another service
+or records something. Policies enqueue; a Worker consumes.
+
+## Enqueue from a policy
+
+```rust snippet="website/snippets/tests/concepts.rs#low-stock"
+```
+
+`RESTOCK` is a `Binding<Queue<Restock>>`: the queue's binding name, typed by the message it carries
+([Bindings](/concepts/bindings/)). `effects.enqueue(RESTOCK, &message)` puts a message on it. The
+policy declares the queue when it is registered:
+`.policy::<LowStock>(|p| p.of::<Item>().enqueues(RESTOCK))`. Enqueuing to an undeclared queue fails
+the delivery.
+
+```rust snippet="website/snippets/tests/concepts.rs#enqueue-story"
+```
+
+`then_enqueued` asserts the messages a queue received after the command, in order, each once. A
+story fails on a message it does not assert.
+
+## How a message travels
+
+The message is written to the policy object's outbox, in the transaction that applies the event.
+The object's alarm sends its `queue:RESTOCK` lane with `send_batch`, and deletes the rows once the
+queue has accepted them. A message too large for a queue is never sent: it is dead-lettered at once.
+[Limits](/reference/limits/) has the batch and message sizes.
+
+Delivery is at least once. When the queue's answer is lost, the outbox sends the message again,
+with the same id.
+
+## Consume, and dedupe by id
+
+A consumer decodes each message as a `Queued<M>`:
+
+| field | what it holds |
+|---|---|
+| `id` | the message's id: the same on every delivery of it |
+| `body` | the message, an `M` |
+| `correlation_id` | the correlation id of the event the policy reacted to |
+
+In a Worker, `crucible_cloudflare::consume` hands each message of a batch to a handler. The bank's
+Worker records each alert in its ledger:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#queue-consumer"
+```
+
+`consume` acknowledges a message when the handler succeeds, and has the queue retry it, with the
+queue's backoff, when the handler fails. A message that does not decode as a `Queued<M>` is logged
+and acknowledged: retrying cannot fix it.
+
+A handler may see a message more than once, so make it idempotent with the id:
+
+```rust snippet="website/snippets/tests/concepts.rs#record-restock"
+```
+
+```rust snippet="website/snippets/tests/concepts.rs#dedupe"
+```
+
+`decode` reads a message as a `Queued<Restock>`, as `consume` does. The test runs with faults that
+lose acknowledgements, so the queue may receive the message more than once, always with the same id. `ON CONFLICT (id) DO NOTHING` records it once. (`Memory::queue`
+returns every message a queue received, duplicates included.)
+
+### Sending commands from a consumer
+
+```rust snippet="website/snippets/tests/concepts.rs#consumer-command-id"
+```
+
+`request` builds a command as a client sends it
+([helpers](/concepts/aggregates/#sending-commands-directly)), and `sku` is the item the message
+names.
+
+:::caution
+A message id starts with `~`, the prefix reserved for ids the framework derives. A consumer cannot
+send it as a command id: the command is refused with 400. Derive a command id from it with
+`derive_id`, which gives the same 32 hex characters for the same message, so a redelivered message
+resends the same command and takes effect once.
+:::
+
+## Order
+
+Messages from one policy key are sent in order, but a queue does not keep them in order: a message
+that is retried arrives after later ones. A consumer that needs order orders the messages itself.
+The ordering work planned for M10 does not cover queues ([roadmap](/project/roadmap/)).
+
+The queue and its consumer are resources in the stack:
+[Queue](/reference/providers/queue/) and [Queue consumer](/reference/providers/queue-consumer/).

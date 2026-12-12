@@ -1,0 +1,88 @@
+---
+title: Ordering
+description: The order crucible guarantees today (per source, and causal stamps), what it does not guarantee, and what is planned.
+sidebar:
+  order: 11
+---
+
+Crucible guarantees two things about order today: each source's events arrive in order, and every
+event carries a causal stamp that puts causes before effects. It does not order events from
+unrelated sources.
+
+## Per-source order
+
+Every event has a `seq` in its stream: 1, 2, 3, and so on, per aggregate instance. A view key or a
+policy key applies one stream's events in `seq` order, each once. A projection applies each stream's
+statements in order too.
+
+The order comes from the outbox. An object delivers to each target in one lane, in order, and a
+consumer key skips any `seq` it has already applied
+([Outbox and delivery](/how-it-works/outbox-and-delivery/)).
+
+## No order between sources
+
+Events from different streams have no order between them. Each source object delivers to each
+target on its own lane, retried on its own schedule. A key fed by several streams can apply their
+events in either order, and an effect can arrive before its cause:
+
+1. `Order/o-1` commits `Placed`. Its lanes carry it to `SkuSummary/sku-1` and to `Fulfilment/o-1`.
+2. `Fulfilment` sends `Reserve` to `Item/sku-1`, which commits `Reserved`.
+3. `Item/sku-1`'s lane can deliver `Reserved` to `SkuSummary/sku-1` before `Order/o-1`'s lane
+   delivers `Placed`.
+
+Write a view so that the order between its sources does not matter. `SkuSummary` takes `available`
+only from item events and `orders` only from order events, so either order gives the same state.
+
+## Causal stamps
+
+Every event carries a causal stamp, `hlc`, from a hybrid logical clock. A cause's stamp is always
+smaller than its effect's, even when the objects' clocks disagree:
+
+```rust snippet="website/snippets/tests/concepts.rs#stamps"
+```
+
+`set_skew` shifts one object's clock, and `send` sends a command as a client would
+([helpers](/concepts/aggregates/#sending-commands-directly)). The item's clock runs 30 seconds
+behind, so `Reserved` records an earlier `at` than the `Placed`
+that caused it. Its stamp is still larger.
+
+A stamp is the wall clock in milliseconds shifted left 10 bits, plus a counter: 1,024 stamps per
+millisecond before the counter carries into the milliseconds. An object stamps each commit with the
+largest of its own clock, its last stamp plus one, and the stamp the command carries plus one.
+Stamps stay below 2^53 until the year 2248, so JavaScript holds them exactly. Events stored before
+stamps existed use their `at` instead. [Causal stamps](/how-it-works/causal-stamps/) has the details.
+
+Stamps order causes before effects, and nothing else. Two commands on unrelated aggregates may be
+stamped in either order.
+
+A command carries its cause's stamp when:
+
+- a policy sends it: the command carries the stamp of the event the policy reacted to;
+- a client sends it with an earlier receipt's token, in the `crucible-after` header.
+
+## Order your own commands
+
+```rust snippet="website/snippets/tests/concepts.rs#after-receipt"
+```
+
+A client orders its next command after an earlier one by passing the earlier receipt's stamp. Over
+HTTP, that is the receipt's token in the `crucible-after` header
+([Consistency tokens](/concepts/consistency-tokens/)). The new command's events are stamped after
+the receipt's, on any aggregate.
+
+A stamp too far ahead is refused. A command whose stamp is more than 60,000 ms ahead of the
+object's clock (`max_drift`) fails with 400, so a forged or broken stamp cannot drag clocks into the
+future.
+
+## What stamps do not do yet
+
+Today, stamps record causal order; nothing waits on them. Three milestones build on them:
+
+- **M8**: backfill new views and projections from history, merging each key's sources by stamp, so
+  causes are applied before effects.
+- **M10**: causal holds for live views. A view key holds a delivery until it has applied every cause
+  routed to it, so it never shows an effect before its cause.
+- **M13**: decisions across several aggregates, with atomic visibility. A view never shows part of a
+  decision.
+
+None of these exist yet. See the [roadmap](/project/roadmap/).

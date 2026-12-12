@@ -35,7 +35,7 @@ impl fmt::Display for BindingKind {
     }
 }
 
-/// A binding kind: [`D1`] or [`Queue<M>`]. Never instantiated.
+/// A binding kind: [`D1`], [`Queue<M>`] or [`R2`]. Never instantiated.
 pub trait Kind: 'static {
     const KIND: BindingKind;
 }

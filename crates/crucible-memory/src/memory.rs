@@ -661,7 +661,8 @@ impl Memory {
         Ok(response)
     }
 
-    /// Append already-decided events to an aggregate (fans out to views, never to policies).
+    /// Append already-decided events to an aggregate (fans out to views and projections, never
+    /// to policies).
     pub fn record(
         &self,
         stream: &StreamId,
@@ -727,7 +728,6 @@ impl Memory {
         Ok(ReadAfter { snapshot, caught_up })
     }
 
-    /// Every event of an aggregate instance.
     /// Every event of a stream as stored, archived ones included.
     pub fn events(&self, stream: &StreamId) -> Result<Vec<StoredEvent>, HostError> {
         let target = Address::aggregate(&stream.aggregate, &stream.id);

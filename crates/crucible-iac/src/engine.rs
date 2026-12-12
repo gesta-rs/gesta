@@ -138,7 +138,6 @@ impl<S: StateStore> Session<'_, S> {
             .await?)
     }
 
-    /// The stack's outputs as of the current state (those that can be resolved).
     /// Lift a resource's protection in state ([`Stack::protect`]), so a plan may delete or
     /// replace it. A deploy whose program still protects it protects it again. Returns whether it
     /// was protected.
@@ -151,6 +150,7 @@ impl<S: StateStore> Session<'_, S> {
         Ok(true)
     }
 
+    /// The stack's outputs as of the current state (those that can be resolved).
     pub fn outputs(&self, stack: &Stack) -> Result<BTreeMap<String, Json>, Error> {
         self.check_stage(stack.stage())?;
         let rows: BTreeMap<String, ResourceState> =

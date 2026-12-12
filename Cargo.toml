@@ -15,6 +15,7 @@ members = [
     "examples/bank/bank-worker",
     "examples/bank/bank-e2e",
     "examples/bank/bank-infra",
+    "website/snippets",
 ]
 # Spikes are throwaway experiments with their own toolchain needs (wasm-only, worker-build);
 # keep them out of `cargo test --workspace`.

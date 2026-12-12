@@ -1,0 +1,73 @@
+---
+title: Policies
+description: Policies react to events by sending commands and enqueuing messages, and each reaction takes effect once.
+sidebar:
+  order: 4
+---
+
+A policy reacts to events. It sends commands to aggregates and enqueues messages to queues. It keeps
+no state of its own.
+
+## Define a policy
+
+```rust snippet="website/snippets/tests/concepts.rs#fulfilment"
+```
+
+`PolicyOf<A>::react` receives one event and records what to do in `Effects`:
+
+- `effects.send::<A, C>(id, command)` sends command `C` to aggregate `A`'s instance `id`;
+- `effects.enqueue(QUEUE, &message)` puts a message on a queue ([Queues](/concepts/queues/)).
+
+`react` is pure and must not panic. It does nothing itself: its effects are written to the policy
+object's outbox, in the transaction that marks the event applied, and delivered from there.
+
+Register the policy with what it reads and everything it may do:
+`.policy::<Fulfilment>(|p| p.of::<Order>().sends::<Item, Reserve>())`. A send not declared with
+`sends`, or an enqueue to a queue not declared with `enqueues`, fails the delivery and dead-letters
+it.
+
+Like a view, a policy routes each event to a key with `keys`, by default the aggregate instance's
+id. Each policy key is an object, and it applies one stream's events in order.
+
+## Specify it with a story
+
+```rust snippet="website/snippets/tests/concepts.rs#policy-rejected"
+```
+
+The policy sends `Reserve`, and the item refuses it. A rejection is an answer, so the delivery
+succeeds and nothing is retried. The story asserts it with `then_rejected_by`. A policy never sees
+the reply or rejection to a command it sent. Sagas, which react to them, are planned for M10
+([roadmap](/project/roadmap/)).
+
+## Each reaction takes effect once
+
+Deliveries are retried until they succeed, so a policy may receive an event more than once. Two
+things make the reaction happen once:
+
+- the policy key keeps a checkpoint per source stream, like a view key, and skips an event it has
+  applied;
+- each command it sends gets an id derived from the policy, its key, the source event and the
+  effect's position, in the reserved `~` namespace.
+
+```rust snippet="website/snippets/tests/concepts.rs#policy-ids"
+```
+
+This example sends the order with a correlation id, `checkout-42`, through the in-memory platform
+directly ([helpers](/concepts/aggregates/#sending-commands-directly)), then reads the item's stored
+events. A command sent again from the outbox carries the same id, so the aggregate returns its first
+receipt instead of deciding again. Delivery is at least once; the effect happens once. The command
+also carries the event's correlation id, and its causal stamp, so the events it produces are
+stamped after the event that caused them ([Ordering](/concepts/ordering/)).
+
+## History does not trigger policies
+
+```rust snippet="website/snippets/tests/concepts.rs#history-does-not-react"
+```
+
+Events recorded as history reach views and projections, never policies. In a story, `given` records
+history: `SkuSummary` counts the order, and `Fulfilment` does not reserve stock for it.
+`given_command` sends a real command instead, and the policy reacts. The same rule holds outside
+tests, so old events never re-run side effects.
+
+A policy registered after history exists acts on new events only. Policies are never backfilled,
+even once backfill for views and projections lands in M8.

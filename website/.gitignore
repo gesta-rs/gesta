@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.astro/
+# rustdoc, built by `npm run api`
+public/api/
+# rendered from docs/PLAN.md and spikes/FINDINGS.md by `npm run sync`
+src/content/docs/project/plan.md
+src/content/docs/project/findings.md
+src/content/docs/project/roadmap.md

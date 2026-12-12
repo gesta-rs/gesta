@@ -24,9 +24,17 @@ pub const AFTER: &str = "crucible-after";
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out |
 ///
-/// With [`Router::admin`], also `GET /_crucible/manifest` and `GET /_crucible/{read|dead|pending|storage}/{agg|view|policy}/{name}/{key}`
-/// and `GET /_crucible/events/{aggregate}/{id}?after=&limit=`. They expose every object's state:
-/// enable them only for tests and operators.
+/// With [`Router::admin`], also the routes below. They expose every object's state: enable them
+/// only for tests and operators. `{kind}` is `agg`, `view` or `policy`.
+///
+/// | admin route | answers |
+/// |---|---|
+/// | `GET /_crucible/manifest` | `200` the model's manifest |
+/// | `GET /_crucible/read/{kind}/{name}/{key}` | `200` the object's version and state |
+/// | `GET /_crucible/dead/{kind}/{name}/{key}` | `200` the object's dead letters |
+/// | `GET /_crucible/pending/{kind}/{name}/{key}` | `200` `{pending}`: messages waiting in its outbox |
+/// | `GET /_crucible/storage/{kind}/{name}/{key}` | `200` `{bytes}`: the storage it uses |
+/// | `GET /_crucible/events/{aggregate}/{id}?after=&limit=` | `200` its history after `after` (default 0), at most `limit` events (default 1000), as stored: archived segments, then local rows |
 ///
 /// Ids and keys are URL path segments: percent-encode them (they may contain `/`).
 pub struct Router<'a> {

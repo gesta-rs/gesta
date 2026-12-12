@@ -10,10 +10,12 @@ use crucible_core::{
 };
 use serde::{Deserialize, Serialize};
 
+// ANCHOR: revision
 /// The state revision of [`Account`] and [`AccountSummary`]. The `rev2` feature bumps both, so a
 /// deployment built with it refolds every account and summary from its history: a test of
 /// refolding archived history on a real deployment, not a change of the bank's logic.
 pub const REVISION: u32 = if cfg!(feature = "rev2") { 2 } else { 1 };
+// ANCHOR_END: revision
 
 /// Paid by [`WelcomeBonus`] into every newly opened account.
 pub const WELCOME_BONUS: u64 = 10;
@@ -22,8 +24,11 @@ pub const WELCOME_BONUS: u64 = 10;
 // Account aggregate
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: account
 pub struct Account;
+// ANCHOR_END: account
 
+// ANCHOR: account-events
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event)]
 #[serde(tag = "type")]
 pub enum AccountEvent {
@@ -31,13 +36,17 @@ pub enum AccountEvent {
     Deposited { amount: u64 },
     Withdrew { amount: u64 },
 }
+// ANCHOR_END: account-events
 
+// ANCHOR: account-state
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountState {
     pub owner: Option<String>,
     pub balance: u64,
 }
+// ANCHOR_END: account-state
 
+// ANCHOR: rejection
 /// Why an account refused a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -47,7 +56,9 @@ pub enum Rejection {
     InvalidAmount,
     InsufficientFunds { balance: u64, requested: u64 },
 }
+// ANCHOR_END: rejection
 
+// ANCHOR: commands
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Balance {
     pub balance: u64,
@@ -70,11 +81,13 @@ pub struct Deposit {
 pub struct Withdraw {
     pub amount: u64,
 }
+// ANCHOR_END: commands
 
 fn require_open(state: &AccountState) -> Result<(), Rejection> {
     if state.owner.is_some() { Ok(()) } else { Err(Rejection::NotOpen) }
 }
 
+// ANCHOR: evolve
 #[aggregate(state = AccountState, event = AccountEvent, state_rev = REVISION)]
 impl Account {
     fn evolve(state: &mut AccountState, event: &AccountEvent) {
@@ -88,6 +101,7 @@ impl Account {
             }
         }
     }
+    // ANCHOR_END: evolve
 
     #[handles]
     fn open(state: &AccountState, command: &Open) -> Result<Vec<AccountEvent>, Rejection> {
@@ -106,6 +120,7 @@ impl Account {
         Ok(vec![AccountEvent::Deposited { amount: command.amount }])
     }
 
+    // ANCHOR: withdraw
     #[handles(reply = balance)]
     fn withdraw(state: &AccountState, command: &Withdraw) -> Result<Vec<AccountEvent>, Rejection> {
         require_open(state)?;
@@ -120,17 +135,21 @@ impl Account {
         }
         Ok(vec![AccountEvent::Withdrew { amount: command.amount }])
     }
+    // ANCHOR_END: withdraw
 
+    // ANCHOR: balance-reply
     /// The reply to deposits and withdrawals: the balance after them.
     fn balance(state: &AccountState, _: &[AccountEvent]) -> Balance {
         Balance { balance: state.balance }
     }
+    // ANCHOR_END: balance-reply
 }
 
 // ---------------------------------------------------------------------------------------------
 // AccountSummary view
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: account-summary
 pub struct AccountSummary;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -149,7 +168,9 @@ impl View for AccountSummary {
         Summary::default()
     }
 }
+// ANCHOR_END: account-summary
 
+// ANCHOR: account-summary-evolve
 impl ViewOf<Account> for AccountSummary {
     fn evolve(summary: &mut Summary, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
@@ -165,11 +186,13 @@ impl ViewOf<Account> for AccountSummary {
         }
     }
 }
+// ANCHOR_END: account-summary-evolve
 
 // ---------------------------------------------------------------------------------------------
 // WelcomeBonus policy
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: welcome-bonus
 pub struct WelcomeBonus;
 
 impl Policy for WelcomeBonus {
@@ -184,11 +207,13 @@ impl PolicyOf<Account> for WelcomeBonus {
         }
     }
 }
+// ANCHOR_END: welcome-bonus
 
 // ---------------------------------------------------------------------------------------------
 // LargeWithdrawals policy
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: alerts
 /// Withdrawals of at least this much raise an [`Alert`].
 pub const LARGE_WITHDRAWAL: u64 = 1_000;
 
@@ -201,7 +226,9 @@ pub struct Alert {
     pub account: String,
     pub amount: u64,
 }
+// ANCHOR_END: alerts
 
+// ANCHOR: large-withdrawals
 pub struct LargeWithdrawals;
 
 impl Policy for LargeWithdrawals {
@@ -217,7 +244,9 @@ impl PolicyOf<Account> for LargeWithdrawals {
         }
     }
 }
+// ANCHOR_END: large-withdrawals
 
+// ANCHOR: record-alert
 /// How the Worker's queue consumer records an alert: once, however often the queue delivers it.
 pub fn record_alert(alert: &Queued<Alert>) -> Statement {
     Statement::new(
@@ -231,18 +260,22 @@ pub fn record_alert(alert: &Queued<Alert>) -> Statement {
         ],
     )
 }
+// ANCHOR_END: record-alert
 
 // ---------------------------------------------------------------------------------------------
 // Accounts projection
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: ledger
 /// The bank's D1 database: the [`Accounts`] projection and the alerts the Worker records.
 pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
 
 /// The ledger's schema, applied by the deployment (and by `wrangler d1 migrations apply`).
 pub const MIGRATIONS: &[Migration] =
     crucible_core::migrations!("../migrations", "0001_accounts.sql", "0002_alerts.sql");
+// ANCHOR_END: ledger
 
+// ANCHOR: accounts-projection
 /// Every account in one table, for listing and searching (a view answers one key at a time).
 pub struct Accounts;
 
@@ -273,15 +306,19 @@ impl ProjectionOf<Account> for Accounts {
         }
     }
 }
+// ANCHOR_END: accounts-projection
 
 // ---------------------------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------------------------
 
+// ANCHOR: archive-binding
 /// Where accounts' old events and views' old inboxes go once there are enough of them: the
 /// bank's whole history stays readable while each object keeps only a recent tail.
 pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+// ANCHOR_END: archive-binding
 
+// ANCHOR: model
 /// The bank's model definition, with every definition error. Hosts load this.
 pub fn definition() -> Result<Model, Vec<DefinitionError>> {
     Model::builder("Bank")
@@ -293,6 +330,7 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         .projection::<Accounts>(|p| p.of::<Account>())
         .build()
 }
+// ANCHOR_END: model
 
 /// The bank's model, for stories. Panics only if [`definition`] is invalid, which the tests catch.
 pub fn model() -> Model {

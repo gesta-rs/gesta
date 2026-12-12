@@ -1,0 +1,137 @@
+---
+title: The archive and refolds
+description: How objects seal old history into checksummed R2 segments in three crash-safe steps, read it back verified, and refold state from it in bounded background steps.
+sidebar:
+  order: 7
+---
+
+An object's history grows with every event it stores or applies. With an archive bound
+(`ModelBuilder::archive(Binding<R2>)`), objects move their oldest history to R2 as sealed segments
+and keep only a recent tail. History reads and refolds fetch the segments back. Two logs are
+archived: an aggregate's events and a view's inbox. Policies keep no history.
+
+For sizing and settings, see [History and storage](/concepts/history-and-storage/) and
+[Storage at scale](/guides/storage-at-scale/).
+
+## Segments
+
+```rust snippet="website/snippets/tests/how_it_works.rs#archive"
+```
+
+A segment holds a contiguous range of one log, as JSON Lines: a header, then one JSON array per row
+with the row's columns exactly as stored.
+
+```text
+{"crucible":"segment-v1","object":"Bank.agg:Account/a-1","log":"events","first":1,"last":10,"count":10}
+[seq, kind, rev, payload, command_id, correlation_id, at, hlc]
+… one line per row
+```
+
+An inbox segment's rows are `[id, source, seq, event]`. The bytes depend only on the rows, so a
+segment built twice from the same rows is identical, byte for byte.
+
+Its key is:
+
+```text
+{model}/{first 32 hex digits of sha256(object name)}/{log}-{first:020}-{last:020}.jsonl
+```
+
+Hashing the object's name keeps ids and keys out of bucket listings. Zero-padding the positions
+makes keys sort in log order.
+
+## When an object archives
+
+After each commit or applied delivery, the object checks its local log:
+
+- **Normally** it archives once it holds a whole segment more than it keeps: `archive_keep` (1,000)
+  plus `segment_rows` (10,000) rows.
+- **Above the soft mark**, 70% of its storage budget, it archives whatever it has, kept tail
+  included, as soon as there is a row to move.
+
+A segment is the oldest rows, up to `segment_rows` and cut at `segment_bytes` (16 MB), with at least
+one row.
+
+`archive_keep` is a preference, not a promise. Above the soft mark the kept tail goes too, because a
+tail larger than the budget would otherwise fill the object for good.
+
+On Cloudflare, archiving runs in the alarm, after the drain, for as long as the drain budget
+(`CRUCIBLE_DRAIN_BUDGET_MS`) lasts.
+
+## Three steps
+
+Writing to R2 is I/O, so it cannot happen inside a transaction. Archiving a segment takes three
+steps, and each one is safe to repeat:
+
+1. **Plan** (a transaction). Record the segment as pending in `crucible_segments`: its range, key,
+   SHA-256 and size.
+2. **Write** (no transaction). Put the bytes at the key, with their SHA-256. R2 refuses bytes that
+   do not match it.
+3. **Seal** (a transaction). If the segment is still the pending one, mark it sealed and delete its
+   rows.
+
+If the write fails, the archive job backs off for 30 s. A crash at any point converges:
+
+| Crash | Next alarm |
+|---|---|
+| Before the plan commits | Plans the segment again |
+| After the plan, before the write | Rebuilds the pending segment's bytes from its rows, checks they hash the same, writes them |
+| After the write, before the seal | Writes the same bytes to the same key again, harmlessly, then seals |
+| After the seal | Nothing left for that segment |
+
+Rows are deleted only in the seal, after the write succeeded, so no crash loses history. The key
+and bytes are fixed by the plan, so no crash leaves a second copy. If a pending segment's rebuilt
+bytes ever hashed differently, the object would stop with `Corrupt` (500) rather than seal
+something that does not match.
+
+## Reading history back
+
+History is read a page at a time. For the next position, if a sealed segment covers it, the reader
+fetches that segment, between transactions; otherwise it reads local rows.
+
+Every fetched segment is checked before use:
+
+- its SHA-256 matches the one recorded when it was planned;
+- its header names this object, this log and this range;
+- its rows are exactly `first` to `last`, with no gap.
+
+A segment that is missing or fails a check is an error that is retried (`HostError::Archive`, 503).
+It is never skipped, so a read either returns the history as committed or fails. The admin route
+`GET /_crucible/events/{aggregate}/{id}?after=&limit=` reads history this way, and so do refolds.
+
+## Refolds
+
+When an aggregate's `STATE_REV` or a view's `REV` changes, the stored state no longer fits the
+code, and the object refolds it from history: an aggregate folds its events, a view applies its
+inbox. Policies keep no state, so they never refold.
+
+A short history is refolded inline, in the transaction of the first command, delivery or read that
+loads the state. Short means no archived segments, and a local log within `segment_rows` rows and
+`segment_bytes`.
+
+A longer history is refolded in the background. Until it is done, the object refuses commands,
+deliveries and reads with `Refolding` (503, `Retry-After: 5`), and the message says how far it got:
+`refolding state: 2000 of 62000 folded`. Deliveries treat it as "not yet" and do not count an
+attempt.
+
+## The background refold
+
+Each step of a background refold is one transaction:
+
+1. Load the staged state from `crucible_refold`, or start from the initial state at position 0 if
+   there is none, or if it was staged for another revision (a deploy during the refold).
+2. Read the next page: up to `segment_rows` local rows, or one archived segment. A segment is
+   fetched between transactions and folded in the next step.
+3. Fold the page and save the staged state with the position it reached.
+4. Past the last entry, check the position equals the object's version, swap the staged state in,
+   and delete the staged row.
+
+An alarm runs up to `refold_pages` (16) pages, then leaves the rest to the next alarm. A crash
+loses at most the page in flight. A segment that cannot be read backs the refold off
+for 30 s; it is never skipped.
+
+Folding decodes each stored event through the model's upcasters, from the revision it was stored
+at to the current one. Archived segments keep events exactly as stored, so upcasting works the same
+on archived history as on local rows. See [Revisions and upcasters](/concepts/revisions-and-upcasters/).
+
+Under `wrangler dev`, a ledger of 1,000,000 events refolded in 9 s, and the activity view fed by it
+in 20 s. The results are in the [plan](/project/plan/).

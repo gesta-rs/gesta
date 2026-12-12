@@ -1,0 +1,145 @@
+---
+title: The outbox and delivery
+description: How the alarm drains each object's outbox in lanes, in order per source, with retries, deferrals, dead letters and deduplication that make effects land once.
+sidebar:
+  order: 3
+---
+
+A commit never calls another object. It writes everything it must deliver into its own outbox, in
+the same transaction as its events, and sets its alarm. The alarm drains the outbox later. A
+message is written if and only if the commit that produced it is.
+
+## What the outbox holds
+
+| Message | From | To | Target name |
+|---|---|---|---|
+| An event | aggregate | each view key and policy key its `keys` route it to | the object's name |
+| A policy's command | policy | an aggregate instance | the object's name |
+| A queue message | policy | a queue binding | `queue:NAME` |
+| A projection's statements | aggregate | a D1 binding | `d1:NAME` |
+
+Fan-out happens at commit time. An event routed to three view keys is three outbox rows, written
+with the event.
+
+## Lanes
+
+All messages to one target form a lane, in outbox order. One drain picks up to `lanes` (6) lanes
+whose oldest message is due, oldest first. Each lane carries up to `rows_per_lane` (128) messages,
+cut at `lane_bytes` (8 MB), and always at least one.
+
+```text
+alarm
+ ├─ plan_drain       transaction: pick the due lanes
+ ├─ deliver          no transaction: every lane at once, each lane in order
+ └─ complete_drain   transaction: delete what landed, back off or dead-letter failures,
+                     re-arm the alarm for what remains
+```
+
+Lanes run concurrently. An object applies a lane's messages in order, one transaction each, and
+stops at the first failure. The messages after it are not attempted, and their attempts are not
+counted.
+
+A lane is due only when its head is due. A message whose delivery failed waits out its backoff,
+and the messages behind it wait too. So each target sees each source's messages in the order the
+source committed them: a view key applies a stream's events in `seq` order, and an aggregate
+receives a policy object's commands in the order the policy produced them. See
+[Ordering](/concepts/ordering/) for what this does and does not promise across sources.
+
+## Retries and dead letters
+
+A failed delivery counts an attempt and waits before the next: 1 s after the first failure,
+doubling each time, capped at 5 minutes. After `max_attempts` (10) attempts, the message moves to
+`crucible_dead` with its last error. With the defaults, the last attempt comes 511 s after the
+first.
+
+Some failures are final at once: a message that does not decode, a delivery whose handler
+panicked, a policy command whose id was reused for a different command, a queue message over
+120 KiB. They go to the dead letters on the first attempt, so a poison message never blocks its
+lane for long.
+
+Calls between objects have a timeout (`CRUCIBLE_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
+retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's
+deduplication decides.
+
+## Not yet is not a failure
+
+A target can answer "not yet": 507 when its storage is full, or 503 while it refolds its state.
+The message waits (30 s or 5 s) and tries again, but the wait is not counted as an attempt. A
+message deferred this way never reaches the dead letters, however long the target takes.
+
+## Effects land once
+
+```rust snippet="website/snippets/tests/how_it_works.rs#effectively-once"
+```
+
+Delivery is at least once: a lost acknowledgement makes the drain send a message again. Views,
+policies, aggregates and D1 deduplicate what they receive, so each effect lands once. A queue leaves
+that to its consumer, with an id that stays the same on every resend.
+
+### Views and policies: checkpoints
+
+A view key or policy key keeps a checkpoint per source stream: the last `seq` it applied. An event
+at or below the checkpoint is answered `Duplicate`, which counts as delivered, and is not applied.
+Because each lane is in order, the checkpoint is all a consumer needs.
+
+A view also stores every event it applies in its inbox, which is unique on `(source, seq)`. That is
+a second layer: if a redelivery ever slipped past the checkpoint, the insert would fail, and the
+message would end in the dead letters after its retries instead of being applied twice.
+
+### Aggregates: derived command ids
+
+A policy's command id is derived from what caused it: `~` followed by a hash of the policy's name,
+its key, the source stream, the event's `seq`, and the command's position among the commands that
+reaction sends. The policy applies each event once, behind its checkpoint, so it produces each
+command once. A redelivered command carries the same id, and the aggregate's receipt check returns
+the first receipt. The command takes effect once.
+
+Callers cannot use ids starting with `~`, so they cannot claim a policy's id first and suppress
+its effect. A rejection of a policy's command is a domain outcome: it counts as delivered and is
+not retried.
+
+### Queues: ids for consumers
+
+A queue message's id is derived the same way. A queue delivers at least once, so a consumer
+deduplicates on `Queued::id`. The bank records alerts with `INSERT … ON CONFLICT (id) DO NOTHING`.
+A drain sends a queue lane in batches of up to 100 messages and 240 KiB.
+
+### D1: the projection fence
+
+A D1 lane is applied as one D1 batch, which is one transaction: for each event, a fence, then the
+event's statements. The fence advances a checkpoint row for `(projection, stream)` in
+`crucible_projections`:
+
+```text
+INSERT INTO crucible_projections (projection, stream, seq) VALUES (?1, ?2, ?3)
+ON CONFLICT (projection, stream) DO UPDATE
+SET seq = CASE WHEN excluded.seq > crucible_projections.seq THEN excluded.seq END
+```
+
+If the checkpoint is already at or past the event, the `CASE` yields NULL, the `NOT NULL`
+constraint fails, and the whole batch rolls back. So a resent lane is refused whole, even if the
+first attempt is still in flight.
+
+After a refused batch, the drain reads the checkpoints, marks what was applied as duplicates, and
+applies the rest one event at a time. A statement that fails holds back its own event and those
+after it, but not those before.
+
+Only the aggregate that owns a stream sends that stream's projection lanes, so each
+`(projection, stream)` checkpoint has one writer.
+
+## One drain at a time
+
+The alarm drains, then runs the object's background work: a pending refold, then archiving. A drain
+repeats while it makes progress: messages remain, the last lap delivered some and retried none,
+and less than `CRUCIBLE_DRAIN_BUDGET_MS` (10 s) has passed. Otherwise it re-arms the alarm for the
+next due message and returns.
+
+Each object runs one drain at a time, under an in-memory lease. An alarm that fires during a drain
+asks the running drain for one more lap instead of planning the same rows. The lease is released
+when the drain ends, even if it unwinds from a panic.
+
+An alarm never fails. If a drain hits a storage error, it logs it and re-arms the alarm 5 s later.
+Nothing was lost: the outbox rows are still there.
+
+See [Crash safety](/how-it-works/crash-safety/) for how this is tested with failed deliveries,
+lost acknowledgements and crashes.

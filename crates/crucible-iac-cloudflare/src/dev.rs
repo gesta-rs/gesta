@@ -305,8 +305,8 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
 const USAGE: &str = "\
 usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
 
-Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues and
-vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.";
+Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
+buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.";
 
 struct DevArgs {
     stage: Option<String>,

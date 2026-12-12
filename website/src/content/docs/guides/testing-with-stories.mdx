@@ -1,0 +1,171 @@
+---
+title: Testing with stories
+description: Specify a model with given, when and then, run it in memory against the real object protocol, and fail on anything left unasserted.
+sidebar:
+  order: 1
+---
+
+A **story** is a test of a model's behaviour: some history, one command, and everything that
+command caused. Stories run in memory on `crucible-memory`, which hosts each object on its own
+SQLite database through the same object protocol and SQL as production. They need no Worker and no
+account, and run in milliseconds.
+
+The examples use the bank from `examples/bank`. Stories live in a test file of the domain crate and
+run with `cargo test`.
+
+## A story
+
+```rust snippet="website/snippets/tests/guides.rs#bank"
+```
+
+```rust snippet="website/snippets/tests/guides.rs#given-when-then"
+```
+
+`Story::new(model)` starts from empty storage. `with_database` creates the in-memory stand-in for a
+D1 database and applies its migrations, so projections have their tables.
+
+`given` appends history to an aggregate instance. `when` sends one command to it and then settles:
+every delivery, retry and backoff runs to the end on a virtual clock. The `then_` methods assert
+what happened.
+
+## Given
+
+There are three ways to set up history.
+
+```rust snippet="website/snippets/tests/guides.rs#given-command"
+```
+
+`given::<A>(id, events)` appends events as if they had happened. Views and projections see them.
+Policies do not react: history never triggers side effects again.
+
+`given_command::<A, C>(id, command)` sends a command, which must be accepted. Policies react to its
+events, so here the welcome bonus is paid before the story's `when`.
+
+`given_stored::<A>(id, kind, rev, json)` appends one event exactly as older code stored it. It is
+for testing [upcasters](/guides/upgrading-state/#reading-old-events).
+
+What a `given` causes is not asserted. Only the `when` step is.
+
+## When
+
+`when::<A, C>(id, command)` sends `command` to aggregate `A`'s instance `id`. Each command gets an
+id, `story-cmd-1`, `story-cmd-2` and so on. `when_as(command_id, id, command)` sets the id
+yourself, to test resends.
+
+## Then
+
+Each assertion checks one outcome of the `when` step:
+
+| assertion | checks |
+|---|---|
+| `then_reply(reply)` | the command was accepted with this reply |
+| `then_rejected(rejection)` | the command was rejected with this rejection |
+| `then_duplicate()` | the command id was used before for the same command: the original receipt came back |
+| `then_command_id_reused()` | the command id was used before for a different command: refused |
+| `then_events::<A>(id, events)` | exactly these events were committed to `A/id`, by the command or by policies |
+| `then_enqueued(binding, messages)` | exactly these messages reached the queue, in order, each counted once |
+| `then_rejected_by::<A, C>(id, rejection)` | a command a policy sent to `A/id` was rejected |
+| `then_view::<V>(key, state)` | the view key's state now |
+| `then_state::<A>(id, state)` | the aggregate instance's state now |
+| `then_rows(database, sql, rows)` | the query returns exactly these rows, as JSON objects |
+
+A command's consequences are part of its step. Opening an account commits `Opened`, the welcome
+bonus policy commits `Deposited`, and the projection writes the row:
+
+```rust snippet="website/snippets/tests/guides.rs#consequences"
+```
+
+A policy that enqueues a message is asserted with `then_enqueued`:
+
+```rust snippet="website/snippets/tests/guides.rs#enqueued"
+```
+
+## Everything must be asserted
+
+A story fails if its `when` caused something the story did not assert:
+
+```rust snippet="website/snippets/tests/guides.rs#unasserted"
+```
+
+```text
+story: unasserted outcomes:
+  - Account/a-1 committed [{"owner":"ann","type":"Opened"}, {"amount":10,"type":"Deposited"}] (assert them with then_events)
+```
+
+The check covers a rejection, a refused command id, every stream that committed events, every queue
+that received messages, and every command a policy sent that was rejected. It runs when the next
+`when` starts, and when the story ends.
+
+A dead letter always fails a story; there is no assertion for one. A message is dead-lettered when
+its deliveries keep failing, and a correct model does not do that. Here the projection has no table
+to write to:
+
+```rust snippet="website/snippets/tests/guides.rs#dead-letter"
+```
+
+The failure names the sender, the target, the number of attempts and the last error.
+
+## Several steps
+
+`when` after a `then` checks the step so far and starts the next:
+
+```rust snippet="website/snippets/tests/guides.rs#chained"
+```
+
+Resends and reused command ids are tested by giving the id:
+
+```rust snippet="website/snippets/tests/guides.rs#command-ids"
+```
+
+## Commands a policy sends
+
+A command a policy sends can be rejected like any other. This policy saves the change from each
+withdrawal in a savings account:
+
+```rust snippet="website/snippets/tests/guides.rs#round-ups"
+```
+
+When the savings account does not exist, its `Deposit` is rejected, and the story must say so:
+
+```rust snippet="website/snippets/tests/guides.rs#rejected-by"
+```
+
+A rejection is an answer, not a failure: it is not retried and not dead-lettered.
+
+## Time
+
+Stories run on a virtual clock that starts at `crucible_memory::EPOCH`, 2026-01-01 00:00 UTC.
+`at(ms)` sets it, and `memory().advance(ms)` moves it on:
+
+```rust snippet="website/snippets/tests/guides.rs#clock"
+```
+
+Settling jumps the clock forward to retries that are backing off. It does not jump to housekeeping,
+such as pruning receipts after their retention. Advance the clock and settle to run it. Here the
+receipt of `dep-1` is gone after 31 days, so the same command is decided again.
+
+## Faults
+
+`with_faults` makes deliveries fail, or lose their acknowledgement, at random, from a seed. A story
+under faults asserts the same outcome as without them. See [Chaos runs](/guides/chaos-runs/).
+
+`with_limits` sets the runtime's limits, such as `max_attempts` or a small storage budget, for one
+story.
+
+## The platform underneath
+
+A story runs on a `Memory`, the in-memory platform. Use it directly to test below the level of a
+story:
+
+```rust snippet="website/snippets/tests/guides.rs#memory"
+```
+
+`send` delivers one command and returns its outcome. Nothing else runs until you `settle` (or run
+one object's `alarm`), so a test can look at the outbox in between. `journal` lists everything
+observable in order: commits, rejections, dead letters and queue messages, each with what caused
+it.
+
+Other methods read what a deployment would hide: `events` and `history` (every event, archived ones
+included), `storage` (bytes an object uses), `segments` (its archived segments), `queue` (every
+message a queue received, duplicates included) and `query` (SQL against a D1 stand-in).
+`Story::on(memory)` starts a story on a `Memory` you prepared.

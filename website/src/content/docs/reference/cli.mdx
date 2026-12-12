@@ -1,0 +1,53 @@
+---
+title: Command line
+description: The commands every crucible infra program understands.
+sidebar:
+  order: 3
+---
+
+An infra program hands its `main` to `crucible_iac_cloudflare::run` (or `crucible_iac::run`), and gets
+this command line. The usage text below is generated from the code.
+
+## Deploying
+
+{/* generated:begin cli */}
+
+```text
+usage: <program> <command> [--stage STAGE] [--yes]
+
+commands:
+  plan           show what a deploy would change
+  deploy         apply the program's resources (asks first unless --yes)
+  destroy        delete everything this stage deployed (asks first unless --yes)
+  outputs        print the stack's outputs from the current state
+  unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
+  unlock         remove the stage's lock after a run that died
+
+The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+```
+
+{/* generated:end cli */}
+
+`plan`, `deploy`, `destroy` and `outputs` run the stack program, so a `DomainWorker` builds its
+Worker for each of them; `unprotect` and `unlock` work on state alone. `deploy` and `destroy` show
+the plan and ask before applying it, unless `--yes` is given; `unprotect` asks too. State lives in `.crucible/state/{stack}/{stage}/`; see
+[State](/infrastructure/state/).
+
+The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad usage.
+
+## Running locally
+
+`crucible_iac_cloudflare::run` adds `dev`:
+
+{/* generated:begin dev */}
+
+```text
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
+
+Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
+buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.
+```
+
+{/* generated:end dev */}
+
+`dev` needs no Cloudflare credentials. See [Local `dev`](/infrastructure/local-dev/).

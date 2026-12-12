@@ -45,28 +45,39 @@ fn bank(stack: &mut Stack) {
             return;
         }
     };
+    // ANCHOR: ledger-and-alerts
     let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
     let alerts = stack.add("alerts", Queue::default());
+    // ANCHOR_END: ledger-and-alerts
+    // ANCHOR: archive-bucket
     // Production history is never deleted with its bucket; other stages' may be, once unprotected.
     let disposable = stack.stage().stage() != "prod";
     let archive = stack.add("archive", R2Bucket::default().force_destroy(disposable));
     stack.protect(&archive);
+    // ANCHOR_END: archive-bucket
+    // ANCHOR: build-features
+    // ANCHOR: worker
     let features = std::env::var("BANK_FEATURES").unwrap_or_default();
     let features = features.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
     let mut worker = DomainWorker::build(model.manifest(), WORKER_CRATE)
         .build_options(BuildOptions { features, ..BuildOptions::default() })
+        // ANCHOR_END: build-features
         .d1(LEDGER, &ledger)
         .queue(ALERTS, &alerts)
         .r2(ARCHIVE, &archive)
         // The admin routes (event streams, dead letters) are behind the access key too.
         .var("CRUCIBLE_ADMIN", "1")
         .workers_dev(true);
+    // ANCHOR_END: worker
+    // ANCHOR: access-key
     match Secret::env("BANK_ACCESS_KEY") {
         Ok(key) => worker = worker.secret("BANK_ACCESS_KEY", key),
         // Locally the bank may stay open.
         Err(_) if stack.is_dev() => {}
         Err(e) => stack.error(e.to_string()),
     }
+    // ANCHOR_END: access-key
+    // ANCHOR: archive-knobs
     for (knob, var) in [
         ("BANK_ARCHIVE_KEEP", "CRUCIBLE_ARCHIVE_KEEP"),
         ("BANK_SEGMENT_ROWS", "CRUCIBLE_SEGMENT_ROWS"),
@@ -75,6 +86,8 @@ fn bank(stack: &mut Stack) {
             worker = worker.var(var, value);
         }
     }
+    // ANCHOR_END: archive-knobs
+    // ANCHOR: dev-vars
     if stack.is_dev() {
         // Retry fast, so tests under injected faults converge in seconds.
         for (name, value) in [
@@ -86,6 +99,8 @@ fn bank(stack: &mut Stack) {
             worker = worker.var(name, value);
         }
     }
+    // ANCHOR_END: dev-vars
+    // ANCHOR: consumer
     let api = worker.add(stack, "api");
     // Alerts are few: deliver each within a second rather than waiting to fill a batch.
     let settings = ConsumerSettings {
@@ -95,9 +110,12 @@ fn bank(stack: &mut Stack) {
     };
     stack.add("alert-consumer", QueueConsumer::new(&alerts, &api).settings(settings));
     stack.output("url", api.output::<String>("url"));
+    // ANCHOR_END: consumer
 }
 
+// ANCHOR: main
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     crucible_iac_cloudflare::run("bank", bank).await
 }
+// ANCHOR_END: main

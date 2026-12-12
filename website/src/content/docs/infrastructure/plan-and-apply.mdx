@@ -1,0 +1,176 @@
+---
+title: Plan and apply
+description: What a plan shows, the order a deploy applies it in, and why a deploy never does more than its plan.
+sidebar:
+  order: 2
+---
+
+`plan` shows what a deploy would change and changes nothing. `deploy` shows the same plan, asks,
+then applies it. Both compare the program's declared resources with the stage's
+[state](/infrastructure/state/).
+
+The examples on this page use a small storage provider, so every kind of change can be shown
+without an account. The engine and the command line are the ones a Cloudflare deploy uses.
+
+## Reading a plan
+
+A stage was deployed with this program:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#v1"
+```
+
+The program then changes:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#v2"
+```
+
+`plan` shows one line per change, then a count:
+
+```text
+Plan for shop/dev:
+  ± replace                    photos   Example.Bucket
+  ~ update                     site     Example.Site  (known after apply: photos.id)
+  ± replace (delete first)     archive  Example.Bucket
+  + create                     cache    Example.Bucket
+  - delete                     logs     Example.Bucket
+1 to create, 1 to update, 2 to replace, 1 to delete, 1 unchanged.
+```
+
+| line | meaning |
+|---|---|
+| `+ create` | declared, not in state: it is created |
+| `~ update` | changed props that the provider can apply in place |
+| `± replace` | the change cannot be made in place: a new copy is created, then the old one deleted |
+| `± replace (delete first)` | as above, but the old copy is deleted before the new one is created |
+| `- delete` | in state, no longer declared |
+| `- delete 1 old copy` | an old copy left by a replace is still to be deleted |
+
+Unchanged resources are only counted. When nothing changed, the plan says so and `deploy` does not
+ask:
+
+```text
+Plan for shop/dev:
+  No changes (5 unchanged).
+```
+
+Which changes need a replace is up to each resource's provider. For the Cloudflare resources it is
+stated on their pages under [Providers](/reference/providers/worker-script/).
+
+## Replacing
+
+A replace keeps the resource's id and gets a new [instance id](/infrastructure/stacks-and-resources/#physical-names),
+so the new copy has a new physical name. `photos` is created again in its new region, `site` is
+updated to point at the new bucket, and the old bucket is deleted last, once nothing refers to it.
+
+A resource with a fixed name cannot have two copies at once. `archive` is named `shop-archive`, so
+its old copy is deleted before the new one is created. Anything stored in it goes with it; that is
+what [protecting a resource](/infrastructure/protecting-resources/) prevents.
+
+## Values known after apply
+
+`site` refers to `photos.id`. A new bucket's id does not exist until the bucket is made, so the plan
+marks it `(known after apply: photos.id)`.
+
+A reference is resolved when the plan is made if the resource it points to is unchanged, or is
+only updated and the attribute is one its provider declares stable (`STABLE_ATTRS`, such as a D1
+database's `id`). Otherwise the engine resolves it during the apply, just before it calls the
+provider. A resource being created shows no such note: everything about it is new anyway.
+
+## Apply order
+
+`deploy --yes` applies the plan and reports each step:
+
+```text
+  ± replace                    photos   done
+  ~ update                     site     done
+  ± replace (delete first)     archive  done
+  + create                     cache    done
+  - delete                     logs     done
+  - delete 1 old copy          photos   done
+6 done, 0 failed, 0 blocked, 0 deferred.
+```
+
+The apply runs in two phases.
+
+Creates, updates and replaces come first. Each starts once everything it refers to is done, and up
+to 8 run at a time. In the example, `photos`, `archive` and `cache` start together, and `site` waits
+for the new `photos`. A delete-first replace deletes its old copy inside this phase, just before it
+creates the new one.
+
+Deletes come second: resources no longer declared, and old copies left by replaces. Each waits for
+whatever referred to it, so a bucket is never deleted while a site still points at it. This phase
+only runs if the first one fully succeeded.
+
+When a deploy deletes resources, its question says how many: `Deploy shop/dev? This deletes 1
+resource(s). [y/N]`. Old copies are not counted.
+
+## The plan is a ceiling
+
+A deploy never does more than the plan it showed. Before each step, the engine diffs again with
+every reference resolved. If the step now needs something more destructive than planned, such as a
+replace where the plan showed an update, it is not done.
+
+That happens when a provider cannot judge a change before a reference is known. Here a trigger is
+attached to `photos`, and `photos` moves to another region:
+
+```text
+Plan for shop/dev:
+  ± replace                    photos     Example.Bucket
+  ~ update                     on-upload  Example.Trigger  (known after apply: photos.id)
+0 to create, 1 to update, 1 to replace, 0 to delete, 0 unchanged.
+  ± replace                    photos     done
+  ~ update                     on-upload  NOT DONE: it would replace, which the plan did not show; plan again to review it
+  - delete 1 old copy          photos     deferred (an earlier step failed)
+1 done, 0 failed, 0 blocked, 1 deferred, 1 need a new plan.
+```
+
+The deploy exits with 1. The next plan knows the new bucket's id, and shows the replace for you to
+approve:
+
+```text
+Plan for shop/dev:
+  ± replace                    on-upload  Example.Trigger
+  - delete 1 old copy          photos     Example.Bucket
+0 to create, 0 to update, 1 to replace, 0 to delete, 1 with old copies to delete, 1 unchanged.
+```
+
+The order of severity is: no change; create or update; create-first replace; delete-first replace;
+delete.
+
+## When a step fails
+
+A failed step blocks everything that refers to it, and defers every delete:
+
+```text
+  ± replace                    photos   FAILED: the cloud is unavailable
+  ~ update                     site     blocked by photos
+  ± replace (delete first)     archive  done
+  + create                     cache    done
+  - delete                     logs     deferred (an earlier step failed)
+  - delete 1 old copy          photos   deferred (an earlier step failed)
+2 done, 1 failed, 1 blocked, 2 deferred.
+```
+
+Steps that do not depend on the failure still run. Nothing is rolled back: state records what was
+done, and the deploy exits with 1.
+
+Running `deploy` again plans from that state. What was done counts as unchanged, the step that
+failed is shown as resuming, and the rest is still to do:
+
+```text
+Plan for shop/dev:
+  ± replace                    photos   Example.Bucket  (resuming: left Replacing)
+  ~ update                     site     Example.Site  (known after apply: photos.id)
+  - delete                     logs     Example.Bucket
+  - delete 1 old copy          photos   Example.Bucket
+0 to create, 1 to update, 1 to replace, 1 to delete, 1 with old copies to delete, 3 unchanged.
+```
+
+How a resumed step finds what an interrupted one made is described in
+[State](/infrastructure/state/#resuming).
+
+## Destroy
+
+`destroy` plans the deletion of everything in the stage's state. Its plan is headed
+`Destroy for shop/dev:`, and each resource is deleted after whatever referred to it. It asks first, like `deploy`, unless `--yes` is given. A [protected](/infrastructure/protecting-resources/)
+resource makes the whole destroy refuse before anything is deleted.

@@ -1,0 +1,172 @@
+---
+title: Run it locally
+description: Read the bank's Worker and its stack, run the bank under wrangler dev with bank-infra dev, send it commands with curl, and run its end-to-end tests.
+sidebar:
+  order: 5
+---
+
+The bank runs on Cloudflare as two more crates. `bank-worker` is the Worker: it hosts the model's
+objects and serves them over HTTP. `bank-infra` is its deployment: a program that declares the
+stack. This page reads both, then runs the bank under `wrangler dev`, with no Cloudflare account.
+You need the [toolchain](/start/install/), including worker-build and Node.
+
+## Export the model
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#export-model"
+```
+
+`export_model!` exports one Durable Object class that hosts every object of the model: each
+account, each summary key, each policy key. The class must be the model's class name, `BankDomain`.
+`bank_domain::definition` builds the model; the Worker builds it once per isolate.
+
+## Serve the routes
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#router"
+```
+
+`Client` reaches the model's objects through the Durable Object binding. `Router` serves them over
+HTTP: `POST /cmd/{aggregate}/{id}/{command}` sends a command and `GET /view/{view}/{key}` reads a
+view. `.admin(…)` adds the `/_crucible/*` routes, which expose every object's state; the bank turns
+them on when its `CRUCIBLE_ADMIN` var is `1`. Before the router, the bank's `fetch` answers
+`GET /accounts` and `GET /alerts` from the ledger. Every route is on the
+[HTTP API](/reference/http-api/) page.
+
+## The program
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#main"
+```
+
+`bank-infra` hands the function that declares its stack, `bank`, to `crucible_iac_cloudflare::run`.
+That gives it a [command line](/reference/cli/): `plan`, `deploy`, `destroy`, `outputs`,
+`unprotect`, `unlock`, and `dev`, which this page uses.
+
+## The database and the queue
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#ledger-and-alerts"
+```
+
+`stack.add` declares a resource under an id. The ledger is a `D1Database` that applies the bank's
+migrations; `alerts` is a `Queue`. Each call returns a handle that other resources can reference,
+and those references order the deployment.
+
+## The Worker
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#worker"
+```
+
+`DomainWorker` declares the Worker from the model's manifest, so its Durable Object class and
+binding cannot drift from the model. It builds `bank-worker` with worker-build. Its bindings take
+the domain's typed names: `.d1(LEDGER, &ledger)` accepts only a database, `.queue(ALERTS, &alerts)`
+only a queue. `workers_dev(true)` serves the deployed Worker at a workers.dev URL.
+`BANK_FEATURES` and the archive come in [Revisions](/tutorial/revisions/) and
+[Long history](/tutorial/history/).
+
+## The consumer and the url
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#consumer"
+```
+
+`worker.add` adds the Worker to the stack as `api`. A `QueueConsumer` makes it the consumer of
+`alerts`, in batches of up to 10, each waiting at most a second. `stack.output` publishes the
+Worker's url, which is known once it is deployed.
+
+## Fast retries in dev
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#dev-vars"
+```
+
+`stack.is_dev()` is true when the stack runs under `dev`. The bank then sets vars for short call
+timeouts and fast retries, so that tests under injected faults converge in seconds. Every
+`CRUCIBLE_*` var is on the [Configuration](/reference/configuration/) page.
+
+## Run it
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+```
+
+`dev` runs the stack program and renders `.crucible/dev/<stage>/wrangler.jsonc` from what it
+declares: the Durable Object class, the ledger and its migrations, the queue and its consumer, the
+archive bucket and the vars. It applies the migrations to the local database, then runs
+`wrangler dev` on port 8788. The stage is `--stage`, else `$CRUCIBLE_STAGE`, else `$USER`. `dev`
+needs no Cloudflare credentials and touches nothing in your account. Without `BANK_ACCESS_KEY`
+set, the local bank asks for no key.
+
+## Open an account
+
+```bash
+curl -s -X POST http://127.0.0.1:8788/cmd/Account/a-1/Open \
+  -H 'idempotency-key: open-a-1' -d '{"owner":"ann"}'
+```
+
+```json
+{
+  "outcome": "accepted",
+  "receipt": {
+    "stream": { "aggregate": "Account", "id": "a-1" },
+    "command_id": "open-a-1",
+    "version": 1,
+    "events": 1,
+    "reply": null,
+    "at": …,
+    "duplicate": false,
+    "token": "ct2.…",
+    "hlc": …
+  }
+}
+```
+
+The `Idempotency-Key` header is the command id: sending it again returns this receipt. The account's
+stream is at version 1, after one event. `Open` replies with nothing. The status is 200; a rejection
+answers 422 with the rejection, and a command id reused for a different command answers 409.
+
+## Read after the receipt
+
+```bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:8788/cmd/Account/a-1/Deposit \
+  -H 'idempotency-key: deposit-1' -d '{"amount":250}' | jq -r .receipt.token)
+curl -s "http://127.0.0.1:8788/view/AccountSummary/a-1?after=$TOKEN"
+```
+
+```json
+{"version":3,"state":{"balance":260,"owner":"ann","transactions":2}}
+```
+
+The first command deposits 250 and keeps the receipt's `token` (with `jq`). The token names the
+view keys the deposit reached. A read `after` it waits until the
+summary has applied the deposit, then answers 200. The balance here includes the welcome bonus,
+whose delivery the token does not wait for. If the wait (5 seconds by default) runs out, the read
+answers 202 with the state so far.
+
+## Run the end-to-end tests
+
+```bash
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+```
+
+`bank-e2e`'s tests are ignored by default, because they need a running bank. They open fresh
+accounts, so runs never collide, and wait for views to converge rather than assume timing. They
+cover the bonus paid once, rejections, resends and reused ids, bad requests, the ledger and its
+alerts, a read after a token, and a long history.
+
+:::tip[A chaos run]
+Arguments after `--` go to `wrangler dev`. These make 30% of deliveries fail and lose 30% of
+acknowledgements; every end-to-end test must still pass:
+
+```bash
+cargo run -p bank-infra -- dev --port 8788 -- --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3
+```
+
+See [Chaos runs](/guides/chaos-runs/).
+:::
+
+## What you have now
+
+- `bank-worker`: the model's Durable Object class, its HTTP routes and its queue consumer.
+- `bank-infra`: a stack with the ledger, the queue, the Worker and its consumer.
+- The bank running under `wrangler dev`, answering commands and token reads.
+- The end-to-end tests passing against it.
+
+The infrastructure in depth: [Stacks and resources](/infrastructure/stacks-and-resources/) and
+[Local dev](/infrastructure/local-dev/); reads after a token in
+[Consistency tokens](/concepts/consistency-tokens/). Next, [deploy the bank](/tutorial/deploy/).

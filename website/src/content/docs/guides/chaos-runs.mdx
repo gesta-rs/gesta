@@ -1,0 +1,121 @@
+---
+title: Chaos runs
+description: Inject failed deliveries, lost acknowledgements and crashes, in memory and under wrangler dev, and check that every guarantee still holds.
+sidebar:
+  order: 3
+---
+
+Messages between objects travel through outboxes, and every delivery can go wrong in two ways. It
+can fail before the receiver sees it. Or the receiver can apply it and the answer can be lost, so
+the sender delivers it again. Crucible is built so that neither changes the outcome. A chaos run
+injects both, on purpose, and checks that.
+
+## Seeded faults in memory
+
+```rust snippet="website/snippets/tests/guides.rs#faults"
+```
+
+`with_faults` takes a `Faults`:
+
+| field | probability that |
+|---|---|
+| `fail_delivery` | a delivery fails before the receiver sees it |
+| `lose_ack` | the receiver applies a delivery and the sender never hears back, so it delivers again |
+| `seed` | (the seed of the random choices) |
+
+The faults are drawn from the seed, so a seed always produces the same run. A failing seed can be
+rerun, and debugged, as often as needed. Loop over several seeds: each takes a different path.
+
+A failed delivery uses one of the message's attempts, and a story fails on a dead letter. Raise
+`max_attempts` with `with_limits` so that bad luck does not exhaust them; the bank's stories use 100
+at these rates. `Memory::set_faults` does the same for a test without a story.
+
+## What must still hold
+
+The story above asserts exactly what it would without faults. Under any seed:
+
+- each command's events are committed once;
+- a policy's command takes effect once, however often it is delivered: the receiver keeps its
+  receipt and answers a redelivery with it;
+- views and projections apply each event once, in each stream's order. The bank's projection adds
+  to a balance (`balance = balance + ?`), so an event applied twice would show;
+- nothing is dead-lettered, and every outbox drains.
+
+Queues are the exception. A queue delivers at least once: when the acknowledgement of a send is
+lost, the outbox sends the message again.
+
+```rust snippet="website/snippets/tests/guides.rs#queue-duplicates"
+```
+
+Every copy carries the same message id, and `then_enqueued` counts each id once. A consumer must
+deduplicate by that id. The bank's consumer records alerts with `INSERT … ON CONFLICT (id) DO
+NOTHING`.
+
+The [conformance suite](/guides/conformance/) runs its scenarios under faults too, at 35% failed
+deliveries and 35% lost acknowledgements over four seeds.
+
+## Crashing at every step
+
+Archiving and refolding are multi-step operations that call R2 between transactions. A run must
+reach the same result wherever the process dies. `Memory::crash_at(step, crash)` kills the object
+at one background step: every archive or refold transaction, and every archive read or write, is a
+step. The object restarts with its storage intact, and its alarm runs again.
+
+```rust snippet="website/snippets/tests/guides.rs#crash-everywhere"
+```
+
+`Crash::Before` means the step never happens. `Crash::After` means it takes effect and nobody learns
+of it, as when a write succeeds and its answer is lost. Run once without a crash to count the steps
+with `Memory::steps`, then crash at each one, both ways, and compare with the uncrashed result.
+
+`Memory::set_archive_faults` takes a seeded `ArchiveFaults`: writes that fail (`fail_put`) or
+store the segment and lose the answer (`lose_put`), and reads that fail (`fail_get`) or return
+altered bytes (`corrupt_get`). A segment that cannot be read, or does not match its checksum, is an
+error, never a gap in history.
+
+## Under `wrangler dev`
+
+The Worker runtime has the same two faults, set by vars:
+
+| var | probability that |
+|---|---|
+| `CRUCIBLE_FAULT_DELIVER` | a delivery fails before it is sent |
+| `CRUCIBLE_FAULT_ACK` | a delivery's acknowledgement is lost after the target applied it |
+
+Both default to 0. They apply to every lane: deliveries to objects, to queues and to D1. Unlike
+memory, they are not seeded: each run differs. They are for chaos testing only.
+
+To run the conformance suite under faults, start its Worker with them in one terminal:
+
+```bash
+(cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787 \
+  --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3)
+```
+
+and run the suite from another:
+
+```bash
+cargo test -p crucible-conformance --test http -- --ignored
+```
+
+For the bank, start it under `dev`, where wrangler's arguments go after `--`:
+
+```bash
+cargo run -p bank-infra -- dev --port 8788 -- \
+  --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3
+```
+
+and run its end-to-end tests against it:
+
+```bash
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+```
+
+Every check must pass, as it does without faults. Faults make deliveries retry, so both Workers run
+with fast retries locally: 50 attempts, with backoff from 20 ms to 500 ms. With the defaults, a
+retry can wait up to 5 minutes.
+
+:::tip
+For long runs, set `X_LOCAL_OBSERVABILITY=false`. Wrangler's local trace store otherwise grows by
+hundreds of MB and slows the run several times over.
+:::

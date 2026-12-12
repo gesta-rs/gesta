@@ -166,7 +166,7 @@ pub trait Resource: Serialize + DeserializeOwned + Clone + Send + Sync + 'static
     async fn read(&self, cx: &ApplyCx, props: &R, attrs: &R::Attrs) -> Result<Option<R::Attrs>>; // drift (later)
 }
 ```
-- `Input<T> = Value(T) | Ref(Expr)`; refs serialise as `{"$crucible":{"ref":{fqn,path}}}` sentinels; a JSON walk
+- `Input<T> = Value(T) | Ref(Expr)`; refs serialise as `{"$crucible:ref":{fqn,path}}` sentinels; a JSON walk
   yields DAG edges; `Handle<R>` exposes typed outputs (e.g. `db.id() -> Output<String>`).
 - Plan: run stack closure → lock + load state → diff (values from a changing upstream reach the diff as unknown
   refs; the apply re-diffs and may do less than planned, never more) → orphan rows become Deletes. Provider registry keyed by `TYPE`, so `destroy` works from state alone.

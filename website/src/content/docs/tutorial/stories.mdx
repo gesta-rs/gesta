@@ -1,0 +1,82 @@
+---
+title: Stories
+description: Specify the Account aggregate with given / when / then stories that run in memory against the real object protocol.
+sidebar:
+  order: 2
+---
+
+A story specifies what a model does: given some history, when a command arrives, then these
+outcomes, and no others. Stories run in memory, on the same object protocol and the same SQL that
+Durable Objects run in production, over rusqlite. The bank's stories are in
+`bank-domain/tests/stories.rs`.
+
+## Run them
+
+```bash
+cargo test -p bank-domain
+```
+
+Each story is a plain `#[test]`. They need no Worker and no network.
+
+## The bank, in memory
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#bank-story"
+```
+
+`Story::new` runs a model in memory: every object gets its own SQLite database, and alarms run on a
+virtual clock. `with_database` creates a stand-in for the bank's D1 ledger and applies its
+migrations. The bank's [projection](/tutorial/projections-and-queues/) writes there; without the
+tables, its deliveries would be dead-lettered and fail the story.
+
+## Given, when, then
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#chain-whens"
+```
+
+`given` appends events to `Account/a-1` as if they had happened (`opened("ann")` is the file's
+shorthand for an `Opened` event). `when` sends the command under test. `then_events` asserts
+exactly the events it committed to that stream, and `then_reply` its reply. A story can go on with
+another `when`; the step before it is checked first.
+
+## Rejections
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#rejected"
+```
+
+`then_rejected` asserts the exact rejection, fields included. `then_events` with an empty list
+asserts that nothing was committed: a rejection writes nothing.
+
+## Every outcome is asserted
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#unasserted-event"
+```
+
+A story fails if anything its `when` caused goes unasserted: an event committed (by the command or
+by a policy it set off), a rejection, a message enqueued, a message dead-lettered. The check runs
+when the story ends. Here the deposit's event is never asserted, so the story fails with:
+
+```text
+story: unasserted outcomes:
+  - Account/a-1 committed [{"amount":5,"type":"Deposited"}] (assert them with then_events)
+```
+
+## Resends return the receipt
+
+```rust snippet="examples/bank/bank-domain/tests/stories.rs#resend"
+```
+
+`given_command_as` and `when_as` send commands with explicit command ids. The same id with the same
+command returns the original receipt: `then_duplicate` asserts that, and `then_events` that nothing
+new was committed. `then_state` asserts the account's state. Over HTTP, the `Idempotency-Key`
+header carries the command id.
+
+## What you have now
+
+- Stories that run the bank in memory with `cargo test -p bank-domain`.
+- `given` for history, `when` for the command under test, `then_*` for its outcomes.
+- Rejections asserted exactly, with nothing written.
+- A story that fails when an outcome goes unasserted.
+- Resends that return the first receipt.
+
+More on writing stories: [Testing with stories](/guides/testing-with-stories/). Next, add a
+[view and a policy](/tutorial/views-and-policies/).

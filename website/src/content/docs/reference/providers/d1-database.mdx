@@ -1,0 +1,107 @@
+---
+title: D1Database
+description: A D1 database and the migrations that shape it.
+sidebar:
+  order: 2
+---
+
+`D1Database` creates a D1 database and applies its migrations, in order, each once. It registers
+as `Cloudflare.D1Database`. Projections write to D1; see [Projections](/concepts/projections/).
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#d1-database"
+```
+
+`D1Database::default()` derives the database's name from the stack, stage and id.
+`D1Database::named("ledger")` fixes it instead; D1 names are unique per account.
+
+`.migrations` takes the model's `&[Migration]`, here the bank's `MIGRATIONS`, which the
+`migrations!` macro reads from its `migrations/` directory at compile time. `.d1(LEDGER, &ledger)` binds the database to a
+Worker under the model's typed binding name, by its id.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `name` | `Option<String>` | derived from stack, stage and id | replace |
+| `location_hint` | `Option<String>` | none: Cloudflare places it | replace |
+| `migrations` | `Vec<MigrationFile>` | none | update |
+
+`location_hint` places the primary (`weur`, `enam`, …) and is sent as `primary_location_hint` at
+creation. A `MigrationFile` is a file name and its SQL.
+
+A replace creates the new database before deleting the old one, except when a fixed `name` stays
+the same and only the location changes. Two databases cannot share a name, so that replace
+deletes first.
+
+:::caution
+A replaced database starts empty, and the old one is deleted with its rows. Projection statements
+already applied to the old database are not sent again. Protect a database whose rows matter with
+[`Stack::protect`](/api/crucible_iac/struct.Stack.html#method.protect).
+:::
+
+## Migrations
+
+Migrations are applied in list order, each once, and recorded by name in the `d1_migrations`
+table: the table `wrangler d1 migrations apply` uses, so either tool can apply them. Each migration
+and its record are sent as one query.
+
+- Adding a migration to the end of the list is an update.
+- A migration whose SQL changed since the last apply is refused:
+  `migration {name} changed after it was applied; add a new migration instead`.
+- A migration removed from the list stays applied. Nothing is rolled back.
+- File names must use ASCII letters, digits, `_`, `-` and `.`, end in `.sql` and not start with
+  `.`.
+
+The `dev` command writes the same migrations to a directory and points wrangler at it, so local
+runs apply them too ([Local dev](/infrastructure/local-dev/)).
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | yes | the database's UUID, which Worker bindings name |
+| `name` | `String` | yes | the database's name |
+
+Both are stable, so a plan resolves a binding to an existing database before the apply.
+
+## Reconcile
+
+The provider looks for the database by the id recorded in state, then by name. It creates it only
+when neither finds one. If the create fails, it looks by name again: an earlier attempt whose
+answer was lost may have created it.
+
+Then it migrates. It creates `d1_migrations` if missing, reads the names recorded there, and runs
+each migration not yet recorded. If a migration's query fails, it reads the record again before
+reporting the error, in case the migration was applied and only the answer was lost.
+
+## Delete
+
+The database is deleted by the id recorded in state, or found by name. A database that is already
+gone is success. Its rows go with it.
+
+A delete runs after the deletes of everything that referenced the database: a Worker bound to it
+goes first.
+
+## Eventual consistency
+
+A Worker that binds a just-created database may not see it at once. That retry lives in
+[`WorkerScript`](/reference/providers/worker-script/#eventual-consistency): the upload retries up to
+10 times, 2 s apart.
+
+## Cloudflare API
+
+All paths are under `/accounts/{account_id}`.
+
+| call | when |
+|---|---|
+| `GET /d1/database/{id}` | find by recorded id |
+| `GET /d1/database?name={name}` | find by name |
+| `POST /d1/database` | create |
+| `POST /d1/database/{id}/query` | create `d1_migrations`, read it, apply each migration |
+| `DELETE /d1/database/{id}` | delete |
+
+Rustdoc: [`D1Database`](/api/crucible_iac_cloudflare/struct.D1Database.html),
+[`D1Databases`](/api/crucible_iac_cloudflare/struct.D1Databases.html),
+[`MigrationFile`](/api/crucible_iac_cloudflare/struct.MigrationFile.html).

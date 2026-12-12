@@ -1,0 +1,55 @@
+---
+title: HTTP API
+description: The routes, headers and status codes of crucible's ready-made HTTP front.
+sidebar:
+  order: 2
+---
+
+`crucible_cloudflare::Router` serves a model over HTTP from a Worker's `fetch` handler: commands go
+in, views come out. Ids and keys are URL path segments, so percent-encode them (they may contain `/`).
+The tables on this page are generated from the router's docs.
+
+## Routes
+
+{/* generated:begin routes */}
+
+| route | answers |
+|---|---|
+| `POST /cmd/{aggregate}/{id}/{command}` + `Idempotency-Key`, body = command JSON | `200` accepted, `422` rejected, `409` id reused; body = the outcome |
+| `GET /view/{view}/{key}` | `200` `{version, state}` |
+| `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out |
+
+{/* generated:end routes */}
+
+A command's body is the command as JSON; a command without fields may send an empty body. The answer
+is the outcome: a receipt when accepted, the rejection when rejected. Each receipt carries a
+[consistency token](/concepts/consistency-tokens/).
+
+## Headers
+
+{/* generated:begin headers */}
+
+| header | meaning |
+|---|---|
+| `idempotency-key` | Header carrying a command's idempotency key. Required: a resend must reuse it. |
+| `x-correlation-id` | Optional header tying a command to the work that caused it; defaults to the command id. |
+| `crucible-after` | Optional request header: a consistency token from an earlier receipt. The command's events are stamped after that receipt's (`crucible_core::hlc`), so causal order holds across aggregates. |
+
+{/* generated:end headers */}
+
+## Admin routes
+
+{/* generated:begin admin-routes */}
+
+| admin route | answers |
+|---|---|
+| `GET /_crucible/manifest` | `200` the model's manifest |
+| `GET /_crucible/read/{kind}/{name}/{key}` | `200` the object's version and state |
+| `GET /_crucible/dead/{kind}/{name}/{key}` | `200` the object's dead letters |
+| `GET /_crucible/pending/{kind}/{name}/{key}` | `200` `{pending}`: messages waiting in its outbox |
+| `GET /_crucible/storage/{kind}/{name}/{key}` | `200` `{bytes}`: the storage it uses |
+| `GET /_crucible/events/{aggregate}/{id}?after=&limit=` | `200` its history after `after` (default 0), at most `limit` events (default 1000), as stored: archived segments, then local rows |
+
+{/* generated:end admin-routes */}
+
+Errors, and how a client should treat each status, are on [Status codes and errors](/reference/status-codes/).

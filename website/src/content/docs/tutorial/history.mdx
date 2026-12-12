@@ -1,0 +1,145 @@
+---
+title: Long history
+description: Archive the bank's old history to an R2 bucket, protect the bucket, tune the archive knobs, and read a long history back in memory and over HTTP.
+sidebar:
+  order: 8
+---
+
+An account's events are kept forever, but an object's storage is not endless. With an archive, each
+object keeps a recent tail of its history and seals the rest into segments in an R2 bucket, which it
+reads back whenever it needs the whole history. This page follows the bank's archive from the model
+to a deployment.
+
+## Archive the model's history
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#archive-binding"
+```
+
+`ARCHIVE` is a `Binding<R2>`. The model opts in with `.archive(ARCHIVE)` in `definition` (see
+[Register them](/tutorial/views-and-policies/#register-them)). Accounts then seal their oldest events,
+and views their oldest inbox rows, into segments in that bucket. Without an archive, an object that
+fills its storage budget refuses writes with 507 until it has room.
+
+## The bucket
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#archive-bucket"
+```
+
+The stack declares the bucket as an `R2Bucket`, and the Worker binds it with `.r2(ARCHIVE, &archive)`
+(see [The Worker](/tutorial/run-locally/#the-worker)); under `dev` it is a local bucket. Deleting a
+bucket that holds objects is refused unless it has `force_destroy`, which empties it first: the bank
+sets it on every stage but `prod`. `stack.protect` goes further. No plan may delete or replace a
+protected resource, `destroy` included, until `unprotect` lifts it, as [Deploy](/tutorial/deploy/)
+showed.
+
+## The archive knobs
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#archive-knobs"
+```
+
+`BANK_ARCHIVE_KEEP` and `BANK_SEGMENT_ROWS` set two of the Worker's vars. `CRUCIBLE_ARCHIVE_KEEP` is
+how many rows of history an object keeps locally (1,000 by default), and `CRUCIBLE_SEGMENT_ROWS` the
+most rows in a segment (10,000). An object archives a segment once it holds a whole segment more than
+it keeps. Small values make a small account archive, to test long history quickly. From 70% of its
+storage budget, an object archives at once, kept rows included.
+
+## A long history in memory
+
+```rust snippet="website/snippets/tests/tutorial.rs#archive-in-memory"
+```
+
+`with_limits` sets the same knobs for a story: keep 5 rows, 10 rows a segment. The in-memory platform
+stands in for R2 with an in-memory archive. One `given` writes the account's 31 events.
+
+## Read it back
+
+```rust snippet="website/snippets/tests/tutorial.rs#archive-read-back"
+```
+
+Whenever it holds 15 rows or more locally (5 to keep and a whole segment of 10), the account seals
+its oldest 10. It sealed rows 1 to 10, then 11 to 20, and keeps 21 to 31 locally. Reading the stream returns all 31 events in order: the segments
+first, each checked against its checksum, then the local rows. The summary view's inbox was archived
+the same way.
+
+## Refold archived history
+
+```rust snippet="website/snippets/tests/tutorial.rs#refold-in-memory"
+```
+
+`upgrade` deploys the revised account from [Revisions](/tutorial/revisions/#the-state-changes-too)
+over the same storage, and with it `state_rev = 2`. The history is longer than a page and partly
+archived, so the first read is refused with `Refolding`: 0 of 31 events folded, retry in 5,000 ms. Over
+HTTP, that is the 503 with `Retry-After: 5`. `settle` runs the alarms, which refold a page at a time and
+fetch each segment from the archive. Then the account reads with its currency, upcast from history
+written before currencies existed.
+
+## A long history, end to end
+
+```rust snippet="examples/bank/bank-e2e/tests/bank.rs#history-pages"
+```
+
+The bank's long-history test opens an account and deposits into it `BANK_HISTORY_DEPOSITS` times (60
+by default). Then it pages through `GET /_crucible/events/Account/{id}?after=SEQ`. A page is local
+rows or one archived segment, so the test asks again after the last `seq` until a page comes back
+empty. Every event must come back once, in order.
+
+## Run it
+
+```bash
+BANK_ARCHIVE_KEEP=5 BANK_SEGMENT_ROWS=10 cargo run -p bank-infra -- dev --port 8788
+# in another terminal:
+cargo test -p bank-e2e -- --ignored --nocapture a_long_history_reads_back_whole_and_in_order
+```
+
+With these knobs, most of the account's 62 events (the opening, the bonus and 60 deposits) end up in
+segments in the local bucket. The test prints the account's id and how many events it read back. On a
+deployment, pass the same knobs to `deploy`, and set `BANK_URL` and `BANK_ACCESS_KEY` for the test.
+
+## Read history over HTTP
+
+```bash
+curl -s "http://127.0.0.1:8788/_crucible/events/Account/a-1?after=0&limit=1"
+```
+
+```json
+[
+  {
+    "seq": 1,
+    "kind": "Opened",
+    "rev": 1,
+    "payload": { "owner": "ann", "type": "Opened" },
+    "meta": { "command_id": "open-a-1", "correlation_id": "open-a-1", "at": …, "hlc": … }
+  }
+]
+```
+
+The admin `events` route returns an aggregate's events exactly as stored, with their kind, revision
+and metadata: archived segments first, then local rows. `after` is the last `seq` you have (0 by
+default), and `limit` caps the page (1,000 by default). The bank turns the admin routes on with its
+`CRUCIBLE_ADMIN` var; once deployed, they are behind the access key too.
+
+## Refold on a deployment
+
+```bash
+BANK_FEATURES=rev2 BANK_ARCHIVE_KEEP=5 BANK_SEGMENT_ROWS=10 cargo run -p bank-infra -- deploy --stage $USER
+BANK_HISTORY_ACCOUNT=<id> cargo test -p bank-e2e -- --ignored a_long_history_reads_back_whole_and_in_order
+```
+
+Deploy the `rev2` build from [Revisions](/tutorial/revisions/), then run the test again on the
+account the first run printed: with `BANK_HISTORY_ACCOUNT` set to an account that exists, it writes
+nothing new. It waits through the refold's 503s, checks the refolded balance, and reads the whole
+history back again. Under `dev`, restart it with `BANK_FEATURES=rev2` instead: its local state is kept
+between runs.
+
+## What you have now
+
+- A model that archives old history to an R2 bucket.
+- A protected bucket, force-destroyable outside `prod`.
+- Knobs that make a small account archive, for tests.
+- A long history read back whole, in memory, under `dev` and on a deployment.
+- A revision bump that refolds archived history in the background.
+
+The concepts in depth: [History and storage](/concepts/history-and-storage/),
+[Archive and refold](/how-it-works/archive-and-refold/) and
+[Storage at scale](/guides/storage-at-scale/). Every limit is on the [Limits](/reference/limits/)
+page.

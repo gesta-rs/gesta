@@ -1,0 +1,185 @@
+---
+title: Storage at scale
+description: Size the storage budget and commit cap, configure the archive, watch an object's storage, and run the scale tests.
+sidebar:
+  order: 6
+---
+
+A Durable Object may store at most 10 GB. Every crucible object stays under a **storage budget**
+below that, and a model with an archive moves old history to R2, so an aggregate or a hot view key
+can take millions of events and stay small.
+
+## The storage budget
+
+```rust snippet="website/snippets/tests/guides.rs#storage-full"
+```
+
+At or above its budget, an object refuses commands and deliveries with `StorageFull`: HTTP 507,
+with a `retry-after` of 30 seconds. Reads, outbox drains and archiving carry on, so an object with
+an archive makes room and starts accepting writes again. Senders retry a 507 after the delay without
+counting an attempt, so nothing is dead-lettered while an object is full.
+
+The budget is `CRUCIBLE_STORAGE_BUDGET`, 9,000,000,000 bytes by default.
+
+## The commit cap
+
+A commit admitted just below the budget still writes all of itself. The commit cap bounds how far
+past the budget that can go:
+
+```rust snippet="website/snippets/tests/guides.rs#commit-cap"
+```
+
+A command whose commit would add more than the cap is refused with `TooLarge`, HTTP 413, and
+nothing is written. The cap counts everything the commit stores: events, the receipt, outbox
+messages to each view and policy, and indexes. A 1 KB event costs about 5.6 KB of storage.
+
+The cap is `CRUCIBLE_MAX_COMMIT_BYTES`, 500,000,000 bytes by default. Keep the budget plus the cap
+under the platform's 10 GB, so the platform's own limit is never reached inside a commit. The
+defaults add up to 9.5 GB.
+
+A command that legitimately makes a huge commit is better split into several commands.
+
+## Archiving
+
+A model archives when it names an R2 binding:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#archive-binding"
+```
+
+The bank's model is built with `.archive(ARCHIVE)`, and its infra program binds the bucket to the
+Worker. Each object then keeps a recent tail of its log locally, and seals older rows into
+**segments** in the bucket: an aggregate's events, and a view's inbox.
+
+```rust snippet="website/snippets/tests/guides.rs#archive"
+```
+
+Here 5 rows are kept and segments hold 10, so 57 events leave five segments in the archive and
+seven rows locally. An object archives once it holds a whole segment more than it keeps.
+
+On a Worker the same settings are vars: `CRUCIBLE_ARCHIVE_KEEP` (1,000 rows by default),
+`CRUCIBLE_SEGMENT_ROWS` (10,000 rows a segment) and `CRUCIBLE_SEGMENT_BYTES` (16,000,000 bytes a
+segment). A segment's size is also the size of a page when a refold or a history read walks the
+log, and `CRUCIBLE_REFOLD_PAGES` (16) sets the pages a background refold folds per alarm. Every var
+is listed in [Configuration](/reference/configuration/).
+
+`archive_keep` is a preference. Above 70% of the budget, the soft mark, an object archives whatever
+it can, the kept tail included.
+
+Reading history reads the archived segments first, then the local rows: every event, once, in
+order. Each segment carries a checksum, and a segment that is missing or does not match it is an
+error, never a gap. The archive is what keeps history, so protect its bucket (see
+[Protecting resources](/infrastructure/protecting-resources/)).
+
+## Sizing
+
+The defaults suit most models. Change them when a measurement says so.
+
+- **Budget.** Lower it to keep objects small: pressure archives sooner. A model without an archive
+  has no way to make room, so its objects refuse writes for good once they reach the budget.
+- **Commit cap.** Lower it if commands should never write more than a known amount. It must stay
+  above your largest legitimate commit.
+- **Segments.** Larger segments mean fewer R2 objects and fewer, larger reads. A refold or history
+  page holds a whole segment in memory, so `segment_bytes` bounds that memory.
+- **Refold pages.** More pages per alarm refold faster and make each alarm longer.
+
+The bank lets a deployment archive sooner, to test long history on a real account:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#archive-knobs"
+```
+
+## Watching storage
+
+With the admin routes on (`Router::admin(true)`), a Worker answers:
+
+```http
+GET /_crucible/storage/{kind}/{name}/{key}
+
+{"bytes": 14680064}
+```
+
+`{kind}` is `agg`, `view` or `policy`. The bytes are the object's database size, the number the
+budget is compared with. From Rust, `Client::storage(&address)` returns the same. The admin routes
+expose every object's state: keep them behind an access key, as the bank does, or off.
+
+`GET /_crucible/events/{aggregate}/{id}?after=&limit=` pages through an aggregate's history,
+archived segments first. The bank's end-to-end test reads it all back:
+
+```rust snippet="examples/bank/bank-e2e/tests/bank.rs#history-pages"
+```
+
+In memory, `Memory::storage(&address)` and `Memory::segments(&address)` answer the same questions.
+
+## The scale tests
+
+In memory, `crucible-memory` pushes 10,000 events through one aggregate and one hot view key under a
+1 MB budget, then bumps both revisions and refolds them in bounded alarm steps. It runs with the
+workspace's tests, in about 2 seconds. A 200,000-event version under a 3 MB budget is opt-in:
+
+```bash
+cargo test --release -p crucible-memory -- --ignored
+```
+
+Over HTTP, `crates/crucible-conformance/tests/scale.rs` fills the conformance Worker. Build and
+start the Worker in one terminal:
+
+```bash
+cd crates/crucible-conformance/worker
+worker-build --release --panic-unwind
+X_LOCAL_OBSERVABILITY=false npx wrangler@4 dev --port 8787 \
+  --persist-to "$STATE" --var CRUCIBLE_STORAGE_BUDGET:200000000
+```
+
+and fill it from another:
+
+```bash
+SCALE_RUN=s1 cargo test --release -p crucible-conformance --test scale fill -- --ignored --nocapture
+```
+
+Then stop the Worker, rebuild it with the revisions bumped, and start it over the same state:
+
+```bash
+worker-build --release --panic-unwind . --features rev2
+X_LOCAL_OBSERVABILITY=false npx wrangler@4 dev --port 8787 \
+  --persist-to "$STATE" --var CRUCIBLE_STORAGE_BUDGET:200000000
+```
+
+`refold` times the refold, with the same run id:
+
+```bash
+SCALE_RUN=s1 cargo test --release -p crucible-conformance --test scale refold -- --ignored --nocapture
+```
+
+`$STATE` is a directory of your choice; `--persist-to` keeps the local state between the two runs.
+
+The run is sized by these variables, which the file's docs list:
+
+| knob | default | sets |
+|---|---|---|
+| `SCALE_RUN` | `scale` | the run's id prefix; reuse it for `refold` |
+| `SCALE_EVENTS` | 1,000,000 | events sent to one ledger |
+| `SCALE_BATCH` | 1,000 | events a command |
+| `SCALE_MEMO` | 1,000 | bytes of padding an event |
+| `SCALE_SENDERS` | 1 | commands in flight at once |
+| `SCALE_BUDGET` | 200,000,000 | the budget the test expects the Worker to run with |
+
+These are the measurements from the milestone that built archiving (see the [plan](/project/plan/)),
+under `wrangler dev`:
+
+| run | result |
+|---|---|
+| 1,000,000 events of 1 KB, 1,000 a command, 200 MB budget | sent in 409 s, every view caught up by 429 s, no 507; each object stayed at about 14 MB |
+| the same, redeployed with `rev2` | the ledger refolded 1,000,000 events in 9 s, the activity view in 20 s; reads answered 503 with progress meanwhile |
+| 100,000 events under an 8 MB budget | peaked at 5.6 MB |
+| 3 MB budget, 8 senders of 2,000-event commands | 28 commands got 507; the peak was 11.3 MB, from one 11.2 MB commit |
+| the same with a 1 MB commit cap | that command got 413, and nothing was written |
+
+The last two rows are why the commit cap exists.
+
+## Big local runs
+
+Set `X_LOCAL_OBSERVABILITY=false` for any long or large `wrangler dev` run. Wrangler's local trace
+store is on by default: in a small run it wrote 303 MB and made the run about 3 times slower.
+
+Use `--persist-to DIR` to keep a run's local state, or to keep it apart from other runs. Under
+`bank-infra dev`, local state is already kept in `.crucible/dev/STAGE/state` (see
+[Local dev](/infrastructure/local-dev/#local-state)).

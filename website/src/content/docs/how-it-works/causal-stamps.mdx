@@ -1,0 +1,103 @@
+---
+title: Causal stamps
+description: The hybrid logical clock that stamps every event so a cause is always stamped before its effect, how stamps travel, and what they do and do not promise.
+sidebar:
+  order: 6
+---
+
+Every event carries a causal stamp from a hybrid logical clock. A cause always has a smaller stamp
+than its effect, however far apart the clocks of the machines involved are. Stamps stay close to
+wall-clock time. Domain code sees an event's stamp as `Envelope::hlc`.
+
+## The encoding
+
+A stamp is a `u64`: milliseconds since the Unix epoch, shifted left by 10 bits, plus a counter in
+the low 10 bits.
+
+```text
+stamp = ms << 10 | counter
+```
+
+The counter allows 1,024 stamps per millisecond. When an object needs more, the counter carries into
+the millisecond part, and the stamp runs slightly ahead of the wall clock.
+
+Hybrid logical clocks usually take 16 bits for the counter. Crucible takes 10 because Durable Object
+SQLite hands integers to JavaScript as doubles, which are exact only below 2^53. With 10 bits, stamps
+stay below 2^53 until the year 2248; with 16, they would have passed it in 1974.
+
+## The next stamp
+
+```rust snippet="website/snippets/tests/how_it_works.rs#hlc-next"
+```
+
+Each object keeps its clock in `crucible_meta.hlc`: the largest stamp it has committed or applied. A
+commit takes its first stamp from `hlc::next(now, own, incoming)`:
+
+- `now`: the object's wall clock;
+- `own`: the object's clock;
+- `incoming`: the stamp the command carries, or 0.
+
+The result is the largest of `now << 10`, `own + 1` and `incoming + 1`. A commit's events take
+consecutive stamps from there, and the object's clock moves to the last of them.
+
+## How stamps travel
+
+A stamp moves with everything that crosses between objects:
+
+- **Deliveries.** A delivered event carries its stamp. The view key or policy key that applies it
+  raises its own clock to at least that stamp.
+- **Policy commands.** A policy's command carries the stamp of the event that triggered it. The
+  aggregate's `next` makes everything the command records later than that event.
+- **Receipts and tokens.** A receipt carries the aggregate's clock after the commit, and so does
+  its consistency token.
+- **Clients.** A client passes a token back to have its next command stamped after it: with the
+  router's `crucible-after: TOKEN` header, or by setting `SendMeta::hlc`. The router reads only the
+  token's stamp; a malformed token is refused with 400.
+
+```rust snippet="website/snippets/tests/how_it_works.rs#stamp-order"
+```
+
+Here `a-2`'s wall clock is 50 s behind `a-1`'s. Without the stamp, `a-2`'s event would carry an
+earlier time than `a-1`'s, though the client sent it later. With it, `a-2` stamps its event after
+`a-1`'s.
+
+Events stored before object schema 3, which added stamps, have a stamp of 0. It reads as their
+commit time: `hlc::from_millis(at)`.
+
+## The drift guard
+
+A stamp from a client is untrusted. One far in the future would drag the receiving object's clock
+forward, and with it every stamp that object and its effects make from then on.
+
+So a command whose stamp is more than `max_drift` (60 s) ahead of the object's wall clock is refused
+with `ClockDrift` (400), before anything is written. The limit is not configurable. Stamps that
+arrive from other objects, in deliveries and policy commands, are not checked: they were made by
+crucible.
+
+## What stamps promise
+
+- **A cause is stamped before its effect.** An event is stamped before the events that a policy's
+  reaction to it records, through any chain of policies. A client's command is stamped before its
+  next one when the client passes its token. This holds however the objects' clocks are skewed.
+- **Within a stream, stamps increase with `seq`**, among events stored since object schema 3.
+- **Stamps stay near real time.** A stamp is no further ahead of the wall clock than the fastest
+  clock along its causal chain, plus the counter's carry. A client's stamp can add at most the 60 s
+  the drift guard allows.
+
+The runtime suite's `effects_are_stamped_after_their_causes_across_skewed_clocks` checks the first
+and last through a chain of five aggregate instances, linked by a policy, with clocks skewed by up
+to 15 minutes in both directions, under failed deliveries and lost acknowledgements.
+
+## What stamps do not promise
+
+- **An order for unrelated events.** Two events with no causal path between them may be stamped in
+  either order, and may carry equal stamps.
+- **The order deliveries arrive in.** A view key applies each source's events in `seq` order, but
+  events from two sources arrive in whatever order their lanes deliver them. Stamps record causal
+  order; they do not hold back an effect until its cause has been applied. Holding deliveries until
+  their causes are covered, and merging backfilled histories in stamp order, are
+  [planned](/project/roadmap/).
+- **Order between a client's commands to different aggregates** when the client does not pass its
+  token.
+
+See [Ordering](/concepts/ordering/) for what this means when you design a view.

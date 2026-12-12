@@ -1,0 +1,105 @@
+---
+title: QueueConsumer
+description: A Worker that consumes a queue, with its batch, retry and dead-letter settings.
+sidebar:
+  order: 4
+---
+
+`QueueConsumer` makes a Worker script the consumer of a queue. It registers as
+`Cloudflare.QueueConsumer`. A queue takes one Worker consumer, and the script must have a `queue`
+handler; in a crucible Worker, that handler calls `crucible_cloudflare::consume`.
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#queue-consumer"
+```
+
+`QueueConsumer::new(&queue, &worker)` takes the queue's handle and the script's handle. It records
+references to the queue's `id` and the script's `name`, so the consumer is applied after both.
+
+`.dead_letter_queue(&failed)` sends a message that has failed `max_retries` times to another
+queue, by name. Without one, such a message is dropped.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `queue` | `Input<String>`: the queue's id | set by `new` | replace, new consumer first |
+| `script` | `Input<String>`: the script's name | set by `new` | replace, old consumer deleted first |
+| `settings.batch_size` | `Option<u32>` | Cloudflare's | update |
+| `settings.max_retries` | `Option<u32>` | Cloudflare's | update |
+| `settings.max_wait_time_ms` | `Option<u32>` | Cloudflare's | update |
+| `settings.max_concurrency` | `Option<u32>` | Cloudflare's | update |
+| `settings.retry_delay` | `Option<u32>`, seconds | Cloudflare's | update |
+| `dead_letter_queue` | `Option<Input<String>>`: a queue's name | none | update |
+
+`None` leaves a setting at Cloudflare's default.
+
+Cloudflare cannot move a consumer to another queue or script, so either change replaces it. A new
+queue can take a consumer while the old queue keeps its own, so the new consumer comes first. A
+new script on the same queue cannot: a queue takes one Worker consumer, so the old consumer is
+deleted first.
+
+When the queue or the script is itself created or replaced in the same run, the plan cannot know
+yet whether it changed. It shows a replace that deletes first, the most destructive case. The
+apply may then do less, never more.
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | yes | the consumer's id |
+| `queue_id` | `String` | yes | the queue it consumes |
+| `script` | `String` | yes | the script that consumes it |
+
+## Reconcile
+
+The provider uses the consumer recorded in state when its queue is the same. Otherwise it lists
+the queue's consumers and takes its Worker consumer, if any.
+
+A Worker consumer that belongs to another script is an error:
+`queue {id} already has a Worker consumer ({script}); a queue takes one`. A found consumer of the
+same script is updated in place with a `PUT`. A consumer that has disappeared since it was recorded
+is created again.
+
+The create is a `POST`. If it fails for a reason other than the retries below, the provider lists
+the queue's consumers again: an earlier attempt whose answer was lost may have created it.
+
+## Delete
+
+The consumer is deleted by the ids recorded in state, or found on its queue. A consumer that is
+already gone (`404` or code 11000) is success.
+
+After the `DELETE`, the provider polls the consumer until it is gone, up to 30 times, 1 s apart.
+The script's own delete would otherwise race it.
+
+## Eventual consistency
+
+- A just-uploaded script's `queue` handler, or a just-created queue, may not be visible to the
+  create yet. On code 11001 or 11000, the provider retries up to 15 times, 2 s apart.
+- A deleted consumer takes a moment to detach. The delete polls until it is gone, and a
+  [`WorkerScript`](/reference/providers/worker-script/#eventual-consistency) delete that still
+  meets it (code 10064) retries.
+
+## Under `dev`
+
+The `dev` command writes each consumer into the consuming Worker's wrangler config. The settings
+map to wrangler's names: `max_batch_size`, `max_batch_timeout` (in seconds, rounded up from
+`max_wait_time_ms`), `max_retries`, `max_concurrency`, `retry_delay` and `dead_letter_queue`. See
+[Local dev](/infrastructure/local-dev/).
+
+## Cloudflare API
+
+All paths are under `/accounts/{account_id}`.
+
+| call | when |
+|---|---|
+| `GET /queues/{queue_id}/consumers` | find the queue's Worker consumer |
+| `PUT /queues/{queue_id}/consumers/{id}` | update |
+| `POST /queues/{queue_id}/consumers` | create |
+| `DELETE /queues/{queue_id}/consumers/{id}` | delete |
+| `GET /queues/{queue_id}/consumers/{id}` | wait until deleted |
+
+Rustdoc: [`QueueConsumer`](/api/crucible_iac_cloudflare/struct.QueueConsumer.html),
+[`ConsumerSettings`](/api/crucible_iac_cloudflare/struct.ConsumerSettings.html),
+[`QueueConsumers`](/api/crucible_iac_cloudflare/struct.QueueConsumers.html).

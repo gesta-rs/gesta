@@ -1,0 +1,127 @@
+---
+title: Conformance
+description: The scenarios every platform must pass, how they run in memory and over HTTP, and how to add one.
+sidebar:
+  order: 2
+---
+
+Crucible runs the same object protocol on two platforms: Durable Objects in production, and
+`crucible-memory` in tests. The **conformance suite**, `crucible-conformance`, is how they are kept
+the same. It is a list of scenarios, each a check of behaviour a client can see, run against both.
+
+Behaviour that could differ by platform belongs in this suite: if a story passes in memory, the
+suite is what says the Worker does the same.
+
+## The scenarios
+
+The scenarios run over a small fixture model, `crucible_conformance::fixture`: ledgers that credit
+and debit, two views, and a policy that mirrors credits into a second ledger. It archives old
+history to an R2 binding, `ARCHIVE`.
+
+| scenario | checks |
+|---|---|
+| `accepted_commands_reply_and_commit` | an accepted command's receipt, reply and new state |
+| `rejections_commit_nothing` | a rejection is returned and nothing is committed |
+| `resends_return_the_original_receipt` | a resend gets the first receipt, flagged `duplicate`, and commits nothing |
+| `reused_command_ids_are_refused` | the same id with a different command is refused |
+| `untouched_objects_read_as_initial` | an aggregate or view never written reads as its initial state, version 0 |
+| `views_converge_across_streams` | a view fed by several streams applies each event once |
+| `deliveries_keep_per_source_order` | a view sees each stream's events in order |
+| `policy_effects_apply_once` | a policy's command takes effect once, and a resend does not trigger it again |
+| `reads_after_a_token_see_the_write` | a read after a receipt's token waits until the view has applied it |
+| `nothing_was_dead_lettered` | runs last: no message from any scenario was dead-lettered |
+
+Every id a run uses starts with the driver's run id, so runs against a deployment that keeps its
+state never collide.
+
+## The driver
+
+A platform joins the suite by implementing `Driver`:
+
+| method | does |
+|---|---|
+| `send(target, request)` | sends a command through the platform's front door |
+| `read(target)` | reads an object's version and state |
+| `read_after(target, token)` | reads a view key after a consistency token, without settling first |
+| `settle()` | lets deliveries make progress: in memory, run until idle; over HTTP, wait |
+| `dead_letters()` | every message the platform gave up on, described for humans |
+| `patience()` | how many settle-and-check rounds an eventual check gets; default 1 |
+| `run_id()` | the prefix for every id this run touches |
+
+`run_all(&driver)` runs the scenarios in order and returns a `Report`, which prints one line per
+scenario (`ok` or `FAIL` with the reason). The driver's futures need not be `Send`.
+
+## In memory
+
+The suite's own test drives `crucible-memory`:
+
+```rust snippet="crates/crucible-conformance/tests/memory.rs"
+```
+
+It runs twice: calm, and under four seeds of injected faults, where 35% of deliveries fail and 35%
+of acknowledgements are lost. After each run every outbox must have drained.
+
+```bash
+cargo test -p crucible-conformance --test memory
+```
+
+## Over HTTP
+
+The conformance Worker in `crates/crucible-conformance/worker` exports the fixture model behind
+the standard router, with the admin routes on. It is for local runs only: never deploy it where
+others can reach it.
+
+Start it under `wrangler dev`:
+
+```bash
+(cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787)
+```
+
+Its `wrangler.toml` builds it with `worker-build --release --panic-unwind` and sets short timeouts
+and fast retries: a 5,000 ms call timeout, 50 attempts, and backoff from 20 ms to 500 ms. The first
+start builds the Worker, which takes a minute.
+
+Then run the HTTP suite against it:
+
+```bash
+cargo test -p crucible-conformance --test http -- --ignored
+```
+
+| variable | default | sets |
+|---|---|---|
+| `CRUCIBLE_URL` | `http://127.0.0.1:8787` | where the Worker is |
+| `CRUCIBLE_PATIENCE` | `100` | rounds of 100 ms an eventual check gets |
+
+The HTTP driver sends commands to `POST /cmd/...`, reads objects through the admin route
+`GET /_crucible/read/...`, and reads after a token through `GET /view/{view}/{key}?after=`. It finds
+dead letters through `GET /_crucible/dead/...`, asking each object that sent messages in the run. After the scenarios, it waits for every outbox the run touched to drain.
+
+The same file has two more checks of the Worker. One shows that a panic in `decide` costs one
+request, answered with 500 or 503 well inside the call timeout, and leaves the object working. The
+other shows that a read after a token waits for the delivery.
+
+To run the suite under injected faults, see [Chaos runs](/guides/chaos-runs/).
+
+## Adding a scenario
+
+A scenario is an async function in `crates/crucible-conformance/src/scenarios.rs`:
+
+```rust
+pub(crate) async fn my_scenario<D: Driver>(driver: &D) -> Outcome
+```
+
+It talks to the platform only through the driver, and returns `Err` with a message a person can act
+on. Build ids with the file's `ids` helper, so they carry the run id and the scenario's name. Check
+eventual outcomes with its `read_until` helper, which settles and reads until a condition holds,
+within the driver's patience. Never wait with a fixed sleep.
+
+Then:
+
+1. add the function's name to the `run!` list in `run_all`, in `src/lib.rs`, before
+   `nothing_was_dead_lettered`;
+2. update the expected count in `tests/memory.rs` (`report.results.len()`, 10 today);
+3. if the scenario needs something the fixture model lacks, add it to `src/fixture.rs`, and rebuild
+   the conformance Worker.
+
+Run the suite in memory, then over HTTP calm and under faults. A scenario that passes in memory and
+fails on the Worker has found a platform difference: fix the platform, not the scenario.

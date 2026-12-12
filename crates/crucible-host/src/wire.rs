@@ -41,7 +41,8 @@ pub struct Receipt {
     #[serde(default)]
     pub duplicate: bool,
     /// Consistency token ([`crate::Token`], encoded): read a view "after" it to see this
-    /// command's effect on it. Empty when the command's events reached no view.
+    /// command's effect on it. It carries the commit's stamp, and a mark for each view key the
+    /// command's events reached (none, when they reached no view).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
     /// The object's causal stamp after the command ([`crucible_core::hlc`]): its last event's,

@@ -1,0 +1,148 @@
+---
+title: Aggregates
+description: Events, commands, and the aggregate that decides one into the other; receipts, command ids and idempotency.
+sidebar:
+  order: 2
+---
+
+An aggregate is a consistency boundary. Each instance, such as one item, is one object with one
+stream of events. Its `decide` turns a command into events or a rejection; its `evolve` folds an
+event into its state.
+
+## Events
+
+```rust snippet="website/snippets/tests/concepts.rs#item-events"
+```
+
+An event is a fact. It is stored forever, so its JSON form is a contract: change it with
+[revisions and upcasters](/concepts/revisions-and-upcasters/), never in place.
+
+`#[derive(Event)]` implements the `Event` trait. Every event is stored with a `kind` and a `rev`
+beside its payload. The kind is the variant's name (`Received`), or the name
+`#[event(kind = "...")]` gives it. The revision is 1 unless `#[event(rev = N)]` says otherwise. An
+enum tagged with `#[serde(tag = "type")]` is the usual shape.
+
+## Commands
+
+```rust snippet="website/snippets/tests/concepts.rs#item-commands"
+```
+
+A command is a request. `#[derive(Command)]` implements the `Command` trait from
+`#[command(reply = T, rejection = R)]`:
+
+- `NAME`, the command's wire name: the type's name, or `#[command(name = "...")]`;
+- `Reply`, returned when the command is accepted (default `()`);
+- `Rejection`, returned when it is refused (default `()`).
+
+A rejection is part of the contract: "not enough stock" is an answer, not an error. It is never
+stored. Sending the same command again decides it again.
+
+## The aggregate
+
+```rust snippet="website/snippets/tests/concepts.rs#item"
+```
+
+`#[aggregate]` goes on an inherent `impl` block of a marker type (`pub struct Item;`). Its arguments
+name the state and event types, and optionally the aggregate's `name` (default: the type's name)
+and its `state_rev` (default 1). The block holds:
+
+- `evolve`, which applies one event to the state. It is required.
+- `initial`, the state before any event. Without it, the state starts as `Default::default()`.
+- One `#[handles]` function per command. It reads the state and the command, and returns the new
+  events or a rejection. The command type comes from its second parameter.
+- With `#[handles(reply = f)]`, `f` computes the reply from the state after the new events.
+  Without it, the reply is `Default::default()`.
+
+The macro also writes `Item::handles_all`, which registers every handler:
+`.aggregate::<Item>(Item::handles_all)`. Without the macro, implement `Aggregate` and one
+`Handles<C>` per command, and register each with `.handles::<C>()`.
+
+## Specify it with a story
+
+```rust snippet="website/snippets/tests/concepts.rs#story-helper"
+```
+
+```rust snippet="website/snippets/tests/concepts.rs#aggregate-story"
+```
+
+A story runs the model on the in-memory platform: the same object protocol and the same SQL as
+production. `given` records history, `when` sends a command, and each `then_` asserts something it
+caused. `then_events::<Item>("sku-1", [])` asserts that the rejected command stored nothing. A
+story fails if the command causes an event, rejection, enqueued message or dead letter it does not
+assert. [Testing with stories](/guides/testing-with-stories/) covers the rest.
+
+## Pure functions, and `Cx`
+
+`decide` and `evolve` are pure and synchronous. They read no clock, draw no random numbers and do
+no I/O, because they run inside the commit's transaction. A handler that needs to know more takes a
+third parameter, `cx: &Cx`:
+
+```rust snippet="website/snippets/tests/concepts.rs#order"
+```
+
+| field of `Cx` | what it holds |
+|---|---|
+| `id` | the aggregate instance's id |
+| `version` | the number of events before this command |
+| `now` | the host's clock when the command arrived, in milliseconds since the Unix epoch |
+| `command_id` | the command's id |
+| `context` | what the edge attached, such as the authenticated actor (`Router::context`) |
+
+`cx.derive_id(salt)` returns an id derived from the command id and `salt`. It is the same every time
+the command is decided, so it can name something the command creates.
+
+Domain code must not panic. A Worker built with `worker-build --panic-unwind` rolls the
+transaction back and answers 500, but the command fails the same way every time it is sent. Use
+checked or saturating arithmetic, as `Item` does.
+
+## Receipts and command ids
+
+Every command carries an id chosen by its sender: the `idempotency-key` header over HTTP. An
+accepted command returns a **receipt**: the stream, its version after the command, how many events
+the command appended, the reply, the time, its causal stamp and a
+[consistency token](/concepts/consistency-tokens/).
+
+```rust snippet="website/snippets/tests/concepts.rs#resend"
+```
+
+The aggregate keeps each receipt under its command id. The same command sent again under the same
+id returns the first receipt, marked `duplicate`, and appends nothing. A different command under
+that id is refused as `CommandIdReused`: 409 over HTTP. "The same command" means the same
+aggregate, command name, payload and context. Command ids are scoped to one aggregate instance.
+
+A rejection writes nothing, not even a receipt. A rejected command sent again is decided again,
+against the state at that moment.
+
+Receipts are kept for 30 days (`CRUCIBLE_RECEIPT_RETENTION_MS`), and never less than the outbox's
+retry window plus an hour. A command resent after its receipt is pruned is decided again.
+
+### Sending commands directly
+
+Some examples in this section drive the in-memory platform without a story. They use three
+helpers:
+
+```rust snippet="website/snippets/tests/concepts.rs#helpers"
+```
+
+A command travels as a `CommandRequest`: its name, its JSON payload, and its `SendMeta`, which holds
+the command id, the correlation id, the context and a causal stamp. Over HTTP, the router fills them
+in from the `idempotency-key`, `x-correlation-id` and `crucible-after` headers and its own context.
+The answer is a `CommandResponse`: `Accepted` with a receipt, `Rejected` with the rejection, or
+`CommandIdReused`.
+
+### What a command id may be
+
+```rust snippet="website/snippets/tests/concepts.rs#command-ids"
+```
+
+A command id is 1 to 128 bytes of printable ASCII, without spaces: a UUID, a ULID, or a key built
+from the request. The object checks it before anything else, and refuses a bad one with 400. Ids
+starting with `~` are reserved for ids the framework derives, such as the commands policies send
+([Policies](/concepts/policies/)).
+
+## The version fence
+
+An aggregate's commit writes only if the stream is still at the version `decide` saw. If it is not,
+the command fails with a version conflict, writes nothing, and can be sent again. Together with the
+transaction, this keeps one stream's events gapless and in order. [Commits and
+receipts](/how-it-works/commits-and-receipts/) shows the commit step by step.

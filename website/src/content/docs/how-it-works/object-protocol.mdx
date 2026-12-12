@@ -1,0 +1,109 @@
+---
+title: The object protocol
+description: How each aggregate instance, view key and policy key becomes one object with its own SQLite database, and the protocol every platform runs over it.
+sidebar:
+  order: 1
+---
+
+An object is one aggregate instance, one view key or one policy key. It owns a SQLite database
+that nothing else writes to. The object protocol, in `crucible-host`, is everything an object does
+with that database: commits, receipts, the outbox, deliveries, archiving, refolds and token checks.
+
+The protocol is synchronous and does no I/O of its own. A platform hands it a connection and runs
+each call in one transaction. Cloudflare runs it on Durable Object SQLite; `crucible-memory` runs it
+on rusqlite. Both execute the same SQL, so a story in memory exercises the statements production
+runs.
+
+## Every object has one name
+
+```rust snippet="website/snippets/tests/how_it_works.rs#object-names"
+```
+
+An object's name is `{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view` or `policy`.
+Model, aggregate, view and policy names may not contain `.`, `:` or `/`, so the key after the
+first `/` can hold any text.
+
+The name is the object's identity. On Cloudflare the host addresses each Durable Object by name
+(`get_by_name`) and reads the name back from `state.id().name()`. An object reached any other way
+answers 400.
+
+The first write stores the model, kind, name and key in the object's `crucible_meta` row. Each time
+the object is loaded, its first operation compares them with the name it was called by. A mismatch
+is a `HostError::Identity` (500), never a silent write into another object's history.
+
+## One Durable Object class per model
+
+All of a model's objects are instances of one Durable Object class, named `{Model}Domain` and bound
+as `DOMAIN` unless the model says otherwise. The class parses each instance's name and runs the
+matching aggregate, view or policy. Adding an aggregate or a view adds no class, so a deploy never
+needs a Durable Object migration for it. See [Models and objects](/concepts/models-and-objects/).
+
+## The tables
+
+Every object creates the same tables on its first write; each kind uses the ones it needs.
+
+| Table | Used by | Holds |
+|---|---|---|
+| `crucible_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock |
+| `crucible_events` | aggregates | The event log: `seq` from 1, `kind`, `rev`, payload, command and correlation ids, `at`, `hlc` |
+| `crucible_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc` |
+| `crucible_outbox` | aggregates, policies | Messages to deliver: target, body, attempts, `next_at`, last error |
+| `crucible_dead` | aggregates, policies | Messages that ran out of attempts or failed for good |
+| `crucible_checkpoints` | views, policies | The last `seq` applied from each source stream |
+| `crucible_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
+| `crucible_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `archive`, `refold` |
+| `crucible_segments` | aggregates, views | Archived ranges of the log: key, checksum, size, pending or sealed |
+| `crucible_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
+
+An aggregate's `version` is its stream position. A view's or policy's `version` counts the events it
+has applied. A view's inbox position equals its version after applying that row, so positions stay
+contiguous, and are never reused, after old rows move to the archive.
+
+The outbox, the jobs and the alarm are covered in [The outbox and delivery](/how-it-works/outbox-and-delivery/).
+Segments and staged refolds are covered in [The archive and refolds](/how-it-works/archive-and-refold/).
+
+## The SQL connection seam
+
+`crucible-host` reaches storage only through the `SqlConn` trait: `query` and `exec` with `?N`
+placeholders, and `database_size`. Each call is one statement, because Durable Objects bind
+parameters only to the last statement of a batch.
+
+The SQL is plain SQLite that both platforms accept. It uses upserts and `RETURNING`. It never uses
+`BEGIN`, `PRAGMA`, `ATTACH` or `VACUUM`, which Durable Objects refuse. What those statements would
+do is the platform's job:
+
+- **Transactions.** The platform runs each protocol call in one transaction and rolls it back when
+  the call returns an error. Durable Objects use `storage.transactionSync`; memory uses
+  `BEGIN IMMEDIATE` and `COMMIT` or `ROLLBACK` on rusqlite.
+- **Size.** `database_size` counts the pages that hold data. Durable Objects report their own
+  figure; memory computes `(page_count - freelist_count) × page_size`.
+
+Durable Object SQLite hands numbers to JavaScript as doubles. The integer readers accept a double
+when it is integral and at most 2^53 − 1, and every integer crucible stores stays below that bound.
+[Causal stamps](/how-it-works/causal-stamps/) are sized to fit it.
+
+## Reads never create storage
+
+A read first checks `sqlite_master` for the object's tables. An object that was never written
+answers its initial state at version 0, and no tables are created.
+
+## Schema upgrades in place
+
+The table layout has a version, `SCHEMA_VERSION`, now 3. It is stored in `crucible_meta.schema`.
+An object checks it before the first operation that touches its tables:
+
+- **Same version:** nothing to do.
+- **Older:** the missing columns are added with `ALTER TABLE`, and the version is raised. This runs
+  inside the transaction of the operation that found it, so a failed operation leaves the old
+  schema untouched.
+- **Newer:** refused with `HostError::SchemaTooNew` (500). After a rollback to older code, objects
+  that newer code upgraded answer 500 rather than being misread.
+
+Version 2 added the receipt's token. Version 3 added causal stamps to `crucible_meta`,
+`crucible_events` and `crucible_receipts`. Events stored before version 3 keep a stamp of 0, which
+reads as their commit time. New tables need no upgrade step: `CREATE TABLE IF NOT EXISTS` runs
+first.
+
+Upgrades add columns; they never rewrite stored history. A change to an event's shape goes through
+a revision and an upcaster, applied when the event is read. See
+[Revisions and upcasters](/concepts/revisions-and-upcasters/).

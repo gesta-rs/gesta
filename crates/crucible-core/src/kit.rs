@@ -121,8 +121,10 @@ pub struct Outgoing {
 }
 
 /// What a queue consumer receives for a message a policy enqueued: decode a queue batch as
-/// `Queued<YourMessage>`. Use `id` as the command id of whatever the consumer sends, so a
-/// redelivered message takes effect once.
+/// `Queued<YourMessage>`. `id` is the same on every delivery of the message, so dedupe by it. It
+/// starts with the reserved `~`, so it cannot be a command id itself: to send a command in
+/// response, derive the command's id from it ([`crate::derive_id`]`(&[&queued.id, "…"])`), so a
+/// redelivered message sends the same command and takes effect once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Queued<M = Json> {
     pub id: String,
@@ -188,14 +190,14 @@ pub trait AggregateKit: Send + Sync {
     /// Decide, evolve, reply and fan out. Pure: the host persists the result.
     fn handle(&self, input: HandleInput<'_>) -> Result<Handled, KitError>;
     /// Append already-decided events (imports, story `given`): evolve, no decide, reply is `null`.
-    /// Fans out to views only: history never re-triggers policies.
+    /// Fans out to views and projections, never to policies: history never re-triggers effects.
     fn record(&self, input: RecordInput<'_>) -> Result<Commit, KitError>;
     /// Rebuild state from the full event log (after a `STATE_REV` bump).
     fn refold(&self, events: &[StoredEvent]) -> Result<Json, KitError> {
         self.fold(self.initial()?, events)
     }
     /// Continue a refold: evolve `state` with the next `events` of the log, oldest first. Events
-    /// must already be at their current revision ([`crate::Model::upcast`]).
+    /// must already be at their current revision ([`Self::upcast`]).
     fn fold(&self, state: Json, events: &[StoredEvent]) -> Result<Json, KitError>;
     /// `event` brought up to the current revision of its kind ([`crate::upcast`]), for readers
     /// of history outside the kit (the host's history reader, archives).

@@ -1,0 +1,84 @@
+---
+title: Queue
+description: A Cloudflare queue, with its delivery delay and retention.
+sidebar:
+  order: 3
+---
+
+`Queue` creates a Cloudflare queue and keeps its settings. It registers as `Cloudflare.Queue`.
+Policies enqueue messages to it, and a Worker reads them through a
+[`QueueConsumer`](/reference/providers/queue-consumer/); see [Queues](/concepts/queues/).
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#queue"
+```
+
+`Queue::default()` derives the queue's name from the stack, stage and id. `Queue::named("alerts")`
+fixes it instead; queue names are unique per account.
+
+`.queue(ALERTS, &alerts)` binds the queue to a Worker by name, as a producer. `ALERTS` is the
+model's `Binding<Queue<Alert>>`; any queue binding fits, whatever its message type.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `name` | `Option<String>` | derived from stack, stage and id | replace, new queue first |
+| `settings.delivery_delay` | `Option<u32>`, seconds | Cloudflare's: 0 | update |
+| `settings.message_retention_period` | `Option<u32>`, seconds | Cloudflare's: 345,600 (four days) | update |
+
+`None` leaves a setting at Cloudflare's default.
+
+:::caution
+A replaced queue is a new, empty queue. Messages still waiting in the old one are deleted with it.
+:::
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | yes | the queue's id, which a `QueueConsumer` names |
+| `name` | `String` | yes | the queue's name, which Worker bindings and dead-letter queues name |
+
+## Reconcile
+
+The provider looks for the queue by the id recorded in state, then by name, reading every page of
+the account's queues. It creates the queue only when neither finds one. If the create fails, it
+looks by name again: an earlier attempt whose answer was lost may have created it.
+
+Settings are sent with a `PATCH`, both of them, with Cloudflare's defaults filling any left unset.
+The `PATCH` is sent when the settings differ from the last apply's, or right after a create when
+they differ from the defaults.
+
+## Delete
+
+The queue is deleted by the id recorded in state, or found by name. A queue that is already gone
+(`404` or code 11000) is success.
+
+A delete runs after the deletes of everything that referenced the queue: its consumer and the
+Workers bound to it go first.
+
+## Eventual consistency
+
+A Worker deleted moments before can still hold the queue, and the delete answers "in use". The
+provider retries up to 6 times, 2 s apart.
+
+A Worker that binds a just-created queue may not see it at once. That retry lives in
+[`WorkerScript`](/reference/providers/worker-script/#eventual-consistency).
+
+## Cloudflare API
+
+All paths are under `/accounts/{account_id}`.
+
+| call | when |
+|---|---|
+| `GET /queues/{id}` | find by recorded id |
+| `GET /queues` (every page) | find by name |
+| `POST /queues` | create |
+| `PATCH /queues/{id}` | settings |
+| `DELETE /queues/{id}` | delete |
+
+Rustdoc: [`Queue`](/api/crucible_iac_cloudflare/struct.Queue.html),
+[`QueueSettings`](/api/crucible_iac_cloudflare/struct.QueueSettings.html),
+[`Queues`](/api/crucible_iac_cloudflare/struct.Queues.html).

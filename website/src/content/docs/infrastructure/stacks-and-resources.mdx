@@ -1,0 +1,149 @@
+---
+title: Stacks and resources
+description: An infra program declares a stack of resources, and references between them make its dependency graph.
+sidebar:
+  order: 1
+---
+
+A crucible app is deployed by its **infra program**: a small Rust binary that declares what the app
+needs in Cloudflare. Running it plans and applies the changes. There is no configuration file and no
+separate tool to install.
+
+## The program
+
+```rust snippet="website/snippets/tests/infrastructure.rs#main"
+```
+
+`crucible_iac_cloudflare::run` takes the stack's name and a function that declares it. It reads the
+command line (`plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`, `dev`), registers the
+Cloudflare providers, and keeps state on disk. The commands are listed on the
+[command line](/reference/cli/) page.
+
+## Declaring resources
+
+```rust snippet="website/snippets/tests/infrastructure.rs#program"
+```
+
+`Stack::add(id, props)` declares one resource and returns a `Handle` to it. The props are the
+resource's desired state: here a D1 database with one migration, a queue, an R2 bucket, a Worker
+script and the Worker's queue consumer. The program runs for `plan`, `deploy`, `destroy` and
+`outputs`, so it should only declare: no network calls, no files written.
+
+An id is made of ASCII letters, digits, `-` and `_`, at most 64 characters. Ids may be grouped
+into namespaces with `/`, as in `api/worker`. Each id is declared once per stack.
+
+The binding names the Worker uses are typed constants shared with the domain, so a queue's
+binding cannot be passed where a database is expected:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#bindings"
+```
+
+## References
+
+`.d1(DB, &orders)` does not copy the database's id into the Worker's props. It stores a
+**reference** to an attribute of `orders` that the cloud reports once the database exists. You can
+make one yourself with `Handle::output`:
+
+```rust
+let id: Input<String> = orders.output("id");
+```
+
+A reference is an `Input::Ref`. In the stored props it is a JSON sentinel,
+`{"$crucible:ref": {"fqn": "orders", "path": ["id"]}}`, which the engine replaces with the real value
+just before it calls the Worker's provider.
+
+References are the stack's dependency graph. Each resource records the resources it refers to:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#graph"
+```
+
+A reference can only point to a resource declared before it, so the graph never has a cycle. The
+engine creates `orders`, `emails` and `uploads` before `api`, and `api` before `email-sender`.
+Deletes run the other way. See [Plan and apply](/infrastructure/plan-and-apply/).
+
+## Outputs
+
+`stack.output("url", api.output::<String>("url"))` names a value to print after a deploy. Here it is
+the Worker's workers.dev URL, `https://shop-dev-api-<suffix>.<subdomain>.workers.dev`. The
+`outputs` command prints the outputs again from the current state, without changing anything.
+
+## Mistakes are reported together
+
+`add` never fails. Invalid ids, an id declared twice, props that do not encode and a reference to
+something not declared before it are collected, and the plan reports all of them at once:
+
+```text
+error: the stack is invalid:
+  - invalid resource id "bad id": may only contain ASCII letters, digits, '-' and '_'
+  - resource "emails" is declared twice
+  - sender references "elsewhere", which is not declared before it
+```
+
+A program can add its own problems with `Stack::error`. The bank does that when its model fails to
+build, and when a required secret is not set.
+
+## Resource types and providers
+
+Each kind of resource is a Rust type. Its props are the type itself, and its **attrs** are what the
+cloud reports once it exists:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#resource"
+```
+
+`TYPE` is the name state records for the resource, such as `Cloudflare.D1Database`. The type's
+**provider** knows how to make it real:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#provider"
+```
+
+`diff` compares the declared props with the last deployed ones and answers `Noop`, `Update` or
+`Replace { delete_first }`. `reconcile` handles create, update and resume in one flow: observe what
+exists, ensure it exists, then bring it in line with the props. `delete` treats a resource that is
+already gone as success. `STABLE_ATTRS` lists the attrs an update never changes, so a plan can
+resolve references to them early.
+
+A program registers its providers, one per type:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#providers"
+```
+
+`crucible_iac_cloudflare::run` registers the Cloudflare providers for you: `WorkerScript`,
+`D1Database`, `Queue`, `QueueConsumer` and `R2Bucket`. `DomainWorker` is not a resource type of its
+own: it builds a crucible Worker and declares a `WorkerScript`. Each has a page under
+[Providers](/reference/providers/worker-script/). The engine's side of the contract is described in
+[The IaC engine](/how-it-works/iac-engine/).
+
+## Physical names
+
+Crucible derives each resource's name in the account from the stack, the stage, the id and an
+**instance id**:
+
+```text
+{stack}-{stage}-{id}-{suffix}
+```
+
+The name is lowercased, every other character becomes `-`, and the suffix is the first 8
+characters of the instance id. `api/worker` in stage `dev` of stack `shop` becomes
+`shop-dev-api-worker-a1b2c3d4`. When a provider's limit is short (63 characters for Worker
+scripts, D1 databases, queues and R2 buckets), the readable prefix is shortened first.
+
+The instance id is 16 lowercase base32 characters, chosen when the resource is created. It stays the
+same across updates and across a resumed run. A replace gets a new one, so the old copy and the new
+copy can exist side by side.
+
+A resource can have a fixed name instead: `D1Database::named("orders")`, `Queue::named(..)`,
+`R2Bucket::named(..)`, or `.name(..)` on a `WorkerScript`. A fixed name cannot be held by two copies
+at once, so a replace that keeps it deletes the old copy first.
+
+Names never come from the time or from randomness alone. A run that dies after a create can find
+what it made by its name and carry on.
+
+## Stages
+
+A **stage** is one deployed copy of the stack: `dev`, `prod`, or your user name. Every command
+takes `--stage NAME`. Without it the stage is `$CRUCIBLE_STAGE`, else `$USER`. A stage name follows
+the same rules as an id segment.
+
+Each stage has its own resources, its own state and its own lock. Deploying `alice` never touches
+`prod`. The program can see the stage with `stack.stage()`, and the bank uses it to keep production
+history from ever being deleted. See [Protecting resources](/infrastructure/protecting-resources/).

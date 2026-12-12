@@ -1,0 +1,112 @@
+---
+title: Consistency tokens
+description: A receipt's consistency token lets a read wait until the view keys a command reached have applied it.
+sidebar:
+  order: 8
+---
+
+Views are updated after a command commits, by deliveries from the aggregate's outbox. A read right
+after a command may not show it yet. Every receipt carries a **consistency token**, and a read of a
+view key after that token waits until the key has applied the command's events.
+
+## Read after a receipt
+
+```rust snippet="website/snippets/tests/concepts.rs#token"
+```
+
+`send` sends a command as a client would and returns its receipt
+([helpers](/concepts/aggregates/#sending-commands-directly)). The token lists each view key the command's events were routed to, with the source stream and the
+last `seq` the key must apply. A read after the token returns once the key has applied them. A key
+the token does not mention does not wait.
+
+## Over HTTP
+
+The receipt carries the token as a string:
+
+```http
+POST /cmd/Item/sku-1/Receive
+idempotency-key: receive-1
+content-type: application/json
+
+{"quantity": 5}
+```
+
+```json
+{
+  "outcome": "accepted",
+  "receipt": {
+    "stream": { "aggregate": "Item", "id": "sku-1" },
+    "command_id": "receive-1",
+    "version": 1,
+    "events": 1,
+    "reply": { "available": 5 },
+    "at": 1767258000000,
+    "duplicate": false,
+    "token": "ct2.…",
+    "hlc": 1809672192000000
+  }
+}
+```
+
+A read passes it back as `after`:
+
+```http
+GET /view/SkuSummary/sku-1?after=ct2.…
+```
+
+The read answers 200 with `{version, state}` once the key has applied the command. The wait happens
+inside the view key's Durable Object, and every delivery the key applies wakes it, so nothing polls.
+If the key has not caught up within `CRUCIBLE_READ_WAIT_MS` (5,000 ms by default, at most 30,000),
+the read answers 202 with the state so far. A malformed token is refused with 400.
+
+A delivery that is dead-lettered never arrives, so a read waiting for it answers 202 when the wait
+runs out.
+
+From a Worker, `Client::view_after::<V>(key, &token)` returns the typed state, with `caught_up`
+false when the wait ran out.
+
+## Wait for several commands
+
+```rust snippet="website/snippets/tests/concepts.rs#merge-tokens"
+```
+
+`Token::merge` combines tokens. A read after the merged token waits for every command in it. To a
+client, a token is an opaque string: `ct2.` followed by base64url.
+
+## What a token covers
+
+A token covers the view keys the command's own events reached, and nothing else:
+
+- **Not reactions.** A read after `Place`'s token waits for `SkuSummary/sku-1` to count the order,
+  not for the reservation `Fulfilment` sends in response. That reservation is another command, with
+  its own receipt, which the client never sees.
+- **Not projections.** D1 tables are updated after the commit, and no token waits for them.
+- **Not other keys.** A read of a key the command never reached returns at once.
+
+A command whose events reach no view key still gets a token. It holds the command's causal stamp
+and no marks.
+
+:::caution
+A token is refused when it is over 16 KiB or holds more than 512 marks: a read after it, or a
+`crucible-after` header carrying it, answers 400. The receipt's token is not capped. A command whose
+events reach more than 512 view keys, or whose marks encode past 16 KiB, gets a token that cannot be
+used.
+:::
+
+## Order the next command: `crucible-after`
+
+A token also carries the command's causal stamp. Send it with the next command in the
+`crucible-after` header, and that command's events are stamped after the earlier receipt's, on any
+aggregate, whatever its clock says:
+
+```http
+POST /cmd/Item/sku-2/Receive
+idempotency-key: receive-2
+crucible-after: ct2.…
+content-type: application/json
+
+{"quantity": 1}
+```
+
+[Ordering](/concepts/ordering/) explains stamps, and
+[how tokens work](/how-it-works/consistency-tokens/) describes the marks and the wait.

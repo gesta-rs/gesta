@@ -9,19 +9,21 @@
 //! ```ignore
 //! use worker::*;
 //!
-//! crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::model);
+//! crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::definition);
 //!
 //! #[event(fetch)]
 //! async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-//!     let client = crucible_cloudflare::Client::new(&env, bank_domain::model)
+//!     let client = crucible_cloudflare::Client::new(&env, bank_domain::definition)
 //!         .map_err(|e| Error::RustError(e.to_string()))?;
 //!     crucible_cloudflare::Router::new(&client).serve(req).await
 //! }
 //! ```
 //!
-//! The Worker crate must depend on `worker` directly (`#[durable_object]` emits `::worker` paths),
-//! and its `wrangler.toml` binds the class named by [`crucible_core::Model::class_name`] under
-//! [`crucible_core::Model::binding`], declared in `new_sqlite_classes`.
+//! `model` is a [`ModelFn`]: a function returning the model or its definition errors. The Worker
+//! crate must depend on `worker` directly (`#[durable_object]` emits `::worker` paths). Its
+//! deployment binds the class named by [`crucible_core::Model::class_name`] under
+//! [`crucible_core::Model::binding`] as a SQLite-backed Durable Object class; `crucible-iac-cloudflare`'s
+//! `DomainWorker` does this from the model's manifest, for deploys and for `dev`.
 //!
 //! ## Panics: build with `worker-build --release --panic-unwind`
 //!
@@ -59,7 +61,7 @@ pub use host::Host;
 pub use models::{ModelFn, load_model};
 pub use protocol::{CallError, ErrorBody, status_of};
 pub use queues::consume;
-pub use router::{CORRELATION_ID, IDEMPOTENCY_KEY, Router};
+pub use router::{AFTER, CORRELATION_ID, IDEMPOTENCY_KEY, Router};
 pub use sql::DoSql;
 
 /// Exports `class` as the Durable Object class hosting `model`'s objects.

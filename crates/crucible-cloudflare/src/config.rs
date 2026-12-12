@@ -5,7 +5,7 @@ use worker::Env;
 
 /// Runtime settings, read from the Worker's vars. Every var is optional.
 ///
-/// | var | default | |
+/// | var | default | what it sets |
 /// |---|---|---|
 /// | `CRUCIBLE_CALL_TIMEOUT_MS` | 10000 | per call to an object (front → object, object → object) |
 /// | `CRUCIBLE_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
@@ -14,7 +14,7 @@ use worker::Env;
 /// | `CRUCIBLE_LANES` / `CRUCIBLE_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
 /// | `CRUCIBLE_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
 /// | `CRUCIBLE_STORAGE_BUDGET` | 9000000000 | bytes an object may store; at the budget it refuses commands and deliveries with 507 (retried later without counting attempts) until archiving makes room |
-/// | `CRUCIBLE_MAX_COMMIT_BYTES` | 500000000 | most storage one commit may add (its events and their outbox messages); a larger one is refused with 413. With the budget, it must stay under the platform's 10 GB |
+/// | `CRUCIBLE_MAX_COMMIT_BYTES` | 500000000 | most storage one commit may add (its events, receipt and outbox messages, with their indexes); a larger one is refused with 413. With the budget, it must stay under the platform's 10 GB |
 /// | `CRUCIBLE_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
 /// | `CRUCIBLE_SEGMENT_ROWS` / `CRUCIBLE_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
 /// | `CRUCIBLE_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |

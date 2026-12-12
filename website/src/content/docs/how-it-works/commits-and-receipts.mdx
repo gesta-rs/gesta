@@ -1,0 +1,129 @@
+---
+title: Commits and receipts
+description: The path a command takes through one synchronous transaction, why nothing async enters it, and how receipts make commands idempotent.
+sidebar:
+  order: 2
+---
+
+A command runs on its aggregate's object, in one storage transaction. Everything the command
+changes is written in that transaction: the events, the new state, the receipt, every message the
+commit must deliver, and the alarm that will deliver them. If any step fails, none of it is written.
+
+## The command path
+
+Two checks run before any SQL:
+
+1. **The command id.** It must be 1 to 128 bytes of printable ASCII without spaces, and must not
+   start with `~`, which is reserved for policies' commands. Otherwise: 400.
+2. **The caller's stamp.** A command may carry a causal stamp from an earlier receipt. A stamp more
+   than `max_drift` (60 s) ahead of the object's wall clock is refused with 400. See
+   [Causal stamps](/how-it-works/causal-stamps/#the-drift-guard).
+
+Then the SQL, all in one transaction:
+
+1. **Fingerprint.** A SHA-256 over the aggregate's name, the command's name, its payload as
+   canonical JSON (keys sorted), and the request's context.
+2. **Receipt check.** If `crucible_receipts` holds the command id with the same fingerprint, the
+   stored receipt is returned with `duplicate: true`, and nothing else runs. With a different
+   fingerprint, the answer is `CommandIdReused` (409).
+3. **Storage check.** An object at or above its storage budget refuses the command with 507 and
+   `Retry-After: 30`.
+4. **Load.** The state snapshot is read from `crucible_meta`. If the aggregate's `STATE_REV` changed
+   since it was written, the state is refolded first (see
+   [The archive and refolds](/how-it-works/archive-and-refold/)).
+5. **Decide.** `decide` runs on the state. A rejection returns at once (422) and writes nothing.
+6. **Version fence.** `crucible_meta` takes the new version and state, but only if its version is
+   still the one loaded.
+7. **Events.** Each event is inserted at the next `seq`, with consecutive causal stamps.
+8. **Receipt.** The receipt row records the fingerprint, version, event count, reply, consistency
+   token and stamp.
+9. **Outbox.** Each event becomes one message per view key and policy key it routes to, and one per
+   projection with statements for it. Projection SQL is computed here, so SQL that D1 would refuse
+   (a parameter out of range, too many parameters) fails the command with 500 instead of failing a
+   later delivery.
+10. **Jobs.** The `drain` job is set due now; the `prune` job is created if missing; the `archive`
+    job is set due if enough history has built up.
+11. **Size check.** The storage the commit added is measured. Over `max_commit_bytes`: 413.
+12. **Alarm.** The object's alarm is set to the earliest job, inside the same transaction.
+
+The commit returns `200` with the receipt. The views, policies and projections the outbox names are
+reached later, by the alarm: see [The outbox and delivery](/how-it-works/outbox-and-delivery/).
+
+## Resending is safe
+
+```rust snippet="website/snippets/tests/how_it_works.rs#receipts"
+```
+
+A resend returns the first receipt: same version, same reply, same token, with `duplicate` set.
+Nothing is decided or written again, so a client that lost the answer can send the same request
+until it gets one.
+
+The fingerprint includes the request's context, such as who sent it. The same id from another caller
+is refused rather than handed the first caller's receipt.
+
+A rejection is not stored. Sending a rejected command again runs `decide` again, against whatever
+the state is by then.
+
+## Nothing async enters the transaction
+
+Durable Object SQL is synchronous, and `transactionSync` takes a synchronous callback. An `await`
+inside it would let other requests to the object run in the middle of the transaction. So the
+protocol is synchronous end to end, and the domain functions it calls (`decide`, `evolve`, `keys`,
+`react`, `project`) are pure.
+
+Work that needs I/O runs between transactions, in bounded steps that are safe to repeat. Delivering
+the outbox, fetching an archived segment and writing one are all such steps.
+
+## The version fence
+
+```text
+UPDATE crucible_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?4)
+ WHERE id = 1 AND version = ?3 RETURNING hlc
+```
+
+A Durable Object has one writer at a time, so the fence never fails in normal operation. It is
+there for the case where two writers race through a platform fault: one of them updates no row,
+gets `Conflict` (409, retryable), and rolls back. The stream never forks into two histories with the
+same `seq`.
+
+## Panics roll back
+
+A panic inside the transaction is a bug, but it must not poison the object. Workers are built with
+`worker-build --panic-unwind`. The host runs the transaction's body under `catch_unwind`, so a panic
+in `decide` becomes `HostError::Panicked`. The transaction rolls back, and the caller gets 500. The
+object serves its next request normally.
+
+Without `--panic-unwind`, a panic aborts: the wasm instance traps. The transaction still rolls
+back, but the request never gets an answer, and other requests in flight in that instance fail with
+it. The memory runtime catches panics the same way and rolls back.
+
+A delivery that panics is not retried. It goes straight to the dead letters, so one poison message
+cannot block the lane behind it forever. Domain code must not panic.
+
+## How long receipts last
+
+```rust snippet="website/snippets/tests/how_it_works.rs#retention"
+```
+
+A receipt is kept for `receipt_retention` (30 days by default). It is always kept for the
+retry window plus an hour, whatever the setting. A policy's command can be redelivered until its
+last retry, and each redelivery must still find the receipt, or it would be applied twice.
+
+The `prune` job deletes expired receipts, up to 5,000 a run, then reschedules itself for when the
+oldest remaining receipt expires. Once a receipt is pruned, its command id is new again.
+
+## Size caps
+
+Every cap is checked inside the transaction, so a refusal rolls back the whole command.
+
+| Cap | Default | Refused with |
+|---|---|---|
+| A stored value: state, event payload, reply | 4,000,000 bytes | 413 |
+| One outbox message | 7,000,000 bytes | 413 |
+| Storage one commit adds, indexes and messages included | 500,000,000 bytes | 413 |
+| The object's storage budget | 9,000,000,000 bytes | 507, `Retry-After: 30` |
+
+The commit's size is measured with `database_size` before and after, not estimated. Measured on
+Durable Object SQLite, a 1 KB event fed to two views cost about 5.6 KB: the event row, a delivery
+message to each view, the receipt and the indexes. See [Limits](/reference/limits/) and
+[History and storage](/concepts/history-and-storage/).

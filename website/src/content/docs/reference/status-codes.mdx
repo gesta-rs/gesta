@@ -1,0 +1,135 @@
+---
+title: Status codes and errors
+description: Every status crucible's HTTP front and its objects answer, what each one means, and which ones to retry.
+sidebar:
+  order: 4
+---
+
+`crucible_cloudflare::Router` answers every request with one of the statuses on this page. A
+command's outcome comes back as `200`, `422` or `409`, with the outcome as the body. Every other
+answer outside `2xx` carries an error body. Objects answer the Worker front the same way, and the
+front passes their status on.
+
+## Error body
+
+```json
+{
+  "error": "storage is full: 9000000512 bytes used of a 9000000000-byte budget (old history must be archived first) (status 507)",
+  "retryable": true,
+  "defer": 30000
+}
+```
+
+- `error` says what went wrong, for people. Do not parse it.
+- `retryable` says whether sending the same request again could succeed.
+- `defer` appears only on refusals that mean "not yet": wait this many milliseconds, then try
+  again. The same wait is sent as the `Retry-After` header, in seconds, rounded up.
+
+The front and the objects both answer with this body:
+[`ErrorBody`](/api/crucible_cloudflare/struct.ErrorBody.html). An object's status comes from
+[`status_of`](/api/crucible_cloudflare/fn.status_of.html), its `retryable` and `defer` from
+[`HostError`](/api/crucible_host/enum.HostError.html).
+
+## Outcomes
+
+These are answers, not failures.
+
+| status | when | body |
+|---|---|---|
+| `200` | the command was accepted, now or earlier under the same `Idempotency-Key` (then `receipt.duplicate` is `true`) | `{"outcome": "accepted", "receipt": …}` |
+| `422` | `decide` rejected the command; nothing was written | `{"outcome": "rejected", "rejection": …}` |
+| `409` | this aggregate instance already accepted a different command under the same `Idempotency-Key`: another command name, payload or context | `{"outcome": "command_id_reused", "command_id": …}` |
+| `200` | a view read, or a read after a token once the view key has caught up | `{"version": …, "state": …}` |
+| `202` | a read after a token whose wait (`CRUCIBLE_READ_WAIT_MS`) ran out first | `{"version": …, "state": …}`, missing some of the token's events |
+
+The context is what the Worker passes to `Router::context`, such as the authenticated actor.
+Sending a rejected command again decides it again, against the state at that moment. A resent
+command that was accepted returns its first receipt for as long as the receipt is kept
+([`CRUCIBLE_RECEIPT_RETENTION_MS`](/reference/limits/#messages-and-delivery), 30 days by default).
+
+## Errors
+
+| status | error | cause | retryable |
+|---|---|---|---|
+| `400` | bad request | the front could not read the request: no `Idempotency-Key`, a body that is not JSON, a malformed `%` escape in a path segment, a malformed token in `?after=` or `crucible-after`, or a non-numeric admin `after` or `limit` | no |
+| `400` | `InvalidCommandId` | the `Idempotency-Key` is empty, over 128 bytes, not printable ASCII without spaces, or starts with `~` | no |
+| `400` | `Kit(Decode)` | the body does not decode as the command; or stored state or events do not decode as the current types (a shape change without a revision bump) | no |
+| `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name | no |
+| `400` | `ClockDrift` | the stamp of the command's `crucible-after` token is more than 60 s ahead of the object's clock | no |
+| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_crucible/*` route unless the router enables them | no |
+| `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
+| `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB, or add more than `CRUCIBLE_MAX_COMMIT_BYTES` of storage; nothing was written | no |
+| `500` | `Panicked` | domain code panicked; the transaction was rolled back | no |
+| `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
+| `500` | `Identity`, `SchemaTooNew`, `Corrupt` | the object's storage belongs to another name, was written by newer code, or cannot be read | no |
+| `500` | `ClientError` | the model failed to build, the Durable Object namespace binding is missing or refused the object's name, or a typed call could not encode or decode | no |
+| `502` | `CallError::Decode` | an object answered `2xx` with a body the front could not read | no |
+| `503` | `Timeout`, `Transport` | the object did not answer within `CRUCIBLE_CALL_TIMEOUT_MS` (10 s), or the call failed | yes |
+| `503` | `Sql` | a storage error | yes |
+| `503` | `Archive` | an archived history segment could not be read: missing, unreadable, not matching its checksum, or no archive bucket bound | yes |
+| `503` | `Refolding` | the object is rebuilding its state from a long or archived history after a revision bump; the message gives the progress | yes, `defer` 5000 (`Retry-After: 5`) |
+| `507` | `StorageFull` | the object's storage has reached `CRUCIBLE_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
+
+The router answers `404`, never `405`, for a known path with the wrong method. A `Refolding` object
+refuses reads too, and a `StorageFull` object does not. The numbers behind `413` and `507` are on
+[Limits](/reference/limits/#storage).
+
+A Worker can answer statuses of its own before the router runs. The bank answers `401` to a
+request without its access key.
+
+:::caution
+A panic answers `500` only in Workers built with `worker-build --panic-unwind` (as
+[`DomainWorker`](/reference/providers/domain-worker/) builds them). Built without it, a panic traps
+the wasm instance and the request never answers. Domain code must not panic.
+:::
+
+## Retrying
+
+- Retry only when `retryable` is `true`, and wait `defer` milliseconds first when it is there.
+- Resend with the same `Idempotency-Key`. A command that was accepted before its answer was lost
+  returns its first receipt, so a retry never applies it twice.
+- Do not retry a `422` unchanged and expect a different answer, unless the state may have moved.
+- A `409` outcome is final for that key: use a new key only for a new command.
+
+## Between objects
+
+An object's alarm delivers its outbox one lane per target. The target answers each message
+separately, inside a `200`, and the sender records the outcome:
+
+- **Delivered.** The row is deleted.
+- **Deferred:** `StorageFull` or `Refolding`. The message waits `defer` milliseconds and is sent
+  again without counting an attempt, so it never dead-letters.
+- **Retryable:** `Sql`, `Conflict`, `Archive`, a timeout or lost answer, a failed queue send, a
+  failed D1 batch. The message is retried after a backoff that starts at
+  `CRUCIBLE_BASE_BACKOFF_MS` (1 s) and doubles up to `CRUCIBLE_MAX_BACKOFF_MS` (5 min). After
+  `CRUCIBLE_MAX_ATTEMPTS` (10) attempts it is dead-lettered.
+- **Not retryable:** everything else, such as a decode error, a panic, `TooLarge`, a policy
+  command whose id was already used for another command, a message sent to an object of the wrong
+  kind (`WrongMessage`, `400`), or a queue message over 120 KiB. Domain code is deterministic, so
+  the message is dead-lettered at once.
+
+A lane stops at its first failure, so later messages to the same target wait behind it and keep
+their order. A rejected policy command is delivered, not failed: rejections are domain outcomes.
+[Outbox and delivery](/how-it-works/outbox-and-delivery/) explains the drain.
+
+## In a Worker: `ClientError`
+
+A Worker that calls objects through `crucible_cloudflare::Client` gets typed outcomes
+(`Sent::Accepted`, `Sent::Rejected`, `Sent::CommandIdReused`) or a
+[`ClientError`](/api/crucible_cloudflare/enum.ClientError.html). Its `status()` is what the router
+answers, `retryable()` and `defer()` are as above.
+
+| variant | status | retryable |
+|---|---|---|
+| `Model` (the model failed to build) | `500` | no |
+| `Binding` (the Durable Object namespace binding is missing, or refused the object's name) | `500` | no |
+| `UnknownObject` (not in the model, an empty id or key, or the wrong kind of object for the call) | `404` | no |
+| `InvalidCommandId` (checked before any call) | `400` | no |
+| `Encode`, `Decode` (a typed command, reply or state) | `500` | no |
+| `Call(CallError::Timeout)`, `Call(CallError::Transport)` | `503` | yes |
+| `Call(CallError::Status)` (the object's error) | the object's | the object's `retryable` |
+| `Call(CallError::Decode)` | `502` | no |
+
+A [`CallError::Status`](/api/crucible_cloudflare/enum.CallError.html) carries the object's
+`error`, `retryable` and `defer`. When an object's error body is not JSON (a platform error page,
+say), the front treats it as retryable if its status is `500` or above.

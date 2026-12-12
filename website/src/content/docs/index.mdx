@@ -1,0 +1,44 @@
+---
+title: Crucible
+description: A Rust framework for event-sourced backends on Cloudflare, and the deployment engine that ships them.
+template: splash
+hero:
+  tagline: Event-sourced domains in Rust, hosted by Durable Objects and deployed by native infrastructure as code.
+  actions:
+    - text: What is crucible
+      link: /start/what-is-crucible/
+      icon: right-arrow
+    - text: Build the bank
+      link: /tutorial/model/
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
+
+<CardGrid>
+  <Card title="Pure domain code" icon="pencil">
+    Aggregates, views and policies are types and pure functions: `decide`, `evolve`, `react`. No
+    I/O and no clock, so stories test them in memory against the SQL production runs.
+  </Card>
+  <Card title="One object, one database" icon="seti:db">
+    Each aggregate instance, view key and policy key is a Durable Object with its own SQLite
+    database. A command commits in one synchronous transaction.
+  </Card>
+  <Card title="Guarantees with proofs" icon="approve-check">
+    Idempotent commands, exactly-once effects, read-your-writes tokens and causal stamps. The tests
+    crash every storage step and inject faults into every delivery.
+  </Card>
+  <Card title="Deployment in Rust" icon="rocket">
+    A stack declares the Worker, D1, queues and R2. `plan` shows the change, `deploy` applies it
+    with write-ahead state, and `dev` runs it locally.
+  </Card>
+</CardGrid>
+
+## Start
+
+<CardGrid>
+  <LinkCard title="Install" description="The toolchain, worker-build and wrangler." href="/start/install/" />
+  <LinkCard title="Quick start" description="Run the bank locally and send it a command." href="/start/quick-start/" />
+  <LinkCard title="Tutorial" description="Build the bank step by step, then deploy it." href="/tutorial/model/" />
+  <LinkCard title="How it works" description="The object protocol, and why its guarantees hold." href="/how-it-works/object-protocol/" />
+</CardGrid>

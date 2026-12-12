@@ -1,0 +1,90 @@
+---
+title: Consistency tokens
+description: What a receipt's token holds, how it is encoded and capped, and how a read after it waits for exactly the view keys the command reached.
+sidebar:
+  order: 5
+---
+
+A view key applies events some time after the command that produced them commits. A consistency
+token closes that gap for the client that sent the command: a read after the token waits until the
+view key has applied what the command sent it. How to use tokens is on
+[Consistency tokens](/concepts/consistency-tokens/); this page is how they work.
+
+## What a token holds
+
+```rust snippet="website/snippets/tests/how_it_works.rs#token"
+```
+
+A token is a set of marks and a stamp. A mark names a view key and a position in a source stream:
+`(view, key, source, seq)`. It means "this view key must have applied `source` up to `seq`".
+
+The marks are computed at commit, from the commit's outbox. Every event the commit routes to a view
+key adds a mark for that key; several events from the same stream to the same key keep only the
+highest `seq`. The token is stored in the receipt, so a resend returns the same one.
+
+The stamp is the aggregate's causal clock after the commit. A client that sends it back with its
+next command has that command stamped later: see [Causal stamps](/how-it-works/causal-stamps/).
+
+A token covers the command's own events and nothing else. It has no marks for policies, queues or
+D1 projections. It also does not follow reactions: a read after the token of an `Open` waits for
+`Opened`, not for the `Deposited` that the `WelcomeBonus` policy sends in response.
+
+## Encoding
+
+A token travels as text: `ct2.` followed by the unpadded base64url of a JSON object.
+
+```text
+{"h":1809639014400000,"m":[["AccountSummary","a-1","Account/a-1",1]]}
+```
+
+`h` is the stamp; `m` lists the marks as `[view, key, source, seq]`. A command whose events reach
+no view key has an empty token, encoded as the empty string. Tokens of the first format, `ct1.`,
+hold marks only; they are still read, with a stamp of 0.
+
+Clients treat the text as opaque. `Token::merge` combines tokens, keeping the highest `seq` for
+each mark and the later stamp; a read after the merged token waits for all of them.
+
+## Caps
+
+A token comes from the client, so it is untrusted. `Token::decode` refuses:
+
+- text longer than 16 KiB (`MAX_TOKEN_LEN`), which is also the longest URL Cloudflare accepts;
+- more than 512 marks (`MAX_MARKS`);
+- anything without a known prefix, valid base64url, or the expected JSON.
+
+The router answers a refused token with 400. The marks cap bounds the work a forged token can cause:
+a waiting read checks its marks again after every delivery the key applies.
+
+A commit that routes events to more than 512 view keys produces a token that `Token::decode`
+refuses, in a read and in the `crucible-after` header alike. A client must not send such a token
+back.
+
+## A read after a token
+
+A read after a token goes to the view key's object, `GET /view/{view}/{key}?after=TOKEN` through the
+router. The object takes the marks addressed to itself and checks each against its checkpoint for
+that source:
+
+1. **No marks for this key.** The command sent it nothing, so there is nothing to wait for: 200 at
+   once.
+2. **Every checkpoint at or past its mark.** Caught up: 200 with the state.
+3. **Otherwise** the read waits. Each delivery the object applies wakes it to check again.
+
+When the wait runs out first, the read answers 202 with the state so far. The wait is
+`CRUCIBLE_READ_WAIT_MS` (5 s by default, at most 30 s); HTTP callers cannot choose it.
+
+The wait does not hold the object. Durable Objects interleave requests at awaits that are not
+storage operations, so deliveries keep arriving while a read waits. Each waiting read holds one
+waker, removed when the read ends; a read that times out leaves nothing behind.
+
+A delivery that was dead-lettered never arrives. A read after its token answers 202 when the wait
+runs out, never a false 200.
+
+## Why marks name keys
+
+A token could carry only the stream's version: "wait until you have applied `Account/a-1` up to
+seq 5". But a view key that seq 5 was never routed to would never receive it, and a read of that key
+would wait forever.
+
+Marks list the keys the command actually reached. A key without a mark answers at once, and a key
+with one waits only for a delivery that is already in an outbox. The read wait bounds even that.
