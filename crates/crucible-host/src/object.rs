@@ -1,9 +1,9 @@
 use std::{cell::Cell, sync::Arc};
 
 use crucible_core::{
-    Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, Message, Millis,
-    Model, ObjectKind, Outgoing, RecordInput, SendMeta, StoredEvent, StreamId, check_command_id,
-    fingerprint, hlc,
+    Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, MAX_OBJECT_NAME_LEN,
+    Message, Millis, Model, ObjectKind, Outgoing, RecordInput, SendMeta, StoredEvent, StreamId,
+    check_command_id, fingerprint, hlc,
 };
 
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
@@ -203,11 +203,16 @@ pub struct Object {
 }
 
 impl Object {
+    /// The object at `address`. Refused if the model does not define it
+    /// ([`HostError::UnknownObject`]) or if its object name is over
+    /// [`crucible_core::MAX_OBJECT_NAME_LEN`] bytes ([`HostError::ObjectNameTooLong`]), which no
+    /// platform can address: commands, records and reads to such an id all fail alike.
     pub fn new(model: Arc<Model>, address: Address) -> Result<Self, HostError> {
         let name = model.object_name(&address);
         if !model.contains(&address) {
             return Err(HostError::UnknownObject(name));
         }
+        model.check_object_name(&address)?;
         Ok(Self { model, address, name, limits: Limits::default(), ready: Cell::new(false) })
     }
 
@@ -588,6 +593,9 @@ impl Object {
     // Outbox and drain
     // -----------------------------------------------------------------------------------------
 
+    /// Stage `outbox` in the transaction that caused it. A message the platform could never
+    /// deliver (too large, or to an object whose name is too long to address) fails the commit
+    /// with [`HostError::TooLarge`], so the caller's transaction rolls back and writes nothing.
     fn enqueue(
         &self,
         conn: &dyn SqlConn,
@@ -598,6 +606,14 @@ impl Object {
             return Ok(None);
         }
         for outgoing in outbox {
+            // A view or policy key from `keys`, or an aggregate id a policy sends to.
+            if let Some(address) = outgoing.target.object() {
+                self.model.check_object_name(address).map_err(|error| HostError::TooLarge {
+                    what: format!("the object name of {}", error.address),
+                    bytes: error.bytes,
+                    limit: MAX_OBJECT_NAME_LEN,
+                })?;
+            }
             let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
             if body.len() > self.limits.max_message_bytes {
                 return Err(HostError::TooLarge {

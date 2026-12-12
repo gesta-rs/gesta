@@ -299,15 +299,19 @@ impl PolicyOf<Ledger> for Mirror {
 
 /// Every object that may hold an outbox after commands to ledger `id`: the ledger, its mirror,
 /// and the Mirror policy keys of both. Platforms that cannot list their objects (Durable Objects
-/// cannot) ask these for dead letters.
+/// cannot) ask these for dead letters. Objects whose names are too long to exist
+/// ([`crucible_core::MAX_OBJECT_NAME_LEN`]) are left out.
 pub fn senders(id: &str) -> Vec<Address> {
     let mirror = mirror_of(id);
-    vec![
+    [
         Address::aggregate(Ledger::NAME, id),
         Address::policy(Mirror::NAME, id),
         Address::aggregate(Ledger::NAME, &mirror),
         Address::policy(Mirror::NAME, &mirror),
     ]
+    .into_iter()
+    .filter(|sender| sender.check_object_name(MODEL).is_ok())
+    .collect()
 }
 
 pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {

@@ -1105,6 +1105,12 @@ impl Model {
         address.object_name(&self.name)
     }
 
+    /// Refuses `address` if its object name in this model is over
+    /// [`crate::MAX_OBJECT_NAME_LEN`] bytes ([`Address::check_object_name`]).
+    pub fn check_object_name(&self, address: &Address) -> Result<(), crate::ObjectNameTooLong> {
+        address.check_object_name(&self.name)
+    }
+
     pub fn parse_object_name(&self, object_name: &str) -> Option<Address> {
         Address::parse(&self.name, object_name).filter(|a| self.contains(a))
     }

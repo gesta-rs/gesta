@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crucible_conformance::{Driver, fixture, run_all};
+use crucible_conformance::{Driver, Failure, fixture, run_all};
 use crucible_core::Address;
 use crucible_host::{CommandRequest, CommandResponse, DeadLetter, ReadAfter, Snapshot};
 use serde::de::DeserializeOwned;
@@ -57,16 +57,39 @@ impl Http {
         }
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Failure> {
         let url = format!("{}{path}", self.base);
-        let mut response = self.agent.get(&url).call().map_err(|e| format!("GET {url}: {e}"))?;
+        let mut response = self.agent.get(&url).call().map_err(|e| no_answer("GET", &url, e))?;
         let status = response.status().as_u16();
-        let text = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        let text = response.body_mut().read_to_string().map_err(|e| no_answer("GET", &url, e))?;
         if status != 200 {
-            return Err(format!("GET {url}: {status} {text}"));
+            return Err(failed("GET", &url, status, &text));
         }
-        serde_json::from_str(&text).map_err(|e| format!("GET {url}: {e}: {text}"))
+        serde_json::from_str(&text)
+            .map_err(|e| failed("GET", &url, status, &format!("{e}: {text}")))
     }
+}
+
+/// A request that got no answer.
+fn no_answer(method: &str, url: &str, error: impl std::fmt::Display) -> Failure {
+    Failure { status: 0, error: format!("{method} {}: {error}", shorten(url)) }
+}
+
+/// `url`, cut to 120 characters: some ids are a kilobyte long.
+fn shorten(url: &str) -> String {
+    match url.char_indices().nth(120) {
+        Some((at, _)) => format!("{}…", &url[..at]),
+        None => url.to_string(),
+    }
+}
+
+/// An error answer: its status, and the error from its body (the whole body if not JSON).
+fn failed(method: &str, url: &str, status: u16, text: &str) -> Failure {
+    let error = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|body| body.get("error")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| text.to_string());
+    Failure { status, error: format!("{method} {}: {error}", shorten(url)) }
 }
 
 impl Driver for Http {
@@ -74,7 +97,7 @@ impl Driver for Http {
         &self,
         target: &Address,
         request: &CommandRequest,
-    ) -> Result<CommandResponse, String> {
+    ) -> Result<CommandResponse, Failure> {
         self.touched.borrow_mut().insert(target.key.clone());
         let url = format!(
             "{}/cmd/{}/{}/{}",
@@ -90,16 +113,17 @@ impl Driver for Http {
             .header("idempotency-key", &request.meta.command_id)
             .header("x-correlation-id", &request.meta.correlation_id)
             .send(request.payload.to_string())
-            .map_err(|e| format!("POST {url}: {e}"))?;
+            .map_err(|e| no_answer("POST", &url, e))?;
         let status = response.status().as_u16();
-        let text = response.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        let text = response.body_mut().read_to_string().map_err(|e| no_answer("POST", &url, e))?;
         match status {
-            200 | 409 | 422 => serde_json::from_str(&text).map_err(|e| format!("{e}: {text}")),
-            _ => Err(format!("POST {url}: {status} {text}")),
+            200 | 409 | 422 => serde_json::from_str(&text)
+                .map_err(|e| failed("POST", &url, status, &format!("{e}: {text}"))),
+            _ => Err(failed("POST", &url, status, &text)),
         }
     }
 
-    async fn read(&self, target: &Address) -> Result<Snapshot, String> {
+    async fn read(&self, target: &Address) -> Result<Snapshot, Failure> {
         self.get(&format!("/_crucible/read/{}", object_path(target)))
     }
 

@@ -103,9 +103,21 @@ A deferred refusal (`507` or `503` refolding) does not count as an attempt.
 | read wait after a token | 5,000 ms | var `CRUCIBLE_READ_WAIT_MS` | `202` with the state so far |
 | longest read wait | 30,000 ms | fixed | a larger `CRUCIBLE_READ_WAIT_MS` is cut to it |
 | clock drift | 60,000 ms | `Limits::max_drift` | a command whose `crucible-after` stamp is further ahead of the object's clock answers `400` |
+| object name (`{model}.{kind}:{name}/{key}`) | 1,024 bytes | fixed ([`MAX_OBJECT_NAME_LEN`](/api/crucible_core/constant.MAX_OBJECT_NAME_LEN.html)) | a command, record or read to that object answers `400`; a commit that would send a message to it answers `413`, nothing written |
 
 Command ids are scoped to one aggregate instance: the same key may name different commands on two
 instances.
+
+An object's name is its identity ([The object protocol](/how-it-works/object-protocol/#every-object-has-one-name)).
+A Durable Object keeps the name it was reached by only up to 1,024 bytes of UTF-8: past that, the
+object cannot learn which address it is. crucible refuses longer names on every platform, before anything
+is written. The whole name counts, so a key may be up to 1,024 bytes minus the length of
+`{model}.{kind}:{name}/`: 1,007 bytes for an account of the bank (`Bank.agg:Account/`).
+
+A view or policy key comes from `keys`, and a policy chooses the aggregate ids it sends to, so those
+are checked at the commit that would send to them. An aggregate's commit whose events reach a key
+over the limit answers `413`. A policy's commit that would send a command to an id over the limit
+fails the same way, and the aggregate dead-letters that delivery at once.
 
 A stamp is milliseconds since the Unix epoch shifted left by 10 bits
 ([`LOGICAL_BITS`](/api/crucible_core/hlc/constant.LOGICAL_BITS.html)), plus a counter. That gives
@@ -160,7 +172,7 @@ Domain names are checked when the model is built; every problem is reported at o
 | model | starts with an ASCII letter; then ASCII letters, digits and `_` (it prefixes the Durable Object class, `{Model}Domain` by default) |
 | aggregate, view, policy, projection, command | 1 to 64 characters: ASCII letters, digits, `_` and `-` |
 | binding | a JavaScript identifier: starts with an ASCII letter or `_`; then ASCII letters, digits and `_` |
-| object key (aggregate id, view key) | not empty; no other limit is checked |
+| object key (aggregate id, view or policy key) | not empty; with the model, kind and name, at most 1,024 bytes ([Tokens and ids](#tokens-and-ids)) |
 
 Infrastructure names are checked when the stack is declared:
 

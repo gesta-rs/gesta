@@ -26,9 +26,9 @@ pub trait Driver {
         &self,
         target: &Address,
         request: &CommandRequest,
-    ) -> Result<CommandResponse, String>;
+    ) -> Result<CommandResponse, Failure>;
 
-    async fn read(&self, target: &Address) -> Result<Snapshot, String>;
+    async fn read(&self, target: &Address) -> Result<Snapshot, Failure>;
 
     /// Read a view key after a consistency token, without settling first: the platform waits
     /// (in memory: runs deliveries) until the key has applied what the token lists, or gives up
@@ -49,6 +49,28 @@ pub trait Driver {
 
     /// Prefix for every id a run touches, so runs against a persistent deployment never collide.
     fn run_id(&self) -> String;
+}
+
+/// A request the platform answered with an error, or did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The HTTP status: what the front answers over HTTP, and in memory the status the error maps
+    /// to ([`crucible_host::HostError::status`]). `0` when the request got no answer.
+    pub status: u16,
+    /// The error's message, for people (and for checks that the platforms agree on it).
+    pub error: String,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.status, self.error)
+    }
+}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        failure.to_string()
+    }
 }
 
 /// Each scenario's name and outcome.
@@ -100,6 +122,7 @@ pub async fn run_all<D: Driver>(driver: &D) -> Report {
         deliveries_keep_per_source_order,
         policy_effects_apply_once,
         reads_after_a_token_see_the_write,
+        object_names_over_1024_bytes_are_refused,
     );
     report
         .results

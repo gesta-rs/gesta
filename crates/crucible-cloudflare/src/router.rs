@@ -36,7 +36,9 @@ pub const AFTER: &str = "crucible-after";
 /// | `GET /_crucible/storage/{kind}/{name}/{key}` | `200` `{bytes}`: the storage it uses |
 /// | `GET /_crucible/events/{aggregate}/{id}?after=&limit=` | `200` its history after `after` (default 0), at most `limit` events (default 1000), as stored: archived segments, then local rows |
 ///
-/// Ids and keys are URL path segments: percent-encode them (they may contain `/`).
+/// Ids and keys are URL path segments: percent-encode them (they may contain `/`). An id or key
+/// that makes an object name over [`crucible_core::MAX_OBJECT_NAME_LEN`] bytes (1,024, counting
+/// `{model}.{kind}:{name}/`) answers `400` before any object is reached.
 pub struct Router<'a> {
     client: &'a Client,
     admin: bool,

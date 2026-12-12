@@ -1,8 +1,8 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use crucible_core::{
-    Address, Aggregate, Command, CommandIdError, Handles, Json, Model, ObjectKind, SendMeta,
-    StoredEvent, StreamId, View, check_command_id,
+    Address, Aggregate, Command, CommandIdError, Handles, Json, Model, ObjectKind,
+    ObjectNameTooLong, SendMeta, StoredEvent, StreamId, View, check_command_id,
 };
 use crucible_host::{
     CommandRequest, CommandResponse, DeadLetter, ReadAfter, Receipt, Snapshot, Token,
@@ -38,6 +38,10 @@ pub enum ClientError {
     UnknownObject(String),
     #[error(transparent)]
     InvalidCommandId(#[from] CommandIdError),
+    /// The id or key makes an object name no Durable Object can carry
+    /// ([`crucible_core::MAX_OBJECT_NAME_LEN`]): refused before reaching one.
+    #[error(transparent)]
+    ObjectNameTooLong(#[from] ObjectNameTooLong),
     #[error(transparent)]
     Call(#[from] CallError),
     #[error("cannot encode {0}")]
@@ -51,7 +55,7 @@ impl ClientError {
     pub fn status(&self) -> u16 {
         match self {
             ClientError::UnknownObject(_) => 404,
-            ClientError::InvalidCommandId(_) => 400,
+            ClientError::InvalidCommandId(_) | ClientError::ObjectNameTooLong(_) => 400,
             ClientError::Call(error) => error.status(),
             ClientError::Model(_)
             | ClientError::Binding(_)
@@ -263,7 +267,8 @@ impl Client {
     }
 
     /// The stub for `target`, refusing addresses the model doesn't define (so junk never
-    /// instantiates an object).
+    /// instantiates an object) and ones whose object name is too long for the object to learn it
+    /// (the object would answer `400` without knowing which it is).
     fn stub(&self, target: &Address, kind: Option<ObjectKind>) -> Result<Stub, ClientError> {
         let defined = match target.kind {
             ObjectKind::Aggregate => self.model.aggregate(&target.name).is_some(),
@@ -275,6 +280,7 @@ impl Client {
         if !defined || target.key.is_empty() || kind.is_some_and(|kind| kind != target.kind) {
             return Err(ClientError::UnknownObject(name));
         }
+        self.model.check_object_name(target)?;
         self.namespace.get_by_name(&name).map_err(|e| ClientError::Binding(e.to_string()))
     }
 }

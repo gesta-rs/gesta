@@ -1,10 +1,10 @@
-use crucible_core::{Address, Json, SendMeta, StreamId};
+use crucible_core::{Address, Json, MAX_OBJECT_NAME_LEN, SendMeta, StreamId};
 use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Receipt, Snapshot, Token};
 use serde_json::json;
 
 use crate::{
-    Driver,
-    fixture::{Activity, Ledger, Mirror, Totals, mirror_of},
+    Driver, Failure,
+    fixture::{Activity, Ledger, MODEL, Mirror, Totals, mirror_of},
 };
 
 type Outcome = Result<(), String>;
@@ -279,4 +279,70 @@ pub(crate) async fn reads_after_a_token_see_the_write<D: Driver>(driver: &D) -> 
     // A resend returns the same token.
     let again = accepted(driver.send(&ledger(&id("a")), &credit(&id("c1"), 5)).await?)?;
     ensure(again.token == first.token, || format!("a resend must return the token: {again:?}"))
+}
+
+/// Object names are capped at [`MAX_OBJECT_NAME_LEN`] bytes, the longest a Durable Object keeps.
+/// A command or read whose own object's name is longer answers `400`; a commit whose events would
+/// reach a key with a longer name answers `413` and writes nothing; a name of exactly the limit
+/// works everywhere.
+pub(crate) async fn object_names_over_1024_bytes_are_refused<D: Driver>(driver: &D) -> Outcome {
+    let id = ids(driver, "names");
+    let base = id("n");
+    // An id that makes `address(id)`'s object name `bytes` long.
+    let sized = |address: fn(&str) -> Address, bytes: usize| -> String {
+        let pad = bytes.saturating_sub(address(&base).object_name_len(MODEL));
+        format!("{base}{}", "x".repeat(pad))
+    };
+    let totals = |key: &str| view(<Totals as crucible_core::View>::NAME, key);
+    let mirror = |key: &str| Address::policy(<Mirror as crucible_core::Policy>::NAME, key);
+
+    // The ledger's own name is one byte over: refused before any object is reached.
+    let over = ledger(&sized(ledger, MAX_OBJECT_NAME_LEN + 1));
+    let sent = driver.send(&over, &credit(&id("c1"), 1)).await;
+    ensure(over_the_limit(&sent, 400), || {
+        format!("a command to a name over the limit must answer 400, got {}", summary(&sent))
+    })?;
+    let read = driver.read(&over).await;
+    ensure(over_the_limit(&read, 400), || {
+        format!("a read of a name over the limit must answer 400, got {}", summary(&read))
+    })?;
+
+    // The ledger's name fits, but the Totals key its events go to is one byte over: the commit
+    // is refused whole.
+    let routed = ledger(&sized(totals, MAX_OBJECT_NAME_LEN + 1));
+    ensure(routed.object_name_len(MODEL) <= MAX_OBJECT_NAME_LEN, || {
+        "the fixture's ledger names must be shorter than its Totals names".into()
+    })?;
+    let sent = driver.send(&routed, &credit(&id("c2"), 1)).await;
+    ensure(over_the_limit(&sent, 413), || {
+        format!("routing to a key over the limit must answer 413, got {}", summary(&sent))
+    })?;
+    let snapshot = driver.read(&routed).await?;
+    ensure(snapshot.version == 0, || format!("a refused commit must write nothing: {snapshot:?}"))?;
+
+    // The longest name it reaches, the Mirror policy key, is exactly at the limit: it works.
+    let fits = sized(mirror, MAX_OBJECT_NAME_LEN);
+    ensure(mirror(&fits).object_name_len(MODEL) == MAX_OBJECT_NAME_LEN, || {
+        format!("the Mirror key must make a {MAX_OBJECT_NAME_LEN}-byte name")
+    })?;
+    let sent = driver.send(&ledger(&fits), &credit(&id("c3"), 4)).await;
+    ensure(matches!(sent, Ok(CommandResponse::Accepted { .. })), || {
+        format!("names at the limit must work, got {}", summary(&sent))
+    })?;
+    read_until(driver, &mirror(&fits), |s| s.version == 1).await?;
+    read_until(driver, &totals(&fits), |s| field(s, "balance") == json!(4)).await?;
+    Ok(())
+}
+
+/// Whether `result` is a refusal with `status` for a name over the limit.
+fn over_the_limit<T>(result: &Result<T, Failure>, status: u16) -> bool {
+    matches!(result, Err(f) if f.status == status && f.error.contains("over the 1024-byte limit"))
+}
+
+/// A request's result in a line: these scenarios' ids are too long to print whole.
+fn summary<T>(result: &Result<T, Failure>) -> String {
+    match result {
+        Ok(_) => "a success".into(),
+        Err(failure) => failure.to_string(),
+    }
 }

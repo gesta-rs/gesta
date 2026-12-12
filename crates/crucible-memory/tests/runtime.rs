@@ -1432,3 +1432,261 @@ fn a_commit_that_would_add_too_much_storage_is_refused_whole() {
     );
     assert_eq!(memory.read(&counter("c")).unwrap().version, 100, "nothing written");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Object names: at most 1,024 bytes, refused before anything is written, on every platform.
+// ---------------------------------------------------------------------------------------------
+
+mod names {
+    use super::*;
+    pub use crucible_core::{MAX_OBJECT_NAME_LEN as MAX, ObjectKind};
+
+    /// Names a view key, a policy key and a hub to forward to, so a test picks which is long.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crucible_core::Event)]
+    #[serde(tag = "type")]
+    pub enum Routed {
+        Routed { view: String, policy: String, to: Option<String> },
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct Route {
+        pub view: String,
+        pub policy: String,
+        pub to: Option<String>,
+    }
+
+    impl Command for Route {
+        const NAME: &'static str = "Route";
+        type Reply = ();
+        type Rejection = ();
+    }
+
+    pub struct Hub;
+
+    impl Aggregate for Hub {
+        const NAME: &'static str = "Hub";
+        type State = u64;
+        type Event = Routed;
+
+        fn initial() -> u64 {
+            0
+        }
+
+        fn evolve(routed: &mut u64, _: &Routed) {
+            *routed += 1;
+        }
+    }
+
+    impl Handles<Route> for Hub {
+        fn decide(_: &u64, r: &Route, _: &Cx<'_>) -> Result<Vec<Routed>, ()> {
+            let Route { view, policy, to } = r;
+            Ok(vec![Routed::Routed { view: view.clone(), policy: policy.clone(), to: to.clone() }])
+        }
+
+        fn reply(_: &u64, _: &[Routed]) {}
+    }
+
+    pub struct Seen;
+
+    impl View for Seen {
+        const NAME: &'static str = "Seen";
+        type State = u64;
+
+        fn initial(_: &str) -> u64 {
+            0
+        }
+    }
+
+    impl ViewOf<Hub> for Seen {
+        fn keys(e: &Envelope<Routed>) -> Keys {
+            let Routed::Routed { view, .. } = &e.event;
+            Keys::one(view)
+        }
+
+        fn evolve(seen: &mut u64, _: &Envelope<Routed>) {
+            *seen += 1;
+        }
+    }
+
+    /// Routes to the hub the event names, once (the forwarded route names none).
+    pub struct Forward;
+
+    impl Policy for Forward {
+        const NAME: &'static str = "Forward";
+    }
+
+    impl PolicyOf<Hub> for Forward {
+        fn keys(e: &Envelope<Routed>) -> Keys {
+            let Routed::Routed { policy, .. } = &e.event;
+            Keys::one(policy)
+        }
+
+        fn react(e: &Envelope<Routed>, effects: &mut Effects) {
+            if let Routed::Routed { to: Some(to), .. } = &e.event {
+                let route = Route { view: "v".into(), policy: "p".into(), to: None };
+                effects.send::<Hub, Route>(to, route);
+            }
+        }
+    }
+
+    pub fn model() -> Model {
+        Model::builder("Test")
+            .aggregate::<Hub>(|a| a.handles::<Route>())
+            .view::<Seen>(|v| v.of::<Hub>())
+            .policy::<Forward>(|p| p.of::<Hub>().sends::<Hub, Route>())
+            .build()
+            .unwrap()
+    }
+
+    /// A key that makes the object name of `{kind}:{name}/{key}` in [`model`] `bytes` long.
+    pub fn key(kind: ObjectKind, name: &str, bytes: usize) -> String {
+        "k".repeat(bytes - Address::new(kind, name, "").object_name_len("Test"))
+    }
+
+    pub fn route(command_id: &str, view: &str, policy: &str, to: Option<String>) -> CommandRequest {
+        let route = Route { view: view.into(), policy: policy.into(), to };
+        CommandRequest {
+            command: "Route".into(),
+            payload: serde_json::to_value(route).unwrap(),
+            meta: SendMeta { command_id: command_id.into(), ..SendMeta::default() },
+        }
+    }
+
+    /// A view key and a policy key: `long` for `kind`, short for the other.
+    pub fn keys(kind: ObjectKind, long: &str) -> (&str, &str) {
+        if kind == ObjectKind::View { (long, "p") } else { ("v", long) }
+    }
+
+    pub fn routed(view: &str, policy: &str) -> Json {
+        json!({ "type": "Routed", "view": view, "policy": policy, "to": null })
+    }
+
+    pub fn dead_letters(memory: &Memory) -> Vec<crucible_host::DeadLetter> {
+        memory
+            .journal()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                JournalEntry::DeadLettered { dead, .. } => Some(dead),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn an_object_whose_name_is_over_1024_bytes_is_refused_on_every_call() {
+    use names::{MAX, ObjectKind};
+    let memory = Memory::new(names::model());
+    let hub = |bytes| Address::aggregate("Hub", names::key(ObjectKind::Aggregate, "Hub", bytes));
+    let seed = SendMeta { command_id: "seed".into(), ..SendMeta::default() };
+
+    // At the limit: commands, records and reads work.
+    let fits = hub(MAX);
+    assert_eq!(fits.object_name_len("Test"), MAX);
+    let accepted = memory.send(&fits, &names::route("r", "v", "p", None)).unwrap();
+    assert!(matches!(accepted, CommandResponse::Accepted { .. }), "{accepted:?}");
+    memory.record(&fits.stream().unwrap(), &[names::routed("v", "p")], &seed).unwrap();
+    assert_eq!(memory.read(&fits).unwrap().version, 2);
+
+    // One byte over: refused with 400 before the object is touched, however it is reached.
+    let over = hub(MAX + 1);
+    let refused = |error: HostError| {
+        assert!(
+            matches!(&error, HostError::ObjectNameTooLong(e) if e.bytes == MAX + 1),
+            "{error:?}"
+        );
+        assert_eq!(error.status(), 400);
+        assert!(error.to_string().ends_with("is 1025 bytes, over the 1024-byte limit"), "{error}");
+    };
+    refused(memory.send(&over, &names::route("r", "v", "p", None)).unwrap_err());
+    refused(memory.record(&over.stream().unwrap(), &[names::routed("v", "p")], &seed).unwrap_err());
+    refused(memory.read(&over).unwrap_err());
+    for (kind, name) in [(ObjectKind::View, "Seen"), (ObjectKind::Policy, "Forward")] {
+        let key = names::key(kind, name, MAX + 1);
+        refused(memory.read(&Address::new(kind, name, key)).unwrap_err());
+    }
+    memory.settle().unwrap();
+    assert!(names::dead_letters(&memory).is_empty());
+}
+
+#[test]
+fn a_commit_routing_to_a_key_whose_name_is_too_long_writes_nothing() {
+    use names::{MAX, ObjectKind};
+    for (kind, name) in [(ObjectKind::View, "Seen"), (ObjectKind::Policy, "Forward")] {
+        let memory = Memory::new(names::model());
+        let hub = Address::aggregate("Hub", "h");
+        let key = |bytes| names::key(kind, name, bytes);
+        let route = |id: &str, long: &str| {
+            let (view, policy) = names::keys(kind, long);
+            names::route(id, view, policy, None)
+        };
+
+        // At the limit: committed and delivered.
+        let fits = key(MAX);
+        memory.send(&hub, &route("fits", &fits)).unwrap();
+        memory.settle().unwrap();
+        assert_eq!(memory.read(&Address::new(kind, name, fits)).unwrap().version, 1);
+
+        // One byte over: the commit is refused with 413, and nothing is written.
+        let over = key(MAX + 1);
+        let error = memory.send(&hub, &route("over", &over)).unwrap_err();
+        let shown = format!("the object name of {kind}:{name}/{}…", "k".repeat(40));
+        assert!(
+            matches!(&error, HostError::TooLarge { what, bytes, limit }
+                if *what == shown && *bytes == MAX + 1 && *limit == MAX),
+            "{error:?}"
+        );
+        assert_eq!(error.status(), 413);
+        assert_eq!(memory.read(&hub).unwrap().version, 1, "nothing written");
+        assert_eq!(memory.pending().unwrap(), 0, "no outbox row");
+        // No receipt was kept: the same command is decided again, and refused again.
+        let again = memory.send(&hub, &route("over", &over)).unwrap_err();
+        assert_eq!(again, error);
+        // Recorded events route to views the same way (records never reach policies).
+        if kind == ObjectKind::View {
+            let seed = SendMeta { command_id: "seed".into(), ..SendMeta::default() };
+            let recorded =
+                memory.record(&hub.stream().unwrap(), &[names::routed(&over, "p")], &seed);
+            assert_eq!(recorded.unwrap_err(), error);
+            assert_eq!(memory.read(&hub).unwrap().version, 1, "nothing written");
+        }
+        memory.settle().unwrap();
+        assert!(names::dead_letters(&memory).is_empty());
+    }
+}
+
+#[test]
+fn a_policy_command_to_an_id_whose_name_is_too_long_fails_its_commit() {
+    use names::{MAX, ObjectKind};
+    let memory = Memory::new(names::model());
+    let hub = Address::aggregate("Hub", "h");
+    let forward = Address::policy("Forward", "p");
+    let id = |bytes| names::key(ObjectKind::Aggregate, "Hub", bytes);
+
+    // At the limit: the policy's command is delivered.
+    memory.send(&hub, &names::route("fits", "v", "p", Some(id(MAX)))).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.read(&Address::aggregate("Hub", id(MAX))).unwrap().version, 1);
+    let applied = memory.read(&forward).unwrap().version;
+
+    // One byte over: the hub commits (its own keys are short), but the policy's commit that
+    // would send the command fails whole. It is not retryable, so the hub dead-letters the event
+    // at once, and the policy carries on with later events.
+    memory.send(&hub, &names::route("over", "v", "p", Some(id(MAX + 1)))).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.read(&forward).unwrap().version, applied, "nothing written");
+    let dead = names::dead_letters(&memory);
+    assert_eq!(dead.len(), 1, "{dead:?}");
+    assert_eq!(dead[0].target, "Test.policy:Forward/p");
+    assert_eq!(dead[0].attempts, 1);
+    let expected = format!(
+        "the object name of agg:Hub/{}… is 1025 bytes, over the 1024-byte limit",
+        "k".repeat(40)
+    );
+    assert_eq!(dead[0].error, expected);
+    assert_eq!(memory.pending().unwrap(), 0);
+
+    memory.send(&hub, &names::route("after", "v", "p", None)).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.read(&forward).unwrap().version, applied + 1);
+}
