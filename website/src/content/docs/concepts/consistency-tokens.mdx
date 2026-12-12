@@ -57,7 +57,8 @@ GET /view/SkuSummary/sku-1?after=ct2.…
 The read answers 200 with `{version, state}` once the key has applied the command. The wait happens
 inside the view key's Durable Object, and every delivery the key applies wakes it, so nothing polls.
 If the key has not caught up within `CRUCIBLE_READ_WAIT_MS` (5,000 ms by default, at most 30,000),
-the read answers 202 with the state so far. A malformed token is refused with 400.
+the read answers 202 with the state so far. A malformed token is refused with 400. A read after an
+overflowed token (`token_overflowed` in its receipt) answers 202 at once.
 
 A delivery that is dead-lettered never arrives, so a read waiting for it answers 202 when the wait
 runs out.
@@ -87,10 +88,13 @@ A command whose events reach no view key still gets a token. It holds the comman
 and no marks.
 
 :::caution
-A token is refused when it is over 16 KiB or holds more than 512 marks: a read after it, or a
-`crucible-after` header carrying it, answers 400. The receipt's token is not capped. A command whose
-events reach more than 512 view keys, or whose marks encode past 16 KiB, gets a token that cannot be
-used.
+A token lists at most 512 marks and 16 KiB encoded. A command whose events reach more view keys
+than fit gets a token holding its stamp alone, and its receipt says `"token_overflowed": true`. With
+UUID keys the length cap binds first, at about 115 view keys. That token still orders the next
+command through `crucible-after`. A read after it cannot confirm anything, so it answers 202 at once
+with the state so far. A merge with an overflowed token is overflowed too.
+
+A token a client sends over either cap was not issued by crucible, and is refused with 400.
 :::
 
 ## Order the next command: `crucible-after`

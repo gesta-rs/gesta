@@ -40,7 +40,7 @@ These are answers, not failures.
 | `422` | `decide` rejected the command; nothing was written | `{"outcome": "rejected", "rejection": …}` |
 | `409` | this aggregate instance already accepted a different command under the same `Idempotency-Key`: another command name, payload or context | `{"outcome": "command_id_reused", "command_id": …}` |
 | `200` | a view read, or a read after a token once the view key has caught up | `{"version": …, "state": …}` |
-| `202` | a read after a token whose wait (`CRUCIBLE_READ_WAIT_MS`) ran out first | `{"version": …, "state": …}`, missing some of the token's events |
+| `202` | a read after a token whose wait (`CRUCIBLE_READ_WAIT_MS`) ran out first, or at once after an overflowed token | `{"version": …, "state": …}`, missing some of the token's events, or not known to have them |
 
 The context is what the Worker passes to `Router::context`, such as the authenticated actor.
 Sending a rejected command again decides it again, against the state at that moment. A resent
@@ -59,7 +59,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `ClockDrift` | the stamp of the command's `crucible-after` token is more than 60 s ahead of the object's clock | no |
 | `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_crucible/*` route unless the router enables them | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
-| `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB, send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `CRUCIBLE_MAX_COMMIT_BYTES` of storage; nothing was written | no |
+| `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB (over 120 KiB to a queue), send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `CRUCIBLE_MAX_COMMIT_BYTES` of storage; nothing was written | no |
 | `500` | `Panicked` | domain code panicked; the transaction was rolled back | no |
 | `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
 | `500` | `Identity`, `SchemaTooNew`, `Corrupt` | the object's storage belongs to another name, was written by newer code, or cannot be read | no |
@@ -107,7 +107,7 @@ separately, inside a `200`, and the sender records the outcome:
   `CRUCIBLE_MAX_ATTEMPTS` (10) attempts it is dead-lettered.
 - **Not retryable:** everything else, such as a decode error, a panic, `TooLarge`, a policy
   command whose id was already used for another command, a message sent to an object of the wrong
-  kind (`WrongMessage`, `400`), or a queue message over 120 KiB. Domain code is deterministic, so
+  kind (`WrongMessage`, `400`). Domain code is deterministic, so
   the message is dead-lettered at once.
 
 A lane stops at its first failure, so later messages to the same target wait behind it and keep

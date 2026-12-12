@@ -29,7 +29,10 @@ story fails on a message it does not assert.
 
 The message is written to the policy object's outbox, in the transaction that applies the event.
 The object's alarm sends its `queue:RESTOCK` lane with `send_batch`, and deletes the rows once the
-queue has accepted them. A message too large for a queue is never sent: it is dead-lettered at once.
+queue has accepted them.
+
+A message too large for a queue (over 120 KiB with its envelope) is refused in the transaction that
+would stage it: the policy's delivery fails with `TooLarge` and is dead-lettered at the aggregate.
 [Limits](/reference/limits/) has the batch and message sizes.
 
 Delivery is at least once. When the queue's answer is lost, the outbox sends the message again,

@@ -41,8 +41,12 @@ A token travels as text: `ct2.` followed by the unpadded base64url of a JSON obj
 no view key has an empty token, encoded as the empty string. Tokens of the first format, `ct1.`,
 hold marks only; they are still read, with a stamp of 0.
 
+A token whose marks do not fit the caps below encodes its stamp alone, flagged as overflowed:
+`{"h": …, "m": [], "o": true}`.
+
 Clients treat the text as opaque. `Token::merge` combines tokens, keeping the highest `seq` for
-each mark and the later stamp; a read after the merged token waits for all of them.
+each mark and the later stamp; a read after the merged token waits for all of them. A merge is
+overflowed if either side is.
 
 ## Caps
 
@@ -55,15 +59,17 @@ A token comes from the client, so it is untrusted. `Token::decode` refuses:
 The router answers a refused token with 400. The marks cap bounds the work a forged token can cause:
 a waiting read checks its marks again after every delivery the key applies.
 
-A commit that routes events to more than 512 view keys produces a token that `Token::decode`
-refuses, in a read and in the `crucible-after` header alike. A client must not send such a token
-back.
+`Token::encode` never produces what `decode` refuses. A commit that routes events to more view
+keys than fit (over 512 marks, or past 16 KiB encoded) gets an overflowed token: its stamp, and no
+marks. Its receipt says `"token_overflowed": true`. The stamp still orders the next command
+through `crucible-after`.
 
 ## A read after a token
 
 A read after a token goes to the view key's object, `GET /view/{view}/{key}?after=TOKEN` through the
 router. The object takes the marks addressed to itself and checks each against its checkpoint for
-that source:
+that source. An overflowed token cannot say which keys the command reached, so it never confirms:
+the read answers 202 with the state at once. Otherwise:
 
 1. **No marks for this key.** The command sent it nothing, so there is nothing to wait for: 200 at
    once.

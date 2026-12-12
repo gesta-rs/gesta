@@ -98,8 +98,8 @@ A deferred refusal (`507` or `503` refolding) does not count as an attempt.
 |---|---|---|---|
 | command id (`Idempotency-Key`) | 1 to 128 bytes of printable ASCII, no spaces | fixed ([`MAX_COMMAND_ID_LEN`](/api/crucible_core/constant.MAX_COMMAND_ID_LEN.html)) | `400` |
 | reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/crucible_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
-| consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/crucible_host/constant.MAX_TOKEN_LEN.html)) | `400` |
-| marks in one token | 512 | fixed ([`MAX_MARKS`](/api/crucible_host/constant.MAX_MARKS.html)) | `400` |
+| consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/crucible_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
+| marks in one token | 512 | fixed ([`MAX_MARKS`](/api/crucible_host/constant.MAX_MARKS.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
 | read wait after a token | 5,000 ms | var `CRUCIBLE_READ_WAIT_MS` | `202` with the state so far |
 | longest read wait | 30,000 ms | fixed | a larger `CRUCIBLE_READ_WAIT_MS` is cut to it |
 | clock drift | 60,000 ms | `Limits::max_drift` | a command whose `crucible-after` stamp is further ahead of the object's clock answers `400` |
@@ -149,18 +149,20 @@ id) and sent in batches:
 
 | limit | value | platform limit | at the limit |
 |---|---|---|---|
-| one message, as sent | 120 KiB (122,880 bytes) | 128 KB | dead-lettered at once, not retried |
+| one message, as sent | 120 KiB (122,880 bytes) | 128 KB | the policy's commit fails with `413`, nothing written ([`MAX_QUEUE_MESSAGE_BYTES`](/api/crucible_host/constant.MAX_QUEUE_MESSAGE_BYTES.html)) |
 | messages per batch | 100 | 100 | the next batch |
 | bytes per batch | 240 KiB | 256 KB | the next batch |
 
 :::caution
-The 120 KiB queue limit is checked at delivery, not at commit. A commit may enqueue a message up to
-`max_message_bytes` (7 MB); the commit succeeds and the message is then dead-lettered. Keep queue
-messages small, or put large payloads in D1 or R2 and enqueue a reference.
+A queue message is capped at 120 KiB, far below the 7 MB of other outbox messages. A policy whose
+reaction enqueues more fails in the transaction that would stage it: nothing is written, and the
+event's delivery to the policy is dead-lettered at the aggregate. Keep queue messages small, or
+put large payloads in D1 or R2 and enqueue a reference.
 :::
 
-Queues and consumers you declare take Cloudflare's defaults for any setting left unset: no
-delivery delay and four days' retention (345,600 s) for a queue. See
+A queue you declare takes Cloudflare's defaults for any setting left unset when it is created: no
+delivery delay and four days' retention (345,600 s; at most 86,400 s on the Workers Free plan).
+An existing queue keeps the value it has. See
 [Queue](/reference/providers/queue/) and [QueueConsumer](/reference/providers/queue-consumer/).
 
 ## Names

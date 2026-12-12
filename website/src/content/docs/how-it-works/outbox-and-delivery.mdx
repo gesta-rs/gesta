@@ -53,9 +53,9 @@ doubling each time, capped at 5 minutes. After `max_attempts` (10) attempts, the
 first.
 
 Some failures are final at once: a message that does not decode, a delivery whose handler
-panicked, a policy command whose id was reused for a different command, a queue message over
-120 KiB. They go to the dead letters on the first attempt, so a poison message never blocks its
-lane for long.
+panicked, a policy command whose id was reused for a different command, a delivery refused as
+`TooLarge` (such as a policy enqueuing a queue message over 120 KiB). They go to the dead letters on
+the first attempt, so a poison message never blocks its lane for long.
 
 Calls between objects have a timeout (`CRUCIBLE_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
 retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's

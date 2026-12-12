@@ -938,15 +938,24 @@ fn a_token_covers_the_commands_own_events_only() {
 }
 
 #[test]
-fn a_token_over_512_marks_does_not_decode() {
+fn a_token_over_512_marks_is_issued_overflowed() {
     use crucible_host::{MAX_MARKS, Mark};
-    let mut token = Token::new();
+    let mut token = Token::new().with_hlc(42);
     for n in 0..=MAX_MARKS {
         let source = StreamId::new("Item", format!("sku-{n}"));
         token.add(Mark { view: "SkuSummary".into(), key: format!("sku-{n}"), source, seq: 1 });
     }
-    // Encoding does not cap the marks; reading the token back refuses it.
-    assert!(Token::decode(&token.encode()).is_err());
+    // Encoding never makes what decoding refuses: the marks that do not fit are dropped, and the
+    // token keeps its stamp, flagged as overflowed.
+    let read = Token::decode(&token.encode()).expect("an issued token always decodes");
+    assert!(read.overflowed());
+    assert_eq!(read.hlc(), 42);
+    assert_eq!(read.marks().count(), 0);
+
+    // A merge with an overflowed token is overflowed too.
+    let mut merged = Token::new();
+    merged.merge(&read);
+    assert!(merged.overflowed());
 }
 
 // ---------------------------------------------------------------------------------------------
