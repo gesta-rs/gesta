@@ -4,9 +4,11 @@
 //! on a stack that says [`Stack::is_dev`]. From what it declares, `dev` renders
 //! `.crucible/dev/{stage}/wrangler.jsonc`: the Worker's main module, its Durable Object classes,
 //! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
-//! stack's consumers of those queues, and vars; secrets that have a value go to `.dev.vars`.
-//! It then applies the migrations to the local databases and runs `wrangler dev`. Local state
-//! lives in `.crucible/dev/{stage}/state`. Nothing in the account is touched.
+//! stack's consumers of those queues, R2 buckets, Secrets Store secrets and vars; Worker secrets
+//! that have a value go to `.dev.vars`. It then applies the migrations to the local databases,
+//! puts each Secrets Store secret's value in the local store (`wrangler secrets-store secret
+//! create`, the value on stdin) and runs `wrangler dev`. Local state lives in
+//! `.crucible/dev/{stage}/state`. Nothing in the account is touched.
 
 use std::{
     io::{IsTerminal, Write as _},
@@ -17,13 +19,13 @@ use std::{
 
 use crucible_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
 use crucible_iac::style::{self, ColorChoice, Role, Styles};
-use crucible_iac::{Declared, Input, Resource, Stack, StageId};
+use crucible_iac::{Declared, Input, Resource, Secret, Stack, StageId};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, Source, StoreSecret,
-    WorkerScript, api::set, providers,
+    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, SecretsStore, Source,
+    StoreSecret, WorkerScript, api::set, providers,
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -44,6 +46,18 @@ pub struct DevConfig {
     pub migrations: Vec<(String, String, Vec<MigrationFile>)>,
     /// Inline modules to write (under `worker/`), when the main module is not a file.
     pub modules: Vec<(String, String)>,
+    /// Secrets Store secrets to put in the local store before `wrangler dev` starts.
+    pub store_secrets: Vec<LocalStoreSecret>,
+}
+
+/// A Secrets Store secret for the local store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalStoreSecret {
+    /// The local store's id.
+    pub store: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub value: Secret,
 }
 
 fn props<R: Resource + DeserializeOwned>(declared: &Declared) -> Result<R, String> {
@@ -97,6 +111,18 @@ fn bucket_name(stack: &Stack, input: &Input<String>) -> Result<String, String> {
     }
 }
 
+/// The local id of the Secrets Store `input` names: a declared [`SecretsStore`]'s fixed name or a
+/// local one, or the literal id.
+fn store_id(stack: &Stack, input: &Input<String>) -> Result<String, String> {
+    match referenced::<SecretsStore>(stack, input)? {
+        Some(declared) => {
+            let store: SecretsStore = props(declared)?;
+            Ok(store.name.unwrap_or_else(|| local_name(stack.stage(), &declared.fqn)))
+        }
+        None => input.get().cloned().map_err(|e| e.to_string()),
+    }
+}
+
 /// Render the local configuration for Worker `worker` (or the stack's only Worker), with paths
 /// under `dir` (absolute, so wrangler can run from anywhere).
 pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConfig, String> {
@@ -141,7 +167,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     };
 
     let (mut objects, mut databases, mut producers) = (Vec::new(), Vec::new(), Vec::new());
-    let mut buckets = Vec::new();
+    let (mut buckets, mut store_bindings, mut store_secrets) = (Vec::new(), Vec::new(), Vec::new());
     let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
     for binding in &script.bindings {
         match binding {
@@ -186,14 +212,34 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
                     dev_vars.push((name.clone(), value));
                 }
             }
-            // Local Secrets Store values can only be set by hand (`wrangler secrets-store`), so
-            // the value goes to `.dev.vars`, where `crucible_cloudflare::secret` falls back to it.
-            Binding::StoreSecret { name, secret_name, .. } => {
-                if let Some(target) = referenced::<StoreSecret>(stack, secret_name)? {
-                    let secret: StoreSecret = props(target)?;
-                    if let Ok(value) = secret.value.reveal() {
-                        dev_vars.push((name.clone(), value));
+            // Bound from the local store, which `dev` fills before wrangler starts. A secret with
+            // no value in this process is left out, as a Worker secret is.
+            Binding::StoreSecret { name, store_id: store, secret_name } => {
+                match referenced::<StoreSecret>(stack, secret_name)? {
+                    Some(target) => {
+                        let secret: StoreSecret = props(target)?;
+                        if secret.value.reveal().is_err() {
+                            continue;
+                        }
+                        let local = LocalStoreSecret {
+                            store: store_id(stack, &secret.store)?,
+                            name: secret.name.unwrap_or_else(|| local_name(stage, &target.fqn)),
+                            scopes: secret.scopes,
+                            value: secret.value,
+                        };
+                        store_bindings.push(json!({
+                            "binding": name,
+                            "store_id": local.store,
+                            "secret_name": local.name,
+                        }));
+                        store_secrets.push(local);
                     }
+                    // Named literally: bound as it is, and its value is the user's to set.
+                    None => store_bindings.push(json!({
+                        "binding": name,
+                        "store_id": store_id(stack, store)?,
+                        "secret_name": secret_name.get().map_err(|e| e.to_string())?,
+                    })),
                 }
             }
         }
@@ -250,10 +296,13 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     if !buckets.is_empty() {
         set(&mut config, "r2_buckets", json!(buckets));
     }
+    if !store_bindings.is_empty() {
+        set(&mut config, "secrets_store_secrets", json!(store_bindings));
+    }
     if !vars.is_empty() {
         set(&mut config, "vars", Json::Object(vars));
     }
-    Ok(DevConfig { config, dev_vars, migrations, modules })
+    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets })
 }
 
 /// A `.dev.vars` value: double-quoted, with backslashes, quotes and newlines escaped.
@@ -320,7 +369,8 @@ usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only
                      [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
-buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.
+buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
+.crucible/dev/STAGE/ and touches nothing in the account.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.";
 
 #[derive(Debug)]
@@ -487,6 +537,9 @@ async fn dev(
             return Err(format!("applying the migrations of {binding} failed ({status})"));
         }
     }
+    for secret in &rendered.store_secrets {
+        seed(wrangler(&[]), secret)?;
+    }
     let status = wrangler(&["dev", "--port", &args.port])
         .args(&args.wrangler)
         .status()
@@ -494,13 +547,38 @@ async fn dev(
     Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+/// Put `secret` in the local store with `command` (wrangler, with the stage's config and state),
+/// replacing any value it held. The value goes on stdin, never on the command line, and wrangler's
+/// output (which never shows it) is printed only if it fails.
+fn seed(mut command: Command, secret: &LocalStoreSecret) -> Result<(), String> {
+    let failed = |e: &dyn std::fmt::Display| format!("setting local secret {}: {e}", secret.name);
+    let value = secret.value.reveal().map_err(|e| failed(&e))?;
+    command
+        .args(["secrets-store", "secret", "create", &secret.store, "--name", &secret.name])
+        .args(["--scopes", &secret.scopes.join(",")])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|e| failed(&format!("cannot run npx: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(value.as_bytes()).map_err(|e| failed(&e))?;
+    }
+    let output = child.wait_with_output().map_err(|e| failed(&e))?;
+    if !output.status.success() {
+        let said =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        return Err(failed(&format!("{}\n{}", output.status, said.trim())));
+    }
+    println!("Set local Secrets Store secret {} in {}", secret.name, secret.store);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crucible_core::Migration;
-    use crucible_iac::Secret;
 
     use super::*;
-    use crate::{ConsumerSettings, Module, SecretsStore};
+    use crate::{ConsumerSettings, Module};
 
     #[test]
     fn a_stack_renders_as_wrangler_config() {
@@ -556,21 +634,30 @@ mod tests {
                     "consumers": [{ "queue": "app-dev-jobs", "max_batch_size": 10, "max_batch_timeout": 2 }],
                 },
                 "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "app-dev-archive" }],
+                "secrets_store_secrets": [{
+                    "binding": "STORED",
+                    "store_id": "app-dev-store",
+                    "secret_name": "app-dev-stored",
+                }],
                 "vars": { "MODE": "local" },
             })
         );
         let mut dev_vars = rendered.dev_vars.clone();
         dev_vars.sort();
-        // A Secrets Store secret goes to `.dev.vars` too, where `crucible_cloudflare::secret`
-        // finds it as a text binding.
         assert_eq!(
             dev_vars,
-            [
-                ("KEY".to_owned(), "s3cr\"et".to_owned()),
-                ("STORED".to_owned(), "from-the-store".to_owned()),
-                ("UNSET".to_owned(), "x".to_owned()),
-            ]
+            [("KEY".to_owned(), "s3cr\"et".to_owned()), ("UNSET".to_owned(), "x".to_owned())]
         );
+        // A Secrets Store secret is bound for real, from the local store, which `dev` fills.
+        let [seed] = rendered.store_secrets.as_slice() else {
+            panic!("one store secret to seed: {:?}", rendered.store_secrets)
+        };
+        assert_eq!((seed.store.as_str(), seed.name.as_str()), ("app-dev-store", "app-dev-stored"));
+        assert_eq!(
+            (seed.scopes.clone(), seed.value.reveal().unwrap()),
+            (vec!["workers".to_owned()], "from-the-store".to_owned())
+        );
+        assert!(!format!("{rendered:?}").contains("from-the-store"), "Debug shows no store value");
         assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
         assert_eq!(rendered.migrations[0].1, "migrations/ledger");
         assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);

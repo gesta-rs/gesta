@@ -48,8 +48,8 @@ The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
 State is sealed (encrypted) with CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE, from the
 environment or any secret source. With one set, a stage with no state is sealed by its first run,
 and a stage with state only by state seal: other commands refuse it until then. Once sealed, every
-run needs one of them. At a terminal, a sealed stage asks for its passphrase, and state seal asks for a new one when
-neither is set. state rekey takes the new key from CRUCIBLE_NEW_STATE_KEY or
+run needs one of them. At a terminal, a sealed stage asks for its passphrase, and state seal asks
+for a new one when neither is set. state rekey takes the new key from CRUCIBLE_NEW_STATE_KEY or
 CRUCIBLE_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
 
 --color is auto (the default), always or never. Under auto, output is coloured when it goes to a

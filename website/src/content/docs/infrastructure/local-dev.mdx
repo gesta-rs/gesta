@@ -112,13 +112,16 @@ cargo run -p bank-infra -- dev --port 8788 -- --var CRUCIBLE_FAULT_DELIVER:0.3
 ## Secrets
 
 `dev` looks secrets up through the same [secret sources](/infrastructure/secrets/) as the other
-commands. A secret with a value is written to `.crucible/dev/STAGE/.dev.vars`, which wrangler reads, as
-`NAME="value"`. The file is readable only by its owner, and is removed when the Worker has no
-secrets.
+commands. A Worker secret with a value is written to `.crucible/dev/STAGE/.dev.vars`, which wrangler
+reads, as `NAME="value"`. The file is readable only by its owner, and is removed when the Worker has
+no secrets.
 
-A [Secrets Store secret](/reference/providers/store-secret/) is written there too, under its
-binding's name. wrangler's local store takes values only by hand, and `crucible_cloudflare::secret`
-reads a text binding of the same name, so the Worker's code is the same locally and deployed.
+A [Secrets Store secret](/reference/providers/store-secret/) is bound as it is deployed, from
+wrangler's local store. Before wrangler starts, `dev` puts each value there with
+`wrangler secrets-store secret create`, the value on stdin, replacing what the store held. The
+local store and secret are named like the other local resources (`bank-STAGE-secrets`,
+`bank-STAGE-access-key-secret`), and live in the stage's local state. The Worker reads the value
+through the same binding call as in production.
 
 A secret may be missing locally. The bank skips its access key under `dev` when no source holds
 `BANK_ACCESS_KEY`. A deploy without one makes a key of the stage's own if its state is sealed, and

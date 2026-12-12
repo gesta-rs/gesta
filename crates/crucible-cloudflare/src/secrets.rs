@@ -28,8 +28,8 @@ pub enum SecretError {
 
 /// The value of the Secrets Store secret bound as `binding`.
 ///
-/// A text binding of the same name is returned as it is: a `secret_text`, or a `.dev.vars` entry,
-/// which is where `dev` puts a store secret's value. Never panics.
+/// A text binding of the same name is returned as it is (a `secret_text`, or a `.dev.vars`
+/// entry), so a Worker can take the value from either kind of binding. Never panics.
 ///
 /// ```ignore
 /// const ACCESS_KEY: Binding<StoreSecret> = Binding::new("ACCESS_KEY");
@@ -51,7 +51,11 @@ pub async fn secret(env: &Env, binding: Binding<StoreSecret>) -> Result<String, 
         .ok_or_else(|| SecretError::NotASecret(name.to_owned()))?;
     let failed =
         |e: JsValue| SecretError::Failed { name: name.to_owned(), message: js_message(&e) };
-    let returned = get.call0(&bound).map_err(failed)?;
+    // Under workerd a Secrets Store binding can be an RPC stub (it is under `wrangler dev`):
+    // every property it is asked for, `call` included, names a remote method, so
+    // `get.call(bound)` (what `call0` does) asks the store for a method `call`, and fails.
+    // `Reflect.apply` calls `get` itself, without looking anything up.
+    let returned = js_sys::Reflect::apply(&get, &bound, &js_sys::Array::new()).map_err(failed)?;
     // `get()` returns a promise; resolving also accepts a plain value.
     let value = JsFuture::from(js_sys::Promise::resolve(&returned)).await.map_err(failed)?;
     value.as_string().ok_or_else(|| SecretError::Empty(name.to_owned()))
