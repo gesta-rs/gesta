@@ -603,24 +603,45 @@ pub enum Sealing {
     Plain,
     /// The stage was sealed, and a key given opened it.
     Sealed,
-    /// The stage was plaintext (or being sealed when a run stopped), a key was given, and
-    /// opening sealed it.
+    /// The stage was empty, or plaintext and sealing was asked for (or being sealed when a run
+    /// stopped), a key was given, and opening sealed it.
     SealedNow,
 }
 
-/// Open `stage` under its lock: seal it if it is plaintext and `wrappers` is not empty, finish
-/// sealing or a rotation a crash interrupted, and check that every row opens. Sealing writes the
-/// keyring marked `sealing`, each row sealed, then the keyring unmarked; until the mark is gone
-/// plaintext rows are accepted, so a crash anywhere converges on the next locked run.
+/// Open `stage` under its lock, and check that every row opens.
+///
+/// With `wrappers` given, an empty stage with no keyring is sealed in one write. A stage with
+/// plaintext rows is sealed only when `seal` asks for it, and refused otherwise: a sealed stage
+/// whose keyring was removed and whose rows were replaced looks exactly like one never sealed,
+/// so sealing whatever it holds would accept forged rows. Sealing writes the keyring marked
+/// `sealing`, each row sealed, then the keyring unmarked. Any run finishes sealing or a
+/// rotation that a crash interrupted.
 pub(crate) fn open_stage<S: StateStore>(
     store: &S,
     stage: &StageId,
     wrappers: &[&dyn KeyWrapper],
+    seal: bool,
 ) -> Result<(Option<OpenKeyring>, Sealing), StoreError> {
     let stored = store.list(stage)?;
     let (mut ring, sealing, fresh) = match store.keyring(stage)? {
         None if wrappers.is_empty() => (None, Sealing::Plain, false),
-        None => (Some(OpenKeyring::create(stage, wrappers)?), Sealing::SealedNow, true),
+        None if stored.is_empty() || seal => {
+            (Some(OpenKeyring::create(stage, wrappers)?), Sealing::SealedNow, true)
+        }
+        None => {
+            // A sealed row reports its missing keyring before the stage is refused.
+            let codec = Codec::new(stage, None);
+            for (fqn, bytes) in &stored {
+                codec.decode(fqn, bytes)?;
+            }
+            return Err(SealError::Refused(format!(
+                "the state of {stage} is not sealed, but a key was given: seal its {} rows \
+                 explicitly, with state seal. If it was sealed before, its keyring was removed \
+                 and its rows cannot be trusted",
+                stored.len()
+            ))
+            .into());
+        }
         Some(bytes) => {
             let keyring = Keyring::parse(stage, &bytes)?;
             let sealing = if keyring.sealing { Sealing::SealedNow } else { Sealing::Sealed };

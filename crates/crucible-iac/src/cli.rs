@@ -45,9 +45,10 @@ commands:
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
 
-State is sealed (encrypted) once CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE is set, in the
-environment or any secret source: the next run seals it, and every later run needs one of them.
-At a terminal, a sealed stage asks for its passphrase, and state seal asks for a new one when
+State is sealed (encrypted) with CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE, from the
+environment or any secret source. With one set, a stage with no state is sealed by its first run,
+and a stage with state only by state seal: other commands refuse it until then. Once sealed, every
+run needs one of them. At a terminal, a sealed stage asks for its passphrase, and state seal asks for a new one when
 neither is set. state rekey takes the new key from CRUCIBLE_NEW_STATE_KEY or
 CRUCIBLE_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
 
@@ -515,7 +516,11 @@ impl<S: StateStore> Cli<'_, S> {
                 _ => {}
             }
         }
-        let mut session = self.engine.open_with(stage, &keys.refs())?;
+        let mut session = if sealing {
+            self.engine.seal_with(stage, &keys.refs())?
+        } else {
+            self.engine.open_with(stage, &keys.refs())?
+        };
         if session.sealing() == Sealing::SealedNow {
             let _ = writeln!(
                 out,

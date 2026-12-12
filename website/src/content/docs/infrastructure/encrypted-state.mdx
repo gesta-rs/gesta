@@ -25,21 +25,37 @@ prints the key. It needs no stage and no key.
 
 The key is looked up like any secret: in the environment, then in the runner's
 [secret sources](/infrastructure/secrets/). A runner with a `DotEnv` source for `.env.{stage}` finds
-this one on `prod`. The bank's runner reads only the environment, so export the variable there. The
-next run of any command on the stage seals it:
+this one on `prod`. The bank's runner reads only the environment, so export the variable there.
+Then seal the stage:
+
+```bash
+cargo run -p bank-infra -- state seal --stage prod
+```
 
 ```text
 Sealed the state of bank/prod (5 rows); its keyring holds key:3f9a1c2d4e5f6a7b.
 ```
 
-From then on, every command needs the key, except `unlock` and `state keygen`. Without it, a run
+A stage with no state yet needs no `state seal`: its first run with a key seals it. A stage that
+has state is sealed only by `state seal`. Until then, every other command with a key set refuses
+it:
+
+```text
+error: the state of bank/prod is not sealed, but a key was given: seal its 5 rows explicitly, with state seal. If it was sealed before, its keyring was removed and its rows cannot be trusted
+```
+
+A sealed stage whose keyring was removed, and whose rows were replaced with plaintext ones, looks
+exactly like a stage never sealed. Sealing it on any run would seal the replacements. Run
+`state seal` only on a stage you know was never sealed.
+
+Once sealed, every command needs the key, except `unlock` and `state keygen`. Without it, a run
 stops before the program runs:
 
 ```text
 error: the state of bank/prod is sealed, and no key was given: set CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE (its keyring holds key:3f9a1c2d4e5f6a7b)
 ```
 
-`state seal` seals a stage at once, and says so if it already is.
+`state seal` on a sealed stage says so and changes nothing.
 
 ## Keys and passphrases
 
@@ -117,6 +133,10 @@ error: the row archive of bank/prod failed authentication: a wrong key, a change
 
 Every row is checked when a run opens the stage, before the program runs.
 
+Sealing does not detect a row file that was deleted, or a whole stage directory put back from an
+older copy: each file that is there still opens. A deleted row plans its resource as a create, and
+an older copy plans the changes made since. Read the plan before you deploy.
+
 ## Change the keys
 
 | command | does |
@@ -166,10 +186,11 @@ one row. Secret values the run has seen are replaced by `[redacted]`.
 
 ## Crash safety
 
-Sealing a stage with rows writes the keyring marked `"sealing": true`, then each row sealed, then the
-keyring unmarked. Until the mark is gone, plaintext rows are accepted; after it, a plaintext row is
-refused as tampering. A run that stops part way leaves the mark, and the next run with a key finishes
-sealing. A stage with no rows yet is sealed in one write.
+`state seal` on a stage with rows writes the keyring marked `"sealing": true`, then each row sealed,
+then the keyring unmarked. Until the mark is gone, plaintext rows are accepted; after it, a plaintext
+row is refused as tampering. A run that stops part way leaves the mark, and the next run with a key
+finishes sealing. A run that stops before the mark is written leaves the stage plaintext: run
+`state seal` again. A stage with no rows yet is sealed in one write.
 
 The engine's test suites crash at every one of these writes and check that the next run converges.
 Its crash and fault suites, and the Cloudflare providers' suites, also run over sealed stores.
@@ -182,8 +203,8 @@ A program that drives the engine without the command line gives it the key direc
 ```
 
 `Engine::with_state_key` takes any [`KeyWrapper`](/api/crucible_iac/seal/trait.KeyWrapper.html):
-a `StateKey` or a `Passphrase`. A plaintext stage opened by such an engine is sealed, and a sealed
-one opens with any key its keyring holds. `Session::rekey`, `add_keys`, `remove_key` and
+a `StateKey` or a `Passphrase`. `Engine::open` seals an empty stage and refuses a plaintext one with
+rows; `Engine::seal` seals it. A sealed stage opens with any key its keyring holds. `Session::rekey`, `add_keys`, `remove_key` and
 `rotate_data_key` are what the `state rekey` commands call.
 
 ## How it works

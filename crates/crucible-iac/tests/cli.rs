@@ -451,18 +451,27 @@ fn sealed_rows(world: &World) -> bool {
 }
 
 #[test]
-fn a_state_key_from_any_source_seals_the_stage_on_its_next_run() {
+fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
     let world = World::default();
     cli(&world, "deploy --stage test -y", "");
     let key = new_key();
     let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
     let (code, out) = run_cli(&world, &program, "plan --stage test", with_env(&env));
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.starts_with(
+            "error: the state of app/test is not sealed, but a key was given: seal its 3 rows \
+             explicitly, with state seal."
+        ),
+        "{out}"
+    );
+    assert!(world.store.keyring(&stage()).unwrap().is_none());
+
+    let (code, out) = run_cli(&world, &program, "state seal --stage test", with_env(&env));
     assert_eq!(code, 0, "{out}");
     let notice =
         format!("Sealed the state of app/test (3 rows); its keyring holds {}.\n", key_id(&key));
-    assert!(out.starts_with(&notice), "{out}");
-    assert!(out.contains("No changes"), "{out}");
-    assert!(!out.contains(&key), "{out}");
+    assert_eq!(out, notice);
     assert!(sealed_rows(&world));
 
     // Without the key, every command but unlock and keygen is refused before the program runs.

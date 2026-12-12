@@ -86,9 +86,10 @@ impl<S: StateStore> Engine<S> {
     }
 
     /// Lock `stage` for this session. Fails with [`StoreError::Locked`] while another session
-    /// (here or in another process) holds it. With the engine's keys, a plaintext stage is
-    /// sealed, and a sealing or rotation a crash interrupted is finished; every row must open,
-    /// or nothing is written and the error names the row.
+    /// (here or in another process) holds it. With the engine's keys, an empty stage is sealed,
+    /// a plaintext stage with rows is refused (see [`Engine::seal`]), and a sealing or rotation
+    /// a crash interrupted is finished. Every row must open, or nothing is written and the error
+    /// names the row.
     pub fn open(&self, stage: &StageId) -> Result<Session<'_, S>, StoreError> {
         self.open_with(stage, &[])
     }
@@ -99,13 +100,38 @@ impl<S: StateStore> Engine<S> {
         stage: &StageId,
         keys: &[&dyn KeyWrapper],
     ) -> Result<Session<'_, S>, StoreError> {
+        self.lock_and_open(stage, keys, false)
+    }
+
+    fn lock_and_open(
+        &self,
+        stage: &StageId,
+        keys: &[&dyn KeyWrapper],
+        seal: bool,
+    ) -> Result<Session<'_, S>, StoreError> {
         let since =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let holder = format!("process {} (since unix time {since})", std::process::id());
         let lock = self.store.lock(stage, &holder)?;
-        let (keyring, sealing) = open_stage(&self.store, stage, &self.wrappers(keys))?;
+        let (keyring, sealing) = open_stage(&self.store, stage, &self.wrappers(keys), seal)?;
         let codec = Codec::new(stage, keyring.as_ref().map(OpenKeyring::sealer));
         Ok(Session { engine: self, stage: stage.clone(), codec, keyring, sealing, _lock: lock })
+    }
+
+    /// [`Engine::open`], sealing the stage first if it holds plaintext rows. `open` seals only
+    /// an empty stage, and refuses a plaintext one with rows when it has keys: that is also what a
+    /// sealed stage looks like after someone removed its keyring and replaced its rows.
+    pub fn seal(&self, stage: &StageId) -> Result<Session<'_, S>, StoreError> {
+        self.seal_with(stage, &[])
+    }
+
+    /// [`Engine::seal`] with `keys` as well as the engine's own.
+    pub fn seal_with(
+        &self,
+        stage: &StageId,
+        keys: &[&dyn KeyWrapper],
+    ) -> Result<Session<'_, S>, StoreError> {
+        self.lock_and_open(stage, keys, true)
     }
 
     /// The stage's rows, sorted by fqn, opened with the engine's keys, without taking the lock or

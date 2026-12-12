@@ -38,15 +38,28 @@ fn refusal(world: &World, engine: &Engine<&MemoryStore>) -> String {
 }
 
 #[test]
-fn a_key_seals_a_plaintext_stage_on_its_next_run() {
+fn a_key_seals_a_stage_with_rows_only_when_asked() {
     let world = World::default();
     deploy(&world, &app);
     let plain = world.rows();
     assert!(world.store.keyring(&stage()).unwrap().is_none());
 
+    // A stage that lost its keyring looks like one never sealed: opening it with a key refuses,
+    // writing nothing, rather than sealing whatever rows it holds.
     let key = Key::generate().unwrap();
     let engine = sealed_engine(&world, &key);
-    let session = engine.open(&stage()).unwrap();
+    let before = snapshot(&world.store);
+    let error = engine.open(&stage()).expect_err("sealing rows needs Engine::seal").to_string();
+    assert!(
+        error.starts_with(
+            "the state of app/test is not sealed, but a key was given: seal its 3 rows"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("state seal"), "{error}");
+    assert_eq!(snapshot(&world.store), before);
+
+    let session = engine.seal(&stage()).unwrap();
     assert_eq!(session.sealing(), Sealing::SealedNow);
     assert_eq!(session.rows().unwrap(), plain);
     drop(session);
@@ -68,6 +81,30 @@ fn a_key_seals_a_plaintext_stage_on_its_next_run() {
     drop(session);
     assert_eq!(snapshot(&world.store), before);
     assert_eq!(engine.read(&stage()).unwrap(), plain);
+}
+
+#[test]
+fn a_sealed_stage_whose_keyring_was_removed_is_not_sealed_again_with_forged_rows() {
+    let dir = TempDir::new("lost-keyring");
+    let store = LocalFileStore::new(&*dir);
+    let world = World::sealed();
+    run(&world.engine_on(&store), Some(&app)).unwrap();
+    let rows = world.engine_on(&store).read(&stage()).unwrap();
+
+    // Someone who can write the state directory removes the keyring, and puts plaintext rows of
+    // their own in place of the sealed ones.
+    let stage_dir = store.stage_dir(&stage());
+    std::fs::remove_file(stage_dir.join(".keyring.json")).unwrap();
+    for mut row in rows {
+        row.protected = false;
+        let file = stage_dir.join(format!("{}.json", row.fqn.replace('/', ".")));
+        std::fs::write(file, serde_json::to_vec_pretty(&row).unwrap()).unwrap();
+    }
+
+    let error = world.engine_on(&store).open(&stage()).expect_err("forged rows").to_string();
+    assert!(error.contains("is not sealed, but a key was given"), "{error}");
+    assert!(error.contains("its keyring was removed and its rows cannot be trusted"), "{error}");
+    assert!(!stage_dir.join(".keyring.json").exists());
 }
 
 #[test]
@@ -241,7 +278,7 @@ fn every_crash_while_sealing_converges() {
         let key = Key::generate().unwrap();
         let crashing = Crashing::after(&world.store, writes);
         let crashed = world.engine_on(&crashing).with_state_key(StateKey::new(key.clone()));
-        match crashed.open(&stage()) {
+        match crashed.seal(&stage()) {
             Ok(session) => {
                 assert_eq!(session.sealing(), Sealing::SealedNow);
                 break;
@@ -250,7 +287,14 @@ fn every_crash_while_sealing_converges() {
             Err(e) => panic!("crash after {writes} writes: {e}"),
         }
         let engine = sealed_engine(&world, &key);
-        let session = engine.open(&stage()).unwrap();
+        // Before the sealing mark is written the stage is still plaintext, and only an explicit
+        // seal seals it; once the mark is written, any run finishes the job.
+        let session = if world.store.keyring(&stage()).unwrap().is_none() {
+            assert!(engine.open(&stage()).is_err());
+            engine.seal(&stage()).unwrap()
+        } else {
+            engine.open(&stage()).unwrap()
+        };
         let at = format!("crash after {writes} writes");
         assert_eq!(session.rows().unwrap(), plain, "{at}");
         drop(session);
