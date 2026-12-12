@@ -5,10 +5,12 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** M1–M6 are complete and verified on a real Cloudflare account: the domain
+> **Status: pre-alpha.** M1–M7 are complete and verified on a real Cloudflare account: the domain
 > kernel and in-memory runtime, the Durable Object runtime, the IaC engine and its Cloudflare providers,
-> macros, D1 projections, queues, consistency tokens, and history at scale (storage guards, upcasters,
-> bounded refold, the R2 archive, causal stamps). M7–M14 are planned: see [`docs/PLAN.md`](docs/PLAN.md).
+> macros, D1 projections, queues, consistency tokens, history at scale (storage guards, upcasters,
+> bounded refold, the R2 archive, causal stamps), and secrets (colour, secret sources including
+> Infisical, sealed IaC state, generated secrets, Cloudflare Secrets Store). M8–M15 are planned: see
+> [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Documentation
 
