@@ -24,21 +24,34 @@ key is a change to the Worker. Never commit any of the three.
 
 ## The access key
 
+```rust snippet="examples/bank/bank-infra/src/main.rs#access-key-source"
+```
+
+`stack.secret("BANK_ACCESS_KEY")` asks the run's [secret sources](/infrastructure/secrets/): the
+environment, then a `.env` file in the current directory. The deployment's state keeps only the
+key's hash. Without a key, `stack.error` reports the problem and the plan refuses to go on. Under
+`dev` the key is optional. A stage with [sealed state](/infrastructure/encrypted-state/) makes a key
+of its own instead, and `outputs --reveal` prints it.
+
+## Binding it
+
 ```rust snippet="examples/bank/bank-infra/src/main.rs#access-key"
 ```
 
-`Secret::env` reads the key from `BANK_ACCESS_KEY`, and the Worker gets it as a secret. The
-deployment's state keeps only its hash. Without the variable, `stack.error` reports the problem and
-the plan refuses to go on. Under `dev` the key is optional.
+The Worker gets the key as a Worker secret. With `BANK_SECRETS_STORE=1` the key goes to the
+account's [Secrets Store](/reference/providers/store-secret/) instead, and the Worker binds it from
+there.
 
 ## The Worker checks it
 
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#access-key-check"
 ```
 
-When the secret is bound, every request must carry the header `Authorization: Bearer` followed by
-the key; any other request gets 401. The comparison does not reveal, through its timing, how much of
-a guess was right. The admin routes are behind the key too.
+`secret` reads the key however it is bound: a Worker secret, or a Secrets Store secret. When a key
+is bound, every request must carry the header `Authorization: Bearer` followed by the key; any
+other request gets 401. A key that is bound but cannot be read answers 500, so no request is served
+unchecked. The comparison does not reveal, through its timing, how much of a guess was right. The
+admin routes are behind the key too.
 
 ## Deploy
 

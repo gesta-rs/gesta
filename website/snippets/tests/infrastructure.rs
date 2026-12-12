@@ -12,10 +12,12 @@ use std::rc::Rc;
 
 use crucible_core::Migration;
 use crucible_core::bindings::{Binding, D1, Queue as QueueOf, R2};
+use crucible_iac::seal::{Key, StateKey};
+use crucible_iac::secrets::{Command, DotEnv, SecretSource};
 use crucible_iac::{
-    Cli, Cx, Diff, Engine, Input, LocalFileStore, Lock, MemoryStore, Prior, Provider,
-    ProviderError, Providers, Resource, ResourceState, Secret, Stack, StageId, StateStore, Status,
-    StoreError,
+    Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Prior,
+    Provider, ProviderError, Providers, Resource, ResourceState, Secret, Stack, StageId,
+    StateStore, Status, StoreError,
 };
 use crucible_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
@@ -74,6 +76,22 @@ mod binary {
 
     #[test]
     fn the_program_is_a_binary_main() {
+        let _: fn() -> ExitCode = main;
+    }
+}
+
+mod binary_with_secrets {
+    use super::*;
+
+    // ANCHOR: runner
+    #[tokio::main(flavor = "current_thread")]
+    async fn main() -> ExitCode {
+        crucible_iac_cloudflare::Runner::new("shop").secrets(sources).run(shop).await
+    }
+    // ANCHOR_END: runner
+
+    #[test]
+    fn a_runner_with_secret_sources_is_a_binary_main() {
         let _: fn() -> ExitCode = main;
     }
 }
@@ -501,17 +519,18 @@ impl World {
         args: &str,
     ) -> (u8, String) {
         let engine = self.engine_on(store);
-        let cli = Cli { stack: "shop", engine: &engine, program };
+        let cli = Cli::new("shop", &engine, program);
         let args: Vec<String> =
             args.split_whitespace().chain(["--stage", "dev"]).map(str::to_owned).collect();
         let mut input = std::io::Cursor::new(b"y\n".to_vec());
         let mut out = Vec::new();
-        let code = cli.run(&args, &|_| None, &mut input, &mut out).await;
+        let code = cli.run(&args, |_| None, &mut input, &mut out).await;
         (code, String::from_utf8(out).unwrap())
     }
 
     fn row(&self, fqn: &str) -> ResourceState {
-        self.store.list(&dev()).unwrap().into_iter().find(|r| r.fqn == fqn).unwrap()
+        let rows = self.engine_on(&self.store).read(&dev()).unwrap();
+        rows.into_iter().find(|r| r.fqn == fqn).unwrap()
     }
 }
 
@@ -767,16 +786,23 @@ impl StateStore for Crashing<'_> {
     fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder)
     }
-    fn list(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage)
     }
-    fn put(&self, stage: &StageId, row: &ResourceState) -> Result<(), StoreError> {
+    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, row)
+        self.inner.put(stage, fqn, row)
     }
     fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn)
+    }
+    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage)
+    }
+    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_keyring(stage, keyring)
     }
     fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
         self.inner.force_unlock(stage)
@@ -843,6 +869,143 @@ fn secrets_are_kept_as_a_name_and_a_hash() {
     assert!(props.contains(r#""secret":{"name":"API_KEY","sha256":""#));
     assert!(!props.contains("a-long-random-value"));
     // ANCHOR_END: secret
+}
+
+// ---- secret sources ------------------------------------------------------------------------
+
+// ANCHOR: sources
+fn sources(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
+    vec![
+        DotEnv::file(format!(".env.{}", stage.stage())).optional().into(),
+        Command::new("op", ["read", "op://shop/{key}/credential"])
+            .keys(["API_KEY", "STRIPE_KEY"])
+            .into(),
+    ]
+}
+// ANCHOR_END: sources
+
+// ANCHOR: infisical
+fn from_infisical(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
+    let environment = if stage.stage() == "prod" { "prod" } else { "dev" };
+    vec![crucible_infisical::Infisical::new("shop", environment).path("/workers").into()]
+}
+// ANCHOR_END: infisical
+
+#[test]
+fn an_infisical_source_reads_the_stage_s_environment() {
+    let described: Vec<String> = from_infisical(&dev()).iter().map(|s| s.describe()).collect();
+    assert_eq!(described, ["Infisical shop/dev:/workers"]);
+}
+
+#[test]
+fn sources_are_built_per_stage() {
+    let described: Vec<String> = sources(&dev()).iter().map(|s| s.describe()).collect();
+    assert_eq!(
+        described,
+        ["dotenv .env.dev", "command op read op://shop/{key}/credential (for API_KEY, STRIPE_KEY)"]
+    );
+}
+
+// ---- sealed state --------------------------------------------------------------------------
+
+/// An engine whose stages are sealed with `key`, as a library uses one without the command line.
+fn sealed_engine(key: &str) -> Result<Engine<MemoryStore>, crucible_iac::seal::SealError> {
+    // ANCHOR: state-key
+    let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()))
+        .with_state_key(StateKey::new(Key::parse(key)?));
+    // ANCHOR_END: state-key
+    Ok(engine)
+}
+
+#[test]
+fn an_engine_with_a_state_key_seals_what_it_writes() {
+    let key = Key::generate().unwrap().encode();
+    let engine = sealed_engine(&key).unwrap();
+    let session = engine.open(&dev()).unwrap();
+    assert_eq!(session.sealing(), crucible_iac::Sealing::SealedNow);
+    drop(session);
+    assert!(engine.store().keyring(&dev()).unwrap().is_some());
+    // Another key opens nothing.
+    let other = Key::generate().unwrap().encode();
+    let wrong = sealed_engine(&other).unwrap();
+    let keyring = engine.store().keyring(&dev()).unwrap().unwrap();
+    wrong.store().put_keyring(&dev(), &keyring).unwrap();
+    let error = wrong.open(&dev()).unwrap_err().to_string();
+    assert!(error.contains("does not open the keyring of shop/dev"), "{error}");
+}
+
+// ANCHOR: stack-secret
+fn with_api_key(stack: &mut Stack) {
+    let api = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01");
+    match stack.secret("API_KEY") {
+        Ok(key) => {
+            stack.add("api", api.secret("API_KEY", key));
+        }
+        Err(e) => stack.error(e.to_string()),
+    }
+}
+// ANCHOR_END: stack-secret
+
+#[tokio::test]
+async fn a_secret_comes_from_the_first_source_that_holds_it() {
+    let dir = std::env::temp_dir().join(format!("crucible-docs-secrets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(".env");
+    std::fs::write(&file, "API_KEY=from-the-file-0123456789\n").unwrap();
+    let from_file =
+        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+    let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    async fn plan(cli: Cli<'_, MemoryStore>) -> (u8, String) {
+        let mut out = Vec::new();
+        let args = ["plan", "--stage", "dev"].map(str::to_owned);
+        let code = cli.run(&args, |_| None, &mut std::io::empty(), &mut out).await;
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    let (code, out) = plan(Cli::new("shop", &engine, &with_api_key).secrets(&from_file)).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("+ create                     api"), "{out}");
+
+    let (code, out) = plan(Cli::new("shop", &engine, &with_api_key)).await;
+    assert_eq!(code, 1);
+    assert!(out.ends_with("  - no secret source holds API_KEY (tried: env)\n"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ANCHOR: generated-secret
+fn with_generated_key(stack: &mut Stack) {
+    let key = stack.generated_secret("api-key", GeneratedSecret::bytes(32));
+    stack.output_secret("api_key", &key);
+    let api = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01");
+    stack.add("api", api.secret("API_KEY", key));
+}
+// ANCHOR_END: generated-secret
+
+#[tokio::test]
+async fn a_generated_secret_is_planned_without_its_value_and_needs_sealed_state() {
+    async fn plan(engine: &Engine<MemoryStore>, key: Option<String>) -> (u8, String) {
+        let cli = Cli::new("shop", engine, &with_generated_key);
+        let env = move |name: &str| key.clone().filter(|_| name == "CRUCIBLE_STATE_KEY");
+        let mut out = Vec::new();
+        let args = ["plan", "--stage", "dev"].map(str::to_owned);
+        let code = cli.run(&args, env, &mut std::io::empty(), &mut out).await;
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    let sealed = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    let (code, out) = plan(&sealed, Some(Key::generate().unwrap().encode())).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("+ create                     api-key  Crucible.GeneratedSecret"),
+        "{out}"
+    );
+    assert!(out.contains("+ create                     api      Cloudflare.WorkerScript"), "{out}");
+
+    let plain = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
+    let (code, out) = plan(&plain, None).await;
+    assert_eq!(code, 1);
+    assert!(out.contains("generated secret \"api-key\" needs sealed state"), "{out}");
+    assert!(out.contains("secret output \"api_key\" needs sealed state"), "{out}");
 }
 
 // ---- protecting resources ------------------------------------------------------------------

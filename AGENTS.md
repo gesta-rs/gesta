@@ -51,8 +51,13 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   `{stack}-{stage}-{id}-{instance}`.
 - **Stable attrs**: attrs an update never changes, so plans can resolve references to them.
 - **Plan ceiling**: a deploy may do less than its plan showed, never more.
+- **Secret source**: where `stack.secret(key)` looks (env, dotenv, a command, Infisical); a run asks
+  its sources in order, and the first that holds the key wins.
 - **Write-ahead state**: each resource's row is written before every provider call, so an
   interrupted run resumes. **Protect**: a protected resource is never deleted or replaced.
+- **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
+  The **keyring** (`.keyring.json`) holds the data key wrapped by each **key-encryption key**: a
+  state key or a passphrase.
 
 # Repository map
 
@@ -66,12 +71,13 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/crucible-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/crucible-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
 | `crates/crucible-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`. |
+| `crates/crucible-infisical` | native | The Infisical secret source. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `crucible-docs` crate. |
 | `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
 
-Dependencies point one way: `core ← host ← {memory, cloudflare}`, and `iac ← iac-cloudflare → core`
-(for the manifest only). The IaC crates never depend on the runtime crates. `core`, `host` and the
+Dependencies point one way: `core ← host ← {memory, cloudflare}`, `iac ← iac-cloudflare → core`
+(for the manifest only), and `iac ← infisical`. The IaC crates never depend on the runtime crates. `core`, `host` and the
 bank's domain must build for `wasm32-unknown-unknown` with no tokio, mio or getrandom.
 
 Tests live beside what they test: unit tests in modules, `crates/*/tests/` for suites, the bank's

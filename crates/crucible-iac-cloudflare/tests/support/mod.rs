@@ -11,7 +11,11 @@
 //! - a script with a queue consumer cannot be deleted (10064), nor can a queue or database
 //!   something still uses;
 //! - a database's `/query` runs migrations: it records each in `d1_migrations` and refuses to
-//!   record one twice (the SQL itself is not run).
+//!   record one twice (the SQL itself is not run);
+//! - an account has at most one Secrets Store, deleted only when it holds no secrets; secret names
+//!   are unique in a store, at most 100 secrets per account; values are written and never read
+//!   back; a created or edited secret is `pending` until it has been read once, and an upload
+//!   binding a secret that is not `active` is refused.
 //!
 //! Faults can be injected at any request: before it takes effect, or after (the answer is lost).
 #![allow(dead_code)]
@@ -20,9 +24,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::{
-    Engine, Error, Lock, MemoryStore, Plan, Report, ResourceState, Stack, StageId, StateStore,
-    StoreError,
+    Engine, Error, Lock, MemoryStore, Plan, Report, Stack, StageId, StateStore, StoreError,
 };
 use crucible_iac_cloudflare::{Api, Body, Method, Request, Response, Retry, Transport, providers};
 use futures_util::future::LocalBoxFuture;
@@ -51,6 +55,19 @@ pub struct Consumer {
     pub settings: Json,
 }
 
+/// A secret in the account's Secrets Store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreSecret {
+    pub store: String,
+    pub name: String,
+    pub value: String,
+    pub scopes: Vec<String>,
+    pub status: &'static str,
+}
+
+/// The real account's limit while Secrets Store is in beta.
+pub const MAX_STORE_SECRETS: usize = 100;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum When {
     Before,
@@ -72,6 +89,10 @@ pub struct Cloudflare {
     /// Bucket deletes that find an object a late writer just put there (an archiving alarm
     /// outliving its Worker), counting down.
     pub late_writes: Cell<u32>,
+    /// Secrets Store id → name (one per account).
+    pub stores: RefCell<BTreeMap<String, String>>,
+    /// Secret id → secret.
+    pub store_secrets: RefCell<BTreeMap<String, StoreSecret>>,
     next_id: Cell<u32>,
     /// Requests received, in order: `"PUT /workers/scripts/x"`.
     pub requests: RefCell<Vec<String>>,
@@ -152,6 +173,10 @@ impl Cloudflare {
                         "plain_text" => {
                             format!("{name}={}", b["text"].as_str().unwrap_or_default())
                         }
+                        "secrets_store_secret" => format!(
+                            "{name}->store-secret {}",
+                            base(b["secret_name"].as_str().unwrap_or_default())
+                        ),
                         other => format!("{name}:{other}"),
                     }
                 })
@@ -175,6 +200,19 @@ impl Cloudflare {
         }
         for (name, objects) in self.buckets.borrow().iter() {
             shape.push(format!("r2 {} objects={}", base(name), objects.len()));
+        }
+        let stores = self.stores.borrow();
+        for name in stores.values() {
+            shape.push(format!("store {}", base(name)));
+        }
+        for secret in self.store_secrets.borrow().values() {
+            let store = stores.get(&secret.store).map_or("?".into(), |name| base(name));
+            shape.push(format!(
+                "store-secret {} in {store} scopes={:?} value={}",
+                base(&secret.name),
+                secret.scopes,
+                secret.value
+            ));
         }
         for consumer in self.consumers.borrow().values() {
             let queue = queues.get(&consumer.queue).map_or("?".into(), |q| base(&q.name));
@@ -444,6 +482,104 @@ impl Cloudflare {
                 }
                 Ok(Json::Null)
             }
+            (Method::Get, ["secrets_store", "stores"]) => Ok(Json::Array(
+                self.stores.borrow().iter().map(|(id, name)| store_json(id, name)).collect(),
+            )),
+            (Method::Post, ["secrets_store", "stores"]) => {
+                if !self.stores.borrow().is_empty() {
+                    return Err((409, 1001, "maximum number of stores exceeded".into()));
+                }
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                let id = self.id("store");
+                self.stores.borrow_mut().insert(id.clone(), name.clone());
+                Ok(store_json(&id, &name))
+            }
+            (Method::Delete, ["secrets_store", "stores", id]) => {
+                if !self.stores.borrow().contains_key(*id) {
+                    return not_found(1002, "store");
+                }
+                if self.store_secrets.borrow().values().any(|s| s.store == *id) {
+                    return Err((409, 1003, "store_not_empty".into()));
+                }
+                self.stores.borrow_mut().remove(*id);
+                Ok(Json::Null)
+            }
+            (Method::Get, ["secrets_store", "stores", store, "secrets"]) => {
+                if !self.stores.borrow().contains_key(*store) {
+                    return not_found(1002, "store");
+                }
+                let search = request.query.iter().find(|(k, _)| k == "search").map(|(_, v)| v);
+                Ok(Json::Array(
+                    self.store_secrets
+                        .borrow()
+                        .iter()
+                        .filter(|(_, s)| s.store == *store)
+                        .filter(|(_, s)| search.is_none_or(|text| s.name.contains(text.as_str())))
+                        .map(|(id, s)| secret_json(id, s))
+                        .collect(),
+                ))
+            }
+            (Method::Post, ["secrets_store", "stores", store, "secrets"]) => {
+                if !self.stores.borrow().contains_key(*store) {
+                    return not_found(1002, "store");
+                }
+                let mut created = Vec::new();
+                for secret in body.as_array().into_iter().flatten() {
+                    let name = secret["name"].as_str().unwrap_or_default().to_owned();
+                    let mut secrets = self.store_secrets.borrow_mut();
+                    if secrets.values().any(|s| s.store == *store && s.name == name) {
+                        return Err((409, 1004, "secret name already exists".into()));
+                    }
+                    if secrets.len() >= MAX_STORE_SECRETS {
+                        return bad(1005, "maximum number of secrets exceeded");
+                    }
+                    let id = self.id("secret");
+                    let secret = StoreSecret {
+                        store: (*store).to_owned(),
+                        name,
+                        value: secret["value"].as_str().unwrap_or_default().to_owned(),
+                        scopes: scopes_of(&secret["scopes"]),
+                        status: "pending",
+                    };
+                    created.push(secret_json(&id, &secret));
+                    secrets.insert(id, secret);
+                }
+                // A list answer, unpaged.
+                Ok(json!({ "$all": created }))
+            }
+            (Method::Get, ["secrets_store", "stores", store, "secrets", id]) => {
+                let mut secrets = self.store_secrets.borrow_mut();
+                match secrets.get_mut(*id).filter(|s| s.store == *store) {
+                    Some(secret) => {
+                        let answer = secret_json(id, secret);
+                        secret.status = "active";
+                        Ok(answer)
+                    }
+                    None => not_found(1006, "secret"),
+                }
+            }
+            (Method::Patch, ["secrets_store", "stores", store, "secrets", id]) => {
+                let mut secrets = self.store_secrets.borrow_mut();
+                let Some(secret) = secrets.get_mut(*id).filter(|s| s.store == *store) else {
+                    return not_found(1006, "secret");
+                };
+                if let Some(value) = body["value"].as_str() {
+                    secret.value = value.to_owned();
+                }
+                if body["scopes"].is_array() {
+                    secret.scopes = scopes_of(&body["scopes"]);
+                }
+                secret.status = "pending";
+                Ok(secret_json(id, secret))
+            }
+            (Method::Delete, ["secrets_store", "stores", store, "secrets", id]) => {
+                let mut secrets = self.store_secrets.borrow_mut();
+                if secrets.get(*id).is_none_or(|s| s.store != *store) {
+                    return not_found(1006, "secret");
+                }
+                secrets.remove(*id);
+                Ok(Json::Null)
+            }
             _ => Err((404, 7000, format!("no route for {} {}", request.method, request.path))),
         }
     }
@@ -508,6 +644,15 @@ impl Cloudflare {
                 "secret_text" => {
                     secrets.insert(binding["name"].as_str().unwrap_or_default().to_owned());
                 }
+                "secrets_store_secret"
+                    if !self.store_secrets.borrow().values().any(|s| {
+                        binding["store_id"] == s.store.as_str()
+                            && binding["secret_name"] == s.name.as_str()
+                            && s.status == "active"
+                    }) =>
+                {
+                    return bad(10021, "Secrets Store binding: secret not found");
+                }
                 _ => {}
             }
         }
@@ -530,6 +675,20 @@ impl Cloudflare {
         );
         Ok(json!({ "id": name, "etag": format!("etag-{}", self.request_count()) }))
     }
+}
+
+fn store_json(id: &str, name: &str) -> Json {
+    json!({ "id": id, "name": name, "account_id": "acct", "created": "", "modified": "" })
+}
+
+/// A secret as the API describes it: never with its value.
+fn secret_json(id: &str, secret: &StoreSecret) -> Json {
+    json!({ "id": id, "name": secret.name, "store_id": secret.store, "scopes": secret.scopes,
+            "status": secret.status, "comment": "", "created": "", "modified": "" })
+}
+
+fn scopes_of(scopes: &Json) -> Vec<String> {
+    scopes.as_array().into_iter().flatten().filter_map(Json::as_str).map(str::to_owned).collect()
 }
 
 fn queue_json(id: &str, queue: &Queue) -> Json {
@@ -589,6 +748,11 @@ impl Transport for Fake {
                     Ok(Json::Array(items)) => {
                         Response { status: 200, body: paged(request, items), retry_after: None }
                     }
+                    Ok(Json::Object(mut all)) if all.contains_key("$all") => Response {
+                        status: 200,
+                        body: json!({ "success": true, "errors": [], "result": all.remove("$all") }),
+                        retry_after: None,
+                    },
                     Ok(result) => Response {
                         status: 200,
                         body: json!({ "success": true, "errors": [], "result": result }),
@@ -641,16 +805,23 @@ impl StateStore for Crashing<'_> {
     fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder)
     }
-    fn list(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage)
     }
-    fn put(&self, stage: &StageId, row: &ResourceState) -> Result<(), StoreError> {
+    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, row)
+        self.inner.put(stage, fqn, row)
     }
     fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn)
+    }
+    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage)
+    }
+    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_keyring(stage, keyring)
     }
     fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
         self.inner.force_unlock(stage)
@@ -667,9 +838,16 @@ pub struct World {
     pub cloud: std::rc::Rc<Cloudflare>,
     pub store: MemoryStore,
     ids: std::rc::Rc<Cell<u64>>,
+    /// The state key every engine made here opens the stage with: a sealed world.
+    pub key: Option<Key>,
 }
 
 impl World {
+    /// A world whose state is sealed with a random key.
+    pub fn sealed() -> Self {
+        Self { key: Some(Key::generate().unwrap()), ..Self::default() }
+    }
+
     /// The API, without retries: tests inject every failure themselves.
     pub fn api(&self) -> Api {
         Api::with_retry(Fake(self.cloud.clone()), Retry::none())
@@ -677,11 +855,15 @@ impl World {
 
     pub fn engine_on<S: StateStore>(&self, store: S, api: &Api) -> Engine<S> {
         let ids = self.ids.clone();
-        Engine::new(store, providers(api)).with_instance_ids(move |_| {
+        let engine = Engine::new(store, providers(api)).with_instance_ids(move |_| {
             ids.set(ids.get() + 1);
             // Eight characters, like real suffixes, so `base` strips them.
             format!("i{:07}", ids.get())
-        })
+        });
+        match &self.key {
+            Some(key) => engine.with_state_key(StateKey::new(key.clone())),
+            None => engine,
+        }
     }
 
     pub fn engine(&self) -> Engine<&MemoryStore> {

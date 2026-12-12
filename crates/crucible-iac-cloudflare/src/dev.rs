@@ -4,23 +4,28 @@
 //! on a stack that says [`Stack::is_dev`]. From what it declares, `dev` renders
 //! `.crucible/dev/{stage}/wrangler.jsonc`: the Worker's main module, its Durable Object classes,
 //! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
-//! stack's consumers of those queues, and vars; secrets that have a value go to `.dev.vars`.
-//! It then applies the migrations to the local databases and runs `wrangler dev`. Local state
-//! lives in `.crucible/dev/{stage}/state`. Nothing in the account is touched.
+//! stack's consumers of those queues, R2 buckets, Secrets Store secrets and vars; Worker secrets
+//! that have a value go to `.dev.vars`. It then applies the migrations to the local databases,
+//! puts each Secrets Store secret's value in the local store (`wrangler secrets-store secret
+//! create`, the value on stdin) and runs `wrangler dev`. Local state lives in
+//! `.crucible/dev/{stage}/state`. Nothing in the account is touched.
 
 use std::{
-    io::Write as _,
+    io::{IsTerminal, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    rc::Rc,
 };
 
-use crucible_iac::{Declared, Input, Resource, Stack, StageId};
+use crucible_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
+use crucible_iac::style::{self, ColorChoice, Role, Styles};
+use crucible_iac::{Declared, Input, Resource, Secret, Stack, StageId};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, Source, WorkerScript,
-    api::set, providers,
+    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, SecretsStore, Source,
+    StoreSecret, WorkerScript, api::set, providers,
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -41,6 +46,18 @@ pub struct DevConfig {
     pub migrations: Vec<(String, String, Vec<MigrationFile>)>,
     /// Inline modules to write (under `worker/`), when the main module is not a file.
     pub modules: Vec<(String, String)>,
+    /// Secrets Store secrets to put in the local store before `wrangler dev` starts.
+    pub store_secrets: Vec<LocalStoreSecret>,
+}
+
+/// A Secrets Store secret for the local store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalStoreSecret {
+    /// The local store's id.
+    pub store: String,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub value: Secret,
 }
 
 fn props<R: Resource + DeserializeOwned>(declared: &Declared) -> Result<R, String> {
@@ -94,6 +111,18 @@ fn bucket_name(stack: &Stack, input: &Input<String>) -> Result<String, String> {
     }
 }
 
+/// The local id of the Secrets Store `input` names: a declared [`SecretsStore`]'s fixed name or a
+/// local one, or the literal id.
+fn store_id(stack: &Stack, input: &Input<String>) -> Result<String, String> {
+    match referenced::<SecretsStore>(stack, input)? {
+        Some(declared) => {
+            let store: SecretsStore = props(declared)?;
+            Ok(store.name.unwrap_or_else(|| local_name(stack.stage(), &declared.fqn)))
+        }
+        None => input.get().cloned().map_err(|e| e.to_string()),
+    }
+}
+
 /// Render the local configuration for Worker `worker` (or the stack's only Worker), with paths
 /// under `dir` (absolute, so wrangler can run from anywhere).
 pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConfig, String> {
@@ -138,7 +167,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     };
 
     let (mut objects, mut databases, mut producers) = (Vec::new(), Vec::new(), Vec::new());
-    let mut buckets = Vec::new();
+    let (mut buckets, mut store_bindings, mut store_secrets) = (Vec::new(), Vec::new(), Vec::new());
     let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
     for binding in &script.bindings {
         match binding {
@@ -181,6 +210,36 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
             Binding::SecretText { name, secret } => {
                 if let Ok(value) = secret.reveal() {
                     dev_vars.push((name.clone(), value));
+                }
+            }
+            // Bound from the local store, which `dev` fills before wrangler starts. A secret with
+            // no value in this process is left out, as a Worker secret is.
+            Binding::StoreSecret { name, store_id: store, secret_name } => {
+                match referenced::<StoreSecret>(stack, secret_name)? {
+                    Some(target) => {
+                        let secret: StoreSecret = props(target)?;
+                        if secret.value.reveal().is_err() {
+                            continue;
+                        }
+                        let local = LocalStoreSecret {
+                            store: store_id(stack, &secret.store)?,
+                            name: secret.name.unwrap_or_else(|| local_name(stage, &target.fqn)),
+                            scopes: secret.scopes,
+                            value: secret.value,
+                        };
+                        store_bindings.push(json!({
+                            "binding": name,
+                            "store_id": local.store,
+                            "secret_name": local.name,
+                        }));
+                        store_secrets.push(local);
+                    }
+                    // Named literally: bound as it is, and its value is the user's to set.
+                    None => store_bindings.push(json!({
+                        "binding": name,
+                        "store_id": store_id(stack, store)?,
+                        "secret_name": secret_name.get().map_err(|e| e.to_string())?,
+                    })),
                 }
             }
         }
@@ -237,10 +296,13 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     if !buckets.is_empty() {
         set(&mut config, "r2_buckets", json!(buckets));
     }
+    if !store_bindings.is_empty() {
+        set(&mut config, "secrets_store_secrets", json!(store_bindings));
+    }
     if !vars.is_empty() {
         set(&mut config, "vars", Json::Object(vars));
     }
-    Ok(DevConfig { config, dev_vars, migrations, modules })
+    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets })
 }
 
 /// A `.dev.vars` value: double-quoted, with backslashes, quotes and newlines escaped.
@@ -303,16 +365,21 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
 }
 
 const USAGE: &str = "\
-usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--color WHEN]
+                     [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
-buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.";
+buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
+.crucible/dev/STAGE/ and touches nothing in the account.
+--color (auto, always or never) works as for the other commands, and wrangler follows it.";
 
+#[derive(Debug)]
 struct DevArgs {
     stage: Option<String>,
     worker: Option<String>,
     port: String,
     render_only: bool,
+    color: ColorChoice,
     wrangler: Vec<String>,
 }
 
@@ -322,6 +389,7 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
         worker: None,
         port: "8787".into(),
         render_only: false,
+        color: ColorChoice::Auto,
         wrangler: Vec::new(),
     };
     let mut iter = args.iter();
@@ -332,6 +400,10 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
             "--worker" => parsed.worker = Some(value("--worker")?),
             "--port" => parsed.port = value("--port")?,
             "--render-only" => parsed.render_only = true,
+            "--color" => parsed.color = value("--color")?.parse()?,
+            other if other.starts_with("--color=") => {
+                parsed.color = other.trim_start_matches("--color=").parse()?;
+            }
             "--" => {
                 parsed.wrangler = iter.cloned().collect();
                 break;
@@ -342,41 +414,98 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
     Ok(parsed)
 }
 
-/// The command line for a Cloudflare stack: [`crucible_iac::run`]'s commands, plus `dev`.
+/// A [`Runner`] with no secret sources but the environment: `Runner::new(stack).run(program)`.
+pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
+    Runner::new(stack).run(program).await
+}
+
+/// The command line for a Cloudflare stack: [`crucible_iac::Runner`]'s commands with this
+/// crate's providers, plus `dev`, which looks secrets up through the same sources.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
 /// async fn main() -> std::process::ExitCode {
-///     crucible_iac_cloudflare::run("bank", |stack| { /* stack.add(...) */ }).await
+///     crucible_iac_cloudflare::Runner::new("bank")
+///         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
+///         .run(|stack| { /* stack.add(...) */ })
+///         .await
 /// }
 /// ```
-pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("dev") {
-        return crucible_iac::run(stack, providers(&Api::from_env()), program).await;
+pub struct Runner {
+    stack: String,
+    sources: Option<Box<SourcesFn>>,
+    env_source: bool,
+}
+
+impl Runner {
+    pub fn new(stack: impl Into<String>) -> Self {
+        Self { stack: stack.into(), sources: None, env_source: true }
     }
-    match dev(stack, args.get(1..).unwrap_or_default(), &program) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
+
+    /// See [`crucible_iac::Runner::secrets`].
+    pub fn secrets(
+        mut self,
+        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+    ) -> Self {
+        self.sources = Some(Box::new(sources));
+        self
+    }
+
+    /// Leave the process environment out of the secret sources.
+    pub fn without_env(mut self) -> Self {
+        self.env_source = false;
+        self
+    }
+
+    /// Run the command the process's arguments name, and return its exit code.
+    pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) != Some("dev") {
+            let mut runner = crucible_iac::Runner::new(self.stack, providers(&Api::from_env()));
+            if let Some(sources) = self.sources {
+                runner = runner.secrets(sources);
+            }
+            if !self.env_source {
+                runner = runner.without_env();
+            }
+            return runner.run(program).await;
+        }
+        let args = match parse(args.get(1..).unwrap_or_default()) {
+            Ok(args) => args,
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        style::set_children(args.color);
+        let env = |name: &str| std::env::var(name).ok();
+        let stderr = Styles::new(args.color.enabled(&env, std::io::stderr().is_terminal()));
+        let env = self.env_source.then(Env::process);
+        match dev(&self.stack, args, &program, env, self.sources.as_deref()).await {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
-fn dev(
+async fn dev(
     stack_name: &str,
-    args: &[String],
+    args: DevArgs,
     program: &dyn Fn(&mut Stack),
+    env: Option<Env>,
+    sources: Option<&SourcesFn>,
 ) -> Result<ExitCode, String> {
-    let args = parse(args).map_err(|e| format!("{e}\n\n{USAGE}"))?;
     let stage = args
         .stage
         .or_else(|| std::env::var("CRUCIBLE_STAGE").ok())
         .or_else(|| std::env::var("USER").ok())
         .ok_or("no stage: pass --stage, or set CRUCIBLE_STAGE")?;
     let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
-    let mut stack = Stack::for_dev(stage.clone());
+    let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
+    let mut stack = Stack::for_dev(stage.clone()).with_secrets(Rc::new(secrets));
     program(&mut stack);
     if !stack.errors().is_empty() {
         return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
@@ -392,7 +521,11 @@ fn dev(
     let persist = dir.join("state");
     let wrangler = |args: &[&str]| {
         let mut command = Command::new("npx");
-        command.arg("--yes").arg(WRANGLER).args(args);
+        command
+            .arg("--yes")
+            .arg(WRANGLER)
+            .args(args)
+            .envs(style::children().child_env().iter().copied());
         command.arg("--config").arg(&config).arg("--persist-to").arg(&persist);
         command
     };
@@ -404,6 +537,9 @@ fn dev(
             return Err(format!("applying the migrations of {binding} failed ({status})"));
         }
     }
+    for secret in &rendered.store_secrets {
+        seed(wrangler(&[]), secret)?;
+    }
     let status = wrangler(&["dev", "--port", &args.port])
         .args(&args.wrangler)
         .status()
@@ -411,10 +547,35 @@ fn dev(
     Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
+/// Put `secret` in the local store with `command` (wrangler, with the stage's config and state),
+/// replacing any value it held. The value goes on stdin, never on the command line, and wrangler's
+/// output (which never shows it) is printed only if it fails.
+fn seed(mut command: Command, secret: &LocalStoreSecret) -> Result<(), String> {
+    let failed = |e: &dyn std::fmt::Display| format!("setting local secret {}: {e}", secret.name);
+    let value = secret.value.reveal().map_err(|e| failed(&e))?;
+    command
+        .args(["secrets-store", "secret", "create", &secret.store, "--name", &secret.name])
+        .args(["--scopes", &secret.scopes.join(",")])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|e| failed(&format!("cannot run npx: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(value.as_bytes()).map_err(|e| failed(&e))?;
+    }
+    let output = child.wait_with_output().map_err(|e| failed(&e))?;
+    if !output.status.success() {
+        let said =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        return Err(failed(&format!("{}\n{}", output.status, said.trim())));
+    }
+    println!("Set local Secrets Store secret {} in {}", secret.name, secret.store);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crucible_core::Migration;
-    use crucible_iac::Secret;
 
     use super::*;
     use crate::{ConsumerSettings, Module};
@@ -428,6 +589,9 @@ mod tests {
         let jobs = stack.add("jobs", Queue::default());
         let named = stack.add("named", Queue::named("fixed-name"));
         let archive = stack.add("archive", R2Bucket::default());
+        let store = stack.add("store", SecretsStore::default());
+        let stored =
+            stack.add("stored", StoreSecret::new(&store, Secret::new("STORED", "from-the-store")));
         let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
             .durable_object("DOMAIN", "AppDomain")
             .d1("LEDGER", &db)
@@ -436,7 +600,8 @@ mod tests {
             .r2("ARCHIVE", &archive)
             .var("MODE", "local")
             .secret("KEY", Secret::new("KEY", "s3cr\"et"))
-            .secret("UNSET", Secret::new("UNSET_ELSEWHERE", "x"));
+            .secret("UNSET", Secret::new("UNSET_ELSEWHERE", "x"))
+            .store_secret("STORED", &stored);
         let script = stack.add("api", script);
         let settings = ConsumerSettings {
             batch_size: Some(10),
@@ -469,15 +634,46 @@ mod tests {
                     "consumers": [{ "queue": "app-dev-jobs", "max_batch_size": 10, "max_batch_timeout": 2 }],
                 },
                 "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "app-dev-archive" }],
+                "secrets_store_secrets": [{
+                    "binding": "STORED",
+                    "store_id": "app-dev-store",
+                    "secret_name": "app-dev-stored",
+                }],
                 "vars": { "MODE": "local" },
             })
         );
         let mut dev_vars = rendered.dev_vars.clone();
         dev_vars.sort();
-        assert_eq!(dev_vars[0], ("KEY".to_owned(), "s3cr\"et".to_owned()));
+        assert_eq!(
+            dev_vars,
+            [("KEY".to_owned(), "s3cr\"et".to_owned()), ("UNSET".to_owned(), "x".to_owned())]
+        );
+        // A Secrets Store secret is bound for real, from the local store, which `dev` fills.
+        let [seed] = rendered.store_secrets.as_slice() else {
+            panic!("one store secret to seed: {:?}", rendered.store_secrets)
+        };
+        assert_eq!((seed.store.as_str(), seed.name.as_str()), ("app-dev-store", "app-dev-stored"));
+        assert_eq!(
+            (seed.scopes.clone(), seed.value.reveal().unwrap()),
+            (vec!["workers".to_owned()], "from-the-store".to_owned())
+        );
+        assert!(!format!("{rendered:?}").contains("from-the-store"), "Debug shows no store value");
         assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
         assert_eq!(rendered.migrations[0].1, "migrations/ledger");
         assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);
+    }
+
+    #[test]
+    fn dev_takes_a_colour_choice() {
+        let args = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(parse(&args("--stage s")).unwrap().color, ColorChoice::Auto);
+        assert_eq!(parse(&args("--color never")).unwrap().color, ColorChoice::Never);
+        assert_eq!(parse(&args("--color=always")).unwrap().color, ColorChoice::Always);
+        // After `--`, it is wrangler's.
+        let passed = parse(&args("-- --color never")).unwrap();
+        assert_eq!((passed.color, passed.wrangler), (ColorChoice::Auto, args("--color never")));
+        assert!(parse(&args("--color sometimes")).unwrap_err().contains("--color"));
+        assert!(parse(&args("--color")).unwrap_err().contains("--color"));
     }
 
     #[test]

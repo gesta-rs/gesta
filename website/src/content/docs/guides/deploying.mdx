@@ -76,9 +76,12 @@ program runs:
 
 Set the variable for every command that runs the program. The Worker gets the value as a secret
 binding; state and plans keep only its name and a hash (see
-[State](/infrastructure/state/#secrets-are-never-stored)). Keep the same value across deploys of a
+[State](/infrastructure/state/#secrets-in-state)). Keep the same value across deploys of a
 stage: a new value is an update to the Worker. A secret removed from the program is deleted from the
 Worker on the next deploy.
+
+To read secrets from a dotenv file or a password manager instead, give the runner
+[secret sources](/infrastructure/secrets/).
 
 The bank's key is a long random string:
 

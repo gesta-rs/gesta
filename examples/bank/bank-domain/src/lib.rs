@@ -13,7 +13,7 @@ use crucible_core::{
     Command, DefinitionError, Effects, Envelope, Event, Keys, Migration, Model, ModelBuilder,
     Policy, PolicyOf, Projection, ProjectionOf, Queued, Sql, SqlArg, Statement, View, ViewOf,
     aggregate,
-    bindings::{Binding, D1, Queue, R2},
+    bindings::{Binding, D1, Queue, R2, StoreSecret},
 };
 use serde::{Deserialize, Serialize};
 
@@ -398,6 +398,12 @@ impl ProjectionOf<Account> for Accounts {
 /// bank's whole history stays readable while each object keeps only a recent tail.
 pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
 // ANCHOR_END: archive-binding
+
+// ANCHOR: access-key-binding
+/// The key every request to a deployed bank carries. `bank-infra` binds it as a Worker secret,
+/// or from the account's Secrets Store; `bank-worker` reads it either way.
+pub const ACCESS_KEY: Binding<StoreSecret> = Binding::new("BANK_ACCESS_KEY");
+// ANCHOR_END: access-key-binding
 
 // ANCHOR: model
 /// The bank's model definition, with every definition error. Hosts load this.

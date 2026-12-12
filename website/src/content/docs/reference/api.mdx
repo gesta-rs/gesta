@@ -38,20 +38,24 @@ pass. A platform implements `Driver` and calls `run_all`, in memory or over HTTP
 
 **[`crucible_cloudflare`](/api/crucible_cloudflare/)** runs a model on Cloudflare: the Durable
 Object host, `export_model!`, the `Client` a Worker calls objects with, the `Router` HTTP front,
-`Config` and its `CRUCIBLE_*` vars, and `consume` for queue handlers.
+`Config` and its `CRUCIBLE_*` vars, `consume` for queue handlers, and `secret` for Secrets Store
+bindings.
 
 **[`crucible_iac`](/api/crucible_iac/)** is the infrastructure engine: `Resource` and `Provider`,
-`Stack`, `Engine` and its plans, write-ahead state stores, secrets, and the CLI that `run` gives a
-program.
+`Stack`, `Engine` and its plans, write-ahead state stores, secrets and their sources, and the CLI
+that `Runner` gives a program.
 
 **[`crucible_iac_cloudflare`](/api/crucible_iac_cloudflare/)** is the Cloudflare providers
-(`WorkerScript`, `D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`), `DomainWorker`, the REST
-client and its retries, and `dev`. The [Providers](/reference/providers/worker-script/) pages
+(`WorkerScript`, `D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore`,
+`StoreSecret`), `DomainWorker`, the REST client and its retries, and `dev`. The [Providers](/reference/providers/worker-script/) pages
 describe each provider.
+
+**[`crucible_infisical`](/api/crucible_infisical/)** is the Infisical
+[secret source](/infrastructure/secrets/#infisical).
 
 ## Building it locally
 
-From the repository root, `npm run api` in `website/` builds all eight crates into
+From the repository root, `npm run api` in `website/` builds all nine crates into
 `target/site-doc` and copies the result to `website/public/api/`, where `npm run dev` serves it:
 
 ```bash

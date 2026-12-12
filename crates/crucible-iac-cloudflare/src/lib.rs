@@ -2,10 +2,13 @@
 //!
 //! Cloudflare resources for [`crucible_iac`], over the REST API (no wrangler):
 //!
-//! - [`WorkerScript`]: a Worker's modules, bindings (D1, queues, R2, vars, secrets), Durable
-//!   Object classes (declared on every upload) and workers.dev route. [`DomainWorker`] declares a
-//!   Crucible model's Worker from its manifest, building it with worker-build.
+//! - [`WorkerScript`]: a Worker's modules, bindings (D1, queues, R2, vars, secrets, store
+//!   secrets), Durable Object classes (declared on every upload) and workers.dev route.
+//!   [`DomainWorker`] declares a Crucible model's Worker from its manifest, building it with
+//!   worker-build.
 //! - [`D1Database`] (with migrations), [`Queue`], [`QueueConsumer`] and [`R2Bucket`].
+//! - [`SecretsStore`] (the account's one store, adopted or created) and [`StoreSecret`] (a value in
+//!   it, bound into Workers with [`WorkerScript::store_secret`]).
 //!
 //! An infra program hands its stack to [`run`], which registers every provider ([`providers`])
 //! over an [`Api`] configured from `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (only
@@ -35,6 +38,7 @@ mod domain;
 mod names;
 mod queue;
 mod r2;
+mod secrets_store;
 mod worker;
 
 pub use api::{
@@ -42,7 +46,9 @@ pub use api::{
 };
 pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
 pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME, MigrationFile};
-pub use dev::{DEV_DIR, DevConfig, WRANGLER, render as render_dev, run, write as write_dev};
+pub use dev::{
+    DEV_DIR, DevConfig, Runner, WRANGLER, render as render_dev, run, write as write_dev,
+};
 pub use domain::{COMPATIBILITY_DATE, DomainWorker};
 pub use names::{AnyQueue, BindingName};
 pub use queue::{
@@ -50,6 +56,10 @@ pub use queue::{
     QueueConsumers, QueueSettings, Queues,
 };
 pub use r2::{MAX_BUCKET_NAME, R2Bucket, R2BucketAttrs, R2Buckets};
+pub use secrets_store::{
+    MAX_STORE_SECRET_BYTES, MAX_STORE_SECRET_NAME, SecretsStore, SecretsStoreAttrs, SecretsStores,
+    StoreSecret, StoreSecretAttrs, StoreSecrets,
+};
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type, durable_object_exports,
@@ -65,4 +75,6 @@ pub fn providers(api: &Api) -> Providers {
         .with::<Queue>(Queues { api: api.clone() })
         .with::<QueueConsumer>(QueueConsumers { api: api.clone() })
         .with::<R2Bucket>(R2Buckets { api: api.clone() })
+        .with::<SecretsStore>(SecretsStores { api: api.clone() })
+        .with::<StoreSecret>(StoreSecrets { api: api.clone() })
 }

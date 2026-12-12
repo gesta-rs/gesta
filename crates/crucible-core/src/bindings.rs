@@ -23,6 +23,7 @@ pub enum BindingKind {
     D1,
     Queue,
     R2,
+    StoreSecret,
 }
 
 impl fmt::Display for BindingKind {
@@ -31,11 +32,12 @@ impl fmt::Display for BindingKind {
             Self::D1 => "D1 database",
             Self::Queue => "queue",
             Self::R2 => "R2 bucket",
+            Self::StoreSecret => "Secrets Store secret",
         })
     }
 }
 
-/// A binding kind: [`D1`], [`Queue<M>`] or [`R2`]. Never instantiated.
+/// A binding kind: [`D1`], [`Queue<M>`], [`R2`] or [`StoreSecret`]. Never instantiated.
 pub trait Kind: 'static {
     const KIND: BindingKind;
 }
@@ -52,6 +54,14 @@ pub enum R2 {}
 
 impl Kind for R2 {
     const KIND: BindingKind = BindingKind::R2;
+}
+
+/// A secret in the account's Cloudflare Secrets Store, read by the Worker with
+/// `crucible_cloudflare::secret`.
+pub enum StoreSecret {}
+
+impl Kind for StoreSecret {
+    const KIND: BindingKind = BindingKind::StoreSecret;
 }
 
 /// A queue whose messages are `M` (serialised as JSON).

@@ -10,6 +10,7 @@ use crate::names::StageId;
 use crate::resource::{Diff, Erased, Providers};
 use crate::stack::{Declared, Stack};
 use crate::state::{ResourceState, Status};
+use crate::style::{Role, Styles};
 
 /// What happens to a resource in a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,16 @@ impl fmt::Display for Action {
 }
 
 impl Action {
+    /// The colour an action is shown in. A no-op only shows when it (un)protects: an update.
+    pub(crate) fn role(self) -> Role {
+        match self {
+            Self::Noop | Self::Update => Role::Update,
+            Self::Create => Role::Create,
+            Self::Replace { .. } => Role::Replace,
+            Self::Delete | Self::Cleanup { .. } => Role::Delete,
+        }
+    }
+
     /// How destructive an action is, for holding an apply to its plan: no change; then create or
     /// update; then replace; then delete-first replace (nothing of the resource exists while its
     /// new copy is made); then delete.
@@ -139,10 +150,18 @@ impl Plan {
     }
 }
 
-impl fmt::Display for Plan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Plan {
+    /// The plan as text, painted with `styles`. [`Display`](fmt::Display) is the plain render.
+    pub fn render(&self, styles: Styles) -> String {
+        let mut text = String::new();
+        // Writing to a String cannot fail.
+        let _ = self.write(&mut text, styles);
+        text
+    }
+
+    fn write(&self, f: &mut impl fmt::Write, styles: Styles) -> fmt::Result {
         let what = if self.destroy { "Destroy" } else { "Plan" };
-        writeln!(f, "{what} for {}:", self.stage)?;
+        writeln!(f, "{}", styles.paint(Role::Heading, format!("{what} for {}:", self.stage)))?;
         let width = self.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
         for step in self.steps.iter().filter(|s| s.action != Action::Noop || s.protect.is_some()) {
             let action = match (step.action, step.protect) {
@@ -150,24 +169,28 @@ impl fmt::Display for Plan {
                 (Action::Noop, Some(false)) => "  unprotect".to_owned(),
                 (action, _) => action.to_string(),
             };
-            write!(f, "  {action:<28} {:<width$}  {}", step.fqn, step.resource_type)?;
+            let action = styles.paint(step.action.role(), format!("{action:<28}"));
+            write!(f, "  {action} {:<width$}  {}", step.fqn, step.resource_type)?;
             match (step.action, step.protect) {
                 (Action::Noop, _) | (_, None) => {}
                 (_, Some(true)) => write!(f, "  (and protect)")?,
                 (_, Some(false)) => write!(f, "  (and unprotect)")?,
             }
             if let Some(status) = step.resuming {
-                write!(f, "  (resuming: left {status:?})")?;
+                let note = format!("(resuming: left {status:?})");
+                write!(f, "  {}", styles.paint(Role::Warning, note))?;
             }
             if !step.unknown.is_empty() {
                 let names: Vec<String> = step.unknown.iter().map(ToString::to_string).collect();
-                write!(f, "  (known after apply: {})", names.join(", "))?;
+                let note = format!("(known after apply: {})", names.join(", "));
+                write!(f, "  {}", styles.paint(Role::Dim, note))?;
             }
             writeln!(f)?;
         }
         let s = self.summary();
         if !self.has_changes() {
-            return writeln!(f, "  No changes ({} unchanged).", s.unchanged);
+            let note = format!("No changes ({} unchanged).", s.unchanged);
+            return writeln!(f, "  {}", styles.paint(Role::Dim, note));
         }
         write!(
             f,
@@ -178,6 +201,12 @@ impl fmt::Display for Plan {
             write!(f, ", {} with old copies to delete", s.cleanup)?;
         }
         writeln!(f, ", {} unchanged.", s.unchanged)
+    }
+}
+
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, Styles::PLAIN)
     }
 }
 

@@ -17,7 +17,8 @@ separate tool to install.
 `crucible_iac_cloudflare::run` takes the stack's name and a function that declares it. It reads the
 command line (`plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`, `dev`), registers the
 Cloudflare providers, and keeps state on disk. The commands are listed on the
-[command line](/reference/cli/) page.
+[command line](/reference/cli/) page. `crucible_iac_cloudflare::Runner` does the same and also takes
+[secret sources](/infrastructure/secrets/).
 
 ## Declaring resources
 
@@ -108,7 +109,7 @@ A program registers its providers, one per type:
 ```
 
 `crucible_iac_cloudflare::run` registers the Cloudflare providers for you: `WorkerScript`,
-`D1Database`, `Queue`, `QueueConsumer` and `R2Bucket`. `DomainWorker` is not a resource type of its
+`D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore` and `StoreSecret`. `DomainWorker` is not a resource type of its
 own: it builds a crucible Worker and declares a `WorkerScript`. Each has a page under
 [Providers](/reference/providers/worker-script/). The engine's side of the contract is described in
 [The IaC engine](/how-it-works/iac-engine/).

@@ -182,6 +182,17 @@ delivery delay and four days' retention (345,600 s; at most 86,400 s on the Work
 An existing queue keeps the value it has. See
 [Queue](/reference/providers/queue/) and [QueueConsumer](/reference/providers/queue-consumer/).
 
+## Secrets Store
+
+Cloudflare's limits while Secrets Store is in beta. Crucible checks a value's size before sending
+it; the other limits are Cloudflare's to enforce.
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| stores per account | 1 | Cloudflare | none is created: [`SecretsStore`](/reference/providers/secrets-store/) adopts the account's store |
+| secrets per account | 100 | Cloudflare | the create is refused and the step fails |
+| value | 65,536 bytes | Cloudflare ([`MAX_STORE_SECRET_BYTES`](/api/crucible_iac_cloudflare/constant.MAX_STORE_SECRET_BYTES.html)) | the step fails before anything is sent |
+
 ## Names
 
 Domain names are checked when the model is built; every problem is reported at once.
@@ -203,12 +214,30 @@ Infrastructure names are checked when the stack is declared:
 | physical name | `{stack}-{stage}-{id}-{suffix}`, lowercased, other characters turned into `-`; the suffix is the instance id's first 8 characters; at most 63 characters, cutting the `{stack}-{stage}-{id}` part short, never the suffix |
 | local name (under `dev`) | `{stack}-{stage}-{id}`, with `/` turned into `-` |
 
-Worker scripts, D1 databases, queues and R2 buckets share the 63-character cap
+Worker scripts, D1 databases, queues, R2 buckets, Secrets Stores and store secrets share the
+63-character cap
 ([`MAX_SCRIPT_NAME`](/api/crucible_iac_cloudflare/constant.MAX_SCRIPT_NAME.html),
 [`MAX_DATABASE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_DATABASE_NAME.html),
 [`MAX_QUEUE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_QUEUE_NAME.html),
-[`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html)). A name you fix
+[`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html),
+[`MAX_STORE_SECRET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_STORE_SECRET_NAME.html)). A name you fix
 with `.name(..)` or `::named(..)` is used as given.
+
+## Sealed state
+
+[Encrypted state](/infrastructure/encrypted-state/) keys and their costs:
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| state key | 32 bytes, base64url (43 characters, padding allowed) | fixed | any other value is refused: `CRUCIBLE_STATE_KEY is not a key` |
+| new passphrase | at least 8 characters | fixed ([`MIN_PASSPHRASE_CHARS`](/api/crucible_iac/seal/constant.MIN_PASSPHRASE_CHARS.html)) | refused, nothing written |
+| Argon2id cost of a new passphrase | 64 MiB, 3 passes, 1 lane, 16-byte salt | fixed | — |
+| Argon2id cost read from a keyring | at most 1 GiB, 16 passes, 16 lanes | fixed | the keyring is refused |
+| row and wrapping nonces | 24 random bytes each (XChaCha20-Poly1305) | fixed | — |
+| generated secret | 16 to 1024 random bytes, 32 by default | `GeneratedSecret::bytes(n)` ([`MIN_GENERATED_BYTES`](/api/crucible_iac/constant.MIN_GENERATED_BYTES.html), [`MAX_GENERATED_BYTES`](/api/crucible_iac/constant.MAX_GENERATED_BYTES.html)) | the plan is refused |
+
+A passphrase keeps the cost and salt of its first wrapping, so its id stays the same when it wraps a
+new data key.
 
 ## Deploys
 

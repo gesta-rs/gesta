@@ -12,10 +12,14 @@
 //! cargo run -p bank-infra -- dev [--port 8787] [-- --var CRUCIBLE_FAULT_DELIVER:0.3]
 //! ```
 //!
-//! Deploying needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `BANK_ACCESS_KEY` (a long
-//! random string; clients send `Authorization: Bearer {key}`; state keeps only its hash). Building
-//! uses worker-build's `--panic-unwind`, which needs a nightly toolchain with `rust-src`. State is
-//! written to `.crucible/state/bank/{stage}/` under the current directory.
+//! Deploying needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and an access key that
+//! clients send as `Authorization: Bearer {key}`. The key is `BANK_ACCESS_KEY`, from the
+//! environment or a `.env` file in the current directory; state keeps only its hash. A sealed
+//! stage without one makes its own on the first deploy and keeps it in its state:
+//! `outputs --reveal` prints it. `BANK_SECRETS_STORE=1` binds the key from the account's Secrets
+//! Store instead of as a Worker secret. Building uses worker-build's `--panic-unwind`, which needs
+//! a nightly toolchain with `rust-src`. State is written to `.crucible/state/bank/{stage}/` under
+//! the current directory.
 //!
 //! `dev` runs the same stack under `wrangler dev` (config rendered to `.crucible/dev/{stage}/`):
 //! no credentials, the access key only if `BANK_ACCESS_KEY` is set, and fast retries.
@@ -27,10 +31,12 @@
 
 use std::process::ExitCode;
 
-use bank_domain::{ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
-use crucible_iac::{Secret, Stack};
+use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
+use crucible_iac::secrets::DotEnv;
+use crucible_iac::{GeneratedSecret, Secret, Stack};
 use crucible_iac_cloudflare::{
     BuildOptions, ConsumerSettings, D1Database, DomainWorker, Queue, QueueConsumer, R2Bucket,
+    Runner, SecretsStore, StoreSecret,
 };
 
 const WORKER_CRATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../bank-worker");
@@ -70,11 +76,14 @@ fn bank(stack: &mut Stack) {
         .workers_dev(true);
     // ANCHOR_END: worker
     // ANCHOR: access-key
-    match Secret::env("BANK_ACCESS_KEY") {
-        Ok(key) => worker = worker.secret("BANK_ACCESS_KEY", key),
-        // Locally the bank may stay open.
-        Err(_) if stack.is_dev() => {}
-        Err(e) => stack.error(e.to_string()),
+    if let Some(key) = access_key(stack) {
+        worker = if std::env::var("BANK_SECRETS_STORE").is_ok_and(|v| v == "1") {
+            let store = stack.add("secrets", SecretsStore::default());
+            let secret = stack.add("access-key-secret", StoreSecret::new(&store, key));
+            worker.store_secret(ACCESS_KEY, &secret)
+        } else {
+            worker.secret(ACCESS_KEY.name(), key)
+        };
     }
     // ANCHOR_END: access-key
     // ANCHOR: archive-knobs
@@ -113,9 +122,32 @@ fn bank(stack: &mut Stack) {
     // ANCHOR_END: consumer
 }
 
+// ANCHOR: access-key-source
+/// `BANK_ACCESS_KEY` from the secret sources; else, on a sealed stage, a key of the stage's own,
+/// published as the `access_key` output. Locally the bank may stay open.
+fn access_key(stack: &mut Stack) -> Option<Secret> {
+    match stack.secret("BANK_ACCESS_KEY") {
+        Ok(key) => Some(key),
+        Err(_) if stack.is_sealed() => {
+            let key = stack.generated_secret("access-key", GeneratedSecret::bytes(32));
+            stack.output_secret("access_key", &key);
+            Some(key)
+        }
+        Err(_) if stack.is_dev() => None,
+        Err(e) => {
+            stack.error(e.to_string());
+            None
+        }
+    }
+}
+// ANCHOR_END: access-key-source
+
 // ANCHOR: main
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    crucible_iac_cloudflare::run("bank", bank).await
+    Runner::new("bank")
+        .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
+        .run(bank)
+        .await
 }
 // ANCHOR_END: main

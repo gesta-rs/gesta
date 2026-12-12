@@ -16,6 +16,7 @@ kind of resource it names, and the domain, the Worker and the infrastructure sha
 | `Binding<D1>` | a D1 database | a projection's `DATABASE` |
 | `Binding<Queue<M>>` | a queue whose messages are `M`, sent as JSON | a policy's `enqueue` |
 | `Binding<R2>` | an R2 bucket | the model's history archive |
+| `Binding<StoreSecret>` | a secret in the account's Secrets Store | the Worker's own code, such as an access key check |
 
 A binding name is a JavaScript identifier: an ASCII letter or `_`, then ASCII letters, digits or `_`.
 
@@ -26,7 +27,7 @@ enqueues to `RESTOCK`, and the model archives to `ARCHIVE`.
 
 The Worker opens resources by the same constants, with the `crucible_cloudflare::Bindings` trait on
 `Env`: `env.d1_of(WAREHOUSE)` and `env.queue_of(RESTOCK)`. The archive bucket is opened by the
-runtime itself.
+runtime itself. A store secret is read with `crucible_cloudflare::secret(&env, ACCESS_KEY).await`.
 
 The infrastructure binds resources under them:
 

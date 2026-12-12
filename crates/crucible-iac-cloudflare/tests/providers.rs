@@ -8,7 +8,7 @@ use crucible_core::{BindingKind, Manifest, Migration, RequiredBinding};
 use crucible_iac::{Action, Secret, Stack, StepResult};
 use crucible_iac_cloudflare::{
     Api, Bundle, ConsumerSettings, D1Database, DomainWorker, Module, Queue, QueueConsumer,
-    QueueSettings, R2Bucket, WorkerScript,
+    QueueSettings, R2Bucket, SecretsStore, StoreSecret, WorkerScript,
 };
 use support::*;
 
@@ -17,6 +17,7 @@ fn worker(
     archive: &crucible_iac::Handle<R2Bucket>,
     db: &crucible_iac::Handle<D1Database>,
     jobs: &crucible_iac::Handle<Queue>,
+    key: &crucible_iac::Handle<StoreSecret>,
 ) -> WorkerScript {
     WorkerScript::new(
         Module::text("index.js", format!("export default {{}} // {version}")),
@@ -26,8 +27,26 @@ fn worker(
     .d1("DB", db)
     .queue("JOBS", jobs)
     .r2("ARCHIVE", archive)
+    .store_secret("STORE_KEY", key)
     .var("GREETING", "hello")
     .workers_dev(true)
+}
+
+/// The account's Secrets Store and a secret in it holding `value`, named `name` if given.
+fn store_key(
+    stack: &mut Stack,
+    value: &str,
+    name: Option<&str>,
+) -> crucible_iac::Handle<StoreSecret> {
+    let store = stack.add("store", SecretsStore::default());
+    let secret = StoreSecret::new(&store, Secret::new("STORE_KEY", value));
+    stack.add(
+        "key",
+        match name {
+            Some(name) => secret.name(name),
+            None => secret,
+        },
+    )
 }
 
 fn batch(size: u32) -> ConsumerSettings {
@@ -48,7 +67,8 @@ fn v1(stack: &mut Stack) {
     let archive = stack.add("archive", R2Bucket::default());
     let db = stack.add("db", D1Database::default().migrations(&[ACCOUNTS]));
     let jobs = stack.add("jobs", Queue::default());
-    let script = worker("v1", &archive, &db, &jobs)
+    let key = store_key(stack, "first-store-value-0123", None);
+    let script = worker("v1", &archive, &db, &jobs, &key)
         .secret("ACCESS", Secret::new("ACCESS", "first-key-0123456789"));
     let script = stack.add("worker", script);
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(10)));
@@ -57,30 +77,34 @@ fn v1(stack: &mut Stack) {
 
 /// The database moves (a create-first replace the Worker follows, migrated afresh), the Worker
 /// gets new code and a second Durable Object class and loses its secret, the queue delays and
-/// keeps messages differently, the consumer takes smaller batches, and the bucket may be deleted
-/// with its objects (an update that sends nothing but a check).
+/// keeps messages differently, the consumer takes smaller batches, the bucket may be deleted
+/// with its objects (an update that sends nothing but a check), and the store secret gets a new
+/// value (an update in place).
 fn v2(stack: &mut Stack) {
     let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
     let db = stack.add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS]));
     let jobs = stack.add("jobs", Queue::default().settings(delayed()));
+    let key = store_key(stack, "second-store-value-4567", None);
     let script = stack.add(
         "worker",
-        worker("v2, longer", &archive, &db, &jobs).durable_object("SECOND", "Second"),
+        worker("v2, longer", &archive, &db, &jobs, &key).durable_object("SECOND", "Second"),
     );
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
 
 /// The queue takes a fixed name: a replace that the Worker's binding and the consumer follow, and
 /// a new queue that needs its settings sent after the create. The database gets a second
-/// migration (an update in place).
+/// migration (an update in place). The store secret takes a fixed name: a create-first replace
+/// the Worker's binding follows.
 fn v3(stack: &mut Stack) {
     let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
     let db = stack
         .add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS, ALERTS]));
     let jobs = stack.add("jobs", Queue::named("jobs").settings(delayed()));
+    let key = store_key(stack, "second-store-value-4567", Some("shared-key"));
     let script = stack.add(
         "worker",
-        worker("v2, longer", &archive, &db, &jobs).durable_object("SECOND", "Second"),
+        worker("v2, longer", &archive, &db, &jobs, &key).durable_object("SECOND", "Second"),
     );
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
@@ -127,7 +151,7 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
     let (plan, report) = run(&world.engine(), Some(&v1)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
     assert!(steps(&plan).iter().all(|(_, a)| *a == Action::Create));
-    assert_eq!(report.outputs["url"], "https://app-test-worker-i0000004.acme.workers.dev");
+    assert_eq!(report.outputs["url"], "https://app-test-worker-i0000006.acme.workers.dev");
     assert_eq!(
         world.cloud.shape(),
         [
@@ -137,7 +161,10 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
             "r2 app-test-archive objects=3",
             "script app-test-worker main=23b classes={\"Counter\"} bindings=[\"COUNTER->do Counter\", \
              \"DB->d1 app-test-db\", \"JOBS->queue app-test-jobs\", \"ARCHIVE->r2 app-test-archive\", \
-             \"GREETING=hello\", \"ACCESS:secret_text\"] secrets={\"ACCESS\"} workers_dev=true",
+             \"STORE_KEY->store-secret app-test-key\", \"GREETING=hello\", \"ACCESS:secret_text\"] \
+             secrets={\"ACCESS\"} workers_dev=true",
+            "store app-test-store",
+            "store-secret app-test-key in app-test-store scopes=[\"workers\"] value=first-store-value-0123",
         ]
     );
 
@@ -154,6 +181,8 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
             ("archive", Action::Update),
             ("db", Action::Replace { delete_first: false }),
             ("jobs", Action::Update),
+            ("store", Action::Noop),
+            ("key", Action::Update),
             ("worker", Action::Update),
             ("consumer", Action::Update),
         ]
@@ -175,6 +204,14 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         // The new database was migrated before the Worker moved to it.
         ["d1 app-test-db hint=Some(\"weur\") migrations=[\"0001_accounts.sql\"]"]
     );
+    // The store secret's new value was written in place.
+    assert!(
+        shape.contains(
+            &"store-secret app-test-key in app-test-store scopes=[\"workers\"] value=second-store-value-4567"
+                .to_owned()
+        ),
+        "{shape:#?}"
+    );
     // The queue's settings changed in place; the one the props leave alone kept its value.
     assert!(
         shape.contains(
@@ -192,13 +229,15 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
             // A new migration: applied in place.
             ("db", Action::Update),
             ("jobs", Action::Replace { delete_first: false }),
+            ("store", Action::Noop),
+            ("key", Action::Replace { delete_first: false }),
             ("worker", Action::Update),
             // The new queue's id is unknown: the consumer plans the worst case...
             ("consumer", Action::Replace { delete_first: true }),
         ]
     );
     assert!(report.succeeded(), "{report:#?}");
-    assert_eq!(cleanups(&report), ["consumer", "jobs"]);
+    assert_eq!(cleanups(&report), ["consumer", "jobs", "key"]);
     // ...and, once it is known to be another queue, makes the new consumer before deleting the old.
     let consumer = report.steps.iter().find(|s| s.fqn == "consumer").unwrap();
     assert_eq!(consumer.action, Action::Replace { delete_first: false });
@@ -206,6 +245,17 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
     assert!(
         shape.contains(&"consumer jobs <- app-test-worker {\"batch_size\":5}".to_owned()),
         "{shape:#?}"
+    );
+    // The Worker binds the renamed secret, and the old one is gone.
+    assert!(
+        shape.iter().any(|s| s.contains("\"STORE_KEY->store-secret shared-key\"")),
+        "{shape:#?}"
+    );
+    assert_eq!(
+        shape.iter().filter(|s| s.starts_with("store-secret ")).collect::<Vec<_>>(),
+        [
+            "store-secret shared-key in app-test-store scopes=[\"workers\"] value=second-store-value-4567"
+        ]
     );
     // The new queue has its settings; the old one is gone.
     assert_eq!(
@@ -229,6 +279,15 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
 
 #[test]
 fn every_failed_request_recovers_on_the_next_run() {
+    every_failed_request_recovers_in(World::default);
+}
+
+#[test]
+fn every_failed_request_recovers_on_the_next_run_sealed() {
+    every_failed_request_recovers_in(World::sealed);
+}
+
+fn every_failed_request_recovers_in(new_world: fn() -> World) {
     let (counts, shapes) = reference();
     let mut runs = 0;
     let mut recovered_in_run = Vec::new();
@@ -236,7 +295,7 @@ fn every_failed_request_recovers_on_the_next_run() {
     for (step, &count) in counts.iter().enumerate() {
         for at in 0..count {
             for when in [When::Before, When::After] {
-                let world = World::default();
+                let world = new_world();
                 for p in &SCRIPT[..step] {
                     assert!(run(&world.engine(), program(p)).unwrap().1.succeeded());
                 }
@@ -286,9 +345,19 @@ fn every_failed_request_recovers_on_the_next_run() {
 
 #[test]
 fn every_crash_point_recovers() {
+    every_crash_point_recovers_in(World::default);
+}
+
+/// The same over a sealed store: the first write also seals the stage.
+#[test]
+fn every_crash_point_recovers_sealed() {
+    every_crash_point_recovers_in(World::sealed);
+}
+
+fn every_crash_point_recovers_in(new_world: fn() -> World) {
     let (_, shapes) = reference();
     let writes = {
-        let world = World::default();
+        let world = new_world();
         let crashing = Crashing::after(&world.store, usize::MAX);
         let api = world.api();
         let engine = world.engine_on(&crashing, &api);
@@ -298,7 +367,7 @@ fn every_crash_point_recovers() {
         usize::MAX - crashing.writes_left()
     };
     for crash_at in 0..writes {
-        let world = World::default();
+        let world = new_world();
         let crashing = Crashing::after(&world.store, crash_at);
         let api = world.api();
         let engine = world.engine_on(&crashing, &api);
@@ -335,7 +404,11 @@ fn throttled_requests_are_retried_after_the_hinted_delay() {
     let api = Api::new(Fake(world.cloud.clone()));
     let (_, report) = run(&world.engine_on(&world.store, &api), Some(&v1)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
-    assert_eq!(*world.cloud.slept.borrow(), [std::time::Duration::from_secs(1); 2]);
+    // Two waits for the hinted second, and one for the new store secret to become active.
+    let slept = world.cloud.slept.borrow();
+    let hinted = slept.iter().filter(|d| **d == std::time::Duration::from_secs(1)).count();
+    assert_eq!(hinted, 2, "{slept:?}");
+    assert!(slept.iter().all(|d| d.as_millis() == 1000 || d.as_millis() == 500), "{slept:?}");
 }
 
 #[test]
@@ -347,7 +420,8 @@ fn dropping_a_durable_object_class_is_refused_before_anything_is_sent() {
         let archive = stack.add("archive", R2Bucket::default());
         let db = stack.add("db", D1Database::default());
         let jobs = stack.add("jobs", Queue::default());
-        let mut script = worker("v1", &archive, &db, &jobs);
+        let key = store_key(stack, "first-store-value-0123", None);
+        let mut script = worker("v1", &archive, &db, &jobs, &key);
         script.durable_object_classes.clear();
         script.bindings.retain(|b| b.name() != "COUNTER");
         let script = stack
@@ -564,4 +638,170 @@ fn a_forced_delete_empties_again_when_a_late_writer_lands_an_object() {
         matches!(&step.result, StepResult::Failed(e) if e.contains("is not empty")),
         "{step:?}"
     );
+}
+
+// ---- Secrets Store --------------------------------------------------------------------------
+
+/// An account that already has a Secrets Store, holding a secret crucible did not make.
+fn account_with_a_store(world: &World) {
+    world.cloud.stores.borrow_mut().insert("theirs".into(), "default_secrets_store".into());
+    world.cloud.store_secrets.borrow_mut().insert(
+        "other".into(),
+        support::StoreSecret {
+            store: "theirs".into(),
+            name: "OTHER".into(),
+            value: "not ours".into(),
+            scopes: vec!["workers".into()],
+            status: "active",
+        },
+    );
+}
+
+fn just_a_key(stack: &mut Stack) {
+    store_key(stack, "a-store-value-0123", None);
+}
+
+#[test]
+fn an_accounts_secrets_store_is_adopted_and_never_deleted() {
+    let world = World::default();
+    account_with_a_store(&world);
+    let (_, report) = run(&world.engine(), Some(&just_a_key)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!(
+        world.cloud.shape(),
+        [
+            "store default_secrets_store",
+            "store-secret OTHER in default_secrets_store scopes=[\"workers\"] value=not ours",
+            "store-secret app-test-key in default_secrets_store scopes=[\"workers\"] value=a-store-value-0123",
+        ]
+    );
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    // Only what crucible made is gone; the store it adopted stays.
+    assert_eq!(
+        world.cloud.shape(),
+        [
+            "store default_secrets_store",
+            "store-secret OTHER in default_secrets_store scopes=[\"workers\"] value=not ours",
+        ]
+    );
+}
+
+#[test]
+fn a_secrets_store_crucible_made_is_deleted_only_when_empty() {
+    let world = World::default();
+    let (_, report) = run(&world.engine(), Some(&just_a_key)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let store = world.cloud.stores.borrow().keys().next().unwrap().clone();
+    world.cloud.store_secrets.borrow_mut().insert(
+        "added".into(),
+        support::StoreSecret {
+            store: store.clone(),
+            name: "ADDED_BY_HAND".into(),
+            value: "x".into(),
+            scopes: vec!["workers".into()],
+            status: "active",
+        },
+    );
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(!report.succeeded());
+    let failed = report.steps.iter().find(|s| s.fqn == "store").unwrap();
+    let StepResult::Failed(error) = &failed.result else { panic!("{failed:?}") };
+    assert!(error.contains("still holds secrets"), "{error}");
+    assert_eq!(world.cloud.store_secrets.borrow().len(), 1, "only crucible's secret is deleted");
+
+    world.cloud.store_secrets.borrow_mut().clear();
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(world.cloud.shape().is_empty(), "{:#?}", world.cloud.shape());
+}
+
+#[test]
+fn a_store_secret_value_is_sent_only_when_it_changes() {
+    let world = World::default();
+    run(&world.engine(), Some(&just_a_key)).unwrap();
+    let before = world.cloud.request_count();
+    let (plan, _) = run(&world.engine(), Some(&just_a_key)).unwrap();
+    assert!(!plan.has_changes(), "{plan}");
+    assert_eq!(world.cloud.request_count(), before);
+
+    let rotated = |stack: &mut Stack| {
+        store_key(stack, "a-new-store-value-4567", None);
+    };
+    let (plan, report) = run(&world.engine(), Some(&rotated)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!(steps(&plan), [("store", Action::Noop), ("key", Action::Update)]);
+    let requests = world.cloud.requests.borrow()[before..].to_vec();
+    assert!(
+        requests.iter().any(|r| r.starts_with("PATCH /secrets_store/stores/")),
+        "{requests:#?}"
+    );
+    assert!(world.cloud.shape().iter().any(|s| s.ends_with("value=a-new-store-value-4567")));
+}
+
+/// The Worker reads the value at run time, so a new one changes only the secret.
+#[test]
+fn a_new_store_secret_value_leaves_the_worker_that_binds_it_alone() {
+    let world = World::default();
+    let bound = |value: &'static str| {
+        move |stack: &mut Stack| {
+            let key = store_key(stack, value, None);
+            let script =
+                WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+                    .store_secret("KEY", &key);
+            stack.add("worker", script);
+        }
+    };
+    run(&world.engine(), Some(&bound("first-value-0123"))).unwrap();
+    let (plan, report) = run(&world.engine(), Some(&bound("second-value-4567"))).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!(
+        steps(&plan),
+        [("store", Action::Noop), ("key", Action::Update), ("worker", Action::Noop)]
+    );
+}
+
+#[test]
+fn a_new_store_secret_is_active_before_a_worker_binds_it() {
+    let world = World::default();
+    let bound = |stack: &mut Stack| {
+        let key = store_key(stack, "bound-value-0123", None);
+        let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+            .store_secret("KEY", &key);
+        stack.add("worker", script);
+    };
+    let (_, report) = run(&world.engine(), Some(&bound)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let secrets = world.cloud.store_secrets.borrow();
+    assert!(secrets.values().all(|s| s.status == "active"));
+}
+
+/// A run that made the secret but died before recording it, resumed with another value: the
+/// value found by name cannot be read back, so the resuming run sends its own.
+#[test]
+fn a_store_secret_resumed_after_an_interrupted_create_holds_the_resuming_runs_value() {
+    // Where the first read after the secret's create is, in an uninterrupted run.
+    let reference = World::default();
+    run(&reference.engine(), Some(&just_a_key)).unwrap();
+    let requests = reference.cloud.requests.borrow();
+    let create = requests
+        .iter()
+        .position(|r| r.starts_with("POST /secrets_store/stores/") && r.ends_with("/secrets"));
+    let read = create.unwrap() + 1;
+    assert!(requests[read].starts_with("GET /secrets_store/stores/"), "{requests:#?}");
+
+    let world = World::default();
+    world.cloud.fail(read, When::Before);
+    let (_, report) = run(&world.engine(), Some(&just_a_key)).unwrap();
+    world.cloud.calm();
+    assert!(!report.succeeded());
+    assert!(world.cloud.shape().iter().any(|s| s.ends_with("value=a-store-value-0123")));
+
+    let changed = |stack: &mut Stack| {
+        store_key(stack, "the-value-after-the-crash", None);
+    };
+    let (_, report) = run(&world.engine(), Some(&changed)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let shape = world.cloud.shape();
+    assert!(shape.iter().any(|s| s.ends_with("value=the-value-after-the-crash")), "{shape:#?}");
 }

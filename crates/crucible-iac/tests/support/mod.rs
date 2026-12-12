@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
+use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::{
     Cx, Diff, Engine, Error, Input, Lock, MemoryStore, Plan, Prior, Provider, ProviderError,
     Providers, Report, Resource, ResourceState, Stack, StageId, StateStore, Status, StoreError,
@@ -501,6 +502,10 @@ impl<'a> Crashing<'a> {
         Self { inner, writes_left: Cell::new(writes) }
     }
 
+    pub fn writes_left(&self) -> usize {
+        self.writes_left.get()
+    }
+
     fn write(&self) -> Result<(), StoreError> {
         match self.writes_left.get() {
             0 => Err(StoreError::Io { at: "memory".into(), message: "crashed".into() }),
@@ -516,19 +521,53 @@ impl StateStore for Crashing<'_> {
     fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder)
     }
-    fn list(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage)
     }
-    fn put(&self, stage: &StageId, row: &ResourceState) -> Result<(), StoreError> {
+    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, row)
+        self.inner.put(stage, fqn, row)
     }
     fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn)
     }
+    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage)
+    }
+    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_keyring(stage, keyring)
+    }
     fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
         self.inner.force_unlock(stage)
+    }
+}
+
+/// A fresh directory under the system temp dir, removed on drop (even when a test panics).
+pub struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        Self(
+            std::env::temp_dir()
+                .join(format!("crucible-iac-{name}-{}-{nanos}", std::process::id())),
+        )
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -546,9 +585,21 @@ pub struct World {
     ids: Rc<Cell<u64>>,
     /// How the trigger provider plans a bucket id it cannot see yet.
     pub unknowns: Cell<Unknowns>,
+    /// The state key every engine made here opens the stage with: a sealed world.
+    pub key: Option<Key>,
 }
 
 impl World {
+    /// A world whose state is sealed with a random key.
+    pub fn sealed() -> Self {
+        Self { key: Some(Key::generate().unwrap()), ..Self::default() }
+    }
+
+    /// A plain world and a sealed one, for suites that must pass on both.
+    pub fn both() -> [Self; 2] {
+        [Self::default(), Self::sealed()]
+    }
+
     pub fn providers(&self) -> Providers {
         Providers::new()
             .with::<Bucket>(Buckets(self.cloud.clone()))
@@ -558,10 +609,14 @@ impl World {
 
     pub fn engine_on<S: StateStore>(&self, store: S) -> Engine<S> {
         let ids = self.ids.clone();
-        Engine::new(store, self.providers()).with_instance_ids(move |_| {
+        let engine = Engine::new(store, self.providers()).with_instance_ids(move |_| {
             ids.set(ids.get() + 1);
             format!("i{:04}", ids.get())
-        })
+        });
+        match &self.key {
+            Some(key) => engine.with_state_key(StateKey::new(key.clone())),
+            None => engine,
+        }
     }
 
     pub fn engine(&self) -> Engine<&MemoryStore> {
@@ -569,7 +624,12 @@ impl World {
     }
 
     pub fn rows(&self) -> Vec<ResourceState> {
-        self.store.list(&stage()).unwrap()
+        self.engine().read(&stage()).unwrap()
+    }
+
+    /// Write `row` behind the engine's back, as plaintext JSON.
+    pub fn put_row(&self, row: &ResourceState) {
+        self.store.put(&stage(), &row.fqn, &serde_json::to_vec(row).unwrap()).unwrap();
     }
 
     pub fn row(&self, fqn: &str) -> ResourceState {

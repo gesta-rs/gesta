@@ -2,7 +2,13 @@
 
 mod support;
 
-use crucible_iac::{Cli, Stack};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use crucible_iac::seal::{Key, StateKey};
+use crucible_iac::secrets::{Command, DotEnv, Env, SecretSource};
+use crucible_iac::{Cli, GeneratedSecret, Stack, StageId, StateStore};
 use support::*;
 
 fn program(stack: &mut Stack) {
@@ -18,14 +24,232 @@ fn cli(world: &World, args: &str, answer: &str) -> (u8, String) {
 }
 
 fn cli_with(world: &World, program: &dyn Fn(&mut Stack), args: &str, answer: &str) -> (u8, String) {
+    run_cli(world, program, args, Opts { answer, ..Opts::default() })
+}
+
+/// Run `args` with `env` (plus `USER=test`) as the whole environment, writing to a terminal or not.
+fn cli_styled(world: &World, args: &str, env: &[(&str, &str)], terminal: bool) -> (u8, String) {
+    run_cli(world, &program, args, Opts { env, terminal, ..Opts::default() })
+}
+
+type Sources = dyn Fn(&StageId) -> Vec<Box<dyn SecretSource>>;
+
+/// How a test runs the command line.
+#[derive(Default)]
+struct Opts<'a> {
+    /// Typed at any prompt.
+    answer: &'a str,
+    /// The whole environment, plus `USER=test`.
+    env: &'a [(&'a str, &'a str)],
+    terminal: bool,
+    sources: Option<&'a Sources>,
+    without_env: bool,
+    /// Someone at a terminal, to ask for a passphrase.
+    typist: Option<&'a Typist>,
+}
+
+/// Someone at a terminal: types `answers` in order at passphrase prompts, and remembers what
+/// was asked.
+#[derive(Default)]
+struct Typist {
+    answers: RefCell<VecDeque<String>>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl Typist {
+    fn new(answers: &[&str]) -> Self {
+        let answers = answers.iter().map(|a| (*a).to_owned()).collect();
+        Self { answers: RefCell::new(answers), asked: RefCell::default() }
+    }
+
+    fn type_answer(&self, question: &str) -> std::io::Result<String> {
+        self.asked.borrow_mut().push(question.to_owned());
+        let answer = self.answers.borrow_mut().pop_front();
+        answer.ok_or_else(|| std::io::Error::other("nothing more to type"))
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.borrow().clone()
+    }
+}
+
+fn run_cli(world: &World, program: &dyn Fn(&mut Stack), args: &str, opts: Opts) -> (u8, String) {
     let engine = world.engine();
-    let cli = Cli { stack: "app", engine: &engine, program };
+    let mut cli = Cli::new("app", &engine, program).terminal(opts.terminal);
+    if let Some(sources) = opts.sources {
+        cli = cli.secrets(sources);
+    }
+    if opts.without_env {
+        cli = cli.without_env();
+    }
+    let prompt = opts.typist.map(|typist| move |question: &str| typist.type_answer(question));
+    if let Some(prompt) = &prompt {
+        cli = cli.passphrase_prompt(prompt);
+    }
     let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
-    let env = |name: &str| (name == "USER").then(|| "test".to_owned());
-    let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+    let env: Vec<(String, String)> =
+        opts.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let env = move |name: &str| {
+        let found = env.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+        found.or_else(|| (name == "USER").then(|| "test".to_owned()))
+    };
+    let mut input = std::io::Cursor::new(opts.answer.as_bytes().to_vec());
     let mut out = Vec::new();
-    let code = pollster::block_on(cli.run(&args, &env, &mut input, &mut out));
+    let code = pollster::block_on(cli.run(&args, env, &mut input, &mut out));
     (code, String::from_utf8(out).unwrap())
+}
+
+/// A fresh directory for one test's files.
+fn scratch(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crucible-cli-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const TOKEN: &str = "CRUCIBLE_TEST_TOKEN";
+
+/// Run `args` with a program that only looks up [`TOKEN`]; returns the exit code, the output, and
+/// what the lookup gave the program (its value, or its error), if the program ran.
+fn token(world: &World, args: &str, opts: Opts) -> (u8, String, Option<Result<String, String>>) {
+    let seen = RefCell::new(None);
+    let program = |stack: &mut Stack| {
+        let found = stack.secret(TOKEN).map(|s| s.reveal().unwrap()).map_err(|e| e.to_string());
+        *seen.borrow_mut() = Some(found);
+    };
+    let (code, out) = run_cli(world, &program, args, opts);
+    (code, out, seen.into_inner())
+}
+
+#[test]
+fn the_environment_comes_first_then_the_sources_in_order() {
+    let world = World::default();
+    let file = scratch("order").join(".env");
+    std::fs::write(&file, format!("{TOKEN}=from-file\n")).unwrap();
+    let sources = move |_: &StageId| -> Vec<Box<dyn SecretSource>> {
+        let other = Env::from_fn(|key| (key == TOKEN).then(|| "from-other".to_owned()));
+        vec![DotEnv::file(&file).into(), other.into()]
+    };
+    let env = &[(TOKEN, "from-env")];
+    let opts = || Opts { env, sources: Some(&sources), ..Opts::default() };
+
+    let (code, out, seen) = token(&world, "plan --stage test", opts());
+    assert_eq!((code, seen), (0, Some(Ok("from-env".into()))), "{out}");
+    let (_, _, seen) = token(&world, "plan --stage test", Opts { without_env: true, ..opts() });
+    assert_eq!(seen, Some(Ok("from-file".into())));
+}
+
+#[test]
+fn each_stage_builds_its_own_sources() {
+    let world = World::default();
+    let sources = |stage: &StageId| -> Vec<Box<dyn SecretSource>> {
+        let value = format!("for-{}", stage.stage());
+        vec![Env::from_fn(move |key| (key == TOKEN).then(|| value.clone())).into()]
+    };
+    for stage in ["a", "b"] {
+        let opts = Opts { sources: Some(&sources), ..Opts::default() };
+        let (_, out, seen) = token(&world, &format!("plan --stage {stage}"), opts);
+        assert_eq!(seen, Some(Ok(format!("for-{stage}"))), "{out}");
+    }
+}
+
+#[test]
+fn a_secret_no_source_holds_names_every_source_tried() {
+    let world = World::default();
+    let (_, _, seen) = token(&world, "plan --stage test", Opts::default());
+    let error = seen.unwrap().unwrap_err();
+    assert_eq!(error, format!("no secret source holds {TOKEN} (tried: env)"));
+}
+
+#[test]
+fn a_source_that_fails_to_load_stops_the_run_before_the_program() {
+    let world = World::default();
+    let file = scratch("broken").join(".env");
+    std::fs::write(&file, "OK=1\nnot a line with hunter2\n").unwrap();
+    let sources =
+        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+    let opts = || Opts { sources: Some(&sources), ..Opts::default() };
+
+    let (code, out, seen) = token(&world, "plan --stage test", opts());
+    assert_eq!((code, seen), (1, None), "{out}");
+    assert!(out.starts_with("error: dotenv ") && out.contains(".env: line 2: "), "{out}");
+    assert!(!out.contains("hunter2"), "{out}");
+    // Unlocking needs no secrets.
+    let (code, out, _) = token(&world, "unlock --stage test", opts());
+    assert_eq!(code, 0, "{out}");
+}
+
+/// `text` without its ANSI colour sequences.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().find(|c| *c == 'm');
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+#[test]
+fn colour_follows_the_flag_then_the_environment_then_the_terminal() {
+    let world = World::default();
+    let coloured = |args: &str, env: &[(&str, &str)], terminal: bool| {
+        let (code, out) = cli_styled(&world, args, env, terminal);
+        assert_eq!(code, 0, "{args} {env:?}: {out}");
+        out.contains('\u{1b}')
+    };
+    let plan = "plan --stage test";
+    assert!(!coloured(plan, &[], false), "auto, not a terminal");
+    assert!(coloured(plan, &[], true), "auto, a terminal");
+    assert!(!coloured(plan, &[("TERM", "dumb")], true), "a dumb terminal");
+    assert!(!coloured(plan, &[("NO_COLOR", "1")], true), "NO_COLOR");
+    assert!(coloured(plan, &[("NO_COLOR", "")], true), "an empty NO_COLOR is unset");
+    assert!(coloured(plan, &[("FORCE_COLOR", "1")], false), "FORCE_COLOR");
+    assert!(coloured(plan, &[("CLICOLOR_FORCE", "1")], false), "CLICOLOR_FORCE");
+    assert!(!coloured(plan, &[("FORCE_COLOR", "0")], false), "FORCE_COLOR=0 forces nothing");
+    assert!(!coloured(plan, &[("NO_COLOR", "1"), ("FORCE_COLOR", "1")], true), "NO_COLOR wins");
+    assert!(
+        coloured("plan --stage test --color always", &[("NO_COLOR", "1")], false),
+        "the flag wins"
+    );
+    assert!(!coloured("plan --stage test --color never", &[("FORCE_COLOR", "1")], true));
+    assert!(coloured("plan --stage test --color=always", &[], false));
+    assert!(coloured("plan --stage test --color auto", &[], true));
+}
+
+#[test]
+fn a_coloured_plan_is_the_plain_plan_with_escapes() {
+    let world = World::default();
+    let (_, plain) = cli_styled(&world, "plan --stage test", &[], false);
+    let (_, coloured) = cli_styled(&world, "plan --stage test --color always", &[], false);
+    assert_eq!(strip_ansi(&coloured), plain);
+    assert!(coloured.contains("\u{1b}[32m+ create"), "creates are green: {coloured:?}");
+}
+
+#[test]
+fn a_coloured_report_is_the_plain_report_with_escapes() {
+    let deploy = |args: &str| {
+        let world = World::default();
+        world.cloud.fail(Op::Reconcile, "logs", When::Before);
+        cli_styled(&world, args, &[], false)
+    };
+    let (code, plain) = deploy("deploy --stage test --yes");
+    assert_eq!(code, 1, "{plain}");
+    let (_, coloured) = deploy("deploy --stage test --yes --color always");
+    assert_eq!(strip_ansi(&coloured), plain);
+    assert!(coloured.contains("\u{1b}[31mFAILED"), "failures are red: {coloured:?}");
+}
+
+#[test]
+fn an_unknown_colour_is_bad_usage() {
+    for args in ["plan --stage test --color sometimes", "plan --stage test --color"] {
+        let (code, out) = cli_styled(&World::default(), args, &[], false);
+        assert_eq!(code, 2, "{args}: {out}");
+        assert!(out.contains("--color"), "{args}: {out}");
+    }
 }
 
 #[test]
@@ -205,4 +429,366 @@ fn a_protected_resource_is_never_deleted_or_replaced_until_unprotected() {
     assert_eq!(code, 0, "{out}");
     assert!(world.cloud.shape().is_empty());
     assert_eq!(cli_with(&world, &protected, "unprotect --stage test", "").0, 2);
+}
+
+// ---- sealed state -------------------------------------------------------------------------
+
+fn new_key() -> String {
+    Key::generate().unwrap().encode()
+}
+
+fn key_id(key: &str) -> String {
+    StateKey::new(Key::parse(key).unwrap()).id().to_owned()
+}
+
+fn with_env<'a>(env: &'a [(&'a str, &'a str)]) -> Opts<'a> {
+    Opts { env, ..Opts::default() }
+}
+
+fn sealed_rows(world: &World) -> bool {
+    let rows = world.store.list(&stage()).unwrap();
+    !rows.is_empty() && rows.values().all(|r| r.starts_with(br#"{"sealed":1,"#))
+}
+
+#[test]
+fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    let key = new_key();
+    let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
+    let (code, out) = run_cli(&world, &program, "plan --stage test", with_env(&env));
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.starts_with(
+            "error: the state of app/test is not sealed, but a key was given: seal its 3 rows \
+             explicitly, with state seal."
+        ),
+        "{out}"
+    );
+    assert!(world.store.keyring(&stage()).unwrap().is_none());
+
+    let (code, out) = run_cli(&world, &program, "state seal --stage test", with_env(&env));
+    assert_eq!(code, 0, "{out}");
+    let notice =
+        format!("Sealed the state of app/test (3 rows); its keyring holds {}.\n", key_id(&key));
+    assert_eq!(out, notice);
+    assert!(sealed_rows(&world));
+
+    // Without the key, every command but unlock and keygen is refused before the program runs.
+    let ran = std::cell::Cell::new(false);
+    let watched = |stack: &mut Stack| {
+        ran.set(true);
+        program(stack);
+    };
+    for command in
+        ["plan", "deploy -y", "destroy -y", "outputs", "unprotect photos -y", "state show"]
+    {
+        let (code, out) = cli_with(&world, &watched, &format!("{command} --stage test"), "");
+        assert_eq!(code, 1, "{command}: {out}");
+        assert!(
+            out.starts_with(
+                "error: the state of app/test is sealed, and no key was given: set \
+                 CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE"
+            ),
+            "{command}: {out}"
+        );
+    }
+    assert!(!ran.get());
+    assert_eq!(cli(&world, "unlock --stage test", "").0, 0);
+    assert_eq!(cli(&world, "state keygen", "").0, 0);
+
+    // The key can come from any source, not only the environment.
+    let file = scratch("state-key").join(".env");
+    std::fs::write(&file, format!("CRUCIBLE_STATE_KEY={key}\n")).unwrap();
+    let sources =
+        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+    let opts = Opts { sources: Some(&sources), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("Plan for app/test"), "{out}");
+}
+
+fn with_secret_output(stack: &mut Stack) {
+    let key = stack.generated_secret("key", GeneratedSecret::default());
+    stack.output_secret("access_key", &key);
+}
+
+#[test]
+fn a_secret_output_is_shown_only_with_reveal_and_state_show_hides_it() {
+    let world = World::default();
+    let key = new_key();
+    let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
+    let run = |args: &str| run_cli(&world, &with_secret_output, args, with_env(&env));
+
+    // Before a deploy, the generated secret has no value to show.
+    let (code, out) = run("outputs --reveal --stage test");
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("access_key"), "{out}");
+
+    let (code, out) = run("deploy --stage test -y");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.ends_with("Outputs:\n  access_key = (secret)\n"), "{out}");
+    let engine = world.engine().with_state_key(StateKey::new(Key::parse(&key).unwrap()));
+    let row = engine.read(&stage()).unwrap().into_iter().find(|r| r.fqn == "key").unwrap();
+    let value = row.props["value"].as_str().unwrap().to_owned();
+    assert!(!out.contains(&value), "{out}");
+
+    let (code, out) = run("outputs --stage test");
+    assert_eq!((code, out.as_str()), (0, "Outputs:\n  access_key = (secret)\n"));
+    let (code, out) = run("outputs --reveal --stage test");
+    assert_eq!((code, out), (0, format!("Outputs:\n  access_key = \"{value}\"\n")));
+
+    for args in ["state show --stage test", "state show key --stage test"] {
+        let (code, out) = run(args);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains(&value), "{out}");
+        assert!(out.contains("\"value\": \"(secret)\""), "{out}");
+    }
+
+    let (code, out) = run("plan --reveal --stage test");
+    assert_eq!(code, 2, "{out}");
+    assert!(out.starts_with("--reveal is an option of outputs"), "{out}");
+}
+
+#[test]
+fn a_state_key_that_is_not_a_key_is_refused_without_showing_it() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    let env = [("CRUCIBLE_STATE_KEY", "c2hvcnQta2V5LXZhbHVl")];
+    let (code, out) = run_cli(&world, &program, "plan --stage test", with_env(&env));
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("CRUCIBLE_STATE_KEY is not a key") && out.contains("32 bytes"), "{out}");
+    assert!(!out.contains("c2hvcnQta2V5LXZhbHVl"), "{out}");
+    assert!(world.store.keyring(&stage()).unwrap().is_none());
+}
+
+#[test]
+fn a_command_source_limited_to_its_keys_is_not_asked_for_the_state_key() {
+    let world = World::default();
+    let sources = |_: &StageId| -> Vec<Box<dyn SecretSource>> {
+        vec![Command::new("sh", ["-c", "exit 1"]).keys(["SOMETHING_ELSE"]).into()]
+    };
+    let opts = Opts { sources: Some(&sources), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn a_sealed_stage_asks_for_its_passphrase_at_a_terminal() {
+    let world = World::default();
+    let env = [("CRUCIBLE_STATE_PASSPHRASE", "correct horse battery")];
+    let (code, out) = run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.starts_with("Sealed the state of app/test (0 rows); its keyring holds passphrase:")
+    );
+
+    let typist = Typist::new(&["correct horse battery"]);
+    let opts = Opts { typist: Some(&typist), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(typist.asked(), ["Passphrase for app/test: "]);
+
+    let typist = Typist::new(&["wrong horse"]);
+    let opts = Opts { typist: Some(&typist), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("the passphrase does not open the keyring of app/test"), "{out}");
+    assert!(!out.contains("wrong horse"), "{out}");
+}
+
+#[test]
+fn a_stage_sealed_with_only_a_key_does_not_ask_for_a_passphrase() {
+    let world = World::default();
+    let key = new_key();
+    let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
+    run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
+    let typist = Typist::new(&["anything"]);
+    let opts = Opts { typist: Some(&typist), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 1, "{out}");
+    assert!(typist.asked().is_empty());
+}
+
+#[test]
+fn state_keygen_prints_a_key_or_appends_one_to_a_dotenv_file() {
+    let world = World::default();
+    let (code, out) = cli(&world, "state keygen", "");
+    assert_eq!(code, 0, "{out}");
+    let key = out.trim_end().to_owned();
+    assert_eq!(out, format!("{key}\n"));
+    Key::parse(&key).unwrap();
+    assert_ne!(cli(&world, "state keygen", "").1, out);
+
+    let dir = scratch("keygen");
+    let file = dir.join(".env.prod");
+    std::fs::write(&file, "OTHER=1").unwrap();
+    let args = format!("state keygen --write {}", file.display());
+    let (code, out) = cli(&world, &args, "");
+    assert_eq!(code, 0, "{out}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let written = text.strip_prefix("OTHER=1\nCRUCIBLE_STATE_KEY=").unwrap().trim_end();
+    let expected = format!(
+        "Wrote a new state key ({}) to {}. Keep a copy: without it, a stage sealed with it \
+         cannot be read.\n",
+        key_id(written),
+        file.display()
+    );
+    assert_eq!(out, expected);
+
+    // A second key would replace the first: refused.
+    let (code, out) = cli(&world, &args, "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("already sets CRUCIBLE_STATE_KEY; nothing written"), "{out}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+    // A new file is readable only by its owner.
+    let fresh = dir.join("fresh.env");
+    assert_eq!(cli(&world, &format!("state keygen --write {}", fresh.display()), "").0, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn state_seal_asks_for_a_new_passphrase_twice() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    for answers in [["long enough one", "long enough two"], ["short", "short"]] {
+        let typist = Typist::new(&answers);
+        let opts = Opts { typist: Some(&typist), ..Opts::default() };
+        let (code, out) = run_cli(&world, &program, "state seal --stage test", opts);
+        assert_eq!(code, 1, "{out}");
+        assert!(world.store.keyring(&stage()).unwrap().is_none(), "{out}");
+    }
+    let typist = Typist::new(&["long enough one", "long enough one"]);
+    let opts = Opts { typist: Some(&typist), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "state seal --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(typist.asked(), ["New passphrase for app/test: ", "Again: "]);
+    assert!(
+        out.starts_with("Sealed the state of app/test (3 rows); its keyring holds passphrase:"),
+        "{out}"
+    );
+    assert!(sealed_rows(&world));
+
+    let typist = Typist::new(&["long enough one"]);
+    let opts = Opts { typist: Some(&typist), ..Opts::default() };
+    let (code, out) = run_cli(&world, &program, "state seal --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("The state of app/test is already sealed; its keyring holds"), "{out}");
+
+    // With no key and nobody at a terminal, there is nothing to seal with.
+    let plain = World::default();
+    let (code, out) = cli(&plain, "state seal --stage test", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("no key to seal app/test with"), "{out}");
+}
+
+#[test]
+fn state_rekey_adds_removes_and_replaces_keys() {
+    let world = World::default();
+    let (a, b) = (new_key(), new_key());
+    let (id_a, id_b) = (key_id(&a), key_id(&b));
+    run_cli(&world, &program, "deploy --stage test -y", with_env(&[("CRUCIBLE_STATE_KEY", &a)]));
+
+    let env = [("CRUCIBLE_STATE_KEY", a.as_str()), ("CRUCIBLE_NEW_STATE_KEY", b.as_str())];
+    let (code, out) = run_cli(&world, &program, "state rekey --add --stage test", with_env(&env));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, format!("The keyring of app/test holds {id_a}, {id_b}.\n"));
+    let with_b = [("CRUCIBLE_STATE_KEY", b.as_str())];
+    assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&with_b)).0, 0);
+
+    // Removing asks first.
+    let args = format!("state rekey --remove {id_a} --stage test");
+    let (code, out) = run_cli(&world, &program, &args, Opts { answer: "n\n", ..with_env(&with_b) });
+    assert_eq!(code, 1, "{out}");
+    let (code, out) = run_cli(&world, &program, &args, Opts { answer: "y\n", ..with_env(&with_b) });
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(&format!("Remove {id_a} from the keyring of app/test?")), "{out}");
+    assert!(out.ends_with(&format!("The keyring of app/test holds {id_b}.\n")), "{out}");
+    let with_a = [("CRUCIBLE_STATE_KEY", a.as_str())];
+    assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&with_a)).0, 1);
+    let args = format!("state rekey --remove {id_b} --stage test -y");
+    let (code, out) = run_cli(&world, &program, &args, with_env(&with_b));
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("is the only key that opens the state of app/test"), "{out}");
+
+    // Replacing every key with a new passphrase, typed twice; it asks first.
+    let typist = Typist::new(&["team passphrase", "team passphrase"]);
+    let opts = Opts { answer: "y\n", typist: Some(&typist), ..with_env(&with_b) };
+    let (code, out) = run_cli(&world, &program, "state rekey --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(typist.asked(), ["New passphrase for app/test: ", "Again: "]);
+    assert!(
+        out.contains("Replace every key that opens app/test with the new passphrase?"),
+        "{out}"
+    );
+    assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&with_b)).0, 1);
+    let team = [("CRUCIBLE_STATE_PASSPHRASE", "team passphrase")];
+    assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&team)).0, 0);
+}
+
+#[test]
+fn state_rekey_can_rotate_the_data_key() {
+    let world = World::default();
+    let key = new_key();
+    let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
+    run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
+    let before = world.store.list(&stage()).unwrap();
+    let args = "state rekey --rotate-data-key --stage test";
+    let (code, out) = run_cli(&world, &program, args, with_env(&env));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "Sealed the 3 rows of app/test under a new data key, d2, and dropped d1.\n");
+    let after = world.store.list(&stage()).unwrap();
+    assert!(after.values().all(|r| String::from_utf8_lossy(r).contains(r#""dek":"d2""#)));
+
+    // A row from before no longer opens.
+    world.store.put(&stage(), "photos", &before["photos"]).unwrap();
+    let (code, out) = run_cli(&world, &program, "plan --stage test", with_env(&env));
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("photos") && out.contains("d1"), "{out}");
+}
+
+#[test]
+fn state_show_prints_the_rows_opened() {
+    let world = World::default();
+    let key = new_key();
+    let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
+    run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
+    let (code, out) = run_cli(&world, &program, "state show --stage test", with_env(&env));
+    assert_eq!(code, 0, "{out}");
+    let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let fqns: Vec<&String> = shown.as_object().unwrap().keys().collect();
+    assert_eq!(fqns, ["logs", "photos", "thumbs"]);
+    assert_eq!(shown["photos"]["resource_type"], "Fake.Bucket");
+    assert_eq!(shown["photos"]["props"]["region"], "eu");
+
+    let (code, out) = run_cli(&world, &program, "state show photos --stage test", with_env(&env));
+    assert_eq!(code, 0, "{out}");
+    let row: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(row, shown["photos"]);
+
+    let (code, out) = run_cli(&world, &program, "state show nope --stage test", with_env(&env));
+    assert_eq!((code, out.as_str()), (1, "error: app/test has no row nope\n"));
+}
+
+#[test]
+fn state_commands_check_their_usage() {
+    let world = World::default();
+    for args in [
+        "state",
+        "state launch",
+        "state keygen --write",
+        "state rekey --remove",
+        "state rekey --add --rotate-data-key",
+        "state show a b",
+        "plan --add",
+    ] {
+        let (code, out) = cli(&world, args, "");
+        assert_eq!(code, 2, "{args:?}: {out}");
+    }
 }

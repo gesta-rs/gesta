@@ -5,33 +5,55 @@ sidebar:
   order: 3
 ---
 
-An infra program hands its `main` to `crucible_iac_cloudflare::run` (or `crucible_iac::run`), and gets
-this command line. The usage text below is generated from the code.
+An infra program's `main` runs a `crucible_iac_cloudflare::Runner` (or its shorthand,
+`crucible_iac_cloudflare::run`), and gets this command line. `crucible_iac::Runner` gives the same
+commands without `dev`. The usage text below is generated from the code.
 
 ## Deploying
 
 {/* generated:begin cli */}
 
 ```text
-usage: <program> <command> [--stage STAGE] [--yes]
+usage: <program> <command> [--stage STAGE] [--yes] [--color WHEN]
 
 commands:
   plan           show what a deploy would change
   deploy         apply the program's resources (asks first unless --yes)
   destroy        delete everything this stage deployed (asks first unless --yes)
-  outputs        print the stack's outputs from the current state
+  outputs        print the stack's outputs from the current state (--reveal: secret ones too)
   unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
   unlock         remove the stage's lock after a run that died
 
+  state keygen [--write FILE]    print a new state key, or append it to a dotenv file
+  state seal                     seal the stage's state now
+  state rekey                    replace every key that opens it (asks first unless --yes)
+  state rekey --add              add a key that opens it
+  state rekey --remove ID        remove a key (asks first unless --yes; never the last)
+  state rekey --rotate-data-key  seal every row again under a new data key
+  state show [ID]                print the state's rows (or one), opened, as JSON
+
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+
+State is sealed (encrypted) with CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE, from the
+environment or any secret source. With one set, a stage with no state is sealed by its first run,
+and a stage with state only by state seal: other commands refuse it until then. Once sealed, every
+run needs one of them. At a terminal, a sealed stage asks for its passphrase, and state seal asks
+for a new one when neither is set. state rekey takes the new key from CRUCIBLE_NEW_STATE_KEY or
+CRUCIBLE_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
+
+--color is auto (the default), always or never. Under auto, output is coloured when it goes to a
+terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
+FORCE_COLOR (non-empty, not 0) turns it on.
 ```
 
 {/* generated:end cli */}
 
 `plan`, `deploy`, `destroy` and `outputs` run the stack program, so a `DomainWorker` builds its
-Worker for each of them; `unprotect` and `unlock` work on state alone. `deploy` and `destroy` show
-the plan and ask before applying it, unless `--yes` is given; `unprotect` asks too. State lives in `.crucible/state/{stack}/{stage}/`; see
-[State](/infrastructure/state/).
+Worker for each of them; `unprotect`, `unlock` and the `state` commands work on state alone.
+`deploy` and `destroy` show the plan and ask before applying it, unless `--yes` is given;
+`unprotect`, `state rekey` and `state rekey --remove` ask too. State lives in
+`.crucible/state/{stack}/{stage}/`; see [State](/infrastructure/state/) and
+[Encrypted state](/infrastructure/encrypted-state/).
 
 The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad usage.
 
@@ -42,10 +64,13 @@ The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad
 {/* generated:begin dev */}
 
 ```text
-usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [-- WRANGLER ARGS]
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--color WHEN]
+                     [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
-buckets and vars the stack declares. Writes .crucible/dev/STAGE/ and touches nothing in the account.
+buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
+.crucible/dev/STAGE/ and touches nothing in the account.
+--color (auto, always or never) works as for the other commands, and wrangler follows it.
 ```
 
 {/* generated:end dev */}

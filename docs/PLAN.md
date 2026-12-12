@@ -481,11 +481,14 @@ Choices made with the user:
 
   Live delivery still promises no order between unrelated sources. Alchemy promises per-source order live, and
   only approximately causal order (by wall clock) when rebuilding.
+- **External projections** (decided 2026-12-12) write to stores outside crucible, in two tiers: exactly once for
+  transactional SQL (Postgres through Hyperdrive, with the D1 fence), and at least once, in order per stream, for
+  any other store through an async handler. They are M15, after crypto-shredding.
 
 | Milestone | Track | Needs |
 |---|---|---|
 | M6 History at scale: guards, watermarks, upcasters, bounded refold, R2 archive, HLC stamps ✅ | runtime | — |
-| M7 Colors, secret sources, encrypted state | IaC | — |
+| M7 Colors, secret sources, encrypted state ✅ | IaC | — |
 | M8 Interleaving explorer, directory, catch-up, backfill with an ordered merge | runtime | M6 (history reader, upcasters, HLC) |
 | M9 Remote state on a Durable Object, stack references | IaC | M7 (encryption, secret sources) |
 | M10 Durable timers, sagas, causal holds, the async `Domain` client | runtime | M6 (HLC), M8 (explorer) |
@@ -493,9 +496,12 @@ Choices made with the user:
 | M12 Crypto-shredding | runtime | M6 (archive rewrite), M7 (Secrets Store binding for the root key) |
 | M13 Multi-aggregate decisions (2PC) with atomic visibility | runtime | M8 (explorer, merge), M10 (marks, holds) |
 | M14 Live views over hibernatable WebSockets | runtime | — |
+| M15 External projections: Postgres exactly once, any store at least once | runtime + IaC | M7 (secret sources), M8 (stream path, explorer), M12 (sealed values) |
 
 Crypto-shredding comes before 2PC and live views: the more plaintext history and archives exist, the harder
-encryption is to retrofit. Every milestone ends as the earlier ones did:
+encryption is to retrofit. External projections could start once M8 is done, but come after M12 for the same
+reason: a copy in another system's store is out of `forget`'s reach unless it left sealed. Every milestone ends as
+the earlier ones did:
 - offline tests (memory runtime, fakes, crash and fault suites, mutation checks);
 - the bank under `wrangler dev`;
 - the real account wherever Cloudflare is involved;
@@ -703,78 +709,152 @@ Decisions and deviations:
   - While the archive is unreachable, refolds wait and retry. Commands only wait once storage is full.
   - A hot view key still takes one inbox row per event. Archiving bounds its storage, not its throughput.
 
-**M7: Colors, secret sources, encrypted state** — planned.
-- **Colour.** One styling module in `crucible-iac`, used for plan symbols, statuses, warnings and errors. Precedence:
-  1. `--color auto|always|never`;
-  2. `NO_COLOR` (non-empty means never);
-  3. `CLICOLOR_FORCE` or `FORCE_COLOR` (non-empty and not `0` means always);
-  4. auto: the stream is a TTY and `TERM` is not `dumb`.
+**M7: Colors, secret sources, encrypted state** — ✅ done 2026-12-12.
+Design: `docs/superpowers/specs/2026-12-12-m7-secrets-and-state-design.md` (approved 2026-12-12).
 
-  stdout and stderr are decided separately. The decision is passed on to child processes (worker-build,
-  wrangler). Plain output stays byte-identical to today's, so golden tests are unchanged.
-- **Secret sources.**
-  - `trait SecretSource { async fn load(&self, keys) …; fn describe() }`.
-  - An ordered list on the stack: the first source that has a key wins, and env is first unless disabled.
-  - `stack.secret("BANK_ACCESS_KEY")?` resolves through that list.
-  - State keeps `{name, sha256}`, as now.
-  - Sources:
-    - **Env**.
-    - **DotEnv**: quotes, escapes, `export`, comments.
-    - **Command**: runs e.g. `op read op://…`, `vault kv get -field=…`, `aws secretsmanager …` or `doppler secrets
-      get …`. stdout is trimmed. Values are never logged, and stderr is redacted. Has a timeout.
-    - **Infisical** (a native REST client, new crate `crucible-infisical`):
-      - auth: `INFISICAL_TOKEN`, or universal-auth client id/secret exchanged for an access token that is refreshed
-        on a 401;
-      - `INFISICAL_API_URL` for self-hosted instances;
-      - selection: project, environment (mapped from the stage), path;
-      - secret references expanded by the server;
-      - one fetch per environment per run;
-      - tested against a fake server, plus an opt-in live test;
-      - API version to be verified when implemented; OIDC for CI is deferred.
+*Why.* Secrets came only from the environment, and state files held every prop in plain text, so nothing secret
+could live in state. Output had no colour.
+
+What shipped:
+- **Colour.** `crucible_iac::style` decides each stream separately:
+  1. `--color auto|always|never`;
+  2. a non-empty `NO_COLOR` means never;
+  3. a non-empty `CLICOLOR_FORCE` or `FORCE_COLOR` other than `0` means always;
+  4. otherwise, colour when the stream is a terminal whose `TERM` is not `dumb`.
+
+  Plans and reports render through `Styles`. `Display` is the plain render, so golden tests are unchanged.
+  worker-build and wrangler are given the same choice (`CARGO_TERM_COLOR`, `FORCE_COLOR`, `NO_COLOR`), and `dev`
+  takes `--color`.
+- **Secret sources.** `SecretSource` (`describe`, `prepare`, `get`) and `Secrets`, an ordered list in which the
+  first source that holds a key wins. Env comes first unless `without_env`.
+  - A `Runner` builds the list per stage before state is read, so the state key can come from any source.
+    `stack.secret(key)` looks up through it, and `dev` asks the same sources.
+  - `Env`.
+  - `DotEnv`: quotes, escapes, `export` and comments. Errors name the line, never the value.
+  - `Command`: `{key}` in the command line, run once per key, with a 30 s timeout. Its stderr and its command line
+    are redacted. `Command::keys` limits which keys it is asked for.
+  - `Infisical`, in a new crate `crucible-infisical`:
+    - `INFISICAL_TOKEN`, or universal auth, which logs in again once on a 401;
+    - the project by id or slug, an environment, a path (optionally recursive), and imports under direct secrets;
+    - `INFISICAL_API_URL` for self-hosted instances;
+    - one fetch per run, from `/api/v4/secrets`.
+- **Sealed state.**
+  - Each stage has a random data key, wrapped by each key-encryption key in `.keyring.json`. A key-encryption key
+    is a state key (`CRUCIBLE_STATE_KEY`, made by `state keygen`) or a passphrase (Argon2id, m = 64 MiB, t = 3,
+    p = 1).
+  - Rows are sealed whole with XChaCha20-Poly1305 under AAD `crucible-state-v1\0{stack}\0{stage}\0{fqn}`.
+    `StateStore` became a byte store, so every store (local now, remote in M9) holds only ciphertext.
+  - The CLI gains `state keygen [--write FILE]`, `state seal`, `state rekey` (`--add`, `--remove ID`,
+    `--rotate-data-key`) and `state show`. At a terminal, a sealed stage asks for its passphrase.
+- **Generated secrets and secret outputs.**
+  - `stack.generated_secret(id, GeneratedSecret::bytes(n))` declares a `Crucible.GeneratedSecret`: n random bytes
+    (16 to 1,024; 32 by default), made once and kept in sealed state. A new size or `.rotation(n)` replaces it,
+    and whatever uses it updates.
+  - `stack.output_secret(name, &secret)` publishes a secret output, printed as `(secret)` except by
+    `outputs --reveal`.
+  - Both are stack errors on an unsealed stage.
 - **Cloudflare Secrets Store.**
-  - `SecretsStore`: adopts the account's single store, or creates one.
-  - `StoreSecret{store, name, value: Secret, scopes}`: values are written but cannot be read back, so changes are
-    detected by the sha256 in props.
-  - A `secrets_store_secret` binding (`Binding<StoreSecret>`), read in the Worker through a panic-free wrapper over
-    `env.secret_store(…)`.
-  - `dev`: verify how `wrangler dev` supplies local values, and fall back to `.dev.vars`.
-- **Encrypted state.** Whole-row envelope encryption in the store layer, so every store (local now, remote in M9)
-  holds only ciphertext.
-  - Keys:
-    - each stage has a random data key, wrapped by a key-encryption key;
-    - the KEK comes from `CRUCIBLE_STATE_KEY` through any secret source (Infisical included), or from a passphrase
-      via Argon2id with stored parameters;
-    - the wrapped key and its KEK id are kept in a plaintext `_keyring.json`.
-  - Rows are sealed with XChaCha20-Poly1305 (pure Rust), with AAD `crucible-state-v1\0{stack}\0{stage}\0{fqn}`, so
-    rows cannot be swapped between resources or stages.
-  - Failures: a wrong key or a tampered row fails authentication with a clear error, and nothing is written.
-  - Rotation: `state rekey` rewraps the data key. `--rotate-data-key` re-seals every row under the lock, crash-safely,
-    with both keys valid until it finishes.
-  - Upgrades: a plaintext store is sealed on its first locked write.
-  - `state show` decrypts for inspection, with secrets redacted.
-  - The lock file stays plaintext (holder only).
-- **Secrets in state, which encryption makes possible.**
-  - `Secret::generate(name, bytes)` is created once and kept sealed in state. The bank's access key can be generated
-    instead of exported.
-  - Secret outputs (`stack.output_secret`).
-  - Both are refused while encryption is not configured: no plaintext secrets at rest.
-- **Differences from Alchemy:**
-  - Alchemy seals only secret fields (AES-GCM, so plans stay readable).
-  - Its Durable Object store re-encrypts whole records server-side with unauthenticated AES-CTR, which once turned a
-    key mix-up into silently "absent" state.
-  - Its passphrase cannot be rotated.
-- Verification:
-  - Rows on disk hold no known plaintext.
-  - These are refused:
-    - a wrong key;
-    - a tampered row;
-    - rows swapped between fqns or stages.
-  - Crashing `rekey` at each write converges.
-  - The M3 and M4 crash and fault suites pass on an encrypted store.
-  - The env matrix decides colour as specified.
-  - A real `plan` is coloured in a TTY, and plain under `NO_COLOR` or a pipe.
-  - Infisical works against a fake server and live (opt-in).
-  - The bank's access key works through the Secrets Store on the real account.
+  - `SecretsStore` adopts the account's one store, or creates one. An adopted store is never deleted; one crucible
+    made is deleted only when it is empty.
+  - `StoreSecret` keeps a `Secret` in it. Values cannot be read back, so `value_sha256` records the last one sent.
+    A new value is an update, and since `name` and `store_id` are stable attrs, the Worker that binds it is left
+    alone. A new secret is waited on until it is no longer `pending`.
+  - `Binding<StoreSecret>` is bound with `.store_secret(..)`. The Worker reads it with
+    `crucible_cloudflare::secret`, which never panics and also reads a text binding of the same name.
+  - `dev` puts each value in wrangler's local store.
+- **The bank** takes `BANK_ACCESS_KEY` from any source (the environment, or `.env`). On a sealed stage without
+  one, it generates a key and publishes it as the `access_key` secret output. `BANK_SECRETS_STORE=1` binds the key
+  from Secrets Store. A key that is bound but cannot be read answers 500; it used to leave the bank open.
+
+Results:
+- **Offline.** `cargo test --workspace` passes 375 tests (28 ignored), clippy is clean native and wasm, and the
+  site builds.
+  - Colour: a real `bank-infra plan` under a pseudo-terminal coloured 6 of its 7 plan lines. With `NO_COLOR`,
+    `--color never` or a pipe it coloured none, and a pipe with `--color always` coloured 6.
+  - Sources: dotenv tables; the command source against scripts (timeout, failure, redaction); Infisical against a
+    fake server on localhost (8 tests); env first, then the sources in order.
+  - Sealed state:
+    - Rows on disk hold no known plaintext.
+    - These are refused: a wrong key, a tampered row, rows moved between fqns or stages, a plaintext row after
+      sealing, an edited keyring.
+    - Crashing at every write converges: sealing 3 rows (5 writes), rotating the data key (5), and adding,
+      removing or replacing a key (1 each).
+    - The engine's crash suite (25 points) and fault suite (26 runs) pass on a sealed store, and so do the
+      providers'.
+  - Generated secrets are kept across runs and replaced on rotation or a new size. Crashing at every write while
+    creating and while rotating converges, and the resource using one is only ever given a stored value.
+  - Secrets Store runs against a fake account that allows one store, unique names and 100 secrets, never returns a
+    value, keeps a new secret `pending` until its first read, and refuses an upload that binds a pending one.
+    - The providers' fault suite grew to 146 runs (73 requests, failed before and after each takes effect).
+    - Lost answers to both creates recover within the run.
+    - The crash suite grew to 54 write points (55 sealed).
+  - Mutation checks, all caught:
+
+    | Mutation | Caught by |
+    |---|---|
+    | the AAD without the fqn | 2 tests |
+    | plaintext rows accepted after sealing | 2 tests |
+    | the old data key dropped before the rows are sealed again | 2 crash tests |
+    | the keyring's MAC not checked | 1 test |
+    | env not first | 1 test |
+    | a stage with rows sealed when opened with a key | 4 tests |
+    | Infisical credentials shown in an error | 1 test |
+    | a later run not given the stored generated value | 4 tests |
+    | a generated secret allowed unsealed | 1 test |
+    | a secret output shown without `--reveal` | 1 test |
+    | a changed store secret value never sent | 3 tests |
+    | a store secret found by name trusted without a record | 1 test |
+    | no wait for a new store secret to become active | 9 tests |
+    | an adopted store deleted | 1 test |
+    | no stable attrs on `StoreSecret` | 1 test (the Worker plans an update) |
+    | the Worker's `get` called with `call` again | bank e2e under `dev`, 7 of 7 |
+- **Under `wrangler dev`.**
+  - HTTP conformance passes 4/4, both calm and with 30% failed deliveries and 30% lost acks.
+  - Bank e2e passes 7/7 open, with the key as a Worker secret, and with it in the local Secrets Store.
+  - With the key only in `.env` and faults on, 3/3 runs pass, with no dead letters.
+- **Real account** (stage `m7`, sealed):
+  - v1, a generated key bound as a Worker secret: 6 creates in 12 s, build included. No state row holds the key, a
+    physical name, the url or a resource type. A request without the key gets 401, and bank e2e passes 7/7 in
+    5.7 s. A redeploy plans "No changes".
+  - v2 moves the same key into the account's adopted store: 2 creates and 1 Worker update. The Worker's only
+    `BANK_ACCESS_KEY` binding is then a `secrets_store_secret`. The fixed reader works on the production
+    binding: a request without the key still gets 401, and e2e passes 7/7.
+  - `destroy` was refused while the archive was protected. After `unprotect archive`, it made 8 deletes in 10 s.
+  - Both live provider tests pass. In the Secrets Store test a new value is 1 update, of the secret alone, and the
+    Worker accepts it with no new upload.
+  - Nothing with the `bank-m7-` or `smoke-` prefix remains, and the account's store keeps its own secrets.
+  - The Infisical live test is written and opt-in, and was not run: there is no account.
+- **Transport.** reqwest 0.13.5 with rustls 0.23.48 (aws-lc-rs) negotiates `X25519MLKEM768`, a post-quantum
+  hybrid, over TLS 1.3 with `api.cloudflare.com`. Sealed state uses only symmetric primitives with 256-bit keys.
+
+Decisions and deviations:
+- **The keyring carries a MAC**, an AEAD tag over its fields under the active data key. Without one, editing the
+  plaintext keyring could turn plaintext rows back on.
+- **The keyring is `.keyring.json`, not `_keyring.json`**, because `_keyring` is a valid resource id.
+- **A stage with rows is sealed only by `state seal`.** A run with a key seals an empty stage. The commit's
+  security review found that sealing on open would also seal forged plaintext rows, put in place of sealed ones
+  after the keyring was deleted.
+- **`Command::keys`.** Every run asks the sources for `CRUCIBLE_STATE_KEY` and `CRUCIBLE_STATE_PASSPHRASE`, and a
+  command such as `op read` fails on a name it does not hold.
+- **`generated_secret` takes a `GeneratedSecret`**, so `.rotation(n)` has a home. Its type is
+  `Crucible.GeneratedSecret`, matching `Cloudflare.X`.
+- **The Worker reads Secrets Store through `js_sys`.** workers-rs's `SecretStore` checks the wrong JavaScript type.
+  Under workerd the binding is an RPC stub, so `get` is invoked with `Reflect.apply`: `Function.prototype.call`
+  would ask the stub for a remote method named `call`. Nothing offline ever called `get`; `wrangler dev` found it.
+- **`dev` binds Secrets Store secrets for real**, not through `.dev.vars` as the spec allowed: wrangler serves a
+  local store. `dev` seeds it with `wrangler secrets-store secret create`, the value on stdin, and a repeat create
+  replaces the secret by name. The `.dev.vars` fallback had hidden the bug above.
+- **`dev` cannot check a generated key.** It keeps no IaC state, so its stack is never sealed. The real account
+  covers it.
+- **Secrets Store's error codes are undocumented**, so the providers decide by HTTP status and by listing again.
+- **Moving a key from a Worker secret to a store secret of the same name** replaces the binding on the real API,
+  and deleting the dropped Worker secret leaves the new binding alone. This was observed, and is not modelled by
+  the fake.
+- Known limits:
+  - A deleted row file, or a stage directory restored from an older copy, is not detected.
+  - Every stage in an account shares its one Secrets Store. The stage that created it cannot delete it while
+    another stage's secrets are in it.
+  - A passphrase prompt needs a terminal. CI uses a state key.
 
 **M8: Interleaving explorer, directory, catch-up and backfill** — planned.
 Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (it wins where the two differ).
@@ -1031,7 +1111,67 @@ Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (it win
   - A reconnect resumes without gaps.
   - Sockets survive hibernation under `wrangler dev`.
 
-**Still deferred after M14:**
+**M15: External projections** — planned.
+Alchemy's projections write to any store through a handler (`Projection.ts`). Crucible's write SQL to D1 only. Added
+2026-12-12.
+- **Two tiers.** A projection names its sources and its target, and the target decides the guarantee.
+  - **Exactly once, for transactional SQL.** M5's pure `project` gains Postgres through Hyperdrive
+    (`Binding<Postgres>`). SQL is computed at commit, as for D1. The lane `pg:NAME` applies a batch in one Postgres
+    transaction, with the same fence (`crucible_projections`), so the SQL need not be idempotent.
+  - **At least once, for any other store**: a search index, a warehouse, an HTTP API. The model declares the
+    projection (sources, events, batch size). The Worker implements its handler,
+    `async fn write(&self, batch, env) -> Result<(), SinkError>`, so core stays free of I/O.
+  - Built in: the Postgres tier, and an HTTP handler that POSTs each batch as JSON. Any other store is a handler.
+- **Where it runs.** Both tiers run on M8's stream path: in each source object, one lane per database (`pg:NAME`)
+  or handler projection (`sink:NAME`), drained by the alarm between transactions, in `seq` order.
+  - A handler gets up to `batch` events of one stream per call. Each carries an idempotency key
+    `projection/stream/seq`. A store with conditional writes can take `seq` as the document's version
+    (Elasticsearch's external versioning) and apply each event once.
+  - A failed batch is retried with backoff, and the source's other lanes carry on. A panic in a handler is caught
+    (`--panic-unwind`) and counts as a failed attempt.
+  - A batch that runs out of attempts is dead-lettered, and its lane stops behind it, so the store never sees a
+    gap. An admin route replays the batch or skips it. Today's lanes move on past a dead letter.
+  - While a store is down, its events wait in the sources' outboxes, which count toward M6's storage budget.
+- **Backfill.** A projection added after history exists is filled through M8's stream path, archived history
+  included. A new name fills it again. For the handler tier, clearing the store first is the app's job.
+- **Read your write.** A receipt's token gains the projection lanes its commit reached, so a client can wait until
+  an external store holds its write (Alchemy's `caughtUp`).
+- **Order and visibility.** Each stream arrives in order; unrelated streams arrive in any order. Lanes are per
+  stream, so M10's holds and M13's atomic visibility do not reach external stores: a store can show part of a
+  decision. The docs say so.
+- **Sealed data** (M12) leaves as ciphertext, so `forget` makes the store's copy unreadable too.
+- **Infrastructure.**
+  - A `Hyperdrive` provider: origin host, port, database and user, with the password a `Secret` from M7's sources,
+    so it never reaches state. `.hyperdrive(BINDING, &config)` on `WorkerScript` and `DomainWorker`.
+  - `dev` renders Hyperdrive's `localConnectionString` from a secret source.
+  - The Postgres schema is the app's. Crucible creates only its fence table, on first use, as for D1.
+- **Testing.**
+  - In memory, handlers run against fakes that fail, lose answers and apply part of a batch. Stories assert what
+    each store was sent (Alchemy's `ExternalSystem` and `CallRecorder`).
+  - rusqlite cannot run Postgres SQL. The Postgres tier renders `$N` placeholders, and an opt-in suite runs it
+    against a local Postgres.
+  - The conformance suite checks per-stream order, the stopped lane and exactly-once on Postgres, in memory and
+    over HTTP.
+- To verify when designed:
+  - tokio-postgres over workers-rs's `Socket` on wasm. workers-rs 0.9 has `env.hyperdrive(name)`, whose
+    `connect()` returns a `Socket`, the path its tokio-postgres example takes. SCRAM needs randomness on wasm.
+  - Hyperdrive from a Durable Object's alarm.
+  - Transactions and prepared statements under Hyperdrive's pooling.
+  - Which hosted Postgres the real-account run uses.
+- Verification:
+  - The bank projects accounts to Postgres. It also posts account events to an HTTP endpoint in its stack, which
+    records what it receives.
+  - Postgres gets each event once, and the endpoint gets each stream in order, under faults and crashes. The
+    explorer proves both within bounds.
+  - These mutations are caught:
+    - advancing a lane before its handler returns;
+    - moving past a dead-lettered batch;
+    - dropping the fence on Postgres.
+  - A projection added after history exists, archived history included, fills both stores.
+  - Under `wrangler dev`, with a local Postgres.
+  - On the real account, a Hyperdrive config reaches a test database. Recorded as not run until one exists.
+
+**Still deferred after M15:**
 - compaction rollups;
 - symbolic (input) exploration;
 - saved plans (sealed by M7);
@@ -1039,8 +1179,13 @@ Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (it win
 - cycles and precreate;
 - OIDC machine identities for Infisical;
 - native Vault and AWS Secrets Manager clients (the command runner covers them);
+- KMS key wrappers for sealed state (AWS KMS, GCP KMS, Azure Key Vault, Vault Transit), behind M7's `KeyWrapper`;
 - fan-out for hot view keys;
-- stable `--panic-unwind`.
+- stable `--panic-unwind`;
+- handler projections keyed by something other than their source (they need M8's merge path and an object per
+  key);
+- more built-in targets: MySQL through Hyperdrive, search indexes, warehouses, Pipelines and R2 Data Catalog;
+- Postgres schema migrations run by crucible.
 
 ## Verification
 - Phase 0: the curl/assert scripts per spike, run under `npx wrangler@4 dev` and (S0.2, S0.4) on the real account;
@@ -1088,7 +1233,8 @@ Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (it win
     - `Decision.ts` and `TwoPhase.ts`;
     - `Saga.ts`;
     - `Vault.ts`, `KeyWrap.ts`, `RootKeyWrap.ts` and `Rewrite.ts`;
-    - `Watch.ts`.
+    - `Watch.ts`;
+    - `Projection.ts` and `ExternalSystem.ts` (M15).
   - IaC:
     - `packages/alchemy/src/State/StateEncryption.ts` and `PassphraseEncryption.ts`;
     - `State/BucketState.ts` (leases);

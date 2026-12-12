@@ -62,6 +62,7 @@ impl Bundle {
         }
         let status = command
             .current_dir(crate_dir)
+            .envs(crucible_iac::style::children().child_env().iter().copied())
             .stdout(Stdio::from(std::io::stderr()))
             .status()
             .map_err(|e| format!("cannot run worker-build: {e}"))?;

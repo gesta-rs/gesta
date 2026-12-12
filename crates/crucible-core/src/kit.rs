@@ -206,6 +206,9 @@ impl std::fmt::Display for Target {
             Self::Binding { kind: BindingKind::Queue, name } => write!(f, "queue:{name}"),
             Self::Binding { kind: BindingKind::D1, name } => write!(f, "d1:{name}"),
             Self::Binding { kind: BindingKind::R2, name } => write!(f, "r2:{name}"),
+            Self::Binding { kind: BindingKind::StoreSecret, name } => {
+                write!(f, "store_secret:{name}")
+            }
         }
     }
 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crucible_core::{
     BindingKind, Manifest,
-    bindings::{D1, R2},
+    bindings::{D1, R2, StoreSecret as StoreSecretKind},
 };
 use crucible_iac::{Handle, Secret, Stack};
 
@@ -13,6 +13,7 @@ use crate::d1::D1Database;
 use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
 use crate::r2::R2Bucket;
+use crate::secrets_store::StoreSecret;
 use crate::worker::{Binding, Module, WorkerScript};
 
 /// The compatibility date crucible's runtime is tested with.
@@ -115,6 +116,22 @@ impl DomainWorker {
         self
     }
 
+    /// Bind a secret from the account's Secrets Store
+    /// ([`WorkerScript::store_secret`]).
+    #[must_use]
+    pub fn store_secret(
+        mut self,
+        binding: impl BindingName<StoreSecretKind>,
+        secret: &Handle<StoreSecret>,
+    ) -> Self {
+        self.bindings.push(Binding::StoreSecret {
+            name: binding.into_name(),
+            store_id: secret.output("store_id"),
+            secret_name: secret.output("name"),
+        });
+        self
+    }
+
     #[must_use]
     pub fn workers_dev(mut self, enabled: bool) -> Self {
         self.workers_dev = enabled;
@@ -159,6 +176,7 @@ impl DomainWorker {
                 Binding::D1 { .. } => Some(BindingKind::D1),
                 Binding::Queue { .. } => Some(BindingKind::Queue),
                 Binding::R2 { .. } => Some(BindingKind::R2),
+                Binding::StoreSecret { .. } => Some(BindingKind::StoreSecret),
                 _ => None,
             });
             if kind != Some(required.kind) {
@@ -167,6 +185,7 @@ impl DomainWorker {
                     BindingKind::D1 => ".d1(..)",
                     BindingKind::Queue => ".queue(..)",
                     BindingKind::R2 => ".r2(..)",
+                    BindingKind::StoreSecret => ".store_secret(..)",
                 };
                 stack.error(match bound {
                     None => format!(

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crucible_core::bindings::{D1, R2};
+use crucible_core::bindings::{D1, R2, StoreSecret as StoreSecretKind};
 use crucible_iac::{Cx, Diff, Handle, Input, Prior, Provider, ProviderError, Resource, Secret};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -14,6 +14,7 @@ use crate::d1::D1Database;
 use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
 use crate::r2::R2Bucket;
+use crate::secrets_store::StoreSecret;
 
 /// The longest script name: it is also the first label of its workers.dev host name.
 pub const MAX_SCRIPT_NAME: usize = 63;
@@ -131,6 +132,12 @@ pub enum Binding {
         name: String,
         secret: Secret,
     },
+    /// A secret in the account's Secrets Store ([`StoreSecret`](crate::StoreSecret)).
+    StoreSecret {
+        name: String,
+        store_id: Input<String>,
+        secret_name: Input<String>,
+    },
 }
 
 impl Binding {
@@ -141,7 +148,8 @@ impl Binding {
             | Self::Queue { name, .. }
             | Self::R2 { name, .. }
             | Self::PlainText { name, .. }
-            | Self::SecretText { name, .. } => name,
+            | Self::SecretText { name, .. }
+            | Self::StoreSecret { name, .. } => name,
         }
     }
 
@@ -167,6 +175,12 @@ impl Binding {
                 "type": "secret_text",
                 "name": name,
                 "text": secret.reveal().map_err(|e| ProviderError::new(e.to_string()))?,
+            }),
+            Self::StoreSecret { name, store_id, secret_name } => json!({
+                "type": "secrets_store_secret",
+                "name": name,
+                "store_id": store_id.get()?,
+                "secret_name": secret_name.get()?,
             }),
         })
     }
@@ -290,6 +304,22 @@ impl WorkerScript {
     pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
         self.bindings
             .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
+        self
+    }
+
+    /// Bind a secret from the account's Secrets Store. The Worker reads it with
+    /// `crucible_cloudflare::secret(&env, BINDING).await`.
+    #[must_use]
+    pub fn store_secret(
+        mut self,
+        binding: impl BindingName<StoreSecretKind>,
+        secret: &Handle<StoreSecret>,
+    ) -> Self {
+        self.bindings.push(Binding::StoreSecret {
+            name: binding.into_name(),
+            store_id: secret.output("store_id"),
+            secret_name: secret.output("name"),
+        });
         self
     }
 
@@ -477,10 +507,15 @@ impl Provider<WorkerScript> for WorkerScripts {
                 bytes: module.bytes().map_err(ProviderError::new)?,
             });
         }
-        let binds_resources = news
-            .bindings
-            .iter()
-            .any(|b| matches!(b, Binding::D1 { .. } | Binding::Queue { .. } | Binding::R2 { .. }));
+        let binds_resources = news.bindings.iter().any(|b| {
+            matches!(
+                b,
+                Binding::D1 { .. }
+                    | Binding::Queue { .. }
+                    | Binding::R2 { .. }
+                    | Binding::StoreSecret { .. }
+            )
+        });
         let uploaded = self
             .upload(&Request::multipart(Method::Put, base.clone(), parts), binds_resources)
             .await?;
