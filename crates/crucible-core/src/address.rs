@@ -2,6 +2,23 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ObjectNameTooLong;
+
+/// The longest object name ([`Address::object_name`]), in bytes: the model name, the kind's tag
+/// and the consumer or aggregate name count, as well as the key.
+///
+/// A Durable Object keeps the name it was reached by only up to this many UTF-8 bytes, and an
+/// object without its name cannot know its address. Measured under `wrangler dev`: a 1,024-byte
+/// name works and a 1,025-byte one comes back empty, with ASCII and with two-byte characters.
+///
+/// Every platform refuses longer names: an object with one is refused with `400`
+/// ([`Address::check_object_name`]), and a commit that would send a message to one fails with
+/// `413` and writes nothing.
+pub const MAX_OBJECT_NAME_LEN: usize = 1_024;
+
+/// Characters of a key shown when an error describes an address.
+const SHOWN_KEY_CHARS: usize = 40;
+
 /// One aggregate instance's event stream, written `{aggregate}/{id}`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct StreamId {
@@ -97,9 +114,31 @@ impl Address {
 
     /// Stable, globally unique object name: `{model}.{tag}:{name}/{key}`, e.g. `Bank.agg:Account/a-1`.
     ///
-    /// Names are validated not to contain `.`, `:` or `/`, so the key may contain anything.
+    /// Names are validated not to contain `.`, `:` or `/`, so the key may contain anything. Hosts
+    /// refuse a name over [`MAX_OBJECT_NAME_LEN`] bytes ([`Address::check_object_name`]).
     pub fn object_name(&self, model: &str) -> String {
         format!("{model}.{}:{}/{}", self.kind.tag(), self.name, self.key)
+    }
+
+    /// The length of [`Address::object_name`] in bytes, without building it.
+    pub fn object_name_len(&self, model: &str) -> usize {
+        // The `.`, `:` and `/` separators.
+        model.len() + self.kind.tag().len() + self.name.len() + self.key.len() + 3
+    }
+
+    /// Refuses an address whose object name is over [`MAX_OBJECT_NAME_LEN`] bytes.
+    ///
+    /// Hosts check every object they serve and every object an outbox row targets with this, so
+    /// a key that no platform can address is refused before anything is written.
+    pub fn check_object_name(&self, model: &str) -> Result<(), ObjectNameTooLong> {
+        let bytes = self.object_name_len(model);
+        if bytes <= MAX_OBJECT_NAME_LEN {
+            return Ok(());
+        }
+        let shown: String = self.key.chars().take(SHOWN_KEY_CHARS).collect();
+        let cut = if shown.len() < self.key.len() { "…" } else { "" };
+        let address = format!("{}:{}/{shown}{cut}", self.kind.tag(), self.name);
+        Err(ObjectNameTooLong { address, bytes })
     }
 
     /// Inverse of [`Address::object_name`].
@@ -129,5 +168,30 @@ mod tests {
         assert_eq!(Address::parse("Bank", &name), Some(a));
         assert_eq!(Address::parse("Other", &name), None);
         assert_eq!(Address::parse("Bank", "Bank.nope:X/1"), None);
+    }
+
+    #[test]
+    fn object_names_are_capped_whole_at_1024_bytes() {
+        for kind in [ObjectKind::Aggregate, ObjectKind::View, ObjectKind::Policy] {
+            let prefix = Address::new(kind, "Summary", "").object_name("Bank").len();
+            let fits = Address::new(kind, "Summary", "k".repeat(MAX_OBJECT_NAME_LEN - prefix));
+            assert_eq!(fits.object_name_len("Bank"), MAX_OBJECT_NAME_LEN);
+            assert_eq!(fits.object_name("Bank").len(), MAX_OBJECT_NAME_LEN);
+            assert_eq!(fits.check_object_name("Bank"), Ok(()));
+            // The model name counts: one byte more, and the same key is over.
+            let error = fits.check_object_name("Banks").unwrap_err();
+            assert_eq!(error.bytes, MAX_OBJECT_NAME_LEN + 1);
+            assert_eq!(error.address, format!("{kind}:Summary/{}…", "k".repeat(40)));
+        }
+        // Bytes, not characters; a short key is shown whole.
+        let wide = Address::view("V", "é".repeat(510));
+        assert_eq!(wide.object_name_len("M"), 1_029);
+        assert!(wide.check_object_name("M").is_err());
+        let error = Address::view("V", "short").check_object_name(&"M".repeat(1_100)).unwrap_err();
+        assert_eq!(error.address, "view:V/short");
+        assert_eq!(
+            error.to_string(),
+            "the object name of view:V/short is 1113 bytes, over the 1024-byte limit"
+        );
     }
 }

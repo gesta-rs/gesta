@@ -15,6 +15,20 @@ pub enum CommandIdError {
     Reserved,
 }
 
+/// An address whose object name is over [`crate::MAX_OBJECT_NAME_LEN`] bytes (see
+/// [`crate::Address::check_object_name`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the object name of {address} is {bytes} bytes, over the {limit}-byte limit",
+    limit = crate::MAX_OBJECT_NAME_LEN
+)]
+pub struct ObjectNameTooLong {
+    /// The address, `{tag}:{name}/{key}`, its key cut to 40 characters.
+    pub address: String,
+    /// The object name's length in bytes, the model name included.
+    pub bytes: usize,
+}
+
 /// A failure inside a kit. Not a domain rejection: rejections are values returned by `decide`.
 ///
 /// A `KitError` means the stored data or the request doesn't fit the model (a bug, a bad request

@@ -1,4 +1,4 @@
-use crucible_core::{CommandIdError, KitError, Millis};
+use crucible_core::{CommandIdError, KitError, Millis, ObjectNameTooLong};
 
 use crate::SqlError;
 
@@ -16,6 +16,11 @@ pub enum HostError {
     Kit(#[from] KitError),
     #[error("{0} is not part of this model")]
     UnknownObject(String),
+    /// The object's own name is over [`crucible_core::MAX_OBJECT_NAME_LEN`] bytes: no platform
+    /// can address it, so it is refused before anything is read or written. A commit that would
+    /// send a message to such an object fails with [`HostError::TooLarge`] instead.
+    #[error(transparent)]
+    ObjectNameTooLong(#[from] ObjectNameTooLong),
     #[error("storage belongs to {found}, not {expected}")]
     Identity { expected: String, found: String },
     #[error("storage schema {found} is newer than this code supports ({supported})")]
@@ -54,6 +59,28 @@ pub enum HostError {
 }
 
 impl HostError {
+    /// The HTTP status an object answers this error with. Every platform maps errors with this,
+    /// so the conformance suite can compare them.
+    pub fn status(&self) -> u16 {
+        match self {
+            HostError::InvalidCommandId(_)
+            | HostError::ObjectNameTooLong(_)
+            | HostError::ClockDrift { .. }
+            | HostError::WrongMessage { .. }
+            | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
+            HostError::UnknownObject(_) => 404,
+            HostError::Conflict { .. } | HostError::CommandIdReused { .. } => 409,
+            HostError::TooLarge { .. } => 413,
+            HostError::StorageFull { .. } => 507,
+            HostError::Sql(_) | HostError::Archive(_) | HostError::Refolding { .. } => 503,
+            HostError::Kit(_)
+            | HostError::Identity { .. }
+            | HostError::SchemaTooNew { .. }
+            | HostError::Corrupt(_)
+            | HostError::Panicked(_) => 500,
+        }
+    }
+
     /// Whether retrying the same delivery could succeed. Domain code is deterministic, so decode
     /// errors and panics are not retried: they go straight to the dead-letter table.
     pub fn retryable(&self) -> bool {

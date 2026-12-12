@@ -34,7 +34,7 @@ mod model;
 mod projection;
 pub mod upcast;
 
-pub use address::{Address, ObjectKind, StreamId};
+pub use address::{Address, MAX_OBJECT_NAME_LEN, ObjectKind, StreamId};
 pub use bindings::{Binding, BindingKind, RequiredBinding};
 /// Derives for [`Event`] and [`Command`], and [`macro@aggregate`] for [`Aggregate`] and
 /// [`Handles`]. See `crucible-macros`.
@@ -44,7 +44,7 @@ pub use domain::{
     Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, Millis, Policy,
     PolicyOf, View, ViewOf,
 };
-pub use error::{CommandIdError, DefinitionError, KitError};
+pub use error::{CommandIdError, DefinitionError, KitError, ObjectNameTooLong};
 pub use json::{
     Json, MAX_COMMAND_ID_LEN, RESERVED_ID_PREFIX, canonical_json, check_command_id, derive_id,
     fingerprint,

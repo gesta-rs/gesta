@@ -18,7 +18,9 @@ the view reads aggregate `A`'s events:
 
 - `keys` routes an event to the keys it updates. By default it is the aggregate instance's id, so
   an item's events go to the key of its SKU. `SkuSummary` routes an order's `Placed` to the SKU it
-  orders. `Keys::none()` skips an event, and `Keys::many(…)` sends it to several keys.
+  orders. `Keys::none()` skips an event, and `Keys::many(…)` sends it to several keys. A key whose
+  object name would be over 1,024 bytes fails the commit with `413`
+  ([Limits](/reference/limits/#tokens-and-ids)).
 - `evolve` applies one event to one key's state.
 
 Both receive the event in an `Envelope`, which says where it came from: its `stream` (aggregate and

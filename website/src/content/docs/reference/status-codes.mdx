@@ -26,9 +26,9 @@ front passes their status on.
   again. The same wait is sent as the `Retry-After` header, in seconds, rounded up.
 
 The front and the objects both answer with this body:
-[`ErrorBody`](/api/crucible_cloudflare/struct.ErrorBody.html). An object's status comes from
-[`status_of`](/api/crucible_cloudflare/fn.status_of.html), its `retryable` and `defer` from
-[`HostError`](/api/crucible_host/enum.HostError.html).
+[`ErrorBody`](/api/crucible_cloudflare/struct.ErrorBody.html). An object's status, `retryable` and
+`defer` come from its [`HostError`](/api/crucible_host/enum.HostError.html)
+([`status`](/api/crucible_host/enum.HostError.html#method.status)), the same on every platform.
 
 ## Outcomes
 
@@ -53,12 +53,13 @@ command that was accepted returns its first receipt for as long as the receipt i
 |---|---|---|---|
 | `400` | bad request | the front could not read the request: no `Idempotency-Key`, a body that is not JSON, a malformed `%` escape in a path segment, a malformed token in `?after=` or `crucible-after`, or a non-numeric admin `after` or `limit` | no |
 | `400` | `InvalidCommandId` | the `Idempotency-Key` is empty, over 128 bytes, not printable ASCII without spaces, or starts with `~` | no |
+| `400` | `ObjectNameTooLong` | the id or key makes an object name (`{model}.{kind}:{name}/{key}`) over 1,024 bytes; the front refuses it before any object is reached | no |
 | `400` | `Kit(Decode)` | the body does not decode as the command; or stored state or events do not decode as the current types (a shape change without a revision bump) | no |
 | `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name | no |
 | `400` | `ClockDrift` | the stamp of the command's `crucible-after` token is more than 60 s ahead of the object's clock | no |
 | `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_crucible/*` route unless the router enables them | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
-| `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB, or add more than `CRUCIBLE_MAX_COMMIT_BYTES` of storage; nothing was written | no |
+| `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB, send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `CRUCIBLE_MAX_COMMIT_BYTES` of storage; nothing was written | no |
 | `500` | `Panicked` | domain code panicked; the transaction was rolled back | no |
 | `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
 | `500` | `Identity`, `SchemaTooNew`, `Corrupt` | the object's storage belongs to another name, was written by newer code, or cannot be read | no |
@@ -72,7 +73,8 @@ command that was accepted returns its first receipt for as long as the receipt i
 
 The router answers `404`, never `405`, for a known path with the wrong method. A `Refolding` object
 refuses reads too, and a `StorageFull` object does not. The numbers behind `413` and `507` are on
-[Limits](/reference/limits/#storage).
+[Limits](/reference/limits/#storage); the object name cap is under
+[Tokens and ids](/reference/limits/#tokens-and-ids).
 
 A Worker can answer statuses of its own before the router runs. The bank answers `401` to a
 request without its access key.
@@ -125,6 +127,7 @@ answers, `retryable()` and `defer()` are as above.
 | `Binding` (the Durable Object namespace binding is missing, or refused the object's name) | `500` | no |
 | `UnknownObject` (not in the model, an empty id or key, or the wrong kind of object for the call) | `404` | no |
 | `InvalidCommandId` (checked before any call) | `400` | no |
+| `ObjectNameTooLong` (an id or key whose object name is over 1,024 bytes; checked before any call) | `400` | no |
 | `Encode`, `Decode` (a typed command, reply or state) | `500` | no |
 | `Call(CallError::Timeout)`, `Call(CallError::Transport)` | `503` | yes |
 | `Call(CallError::Status)` (the object's error) | the object's | the object's `retryable` |

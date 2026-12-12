@@ -25,9 +25,7 @@ use crate::{
     config::MAX_READ_WAIT,
     d1, load_model,
     models::install_panic_hook,
-    protocol::{
-        self, Pending, RecordRequest, Storage, call, error_response, json_response, status_of,
-    },
+    protocol::{self, Pending, RecordRequest, Storage, call, error_response, json_response},
     queues,
     sql::DoSql,
     tx::{set_alarm, transaction},
@@ -90,12 +88,9 @@ impl From<HostError> for Failure {
 impl Failure {
     fn respond(&self) -> worker::Result<Response> {
         match self {
-            Failure::Host(error) => error_response(
-                status_of(error),
-                &error.to_string(),
-                error.retryable(),
-                error.defer(),
-            ),
+            Failure::Host(error) => {
+                error_response(error.status(), &error.to_string(), error.retryable(), error.defer())
+            }
             Failure::BadRequest(error) => error_response(400, error, false, None),
             Failure::NotFound(error) => error_response(404, error, false, None),
             Failure::Internal(error) => error_response(500, error, false, None),

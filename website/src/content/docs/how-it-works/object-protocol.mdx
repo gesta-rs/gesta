@@ -27,6 +27,12 @@ The name is the object's identity. On Cloudflare the host addresses each Durable
 (`get_by_name`) and reads the name back from `state.id().name()`. An object reached any other way
 answers 400.
 
+A Durable Object keeps a name of at most 1,024 bytes, so every platform caps the whole name there
+([`MAX_OBJECT_NAME_LEN`](/api/crucible_core/constant.MAX_OBJECT_NAME_LEN.html)). An object whose
+name is longer is refused with `400` on every call. A commit that would send a message to one, such
+as an event to a view key from `keys`, is refused with `413` and writes nothing. The check is in
+`crucible-host`, so memory and Cloudflare refuse the same names.
+
 The first write stores the model, kind, name and key in the object's `crucible_meta` row. Each time
 the object is loaded, its first operation compares them with the name it was called by. A mismatch
 is a `HostError::Identity` (500), never a silent write into another object's history.

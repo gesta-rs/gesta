@@ -4,7 +4,6 @@
 use std::{pin::pin, time::Duration};
 
 use crucible_core::{Json, SendMeta};
-use crucible_host::HostError;
 use futures_util::future::{Either, select};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use worker::{Delay, Headers, Method, Request, RequestInit, Response, Stub, wasm_bindgen::JsValue};
@@ -27,7 +26,8 @@ pub struct ErrorBody {
     pub error: String,
     /// Whether sending the same request again could succeed.
     pub retryable: bool,
-    /// "Not yet": retry after this many ms ([`HostError::defer`]); also sent as `Retry-After`.
+    /// "Not yet": retry after this many ms ([`crucible_host::HostError::defer`]); also sent as
+    /// `Retry-After`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defer: Option<u64>,
 }
@@ -86,27 +86,6 @@ impl CallError {
             CallError::Status { defer, .. } => *defer,
             _ => None,
         }
-    }
-}
-
-/// The status an object answers a failed request with.
-pub fn status_of(error: &HostError) -> u16 {
-    use crucible_core::KitError;
-    match error {
-        HostError::InvalidCommandId(_)
-        | HostError::ClockDrift { .. }
-        | HostError::WrongMessage { .. }
-        | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
-        HostError::UnknownObject(_) => 404,
-        HostError::Conflict { .. } | HostError::CommandIdReused { .. } => 409,
-        HostError::TooLarge { .. } => 413,
-        HostError::StorageFull { .. } => 507,
-        HostError::Sql(_) | HostError::Archive(_) | HostError::Refolding { .. } => 503,
-        HostError::Kit(_)
-        | HostError::Identity { .. }
-        | HostError::SchemaTooNew { .. }
-        | HostError::Corrupt(_)
-        | HostError::Panicked(_) => 500,
     }
 }
 
