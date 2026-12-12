@@ -13,7 +13,7 @@ use worker::{Env, Method, ObjectNamespace, Stub};
 use crate::{
     CallError, Config, ModelFn, load_model,
     models::install_panic_hook,
-    protocol::{self, Pending, RecordRequest, call},
+    protocol::{self, Pending, RecordRequest, Storage, call},
 };
 
 /// Reaches a model's objects from a Worker (the front, or any other Worker with the binding).
@@ -62,6 +62,14 @@ impl ClientError {
 
     pub fn retryable(&self) -> bool {
         matches!(self, ClientError::Call(error) if error.retryable())
+    }
+
+    /// The object said "not yet": retry after this many ms ([`CallError::defer`]).
+    pub fn defer(&self) -> Option<u64> {
+        match self {
+            ClientError::Call(error) => error.defer(),
+            _ => None,
+        }
     }
 }
 
@@ -238,6 +246,11 @@ impl Client {
     /// Messages waiting in `target`'s outbox.
     pub async fn pending(&self, target: &Address) -> Result<u64, ClientError> {
         Ok(self.get::<Pending>(target, protocol::PENDING).await?.pending)
+    }
+
+    /// Bytes of storage `target` uses (its `databaseSize`), to compare with its storage budget.
+    pub async fn storage(&self, target: &Address) -> Result<u64, ClientError> {
+        Ok(self.get::<Storage>(target, protocol::STORAGE).await?.bytes)
     }
 
     async fn get<R: DeserializeOwned>(

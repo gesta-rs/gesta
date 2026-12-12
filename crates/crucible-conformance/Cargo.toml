@@ -18,3 +18,7 @@ serde_json = { workspace = true }
 crucible-memory = { workspace = true }
 pollster = { workspace = true }
 ureq = { workspace = true }
+
+[features]
+# Bump the fixture's `Ledger::STATE_REV` and `Activity::REV` (a refold over existing history).
+rev2 = []

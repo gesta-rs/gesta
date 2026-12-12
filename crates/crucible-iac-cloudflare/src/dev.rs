@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, Source, WorkerScript, api::set,
-    providers,
+    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, Source, WorkerScript,
+    api::set, providers,
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -82,6 +82,18 @@ fn queue_name(stack: &Stack, input: &Input<String>) -> Result<String, String> {
     }
 }
 
+/// The local name of the R2 bucket `input` names: a declared [`R2Bucket`]'s fixed name or a
+/// local one, or the literal name.
+fn bucket_name(stack: &Stack, input: &Input<String>) -> Result<String, String> {
+    match referenced::<R2Bucket>(stack, input)? {
+        Some(declared) => {
+            let bucket: R2Bucket = props(declared)?;
+            Ok(bucket.name.unwrap_or_else(|| local_name(stack.stage(), &declared.fqn)))
+        }
+        None => input.get().cloned().map_err(|e| e.to_string()),
+    }
+}
+
 /// Render the local configuration for Worker `worker` (or the stack's only Worker), with paths
 /// under `dir` (absolute, so wrangler can run from anywhere).
 pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConfig, String> {
@@ -126,6 +138,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     };
 
     let (mut objects, mut databases, mut producers) = (Vec::new(), Vec::new(), Vec::new());
+    let mut buckets = Vec::new();
     let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
     for binding in &script.bindings {
         match binding {
@@ -157,6 +170,10 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
             }
             Binding::Queue { name, queue_name: queue } => {
                 producers.push(json!({ "binding": name, "queue": queue_name(stack, queue)? }));
+            }
+            Binding::R2 { name, bucket_name: bucket } => {
+                buckets
+                    .push(json!({ "binding": name, "bucket_name": bucket_name(stack, bucket)? }));
             }
             Binding::PlainText { name, text } => {
                 vars.insert(name.clone(), json!(text));
@@ -216,6 +233,9 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     }
     if !producers.is_empty() || !consumers.is_empty() {
         set(&mut config, "queues", json!({ "producers": producers, "consumers": consumers }));
+    }
+    if !buckets.is_empty() {
+        set(&mut config, "r2_buckets", json!(buckets));
     }
     if !vars.is_empty() {
         set(&mut config, "vars", Json::Object(vars));
@@ -407,11 +427,13 @@ mod tests {
         let db = stack.add("ledger", D1Database::default().migrations(&[ledger]));
         let jobs = stack.add("jobs", Queue::default());
         let named = stack.add("named", Queue::named("fixed-name"));
+        let archive = stack.add("archive", R2Bucket::default());
         let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
             .durable_object("DOMAIN", "AppDomain")
             .d1("LEDGER", &db)
             .queue("JOBS", &jobs)
             .queue("OUT", &named)
+            .r2("ARCHIVE", &archive)
             .var("MODE", "local")
             .secret("KEY", Secret::new("KEY", "s3cr\"et"))
             .secret("UNSET", Secret::new("UNSET_ELSEWHERE", "x"));
@@ -446,6 +468,7 @@ mod tests {
                     ],
                     "consumers": [{ "queue": "app-dev-jobs", "max_batch_size": 10, "max_batch_timeout": 2 }],
                 },
+                "r2_buckets": [{ "binding": "ARCHIVE", "bucket_name": "app-dev-archive" }],
                 "vars": { "MODE": "local" },
             })
         );

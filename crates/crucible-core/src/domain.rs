@@ -24,9 +24,22 @@ pub trait Event: Serialize + DeserializeOwned + Clone + Debug + 'static {
     /// Stable discriminator, stored alongside the payload (for routing, filtering and tooling).
     fn kind(&self) -> &'static str;
 
-    /// Schema revision of this event's payload, stored from day one for future upcasters.
+    /// Schema revision of this event's payload (of its kind), stored with it. Bump it when the
+    /// kind's shape changes, and add an upcaster from the old revision ([`crate::upcast`]).
     fn rev(&self) -> u32 {
         1
+    }
+
+    /// The current revision of every kind, so a model can check each has upcasters from every
+    /// older revision. `#[derive(Event)]` lists them; empty means unknown (only the upcasters
+    /// themselves are checked).
+    fn revisions() -> &'static [(&'static str, u32)] {
+        &[]
+    }
+
+    /// Upcasters from older revisions of this event's kinds ([`crate::upcast`]).
+    fn upcasters() -> &'static [crate::Upcaster] {
+        &[]
     }
 }
 
@@ -94,7 +107,10 @@ impl Cx<'_> {
 pub struct Envelope<E> {
     pub stream: StreamId,
     pub seq: u64,
+    /// Business time: when the event was committed, by its object's wall clock.
     pub at: Millis,
+    /// Causal stamp ([`crate::hlc`]): a cause's stamp is always smaller than its effect's.
+    pub hlc: u64,
     pub command_id: String,
     pub correlation_id: String,
     pub event: E,

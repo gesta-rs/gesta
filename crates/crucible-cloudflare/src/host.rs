@@ -9,8 +9,8 @@ use std::{
 
 use crucible_core::{BindingKind, Millis, Model, Target};
 use crucible_host::{
-    Applied, CommandRequest, DeliverRequest, DeliverResponse, HostError, ItemOutcome, Lane,
-    LaneReport, Object, ReadAfter, Token,
+    Applied, Archive, CommandRequest, DeliverRequest, DeliverResponse, HistoryPage, HostError,
+    ItemOutcome, Lane, LaneReport, Object, ReadAfter, RefoldStep, SegmentPlan, SegmentRef, Token,
 };
 use futures_util::future::{join_all, select};
 use serde::{Serialize, de::DeserializeOwned};
@@ -21,10 +21,13 @@ use worker::{
 
 use crate::{
     Config, ModelFn,
+    archive::R2Archive,
     config::MAX_READ_WAIT,
     d1, load_model,
     models::install_panic_hook,
-    protocol::{self, Pending, RecordRequest, call, error_response, json_response, status_of},
+    protocol::{
+        self, Pending, RecordRequest, Storage, call, error_response, json_response, status_of,
+    },
     queues,
     sql::DoSql,
     tx::{set_alarm, transaction},
@@ -87,12 +90,15 @@ impl From<HostError> for Failure {
 impl Failure {
     fn respond(&self) -> worker::Result<Response> {
         match self {
-            Failure::Host(error) => {
-                error_response(status_of(error), &error.to_string(), error.retryable())
-            }
-            Failure::BadRequest(error) => error_response(400, error, false),
-            Failure::NotFound(error) => error_response(404, error, false),
-            Failure::Internal(error) => error_response(500, error, false),
+            Failure::Host(error) => error_response(
+                status_of(error),
+                &error.to_string(),
+                error.retryable(),
+                error.defer(),
+            ),
+            Failure::BadRequest(error) => error_response(400, error, false, None),
+            Failure::NotFound(error) => error_response(404, error, false, None),
+            Failure::Internal(error) => error_response(500, error, false, None),
         }
     }
 
@@ -165,10 +171,13 @@ impl Host {
         }
         let outcome = {
             let _lease = DrainLease(&self.draining);
-            self.drain().await
+            match self.drain().await {
+                Ok(()) => self.background().await,
+                failed => failed,
+            }
         };
         if let Err(failure) = outcome {
-            console_error!("{}: drain failed: {}", self.label(), failure.describe());
+            console_error!("{}: alarm failed: {}", self.label(), failure.describe());
             if let Err(error) = self
                 .raw_storage()
                 .and_then(|raw| set_alarm(&raw, now() + DRAIN_RETRY_MS).map_err(Failure::Host))
@@ -233,13 +242,19 @@ impl Host {
                 };
                 let after = number("after", 0)?;
                 let limit = usize::try_from(number("limit", 1_000)?).unwrap_or(usize::MAX);
-                ok(&self.tx(move |db, object| object.events(db, after, limit).map(Applied::new))?)
+                let entries = self.history(after, limit).await?;
+                let events: Vec<_> = entries.into_iter().map(|entry| entry.event).collect();
+                ok(&events)
             }
             (Method::Get, protocol::DEAD) => {
                 ok(&self.tx(|db, object| object.dead_letters(db).map(Applied::new))?)
             }
             (Method::Get, protocol::PENDING) => ok(&self.tx(|db, object| {
                 object.pending(db).map(|pending| Applied::new(Pending { pending }))
+            })?),
+            (Method::Get, protocol::STORAGE) => ok(&self.tx(|db, _| {
+                let bytes = crucible_host::SqlConn::database_size(db)?;
+                Ok(Applied::new(Storage { bytes }))
             })?),
             (method, path) => Err(Failure::NotFound(format!("no route {method:?} {path}"))),
         }
@@ -321,7 +336,8 @@ impl Host {
                     report
                 };
             }
-            None => {
+            // R2 buckets are archives, never outbox targets.
+            Some(Target::Binding { kind: BindingKind::R2, .. }) | None => {
                 return LaneReport::failed(lane, format!("unknown target {}", lane.target), false);
             }
         }
@@ -344,7 +360,10 @@ impl Host {
                 LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
             }
             Ok(response) => LaneReport::from_outcomes(lane, &response.outcomes),
-            Err(error) => LaneReport::failed(lane, error.to_string(), error.retryable()),
+            Err(error) => match error.defer() {
+                Some(wait) => LaneReport::deferred(lane, error.to_string(), wait),
+                None => LaneReport::failed(lane, error.to_string(), error.retryable()),
+            },
         }
     }
 
@@ -359,11 +378,131 @@ impl Host {
         let alarms = self.raw_storage()?;
         let inner = object.clone();
         let result = transaction(&storage, alarms, move || work(&db, &inner));
-        if result.is_err() {
+        if let Err(error) = &result {
             // Rolled back: cached schema state may be stale.
             object.invalidate();
+            if matches!(error, HostError::Refolding { .. }) {
+                // The refold runs in the background; its job must outlive the rollback.
+                let (db, at) = (DoSql::new(self.state.storage().sql()), now());
+                let inner = object.clone();
+                let (storage, alarms) = (self.raw_storage()?, self.raw_storage()?);
+                if let Err(error) =
+                    transaction(&storage, alarms, move || inner.schedule_refold(&db, at))
+                {
+                    console_error!("{}: cannot schedule the refold: {error}", self.label());
+                }
+            }
         }
         Ok(result?)
+    }
+
+    /// The model's archive, if it has one.
+    fn archive(&self) -> Result<Option<R2Archive>, Failure> {
+        let model = self.model()?;
+        let Some(binding) = model.archive() else { return Ok(None) };
+        let archive = R2Archive::new(&self.env, binding, self.config.call_timeout)
+            .map_err(|e| Failure::Host(HostError::Archive(e.to_string())))?;
+        Ok(Some(archive))
+    }
+
+    /// Up to `limit` entries of this object's history after `after`, as stored: one page, from
+    /// local storage or from the archived segment that holds the next entry.
+    async fn history(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<crucible_host::HistoryEntry>, Failure> {
+        let page =
+            self.tx(move |db, object| object.history_page(db, after, limit).map(Applied::new))?;
+        let segment = match page {
+            HistoryPage::Local(entries) => return Ok(entries),
+            HistoryPage::Archived(segment) => segment,
+        };
+        let archive = self.archive()?.ok_or_else(|| {
+            Failure::Host(HostError::Archive("archived history, but no archive bound".into()))
+        })?;
+        let bytes = archive
+            .get(&segment.key)
+            .await
+            .map_err(|e| Failure::Host(HostError::Archive(e.to_string())))?;
+        Ok(self.object()?.read_segment(&segment, bytes.as_deref(), after, limit)?)
+    }
+
+    /// After a drain: the background jobs, each bounded per alarm. A refold first (commands
+    /// wait for it), then archiving, while time is left. Either reschedules itself if unfinished.
+    async fn background(&self) -> Result<(), Failure> {
+        let started = now();
+        let archive = self.archive()?;
+        self.refold(archive.as_ref()).await?;
+        let Some(archive) = archive else { return Ok(()) };
+        let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
+        while now().saturating_sub(started) < budget {
+            if !self.archive_segment(&archive).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Up to `refold_pages` pages of a background refold. An archived page is two steps (the
+    /// object names the segment, then folds it once fetched), counted as one page. A page that
+    /// cannot be read or folded backs the refold off; it is never skipped.
+    async fn refold(&self, archive: Option<&R2Archive>) -> Result<(), Failure> {
+        for _ in 0..self.config.limits.refold_pages.max(1) {
+            let mut fetched: Option<(SegmentRef, Option<Vec<u8>>)> = None;
+            loop {
+                let (at, page) = (now(), fetched.take());
+                let had_page = page.is_some();
+                let step = self.tx(move |db, object| {
+                    let page = page.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                    object.refold(db, page, at)
+                });
+                let problem = match step {
+                    Ok(RefoldStep::Idle | RefoldStep::Done) => return Ok(()),
+                    Ok(RefoldStep::More) => break,
+                    Ok(RefoldStep::Fetch(_)) if had_page => break,
+                    Ok(RefoldStep::Fetch(segment)) => match archive {
+                        Some(archive) => match archive.get(&segment.key).await {
+                            Ok(bytes) => {
+                                fetched = Some((segment, bytes));
+                                continue;
+                            }
+                            Err(error) => error.to_string(),
+                        },
+                        None => "archived history, but no archive bound".to_string(),
+                    },
+                    Err(failure) => failure.describe(),
+                };
+                console_error!("{}: refold step failed, retrying later: {problem}", self.label());
+                let at = now();
+                return self.tx(move |db, object| object.refold_failed(db, at));
+            }
+        }
+        Ok(())
+    }
+
+    /// Archive one segment if the archive job is due: plan, write, seal (or back off). Returns
+    /// whether it sealed one.
+    async fn archive_segment(&self, archive: &R2Archive) -> Result<bool, Failure> {
+        let at = now();
+        let Some(plan) = self.tx(move |db, object| object.plan_archive(db, at))? else {
+            return Ok(false);
+        };
+        let sha256 = plan.sha256();
+        let SegmentPlan { segment, bytes } = plan;
+        let written = archive.put(&segment.key, bytes, sha256).await;
+        let at = now();
+        match written {
+            Ok(()) => {
+                self.tx(move |db, object| object.seal_segment(db, &segment, at))?;
+                Ok(true)
+            }
+            Err(error) => {
+                console_error!("{}: archive write failed, retrying later: {error}", self.label());
+                self.tx(move |db, object| object.archive_failed(db, at))?;
+                Ok(false)
+            }
+        }
     }
 
     fn object(&self) -> Result<Rc<Object>, Failure> {

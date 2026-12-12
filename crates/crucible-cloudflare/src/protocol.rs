@@ -19,6 +19,7 @@ pub(crate) const READ: &str = "/read";
 pub(crate) const EVENTS: &str = "/events";
 pub(crate) const DEAD: &str = "/dead";
 pub(crate) const PENDING: &str = "/pending";
+pub(crate) const STORAGE: &str = "/storage";
 
 /// The body of every non-2xx response, from objects and from the front.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,9 @@ pub struct ErrorBody {
     pub error: String,
     /// Whether sending the same request again could succeed.
     pub retryable: bool,
+    /// "Not yet": retry after this many ms ([`HostError::defer`]); also sent as `Retry-After`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +43,12 @@ pub(crate) struct Pending {
     pub pending: u64,
 }
 
+/// An object's storage in use, as `databaseSize` reports it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Storage {
+    pub bytes: u64,
+}
+
 /// Why a call to an object failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
@@ -47,7 +57,7 @@ pub enum CallError {
     #[error("transport: {0}")]
     Transport(String),
     #[error("{error} (status {status})")]
-    Status { status: u16, error: String, retryable: bool },
+    Status { status: u16, error: String, retryable: bool, defer: Option<u64> },
     #[error("unreadable response: {0}")]
     Decode(String),
 }
@@ -69,6 +79,14 @@ impl CallError {
             CallError::Decode(_) => 502,
         }
     }
+
+    /// The object said "not yet": retry after this many ms, without counting an attempt.
+    pub fn defer(&self) -> Option<u64> {
+        match self {
+            CallError::Status { defer, .. } => *defer,
+            _ => None,
+        }
+    }
 }
 
 /// The status an object answers a failed request with.
@@ -76,12 +94,14 @@ pub fn status_of(error: &HostError) -> u16 {
     use crucible_core::KitError;
     match error {
         HostError::InvalidCommandId(_)
+        | HostError::ClockDrift { .. }
         | HostError::WrongMessage { .. }
         | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
         HostError::UnknownObject(_) => 404,
         HostError::Conflict { .. } | HostError::CommandIdReused { .. } => 409,
         HostError::TooLarge { .. } => 413,
-        HostError::Sql(_) => 503,
+        HostError::StorageFull { .. } => 507,
+        HostError::Sql(_) | HostError::Archive(_) | HostError::Refolding { .. } => 503,
         HostError::Kit(_)
         | HostError::Identity { .. }
         | HostError::SchemaTooNew { .. }
@@ -94,8 +114,14 @@ pub(crate) fn error_response(
     status: u16,
     error: &str,
     retryable: bool,
+    defer: Option<u64>,
 ) -> worker::Result<Response> {
-    Ok(Response::from_json(&ErrorBody { error: error.to_string(), retryable })?.with_status(status))
+    let body = ErrorBody { error: error.to_string(), retryable, defer };
+    let response = Response::from_json(&body)?.with_status(status);
+    if let Some(ms) = defer {
+        response.headers().set("retry-after", &ms.div_ceil(1_000).to_string())?;
+    }
+    Ok(response)
 }
 
 pub(crate) fn json_response(value: &impl Serialize, status: u16) -> worker::Result<Response> {
@@ -126,11 +152,11 @@ pub(crate) async fn call<B: Serialize, R: DeserializeOwned>(
         return serde_json::from_str(&text)
             .map_err(|e| CallError::Decode(format!("{e}: {text:.200}")));
     }
-    let (error, retryable) = match serde_json::from_str::<ErrorBody>(&text) {
-        Ok(body) => (body.error, body.retryable),
-        Err(_) => (format!("{text:.200}"), status >= 500),
+    let (error, retryable, defer) = match serde_json::from_str::<ErrorBody>(&text) {
+        Ok(body) => (body.error, body.retryable, body.defer),
+        Err(_) => (format!("{text:.200}"), status >= 500, None),
     };
-    Err(CallError::Status { status, error, retryable })
+    Err(CallError::Status { status, error, retryable, defer })
 }
 
 fn build_request<B: Serialize>(

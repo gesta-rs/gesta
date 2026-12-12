@@ -2,22 +2,41 @@
 //!
 //! Ids look like `{prefix}:{name}`. The `Activity` view is keyed by the prefix, so each scenario
 //! (and each run against a persistent deployment) gets its own fan-in key.
+//!
+//! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
+//! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
+//! so a Worker rebuilt with it refolds both from their history.
 
 use crucible_core::{
     Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, Policy,
     PolicyOf, View, ViewOf,
+    bindings::{Binding, R2},
 };
 use serde::{Deserialize, Serialize};
 
 pub const MODEL: &str = "Conformance";
+
+/// Where old history goes.
+pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+
+/// The revision `rev2` builds bump to.
+const FIXTURE_REV: u32 = if cfg!(feature = "rev2") { 2 } else { 1 };
 
 pub struct Ledger;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LedgerEvent {
-    Credited { amount: u64, mirror: bool },
-    Debited { amount: u64 },
+    Credited {
+        amount: u64,
+        mirror: bool,
+        /// Padding from `Bulk`; absent from other credits.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        memo: String,
+    },
+    Debited {
+        amount: u64,
+    },
 }
 
 impl Event for LedgerEvent {
@@ -76,8 +95,25 @@ impl Command for Debit {
     type Rejection = LedgerRejection;
 }
 
+/// `count` credits of 1 in one commit, each with a memo of `memo_bytes` bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bulk {
+    pub count: u32,
+    pub memo_bytes: u32,
+}
+
+impl Command for Bulk {
+    const NAME: &'static str = "Bulk";
+    type Reply = Balance;
+    type Rejection = LedgerRejection;
+}
+
+/// The most credits one `Bulk` commits.
+pub const MAX_BULK: u32 = 10_000;
+
 impl Aggregate for Ledger {
     const NAME: &'static str = "Ledger";
+    const STATE_REV: u32 = FIXTURE_REV;
     type State = Balance;
     type Event = LedgerEvent;
 
@@ -106,7 +142,30 @@ impl Handles<Credit> for Ledger {
         if command.amount == 0 {
             return Err(LedgerRejection::InvalidAmount);
         }
-        Ok(vec![LedgerEvent::Credited { amount: command.amount, mirror: command.mirror }])
+        Ok(vec![LedgerEvent::Credited {
+            amount: command.amount,
+            mirror: command.mirror,
+            memo: String::new(),
+        }])
+    }
+
+    fn reply(state: &Balance, _: &[LedgerEvent]) -> Balance {
+        state.clone()
+    }
+}
+
+impl Handles<Bulk> for Ledger {
+    fn decide(
+        _: &Balance,
+        command: &Bulk,
+        _: &Cx<'_>,
+    ) -> Result<Vec<LedgerEvent>, LedgerRejection> {
+        if command.count == 0 || command.count > MAX_BULK {
+            return Err(LedgerRejection::InvalidAmount);
+        }
+        let memo = "m".repeat(command.memo_bytes as usize);
+        let credit = LedgerEvent::Credited { amount: 1, mirror: false, memo };
+        Ok(vec![credit; command.count as usize])
     }
 
     fn reply(state: &Balance, _: &[LedgerEvent]) -> Balance {
@@ -195,6 +254,7 @@ pub struct ActivityState {
 
 impl View for Activity {
     const NAME: &'static str = "Activity";
+    const REV: u32 = FIXTURE_REV;
     type State = ActivityState;
 
     fn initial(_: &str) -> ActivityState {
@@ -230,7 +290,7 @@ pub fn mirror_of(id: &str) -> String {
 
 impl PolicyOf<Ledger> for Mirror {
     fn react(e: &Envelope<LedgerEvent>, effects: &mut Effects) {
-        if let LedgerEvent::Credited { amount, mirror: true } = e.event {
+        if let LedgerEvent::Credited { amount, mirror: true, .. } = e.event {
             effects
                 .send::<Ledger, Credit>(mirror_of(&e.stream.id), Credit { amount, mirror: false });
         }
@@ -252,7 +312,10 @@ pub fn senders(id: &str) -> Vec<Address> {
 
 pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {
     Model::builder(MODEL)
-        .aggregate::<Ledger>(|a| a.handles::<Credit>().handles::<Debit>().handles::<Panic>())
+        .archive(ARCHIVE)
+        .aggregate::<Ledger>(|a| {
+            a.handles::<Credit>().handles::<Debit>().handles::<Panic>().handles::<Bulk>()
+        })
         .view::<Totals>(|v| v.of::<Ledger>())
         .view::<Activity>(|v| v.of::<Ledger>())
         .policy::<Mirror>(|p| p.of::<Ledger>().sends::<Ledger, Credit>())

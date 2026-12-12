@@ -70,50 +70,121 @@ fn as_path(expr: &Expr) -> Result<Path> {
 // ---------------------------------------------------------------------------------------------
 
 /// `impl Event`: `kind()` is the variant's name (or the struct's), unless a variant says
-/// `#[event(kind = "...")]`; `rev()` is `#[event(rev = N)]` on the type, default 1.
+/// `#[event(kind = "...")]`. Revisions are per kind: `#[event(rev = N, upcast = [f1, …])]` on a
+/// variant (or on a struct event), where `f1` upcasts rev 1 to 2 and so on; `rev` on an enum sets
+/// the default for its variants. Every kind is listed in `revisions()`, so models can check
+/// that each revision has a path to the current one.
 pub fn derive_event(input: TokenStream) -> Result<TokenStream> {
     let input: DeriveInput = syn::parse2(input)?;
-    let mut rev = None;
+    let is_struct = matches!(input.data, Data::Struct(_));
+    let mut default_rev = None;
+    let mut type_upcast = None;
     for (name, value) in attr_pairs(&input.attrs, "event")? {
         match name.to_string().as_str() {
-            "rev" => rev = Some(as_int(&value)?),
-            _ => return Err(unknown(&name, "`rev`")),
+            "rev" => default_rev = Some(as_rev(&value)?),
+            "upcast" if is_struct => type_upcast = Some(as_paths(&value)?),
+            "upcast" => {
+                return Err(Error::new(name.span(), "put `upcast` on the variant it upcasts"));
+            }
+            _ => return Err(unknown(&name, "`rev` or `upcast`")),
         }
     }
     let ident = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
-    let kind = match &input.data {
+    // (pattern, kind, rev, upcasters) per kind.
+    let mut kinds: Vec<(TokenStream, LitStr, u32, Vec<Path>)> = Vec::new();
+    match &input.data {
         Data::Enum(data) => {
             if data.variants.is_empty() {
                 return Err(Error::new(ident.span(), "an event enum needs at least one variant"));
             }
-            let mut arms = Vec::new();
             for variant in &data.variants {
                 let mut kind = LitStr::new(&variant.ident.to_string(), variant.ident.span());
+                let (mut rev, mut upcast) = (None, Vec::new());
                 for (name, value) in attr_pairs(&variant.attrs, "event")? {
                     match name.to_string().as_str() {
                         "kind" => kind = as_str(&value)?,
-                        _ => return Err(unknown(&name, "`kind`")),
+                        "rev" => rev = Some(as_rev(&value)?),
+                        "upcast" => upcast = as_paths(&value)?,
+                        _ => return Err(unknown(&name, "`kind`, `rev` or `upcast`")),
                     }
                 }
+                let rev = rev.or(default_rev).unwrap_or(1);
+                check_upcasts(&variant.ident, rev, &upcast)?;
                 let v = &variant.ident;
-                arms.push(quote!(Self::#v { .. } => #kind));
+                kinds.push((quote!(Self::#v { .. }), kind, rev, upcast));
             }
-            quote!(match self { #(#arms,)* })
         }
         Data::Struct(_) => {
-            let kind = LitStr::new(&ident.to_string(), ident.span());
-            quote!(#kind)
+            let rev = default_rev.unwrap_or(1);
+            let upcast = type_upcast.unwrap_or_default();
+            check_upcasts(ident, rev, &upcast)?;
+            kinds.push((quote!(_), LitStr::new(&ident.to_string(), ident.span()), rev, upcast));
         }
         Data::Union(_) => return Err(Error::new(ident.span(), "events cannot be unions")),
-    };
-    let rev = rev.map(|rev| quote!(fn rev(&self) -> u32 { #rev }));
+    }
+    let kind_arms = kinds.iter().map(|(pattern, kind, _, _)| quote!(#pattern => #kind));
+    let rev = kinds.iter().any(|(_, _, rev, _)| *rev != 1).then(|| {
+        let arms = kinds.iter().map(|(pattern, _, rev, _)| quote!(#pattern => #rev));
+        quote!(fn rev(&self) -> u32 { match self { #(#arms,)* } })
+    });
+    let revisions = kinds.iter().map(|(_, kind, rev, _)| quote!((#kind, #rev)));
+    let upcasters: Vec<TokenStream> = kinds
+        .iter()
+        .flat_map(|(_, kind, _, upcast)| {
+            upcast.iter().zip(1u32..).map(move |(up, from)| {
+                quote!(::crucible_core::Upcaster { kind: #kind, from: #from, up: #up })
+            })
+        })
+        .collect();
+    let upcasters = (!upcasters.is_empty()).then(|| {
+        quote! {
+            fn upcasters() -> &'static [::crucible_core::Upcaster] {
+                const UPCASTERS: &[::crucible_core::Upcaster] = &[#(#upcasters,)*];
+                UPCASTERS
+            }
+        }
+    });
     Ok(quote! {
         impl #impl_generics ::crucible_core::Event for #ident #type_generics #where_clause {
-            fn kind(&self) -> &'static str { #kind }
+            fn kind(&self) -> &'static str { match self { #(#kind_arms,)* } }
             #rev
+            fn revisions() -> &'static [(&'static str, u32)] { &[#(#revisions,)*] }
+            #upcasters
         }
     })
+}
+
+fn as_rev(expr: &Expr) -> Result<u32> {
+    let rev: u32 = as_int(expr)?.base10_parse()?;
+    if rev == 0 {
+        return Err(Error::new(expr.span(), "revisions start at 1"));
+    }
+    Ok(rev)
+}
+
+/// `upcast = f` or `upcast = [f1, f2, …]`.
+fn as_paths(expr: &Expr) -> Result<Vec<Path>> {
+    match expr {
+        Expr::Array(array) => array.elems.iter().map(as_path).collect(),
+        other => Ok(vec![as_path(other)?]),
+    }
+}
+
+/// A kind at rev N needs exactly one upcaster from each older revision, in order.
+fn check_upcasts(at: &Ident, rev: u32, upcast: &[Path]) -> Result<()> {
+    let needed = rev as usize - 1;
+    if upcast.len() == needed {
+        return Ok(());
+    }
+    let span = upcast.first().map_or(at.span(), Spanned::span);
+    Err(Error::new(
+        span,
+        format!(
+            "rev = {rev} needs {needed} upcaster(s), from rev 1 up to rev {rev} in order (`upcast = [..]`), not {}",
+            upcast.len()
+        ),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -201,7 +272,8 @@ pub fn aggregate(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             "state" => state = Some(as_type(&value)?),
             "event" => event = Some(as_type(&value)?),
             "name" => name = Some(as_str(&value)?),
-            "state_rev" => state_rev = Some(as_int(&value)?),
+            // Any `u32` constant expression: a literal, or a const chosen by a cargo feature.
+            "state_rev" => state_rev = Some(value),
             _ => return Err(unknown(&key, "`state`, `event`, `name` or `state_rev`")),
         }
     }
@@ -346,13 +418,55 @@ mod tests {
     fn events_are_named_after_variants() {
         let out = derive_event(quote! {
             #[event(rev = 2)]
-            enum E { A { x: u8 }, #[event(kind = "Bee")] B(u8), C }
+            enum E {
+                #[event(upcast = a_v1)]
+                A { x: u8 },
+                #[event(kind = "Bee", rev = 3, upcast = [b_v1, up::b_v2])]
+                B(u8),
+                #[event(rev = 1)]
+                C,
+            }
         })
         .unwrap()
         .to_string();
         assert!(out.contains("Self :: A { .. } => \"A\""), "{out}");
         assert!(out.contains("Self :: B { .. } => \"Bee\""), "{out}");
-        assert!(out.contains("fn rev (& self) -> u32 { 2 }"), "{out}");
+        assert!(out.contains("Self :: A { .. } => 2u32"), "{out}");
+        assert!(out.contains("Self :: C { .. } => 1u32"), "{out}");
+        assert!(out.contains("(\"A\" , 2u32) , (\"Bee\" , 3u32) , (\"C\" , 1u32)"), "{out}");
+        assert!(out.contains("kind : \"A\" , from : 1u32 , up : a_v1"), "{out}");
+        assert!(out.contains("kind : \"Bee\" , from : 2u32 , up : up :: b_v2"), "{out}");
+        // Every revision needs its upcaster, in order.
+        let missing = error(derive_event(quote! {
+            enum E { #[event(rev = 3, upcast = [b_v1])] B(u8) }
+        }));
+        assert!(missing.contains("rev = 3 needs 2 upcaster(s)"), "{missing}");
+        let defaulted = error(derive_event(quote! {
+            #[event(rev = 2)]
+            enum E { A }
+        }));
+        assert!(defaulted.contains("rev = 2 needs 1 upcaster(s)"), "{defaulted}");
+        assert!(
+            error(derive_event(quote! {
+                #[event(upcast = f)]
+                enum E { A }
+            }))
+            .contains("on the variant")
+        );
+        assert!(
+            error(derive_event(quote!(
+                #[event(rev = 0)]
+                struct S;
+            )))
+            .contains("start at 1")
+        );
+        let upcast_struct = derive_event(quote!(
+            #[event(rev = 2, upcast = opened_v1)]
+            struct Opened;
+        ))
+        .unwrap()
+        .to_string();
+        assert!(upcast_struct.contains("_ => 2u32"), "{upcast_struct}");
         let single = derive_event(quote!(
             struct Opened {
                 owner: String,
@@ -361,7 +475,7 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(single.contains("\"Opened\""), "{single}");
-        assert!(!single.contains("fn rev"), "{single}");
+        assert!(!single.contains("fn rev (& self)"), "{single}");
         assert!(
             error(derive_event(quote!(
                 enum E {}

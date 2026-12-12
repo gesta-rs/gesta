@@ -5,14 +5,20 @@
 //! waits until that key has applied those positions. Keys the token does not mention were not sent
 //! anything by the command, so a read of them never waits: listing the keys, rather than only the
 //! stream version, is what keeps every wait finite.
+//!
+//! A token also carries the causal stamp of what it was made from ([`crucible_core::hlc`]). A
+//! client that sends its next command with the token (to any aggregate) has that command's events
+//! stamped after the first command's, however far apart the two objects' clocks are.
 
 use std::collections::BTreeMap;
 
 use crucible_core::{Address, Message, ObjectKind, Outgoing, StreamId};
 use serde::{Deserialize, Serialize};
 
-/// Prefix of encoded tokens (also their format version).
-const PREFIX: &str = "ct1.";
+/// Prefix of encoded tokens (also their format version): marks and a causal stamp.
+const PREFIX: &str = "ct2.";
+/// The first format, marks only. Still read.
+const PREFIX_V1: &str = "ct1.";
 
 /// The longest encoded token [`Token::decode`] accepts. Tokens travel in URLs, and Cloudflare
 /// refuses URLs over 16 KiB anyway; the cap holds for every other way in too.
@@ -37,6 +43,17 @@ pub struct Mark {
 pub struct Token {
     /// (view, key, source) → seq.
     marks: BTreeMap<(String, String, StreamId), u64>,
+    /// Causal stamp of the latest command it reflects (0: none).
+    hlc: u64,
+}
+
+/// The encoded form of the current format.
+#[derive(Serialize, Deserialize)]
+struct Encoded {
+    #[serde(rename = "h", default)]
+    hlc: u64,
+    #[serde(rename = "m", default)]
+    marks: Vec<(String, String, String, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -48,8 +65,20 @@ impl Token {
         Self::default()
     }
 
+    /// No marks and no stamp: reading after it never waits, sending with it orders nothing.
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty()
+        self.marks.is_empty() && self.hlc == 0
+    }
+
+    /// The causal stamp of the latest command the token reflects (0 if it has none).
+    pub fn hlc(&self) -> u64 {
+        self.hlc
+    }
+
+    /// The same marks, reflecting a command stamped `hlc` too.
+    pub fn with_hlc(mut self, hlc: u64) -> Self {
+        self.hlc = self.hlc.max(hlc);
+        self
     }
 
     /// The view keys a commit's outbox sends events to.
@@ -81,6 +110,7 @@ impl Token {
         for mark in other.marks() {
             self.add(mark);
         }
+        self.hlc = self.hlc.max(other.hlc);
     }
 
     pub fn marks(&self) -> impl Iterator<Item = Mark> + '_ {
@@ -105,20 +135,19 @@ impl Token {
             .collect()
     }
 
-    /// `ct1.` + base64url of a JSON array of `[view, key, source, seq]`; empty for an empty token.
+    /// `ct2.` + base64url of `{"h": stamp, "m": [[view, key, source, seq], …]}`; empty for an
+    /// empty token.
     pub fn encode(&self) -> String {
         if self.is_empty() {
             return String::new();
         }
-        let rows: Vec<(&str, &str, String, u64)> = self
+        let marks = self
             .marks
             .iter()
-            .map(|((view, key, source), seq)| {
-                (view.as_str(), key.as_str(), source.to_string(), *seq)
-            })
+            .map(|((view, key, source), seq)| (view.clone(), key.clone(), source.to_string(), *seq))
             .collect();
         // Serialising strings and integers cannot fail.
-        let json = serde_json::to_vec(&rows).unwrap_or_default();
+        let json = serde_json::to_vec(&Encoded { hlc: self.hlc, marks }).unwrap_or_default();
         format!("{PREFIX}{}", base64url::encode(&json))
     }
 
@@ -132,15 +161,24 @@ impl Token {
         if text.len() > MAX_TOKEN_LEN {
             return Err(TokenError("too long"));
         }
-        let body = text.strip_prefix(PREFIX).ok_or(TokenError("unknown format"))?;
+        let (body, v1) = match (text.strip_prefix(PREFIX), text.strip_prefix(PREFIX_V1)) {
+            (Some(body), _) => (body, false),
+            (None, Some(body)) => (body, true),
+            (None, None) => return Err(TokenError("unknown format")),
+        };
         let json = base64url::decode(body).ok_or(TokenError("not base64url"))?;
-        let rows: Vec<(String, String, String, u64)> =
-            serde_json::from_slice(&json).map_err(|_| TokenError("not a list of marks"))?;
-        if rows.len() > MAX_MARKS {
+        let encoded = if v1 {
+            let marks =
+                serde_json::from_slice(&json).map_err(|_| TokenError("not a list of marks"))?;
+            Encoded { hlc: 0, marks }
+        } else {
+            serde_json::from_slice(&json).map_err(|_| TokenError("not a token"))?
+        };
+        if encoded.marks.len() > MAX_MARKS {
             return Err(TokenError("too many marks"));
         }
-        let mut token = Self::new();
-        for (view, key, source, seq) in rows {
+        let mut token = Self { hlc: encoded.hlc, ..Self::new() };
+        for (view, key, source, seq) in encoded.marks {
             let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
             token.add(Mark { view, key, source, seq });
         }
@@ -224,7 +262,7 @@ mod tests {
 
         let decoded = Token::decode(&token.encode()).unwrap();
         assert_eq!(decoded, token);
-        assert!(token.encode().starts_with("ct1."));
+        assert!(token.encode().starts_with("ct2."));
         assert_eq!(
             decoded.marks_for(&Address::view("Summary", "a/1")),
             [(StreamId::new("Account", "a/1"), 5)]
@@ -232,9 +270,29 @@ mod tests {
         assert!(decoded.marks_for(&Address::view("Summary", "b")).is_empty(), "never reached");
         assert!(decoded.marks_for(&Address::aggregate("Summary", "a/1")).is_empty());
         assert_eq!(Token::decode("").unwrap(), Token::new());
-        assert!(Token::decode("ct2.xx").is_err());
-        assert!(Token::decode("ct1.!!").is_err());
+        assert!(Token::decode("ct3.xx").is_err());
+        assert!(Token::decode("ct2.!!").is_err());
         assert!(Token::decode("ct1.e30").is_err(), "{{}} is not a list");
+        let string = format!("{PREFIX}{}", base64url::encode(br#""x""#));
+        assert!(Token::decode(&string).is_err(), "a string is not a token");
+    }
+
+    #[test]
+    fn tokens_carry_the_latest_stamp() {
+        let stamped = Token::new().with_hlc(42);
+        assert!(!stamped.is_empty());
+        assert_eq!(Token::decode(&stamped.encode()).unwrap().hlc(), 42);
+        let mut merged = Token::new().with_hlc(7);
+        merged.add(mark("Summary", "a/1", "a/1", 3));
+        merged.merge(&stamped);
+        assert_eq!(merged.hlc(), 42);
+        assert_eq!(Token::decode(&merged.encode()).unwrap(), merged);
+        // Tokens in the first format (marks only) still read.
+        let v1 =
+            format!("{PREFIX_V1}{}", base64url::encode(br#"[["Summary","a/1","Account/a/1",3]]"#));
+        let old = Token::decode(&v1).unwrap();
+        assert_eq!(old.hlc(), 0);
+        assert_eq!(old.marks().count(), 1);
     }
 
     #[test]

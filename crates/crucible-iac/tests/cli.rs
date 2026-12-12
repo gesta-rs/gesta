@@ -141,3 +141,68 @@ fn a_step_that_would_exceed_its_plan_is_not_done_and_exits_1() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("± replace                    on_upload"), "{out}");
 }
+
+fn protected(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.protect(&photos);
+    stack.add("logs", Bucket::new("us"));
+}
+
+#[test]
+fn a_protected_resource_is_never_deleted_or_replaced_until_unprotected() {
+    let world = World::default();
+    let (code, out) = cli_with(&world, &protected, "deploy --stage test -y", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(world.row("photos").protected && !world.row("logs").protected);
+
+    // Destroy refuses, naming it, and deletes nothing (not even what is unprotected).
+    let (code, out) = cli_with(&world, &protected, "destroy --stage test -y", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("\"photos\" is protected, and would be destroyed"), "{out}");
+    assert_eq!(world.cloud.shape().len(), 2);
+    // Dropping its declaration does not delete it either, nor does a change needing a replace.
+    let only_logs = |stack: &mut Stack| {
+        stack.add("logs", Bucket::new("us"));
+    };
+    let (code, out) = cli_with(&world, &only_logs, "deploy --stage test -y", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("\"photos\" is protected, and is no longer declared"), "{out}");
+    let moved = |stack: &mut Stack| {
+        let photos = stack.add("photos", Bucket::new("us"));
+        stack.protect(&photos);
+        stack.add("logs", Bucket::new("us"));
+    };
+    let (code, out) = cli_with(&world, &moved, "plan --stage test", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("needs a replace"), "{out}");
+    assert_eq!(world.cloud.shape().len(), 2);
+
+    // Deploying it without `protect` lifts the protection, calling no provider.
+    world.take_log();
+    let unprotected = |stack: &mut Stack| {
+        stack.add("photos", Bucket::new("eu"));
+        stack.add("logs", Bucket::new("us"));
+    };
+    let (code, out) = cli_with(&world, &unprotected, "deploy --stage test -y", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("  unprotect") && out.contains("photos"), "{out}");
+    assert!(world.take_log().is_empty());
+    assert!(!world.row("photos").protected);
+    assert!(cli_with(&world, &unprotected, "plan --stage test", "").1.contains("No changes"));
+
+    // Protected again; then `unprotect` lifts it in state, and destroy goes ahead.
+    cli_with(&world, &protected, "deploy --stage test -y", "");
+    assert!(world.row("photos").protected);
+    let (code, out) = cli_with(&world, &protected, "unprotect logs --stage test -y", "");
+    assert_eq!(
+        (code, out.as_str()),
+        (1, "logs is not a protected resource of app/test; nothing changed.\n")
+    );
+    let (code, out) = cli_with(&world, &protected, "unprotect photos --stage test", "y\n");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Unprotected photos in app/test."), "{out}");
+    let (code, out) = cli_with(&world, &protected, "destroy --stage test -y", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(world.cloud.shape().is_empty());
+    assert_eq!(cli_with(&world, &protected, "unprotect --stage test", "").0, 2);
+}

@@ -254,10 +254,17 @@ impl<S: StateStore> Run<'_, S> {
             prior: None,
             old,
             delete_first: false,
+            protected: resource.protected,
         };
 
         let row = match (decision, row) {
-            (Decision::Noop, Some(row)) => row,
+            (Decision::Noop, Some(mut row)) => {
+                if row.protected != resource.protected {
+                    row.protected = resource.protected;
+                    self.put(&row)?;
+                }
+                row
+            }
             (Decision::Create { reuse }, row) => {
                 let instance_id = match (&row, reuse) {
                     (Some(row), true) => row.instance_id.clone(),

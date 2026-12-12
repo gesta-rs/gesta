@@ -1,10 +1,14 @@
 //! The bank on Cloudflare: `bank-worker` (built with worker-build) with the model's Durable
 //! Object class, served on workers.dev behind an access key; the ledger database (the Accounts
-//! projection and recorded alerts, migrated from `bank-domain/migrations`); and the alerts queue,
-//! which the same Worker consumes.
+//! projection and recorded alerts, migrated from `bank-domain/migrations`); the alerts queue,
+//! which the same Worker consumes; and the history archive, an R2 bucket.
+//!
+//! The archive holds history, so it is protected: `destroy` refuses to delete it until
+//! `unprotect archive` (and, on every stage but `prod`, then deletes its contents with it).
 //!
 //! ```text
 //! cargo run -p bank-infra -- plan|deploy|destroy|outputs|unlock [--stage NAME] [--yes]
+//! cargo run -p bank-infra -- unprotect archive [--stage NAME] [--yes]
 //! cargo run -p bank-infra -- dev [--port 8787] [-- --var CRUCIBLE_FAULT_DELIVER:0.3]
 //! ```
 //!
@@ -15,12 +19,19 @@
 //!
 //! `dev` runs the same stack under `wrangler dev` (config rendered to `.crucible/dev/{stage}/`):
 //! no credentials, the access key only if `BANK_ACCESS_KEY` is set, and fast retries.
+//!
+//! For testing history at scale on a deployment: `BANK_ARCHIVE_KEEP` and `BANK_SEGMENT_ROWS`
+//! archive sooner than the defaults (the Worker's `CRUCIBLE_ARCHIVE_KEEP` and
+//! `CRUCIBLE_SEGMENT_ROWS`), and `BANK_FEATURES=rev2` builds the Worker with `bank-domain`'s
+//! revisions bumped, so it refolds every account and summary from its (archived) history.
 
 use std::process::ExitCode;
 
-use bank_domain::{ALERTS, LEDGER, MIGRATIONS};
+use bank_domain::{ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
 use crucible_iac::{Secret, Stack};
-use crucible_iac_cloudflare::{ConsumerSettings, D1Database, DomainWorker, Queue, QueueConsumer};
+use crucible_iac_cloudflare::{
+    BuildOptions, ConsumerSettings, D1Database, DomainWorker, Queue, QueueConsumer, R2Bucket,
+};
 
 const WORKER_CRATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../bank-worker");
 
@@ -36,9 +47,17 @@ fn bank(stack: &mut Stack) {
     };
     let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
     let alerts = stack.add("alerts", Queue::default());
+    // Production history is never deleted with its bucket; other stages' may be, once unprotected.
+    let disposable = stack.stage().stage() != "prod";
+    let archive = stack.add("archive", R2Bucket::default().force_destroy(disposable));
+    stack.protect(&archive);
+    let features = std::env::var("BANK_FEATURES").unwrap_or_default();
+    let features = features.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
     let mut worker = DomainWorker::build(model.manifest(), WORKER_CRATE)
+        .build_options(BuildOptions { features, ..BuildOptions::default() })
         .d1(LEDGER, &ledger)
         .queue(ALERTS, &alerts)
+        .r2(ARCHIVE, &archive)
         // The admin routes (event streams, dead letters) are behind the access key too.
         .var("CRUCIBLE_ADMIN", "1")
         .workers_dev(true);
@@ -47,6 +66,14 @@ fn bank(stack: &mut Stack) {
         // Locally the bank may stay open.
         Err(_) if stack.is_dev() => {}
         Err(e) => stack.error(e.to_string()),
+    }
+    for (knob, var) in [
+        ("BANK_ARCHIVE_KEEP", "CRUCIBLE_ARCHIVE_KEEP"),
+        ("BANK_SEGMENT_ROWS", "CRUCIBLE_SEGMENT_ROWS"),
+    ] {
+        if let Ok(value) = std::env::var(knob) {
+            worker = worker.var(var, value);
+        }
     }
     if stack.is_dev() {
         // Retry fast, so tests under injected faults converge in seconds.

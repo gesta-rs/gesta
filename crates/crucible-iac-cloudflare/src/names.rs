@@ -1,6 +1,6 @@
 //! Binding names: the model's typed [`Binding`] constants, or plain strings.
 
-use crucible_core::bindings::{Binding, D1, Queue};
+use crucible_core::bindings::{Binding, D1, Queue, R2};
 
 /// A queue of any message type: what [`WorkerScript::queue`](crate::WorkerScript::queue) binds.
 pub enum AnyQueue {}
@@ -12,6 +12,12 @@ pub trait BindingName<F> {
 }
 
 impl BindingName<D1> for Binding<D1> {
+    fn into_name(self) -> String {
+        self.name().to_owned()
+    }
+}
+
+impl BindingName<R2> for Binding<R2> {
     fn into_name(self) -> String {
         self.name().to_owned()
     }

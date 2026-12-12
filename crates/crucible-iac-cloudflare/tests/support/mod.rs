@@ -63,6 +63,12 @@ pub struct Cloudflare {
     pub consumers: RefCell<BTreeMap<String, Consumer>>,
     /// database id → names recorded in its `d1_migrations`, in order
     pub migrations: RefCell<BTreeMap<String, Vec<String>>>,
+    /// R2 bucket name → its object keys. A new bucket holds three objects, as if a Worker had
+    /// written to it, so deleting it takes `force_destroy`.
+    pub buckets: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// Bucket deletes that find an object a late writer just put there (an archiving alarm
+    /// outliving its Worker), counting down.
+    pub late_writes: Cell<u32>,
     next_id: Cell<u32>,
     /// Requests received, in order: `"PUT /workers/scripts/x"`.
     pub requests: RefCell<Vec<String>>,
@@ -133,6 +139,10 @@ impl Cloudflare {
                             "{name}->queue {}",
                             base(b["queue_name"].as_str().unwrap_or_default())
                         ),
+                        "r2_bucket" => format!(
+                            "{name}->r2 {}",
+                            base(b["bucket_name"].as_str().unwrap_or_default())
+                        ),
                         "durable_object_namespace" => {
                             format!("{name}->do {}", b["class_name"].as_str().unwrap_or_default())
                         }
@@ -159,6 +169,9 @@ impl Cloudflare {
         }
         for queue in queues.values() {
             shape.push(format!("queue {} {}", base(&queue.name), queue.settings));
+        }
+        for (name, objects) in self.buckets.borrow().iter() {
+            shape.push(format!("r2 {} objects={}", base(name), objects.len()));
         }
         for consumer in self.consumers.borrow().values() {
             let queue = queues.get(&consumer.queue).map_or("?".into(), |q| base(&q.name));
@@ -374,6 +387,58 @@ impl Cloudflare {
                     None => not_found(11010, "consumer"),
                 }
             }
+            (Method::Get, ["r2", "buckets", name]) => match self.buckets.borrow().get(*name) {
+                Some(_) => Ok(json!({ "name": name, "location": "WNAM" })),
+                None => not_found(10006, "bucket"),
+            },
+            (Method::Post, ["r2", "buckets"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                let mut buckets = self.buckets.borrow_mut();
+                if buckets.contains_key(&name) {
+                    return Err((409, 10004, "the bucket already exists, and you own it".into()));
+                }
+                let objects = (1..=3).map(|i| format!("seed/{i}.jsonl")).collect();
+                buckets.insert(name.clone(), objects);
+                Ok(json!({ "name": name }))
+            }
+            (Method::Delete, ["r2", "buckets", name]) => {
+                let mut buckets = self.buckets.borrow_mut();
+                if let Some(objects) = buckets.get_mut(*name)
+                    && self.late_writes.get() > 0
+                {
+                    self.late_writes.set(self.late_writes.get() - 1);
+                    objects.insert(format!("late/{}.jsonl", self.late_writes.get()));
+                }
+                match buckets.get(*name) {
+                    None => not_found(10006, "bucket"),
+                    Some(objects) if !objects.is_empty() => {
+                        Err((409, 10008, "the bucket you tried to delete is not empty".into()))
+                    }
+                    Some(_) => {
+                        buckets.remove(*name);
+                        Ok(Json::Null)
+                    }
+                }
+            }
+            // Two objects a listing, like every list here, so emptying takes several rounds.
+            (Method::Get, ["r2", "buckets", name, "objects"]) => {
+                match self.buckets.borrow().get(*name) {
+                    Some(objects) => Ok(Json::Array(
+                        objects.iter().take(2).map(|key| json!({ "key": key })).collect(),
+                    )),
+                    None => not_found(10006, "bucket"),
+                }
+            }
+            (Method::Delete, ["r2", "buckets", name, "objects"]) => {
+                let mut buckets = self.buckets.borrow_mut();
+                let Some(objects) = buckets.get_mut(*name) else {
+                    return not_found(10006, "bucket");
+                };
+                for key in body.as_array().into_iter().flatten().filter_map(Json::as_str) {
+                    objects.remove(key);
+                }
+                Ok(Json::Null)
+            }
             _ => Err((404, 7000, format!("no route for {} {}", request.method, request.path))),
         }
     }
@@ -421,6 +486,14 @@ impl Cloudflare {
                         .any(|q| binding["queue_name"] == q.name.as_str()) =>
                 {
                     return bad(10181, "queue binding: queue not found");
+                }
+                "r2_bucket"
+                    if !self
+                        .buckets
+                        .borrow()
+                        .contains_key(binding["bucket_name"].as_str().unwrap_or_default()) =>
+                {
+                    return bad(10085, "R2 bucket binding: bucket not found");
                 }
                 "durable_object_namespace"
                     if !classes.contains(binding["class_name"].as_str().unwrap_or_default()) =>

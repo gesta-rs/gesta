@@ -118,7 +118,7 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
             Err(error) => {
                 let error =
                     format!("{} event {} of {}: {error}", item.projection, item.seq, item.source);
-                outcomes.push(ItemOutcome::Failed { error, retryable: true });
+                outcomes.push(ItemOutcome::failed(error, true));
                 break;
             }
         }

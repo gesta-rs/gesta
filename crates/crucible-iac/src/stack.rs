@@ -18,6 +18,8 @@ pub struct Declared {
     pub props: Json,
     /// The resources its props reference, sorted.
     pub upstream: Vec<String>,
+    /// See [`Stack::protect`].
+    pub protected: bool,
 }
 
 /// The desired infrastructure of one stage, built by your program and handed to
@@ -98,8 +100,22 @@ impl Stack {
             resource_type: R::TYPE,
             props,
             upstream,
+            protected: false,
         });
         handle
+    }
+
+    /// Protect a resource: no plan may delete it, or replace it (which deletes its current
+    /// copy), `destroy` included. The flag is kept in its state, so dropping its declaration
+    /// does not delete it either. To lift it, deploy without this call (with the resource still
+    /// declared), or run the CLI's `unprotect` command.
+    pub fn protect<R: Resource>(&mut self, handle: &Handle<R>) {
+        match self.resources.iter_mut().find(|r| r.fqn == handle.fqn) {
+            Some(resource) => resource.protected = true,
+            None => {
+                self.errors.push(format!("cannot protect {:?}: it is not declared", handle.fqn))
+            }
+        }
     }
 
     /// Publish a value after deploying, e.g. a URL. It may contain [`Handle::output`] references.

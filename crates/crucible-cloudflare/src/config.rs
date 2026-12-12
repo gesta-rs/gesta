@@ -13,6 +13,11 @@ use worker::Env;
 /// | `CRUCIBLE_BASE_BACKOFF_MS` / `CRUCIBLE_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
 /// | `CRUCIBLE_LANES` / `CRUCIBLE_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
 /// | `CRUCIBLE_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
+/// | `CRUCIBLE_STORAGE_BUDGET` | 9000000000 | bytes an object may store; at the budget it refuses commands and deliveries with 507 (retried later without counting attempts) until archiving makes room |
+/// | `CRUCIBLE_MAX_COMMIT_BYTES` | 500000000 | most storage one commit may add (its events and their outbox messages); a larger one is refused with 413. With the budget, it must stay under the platform's 10 GB |
+/// | `CRUCIBLE_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
+/// | `CRUCIBLE_SEGMENT_ROWS` / `CRUCIBLE_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
+/// | `CRUCIBLE_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
 /// | `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
 /// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +75,18 @@ impl Config {
                 .unwrap_or(defaults.limits.max_backoff),
             receipt_retention: parse(&read, "CRUCIBLE_RECEIPT_RETENTION_MS")
                 .unwrap_or(defaults.limits.receipt_retention),
+            storage_budget: parse(&read, "CRUCIBLE_STORAGE_BUDGET")
+                .unwrap_or(defaults.limits.storage_budget),
+            max_commit_bytes: parse(&read, "CRUCIBLE_MAX_COMMIT_BYTES")
+                .unwrap_or(defaults.limits.max_commit_bytes),
+            archive_keep: parse(&read, "CRUCIBLE_ARCHIVE_KEEP")
+                .unwrap_or(defaults.limits.archive_keep),
+            segment_rows: parse(&read, "CRUCIBLE_SEGMENT_ROWS")
+                .unwrap_or(defaults.limits.segment_rows),
+            segment_bytes: parse(&read, "CRUCIBLE_SEGMENT_BYTES")
+                .unwrap_or(defaults.limits.segment_bytes),
+            refold_pages: parse(&read, "CRUCIBLE_REFOLD_PAGES")
+                .unwrap_or(defaults.limits.refold_pages),
             ..defaults.limits
         };
         let millis = |name: &str, default: Duration| {

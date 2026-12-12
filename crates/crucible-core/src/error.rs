@@ -35,6 +35,13 @@ pub enum KitError {
     UndeclaredEnqueue { policy: String, queue: String },
     #[error("projection {projection}: {error}")]
     Projection { projection: String, error: String },
+    #[error("cannot upcast {aggregate} event {kind} from rev {from}: {error}")]
+    Upcast { aggregate: String, kind: String, from: u32, error: String },
+    #[error(
+        "{aggregate} event {kind} was stored at rev {stored}, which reads as rev {read}, but the code is at rev {current}{hint}",
+        hint = if read > current { " (stored by newer code)" } else { " (no upcaster)" }
+    )]
+    Revision { aggregate: String, kind: String, stored: u32, read: u32, current: u32 },
 }
 
 impl KitError {
@@ -78,4 +85,6 @@ pub enum DefinitionError {
     BindingKindConflict { name: String, first: BindingKind, second: BindingKind },
     #[error("projection {name}: {problem}")]
     Projection { name: String, problem: String },
+    #[error("aggregate {aggregate}'s events: {problem}")]
+    Upcasters { aggregate: String, problem: String },
 }

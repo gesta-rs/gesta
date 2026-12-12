@@ -27,10 +27,12 @@ mod address;
 pub mod bindings;
 mod domain;
 mod error;
+pub mod hlc;
 mod json;
 mod kit;
 mod model;
 mod projection;
+pub mod upcast;
 
 pub use address::{Address, ObjectKind, StreamId};
 pub use bindings::{Binding, BindingKind, RequiredBinding};
@@ -59,6 +61,7 @@ pub use projection::{
     MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,
     Statement, check_migration_name, migration_sql,
 };
+pub use upcast::Upcaster;
 
 /// Version of the wire format between hosts (outbox bodies, receipts, object names).
 pub const WIRE_REV: u32 = 1;

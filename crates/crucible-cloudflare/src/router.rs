@@ -12,6 +12,9 @@ use crate::{
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 /// Optional header tying a command to the work that caused it; defaults to the command id.
 pub const CORRELATION_ID: &str = "x-correlation-id";
+/// Optional request header: a consistency token from an earlier receipt. The command's events are
+/// stamped after that receipt's ([`crucible_core::hlc`]), so causal order holds across aggregates.
+pub const AFTER: &str = "crucible-after";
 
 /// A ready-made HTTP front for a model.
 ///
@@ -21,7 +24,7 @@ pub const CORRELATION_ID: &str = "x-correlation-id";
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out |
 ///
-/// With [`Router::admin`], also `GET /_crucible/manifest` and `GET /_crucible/{read|dead|pending}/{agg|view|policy}/{name}/{key}`
+/// With [`Router::admin`], also `GET /_crucible/manifest` and `GET /_crucible/{read|dead|pending|storage}/{agg|view|policy}/{name}/{key}`
 /// and `GET /_crucible/events/{aggregate}/{id}?after=&limit=`. They expose every object's state:
 /// enable them only for tests and operators.
 ///
@@ -67,10 +70,10 @@ impl<'a> Router<'a> {
         match self.route(req).await {
             Ok(response) => Ok(response),
             Err(Failure::Client(error)) => {
-                error_response(error.status(), &error.to_string(), error.retryable())
+                error_response(error.status(), &error.to_string(), error.retryable(), error.defer())
             }
-            Err(Failure::BadRequest(error)) => error_response(400, &error, false),
-            Err(Failure::NotFound(error)) => error_response(404, &error, false),
+            Err(Failure::BadRequest(error)) => error_response(400, &error, false, None),
+            Err(Failure::NotFound(error)) => error_response(404, &error, false, None),
         }
     }
 
@@ -127,10 +130,16 @@ impl<'a> Router<'a> {
         let command_id = header(IDEMPOTENCY_KEY)
             .ok_or_else(|| Failure::BadRequest(format!("missing {IDEMPOTENCY_KEY} header")))?;
         let correlation_id = header(CORRELATION_ID).unwrap_or_else(|| command_id.clone());
+        let hlc = match header(AFTER) {
+            None => 0,
+            Some(token) => Token::decode(&token)
+                .map_err(|e| Failure::BadRequest(format!("{AFTER}: {e}")))?
+                .hlc(),
+        };
         let request = CommandRequest {
             command: command.to_string(),
             payload,
-            meta: SendMeta { command_id, correlation_id, context: self.context.clone() },
+            meta: SendMeta { command_id, correlation_id, context: self.context.clone(), hlc },
         };
         let response = self.client.command(&Address::aggregate(aggregate, id), &request).await?;
         let status = match response {
@@ -168,6 +177,9 @@ impl<'a> Router<'a> {
                     "dead" => ok(&self.client.dead_letters(&target).await?),
                     "pending" => {
                         ok(&serde_json::json!({ "pending": self.client.pending(&target).await? }))
+                    }
+                    "storage" => {
+                        ok(&serde_json::json!({ "bytes": self.client.storage(&target).await? }))
                     }
                     other => Err(Failure::NotFound(format!("no admin route {other}"))),
                 }

@@ -8,12 +8,13 @@ use crucible_core::{BindingKind, Manifest, Migration, RequiredBinding};
 use crucible_iac::{Action, Secret, Stack, StepResult};
 use crucible_iac_cloudflare::{
     Api, Bundle, ConsumerSettings, D1Database, DomainWorker, Module, Queue, QueueConsumer,
-    WorkerScript,
+    R2Bucket, WorkerScript,
 };
 use support::*;
 
 fn worker(
     version: &str,
+    archive: &crucible_iac::Handle<R2Bucket>,
     db: &crucible_iac::Handle<D1Database>,
     jobs: &crucible_iac::Handle<Queue>,
 ) -> WorkerScript {
@@ -24,6 +25,7 @@ fn worker(
     .durable_object("COUNTER", "Counter")
     .d1("DB", db)
     .queue("JOBS", jobs)
+    .r2("ARCHIVE", archive)
     .var("GREETING", "hello")
     .workers_dev(true)
 }
@@ -38,34 +40,42 @@ const ALERTS: Migration =
     Migration { name: "0002_alerts.sql", sql: "CREATE TABLE alerts (id TEXT);" };
 
 fn v1(stack: &mut Stack) {
+    let archive = stack.add("archive", R2Bucket::default());
     let db = stack.add("db", D1Database::default().migrations(&[ACCOUNTS]));
     let jobs = stack.add("jobs", Queue::default());
-    let script =
-        worker("v1", &db, &jobs).secret("ACCESS", Secret::new("ACCESS", "first-key-0123456789"));
+    let script = worker("v1", &archive, &db, &jobs)
+        .secret("ACCESS", Secret::new("ACCESS", "first-key-0123456789"));
     let script = stack.add("worker", script);
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(10)));
     stack.output("url", script.output::<String>("url"));
 }
 
 /// The database moves (a create-first replace the Worker follows, migrated afresh), the Worker
-/// gets new code and a second Durable Object class and loses its secret, and the consumer takes
-/// smaller batches.
+/// gets new code and a second Durable Object class and loses its secret, the consumer takes
+/// smaller batches, and the bucket may be deleted with its objects (an update that sends nothing
+/// but a check).
 fn v2(stack: &mut Stack) {
+    let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
     let db = stack.add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS]));
     let jobs = stack.add("jobs", Queue::default());
-    let script =
-        stack.add("worker", worker("v2, longer", &db, &jobs).durable_object("SECOND", "Second"));
+    let script = stack.add(
+        "worker",
+        worker("v2, longer", &archive, &db, &jobs).durable_object("SECOND", "Second"),
+    );
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
 
 /// The queue takes a fixed name: a replace that the Worker's binding and the consumer follow. The
 /// database gets a second migration (an update in place).
 fn v3(stack: &mut Stack) {
+    let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
     let db = stack
         .add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS, ALERTS]));
     let jobs = stack.add("jobs", Queue::named("jobs"));
-    let script =
-        stack.add("worker", worker("v2, longer", &db, &jobs).durable_object("SECOND", "Second"));
+    let script = stack.add(
+        "worker",
+        worker("v2, longer", &archive, &db, &jobs).durable_object("SECOND", "Second"),
+    );
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
 
@@ -111,16 +121,17 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
     let (plan, report) = run(&world.engine(), Some(&v1)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
     assert!(steps(&plan).iter().all(|(_, a)| *a == Action::Create));
-    assert_eq!(report.outputs["url"], "https://app-test-worker-i0000003.acme.workers.dev");
+    assert_eq!(report.outputs["url"], "https://app-test-worker-i0000004.acme.workers.dev");
     assert_eq!(
         world.cloud.shape(),
         [
             "consumer app-test-jobs <- app-test-worker {\"batch_size\":10}",
             "d1 app-test-db hint=None migrations=[\"0001_accounts.sql\"]",
             "queue app-test-jobs {}",
+            "r2 app-test-archive objects=3",
             "script app-test-worker main=23b classes={\"Counter\"} bindings=[\"COUNTER->do Counter\", \
-             \"DB->d1 app-test-db\", \"JOBS->queue app-test-jobs\", \"GREETING=hello\", \"ACCESS:secret_text\"] \
-             secrets={\"ACCESS\"} workers_dev=true",
+             \"DB->d1 app-test-db\", \"JOBS->queue app-test-jobs\", \"ARCHIVE->r2 app-test-archive\", \
+             \"GREETING=hello\", \"ACCESS:secret_text\"] secrets={\"ACCESS\"} workers_dev=true",
         ]
     );
 
@@ -134,6 +145,7 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
     assert_eq!(
         steps(&plan),
         [
+            ("archive", Action::Update),
             ("db", Action::Replace { delete_first: false }),
             ("jobs", Action::Noop),
             ("worker", Action::Update),
@@ -162,6 +174,7 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
     assert_eq!(
         steps(&plan),
         [
+            ("archive", Action::Noop),
             // A new migration: applied in place.
             ("db", Action::Update),
             ("jobs", Action::Replace { delete_first: false }),
@@ -306,9 +319,10 @@ fn dropping_a_durable_object_class_is_refused_before_anything_is_sent() {
     run(&world.engine(), Some(&v1)).unwrap();
     let before = world.cloud.shape();
     let without = |stack: &mut Stack| {
+        let archive = stack.add("archive", R2Bucket::default());
         let db = stack.add("db", D1Database::default());
         let jobs = stack.add("jobs", Queue::default());
-        let mut script = worker("v1", &db, &jobs);
+        let mut script = worker("v1", &archive, &db, &jobs);
         script.durable_object_classes.clear();
         script.bindings.retain(|b| b.name() != "COUNTER");
         let script = stack
@@ -469,4 +483,60 @@ fn an_applied_migration_cannot_change() {
     let bad = Migration { name: "../escape.sql", ..ACCOUNTS };
     let (_, report) = run(&world.engine(), Some(&with(bad))).unwrap();
     assert!(format!("{report:?}").contains("must be a file name"), "{report:?}");
+}
+
+#[test]
+fn a_bucket_with_objects_is_deleted_only_with_force_destroy() {
+    let world = World::default();
+    let keep = |stack: &mut Stack| {
+        stack.add("archive", R2Bucket::default());
+    };
+    assert!(run(&world.engine(), Some(&keep)).unwrap().1.succeeded());
+    // R2 keeps a bucket that holds objects, and so does destroy, saying how to go on.
+    let (_, report) = run(&world.engine(), None).unwrap();
+    let step = report.steps.iter().find(|s| s.fqn == "archive").unwrap();
+    assert!(
+        matches!(&step.result, StepResult::Failed(e) if e.contains("is not empty") && e.contains("force_destroy")),
+        "{step:?}"
+    );
+    assert_eq!(world.cloud.shape(), ["r2 app-test-archive objects=3"]);
+
+    // Deployed with `force_destroy` (no request but a check), destroy empties it, then deletes it.
+    let forced = |stack: &mut Stack| {
+        stack.add("archive", R2Bucket::default().force_destroy(true));
+    };
+    let before = world.cloud.request_count();
+    assert!(run(&world.engine(), Some(&forced)).unwrap().1.succeeded());
+    let sent: Vec<String> = world.cloud.requests.borrow()[before..].to_vec();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("GET /r2/buckets/"), "{sent:?}");
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(world.cloud.shape().is_empty(), "{:?}", world.cloud.shape());
+}
+
+#[test]
+fn a_forced_delete_empties_again_when_a_late_writer_lands_an_object() {
+    let forced = |stack: &mut Stack| {
+        stack.add("archive", R2Bucket::default().force_destroy(true));
+    };
+    // Twice: emptied again each time, after a pause.
+    let world = World::default();
+    assert!(run(&world.engine(), Some(&forced)).unwrap().1.succeeded());
+    world.cloud.late_writes.set(2);
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(world.cloud.shape().is_empty(), "{:?}", world.cloud.shape());
+    assert_eq!(*world.cloud.slept.borrow(), [std::time::Duration::from_secs(2); 2]);
+
+    // A writer that never stops: the delete gives up, and says why.
+    let world = World::default();
+    assert!(run(&world.engine(), Some(&forced)).unwrap().1.succeeded());
+    world.cloud.late_writes.set(100);
+    let (_, report) = run(&world.engine(), None).unwrap();
+    let step = report.steps.iter().find(|s| s.fqn == "archive").unwrap();
+    assert!(
+        matches!(&step.result, StepResult::Failed(e) if e.contains("is not empty")),
+        "{step:?}"
+    );
 }

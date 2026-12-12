@@ -79,6 +79,13 @@ pub enum SqlArg {
 /// Integers JavaScript numbers hold exactly.
 pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
+/// D1's limits on one statement: its SQL text, its bound parameters, and any one string
+/// (a value, so a row, over 2 MB cannot be stored). Checked at commit, so a projection that would
+/// exceed them fails its command instead of jamming its lane.
+pub const D1_MAX_SQL_BYTES: usize = 100_000;
+pub const D1_MAX_PARAMS: usize = 100;
+pub const D1_MAX_VALUE_BYTES: usize = 2_000_000;
+
 impl From<&str> for SqlArg {
     fn from(value: &str) -> Self {
         Self::Text(value.to_string())
@@ -169,11 +176,29 @@ impl Sql {
             matches!(param, SqlArg::Integer(n) if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n))
                 || matches!(param, SqlArg::Real(x) if !x.is_finite())
         });
-        if out_of_range && self.error.is_none() {
-            self.error = Some(format!(
-                "a parameter of `{}` is out of range (integers within ±(2^53 - 1), finite reals)",
-                statement.sql
-            ));
+        let problem = if out_of_range {
+            Some("a parameter is out of range (integers within ±(2^53 - 1), finite reals)".into())
+        } else if statement.sql.len() > D1_MAX_SQL_BYTES {
+            Some(format!("its SQL is {} bytes (D1 allows {D1_MAX_SQL_BYTES})", statement.sql.len()))
+        } else if statement.params.len() > D1_MAX_PARAMS {
+            Some(format!(
+                "it has {} parameters (D1 allows {D1_MAX_PARAMS})",
+                statement.params.len()
+            ))
+        } else {
+            statement.params.iter().find_map(|param| {
+                let bytes = match param {
+                    SqlArg::Text(text) => text.len(),
+                    _ => 0,
+                };
+                (bytes > D1_MAX_VALUE_BYTES).then(|| {
+                    format!("a parameter is {bytes} bytes (D1 allows {D1_MAX_VALUE_BYTES})")
+                })
+            })
+        };
+        if let (Some(problem), None) = (problem, &self.error) {
+            let sql: String = statement.sql.chars().take(80).collect();
+            self.error = Some(format!("statement `{sql}`: {problem}"));
         }
         self.statements.push(statement);
     }
@@ -258,5 +283,21 @@ mod tests {
             "{:?}",
             sql.error
         );
+    }
+
+    #[test]
+    fn statements_must_fit_d1() {
+        let error = |sql: &str, params: Vec<SqlArg>| {
+            let mut out = Sql::default();
+            out.exec(sql, params);
+            out.error.unwrap_or_default()
+        };
+        assert_eq!(error("SELECT ?1", vec!["x".repeat(D1_MAX_VALUE_BYTES).into()]), "");
+        let big = error("SELECT ?1", vec!["x".repeat(D1_MAX_VALUE_BYTES + 1).into()]);
+        assert!(big.contains("2000001 bytes"), "{big}");
+        let long = error(&format!("SELECT '{}'", "x".repeat(D1_MAX_SQL_BYTES)), Vec::new());
+        assert!(long.contains("D1 allows 100000"), "{long}");
+        let many = error("SELECT 1", (0..=D1_MAX_PARAMS as i64).map(SqlArg::from).collect());
+        assert!(many.contains("101 parameters"), "{many}");
     }
 }

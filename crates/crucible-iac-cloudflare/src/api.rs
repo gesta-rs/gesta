@@ -80,6 +80,11 @@ impl Request {
         Self::new(Method::Delete, path, Body::Empty)
     }
 
+    /// A DELETE with a JSON body (deleting R2 objects by key).
+    pub fn delete_json(path: impl Into<String>, json: Json) -> Self {
+        Self::new(Method::Delete, path, Body::Json(json))
+    }
+
     pub fn post(path: impl Into<String>, json: Json) -> Self {
         Self::new(Method::Post, path, Body::Json(json))
     }

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crucible_core::bindings::D1;
+use crucible_core::bindings::{D1, R2};
 use crucible_iac::{Cx, Diff, Handle, Input, Prior, Provider, ProviderError, Resource, Secret};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -13,6 +13,7 @@ use crate::api::{Api, ApiError, Method, Part, Request, set};
 use crate::d1::D1Database;
 use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
+use crate::r2::R2Bucket;
 
 /// The longest script name: it is also the first label of its workers.dev host name.
 pub const MAX_SCRIPT_NAME: usize = 63;
@@ -118,6 +119,10 @@ pub enum Binding {
         name: String,
         queue_name: Input<String>,
     },
+    R2 {
+        name: String,
+        bucket_name: Input<String>,
+    },
     PlainText {
         name: String,
         text: String,
@@ -134,6 +139,7 @@ impl Binding {
             Self::DurableObjectNamespace { name, .. }
             | Self::D1 { name, .. }
             | Self::Queue { name, .. }
+            | Self::R2 { name, .. }
             | Self::PlainText { name, .. }
             | Self::SecretText { name, .. } => name,
         }
@@ -150,6 +156,9 @@ impl Binding {
             }
             Self::Queue { name, queue_name } => {
                 json!({ "type": "queue", "name": name, "queue_name": queue_name.get()? })
+            }
+            Self::R2 { name, bucket_name } => {
+                json!({ "type": "r2_bucket", "name": name, "bucket_name": bucket_name.get()? })
             }
             Self::PlainText { name, text } => {
                 json!({ "type": "plain_text", "name": name, "text": text })
@@ -278,6 +287,13 @@ impl WorkerScript {
     }
 
     #[must_use]
+    pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
+        self.bindings
+            .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
+        self
+    }
+
+    #[must_use]
     pub fn var(mut self, binding: impl Into<String>, text: impl Into<String>) -> Self {
         self.bindings.push(Binding::PlainText { name: binding.into(), text: text.into() });
         self
@@ -343,7 +359,8 @@ pub struct WorkerScripts {
 }
 
 impl WorkerScripts {
-    /// Upload, retrying while a just-created D1 database or queue it binds is not visible yet.
+    /// Upload, retrying while a just-created D1 database, queue or R2 bucket it binds is not
+    /// visible yet.
     async fn upload(&self, request: &Request, binds_resources: bool) -> Result<Json, ApiError> {
         let mut attempt = 0;
         loop {
@@ -460,8 +477,10 @@ impl Provider<WorkerScript> for WorkerScripts {
                 bytes: module.bytes().map_err(ProviderError::new)?,
             });
         }
-        let binds_resources =
-            news.bindings.iter().any(|b| matches!(b, Binding::D1 { .. } | Binding::Queue { .. }));
+        let binds_resources = news
+            .bindings
+            .iter()
+            .any(|b| matches!(b, Binding::D1 { .. } | Binding::Queue { .. } | Binding::R2 { .. }));
         let uploaded = self
             .upload(&Request::multipart(Method::Put, base.clone(), parts), binds_resources)
             .await?;
@@ -546,15 +565,20 @@ mod tests {
 
     #[test]
     fn bindings_serialize_as_cloudflare_spells_them() {
-        let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
-            .durable_object("DOMAIN", "BankDomain")
-            .var("MODE", "test");
+        let mut script =
+            WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+                .durable_object("DOMAIN", "BankDomain")
+                .var("MODE", "test");
+        script
+            .bindings
+            .push(Binding::R2 { name: "ARCHIVE".into(), bucket_name: "bank-archive".into() });
         let api: Vec<Json> = script.bindings.iter().map(|b| b.to_api().unwrap()).collect();
         assert_eq!(
             api,
             [
                 json!({ "type": "durable_object_namespace", "name": "DOMAIN", "class_name": "BankDomain" }),
                 json!({ "type": "plain_text", "name": "MODE", "text": "test" }),
+                json!({ "type": "r2_bucket", "name": "ARCHIVE", "bucket_name": "bank-archive" }),
             ]
         );
         assert_eq!(script.durable_object_classes, ["BankDomain"]);

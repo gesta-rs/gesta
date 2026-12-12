@@ -1,13 +1,19 @@
 //! A small bank: accounts you open, deposit into and withdraw from; a per-account summary view;
 //! a policy that pays a welcome bonus when an account opens; one that raises an alert on a queue
 //! when a large amount is withdrawn; and a projection listing every account in a D1 database.
+//! Old history is archived to an R2 bucket.
 
 use crucible_core::{
     Command, DefinitionError, Effects, Envelope, Event, Migration, Model, Policy, PolicyOf,
     Projection, ProjectionOf, Queued, Sql, Statement, View, ViewOf, aggregate,
-    bindings::{Binding, D1, Queue},
+    bindings::{Binding, D1, Queue, R2},
 };
 use serde::{Deserialize, Serialize};
+
+/// The state revision of [`Account`] and [`AccountSummary`]. The `rev2` feature bumps both, so a
+/// deployment built with it refolds every account and summary from its history: a test of
+/// refolding archived history on a real deployment, not a change of the bank's logic.
+pub const REVISION: u32 = if cfg!(feature = "rev2") { 2 } else { 1 };
 
 /// Paid by [`WelcomeBonus`] into every newly opened account.
 pub const WELCOME_BONUS: u64 = 10;
@@ -69,7 +75,7 @@ fn require_open(state: &AccountState) -> Result<(), Rejection> {
     if state.owner.is_some() { Ok(()) } else { Err(Rejection::NotOpen) }
 }
 
-#[aggregate(state = AccountState, event = AccountEvent)]
+#[aggregate(state = AccountState, event = AccountEvent, state_rev = REVISION)]
 impl Account {
     fn evolve(state: &mut AccountState, event: &AccountEvent) {
         match event {
@@ -136,6 +142,7 @@ pub struct Summary {
 
 impl View for AccountSummary {
     const NAME: &'static str = "AccountSummary";
+    const REV: u32 = REVISION;
     type State = Summary;
 
     fn initial(_: &str) -> Summary {
@@ -271,9 +278,14 @@ impl ProjectionOf<Account> for Accounts {
 // Model
 // ---------------------------------------------------------------------------------------------
 
+/// Where accounts' old events and views' old inboxes go once there are enough of them: the
+/// bank's whole history stays readable while each object keeps only a recent tail.
+pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+
 /// The bank's model definition, with every definition error. Hosts load this.
 pub fn definition() -> Result<Model, Vec<DefinitionError>> {
     Model::builder("Bank")
+        .archive(ARCHIVE)
         .aggregate::<Account>(Account::handles_all)
         .view::<AccountSummary>(|v| v.of::<Account>())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())

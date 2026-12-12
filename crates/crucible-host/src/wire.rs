@@ -44,6 +44,10 @@ pub struct Receipt {
     /// command's effect on it. Empty when the command's events reached no view.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// The object's causal stamp after the command ([`crucible_core::hlc`]): its last event's,
+    /// or for a command that recorded nothing, the latest before it. The token carries it too.
+    #[serde(default)]
+    pub hlc: u64,
 }
 
 impl Receipt {
@@ -94,8 +98,31 @@ pub struct DeliverResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ItemOutcome {
-    Delivered { note: Note },
-    Failed { error: String, retryable: bool },
+    Delivered {
+        note: Note,
+    },
+    Failed {
+        error: String,
+        retryable: bool,
+        /// "Not yet" ([`HostError::defer`]): retry after this many ms, without counting an
+        /// attempt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        defer: Option<Millis>,
+    },
+}
+
+impl ItemOutcome {
+    pub fn failed(error: impl Into<String>, retryable: bool) -> Self {
+        ItemOutcome::Failed { error: error.into(), retryable, defer: None }
+    }
+
+    pub fn from_error(error: &HostError) -> Self {
+        ItemOutcome::Failed {
+            error: error.to_string(),
+            retryable: error.retryable(),
+            defer: error.defer(),
+        }
+    }
 }
 
 /// What a delivered message did.
@@ -125,8 +152,7 @@ impl DeliverResponse {
             match each(&item.message) {
                 Ok(note) => outcomes.push(ItemOutcome::Delivered { note }),
                 Err(error) => {
-                    let retryable = error.retryable();
-                    outcomes.push(ItemOutcome::Failed { error: error.to_string(), retryable });
+                    outcomes.push(ItemOutcome::from_error(&error));
                     break;
                 }
             }
@@ -168,6 +194,9 @@ pub struct LaneFailure {
     pub id: i64,
     pub error: String,
     pub retryable: bool,
+    /// Retry after this many ms without counting an attempt ([`ItemOutcome::Failed::defer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer: Option<Millis>,
 }
 
 impl LaneReport {
@@ -177,11 +206,12 @@ impl LaneReport {
         for (item, outcome) in lane.items.iter().zip(outcomes) {
             match outcome {
                 ItemOutcome::Delivered { .. } => report.delivered.push(item.id),
-                ItemOutcome::Failed { error, retryable } => {
+                ItemOutcome::Failed { error, retryable, defer } => {
                     report.failure = Some(LaneFailure {
                         id: item.id,
                         error: error.clone(),
                         retryable: *retryable,
+                        defer: *defer,
                     });
                     break;
                 }
@@ -199,8 +229,18 @@ impl LaneReport {
                 id: item.id,
                 error: error.into(),
                 retryable,
+                defer: None,
             }),
         }
+    }
+
+    /// The whole lane was refused for now (the receiver answered "not yet" for all of it).
+    pub fn deferred(lane: &Lane, error: impl Into<String>, defer: Millis) -> Self {
+        let mut report = Self::failed(lane, error, true);
+        if let Some(failure) = &mut report.failure {
+            failure.defer = Some(defer);
+        }
+        report
     }
 }
 
@@ -217,6 +257,8 @@ pub struct DeadLetter {
 pub struct DrainSummary {
     pub delivered: usize,
     pub retrying: usize,
+    /// Failures that were "not yet" ([`LaneFailure::defer`]): retried later, no attempt counted.
+    pub deferred: usize,
     pub dead: Vec<DeadLetter>,
     /// Rows still queued after this drain.
     pub remaining: u64,

@@ -2,13 +2,17 @@
 
 use std::path::PathBuf;
 
-use crucible_core::{BindingKind, Manifest, bindings::D1};
+use crucible_core::{
+    BindingKind, Manifest,
+    bindings::{D1, R2},
+};
 use crucible_iac::{Handle, Secret, Stack};
 
 use crate::bundle::{BuildOptions, Bundle};
 use crate::d1::D1Database;
 use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
+use crate::r2::R2Bucket;
 use crate::worker::{Binding, Module, WorkerScript};
 
 /// The compatibility date crucible's runtime is tested with.
@@ -102,6 +106,15 @@ impl DomainWorker {
         self
     }
 
+    /// Bind an R2 bucket: the model's history archive
+    /// ([`crucible_core::ModelBuilder::archive`]), say.
+    #[must_use]
+    pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
+        self.bindings
+            .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
+        self
+    }
+
     #[must_use]
     pub fn workers_dev(mut self, enabled: bool) -> Self {
         self.workers_dev = enabled;
@@ -145,6 +158,7 @@ impl DomainWorker {
             let kind = bound.and_then(|b| match b {
                 Binding::D1 { .. } => Some(BindingKind::D1),
                 Binding::Queue { .. } => Some(BindingKind::Queue),
+                Binding::R2 { .. } => Some(BindingKind::R2),
                 _ => None,
             });
             if kind != Some(required.kind) {
@@ -152,6 +166,7 @@ impl DomainWorker {
                 let how = match required.kind {
                     BindingKind::D1 => ".d1(..)",
                     BindingKind::Queue => ".queue(..)",
+                    BindingKind::R2 => ".r2(..)",
                 };
                 stack.error(match bound {
                     None => format!(

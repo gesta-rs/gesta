@@ -52,10 +52,10 @@ pub(crate) async fn send_lane(
     for range in batches(&sizes) {
         let Some(batch) = messages.get(range.clone()) else { break };
         if range.len() == 1 && sizes.get(range.start).is_some_and(|size| *size > MESSAGE_BYTES) {
-            outcomes.push(ItemOutcome::Failed {
-                error: format!("message too large for a queue (over {MESSAGE_BYTES} bytes)"),
-                retryable: false,
-            });
+            outcomes.push(ItemOutcome::failed(
+                format!("message too large for a queue (over {MESSAGE_BYTES} bytes)"),
+                false,
+            ));
             break;
         }
         let send = binding.send_batch(batch.to_vec());
@@ -64,17 +64,14 @@ pub(crate) async fn send_lane(
                 outcomes.extend(batch.iter().map(|_| ItemOutcome::Delivered { note: Note::Sent }));
             }
             Either::Left((Err(error), _)) => {
-                outcomes.push(ItemOutcome::Failed {
-                    error: format!("{queue}: {error}"),
-                    retryable: true,
-                });
+                outcomes.push(ItemOutcome::failed(format!("{queue}: {error}"), true));
                 break;
             }
             Either::Right(((), _)) => {
-                outcomes.push(ItemOutcome::Failed {
-                    error: format!("{queue}: no answer in {} ms", timeout.as_millis()),
-                    retryable: true,
-                });
+                outcomes.push(ItemOutcome::failed(
+                    format!("{queue}: no answer in {} ms", timeout.as_millis()),
+                    true,
+                ));
                 break;
             }
         }

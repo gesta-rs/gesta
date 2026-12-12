@@ -260,3 +260,57 @@ fn a_read_after_the_receipts_token_sees_the_write() {
     let summary: Summary = serde_json::from_value(body["state"].clone()).unwrap();
     assert!(summary.balance >= 7, "{summary:?}");
 }
+
+/// Deposits a long history makes (`BANK_HISTORY_DEPOSITS`, default 60).
+fn history_deposits() -> u64 {
+    std::env::var("BANK_HISTORY_DEPOSITS").ok().and_then(|n| n.parse().ok()).unwrap_or(60)
+}
+
+#[test]
+#[ignore = "needs a running bank (BANK_URL)"]
+fn a_long_history_reads_back_whole_and_in_order() {
+    // With small archive knobs (`BANK_ARCHIVE_KEEP`, `BANK_SEGMENT_ROWS` at deploy), most of this
+    // history is read back from the archive. `BANK_HISTORY_ACCOUNT` names an account to reuse:
+    // run again after deploying with `BANK_FEATURES=rev2`, the same test checks the refold.
+    let bank = bank();
+    let deposits = history_deposits();
+    let id = std::env::var("BANK_HISTORY_ACCOUNT").unwrap_or_else(|_| fresh("history"));
+    let account = format!("/_crucible/read/agg/Account/{id}");
+    if bank.get(&account).1["version"] == json!(0) {
+        bank.open(&id, "historian");
+        for n in 0..deposits {
+            let key = format!("{id}-deposit-{n}");
+            let (status, body) = bank.command(&id, "Deposit", &key, json!({ "amount": 1 }));
+            assert_eq!(status, 200, "deposit {n}: {body}");
+        }
+    }
+    // A bumped revision answers 503 until its background refold is done.
+    let deadline = Instant::now() + patience() * 6;
+    let state = loop {
+        let (status, body) = bank.get(&account);
+        match status {
+            200 => break body,
+            503 => {
+                assert!(Instant::now() < deadline, "{account}: {body}");
+                thread::sleep(Duration::from_millis(500));
+            }
+            _ => panic!("{account}: {status} {body}"),
+        }
+    };
+    assert_eq!(state["state"]["balance"], json!(WELCOME_BONUS + deposits), "{state}");
+    // Page through the history, archived segments first: every event, once, in order.
+    let mut seqs = Vec::new();
+    loop {
+        let after = seqs.last().copied().unwrap_or(0);
+        let (status, page) = bank.get(&format!("/_crucible/events/Account/{id}?after={after}"));
+        assert_eq!(status, 200, "events after {after}: {page}");
+        let page = page.as_array().unwrap().clone();
+        if page.is_empty() {
+            break;
+        }
+        seqs.extend(page.iter().map(|e| e["seq"].as_u64().unwrap()));
+    }
+    let expected: Vec<u64> = (1..=deposits + 2).collect();
+    assert_eq!(seqs, expected, "account {id}");
+    println!("account {id}: {} events read back", seqs.len());
+}

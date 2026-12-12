@@ -30,6 +30,7 @@ mod dev;
 mod domain;
 mod names;
 mod queue;
+mod r2;
 mod worker;
 
 pub use api::{
@@ -44,6 +45,7 @@ pub use queue::{
     ConsumerSettings, MAX_QUEUE_NAME, Queue, QueueAttrs, QueueConsumer, QueueConsumerAttrs,
     QueueConsumers, QueueSettings, Queues,
 };
+pub use r2::{MAX_BUCKET_NAME, R2Bucket, R2BucketAttrs, R2Buckets};
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type, durable_object_exports,
@@ -58,4 +60,5 @@ pub fn providers(api: &Api) -> Providers {
         .with::<D1Database>(D1Databases { api: api.clone() })
         .with::<Queue>(Queues { api: api.clone() })
         .with::<QueueConsumer>(QueueConsumers { api: api.clone() })
+        .with::<R2Bucket>(R2Buckets { api: api.clone() })
 }

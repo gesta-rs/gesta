@@ -79,6 +79,9 @@ pub struct ResourceState {
     /// While [`Status::Replacing`]: delete the old copies before creating the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delete_first: bool,
+    /// No plan may delete or replace it ([`Stack::protect`](crate::Stack::protect)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
 }
 
 impl ResourceState {

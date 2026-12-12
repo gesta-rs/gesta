@@ -89,10 +89,18 @@ pub trait SqlConn {
     fn exec(&self, sql: &str, params: &[SqlValue]) -> Result<(), SqlError> {
         self.query(sql, params).map(|_| ())
     }
+
+    /// Bytes of storage in use: the pages that hold data, not free ones, so deleting rows
+    /// shrinks it as pages empty (Durable Objects' `sql.databaseSize`).
+    fn database_size(&self) -> Result<u64, SqlError>;
 }
 
 impl<T: SqlConn + ?Sized> SqlConn for &T {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, SqlError> {
         (**self).query(sql, params)
+    }
+
+    fn database_size(&self) -> Result<u64, SqlError> {
+        (**self).database_size()
     }
 }

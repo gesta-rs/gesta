@@ -11,11 +11,16 @@ use crucible_core::{
     Statement, StoredEvent, StreamId, Target,
 };
 use crucible_host::{
-    Applied, CommandRequest, CommandResponse, DeadLetter, HostError, ItemOutcome, Lane, LaneReport,
-    Limits, Note, Object, ReadAfter, Receipt, Snapshot, Token, projections,
+    Applied, Archive, CommandRequest, CommandResponse, DeadLetter, HistoryEntry, HistoryPage,
+    HostError, ItemOutcome, Lane, LaneReport, Limits, Note, Object, ReadAfter, Receipt, RefoldStep,
+    SegmentRef, Snapshot, Token, projections,
 };
 
-use crate::{EPOCH, SqliteConn, d1::FakeD1};
+use crate::{
+    EPOCH, SqliteConn,
+    archive::{ArchiveFaults, MemoryArchive},
+    d1::FakeD1,
+};
 
 /// Upper bound on alarms per `settle`, to turn a policy loop into an error instead of a hang.
 const MAX_ALARMS: usize = 100_000;
@@ -28,6 +33,15 @@ pub struct Faults {
     /// Probability that the receiver commits but the sender never hears back (so it redelivers).
     pub lose_ack: f64,
     pub seed: u64,
+}
+
+/// Where an injected crash strikes a background step ([`Memory::crash_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crash {
+    /// The step never happens.
+    Before,
+    /// The step takes effect, and the isolate dies before anything learns of it (a lost answer).
+    After,
 }
 
 /// Who caused a journal entry.
@@ -88,6 +102,8 @@ struct Slot {
     db: SqliteConn,
     object: Object,
     alarm: Option<Millis>,
+    /// The object's clock when this slot was last handed out ([`Inner::slot`]).
+    now: Millis,
 }
 
 fn panic_message(panic: &(dyn Any + Send)) -> String {
@@ -102,7 +118,21 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
 
 impl Slot {
     /// One transaction: commit on `Ok`, roll back on `Err` or panic (as Durable Objects do).
+    /// An operation refused because a refold must run in the background schedules it, in a
+    /// transaction of its own (as the Cloudflare host does), so the job outlives the rollback.
     fn tx<T>(
+        &mut self,
+        f: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
+    ) -> Result<T, HostError> {
+        let result = self.run(f);
+        if let Err(HostError::Refolding { .. }) = &result {
+            let now = self.now;
+            let _ = self.run(|db, object| object.schedule_refold(db, now));
+        }
+        result
+    }
+
+    fn run<T>(
         &mut self,
         f: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
     ) -> Result<T, HostError> {
@@ -128,6 +158,18 @@ impl Slot {
         }
     }
 
+    /// One refold step, folding `fetched` if the last step asked for it.
+    fn run_refold_step(
+        &mut self,
+        fetched: Option<&(SegmentRef, Option<Vec<u8>>)>,
+        now: Millis,
+    ) -> Result<RefoldStep, HostError> {
+        self.tx(|db, object| {
+            let page = fetched.map(|(segment, bytes)| (segment, bytes.as_deref()));
+            object.refold(db, page, now)
+        })
+    }
+
     fn committed_events(&mut self, receipt: &Receipt) -> Result<Vec<StoredEvent>, HostError> {
         if receipt.duplicate || receipt.events == 0 {
             return Ok(Vec::new());
@@ -150,17 +192,36 @@ struct Inner {
     queues: BTreeMap<String, Vec<Queued>>,
     /// Stand-ins for D1 databases, by binding name, created on first use.
     databases: BTreeMap<String, FakeD1>,
+    /// How far each object's clock is from `now` (ms; negative is behind), by object name.
+    skew: BTreeMap<String, i64>,
+    /// The stand-in for the model's archive bucket (one per model, as on Cloudflare).
+    archive: MemoryArchive,
+    /// Background steps run so far ([`Inner::step`]).
+    steps: usize,
+    /// The step an injected crash strikes, and where.
+    crash: Option<(usize, Crash)>,
 }
 
 impl Inner {
+    /// The wall clock of object `name`: `now`, skewed as [`Memory::set_skew`] says. Objects
+    /// commit and apply by their own clock; scheduling (backoff, alarms) uses `now`.
+    fn clock(&self, name: &str) -> Millis {
+        let skew = self.skew.get(name).copied().unwrap_or(0);
+        self.now.saturating_add_signed(skew)
+    }
+
     fn slot(&mut self, name: &str) -> Result<&mut Slot, HostError> {
-        Ok(match self.objects.entry(name.to_string()) {
+        let now = self.clock(name);
+        let slot = match self.objects.entry(name.to_string()) {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),
             btree_map::Entry::Vacant(entry) => {
                 let object = Object::from_name(self.model.clone(), name)?.with_limits(self.limits);
-                entry.insert(Slot { db: SqliteConn::open_in_memory()?, object, alarm: None })
+                let db = SqliteConn::open_in_memory()?;
+                entry.insert(Slot { db, object, alarm: None, now })
             }
-        })
+        };
+        slot.now = now;
+        Ok(slot)
     }
 
     /// SplitMix64: deterministic, seedable, no dependencies.
@@ -209,7 +270,7 @@ impl Inner {
     /// The object whose alarm runs next. Virtual time jumps straight to a delivery that is
     /// backing off, but not to housekeeping (receipt pruning, due weeks later): that runs only
     /// once the clock has been moved past it ([`Memory::advance`]).
-    fn next_due(&mut self) -> Option<String> {
+    fn next_due(&mut self, until: Option<Millis>) -> Option<String> {
         let mut alarms: Vec<(Millis, String)> = self
             .objects
             .iter()
@@ -220,16 +281,92 @@ impl Inner {
             if at <= self.now {
                 return Some(name);
             }
-            let pending = self
+            let busy = self
                 .slot(&name)
-                .and_then(|slot| slot.tx(|db, object| object.pending(db).map(Applied::new)))
-                .unwrap_or(0);
-            if pending > 0 {
+                .and_then(|slot| slot.tx(|db, object| object.busy(db).map(Applied::new)))
+                .unwrap_or(false);
+            if busy && until.is_none_or(|until| at <= until) {
                 self.now = at;
                 return Some(name);
             }
         }
         None
+    }
+
+    /// One background step of object `name` (an archive or refold transaction, an archive
+    /// write or read), counted for [`Memory::crash_at`]. `None` if an injected crash struck: the
+    /// object restarts, its memory lost and its storage kept, and its alarm runs again, as a
+    /// platform retries an alarm whose isolate died.
+    fn step<T>(
+        &mut self,
+        name: &str,
+        run: impl FnOnce(&mut Self) -> Result<T, HostError>,
+    ) -> Result<Option<T>, HostError> {
+        let index = self.steps;
+        self.steps += 1;
+        let Some((_, crash)) = self.crash.filter(|(at, _)| *at == index) else {
+            return run(self).map(Some);
+        };
+        self.crash = None;
+        if crash == Crash::After {
+            // Whatever it did stays done; whatever it answered is lost.
+            let _ = run(self);
+        }
+        let object = Object::from_name(self.model.clone(), name)?.with_limits(self.limits);
+        let now = self.now;
+        let slot = self.slot(name)?;
+        slot.object = object;
+        slot.alarm = Some(now);
+        Ok(None)
+    }
+
+    /// Archive one segment if the object's archive job is due: plan, write, seal (or back off).
+    fn run_archive(&mut self, name: &str) -> Result<(), HostError> {
+        let now = self.now;
+        let planned =
+            self.step(name, |inner| inner.slot(name)?.tx(|db, o| o.plan_archive(db, now)))?;
+        let Some(Some(plan)) = planned else {
+            return Ok(());
+        };
+        let written = self.step(name, |inner| {
+            let put = inner.archive.put(&plan.segment.key, plan.bytes.clone(), plan.sha256());
+            Ok(projections::ready(put))
+        })?;
+        let Some(written) = written else {
+            return Ok(());
+        };
+        self.step(name, |inner| {
+            let slot = inner.slot(name)?;
+            match written {
+                Some(Ok(())) => slot.tx(|db, o| o.seal_segment(db, &plan.segment, now)),
+                _ => slot.tx(|db, o| o.archive_failed(db, now)),
+            }
+        })?;
+        Ok(())
+    }
+
+    fn history(&mut self, name: &str) -> Result<Vec<HistoryEntry>, HostError> {
+        let mut entries: Vec<HistoryEntry> = Vec::new();
+        loop {
+            let after = entries.last().map_or(0, |entry| entry.position);
+            let slot = self.slot(name)?;
+            let page =
+                slot.tx(|db, object| object.history_page(db, after, 1_000).map(Applied::new))?;
+            let more = match page {
+                HistoryPage::Local(local) => local,
+                HistoryPage::Archived(segment) => {
+                    let bytes = projections::ready(self.archive.get(&segment.key))
+                        .unwrap_or_else(|| Err(crucible_host::ArchiveError("would wait".into())))
+                        .map_err(|e| HostError::Archive(e.to_string()))?;
+                    let slot = self.slot(name)?;
+                    slot.object.read_segment(&segment, bytes.as_deref(), after, usize::MAX)?
+                }
+            };
+            if more.is_empty() {
+                return Ok(entries);
+            }
+            entries.extend(more);
+        }
     }
 
     fn run_alarm(&mut self, name: &str) -> Result<usize, HostError> {
@@ -243,7 +380,58 @@ impl Inner {
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
         }
+        // A crash during the refold ends the alarm there.
+        if self.run_refold(name)? {
+            self.run_archive(name)?;
+        }
         Ok(summary.delivered)
+    }
+
+    /// Up to [`Limits::refold_pages`] pages of a background refold. An archived page is two
+    /// steps (the object names the segment, then folds it once fetched), counted as one page.
+    /// `false` if a crash ended the alarm.
+    fn run_refold(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        for _ in 0..self.limits.refold_pages.max(1) {
+            let mut fetched: Option<(SegmentRef, Option<Vec<u8>>)> = None;
+            loop {
+                let step = self
+                    .step(name, |inner| inner.slot(name)?.run_refold_step(fetched.as_ref(), now));
+                let fetch = match step {
+                    Ok(None) => return Ok(false),
+                    Ok(Some(RefoldStep::Idle | RefoldStep::Done)) => return Ok(true),
+                    Ok(Some(RefoldStep::More)) => break,
+                    // Asked for another segment right after one was given: carry on next page.
+                    Ok(Some(RefoldStep::Fetch(_))) if fetched.is_some() => break,
+                    Ok(Some(RefoldStep::Fetch(segment))) => {
+                        let read = self.step(name, |inner| {
+                            Ok(projections::ready(inner.archive.get(&segment.key)))
+                        })?;
+                        let Some(read) = read else {
+                            return Ok(false);
+                        };
+                        read.unwrap_or_else(|| {
+                            Err(crucible_host::ArchiveError("would wait".into()))
+                        })
+                        .map(|bytes| (segment, bytes))
+                        .map_err(|e| HostError::Archive(e.to_string()))
+                    }
+                    Err(error) => Err(error),
+                };
+                match fetch {
+                    Ok(page) => fetched = Some(page),
+                    // A page that could not be read (missing, corrupt): back off, as on Cloudflare.
+                    Err(HostError::Archive(_)) => {
+                        let failed = self.step(name, |inner| {
+                            inner.slot(name)?.tx(|db, object| object.refold_failed(db, now))
+                        })?;
+                        return Ok(failed.is_some());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The in-memory transport: deliver a lane's messages in order, one transaction each.
@@ -318,14 +506,11 @@ impl Inner {
     }
 
     fn deliver_to_object(&mut self, from: &str, lane: &Lane) -> LaneReport {
-        let now = self.now;
+        let now = self.clock(&lane.target);
         let mut outcomes = Vec::with_capacity(lane.items.len());
         for item in &lane.items {
             if self.roll(self.faults.fail_delivery) {
-                outcomes.push(ItemOutcome::Failed {
-                    error: "injected fault: delivery failed".into(),
-                    retryable: true,
-                });
+                outcomes.push(ItemOutcome::failed("injected fault: delivery failed", true));
                 break;
             }
             let received = self
@@ -334,20 +519,16 @@ impl Inner {
             let note = match received {
                 Ok(note) => note,
                 Err(error) => {
-                    let retryable = error.retryable();
-                    outcomes.push(ItemOutcome::Failed { error: error.to_string(), retryable });
+                    outcomes.push(ItemOutcome::from_error(&error));
                     break;
                 }
             };
             if let Err(error) = self.journal_note(from, &lane.target, &item.message, &note) {
-                outcomes.push(ItemOutcome::Failed { error: error.to_string(), retryable: true });
+                outcomes.push(ItemOutcome::failed(error.to_string(), true));
                 break;
             }
             if self.roll(self.faults.lose_ack) {
-                outcomes.push(ItemOutcome::Failed {
-                    error: "injected fault: acknowledgement lost".into(),
-                    retryable: true,
-                });
+                outcomes.push(ItemOutcome::failed("injected fault: acknowledgement lost", true));
                 break;
             }
             outcomes.push(ItemOutcome::Delivered { note });
@@ -399,6 +580,10 @@ impl Memory {
                 journal: Vec::new(),
                 queues: BTreeMap::new(),
                 databases: BTreeMap::new(),
+                skew: BTreeMap::new(),
+                archive: MemoryArchive::default(),
+                steps: 0,
+                crash: None,
             }),
         }
     }
@@ -418,6 +603,15 @@ impl Memory {
     pub fn advance(&self, millis: Millis) {
         let mut inner = self.inner.borrow_mut();
         inner.now = inner.now.saturating_add(millis);
+    }
+
+    /// Skew one object's wall clock by `millis` from everyone else's (negative: behind). It
+    /// commits and applies by that clock; causal stamps ([`crucible_core::hlc`]) keep causes
+    /// ahead of effects regardless.
+    pub fn set_skew(&self, target: &Address, millis: i64) {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.skew.insert(name, millis);
     }
 
     pub fn set_faults(&self, faults: Faults) {
@@ -461,7 +655,7 @@ impl Memory {
     ) -> Result<CommandResponse, HostError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        let now = inner.now;
+        let now = inner.clock(&name);
         let response = inner.slot(&name)?.tx(|db, object| object.handle(db, request, now))?;
         inner.journal_response(&name, target, &request.command, &response, Origin::Client)?;
         Ok(response)
@@ -477,8 +671,30 @@ impl Memory {
         let mut inner = self.inner.borrow_mut();
         let target = Address::aggregate(&stream.aggregate, &stream.id);
         let name = inner.model.object_name(&target);
-        let now = inner.now;
+        let now = inner.clock(&name);
         let response = inner.slot(&name)?.tx(|db, object| object.record(db, events, meta, now))?;
+        inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
+        Ok(response)
+    }
+
+    /// [`Memory::record`] for history written by older code: each event as stored, with its kind
+    /// and revision. Stored as given; upcast whenever it is read.
+    pub fn record_stored(
+        &self,
+        stream: &StreamId,
+        events: &[(String, u32, Json)],
+        meta: &SendMeta,
+    ) -> Result<CommandResponse, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let target = Address::aggregate(&stream.aggregate, &stream.id);
+        let name = inner.model.object_name(&target);
+        let now = inner.clock(&name);
+        let payloads: Vec<Json> = events.iter().map(|(_, _, payload)| payload.clone()).collect();
+        let stored_as: Vec<(String, u32)> =
+            events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
+        let response = inner
+            .slot(&name)?
+            .tx(|db, object| object.record_stored(db, &payloads, &stored_as, meta, now))?;
         inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
         Ok(response)
     }
@@ -500,7 +716,7 @@ impl Memory {
             if inner.slot(&name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))? {
                 break true;
             }
-            let Some(next) = inner.next_due() else { break false };
+            let Some(next) = inner.next_due(None) else { break false };
             alarms += 1;
             if alarms >= MAX_ALARMS {
                 return Err(MemoryError::NotSettling(alarms));
@@ -512,17 +728,71 @@ impl Memory {
     }
 
     /// Every event of an aggregate instance.
+    /// Every event of a stream as stored, archived ones included.
     pub fn events(&self, stream: &StreamId) -> Result<Vec<StoredEvent>, HostError> {
+        let target = Address::aggregate(&stream.aggregate, &stream.id);
+        Ok(self.history(&target)?.into_iter().map(|entry| entry.event).collect())
+    }
+
+    /// An object's whole history as stored (an aggregate's events, a view's inbox): archived
+    /// segments, read back and verified, then the local rows.
+    pub fn history(&self, target: &Address) -> Result<Vec<HistoryEntry>, HostError> {
         let mut inner = self.inner.borrow_mut();
-        let name = inner.model.object_name(&Address::aggregate(&stream.aggregate, &stream.id));
-        inner.slot(&name)?.tx(|db, object| object.events(db, 0, usize::MAX).map(Applied::new))
+        let name = inner.model.object_name(target);
+        inner.history(&name)
+    }
+
+    /// The segments an object has sealed into the archive.
+    pub fn segments(&self, target: &Address) -> Result<Vec<SegmentRef>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.segments(db).map(Applied::new))
+    }
+
+    /// Keys in the archive.
+    pub fn archive_keys(&self) -> Vec<String> {
+        self.inner.borrow().archive.keys()
+    }
+
+    /// How many writes stored a segment (retries of one segment included).
+    pub fn archive_writes(&self) -> u64 {
+        self.inner.borrow().archive.writes()
+    }
+
+    /// Remove a segment from the archive, as if it were lost. Returns whether it was there.
+    pub fn archive_remove(&self, key: &str) -> bool {
+        self.inner.borrow().archive.remove(key)
+    }
+
+    pub fn set_archive_faults(&self, faults: ArchiveFaults) {
+        self.inner.borrow().archive.set_faults(faults);
+    }
+
+    /// Crash the isolate at background step `step` (counted from this memory's start, as
+    /// [`Memory::steps`] counts): every archive and refold transaction, and every archive write
+    /// and read, is a step. The object restarts with its storage intact and its alarm retried.
+    pub fn crash_at(&self, step: usize, crash: Crash) {
+        self.inner.borrow_mut().crash = Some((step, crash));
+    }
+
+    /// Background steps run so far ([`Memory::crash_at`]).
+    pub fn steps(&self) -> usize {
+        self.inner.borrow().steps
+    }
+
+    /// Run one alarm of `target` now, due or not, as when a platform fires it.
+    pub fn alarm(&self, target: &Address) -> Result<(), MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.run_alarm(&name)?;
+        Ok(())
     }
 
     /// Run due alarms (advancing the virtual clock to backed-off ones) until nothing is pending.
     pub fn settle(&self) -> Result<Settled, MemoryError> {
         let mut inner = self.inner.borrow_mut();
         let mut settled = Settled::default();
-        while let Some(name) = inner.next_due() {
+        while let Some(name) = inner.next_due(None) {
             if settled.alarms >= MAX_ALARMS {
                 return Err(MemoryError::NotSettling(settled.alarms));
             }
@@ -530,6 +800,32 @@ impl Memory {
             settled.delivered += inner.run_alarm(&name)?;
         }
         Ok(settled)
+    }
+
+    /// Like [`Memory::settle`], but virtual time stops `millis` from now: for runs where some
+    /// deliveries keep being put off (a full target) and would never settle. Ends with the clock
+    /// at that deadline.
+    pub fn settle_for(&self, millis: Millis) -> Result<Settled, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let deadline = inner.now.saturating_add(millis);
+        let mut settled = Settled::default();
+        while let Some(name) = inner.next_due(Some(deadline)) {
+            if settled.alarms >= MAX_ALARMS {
+                return Err(MemoryError::NotSettling(settled.alarms));
+            }
+            settled.alarms += 1;
+            settled.delivered += inner.run_alarm(&name)?;
+        }
+        inner.now = inner.now.max(deadline);
+        Ok(settled)
+    }
+
+    /// Bytes of storage the object at `target` uses ([`crucible_host::SqlConn::database_size`]).
+    pub fn storage(&self, target: &Address) -> Result<u64, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let slot = inner.slot(&name)?;
+        Ok(crucible_host::SqlConn::database_size(&slot.db)?)
     }
 
     /// Messages still queued in any outbox.

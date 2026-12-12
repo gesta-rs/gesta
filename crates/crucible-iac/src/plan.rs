@@ -71,6 +71,8 @@ pub struct Step {
     /// `action` depended on them. The provider's diff saw them as
     /// [`Input::Ref`](crate::Input::Ref) and chose `action` anyway.
     pub unknown: Vec<Reference>,
+    /// Its protection changes to this ([`Stack::protect`](crate::Stack::protect)).
+    pub protect: Option<bool>,
 }
 
 /// What a run will do, made by [`Session::plan`](crate::Session::plan) or
@@ -131,9 +133,9 @@ impl Plan {
         summary
     }
 
-    /// Whether applying this plan would call any provider.
+    /// Whether applying this plan would change anything: call a provider, or (un)protect.
     pub fn has_changes(&self) -> bool {
-        self.steps.iter().any(|s| s.action != Action::Noop)
+        self.steps.iter().any(|s| s.action != Action::Noop || s.protect.is_some())
     }
 }
 
@@ -142,14 +144,18 @@ impl fmt::Display for Plan {
         let what = if self.destroy { "Destroy" } else { "Plan" };
         writeln!(f, "{what} for {}:", self.stage)?;
         let width = self.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
-        for step in self.steps.iter().filter(|s| s.action != Action::Noop) {
-            write!(
-                f,
-                "  {:<28} {:<width$}  {}",
-                step.action.to_string(),
-                step.fqn,
-                step.resource_type
-            )?;
+        for step in self.steps.iter().filter(|s| s.action != Action::Noop || s.protect.is_some()) {
+            let action = match (step.action, step.protect) {
+                (Action::Noop, Some(true)) => "  protect".to_owned(),
+                (Action::Noop, Some(false)) => "  unprotect".to_owned(),
+                (action, _) => action.to_string(),
+            };
+            write!(f, "  {action:<28} {:<width$}  {}", step.fqn, step.resource_type)?;
+            match (step.action, step.protect) {
+                (Action::Noop, _) | (_, None) => {}
+                (_, Some(true)) => write!(f, "  (and protect)")?,
+                (_, Some(false)) => write!(f, "  (and unprotect)")?,
+            }
             if let Some(status) = step.resuming {
                 write!(f, "  (resuming: left {status:?})")?;
             }
@@ -321,6 +327,15 @@ pub(crate) fn plan(
                 continue;
             }
         };
+        let was_protected = row.is_some_and(|r| r.protected);
+        if matches!(action, Action::Replace { .. }) && (was_protected || resource.protected) {
+            errors.push(format!(
+                "{:?} is protected, and its change needs a replace, which deletes its current \
+                 copy; unprotect it first (deploy without `protect`, or run `unprotect`)",
+                resource.fqn
+            ));
+            continue;
+        }
         actions.insert(&resource.fqn, action);
         steps.push(Step {
             fqn: resource.fqn.clone(),
@@ -328,6 +343,7 @@ pub(crate) fn plan(
             action,
             resuming: row.and_then(|r| resuming(r.status)),
             unknown,
+            protect: row.filter(|r| r.protected != resource.protected).map(|_| resource.protected),
         });
     }
 
@@ -344,6 +360,15 @@ pub(crate) fn plan(
             ));
             continue;
         }
+        if !is_declared && row.protected {
+            let why = if stack.is_some() { "is no longer declared" } else { "would be destroyed" };
+            errors.push(format!(
+                "{:?} is protected, and {why}; to delete it, unprotect it first (deploy it \
+                 without `protect`, or run `unprotect`)",
+                row.fqn
+            ));
+            continue;
+        }
         let (action, resuming) = if is_declared {
             (Action::Cleanup { copies: row.old.len() }, None)
         } else {
@@ -355,6 +380,7 @@ pub(crate) fn plan(
             action,
             resuming,
             unknown: Vec::new(),
+            protect: None,
         });
     }
 

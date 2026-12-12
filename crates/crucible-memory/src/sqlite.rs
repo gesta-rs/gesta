@@ -64,4 +64,15 @@ impl SqlConn for SqliteConn {
         }
         Ok(out)
     }
+
+    /// `(page_count - freelist_count) × page_size`, as Durable Objects compute it.
+    fn database_size(&self) -> Result<u64, SqlError> {
+        let pragma = |name: &str| -> Result<u64, SqlError> {
+            let value: i64 =
+                self.conn.pragma_query_value(None, name, |row| row.get(0)).map_err(err)?;
+            Ok(u64::try_from(value).unwrap_or(0))
+        };
+        let pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
+        Ok(pages * pragma("page_size")?)
+    }
 }

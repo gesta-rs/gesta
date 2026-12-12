@@ -24,6 +24,10 @@ impl SqlConn for DoSql {
             })
             .collect()
     }
+
+    fn database_size(&self) -> Result<u64, SqlError> {
+        Ok(self.sql.database_size() as u64)
+    }
 }
 
 fn to_storage(value: &SqlValue) -> SqlStorageValue {

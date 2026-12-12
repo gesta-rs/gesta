@@ -3,8 +3,10 @@ use std::{cell::Cell, sync::Arc};
 use crucible_core::{
     Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, Message, Millis,
     Model, ObjectKind, Outgoing, RecordInput, SendMeta, StoredEvent, StreamId, check_command_id,
-    fingerprint,
+    fingerprint, hlc,
 };
+
+use crate::archive::{self, HistoryEntry, Log, SegmentRef};
 
 use crate::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary, HostError,
@@ -17,6 +19,12 @@ const DRAIN_JOB: &str = "drain";
 const PRUNE_JOB: &str = "prune";
 /// Receipts deleted per prune run (more are left for the next alarm).
 const PRUNE_BATCH: u64 = 5_000;
+/// Job: seal old history into the archive.
+const ARCHIVE_JOB: &str = "archive";
+/// How long archiving waits after a failed write.
+const ARCHIVE_RETRY: Millis = 30_000;
+/// Job: rebuild state from history after a `STATE_REV` (view `REV`) change, a page at a time.
+const REFOLD_JOB: &str = "refold";
 const HOUR: Millis = 60 * 60 * 1_000;
 /// Command name used to fingerprint `record` calls (`$` cannot appear in registered names).
 const RECORD_COMMAND: &str = "$record";
@@ -33,12 +41,46 @@ pub struct Limits {
     /// First retry delay; doubles per attempt up to `max_backoff`.
     pub base_backoff: Millis,
     pub max_backoff: Millis,
-    /// Largest JSON value (state, event, reply) stored in one row. DO SQLite caps rows at 2 MB.
+    /// Largest JSON value (state, event, reply) stored in one row. Durable Object SQLite refuses
+    /// strings over 8 MB; this leaves room for a row's other columns and for the outbox message
+    /// (and a view's inbox row) that carries an event.
     pub max_value_bytes: usize,
+    /// Largest outbox message: an event or command with its envelope.
+    pub max_message_bytes: usize,
+    /// Message bytes per lane per alarm (but always at least one message): bounds what a drain
+    /// holds in memory and the size of one delivery request.
+    pub lane_bytes: usize,
+    /// Storage an object may use ([`SqlConn::database_size`]). At or above it, commands and
+    /// deliveries are refused with [`HostError::StorageFull`] (senders retry later without
+    /// counting attempts), while reads, drains and archiving carry on. A commit admitted below it
+    /// may cross it by at most [`Limits::max_commit_bytes`], so keep the two under the platform's
+    /// own limit (10 GB per Durable Object): then it is never hit inside a commit.
+    pub storage_budget: u64,
+    /// Most storage one commit may add (its events, receipt and outbox messages, indexes
+    /// included). A command whose commit would add more is refused with
+    /// [`HostError::TooLarge`] and nothing is written.
+    pub max_commit_bytes: u64,
     /// How long an aggregate keeps a command's receipt. A command sent again within it returns
     /// the original receipt; after it, the command is decided again. Never shorter than the
     /// outbox's retry window (see [`Limits::retention`]).
     pub receipt_retention: Millis,
+    /// How far ahead of this object's clock a client's causal stamp may be
+    /// ([`crucible_core::SendMeta::hlc`]). A stamp further ahead is refused, so a forged one
+    /// cannot drag clocks into the future.
+    pub max_drift: Millis,
+    /// Log rows (an aggregate's events, a view's inbox) an object keeps locally when it archives
+    /// ([`crucible_core::ModelBuilder::archive`]): it archives once it has a whole segment more.
+    /// Above [`Limits::soft_mark`] it archives at once, and these rows too.
+    pub archive_keep: u64,
+    /// Most rows in one archive segment, and in one page of history (a refold step, a history
+    /// read). A history no longer than this, and entirely local, is refolded within the request
+    /// that finds it stale; a longer one in the background ([`Object::refold`]).
+    pub segment_rows: u64,
+    /// Most row bytes in one segment or page (but always at least one row): both are held in
+    /// memory.
+    pub segment_bytes: usize,
+    /// Refold pages per alarm: bounds an alarm's work while a long history is refolded.
+    pub refold_pages: usize,
 }
 
 impl Default for Limits {
@@ -49,8 +91,17 @@ impl Default for Limits {
             max_attempts: 10,
             base_backoff: 1_000,
             max_backoff: 5 * 60 * 1_000,
-            max_value_bytes: 1_900_000,
+            max_value_bytes: 4_000_000,
+            max_message_bytes: 7_000_000,
+            lane_bytes: 8_000_000,
+            storage_budget: 9_000_000_000,
+            max_commit_bytes: 500_000_000,
             receipt_retention: 30 * 24 * HOUR,
+            max_drift: 60 * 1_000,
+            archive_keep: 1_000,
+            segment_rows: 10_000,
+            segment_bytes: 16_000_000,
+            refold_pages: 16,
         }
     }
 }
@@ -74,6 +125,46 @@ impl Limits {
     pub fn retention(&self) -> Millis {
         self.receipt_retention.max(self.retry_window().saturating_add(HOUR))
     }
+
+    /// Storage above which an object archives whatever it may (70% of the budget).
+    pub fn soft_mark(&self) -> u64 {
+        self.storage_budget / 10 * 7
+    }
+}
+
+/// A segment ready to write to the archive ([`Object::plan_archive`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentPlan {
+    pub segment: SegmentRef,
+    pub bytes: Vec<u8>,
+}
+
+impl SegmentPlan {
+    pub fn sha256(&self) -> [u8; 32] {
+        archive::sha256(&self.bytes)
+    }
+}
+
+/// A page of an object's history ([`Object::history_page`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryPage {
+    /// Entries from local storage, oldest first; empty when there are no more.
+    Local(Vec<HistoryEntry>),
+    /// The next entries are archived: fetch this segment, then [`Object::read_segment`].
+    Archived(SegmentRef),
+}
+
+/// What one step of a background refold did ([`Object::refold`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefoldStep {
+    /// No refold is due.
+    Idle,
+    /// Folded a page: call again.
+    More,
+    /// The next page is archived: fetch this segment and call again with it.
+    Fetch(SegmentRef),
+    /// Finished: the object serves its rebuilt state.
+    Done,
 }
 
 /// A method's result plus the alarm the platform must arm in the same transaction.
@@ -95,6 +186,8 @@ struct Meta {
     version: u64,
     state: Json,
     state_rev: u32,
+    /// The object's clock: the last causal stamp it committed or applied.
+    hlc: u64,
 }
 
 /// One single-writer object. Cheap to construct; platforms keep one per live instance.
@@ -161,6 +254,10 @@ impl Object {
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
         check_command_id(&request.meta.command_id)?;
+        let ahead = hlc::millis(request.meta.hlc).saturating_sub(now);
+        if ahead > self.limits.max_drift {
+            return Err(HostError::ClockDrift { ahead, limit: self.limits.max_drift });
+        }
         self.guard(|| {
             self.handle_parts(conn, &request.command, &request.payload, &request.meta, now)
         })
@@ -174,23 +271,43 @@ impl Object {
         meta: &SendMeta,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
+        self.record_stored(conn, events, &[], meta, now)
+    }
+
+    /// [`Object::record`] for history written by older code: `stored_as` gives each event's kind
+    /// and stored revision ([`crucible_core::RecordInput::stored_as`]). Stories' `given_stored`.
+    pub fn record_stored(
+        &self,
+        conn: &dyn SqlConn,
+        events: &[Json],
+        stored_as: &[(String, u32)],
+        meta: &SendMeta,
+        now: Millis,
+    ) -> Result<Applied<CommandResponse>, HostError> {
         check_command_id(&meta.command_id)?;
         self.guard(|| {
             let kit = self.aggregate_kit()?;
             self.prepare(conn)?;
-            let batch = Json::Array(events.to_vec());
+            let batch = if stored_as.is_empty() {
+                Json::Array(events.to_vec())
+            } else {
+                serde_json::json!({ "events": events, "stored_as": stored_as })
+            };
             let print = fingerprint(kit.name(), RECORD_COMMAND, &batch, &meta.context);
             if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
                 return Ok(Applied::new(response));
             }
+            self.check_storage(conn)?;
             let current = self.load_aggregate(conn, kit)?;
             let commit = kit.record(RecordInput {
                 id: &self.address.key,
                 state: Some(&current.state),
                 version: current.version,
                 events,
+                stored_as,
                 meta,
                 now,
+                hlc: hlc::next(now, current.hlc, meta.hlc),
             })?;
             self.persist(conn, current.version, commit, &meta.command_id, &print, now)
         })
@@ -210,6 +327,7 @@ impl Object {
         if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
             return Ok(Applied::new(response));
         }
+        self.check_storage(conn)?;
         let current = self.load_aggregate(conn, kit)?;
         let handled = kit.handle(HandleInput {
             id: &self.address.key,
@@ -219,6 +337,7 @@ impl Object {
             payload,
             meta,
             now,
+            hlc: hlc::next(now, current.hlc, meta.hlc),
         })?;
         match handled {
             // Nothing written (a refold above may persist; it is idempotent).
@@ -238,7 +357,7 @@ impl Object {
         print: &str,
     ) -> Result<Option<CommandResponse>, HostError> {
         let rows = conn.query(
-            "SELECT fingerprint, version, events, reply, at, token FROM crucible_receipts WHERE command_id = ?1",
+            "SELECT fingerprint, version, events, reply, at, token, hlc FROM crucible_receipts WHERE command_id = ?1",
             &[command_id.into()],
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
@@ -258,6 +377,7 @@ impl Object {
                 at: cols.u64(4)?,
                 duplicate: true,
                 token: cols.str(5)?.to_string(),
+                hlc: cols.u64(6)?,
             },
         }))
     }
@@ -271,20 +391,31 @@ impl Object {
         print: &str,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
+        let size = conn.database_size()?;
         let state = self.encode("state", &commit.state)?;
+        // The object's clock after this commit: its last event's stamp (a commit that recorded
+        // nothing leaves it as it was).
+        let stamp = commit.events.last().map(|event| event.meta.stamp());
         // The fence: a single-writer object should never see this fail, but if two writers ever
         // race (a platform bug), one of them must lose rather than fork the stream.
         let fenced = conn.query(
-            "UPDATE crucible_meta SET version = ?1, state = ?2 WHERE id = 1 AND version = ?3 RETURNING version",
-            &[SqlValue::int(commit.version), state.into(), SqlValue::int(before)],
+            "UPDATE crucible_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?4)
+             WHERE id = 1 AND version = ?3 RETURNING hlc",
+            &[
+                SqlValue::int(commit.version),
+                state.into(),
+                SqlValue::int(before),
+                SqlValue::int(stamp.unwrap_or(0)),
+            ],
         )?;
-        if fenced.is_empty() {
+        let Some(row) = fenced.first() else {
             return Err(HostError::Conflict { expected: before });
-        }
+        };
+        let clock = Cols::new(row, "meta").u64(0)?;
         for event in &commit.events {
             conn.exec(
-                "INSERT INTO crucible_events (seq, kind, rev, payload, command_id, correlation_id, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO crucible_events (seq, kind, rev, payload, command_id, correlation_id, at, hlc)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 &[
                     SqlValue::int(event.seq),
                     event.kind.as_str().into(),
@@ -293,14 +424,15 @@ impl Object {
                     event.meta.command_id.as_str().into(),
                     event.meta.correlation_id.as_str().into(),
                     SqlValue::int(event.meta.at),
+                    SqlValue::int(event.meta.hlc),
                 ],
             )?;
         }
         let events = commit.events.len() as u64;
-        let token = Token::of_outbox(&commit.outbox).encode();
+        let token = Token::of_outbox(&commit.outbox).with_hlc(clock).encode();
         conn.exec(
-            "INSERT INTO crucible_receipts (command_id, fingerprint, version, events, reply, at, token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO crucible_receipts (command_id, fingerprint, version, events, reply, at, token, hlc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             &[
                 command_id.into(),
                 print.into(),
@@ -309,6 +441,7 @@ impl Object {
                 self.encode("reply", &commit.reply)?.into(),
                 SqlValue::int(now),
                 token.as_str().into(),
+                SqlValue::int(clock),
             ],
         )?;
         let scheduled = conn.query(
@@ -316,10 +449,22 @@ impl Object {
              ON CONFLICT (name) DO NOTHING RETURNING due_at",
             &[PRUNE_JOB.into(), SqlValue::int(now.saturating_add(self.limits.retention()))],
         )?;
-        let alarm = match self.enqueue(conn, &commit.outbox, now)? {
+        let mut alarm = match self.enqueue(conn, &commit.outbox, now)? {
             None if !scheduled.is_empty() => self.next_alarm(conn)?,
             alarm => alarm,
         };
+        if self.schedule_archive(conn, now)? {
+            alarm = self.next_alarm(conn)?;
+        }
+        // Measured rather than estimated: what the platform counts, fan-out and indexes included.
+        let added = conn.database_size()?.saturating_sub(size);
+        if added > self.limits.max_commit_bytes {
+            return Err(HostError::TooLarge {
+                what: format!("{} commit", self.name),
+                bytes: usize::try_from(added).unwrap_or(usize::MAX),
+                limit: usize::try_from(self.limits.max_commit_bytes).unwrap_or(usize::MAX),
+            });
+        }
         Ok(Applied {
             value: CommandResponse::Accepted {
                 receipt: Receipt {
@@ -331,6 +476,7 @@ impl Object {
                     at: now,
                     duplicate: false,
                     token,
+                    hlc: clock,
                 },
             },
             alarm,
@@ -404,26 +550,37 @@ impl Object {
         {
             return Ok(Applied::new(Note::Duplicate));
         }
+        self.check_storage(conn)?;
 
         let mut state = current.state;
         let outgoing = kit.apply(&self.address.key, &mut state, source, event)?;
         if kit.kind() == ObjectKind::View {
             let stored = serde_json::to_string(event).map_err(HostError::corrupt)?;
+            // The id is the view's version after this row, so ids stay contiguous (and are
+            // never reused) when old rows are archived.
             conn.exec(
-                "INSERT INTO crucible_inbox (source, seq, event) VALUES (?1, ?2, ?3)",
-                &[source_text.as_str().into(), SqlValue::int(event.seq), stored.into()],
+                "INSERT INTO crucible_inbox (id, source, seq, event) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    SqlValue::int(current.version + 1),
+                    source_text.as_str().into(),
+                    SqlValue::int(event.seq),
+                    stored.into(),
+                ],
             )?;
         }
         conn.exec(
-            "UPDATE crucible_meta SET version = version + 1, state = ?1 WHERE id = 1",
-            &[self.encode("state", &state)?.into()],
+            "UPDATE crucible_meta SET version = version + 1, state = ?1, hlc = MAX(hlc, ?2) WHERE id = 1",
+            &[self.encode("state", &state)?.into(), SqlValue::int(event.meta.stamp())],
         )?;
         conn.exec(
             "INSERT INTO crucible_checkpoints (source, seq) VALUES (?1, ?2)
              ON CONFLICT (source) DO UPDATE SET seq = excluded.seq",
             &[source_text.into(), SqlValue::int(event.seq)],
         )?;
-        let alarm = self.enqueue(conn, &outgoing, now)?;
+        let mut alarm = self.enqueue(conn, &outgoing, now)?;
+        if self.schedule_archive(conn, now)? {
+            alarm = self.next_alarm(conn)?;
+        }
         Ok(Applied { value: Note::Applied, alarm })
     }
 
@@ -442,6 +599,13 @@ impl Object {
         }
         for outgoing in outbox {
             let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
+            if body.len() > self.limits.max_message_bytes {
+                return Err(HostError::TooLarge {
+                    what: format!("a message to {}", outgoing.target),
+                    bytes: body.len(),
+                    limit: self.limits.max_message_bytes,
+                });
+            }
             conn.exec(
                 "INSERT INTO crucible_outbox (target, body, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
                 &[self.model.target_name(&outgoing.target).into(), body.into(), SqlValue::int(now)],
@@ -453,6 +617,15 @@ impl Object {
             &[DRAIN_JOB.into(), SqlValue::int(now)],
         )?;
         self.next_alarm(conn)
+    }
+
+    /// Refuse to write once storage reaches the budget ([`Limits::storage_budget`]).
+    fn check_storage(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
+        let size = conn.database_size()?;
+        if size >= self.limits.storage_budget {
+            return Err(HostError::StorageFull { size, budget: self.limits.storage_budget });
+        }
+        Ok(())
     }
 
     fn next_alarm(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
@@ -486,9 +659,25 @@ impl Object {
             let mut plan = DrainPlan::default();
             for head in &heads {
                 let target = Cols::new(head, "outbox head").str(0)?.to_string();
-                let rows = conn.query(
-                    "SELECT id, body FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT ?2",
+                // Sizes first, so a lane of large messages is cut at `lane_bytes` without
+                // loading the messages past the cut.
+                let sizes = conn.query(
+                    "SELECT id, length(body) FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT ?2",
                     &[target.as_str().into(), SqlValue::int(self.limits.rows_per_lane as u64)],
+                )?;
+                let (mut last, mut bytes) = (None, 0usize);
+                for row in &sizes {
+                    let cols = Cols::new(row, "outbox size");
+                    bytes = bytes.saturating_add(usize::try_from(cols.u64(1)?).unwrap_or(usize::MAX));
+                    if last.is_some() && bytes > self.limits.lane_bytes {
+                        break;
+                    }
+                    last = Some(cols.i64(0)?);
+                }
+                let Some(last) = last else { continue };
+                let rows = conn.query(
+                    "SELECT id, body FROM crucible_outbox WHERE target = ?1 AND id <= ?2 ORDER BY id",
+                    &[target.as_str().into(), last.into()],
                 )?;
                 let mut items = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -527,6 +716,19 @@ impl Object {
                 )?;
                 let Some(row) = rows.first() else { continue };
                 let cols = Cols::new(row, "outbox row");
+                if let Some(wait) = failure.defer {
+                    // "Not yet" (the target is full, or refolding): wait, but it is no attempt.
+                    conn.exec(
+                        "UPDATE crucible_outbox SET next_at = ?1, last_error = ?2 WHERE id = ?3",
+                        &[
+                            SqlValue::int(now.saturating_add(wait)),
+                            failure.error.as_str().into(),
+                            failure.id.into(),
+                        ],
+                    )?;
+                    summary.deferred += 1;
+                    continue;
+                }
                 let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
                 if !failure.retryable || attempts >= self.limits.max_attempts {
                     let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
@@ -619,6 +821,511 @@ impl Object {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Archive
+    // -----------------------------------------------------------------------------------------
+
+    /// The log this object archives: an aggregate's events or a view's inbox (policies keep none).
+    fn log(&self) -> Option<Log> {
+        match self.address.kind {
+            ObjectKind::Aggregate => Some(Log::Events),
+            ObjectKind::View => Some(Log::Inbox),
+            ObjectKind::Policy => None,
+        }
+    }
+
+    /// The oldest local rows that may be archived now, as (first, last) positions: past the
+    /// [`Limits::archive_keep`] newest, once there is a whole segment of them (or any, above
+    /// [`Limits::soft_mark`]). `None` if the model has no archive or nothing is due.
+    fn archive_range(&self, conn: &dyn SqlConn, log: Log) -> Result<Option<(u64, u64)>, HostError> {
+        if self.model.archive().is_none() {
+            return Ok(None);
+        }
+        let (table, position) = (log.table(), log.position());
+        // Two subqueries, not `MIN(..), MAX(..)` in one: SQLite answers a lone MIN or MAX with
+        // one seek of the key, but scans the whole table for the pair, and this runs per write.
+        let rows = conn.query(
+            &format!(
+                "SELECT (SELECT MIN({position}) FROM {table}), (SELECT MAX({position}) FROM {table})"
+            ),
+            &[],
+        )?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let cols = Cols::new(row, "log range");
+        let (SqlValue::Integer(_), SqlValue::Integer(_)) = (cols.get(0)?, cols.get(1)?) else {
+            return Ok(None);
+        };
+        let (min, max) = (cols.u64(0)?, cols.u64(1)?);
+        let pressed = conn.database_size()? >= self.limits.soft_mark();
+        // Above the soft mark the kept tail goes too: it only spares reads a trip to the
+        // archive, and a tail too large for the budget would otherwise fill the object for good.
+        let keep = if pressed { 0 } else { self.limits.archive_keep };
+        let spare = (max.saturating_sub(min) + 1).saturating_sub(keep);
+        if spare == 0 || (spare < self.limits.segment_rows && !pressed) {
+            return Ok(None);
+        }
+        Ok(Some((min, min + spare.min(self.limits.segment_rows.max(1)) - 1)))
+    }
+
+    /// After a write: schedule the archive job now if archiving is due. Returns whether it did.
+    fn schedule_archive(&self, conn: &dyn SqlConn, now: Millis) -> Result<bool, HostError> {
+        let Some(log) = self.log() else { return Ok(false) };
+        if self.archive_range(conn, log)?.is_none() {
+            return Ok(false);
+        }
+        conn.exec(
+            "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET due_at = MIN(due_at, excluded.due_at)",
+            &[ARCHIVE_JOB.into(), SqlValue::int(now)],
+        )?;
+        Ok(true)
+    }
+
+    fn segment_from_row(row: &Row) -> Result<SegmentRef, HostError> {
+        let cols = Cols::new(row, "segment");
+        Ok(SegmentRef {
+            log: Log::parse(cols.str(0)?).ok_or_else(|| HostError::corrupt("segment log"))?,
+            first: cols.u64(1)?,
+            last: cols.u64(2)?,
+            count: cols.u64(3)?,
+            key: cols.str(4)?.to_string(),
+            sha256: cols.str(5)?.to_string(),
+            bytes: cols.u64(6)?,
+        })
+    }
+
+    fn pending_segment(
+        &self,
+        conn: &dyn SqlConn,
+        log: Log,
+    ) -> Result<Option<SegmentRef>, HostError> {
+        let rows = conn.query(
+            "SELECT log, first, last, count, key, sha256, bytes FROM crucible_segments
+             WHERE log = ?1 AND sealed = 0 ORDER BY first LIMIT 1",
+            &[log.as_str().into()],
+        )?;
+        rows.first().map(Self::segment_from_row).transpose()
+    }
+
+    /// Log rows `first..=last` as stored, for a segment.
+    fn log_rows(
+        &self,
+        conn: &dyn SqlConn,
+        log: Log,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<Row>, HostError> {
+        let (columns, table, position) = (log.columns(), log.table(), log.position());
+        Ok(conn.query(
+            &format!(
+                "SELECT {columns} FROM {table} WHERE {position} BETWEEN ?1 AND ?2 ORDER BY {position}"
+            ),
+            &[SqlValue::int(first), SqlValue::int(last)],
+        )?)
+    }
+
+    /// The last position of the page of `log` after `after`: at most `rows` rows and
+    /// [`Limits::segment_bytes`] bytes, but at least one row. `None` if nothing follows `after`.
+    /// Sizes are read first, so the rows past the cut are never loaded.
+    fn page_end(
+        &self,
+        conn: &dyn SqlConn,
+        log: Log,
+        after: u64,
+        rows: u64,
+    ) -> Result<Option<u64>, HostError> {
+        let (table, position, body) = (log.table(), log.position(), log.body());
+        let sizes = conn.query(
+            &format!(
+                "SELECT {position}, length({body}) FROM {table}
+                 WHERE {position} > ?1 ORDER BY {position} LIMIT ?2"
+            ),
+            &[SqlValue::int(after), SqlValue::int(rows.max(1))],
+        )?;
+        let (mut last, mut bytes) = (None, 0usize);
+        for row in &sizes {
+            let cols = Cols::new(row, "log size");
+            bytes = bytes.saturating_add(usize::try_from(cols.u64(1)?).unwrap_or(usize::MAX));
+            if last.is_some() && bytes > self.limits.segment_bytes {
+                break;
+            }
+            last = Some(cols.u64(0)?);
+        }
+        Ok(last)
+    }
+
+    /// Archiving, step 1 of 3, when the archive job is due: record the next segment as pending
+    /// and return it, for the platform to write to the archive (step 2). A segment left pending
+    /// by an earlier attempt is returned again, byte for byte. Then [`Object::seal_segment`]
+    /// (step 3) or, if the write failed, [`Object::archive_failed`].
+    pub fn plan_archive(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+    ) -> Result<Applied<Option<SegmentPlan>>, HostError> {
+        self.guard(|| {
+            let none = || Ok(Applied::new(None));
+            let Some(log) = self.log().filter(|_| self.model.archive().is_some()) else {
+                return none();
+            };
+            if !self.exists(conn)? {
+                return none();
+            }
+            self.prepare(conn)?;
+            let job = conn
+                .query("SELECT due_at FROM crucible_jobs WHERE name = ?1", &[ARCHIVE_JOB.into()])?;
+            match job.first() {
+                Some(row) if Cols::new(row, "archive job").u64(0)? <= now => {}
+                _ => return none(),
+            }
+            if let Some(segment) = self.pending_segment(conn, log)? {
+                let rows = self.log_rows(conn, log, segment.first, segment.last)?;
+                let bytes = archive::encode(&self.name, log, &rows)?;
+                if archive::sha256_hex(&bytes) != segment.sha256 {
+                    let problem = format!("pending segment {} changed", segment.key);
+                    return Err(HostError::corrupt(problem));
+                }
+                return Ok(Applied::new(Some(SegmentPlan { segment, bytes })));
+            }
+            let Some((first, upto)) = self.archive_range(conn, log)? else {
+                conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[ARCHIVE_JOB.into()])?;
+                return Ok(Applied { value: None, alarm: self.next_alarm(conn)? });
+            };
+            let Some(last) = self.page_end(conn, log, first - 1, upto - first + 1)? else {
+                return none();
+            };
+            let rows = self.log_rows(conn, log, first, last)?;
+            let bytes = archive::encode(&self.name, log, &rows)?;
+            let segment = SegmentRef {
+                log,
+                first,
+                last,
+                count: rows.len() as u64,
+                key: archive::segment_key(self.model.name(), &self.name, log, first, last),
+                sha256: archive::sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+            };
+            conn.exec(
+                "INSERT INTO crucible_segments (log, first, last, count, key, sha256, bytes, sealed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                &[
+                    log.as_str().into(),
+                    SqlValue::int(first),
+                    SqlValue::int(last),
+                    SqlValue::int(segment.count),
+                    segment.key.as_str().into(),
+                    segment.sha256.as_str().into(),
+                    SqlValue::int(segment.bytes),
+                ],
+            )?;
+            Ok(Applied::new(Some(SegmentPlan { segment, bytes })))
+        })
+    }
+
+    /// Archiving, step 3 of 3: `segment` is in the archive. Mark it sealed and delete its rows,
+    /// and keep the job due if there is more to archive. Repeating it does nothing.
+    pub fn seal_segment(
+        &self,
+        conn: &dyn SqlConn,
+        segment: &SegmentRef,
+        now: Millis,
+    ) -> Result<Applied<()>, HostError> {
+        self.guard(|| {
+            self.prepare(conn)?;
+            if self.pending_segment(conn, segment.log)?.as_ref() != Some(segment) {
+                return Ok(Applied::new(()));
+            }
+            let (table, position) = (segment.log.table(), segment.log.position());
+            conn.exec(
+                &format!("DELETE FROM {table} WHERE {position} BETWEEN ?1 AND ?2"),
+                &[SqlValue::int(segment.first), SqlValue::int(segment.last)],
+            )?;
+            conn.exec(
+                "UPDATE crucible_segments SET sealed = 1 WHERE log = ?1 AND first = ?2",
+                &[segment.log.as_str().into(), SqlValue::int(segment.first)],
+            )?;
+            if !self.schedule_archive(conn, now)? {
+                conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[ARCHIVE_JOB.into()])?;
+            }
+            Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    /// Archiving, step 2 failed (the write may or may not have happened): try again later.
+    pub fn archive_failed(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+    ) -> Result<Applied<()>, HostError> {
+        self.guard(|| {
+            self.prepare(conn)?;
+            conn.exec(
+                "UPDATE crucible_jobs SET due_at = ?1 WHERE name = ?2",
+                &[SqlValue::int(now.saturating_add(ARCHIVE_RETRY)), ARCHIVE_JOB.into()],
+            )?;
+            Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    /// The segments this object has sealed into the archive, oldest first.
+    pub fn segments(&self, conn: &dyn SqlConn) -> Result<Vec<SegmentRef>, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(Vec::new());
+            }
+            self.prepare(conn)?;
+            let rows = conn.query(
+                "SELECT log, first, last, count, key, sha256, bytes FROM crucible_segments
+                 WHERE sealed = 1 ORDER BY log, first",
+                &[],
+            )?;
+            rows.iter().map(Self::segment_from_row).collect()
+        })
+    }
+
+    /// One page of this object's history after position `after` (an aggregate's events by
+    /// `seq`, a view's inbox by version), as stored (not upcast), at most `limit` entries: from
+    /// local storage, or the archived segment holding the next entry, to fetch and read with
+    /// [`Object::read_segment`]. Policies have no history.
+    pub fn history_page(
+        &self,
+        conn: &dyn SqlConn,
+        after: u64,
+        limit: usize,
+    ) -> Result<HistoryPage, HostError> {
+        self.guard(|| {
+            let Some(log) = self.log() else { return Ok(HistoryPage::Local(Vec::new())) };
+            if !self.exists(conn)? {
+                return Ok(HistoryPage::Local(Vec::new()));
+            }
+            self.prepare(conn)?;
+            let next = after.saturating_add(1);
+            let sealed = conn.query(
+                "SELECT log, first, last, count, key, sha256, bytes FROM crucible_segments
+                 WHERE log = ?1 AND sealed = 1 AND first <= ?2 AND last >= ?2",
+                &[log.as_str().into(), SqlValue::int(next)],
+            )?;
+            if let Some(row) = sealed.first() {
+                return Ok(HistoryPage::Archived(Self::segment_from_row(row)?));
+            }
+            let Some(last) = self.page_end(conn, log, after, limit as u64)? else {
+                return Ok(HistoryPage::Local(Vec::new()));
+            };
+            let rows = self.log_rows(conn, log, next, last)?;
+            let own = self.stream().ok();
+            let entries = rows
+                .iter()
+                .map(|row| match (log, &own) {
+                    (Log::Events, Some(own)) => event_from_row(row).map(|event| HistoryEntry {
+                        position: event.seq,
+                        source: own.clone(),
+                        event,
+                    }),
+                    (Log::Events, None) => Err(HostError::corrupt("events without a stream")),
+                    (Log::Inbox, _) => inbox_entry(row),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if entries.first().is_some_and(|entry| entry.position != next) {
+                return Err(HostError::corrupt(format!("{} has no entry {next}", log.as_str())));
+            }
+            Ok(HistoryPage::Local(entries))
+        })
+    }
+
+    /// Read a segment fetched for [`HistoryPage::Archived`] (`None`: the archive has nothing at
+    /// its key): verify it, and return its entries after `after`, at most `limit`. A missing or
+    /// mismatched segment is an error ([`HostError::Archive`], retried): history is never skipped.
+    pub fn read_segment(
+        &self,
+        segment: &SegmentRef,
+        bytes: Option<&[u8]>,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, HostError> {
+        let bytes = bytes.ok_or_else(|| {
+            HostError::Archive(format!("segment {} is missing from the archive", segment.key))
+        })?;
+        let own = self.stream().ok();
+        let entries = archive::decode(&self.name, own.as_ref(), segment, bytes)?;
+        Ok(entries.into_iter().filter(|e| e.position > after).take(limit).collect())
+    }
+
+    /// Refuse to refold inline (with [`HostError::Refolding`]) when the history is archived or
+    /// longer than a page: the platform then calls [`Object::schedule_refold`], and the refold
+    /// runs in the background, a page per step. Commands, deliveries and reads wait for it.
+    fn refold_inline(&self, conn: &dyn SqlConn, log: Log, meta: &Meta) -> Result<(), HostError> {
+        let (table, body) = (log.table(), log.body());
+        let rows = conn.query(
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM crucible_segments WHERE log = ?1),
+                        (SELECT COUNT(*) FROM {table}),
+                        (SELECT COALESCE(SUM(length({body})), 0) FROM {table}),
+                        (SELECT COALESCE(MAX(through), 0) FROM crucible_refold)"
+            ),
+            &[log.as_str().into()],
+        )?;
+        let row = rows.first().ok_or_else(|| HostError::corrupt("refold size"))?;
+        let cols = Cols::new(row, "refold size");
+        let (segments, count, bytes) = (cols.u64(0)?, cols.u64(1)?, cols.u64(2)?);
+        let small = count <= self.limits.segment_rows
+            && usize::try_from(bytes).is_ok_and(|bytes| bytes <= self.limits.segment_bytes);
+        if segments == 0 && small {
+            // Anything a background refold left behind (say, before a rollback) is moot now.
+            conn.exec("DELETE FROM crucible_refold", &[])?;
+            conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[REFOLD_JOB.into()])?;
+            return Ok(());
+        }
+        Err(HostError::Refolding { through: cols.u64(3)?, of: meta.version })
+    }
+
+    /// After an operation failed with [`HostError::Refolding`] (and rolled back): schedule the
+    /// background refold, in a transaction of its own. Does nothing if no refold is needed.
+    pub fn schedule_refold(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+    ) -> Result<Applied<()>, HostError> {
+        self.guard(|| {
+            if self.log().is_none() || !self.exists(conn)? {
+                return Ok(Applied::new(()));
+            }
+            self.prepare(conn)?;
+            if self.load(conn)?.state_rev == self.state_rev()? {
+                return Ok(Applied::new(()));
+            }
+            // A job already there keeps its time: requests must not pull a refold that backed off
+            // (an archive outage) back to now.
+            conn.exec(
+                "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
+                &[REFOLD_JOB.into(), SqlValue::int(now)],
+            )?;
+            Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    /// One step of a background refold, when its job is due: fold the next page of history
+    /// (local, or the archived segment `fetched` for an earlier [`RefoldStep::Fetch`]) into a
+    /// staged state, saved with the position it reached; or, past the last entry, swap the
+    /// staged state in. Each step is one transaction, so a crash between steps loses nothing.
+    pub fn refold(
+        &self,
+        conn: &dyn SqlConn,
+        fetched: Option<(&SegmentRef, Option<&[u8]>)>,
+        now: Millis,
+    ) -> Result<Applied<RefoldStep>, HostError> {
+        self.guard(|| {
+            let idle = || Ok(Applied::new(RefoldStep::Idle));
+            if self.log().is_none() || !self.exists(conn)? {
+                return idle();
+            }
+            self.prepare(conn)?;
+            let job = conn
+                .query("SELECT due_at FROM crucible_jobs WHERE name = ?1", &[REFOLD_JOB.into()])?;
+            match job.first() {
+                Some(row) if Cols::new(row, "refold job").u64(0)? <= now => {}
+                _ => return idle(),
+            }
+            let target = self.state_rev()?;
+            let meta = self.load(conn)?;
+            if meta.state_rev == target {
+                return self.finish_refold(conn);
+            }
+            let staged =
+                conn.query("SELECT rev, through, state FROM crucible_refold WHERE id = 1", &[])?;
+            let (mut state, through) = match staged.first() {
+                Some(row) if Cols::new(row, "refold").u64(0)? == u64::from(target) => {
+                    let cols = Cols::new(row, "refold");
+                    (cols.json(2)?, cols.u64(1)?)
+                }
+                // None yet, or staged for another revision (a deploy during the refold).
+                _ => (self.initial_state()?, 0),
+            };
+            let entries = match fetched {
+                Some((segment, bytes))
+                    if (segment.first..=segment.last).contains(&(through + 1)) =>
+                {
+                    self.read_segment(segment, bytes, through, usize::MAX)?
+                }
+                // A segment for another position (a stale fetch): read on from where we are.
+                Some(_) => return Ok(Applied::new(RefoldStep::More)),
+                None => {
+                    match self.history_page(conn, through, self.limits.segment_rows as usize)? {
+                        HistoryPage::Local(entries) => entries,
+                        HistoryPage::Archived(segment) => {
+                            return Ok(Applied::new(RefoldStep::Fetch(segment)));
+                        }
+                    }
+                }
+            };
+            let Some(last) = entries.last().map(|entry| entry.position) else {
+                if through != meta.version {
+                    let problem =
+                        format!("refold reached {through}, history ends at {}", meta.version);
+                    return Err(HostError::corrupt(problem));
+                }
+                conn.exec(
+                    "UPDATE crucible_meta SET state = ?1, state_rev = ?2 WHERE id = 1",
+                    &[self.encode("state", &state)?.into(), target.into()],
+                )?;
+                return self.finish_refold(conn);
+            };
+            match self.address.kind {
+                ObjectKind::Aggregate => {
+                    let events: Vec<StoredEvent> = entries.into_iter().map(|e| e.event).collect();
+                    state = self.aggregate_kit()?.fold(state, &events)?;
+                }
+                ObjectKind::View | ObjectKind::Policy => {
+                    let kit = self.consumer_kit()?;
+                    for entry in &entries {
+                        kit.apply(&self.address.key, &mut state, &entry.source, &entry.event)?;
+                    }
+                }
+            }
+            conn.exec(
+                "INSERT INTO crucible_refold (id, rev, through, state) VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT (id) DO UPDATE SET rev = excluded.rev, through = excluded.through,
+                     state = excluded.state",
+                &[target.into(), SqlValue::int(last), self.encode("state", &state)?.into()],
+            )?;
+            Ok(Applied::new(RefoldStep::More))
+        })
+    }
+
+    /// A refold step failed (an archived page could not be read): try again later.
+    pub fn refold_failed(&self, conn: &dyn SqlConn, now: Millis) -> Result<Applied<()>, HostError> {
+        self.guard(|| {
+            self.prepare(conn)?;
+            conn.exec(
+                "UPDATE crucible_jobs SET due_at = ?1 WHERE name = ?2",
+                &[SqlValue::int(now.saturating_add(ARCHIVE_RETRY)), REFOLD_JOB.into()],
+            )?;
+            Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    fn finish_refold(&self, conn: &dyn SqlConn) -> Result<Applied<RefoldStep>, HostError> {
+        conn.exec("DELETE FROM crucible_refold", &[])?;
+        conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[REFOLD_JOB.into()])?;
+        Ok(Applied { value: RefoldStep::Done, alarm: self.next_alarm(conn)? })
+    }
+
+    /// Whether the object has work left: messages to deliver, or a job other than draining
+    /// and receipt pruning (archiving, refolding).
+    pub fn busy(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(false);
+            }
+            let rows = conn.query(
+                "SELECT EXISTS (SELECT 1 FROM crucible_outbox)
+                     OR EXISTS (SELECT 1 FROM crucible_jobs WHERE name NOT IN (?1, ?2))",
+                &[PRUNE_JOB.into(), DRAIN_JOB.into()],
+            )?;
+            let row = rows.first().ok_or_else(|| HostError::corrupt("busy"))?;
+            Ok(Cols::new(row, "busy").u64(0)? == 1)
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Reads
     // -----------------------------------------------------------------------------------------
 
@@ -681,7 +1388,7 @@ impl Object {
                 return Ok(Vec::new());
             }
             let rows = conn.query(
-                "SELECT seq, kind, rev, payload, command_id, correlation_id, at FROM crucible_events
+                "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc FROM crucible_events
                  WHERE seq > ?1 ORDER BY seq LIMIT ?2",
                 &[SqlValue::int(after), SqlValue::int(limit as u64)],
             )?;
@@ -853,14 +1560,15 @@ impl Object {
     }
 
     fn load(&self, conn: &dyn SqlConn) -> Result<Meta, HostError> {
-        let rows =
-            conn.query("SELECT version, state, state_rev FROM crucible_meta WHERE id = 1", &[])?;
+        let rows = conn
+            .query("SELECT version, state, state_rev, hlc FROM crucible_meta WHERE id = 1", &[])?;
         let row = rows.first().ok_or_else(|| HostError::corrupt("missing meta row"))?;
         let cols = Cols::new(row, "meta");
         Ok(Meta {
             version: cols.u64(0)?,
             state: cols.json(1)?,
             state_rev: u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX),
+            hlc: cols.u64(3)?,
         })
     }
 
@@ -872,8 +1580,9 @@ impl Object {
     ) -> Result<Meta, HostError> {
         let mut meta = self.load(conn)?;
         if meta.state_rev != kit.state_rev() {
+            self.refold_inline(conn, Log::Events, &meta)?;
             let rows = conn.query(
-                "SELECT seq, kind, rev, payload, command_id, correlation_id, at FROM crucible_events ORDER BY seq",
+                "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc FROM crucible_events ORDER BY seq",
                 &[],
             )?;
             let events = rows.iter().map(event_from_row).collect::<Result<Vec<_>, _>>()?;
@@ -894,17 +1603,15 @@ impl Object {
             return Ok(meta);
         }
         if kit.kind() == ObjectKind::View {
+            self.refold_inline(conn, Log::Inbox, &meta)?;
             let mut state = kit.initial(&self.address.key)?;
-            let rows = conn.query("SELECT source, event FROM crucible_inbox ORDER BY id", &[])?;
+            let rows =
+                conn.query("SELECT id, source, seq, event FROM crucible_inbox ORDER BY id", &[])?;
             for row in &rows {
-                let cols = Cols::new(row, "inbox");
-                let source = StreamId::parse(cols.str(0)?)
-                    .ok_or_else(|| HostError::corrupt("inbox source"))?;
-                let event: StoredEvent = cols.decode(1)?;
-                kit.apply(&self.address.key, &mut state, &source, &event)?;
+                let entry = inbox_entry(row)?;
+                kit.apply(&self.address.key, &mut state, &entry.source, &entry.event)?;
             }
             meta.state = state;
-            meta.version = rows.len() as u64;
         }
         // Policies keep no state to refold, and must never re-react to old events.
         meta.state_rev = kit.rev();
@@ -920,6 +1627,13 @@ impl Object {
     }
 }
 
+/// A view's inbox row (`id, source, seq, event`) as a history entry.
+fn inbox_entry(row: &Row) -> Result<HistoryEntry, HostError> {
+    let cols = Cols::new(row, "inbox");
+    let source = StreamId::parse(cols.str(1)?).ok_or_else(|| HostError::corrupt("inbox source"))?;
+    Ok(HistoryEntry { position: cols.u64(0)?, source, event: cols.decode(3)? })
+}
+
 fn event_from_row(row: &Row) -> Result<StoredEvent, HostError> {
     let cols = Cols::new(row, "event");
     Ok(StoredEvent {
@@ -931,28 +1645,29 @@ fn event_from_row(row: &Row) -> Result<StoredEvent, HostError> {
             command_id: cols.str(4)?.to_string(),
             correlation_id: cols.str(5)?.to_string(),
             at: cols.u64(6)?,
+            hlc: cols.u64(7)?,
         },
     })
 }
 
 /// Typed, bounds-checked column access.
-struct Cols<'a> {
+pub(crate) struct Cols<'a> {
     row: &'a [SqlValue],
     what: &'static str,
 }
 
 impl<'a> Cols<'a> {
-    fn new(row: &'a [SqlValue], what: &'static str) -> Self {
+    pub(crate) fn new(row: &'a [SqlValue], what: &'static str) -> Self {
         Self { row, what }
     }
 
-    fn get(&self, index: usize) -> Result<&'a SqlValue, HostError> {
+    pub(crate) fn get(&self, index: usize) -> Result<&'a SqlValue, HostError> {
         self.row.get(index).ok_or_else(|| {
             HostError::corrupt(format_args!("{}: missing column {index}", self.what))
         })
     }
 
-    fn u64(&self, index: usize) -> Result<u64, HostError> {
+    pub(crate) fn u64(&self, index: usize) -> Result<u64, HostError> {
         self.get(index)?.as_u64().ok_or_else(|| {
             HostError::corrupt(format_args!(
                 "{}: column {index} is not an unsigned integer",
@@ -961,13 +1676,13 @@ impl<'a> Cols<'a> {
         })
     }
 
-    fn i64(&self, index: usize) -> Result<i64, HostError> {
+    pub(crate) fn i64(&self, index: usize) -> Result<i64, HostError> {
         self.get(index)?.as_i64().ok_or_else(|| {
             HostError::corrupt(format_args!("{}: column {index} is not an integer", self.what))
         })
     }
 
-    fn str(&self, index: usize) -> Result<&'a str, HostError> {
+    pub(crate) fn str(&self, index: usize) -> Result<&'a str, HostError> {
         self.get(index)?.as_str().ok_or_else(|| {
             HostError::corrupt(format_args!("{}: column {index} is not text", self.what))
         })
@@ -977,7 +1692,10 @@ impl<'a> Cols<'a> {
         self.decode(index)
     }
 
-    fn decode<T: serde::de::DeserializeOwned>(&self, index: usize) -> Result<T, HostError> {
+    pub(crate) fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        index: usize,
+    ) -> Result<T, HostError> {
         serde_json::from_str(self.str(index)?)
             .map_err(|e| HostError::corrupt(format_args!("{}: column {index}: {e}", self.what)))
     }

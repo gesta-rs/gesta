@@ -52,7 +52,8 @@ pub fn derive_command(input: TokenStream) -> TokenStream {
 
 /// On an inherent `impl` block: implement `crucible_core::Aggregate` and a `Handles<C>` for
 /// each `#[handles]` function. Arguments: `state = S, event = E`, and optionally
-/// `name = "..."` (default: the type's name) and `state_rev = N`.
+/// `name = "..."` (default: the type's name) and `state_rev = N` (any `u32` constant
+/// expression).
 ///
 /// The block must have `fn evolve(state: &mut S, event: &E)`; `fn initial() -> S` is optional
 /// (default `S::default()`). A handler is `fn(state: &S, command: &C) -> Result<Vec<E>, R>`, with

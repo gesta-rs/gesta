@@ -12,14 +12,16 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
+mod archive;
 mod d1;
 mod memory;
 mod sqlite;
 mod story;
 
 /// Re-exported so tests can tune delivery limits without depending on `crucible-host`.
+pub use archive::ArchiveFaults;
 pub use crucible_host::Limits;
-pub use memory::{Faults, JournalEntry, Memory, MemoryError, Origin, Settled};
+pub use memory::{Crash, Faults, JournalEntry, Memory, MemoryError, Origin, Settled};
 pub use sqlite::SqliteConn;
 pub use story::{Story, Then};
 

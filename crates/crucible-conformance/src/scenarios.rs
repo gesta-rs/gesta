@@ -1,4 +1,4 @@
-use crucible_core::{Address, Context, Json, SendMeta, StreamId};
+use crucible_core::{Address, Json, SendMeta, StreamId};
 use crucible_host::{CommandRequest, CommandResponse, ReadAfter, Receipt, Snapshot, Token};
 use serde_json::json;
 
@@ -33,7 +33,7 @@ fn request(command_id: &str, command: &str, payload: Json) -> CommandRequest {
         meta: SendMeta {
             command_id: command_id.to_string(),
             correlation_id: command_id.to_string(),
-            context: Context::new(),
+            ..SendMeta::default()
         },
     }
 }

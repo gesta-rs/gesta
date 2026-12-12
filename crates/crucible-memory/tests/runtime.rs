@@ -1,11 +1,11 @@
 //! The in-memory runtime: refolds after upgrades, panics, dead letters, ordering under faults.
 
 use crucible_core::{
-    Address, Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Json, Keys, Model,
-    Policy, PolicyOf, SendMeta, StreamId, View, ViewOf,
+    Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Json, Keys, Model, Policy,
+    PolicyOf, SendMeta, StreamId, View, ViewOf,
 };
 use crucible_host::{CommandRequest, CommandResponse, HostError};
-use crucible_memory::{Faults, JournalEntry, Limits, Memory, Story};
+use crucible_memory::{ArchiveFaults, Crash, Faults, JournalEntry, Limits, Memory, Story};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -252,7 +252,7 @@ fn add(command_id: &str, n: u64) -> CommandRequest {
         meta: SendMeta {
             command_id: command_id.into(),
             correlation_id: command_id.into(),
-            context: Context::new(),
+            ..SendMeta::default()
         },
     }
 }
@@ -482,11 +482,16 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     let first = accepted(object.handle(&db, &add("one", 1), 1_000).unwrap().value);
     assert!(!first.token.is_empty(), "two views follow the counter");
 
-    // Turn it into what schema 1 wrote: receipts had no token column.
+    // Turn it into what schema 1 wrote: receipts had no token column, and nothing had a causal
+    // stamp (schema 3).
     for statement in [
         "CREATE TABLE old_receipts AS SELECT command_id, fingerprint, version, events, reply, at FROM crucible_receipts",
         "DROP TABLE crucible_receipts",
         "ALTER TABLE old_receipts RENAME TO crucible_receipts",
+        "ALTER TABLE crucible_meta DROP COLUMN hlc",
+        "ALTER TABLE crucible_events DROP COLUMN hlc",
+        "DROP TABLE crucible_segments",
+        "DROP TABLE crucible_refold",
         "UPDATE crucible_meta SET schema = 1",
     ] {
         db.exec(statement, &[]).unwrap();
@@ -502,7 +507,14 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
+
+    // The event from before stamps reads as stamped at its wall-clock time; the new one follows.
+    let events = object.events(&db, 0, 10).unwrap();
+    assert_eq!(events[0].meta.hlc, 0);
+    assert_eq!(events[0].meta.stamp(), crucible_core::hlc::from_millis(1_000));
+    assert_eq!(events[1].meta.stamp(), crucible_core::hlc::from_millis(3_000));
+    assert_eq!(second.hlc, events[1].meta.stamp());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -550,4 +562,873 @@ fn receipts_outlive_every_redelivery() {
     assert_eq!(limits.retention(), 6_000 + 60 * 60 * 1_000);
     let long = Limits { receipt_retention: 7 * 24 * 60 * 60 * 1_000, ..limits };
     assert_eq!(long.retention(), long.receipt_retention);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Causal stamps: an effect is stamped after its cause, however the objects' clocks disagree.
+// ---------------------------------------------------------------------------------------------
+
+/// On `Added { n }` at counter `c{i}` with `n > 0`, adds `n - 1` to counter `c{i+1}`.
+struct Relay;
+
+impl Policy for Relay {
+    const NAME: &'static str = "Relay";
+}
+
+impl PolicyOf<CounterV1> for Relay {
+    fn react(e: &Envelope<Counted>, effects: &mut Effects) {
+        let Counted::Added { n } = e.event;
+        let next = e.stream.id.strip_prefix('c').and_then(|i| i.parse::<u32>().ok());
+        if let (true, Some(i)) = (n > 0, next) {
+            effects.send::<CounterV1, Add>(&format!("c{}", i + 1), Add { n: n - 1 });
+        }
+    }
+}
+
+fn relay() -> Model {
+    Model::builder("Test")
+        .aggregate::<CounterV1>(|a| a.handles::<Add>())
+        .policy::<Relay>(|p| p.of::<CounterV1>().sends::<CounterV1, Add>())
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn effects_are_stamped_after_their_causes_across_skewed_clocks() {
+    use crucible_core::hlc;
+    const MINUTE: i64 = 60_000;
+    let memory = Memory::new(relay());
+    // Each counter's clock is off by minutes, in both directions; so are the policy's.
+    let skews = [10 * MINUTE, -10 * MINUTE, 2 * MINUTE, -15 * MINUTE, 0];
+    for (i, skew) in skews.iter().enumerate() {
+        memory.set_skew(&counter(&format!("c{i}")), *skew);
+        memory.set_skew(&Address::policy("Relay", format!("c{i}")), -skew);
+    }
+    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7 });
+    memory.set_limits(Limits { max_attempts: 1_000, ..Limits::default() }).unwrap();
+    memory.send(&counter("c0"), &add("start", 4)).unwrap();
+    memory.settle().unwrap();
+
+    let stamps: Vec<u64> = (0..5)
+        .map(|i| {
+            let events = memory.events(&StreamId::new("Counter", format!("c{i}"))).unwrap();
+            assert_eq!(events.len(), 1, "c{i}");
+            events[0].meta.hlc
+        })
+        .collect();
+    for (i, pair) in stamps.windows(2).enumerate() {
+        assert!(
+            pair[0] < pair[1],
+            "c{} {} is not after its cause c{i} {}",
+            i + 1,
+            pair[1],
+            pair[0]
+        );
+    }
+    // Stamps stay near wall-clock time: no further ahead than the fastest clock in the chain.
+    let fastest = memory.now() + 10 * MINUTE as u64;
+    assert!(stamps.iter().all(|stamp| hlc::millis(*stamp) <= fastest), "{stamps:?}");
+}
+
+#[test]
+fn a_client_passing_its_receipt_orders_its_next_command_after_it() {
+    use crucible_core::hlc;
+    let memory = Memory::new(v1());
+    memory.set_skew(&counter("ahead"), 30_000);
+    memory.set_skew(&counter("behind"), -20_000);
+    let accepted = |response: CommandResponse| match response {
+        CommandResponse::Accepted { receipt } => receipt,
+        other => panic!("{other:?}"),
+    };
+    let first = accepted(memory.send(&counter("ahead"), &add("first", 1)).unwrap());
+    assert_eq!(hlc::millis(first.hlc), memory.now() + 30_000);
+
+    // 50 s ahead of the second counter's clock, which is within the drift allowed.
+    let mut next = add("second", 1);
+    next.meta.hlc = first.hlc;
+    let second = accepted(memory.send(&counter("behind"), &next).unwrap());
+    assert!(second.hlc > first.hlc);
+    // The same, through the token a client would actually hold.
+    let token = crucible_host::Token::decode(&first.token).unwrap();
+    assert_eq!(token.hlc(), first.hlc);
+
+    // A stamp further ahead than that is refused, so a forged one cannot drag clocks forward.
+    let mut forged = add("forged", 1);
+    forged.meta.hlc = hlc::from_millis(memory.now() + 120_000);
+    let error = memory.send(&counter("behind"), &forged).unwrap_err();
+    assert!(matches!(error, HostError::ClockDrift { .. }), "{error:?}");
+    assert_eq!(memory.read(&counter("behind")).unwrap().version, 1, "nothing written");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upcasters: history written by older code is read in the current shape, everywhere.
+// ---------------------------------------------------------------------------------------------
+
+mod wallet {
+    use super::*;
+
+    /// Revision 1 was `{amount}` in whole units, revision 2 `{cents}`, revision 3 added a memo.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crucible_core::Event)]
+    #[serde(tag = "type")]
+    pub enum Moved {
+        #[event(rev = 3, upcast = [moved_v1, moved_v2])]
+        Moved { cents: u64, memo: String },
+    }
+
+    fn moved_v1(payload: Json) -> Result<Json, String> {
+        let amount = payload["amount"].as_u64().ok_or("no amount")?;
+        Ok(json!({ "type": "Moved", "cents": amount * 100 }))
+    }
+
+    fn moved_v2(mut payload: Json) -> Result<Json, String> {
+        payload["memo"] = "(before memos)".into();
+        Ok(payload)
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct Move {
+        pub cents: u64,
+        pub memo: String,
+    }
+
+    impl Command for Move {
+        const NAME: &'static str = "Move";
+        type Reply = ();
+        type Rejection = ();
+    }
+
+    pub struct Wallet;
+
+    impl Aggregate for Wallet {
+        const NAME: &'static str = "Wallet";
+        type State = u64;
+        type Event = Moved;
+
+        fn initial() -> u64 {
+            0
+        }
+
+        fn evolve(cents: &mut u64, Moved::Moved { cents: moved, .. }: &Moved) {
+            *cents += moved;
+        }
+    }
+
+    impl Handles<Move> for Wallet {
+        fn decide(_: &u64, m: &Move, _: &Cx<'_>) -> Result<Vec<Moved>, ()> {
+            Ok(vec![Moved::Moved { cents: m.cents, memo: m.memo.clone() }])
+        }
+
+        fn reply(_: &u64, _: &[Moved]) {}
+    }
+
+    pub struct Memos;
+
+    impl View for Memos {
+        const NAME: &'static str = "Memos";
+        type State = Vec<String>;
+
+        fn initial(_: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    impl ViewOf<Wallet> for Memos {
+        fn keys(_: &Envelope<Moved>) -> Keys {
+            Keys::one("all")
+        }
+
+        fn evolve(memos: &mut Vec<String>, e: &Envelope<Moved>) {
+            let Moved::Moved { memo, .. } = &e.event;
+            memos.push(memo.clone());
+        }
+    }
+
+    pub fn model() -> Model {
+        Model::builder("Test")
+            .aggregate::<Wallet>(|a| a.handles::<Move>())
+            .view::<Memos>(|v| v.of::<Wallet>())
+            .build()
+            .unwrap()
+    }
+
+    /// [`model`], archiving its history.
+    pub fn archived() -> Model {
+        Model::builder("Test")
+            .archive(ARCHIVE)
+            .aggregate::<Wallet>(|a| a.handles::<Move>())
+            .view::<Memos>(|v| v.of::<Wallet>())
+            .build()
+            .unwrap()
+    }
+
+    /// The wallet, now also counting its moves: a `STATE_REV` bump, refolded from history.
+    pub struct WalletV2;
+
+    impl Aggregate for WalletV2 {
+        const NAME: &'static str = "Wallet";
+        const STATE_REV: u32 = 2;
+        type State = (u64, u64);
+        type Event = Moved;
+
+        fn initial() -> (u64, u64) {
+            (0, 0)
+        }
+
+        fn evolve((cents, moves): &mut (u64, u64), Moved::Moved { cents: moved, .. }: &Moved) {
+            *cents += moved;
+            *moves += 1;
+        }
+    }
+
+    impl Handles<Move> for WalletV2 {
+        fn decide(_: &(u64, u64), m: &Move, _: &Cx<'_>) -> Result<Vec<Moved>, ()> {
+            Ok(vec![Moved::Moved { cents: m.cents, memo: m.memo.clone() }])
+        }
+
+        fn reply(_: &(u64, u64), _: &[Moved]) {}
+    }
+
+    impl ViewOf<WalletV2> for Memos {
+        fn keys(_: &Envelope<Moved>) -> Keys {
+            Keys::one("all")
+        }
+
+        fn evolve(memos: &mut Vec<String>, e: &Envelope<Moved>) {
+            <Memos as ViewOf<Wallet>>::evolve(memos, e);
+        }
+    }
+
+    pub fn archived_v2() -> Model {
+        Model::builder("Test")
+            .archive(ARCHIVE)
+            .aggregate::<WalletV2>(|a| a.handles::<Move>())
+            .view::<Memos>(|v| v.of::<WalletV2>())
+            .build()
+            .unwrap()
+    }
+}
+
+#[test]
+fn history_stored_at_older_revisions_is_read_in_the_current_shape() {
+    use wallet::{Memos, Move, Wallet};
+    let memory = Memory::new(wallet::model());
+    let stream = StreamId::new("Wallet", "w");
+    let old = [
+        ("Moved".to_string(), 1, json!({ "type": "Moved", "amount": 2 })),
+        ("Moved".to_string(), 2, json!({ "type": "Moved", "cents": 50 })),
+    ];
+    let seed = SendMeta { command_id: "seed".into(), ..SendMeta::default() };
+    memory.record_stored(&stream, &old, &seed).unwrap();
+    let request = CommandRequest {
+        command: "Move".into(),
+        payload: json!(Move { cents: 7, memo: "now".into() }),
+        meta: SendMeta { command_id: "now".into(), ..SendMeta::default() },
+    };
+    memory.send(&Address::aggregate(Wallet::NAME, "w"), &request).unwrap();
+    memory.settle().unwrap();
+
+    assert_eq!(memory.read(&Address::aggregate(Wallet::NAME, "w")).unwrap().state, json!(257));
+    let memos = memory.read(&Address::view(Memos::NAME, "all")).unwrap().state;
+    assert_eq!(memos, json!(["(before memos)", "(before memos)", "now"]));
+    // Storage is never rewritten.
+    let stored: Vec<(u32, Json)> =
+        memory.events(&stream).unwrap().into_iter().map(|e| (e.rev, e.payload)).collect();
+    assert_eq!(stored[0], (1, old[0].2.clone()));
+    assert_eq!(stored[1], (2, old[1].2.clone()));
+    assert_eq!(stored[2].0, 3);
+    // Readers outside the kits upcast through the model.
+    let kit = memory.model();
+    let kit = kit.aggregate(Wallet::NAME).unwrap();
+    let first = kit.upcast(memory.events(&stream).unwrap().remove(0)).unwrap();
+    assert_eq!((first.rev, &first.payload["cents"]), (3, &json!(200)));
+}
+
+#[test]
+fn events_with_no_path_to_the_current_revision_are_refused() {
+    use wallet::Wallet;
+    let memory = Memory::new(wallet::model());
+    let stream = StreamId::new("Wallet", "w");
+    let seed = |id: &str| SendMeta { command_id: id.into(), ..SendMeta::default() };
+    // Stored by newer code than is running: refused, not misread.
+    let newer = [("Moved".to_string(), 4, json!({ "type": "Moved", "cents": 1, "memo": "" }))];
+    let error = memory.record_stored(&stream, &newer, &seed("newer")).unwrap_err();
+    assert!(error.to_string().contains("stored by newer code"), "{error}");
+    // An upcaster that fails says which step.
+    let broken = [("Moved".to_string(), 1, json!({ "type": "Moved" }))];
+    let error = memory.record_stored(&stream, &broken, &seed("broken")).unwrap_err();
+    assert!(error.to_string().contains("cannot upcast Wallet event Moved from rev 1: no amount"));
+    assert_eq!(memory.read(&Address::aggregate(Wallet::NAME, "w")).unwrap().version, 0);
+
+    // A type whose kind is at rev 2 with no upcaster from rev 1 does not build into a model.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct Renamed;
+    impl Event for Renamed {
+        fn kind(&self) -> &'static str {
+            "Renamed"
+        }
+        fn rev(&self) -> u32 {
+            2
+        }
+        fn revisions() -> &'static [(&'static str, u32)] {
+            &[("Renamed", 2)]
+        }
+    }
+    struct Named;
+    impl Aggregate for Named {
+        const NAME: &'static str = "Named";
+        type State = ();
+        type Event = Renamed;
+        fn initial() {}
+        fn evolve((): &mut (), _: &Renamed) {}
+    }
+    impl Handles<Add> for Named {
+        fn decide((): &(), _: &Add, _: &Cx<'_>) -> Result<Vec<Renamed>, String> {
+            Ok(Vec::new())
+        }
+        fn reply((): &(), _: &[Renamed]) -> Json {
+            Json::Null
+        }
+    }
+    let errors = Model::builder("Test").aggregate::<Named>(|a| a.handles::<Add>()).build().err();
+    assert_eq!(
+        errors.unwrap()[0].to_string(),
+        "aggregate Named's events: Renamed has no upcaster from rev 1, so events stored at rev 1 cannot be read"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Storage watermarks: a full object refuses writes ("not yet"), and nothing dead-letters.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_full_object_refuses_writes_until_it_has_room_and_nothing_dead_letters() {
+    const PAGE: u64 = 4_096;
+    let memory = Memory::new(v1());
+    memory.send(&counter("c0"), &add("c0", 1)).unwrap();
+    memory.settle().unwrap();
+    let hot = Address::view("Trail", "all");
+    let (empty_counter, empty_view) =
+        (memory.storage(&counter("c0")).unwrap(), memory.storage(&hot).unwrap());
+    // A budget the hot view key reaches long before any one counter does.
+    let budget = empty_view + 4 * PAGE;
+    let limits = Limits { storage_budget: budget, max_attempts: 3, ..Limits::default() };
+    memory.set_limits(limits).unwrap();
+    assert!(empty_counter + 2 * PAGE < budget, "{empty_counter} vs {budget}");
+
+    for n in 1..=150u64 {
+        memory.send(&counter(&format!("c{n}")), &add(&format!("c{n}"), 1)).unwrap();
+    }
+    // Ten minutes of retries every 30 s: far more than `max_attempts`, but deferrals are not
+    // attempts.
+    memory.settle_for(10 * 60 * 1_000).unwrap();
+    let view = memory.storage(&hot).unwrap();
+    assert!(view <= budget + PAGE, "a commit overshoots by one write at most: {view} vs {budget}");
+    let applied = memory.read(&hot).unwrap().version;
+    assert!(applied < 151, "the view filled up: {applied}");
+    assert!(memory.pending().unwrap() > 0);
+    let dead =
+        memory.journal().iter().filter(|e| matches!(e, JournalEntry::DeadLettered { .. })).count();
+    assert_eq!(dead, 0);
+
+    // A full aggregate refuses commands with "not yet", answers resends, and still reads.
+    let one = |id: &str| add(id, 1);
+    let mut sent = 0;
+    let refused = loop {
+        sent += 1;
+        match memory.send(&counter("c0"), &one(&format!("more-{sent}"))) {
+            Ok(_) => assert!(sent < 1_000, "never filled"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(refused, HostError::StorageFull { .. }), "{refused:?}");
+    assert_eq!((refused.retryable(), refused.defer()), (true, Some(30_000)));
+    let resent = memory.send(&counter("c0"), &one("more-1")).unwrap();
+    assert!(matches!(resent, CommandResponse::Accepted { receipt } if receipt.duplicate));
+    assert_eq!(memory.read(&counter("c0")).unwrap().version, sent);
+
+    // With room again (archiving would make it), everything is delivered, in order, once.
+    memory.set_limits(Limits { storage_budget: u64::MAX, ..limits }).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.pending().unwrap(), 0);
+    let trail = memory.read(&hot).unwrap();
+    assert_eq!(trail.version, 151 + sent - 1);
+    let dead =
+        memory.journal().iter().filter(|e| matches!(e, JournalEntry::DeadLettered { .. })).count();
+    assert_eq!(dead, 0);
+}
+
+#[test]
+fn oversized_messages_fail_their_commit_and_lanes_are_cut_by_bytes() {
+    let memory = Memory::new(v1());
+    // An event fits a row, but the message carrying it to a view does not: nothing is written.
+    let tight = Limits { max_message_bytes: 200, ..Limits::default() };
+    memory.set_limits(tight).unwrap();
+    let error = memory.send(&counter("c"), &add("big", 1)).unwrap_err();
+    assert!(
+        matches!(&error, HostError::TooLarge { what, .. } if what.starts_with("a message to view:")),
+        "{error:?}"
+    );
+    assert_eq!(memory.read(&counter("c")).unwrap().version, 0);
+
+    // Lanes stop at `lane_bytes` (but always carry one message): one alarm per message here.
+    memory.set_limits(Limits { lane_bytes: 1, ..Limits::default() }).unwrap();
+    for n in 0..5 {
+        memory.send(&counter("c"), &add(&format!("small-{n}"), 1)).unwrap();
+    }
+    let settled = memory.settle().unwrap();
+    assert_eq!(memory.read(&Address::view("Trail", "all")).unwrap().version, 5);
+    assert!(settled.alarms >= 5, "{settled:?}");
+    memory.set_limits(Limits::default()).unwrap();
+    for n in 5..10 {
+        memory.send(&counter("c"), &add(&format!("small-{n}"), 1)).unwrap();
+    }
+    assert_eq!(memory.settle().unwrap().alarms, 1, "one alarm drains every lane");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The archive: old history leaves the object and is read back exactly.
+// ---------------------------------------------------------------------------------------------
+
+const ARCHIVE: crucible_core::Binding<crucible_core::bindings::R2> =
+    crucible_core::Binding::new("ARCHIVE");
+
+fn archived() -> Model {
+    Model::builder("Test")
+        .archive(ARCHIVE)
+        .aggregate::<CounterV1>(|a| a.handles::<Add>().handles::<Explode>())
+        .view::<SumV1>(|v| v.of::<CounterV1>())
+        .view::<Trail>(|v| v.of::<CounterV1>())
+        .build()
+        .unwrap()
+}
+
+/// The archive keys of every segment `memory`'s counter `c` and its two views have sealed.
+fn sealed_keys(memory: &Memory) -> Vec<String> {
+    let mut keys: Vec<String> =
+        [counter("c"), Address::view("Trail", "all"), Address::view("Sum", "all")]
+            .iter()
+            .flat_map(|target| memory.segments(target).unwrap())
+            .map(|segment| segment.key)
+            .collect();
+    keys.sort();
+    keys
+}
+
+/// Small segments, five rows kept locally.
+fn small_segments() -> Limits {
+    Limits { archive_keep: 5, segment_rows: 10, max_attempts: 1_000, ..Limits::default() }
+}
+
+/// Every event committed to `stream`, from the journal.
+fn committed(memory: &Memory, stream: &StreamId) -> Vec<crucible_core::StoredEvent> {
+    memory
+        .journal()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Committed { stream: s, events, .. } if s == *stream => Some(events),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn old_history_is_archived_and_read_back_exactly() {
+    let memory = Memory::new(archived());
+    memory.set_limits(small_segments()).unwrap();
+    for n in 1..=57 {
+        memory.send(&counter("c"), &add(&n.to_string(), n)).unwrap();
+    }
+    memory.settle().unwrap();
+
+    let stream = StreamId::new("Counter", "c");
+    let segments = memory.segments(&counter("c")).unwrap();
+    let ranges: Vec<(u64, u64)> = segments.iter().map(|s| (s.first, s.last)).collect();
+    assert_eq!(ranges, [(1, 10), (11, 20), (21, 30), (31, 40), (41, 50)]);
+    assert_eq!(memory.events(&stream).unwrap(), committed(&memory, &stream));
+    // The view's inbox is archived the same way, and reads back as what it applied.
+    let trail = Address::view("Trail", "all");
+    assert_eq!(memory.segments(&trail).unwrap().len(), 5);
+    let inbox: Vec<_> = memory.history(&trail).unwrap().into_iter().map(|e| e.event).collect();
+    assert_eq!(inbox, committed(&memory, &stream));
+    assert_eq!(memory.archive_keys(), sealed_keys(&memory));
+    assert_eq!(memory.archive_keys().len(), 15, "the counter and both views");
+    // Reads keep working, and state is untouched.
+    assert_eq!(memory.read(&counter("c")).unwrap().state, json!(57 * 58 / 2));
+}
+
+#[test]
+fn archiving_converges_through_lost_and_failed_writes() {
+    let memory = Memory::new(archived());
+    memory.set_limits(small_segments()).unwrap();
+    let faults =
+        ArchiveFaults { fail_put: 0.3, lose_put: 0.3, seed: 11, ..ArchiveFaults::default() };
+    memory.set_archive_faults(faults);
+    for n in 1..=57 {
+        memory.send(&counter("c"), &add(&n.to_string(), n)).unwrap();
+    }
+    memory.settle().unwrap();
+    let stream = StreamId::new("Counter", "c");
+    assert_eq!(memory.segments(&counter("c")).unwrap().len(), 5);
+    // A lost answer means the same segment is written again: same key, same bytes, no strays.
+    assert!(memory.archive_writes() > 15, "{} writes", memory.archive_writes());
+    assert_eq!(memory.archive_keys(), sealed_keys(&memory));
+    memory.set_archive_faults(ArchiveFaults::default());
+    assert_eq!(memory.events(&stream).unwrap(), committed(&memory, &stream));
+}
+
+#[test]
+fn a_bad_read_of_the_archive_is_an_error_never_wrong_history() {
+    let memory = Memory::new(archived());
+    memory.set_limits(small_segments()).unwrap();
+    for n in 1..=57 {
+        memory.send(&counter("c"), &add(&n.to_string(), n)).unwrap();
+    }
+    memory.settle().unwrap();
+    let stream = StreamId::new("Counter", "c");
+    let expected = committed(&memory, &stream);
+    memory.set_archive_faults(ArchiveFaults {
+        fail_get: 0.2,
+        corrupt_get: 0.2,
+        seed: 3,
+        ..ArchiveFaults::default()
+    });
+    let (mut good, mut refused) = (0, 0);
+    for _ in 0..50 {
+        match memory.events(&stream) {
+            Ok(events) => {
+                assert_eq!(events, expected);
+                good += 1;
+            }
+            Err(HostError::Archive(_)) => refused += 1,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert!(good > 0 && refused > 0, "{good} good, {refused} refused");
+    // A segment lost from the archive is an error, not a gap.
+    memory.set_archive_faults(ArchiveFaults::default());
+    let lost = memory.segments(&counter("c")).unwrap()[2].key.clone();
+    assert!(memory.archive_remove(&lost));
+    let error = memory.events(&stream).unwrap_err();
+    assert!(error.to_string().contains("missing from the archive"), "{error}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded refold: a `STATE_REV` (view `REV`) bump over a long or archived history.
+// ---------------------------------------------------------------------------------------------
+
+fn archived_v2() -> Model {
+    Model::builder("Test")
+        .archive(ARCHIVE)
+        .aggregate::<CounterV2>(|a| a.handles::<Add>())
+        .view::<SumV2>(|v| v.of::<CounterV2>())
+        .build()
+        .unwrap()
+}
+
+/// 57 adds (a total of 1,653) under [`small_segments`]: events and the views' inboxes 1–50
+/// archived in five segments, 51–57 local.
+fn archived_counter(limits: Limits) -> Memory {
+    let memory = Memory::new(archived());
+    memory.set_limits(limits).unwrap();
+    for n in 1..=57 {
+        memory.send(&counter("c"), &add(&n.to_string(), n)).unwrap();
+    }
+    memory.settle().unwrap();
+    assert_eq!(memory.segments(&counter("c")).unwrap().len(), 5);
+    assert_eq!(memory.segments(&Address::view("Sum", "all")).unwrap().len(), 5);
+    memory
+}
+
+fn dead_letters(memory: &Memory) -> usize {
+    memory.journal().iter().filter(|e| matches!(e, JournalEntry::DeadLettered { .. })).count()
+}
+
+#[test]
+fn a_state_rev_bump_refolds_an_archived_history_in_bounded_steps() {
+    let memory = archived_counter(Limits { refold_pages: 2, ..small_segments() });
+    memory.upgrade(archived_v2());
+
+    // Too long a history to refold within a request: "not yet" until the background refold is
+    // done, for commands and reads alike.
+    let refused = memory.send(&counter("c"), &add("58", 58)).unwrap_err();
+    assert!(matches!(refused, HostError::Refolding { through: 0, of: 57 }), "{refused:?}");
+    assert_eq!(refused.defer(), Some(crucible_host::REFOLDING_RETRY));
+    assert!(matches!(memory.read(&counter("c")), Err(HostError::Refolding { .. })));
+
+    let settled = memory.settle().unwrap();
+    // Five archived pages and the local tail, two pages an alarm, then the swap: four alarms.
+    assert_eq!(settled.alarms, 4, "{settled:?}");
+    let tally = json!({ "total": 1653, "adds": 57 });
+    assert_eq!(memory.read(&counter("c")).unwrap().state, tally);
+
+    memory.send(&counter("c"), &add("58", 58)).unwrap();
+    memory.settle().unwrap();
+    let tally = json!({ "total": 1711, "adds": 58 });
+    assert_eq!(memory.read(&counter("c")).unwrap().state, tally);
+    // The view refolded its archived inbox the same way (its delivery waited, without counting
+    // attempts), then applied the new event. Its version is still one per event applied.
+    let sum = memory.read(&Address::view("Sum", "all")).unwrap();
+    assert_eq!((sum.state, sum.version), (tally, 58));
+    assert_eq!(dead_letters(&memory), 0);
+}
+
+#[test]
+fn a_refold_converges_through_archive_faults_and_restarts() {
+    let memory = archived_counter(Limits { refold_pages: 1, ..small_segments() });
+    memory.upgrade(archived_v2());
+    memory.set_archive_faults(ArchiveFaults {
+        fail_get: 0.3,
+        corrupt_get: 0.3,
+        seed: 5,
+        ..ArchiveFaults::default()
+    });
+    let (mut alarms, mut backoffs) = (0, 0);
+    while let Err(HostError::Refolding { through, .. }) = memory.read(&counter("c")) {
+        memory.alarm(&counter("c")).unwrap();
+        // A restart (a new isolate) between every step: progress lives in storage only.
+        memory.upgrade(archived_v2());
+        if matches!(memory.read(&counter("c")), Err(HostError::Refolding { through: now, .. }) if now == through)
+        {
+            // No progress: the step fetched a page, or backed off after a bad read.
+            memory.advance(30_000);
+            backoffs += 1;
+        }
+        alarms += 1;
+        assert!(alarms < 500, "not converging");
+    }
+    assert!(backoffs > 0, "the faults never bit");
+    assert_eq!(memory.read(&counter("c")).unwrap().state, json!({ "total": 1653, "adds": 57 }));
+}
+
+#[test]
+fn a_refold_that_cannot_read_its_archive_waits_instead_of_skipping() {
+    let memory = archived_counter(Limits { refold_pages: 64, ..small_segments() });
+    memory.upgrade(archived_v2());
+    let lost = memory.segments(&counter("c")).unwrap()[1].key.clone();
+    assert!(memory.archive_remove(&lost));
+    assert!(memory.read(&counter("c")).is_err());
+    // The refold stops at the lost segment and keeps retrying, every 30 s, and never serves
+    // a state that skipped it.
+    for _ in 0..5 {
+        memory.settle_for(30_000).unwrap();
+        let error = memory.read(&counter("c")).unwrap_err();
+        assert!(matches!(error, HostError::Refolding { through: 10, of: 57 }), "{error:?}");
+    }
+}
+
+#[test]
+fn upcasters_apply_to_archived_history_when_it_is_refolded() {
+    use wallet::Move;
+    let memory = Memory::new(wallet::archived());
+    memory.set_limits(small_segments()).unwrap();
+    let stream = StreamId::new("Wallet", "w");
+    let wallet = Address::aggregate("Wallet", "w");
+    // History written by two older versions of the code: 15 events at each revision.
+    let old: Vec<(String, u32, Json)> = (0..30)
+        .map(|i| match i % 2 {
+            0 => ("Moved".to_string(), 1, json!({ "type": "Moved", "amount": 1 })),
+            _ => ("Moved".to_string(), 2, json!({ "type": "Moved", "cents": 10 })),
+        })
+        .collect();
+    let seed = SendMeta { command_id: "seed".into(), ..SendMeta::default() };
+    memory.record_stored(&stream, &old, &seed).unwrap();
+    for n in 0..5 {
+        let request = CommandRequest {
+            command: "Move".into(),
+            payload: json!(Move { cents: 7, memo: "now".into() }),
+            meta: SendMeta { command_id: format!("now-{n}"), ..SendMeta::default() },
+        };
+        memory.send(&wallet, &request).unwrap();
+    }
+    memory.settle().unwrap();
+    assert_eq!(memory.segments(&wallet).unwrap().len(), 3);
+
+    // The archive holds the rows as stored, older revisions included.
+    let stored: Vec<(u32, Json)> =
+        memory.events(&stream).unwrap().into_iter().map(|e| (e.rev, e.payload)).collect();
+    assert_eq!(stored[..2], [(1, old[0].2.clone()), (2, old[1].2.clone())]);
+
+    // A new state revision refolds the archived history: each old event upcast on the way.
+    memory.upgrade(wallet::archived_v2());
+    assert!(matches!(memory.read(&wallet), Err(HostError::Refolding { .. })));
+    memory.settle().unwrap();
+    let cents = 15 * 100 + 15 * 10 + 5 * 7;
+    assert_eq!(memory.read(&wallet).unwrap().state, json!([cents, 35]));
+    assert_eq!(dead_letters(&memory), 0);
+}
+
+/// The counter and its total, archiving, without [`Trail`] (whose state keeps every event).
+fn counted() -> Model {
+    Model::builder("Test")
+        .archive(ARCHIVE)
+        .aggregate::<CounterV1>(|a| a.handles::<Add>())
+        .view::<SumV1>(|v| v.of::<CounterV1>())
+        .build()
+        .unwrap()
+}
+
+/// What a run of [`crash_script`] leaves: the counter's state and history, the total's state,
+/// version and inbox, and every key in the archive.
+type Outcome = (Json, Vec<StoredEvent>, (Json, u64), Vec<(u64, StoredEvent)>, Vec<String>);
+
+use crucible_core::StoredEvent;
+
+/// 27 adds archived (two segments each for the counter and its total, seven rows local), a
+/// `STATE_REV` and view `REV` bump refolded through them, then one more add.
+fn crash_script(memory: &Memory) -> Outcome {
+    memory.set_limits(Limits { refold_pages: 2, ..small_segments() }).unwrap();
+    for n in 1..=27 {
+        memory.send(&counter("c"), &add(&n.to_string(), n)).unwrap();
+    }
+    memory.settle().unwrap();
+    memory.upgrade(archived_v2());
+    let sum = Address::view("Sum", "all");
+    assert!(matches!(memory.read(&counter("c")), Err(HostError::Refolding { .. })));
+    assert!(matches!(memory.read(&sum), Err(HostError::Refolding { .. })));
+    memory.settle().unwrap();
+    memory.send(&counter("c"), &add("28", 28)).unwrap();
+    memory.settle().unwrap();
+    let total = memory.read(&sum).unwrap();
+    let inbox = memory.history(&sum).unwrap().into_iter().map(|e| (e.position, e.event)).collect();
+    (
+        memory.read(&counter("c")).unwrap().state,
+        memory.events(&StreamId::new("Counter", "c")).unwrap(),
+        (total.state, total.version),
+        inbox,
+        memory.archive_keys(),
+    )
+}
+
+#[test]
+fn a_crash_at_any_step_of_archiving_or_refolding_converges() {
+    let reference = Memory::new(counted());
+    let expected = crash_script(&reference);
+    let tally = json!({ "total": 406, "adds": 28 });
+    assert_eq!(expected.0, tally);
+    assert_eq!(expected.2, (tally, 28));
+    assert_eq!(expected.4.len(), 4, "{:?}", expected.4);
+    let steps = reference.steps();
+    let mut runs = 0;
+    for step in 0..steps {
+        for crash in [Crash::Before, Crash::After] {
+            let memory = Memory::new(counted());
+            memory.crash_at(step, crash);
+            let outcome = crash_script(&memory);
+            assert!(memory.steps() > step, "step {step} never ran");
+            // Nothing lost, nothing written twice, no stray segment in the archive.
+            assert_eq!(outcome, expected, "a crash {crash:?} step {step}");
+            assert_eq!(dead_letters(&memory), 0, "a crash {crash:?} step {step}");
+            runs += 1;
+        }
+    }
+    assert!(steps > 40, "{steps} steps");
+    println!("{runs} crashed runs over {steps} steps");
+}
+
+/// `events` appended to one counter, `batch` at a time, under a storage `budget` far below the
+/// history's size: archiving keeps both the counter and its total (a hot view key) under it.
+/// Then a `STATE_REV` and `REV` bump refolds both through the archive, in 40 pages each, four
+/// pages an alarm.
+fn long_stream(events: u64, batch: u64, budget: u64) {
+    let memory = Memory::new(counted());
+    let segment_rows = events / 40;
+    let limits = Limits {
+        storage_budget: budget,
+        archive_keep: segment_rows / 5,
+        segment_rows,
+        refold_pages: 4,
+        max_attempts: 1_000,
+        ..Limits::default()
+    };
+    memory.set_limits(limits).unwrap();
+    let stream = StreamId::new("Counter", "c");
+    let sum = Address::view("Sum", "all");
+    let mut largest = 0;
+    for n in 0..events / batch {
+        let appended: Vec<Json> = (0..batch).map(|_| json!({ "type": "Added", "n": 1 })).collect();
+        let meta = SendMeta { command_id: format!("batch-{n}"), ..SendMeta::default() };
+        memory.record(&stream, &appended, &meta).unwrap();
+        memory.settle().unwrap();
+        for target in [counter("c"), sum.clone()] {
+            largest = largest.max(memory.storage(&target).unwrap());
+        }
+    }
+    assert!(largest < budget, "{largest} bytes stored at most, of {budget}");
+    assert_eq!(memory.read(&counter("c")).unwrap().state, json!(events));
+    assert!(memory.segments(&counter("c")).unwrap().len() >= 39);
+    assert!(memory.segments(&sum).unwrap().len() >= 39);
+    let history = memory.events(&stream).unwrap();
+    assert_eq!(history.len() as u64, events);
+    assert_eq!(history, committed(&memory, &stream));
+
+    memory.upgrade(archived_v2());
+    assert!(matches!(memory.read(&counter("c")), Err(HostError::Refolding { .. })));
+    assert!(matches!(memory.read(&sum), Err(HostError::Refolding { .. })));
+    let settled = memory.settle().unwrap();
+    assert!(settled.alarms >= 20, "{settled:?}");
+    let tally = json!({ "total": events, "adds": events });
+    assert_eq!(memory.read(&counter("c")).unwrap().state, tally);
+    let total = memory.read(&sum).unwrap();
+    assert_eq!((total.state, total.version), (tally, events));
+    assert_eq!(dead_letters(&memory), 0);
+}
+
+#[test]
+fn a_long_stream_stays_within_a_tiny_budget_and_refolds_in_bounded_steps() {
+    long_stream(10_000, 500, 1_000_000);
+}
+
+/// About 25 MB of events, and as much again in the total's inbox, through objects allowed 3 MB.
+/// Slow in a debug build: `cargo test --release -p crucible-memory -- --ignored`.
+#[test]
+#[ignore = "200k events: run with --release"]
+fn a_200k_event_stream_stays_within_a_tiny_budget_and_refolds_in_bounded_steps() {
+    long_stream(200_000, 1_000, 3_000_000);
+}
+
+#[test]
+fn above_the_soft_mark_the_kept_tail_is_archived_too() {
+    // A local tail far larger than the budget allows: pressure must archive into it, or the
+    // object fills up and refuses every write for good.
+    let memory = Memory::new(counted());
+    let budget = 600_000;
+    let limits = Limits {
+        storage_budget: budget,
+        archive_keep: 1_000_000,
+        segment_rows: 2_000,
+        max_attempts: 1_000,
+        ..Limits::default()
+    };
+    memory.set_limits(limits).unwrap();
+    let stream = StreamId::new("Counter", "c");
+    let mut largest = 0;
+    for n in 0..30 {
+        let events: Vec<Json> = (0..1_000).map(|_| json!({ "type": "Added", "n": 1 })).collect();
+        let meta = SendMeta { command_id: format!("batch-{n}"), ..SendMeta::default() };
+        memory.record(&stream, &events, &meta).unwrap();
+        memory.settle().unwrap();
+        largest = largest.max(memory.storage(&counter("c")).unwrap());
+    }
+    assert!(largest < budget, "{largest} bytes stored at most, of {budget}");
+    assert!(!memory.segments(&counter("c")).unwrap().is_empty());
+    assert_eq!(memory.events(&stream).unwrap(), committed(&memory, &stream));
+}
+
+#[test]
+fn a_commit_that_would_add_too_much_storage_is_refused_whole() {
+    // Each event is small, but a commit of many of them (fanned out to both views) is not: the
+    // budget's margin must cover the largest commit, so that is capped too.
+    let memory = Memory::new(counted());
+    memory.set_limits(Limits { max_commit_bytes: 200_000, ..Limits::default() }).unwrap();
+    let stream = StreamId::new("Counter", "c");
+    let seed = |id: &str| SendMeta { command_id: id.into(), ..SendMeta::default() };
+    let events = |n: usize| -> Vec<Json> { vec![json!({ "type": "Added", "n": 1 }); n] };
+    memory.record(&stream, &events(100), &seed("small")).unwrap();
+    let error = memory.record(&stream, &events(5_000), &seed("large")).unwrap_err();
+    assert!(
+        matches!(&error, HostError::TooLarge { what, .. } if what.ends_with("commit")),
+        "{error:?}"
+    );
+    assert_eq!(memory.read(&counter("c")).unwrap().version, 100, "nothing written");
 }

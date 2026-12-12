@@ -14,3 +14,6 @@ crate-type = ["cdylib", "rlib"]
 crucible-cloudflare = { workspace = true }
 crucible-conformance = { workspace = true }
 worker = { workspace = true }
+
+[features]
+rev2 = ["crucible-conformance/rev2"]

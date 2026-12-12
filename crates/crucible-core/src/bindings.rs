@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub enum BindingKind {
     D1,
     Queue,
+    R2,
 }
 
 impl fmt::Display for BindingKind {
@@ -29,6 +30,7 @@ impl fmt::Display for BindingKind {
         f.write_str(match self {
             Self::D1 => "D1 database",
             Self::Queue => "queue",
+            Self::R2 => "R2 bucket",
         })
     }
 }
@@ -43,6 +45,13 @@ pub enum D1 {}
 
 impl Kind for D1 {
     const KIND: BindingKind = BindingKind::D1;
+}
+
+/// An R2 bucket (a model's history archive: [`crate::ModelBuilder::archive`]).
+pub enum R2 {}
+
+impl Kind for R2 {
+    const KIND: BindingKind = BindingKind::R2;
 }
 
 /// A queue whose messages are `M` (serialised as JSON).

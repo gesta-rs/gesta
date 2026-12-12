@@ -1,4 +1,5 @@
-//! The command line every infra program shares: `plan`, `deploy`, `destroy`, `outputs`, `unlock`.
+//! The command line every infra program shares: `plan`, `deploy`, `destroy`, `outputs`,
+//! `unprotect`, `unlock`.
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
@@ -18,11 +19,12 @@ const USAGE: &str = "\
 usage: <program> <command> [--stage STAGE] [--yes]
 
 commands:
-  plan      show what a deploy would change
-  deploy    apply the program's resources (asks first unless --yes)
-  destroy   delete everything this stage deployed (asks first unless --yes)
-  outputs   print the stack's outputs from the current state
-  unlock    remove the stage's lock after a run that died
+  plan           show what a deploy would change
+  deploy         apply the program's resources (asks first unless --yes)
+  destroy        delete everything this stage deployed (asks first unless --yes)
+  outputs        print the stack's outputs from the current state
+  unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
+  unlock         remove the stage's lock after a run that died
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.";
 
@@ -63,12 +65,14 @@ pub struct Cli<'a, S> {
 
 struct Args {
     command: String,
+    /// The resource `unprotect` names.
+    target: Option<String>,
     stage: Option<String>,
     yes: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let (mut command, mut stage, mut yes) = (None, None, false);
+    let (mut command, mut target, mut stage, mut yes) = (None, None, None, false);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -81,10 +85,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             other if command.is_none() => command = Some(other.to_owned()),
+            other if command.as_deref() == Some("unprotect") && target.is_none() => {
+                target = Some(other.to_owned());
+            }
             other => return Err(format!("unexpected argument {other}")),
         }
     }
-    Ok(Args { command: command.ok_or("no command given")?, stage, yes })
+    let command: String = command.ok_or("no command given")?;
+    if command == "unprotect" && target.is_none() {
+        return Err("unprotect needs the id of a resource".into());
+    }
+    Ok(Args { command, target, stage, yes })
 }
 
 fn print_report(out: &mut dyn Write, report: &Report) {
@@ -198,6 +209,24 @@ impl<S: StateStore> Cli<'_, S> {
             return Ok(0);
         }
         let session = self.engine.open(stage)?;
+        if let Some(fqn) = args.target.as_deref().filter(|_| args.command == "unprotect") {
+            let question = format!("Let plans delete or replace {fqn} in {stage}?");
+            if !args.yes && !confirm(input, out, &question) {
+                let _ = writeln!(out, "Cancelled; nothing changed.");
+                return Ok(1);
+            }
+            let done = session.unprotect(fqn)?;
+            let _ = writeln!(
+                out,
+                "{}",
+                if done {
+                    format!("Unprotected {fqn} in {stage}. A deploy that protects it again will.")
+                } else {
+                    format!("{fqn} is not a protected resource of {stage}; nothing changed.")
+                }
+            );
+            return Ok(if done { 0 } else { 1 });
+        }
         let mut stack = session.stack();
         (self.program)(&mut stack);
         let plan: Plan = match args.command.as_str() {

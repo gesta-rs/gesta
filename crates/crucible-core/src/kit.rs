@@ -11,7 +11,23 @@ use crate::{
 pub struct EventMeta {
     pub command_id: String,
     pub correlation_id: String,
+    /// Business time: the wall clock of the object that committed the event.
     pub at: Millis,
+    /// Causal stamp ([`crate::hlc`]). Zero for events stored before stamps existed: use
+    /// [`EventMeta::stamp`], which falls back to `at`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hlc: u64,
+}
+
+impl EventMeta {
+    /// The event's causal stamp; for events stored before stamps existed, its wall-clock time.
+    pub fn stamp(&self) -> u64 {
+        if self.hlc == 0 { crate::hlc::from_millis(self.at) } else { self.hlc }
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// An event as persisted: `seq` is its position in its stream, starting at 1.
@@ -32,6 +48,11 @@ pub struct SendMeta {
     pub correlation_id: String,
     #[serde(default, skip_serializing_if = "Context::is_empty")]
     pub context: Context,
+    /// The causal stamp of what caused this command (an event a policy reacted to, a receipt a
+    /// client passes back): the events it records are stamped after it. Not part of the
+    /// idempotency fingerprint.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hlc: u64,
 }
 
 /// What travels between objects through outboxes.
@@ -81,6 +102,7 @@ impl std::fmt::Display for Target {
             Self::Object(address) => address.fmt(f),
             Self::Binding { kind: BindingKind::Queue, name } => write!(f, "queue:{name}"),
             Self::Binding { kind: BindingKind::D1, name } => write!(f, "d1:{name}"),
+            Self::Binding { kind: BindingKind::R2, name } => write!(f, "r2:{name}"),
         }
     }
 }
@@ -119,6 +141,8 @@ pub struct HandleInput<'a> {
     pub payload: &'a Json,
     pub meta: &'a SendMeta,
     pub now: Millis,
+    /// Stamp of the first event this commit records ([`crate::hlc::next`]); the rest follow it.
+    pub hlc: u64,
 }
 
 /// Input to [`AggregateKit::record`]: events decided elsewhere (imports, test fixtures).
@@ -128,8 +152,14 @@ pub struct RecordInput<'a> {
     pub state: Option<&'a Json>,
     pub version: u64,
     pub events: &'a [Json],
+    /// For history written by older code (stories' `given_stored`): the kind and revision each
+    /// of `events` was stored at, in order. Those are upcast to be applied, but stored and sent as
+    /// given. Empty: every event is at its current revision.
+    pub stored_as: &'a [(String, u32)],
     pub meta: &'a SendMeta,
     pub now: Millis,
+    /// Stamp of the first event, as in [`HandleInput::hlc`].
+    pub hlc: u64,
 }
 
 /// Everything a host must persist atomically for an accepted command.
@@ -161,7 +191,15 @@ pub trait AggregateKit: Send + Sync {
     /// Fans out to views only: history never re-triggers policies.
     fn record(&self, input: RecordInput<'_>) -> Result<Commit, KitError>;
     /// Rebuild state from the full event log (after a `STATE_REV` bump).
-    fn refold(&self, events: &[StoredEvent]) -> Result<Json, KitError>;
+    fn refold(&self, events: &[StoredEvent]) -> Result<Json, KitError> {
+        self.fold(self.initial()?, events)
+    }
+    /// Continue a refold: evolve `state` with the next `events` of the log, oldest first. Events
+    /// must already be at their current revision ([`crate::Model::upcast`]).
+    fn fold(&self, state: Json, events: &[StoredEvent]) -> Result<Json, KitError>;
+    /// `event` brought up to the current revision of its kind ([`crate::upcast`]), for readers
+    /// of history outside the kit (the host's history reader, archives).
+    fn upcast(&self, event: StoredEvent) -> Result<StoredEvent, KitError>;
 }
 
 /// A view or a policy, erased to JSON.

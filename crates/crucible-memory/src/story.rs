@@ -7,8 +7,7 @@
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 
 use crucible_core::{
-    Address, Aggregate, Command, Context, Handles, Json, Migration, Millis, Model, SendMeta,
-    StreamId, View,
+    Address, Aggregate, Command, Handles, Json, Migration, Millis, Model, SendMeta, StreamId, View,
     bindings::{Binding, D1, Queue},
 };
 use crucible_host::{CommandRequest, CommandResponse, Limits};
@@ -24,7 +23,7 @@ fn meta(command_id: &str) -> SendMeta {
     SendMeta {
         command_id: command_id.to_string(),
         correlation_id: command_id.to_string(),
-        context: Context::new(),
+        ..SendMeta::default()
     }
 }
 
@@ -99,6 +98,28 @@ impl Story {
         match self.memory.record(&stream, &events, &meta(&command_id)) {
             Ok(CommandResponse::Accepted { .. }) => {}
             other => panic!("story: given {stream} {}: {other:?}", describe(&events)),
+        }
+        self.settle("given");
+        self
+    }
+
+    /// History written by older code: one event of `A` as it was stored, at revision `rev` of
+    /// `kind`, e.g. `given_stored::<Account>("a-1", "Opened", 1, json!({…}))`. It is stored as
+    /// given and upcast whenever it is read, by the aggregate and by views alike.
+    pub fn given_stored<A: Aggregate>(
+        mut self,
+        id: &str,
+        kind: &str,
+        rev: u32,
+        payload: Json,
+    ) -> Self {
+        self.seeded += 1;
+        let stream = StreamId::new(A::NAME, id);
+        let command_id = format!("story-given-{}", self.seeded);
+        let stored = [(kind.to_string(), rev, payload)];
+        match self.memory.record_stored(&stream, &stored, &meta(&command_id)) {
+            Ok(CommandResponse::Accepted { .. }) => {}
+            other => panic!("story: given stored {stream} {kind} rev {rev}: {other:?}"),
         }
         self.settle("given");
         self

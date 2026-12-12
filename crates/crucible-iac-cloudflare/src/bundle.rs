@@ -9,17 +9,19 @@ use crate::worker::Module;
 pub const WORKER_BUILD_VERSION: &str = "0.9.";
 
 /// How to run worker-build.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildOptions {
     pub release: bool,
     /// `--panic-unwind`: a panic becomes a rolled-back request rather than a trapped instance
     /// (needs a nightly toolchain with `rust-src`; see `crucible-cloudflare`).
     pub panic_unwind: bool,
+    /// Cargo features of the Worker crate to build with.
+    pub features: Vec<String>,
 }
 
 impl Default for BuildOptions {
     fn default() -> Self {
-        Self { release: true, panic_unwind: true }
+        Self { release: true, panic_unwind: true, features: Vec::new() }
     }
 }
 
@@ -53,6 +55,10 @@ impl Bundle {
         }
         if options.panic_unwind {
             command.arg("--panic-unwind");
+        }
+        if !options.features.is_empty() {
+            // worker-build passes what follows the crate's path on to `cargo build`.
+            command.arg(".").arg("--features").arg(options.features.join(","));
         }
         let status = command
             .current_dir(crate_dir)

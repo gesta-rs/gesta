@@ -25,7 +25,11 @@ fn the_model_is_valid() {
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!(
         bindings,
-        [("ALERTS", crucible_core::BindingKind::Queue), ("LEDGER", crucible_core::BindingKind::D1)]
+        [
+            ("ALERTS", crucible_core::BindingKind::Queue),
+            ("ARCHIVE", crucible_core::BindingKind::R2),
+            ("LEDGER", crucible_core::BindingKind::D1)
+        ]
     );
     assert_eq!(manifest.projections, vec!["Accounts"]);
 }

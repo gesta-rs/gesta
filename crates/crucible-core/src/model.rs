@@ -1,6 +1,7 @@
 //! The model registry: typed registration at the edges, JSON kits in the middle.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
@@ -29,6 +30,24 @@ fn encode<T: Serialize>(what: impl fmt::Display, value: &T) -> Result<Json, KitE
     serde_json::to_value(value).map_err(|e| KitError::encode(what, e))
 }
 
+/// Decode an event of `A` as stored at revision `rev` of `kind`: the one place stored events are
+/// read, so every reader upcasts them the same way.
+fn decode_stored<A: Aggregate>(kind: &str, rev: u32, payload: &Json) -> Result<A::Event, KitError> {
+    let upcasters = <A::Event as Event>::upcasters();
+    let (read, payload) = crate::upcast::upcast(upcasters, A::NAME, kind, rev, payload)?;
+    let event: A::Event = decode(format_args!("{} event {kind}", A::NAME), &payload)?;
+    if event.rev() != read {
+        return Err(KitError::Revision {
+            aggregate: A::NAME.into(),
+            kind: kind.into(),
+            stored: rev,
+            read,
+            current: event.rev(),
+        });
+    }
+    Ok(event)
+}
+
 fn envelope<A: Aggregate>(
     source: &StreamId,
     event: &StoredEvent,
@@ -37,9 +56,10 @@ fn envelope<A: Aggregate>(
         stream: source.clone(),
         seq: event.seq,
         at: event.meta.at,
+        hlc: event.meta.stamp(),
         command_id: event.meta.command_id.clone(),
         correlation_id: event.meta.correlation_id.clone(),
-        event: decode(format_args!("{} event {}", A::NAME, event.kind), &event.payload)?,
+        event: decode_stored::<A>(&event.kind, event.rev, &event.payload)?,
     })
 }
 
@@ -170,22 +190,23 @@ impl<A: Aggregate> AggregateKitImpl<A> {
         reply: Json,
         meta: &SendMeta,
         now: crate::Millis,
+        hlc: u64,
         to_policies: bool,
     ) -> Result<Commit, KitError> {
         let stream = StreamId::new(A::NAME, id);
-        let event_meta = EventMeta {
-            command_id: meta.command_id.clone(),
-            correlation_id: meta.correlation_id.clone(),
-            at: now,
-        };
         let mut stored = Vec::with_capacity(events.len());
-        for (offset, event) in (1u64..).zip(events) {
+        for (offset, event) in (0u64..).zip(events) {
             stored.push(StoredEvent {
-                seq: version + offset,
+                seq: version + offset + 1,
                 kind: event.kind().to_string(),
                 rev: event.rev(),
                 payload: encode(format_args!("{} event {}", A::NAME, event.kind()), event)?,
-                meta: event_meta.clone(),
+                meta: EventMeta {
+                    command_id: meta.command_id.clone(),
+                    correlation_id: meta.correlation_id.clone(),
+                    at: now,
+                    hlc: hlc.saturating_add(offset),
+                },
             });
         }
         // Fan-out happens here, at commit time, so deliveries are persisted with the events.
@@ -271,6 +292,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
                 reply,
                 input.meta,
                 input.now,
+                input.hlc,
                 true,
             )?)),
         }
@@ -279,13 +301,16 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
     fn record(&self, input: RecordInput<'_>) -> Result<Commit, KitError> {
         let mut state = self.state(input.state)?;
         let mut events = Vec::with_capacity(input.events.len());
-        for json in input.events {
-            let event: A::Event = decode(format_args!("{} event", A::NAME), json)?;
+        for (index, json) in input.events.iter().enumerate() {
+            let event: A::Event = match input.stored_as.get(index) {
+                Some((kind, rev)) => decode_stored::<A>(kind, *rev, json)?,
+                None => decode(format_args!("{} event", A::NAME), json)?,
+            };
             A::evolve(&mut state, &event);
             events.push(event);
         }
         // History (seeded or imported) reaches views but never re-triggers policies.
-        self.commit(
+        let mut commit = self.commit(
             input.id,
             input.version,
             &state,
@@ -293,18 +318,49 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
             Json::Null,
             input.meta,
             input.now,
+            input.hlc,
             false,
-        )
+        )?;
+        // History written by older code is stored, and sent, as that code wrote it.
+        for (index, ((kind, rev), json)) in input.stored_as.iter().zip(input.events).enumerate() {
+            let as_stored = |event: &mut StoredEvent| {
+                event.kind.clone_from(kind);
+                event.rev = *rev;
+                event.payload.clone_from(json);
+            };
+            // Committed events are in input order.
+            let Some(event) = commit.events.get_mut(index) else { continue };
+            let seq = event.seq;
+            as_stored(event);
+            for outgoing in &mut commit.outbox {
+                if let Message::Event { event, .. } = &mut outgoing.message
+                    && event.seq == seq
+                {
+                    as_stored(event);
+                }
+            }
+        }
+        Ok(commit)
     }
 
-    fn refold(&self, events: &[StoredEvent]) -> Result<Json, KitError> {
-        let mut state = A::initial();
+    fn fold(&self, state: Json, events: &[StoredEvent]) -> Result<Json, KitError> {
+        let mut state = self.state(Some(&state))?;
         for stored in events {
-            let event: A::Event =
-                decode(format_args!("{} event {}", A::NAME, stored.kind), &stored.payload)?;
+            let event = decode_stored::<A>(&stored.kind, stored.rev, &stored.payload)?;
             A::evolve(&mut state, &event);
         }
         encode(format_args!("{} state", A::NAME), &state)
+    }
+
+    fn upcast(&self, mut event: StoredEvent) -> Result<StoredEvent, KitError> {
+        let upcasters = <A::Event as Event>::upcasters();
+        let (rev, payload) =
+            crate::upcast::upcast(upcasters, A::NAME, &event.kind, event.rev, &event.payload)?;
+        if let Cow::Owned(payload) = payload {
+            event.payload = payload;
+        }
+        event.rev = rev;
+        Ok(event)
     }
 }
 
@@ -503,6 +559,8 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
                         command_id,
                         correlation_id: event.meta.correlation_id.clone(),
                         context: Context::new(),
+                        // What the command records is stamped after the event that caused it.
+                        hlc: event.meta.stamp(),
                     },
                 },
             });
@@ -589,10 +647,21 @@ pub struct ModelBuilder {
     projections: Vec<ProjectionReg>,
     /// Bindings objects use: (name, kind, what uses it).
     bindings: Vec<(&'static str, BindingKind, String)>,
+    archive: Option<&'static str>,
     errors: Vec<DefinitionError>,
 }
 
 impl ModelBuilder {
+    /// Archive old history to the R2 bucket bound as `bucket`: objects seal their oldest events
+    /// (and views their inbox) into segments there and read them back when needed, so history is
+    /// not bounded by an object's storage. Without it, an object that fills its storage budget
+    /// refuses writes until it has room.
+    pub fn archive(mut self, bucket: Binding<crate::bindings::R2>) -> Self {
+        self.archive = Some(bucket.name());
+        self.bindings.push((bucket.name(), BindingKind::R2, "the history archive".into()));
+        self
+    }
+
     /// Override the Durable Object class name (default `{Model}Domain`).
     pub fn class_name(mut self, class_name: impl Into<String>) -> Self {
         self.class_name = Some(class_name.into());
@@ -635,6 +704,11 @@ impl ModelBuilder {
                 name: A::NAME.into(),
                 error,
             });
+        }
+        let (revisions, upcasters) =
+            (<A::Event as Event>::revisions(), <A::Event as Event>::upcasters());
+        for problem in crate::upcast::check(revisions, upcasters) {
+            self.errors.push(DefinitionError::Upcasters { aggregate: A::NAME.into(), problem });
         }
         self.aggregates.push(AggregateReg {
             name: A::NAME,
@@ -925,6 +999,7 @@ impl ModelBuilder {
             policies,
             projections,
             bindings,
+            archive: self.archive.map(str::to_string),
         }
     }
 }
@@ -954,6 +1029,7 @@ fn binding_tag(kind: BindingKind) -> &'static str {
     match kind {
         BindingKind::Queue => "queue",
         BindingKind::D1 => "d1",
+        BindingKind::R2 => "r2",
     }
 }
 
@@ -967,6 +1043,7 @@ pub struct Model {
     policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     projections: Vec<&'static str>,
     bindings: Vec<RequiredBinding>,
+    archive: Option<String>,
 }
 
 impl Model {
@@ -979,8 +1056,14 @@ impl Model {
             consumers: Vec::new(),
             projections: Vec::new(),
             bindings: Vec::new(),
+            archive: None,
             errors: Vec::new(),
         }
+    }
+
+    /// The R2 binding old history is archived to, if any ([`ModelBuilder::archive`]).
+    pub fn archive(&self) -> Option<&str> {
+        self.archive.as_deref()
     }
 
     pub fn name(&self) -> &str {
@@ -1211,7 +1294,7 @@ mod tests {
     }
 
     fn meta(id: &str) -> SendMeta {
-        SendMeta { command_id: id.into(), correlation_id: id.into(), context: Context::new() }
+        SendMeta { command_id: id.into(), correlation_id: id.into(), ..SendMeta::default() }
     }
 
     fn model() -> Model {
@@ -1237,6 +1320,7 @@ mod tests {
                 payload: &payload,
                 meta: &meta("cmd-1"),
                 now: 42,
+                hlc: 9_000,
             })
             .unwrap();
         let Handled::Accepted(commit) = handled else { panic!("expected accept") };
@@ -1245,6 +1329,7 @@ mod tests {
         assert_eq!(commit.reply, json!(3));
         assert_eq!(commit.events[0].seq, 1);
         assert_eq!(commit.events[0].meta.at, 42);
+        assert_eq!(commit.events[0].meta.hlc, 9_000);
         let targets: Vec<String> = commit.outbox.iter().map(|o| o.target.to_string()).collect();
         assert_eq!(targets, vec!["view:Total/all", "policy:Echo/c-1"]);
     }
@@ -1264,6 +1349,7 @@ mod tests {
                 payload: &payload,
                 meta: &meta("cmd-2"),
                 now: 0,
+                hlc: 1,
             })
             .unwrap();
         assert_eq!(handled, Handled::Rejected { rejection: json!("zero") });
@@ -1279,13 +1365,20 @@ mod tests {
             kind: "Added".into(),
             rev: 1,
             payload: json!({"type": "Added", "n": 2}),
-            meta: EventMeta { command_id: "x".into(), correlation_id: "corr".into(), at: 0 },
+            meta: EventMeta {
+                command_id: "x".into(),
+                correlation_id: "corr".into(),
+                at: 0,
+                hlc: 77,
+            },
         };
         let first = policy.apply("c-1", &mut Json::Null, &source, &event).unwrap();
         let again = policy.apply("c-1", &mut Json::Null, &source, &event).unwrap();
         assert_eq!(first, again);
         let Message::Command { meta, .. } = &first[0].message else { panic!("expected command") };
         assert_eq!(meta.correlation_id, "corr");
+        // What the command records is stamped after the event that caused it.
+        assert_eq!(meta.hlc, 77);
         assert_eq!(first[0].target, Address::aggregate("Counter", "echo").into());
         // Policy ids live in a namespace callers cannot use, so a caller cannot pre-empt one.
         assert!(meta.command_id.starts_with(crate::RESERVED_ID_PREFIX), "{}", meta.command_id);
@@ -1333,7 +1426,12 @@ mod tests {
             kind: "Added".into(),
             rev: 1,
             payload: json!({"type": "Added", "n": n}),
-            meta: EventMeta { command_id: "x".into(), correlation_id: "corr".into(), at: 0 },
+            meta: EventMeta {
+                command_id: "x".into(),
+                correlation_id: "corr".into(),
+                at: 0,
+                hlc: 77,
+            },
         };
         let first = policy.apply("c-1", &mut Json::Null, &source, &event(2)).unwrap();
         assert_eq!(first, policy.apply("c-1", &mut Json::Null, &source, &event(2)).unwrap());

@@ -484,7 +484,7 @@ Choices made with the user:
 
 | Milestone | Track | Needs |
 |---|---|---|
-| M6 History at scale: guards, watermarks, upcasters, bounded refold, R2 archive, HLC stamps | runtime | — |
+| M6 History at scale: guards, watermarks, upcasters, bounded refold, R2 archive, HLC stamps ✅ | runtime | — |
 | M7 Colors, secret sources, encrypted state | IaC | — |
 | M8 Interleaving explorer, directory, catch-up, backfill with an ordered merge | runtime | M6 (history reader, upcasters, HLC) |
 | M9 Remote state on a Durable Object, stack references | IaC | M7 (encryption, secret sources) |
@@ -542,111 +542,166 @@ encryption is to retrofit. Every milestone ends as the earlier ones did:
   - `CLICOLOR_FORCE` and `FORCE_COLOR` (non-empty) force it on.
   - Otherwise colour follows the TTY.
 
-**M6: History at scale (large journals)** — planned.
+**M6: History at scale (large journals)** — ✅ done 2026-12-11.
 
-*Why.* An object fails long before 10 GB:
-- A `STATE_REV` bump refolds the whole log in one query and one transaction (`Object::load_aggregate`).
-- A view's `REV` bump reads its whole inbox.
+*Why.* An object failed long before 10 GB. A `STATE_REV` bump refolded the whole log in one transaction, a view's
+`REV` bump read its whole inbox, and nothing stopped a write at the platform's limit.
 
-Both are bounded by the isolate's memory and the 30 s CPU limit. Hot view keys, whose inbox takes rows from every
-source, fill fastest.
+What shipped:
+- **Commit guards.** Over a cap, a commit fails with `HostError::TooLarge` → 413, and nothing is written. The caps
+  (`Limits`):
+  - each stored value (state, event, reply): `max_value_bytes`, 4 MB;
+  - each outbox message: `max_message_bytes`, 7 MB;
+  - the storage one commit adds: `max_commit_bytes`, 500 MB (`CRUCIBLE_MAX_COMMIT_BYTES`). It is measured with
+    `databaseSize` before and after, inside the transaction, so it counts what the platform counts, indexes
+    included;
+  - D1 projection statements: D1's 100 KB per statement and 2 MB per value (`D1_MAX_SQL_BYTES`,
+    `D1_MAX_VALUE_BYTES`).
 
-Scope:
-- **Commit guards.** Caps on each event payload, the state snapshot and outbox bodies:
-  - defaults below the 8 MB row limit with a margin, and configurable;
-  - D1 projection statements are kept under D1's 2 MB and 100 KB limits.
-
-  A commit over a cap fails cleanly (`HostError::TooLarge` → 413, nothing written) instead of failing in the
-  platform mid-transaction.
-- **Storage watermarks.** After each write, compare `databaseSize` with a budget (default 9 × 10⁹ bytes,
-  `CRUCIBLE_STORAGE_BUDGET`; memory uses `page_count − freelist_count`).
-  - Above the soft mark: log, and schedule archiving.
-  - Above the hard mark: refuse commands and deliveries with 507 + `Retry-After`. Senders retry a 507 without
-    counting it toward `max_attempts`. Reads and archiving carry on.
-  - `SQLITE_FULL` is never reached inside a commit.
-- **Upcasters.**
-  - A registry per event kind: `rev n → n+1` functions over JSON (builder, plus `#[event(rev = 3, upcast = …)]`
-    sugar).
-  - The model refuses to build if a revision has no path to the current one.
-  - Applied in one place, the decoding of a `StoredEvent`, so refold, consumers, history reads and archives all see
-    the current shape.
-  - Storage is never rewritten.
+  Lanes are cut by bytes as well as rows (`lane_bytes`, 8 MB).
+- **Storage watermarks.** The budget is `storage_budget`: 9 × 10⁹ bytes, `CRUCIBLE_STORAGE_BUDGET`.
+  - It is checked before each command and delivery. At or above it, `StorageFull` → 507 + `Retry-After: 30`, and
+    senders retry without counting an attempt. Reads, drains and archiving carry on.
+  - The soft mark is 70% of the budget. Above it, archiving runs at once, and the kept tail goes too.
+  - A commit admitted below the budget can cross it by at most `max_commit_bytes`. Budget plus cap must stay under
+    10 GB (the defaults make 9.5 GB), so `SQLITE_FULL` is never reached inside a commit.
+  - The admin route `storage` and `Client::storage` report an object's size.
+- **Upcasters** live on the event type: `#[event(rev = 3, upcast = [v1_to_v2, v2_to_v3])]`, or
+  `Event::upcasters`.
+  - They chain from the stored revision in `decode_stored`. That is the one place stored events are decoded, so the
+    fold, consumers and refold (archived segments included) all see the current shape.
+  - The model refuses to build when a revision has no path to the current one.
+  - Storage is never rewritten. History reads return events exactly as stored, with their `rev`.
   - Stories gain `given_stored(kind, rev, json)`.
-- **Bounded refold.** A `refold` job folds pages (bounded by rows and bytes) into a staging row holding
-  `through_seq`.
-  - Until it finishes, commands answer 503 + `Retry-After`: the new code cannot read the old state.
-  - Histories small enough and entirely local still refold inline, as today.
-  - Views refold their inbox the same way.
-- **R2 archive** (opt-in per model: `ModelBuilder::archive(Binding<R2>)`).
-  - What is sealed: aggregates seal their oldest events into segments, and views seal their inbox. A local tail stays
-    behind (configurable).
-  - Segment format: JSON Lines of rows exactly as stored (stored `rev`, payload text). Compressed with pure-Rust gzip
-    (`miniz_oxide`), if the wasm growth is acceptable. Byte-for-byte deterministic. Keyed by
-    `{model}/{object-hash}/{first:020}-{last:020}`.
-  - Each step is bounded and idempotent:
-    1. PUT with a sha256 checksum;
-    2. one transaction records the segment in `crucible_segments` (first, last, key, sha256, bytes, count) and
-       deletes the rows.
+- **Bounded refold.** A `STATE_REV` or view `REV` bump refolds inline only when the log fits in one page and
+  nothing of it is archived, as before. Otherwise:
+  - a staged row (`crucible_refold`: rev, through, state) is advanced by the alarm, up to `refold_pages` (16) pages
+    per alarm;
+  - a page is up to `segment_rows` local rows or one archived segment. The segment is fetched outside the
+    transaction (`RefoldStep::{Idle, More, Fetch, Done}`);
+  - then the staged state is swapped in.
 
-    A crash anywhere converges: the retry rewrites identical bytes.
-  - Object schema v3 adds `crucible_segments` and the staging row.
-- **History reader.** A resumable cursor over segments, then the local tail, with upcasting and checksum
-  verification.
-  - It sits behind an async `Archive` trait:
-    - memory: a map with fault injection (lost put acks, failed or corrupt gets);
-    - Cloudflare: the R2 binding.
-  - Used by refold, the admin `events` read and M8's backfill.
-  - A missing or corrupt segment is a loud, retried error, never skipped.
-  - Nothing async enters the sync commit section: commands touch only the snapshot and the tail.
-- **Hybrid logical clocks (HLC).** Every event gets a causal stamp, alongside `at`, which stays business time.
-  - Encoding: a `u64` of 48 bits of milliseconds and a 16-bit counter.
-  - Every object keeps its own clock in `crucible_meta`.
-  - A commit stamps its events from `max(now, own + 1, incoming + 1)`, consecutively. `incoming` is the largest stamp
-    the command carries.
+  Until the swap, commands, deliveries and reads answer `Refolding{through, of}` → 503 + `Retry-After: 5`, with
+  the progress in the message. A deploy of a newer revision during a refold restarts it.
+- **R2 archive**, opt-in per model with `ModelBuilder::archive(Binding<R2>)`. It covers aggregate events and view
+  inboxes.
+  - Segment format: JSON Lines, a `segment-v1` header (object, log, range), then rows exactly as stored.
+  - Key: `{model}/{sha256(object)[..32]}/{log}-{first:020}-{last:020}.jsonl`.
+  - Three steps, each a transaction or one call:
+    1. `plan_archive` writes a pending `crucible_segments` row (range, key, sha256, bytes, count);
+    2. the platform PUTs the bytes with their sha256, which R2 checks;
+    3. `seal_segment` marks the row sealed and deletes the rows.
+
+    A crash anywhere converges. A pending segment's bytes are rebuilt from its rows and must hash the same.
+  - When it runs: after a commit, once `archive_keep` (1,000) + `segment_rows` (10,000) rows are local, or at once
+    above the soft mark. Segments are also capped at `segment_bytes` (16 MB).
+- **History reader.** An async `Archive` trait (put, get) has two implementations:
+  - memory: `MemoryArchive`, with `ArchiveFaults` (lost put acks, failed puts, failed or corrupt gets);
+  - Cloudflare: `R2Archive`.
+
+  It reads segments, then the local tail, a page at a time. Each segment's checksum, header and range are
+  verified. A missing or corrupt segment is an error that is retried, never skipped. Refold uses it, and so does
+  the admin `events` route (`GET /_crucible/events/{aggregate}/{id}?after=SEQ`, paged). Nothing async enters the
+  commit section.
+- **Hybrid logical clocks.**
+  - Encoding: `ms << 10 | counter`. 1,024 stamps per millisecond; the counter carries into the milliseconds part.
+  - Each object keeps its clock in `crucible_meta`. A commit stamps its events consecutively, from
+    `hlc::next(now, own, incoming)`.
   - Stamps travel with what is sent:
-    - deliveries carry their event's stamp;
-    - commands that policies, sagas and timers send carry the stamp of the event that triggered them;
-    - receipts and consistency tokens carry one, so a client that passes its token gets a later stamp.
-  - Consumers advance their clocks on every delivery.
-  - The guarantee: a cause always has a smaller stamp than its effect, across objects and machines, regardless of
-    clock skew.
-  - Drift: a client's token stamped more than `max_drift` (default 60 s) ahead of the local clock is refused, so a
-    forged token cannot drag clocks into the future. Internal messages over the bound are logged.
-  - Exposed as `Envelope::hlc`.
-  - Schema v3 adds the column. Events stored earlier get `at` shifted left 16 bits (counter 0).
-  - **It lands now, ahead of its readers (M8, M10, M13): only events stored after it get a causal stamp, so history
-    written in the meantime could only be ordered by wall clock.**
-- **IaC:**
-  - `R2Bucket` provider (create, delete), `Binding<R2>`, and `.r2(BINDING, &bucket)`;
-  - `dev` renders `r2_buckets`;
-  - `Stack::protect(&handle)` refuses to destroy a resource. The archive bucket holds history, so the bank protects
-    it.
-  - Deleting a non-empty bucket needs an explicit `force_destroy` prop (test stages set it).
+    - deliveries carry their event's stamp, and consumers advance their clocks on every delivery;
+    - policy commands carry their trigger's stamp;
+    - receipts and consistency tokens (now `ct2.`) carry the commit's.
+  - A client sends a token back (`SendMeta::hlc`, or the router's `crucible-after: TOKEN` header) to be stamped
+    after it. A stamp more than `max_drift` (60 s) ahead of the object's clock is refused.
+  - Exposed as `Envelope::hlc`. Object schema v3 adds the column. Events stored earlier read as
+    `hlc::from_millis(at)`.
+- **IaC.**
+  - `R2Bucket` provider (`named`, `location_hint`, `force_destroy`). A name or location change is a replace.
+  - Deleting a non-empty bucket is refused unless `force_destroy` is set. It then empties the bucket through the
+    REST list and bulk-delete endpoints (1,000 keys a request). If a late writer lands an object (10008), it
+    empties again, up to 5 rounds, 2 s apart.
+  - `Binding<R2>`, and `.r2(BINDING, &bucket)` on `WorkerScript` and `DomainWorker`. `dev` renders `r2_buckets`
+    (local R2).
+  - `Stack::protect(&handle)` is persisted in state (`ResourceState.protected`). Plans refuse to replace, delete or
+    destroy a protected resource. A deploy without `protect` lifts it, and so does `unprotect ID`.
+  - `BuildOptions.features` passes cargo features to worker-build.
 
-  This pulls protect forward from the deferred list; retain follows in M11.
+Results:
+- **Offline.** The workspace's tests pass, native and wasm clippy is clean, and the 200k run is opt-in.
+  - Long streams under tiny budgets: 10k events by default (~2 s), and 200k opt-in (6.6 s in release, 3 MB
+    budget). Storage stays under the budget, and each log seals 40 segments. A rev bump refolds the aggregate and
+    its hot view key (`Sum`) in bounded alarm turns, and history reads return exactly what was committed.
+  - Upcasters apply over archived rev-1 and rev-2 history.
+  - Crashes: each of the 42 steps of an archive-then-refold script was crashed before and after it took effect (84
+    runs). Every run converges to the same state and the same archive keys.
+  - Archive faults (lost acks, failed puts, failed or corrupt gets) converge or wait, and never yield wrong history.
+  - Effects are stamped after their causes across clocks skewed both ways. A client that passes its receipt gets
+    a later stamp.
+  - Pressure archives the kept tail. An oversized commit is refused whole.
+  - Mutation checks, all caught:
 
-Verification:
-- **Memory:**
-  - A 200k-event stream under tiny budgets: archive, then refold after a `STATE_REV` bump, through archives.
-  - A view's inbox is archived, then refolded after a `REV` bump.
-  - Upcasters run over archived old revisions.
-  - Crashing at every step of archiving and refolding converges, and history reads return exactly what was
-    committed.
-  - Mutation checks are caught:
-    - deleting rows before the PUT is confirmed;
-    - skipping the checksum;
-    - a refold that skips a segment.
-  - Across chains (policy, then command, then commit, then the next policy), with clocks skewed per object in either
-    direction, every effect's stamp is larger than its cause's.
-  - Mutation: dropping `incoming` from the stamp is caught.
-- **`wrangler dev`:** ~1M events (~1 GB) are written into one aggregate and one hot view key, under a small budget.
-  - `databaseSize` stays under the budget.
-  - Refold completes in bounded alarm turns.
-  - Bank e2e stays green.
-- **Real account:**
-  - A smaller run archives to R2 and refolds.
-  - `destroy` refuses the protected bucket.
-  - Cleanup leaves nothing.
+    | Mutation | Caught by |
+    |---|---|
+    | rows deleted before the PUT | 2 tests |
+    | the checksum skipped | 1 test |
+    | a refold skipping a segment | 6 tests |
+    | `incoming` dropped from the stamp | 2 tests |
+    | `force_destroy` not emptying | 4 provider tests |
+- **Under `wrangler dev`** (the conformance Worker, `X_LOCAL_OBSERVABILITY=false`):
+  - **1M events** (1 KB memos, 1,000 a command) into one ledger key and the two view keys it feeds, under a 200 MB
+    budget. Sending took 409 s and the views had applied everything by 429 s, with no 507s. Each object stayed at
+    ~14 MB throughout; the rest went to local R2.
+  - **Redeploy with `rev2`** (`STATE_REV` and view `REV` bumped): the ledger refolded 1M events in 9 s, and the
+    activity view by 20 s. Reads answered 503 with progress meanwhile.
+  - **Tight budgets**: 100k events under 8 MB peaked at 5.6 MB. Under 3 MB, with 8 senders of 2,000-event commands,
+    28 commands got 507 and the peak was 11.3 MB: one commit over the budget. That commit measured 11.2 MB, which
+    led to `max_commit_bytes`. With a 1 MB cap the same command got 413 on Durable Object SQLite, and nothing was
+    written.
+  - HTTP conformance passes 3/3. Bank e2e passes 7/7 under `bank-infra dev`, including the new long-history test.
+- **Real account** (stage `m6`, archive knobs `keep = 5`, `segment = 10`):
+  - Deploy: 5 creates, including the R2 bucket and its binding.
+  - Long history: 62 events were read back across 5 event segments, and the bucket listing showed 5 inbox
+    segments too.
+  - A `rev2` redeploy was 1 Worker update. Reads answered 503 "0 of 62 folded", then 200 with the refolded
+    summary, and the 62 events were read back again.
+  - `destroy` was refused because the archive is protected. After `unprotect archive`, it made 5 deletes, the
+    bucket emptied by `force_destroy`. The REST API lists no `bank-m6` scripts, databases, queues or buckets.
+
+Decisions and deviations:
+- **The HLC counter is 10 bits, not 16.** Durable Object SQLite hands integers to JavaScript as doubles, which are
+  exact only below 2^53. Ten bits keep stamps exact until 2248.
+- **Upcasters live on the event type**, not in a builder registry. History reads return stored events: they are
+  for replay and audit, and decoding upcasts anyway.
+- **Tokens changed.** They carry a stamp, so tokens became `ct2.`. Commands take one through the `crucible-after`
+  header.
+- **No compression yet.** Segments are plain JSONL. Bank wasm grew from 1.48 MB to 2.04 MB (sha2, archive, HLC,
+  upcasting).
+- **Refold reuses the archive's knobs.** Pages are bounded by `segment_rows` and `segment_bytes`, plus
+  `refold_pages` per alarm.
+- **`archive_keep` is a preference, not a promise.** Above the soft mark the whole log can be archived. A memory
+  test showed that a kept tail larger than the budget fills the object for good.
+- **`max_commit_bytes` came from measurement.** A 1 KB event costs ~5.6 KB of storage: the event row, a delivery
+  message to each view, the receipt and the indexes.
+- **Protect is persisted, with `unprotect`.** This pulls part of M11 forward; retain stays there.
+- **New tooling:**
+  - the admin `storage` route;
+  - memory `crash_at(step, Crash::{Before, After})` and `steps()`;
+  - the `state_rev` macro argument accepts const expressions, for feature-switched revisions.
+- **Bank:**
+  - an `ARCHIVE` bucket;
+  - a `rev2` feature;
+  - knobs `BANK_FEATURES`, `BANK_ARCHIVE_KEEP`, `BANK_SEGMENT_ROWS`;
+  - a protected bucket that is force-destroyable outside `prod`.
+- **Conformance fixture:** a `Bulk` command, an archive, a `rev2` feature, and `tests/scale.rs` (`fill` with
+  `SCALE_*` knobs and concurrent senders, and `refold`).
+- **SQLite performance.** A lone `MIN(x)` or `MAX(x)` is one index seek, but `SELECT MIN(x), MAX(x)` scans the
+  table. Splitting it made the 200k run 7× faster.
+- **Local tracing.** wrangler's local trace store (`X_LOCAL_OBSERVABILITY`, on by default) wrote 303 MB in a small
+  run and slowed it ~3×. Turn it off for scale runs.
+- Known limits:
+  - `force_destroy` does not abort in-progress multipart uploads.
+  - While the archive is unreachable, refolds wait and retry. Commands only wait once storage is full.
+  - A hot view key still takes one inbox row per event. Archiving bounds its storage, not its throughput.
 
 **M7: Colors, secret sources, encrypted state** — planned.
 - **Colour.** One styling module in `crucible-iac`, used for plan symbols, statuses, warnings and errors. Precedence:
@@ -998,8 +1053,8 @@ Verification:
    - consumers added after history see nothing until backfill (M8);
    - an effect can reach a view before its cause until causal holds land (M10);
    - hot view keys fan in (partition them; the M8 merge warns);
-   - the 8 MB DO SQLite row limit on state blobs (enforced at commit in M6; D1 rows stay at 2 MB);
-   - an object's 10 GB (M6);
+   - the 8 MB DO SQLite row limit and an object's 10 GB: guarded since M6 (`TooLarge`, the storage budget, the
+     archive), but each object's throughput still bounds a hot key;
    - names are forever (rename = orphaned objects; class renames in M11).
 5. rusqlite vs DO SQLite parity (no `BEGIN`, limited `PRAGMA`) — vanilla SQL, conformance on both.
 6. Ordering machinery (M6, M8, M10, M13):
