@@ -15,8 +15,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+crucible-client = { workspace = true }
 crucible-memory = { workspace = true }
 pollster = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+# The scale run (`tests/scale.rs`) drives the Worker's routes directly, with its own retries.
 ureq = { workspace = true }
 
 [features]

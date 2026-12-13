@@ -23,7 +23,8 @@ use worker::Env;
 /// | `CRUCIBLE_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 /// | `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
 /// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// | `CRUCIBLE_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub limits: Limits,
     pub call_timeout: Duration,
@@ -36,10 +37,19 @@ pub struct Config {
 pub const MAX_READ_WAIT: Duration = Duration::from_secs(30);
 
 /// Injected transport faults, for chaos tests. Both are probabilities in `0.0..=1.0`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Faults {
     pub fail_delivery: f64,
     pub lose_ack: f64,
+    /// Prefixes of the target names whose lanes the faults reach; every lane when empty.
+    pub targets: Vec<String>,
+}
+
+impl Faults {
+    /// Whether the faults reach the lane to `target`.
+    pub fn aimed_at(&self, target: &str) -> bool {
+        self.targets.is_empty() || self.targets.iter().any(|prefix| target.starts_with(prefix))
+    }
 }
 
 impl Default for Config {
@@ -110,6 +120,16 @@ impl Config {
             faults: Faults {
                 fail_delivery: probability("CRUCIBLE_FAULT_DELIVER"),
                 lose_ack: probability("CRUCIBLE_FAULT_ACK"),
+                targets: read("CRUCIBLE_FAULT_TARGETS")
+                    .map(|targets| {
+                        targets
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|prefix| !prefix.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
         }
     }
@@ -129,12 +149,17 @@ mod tests {
             ("CRUCIBLE_FAULT_DELIVER", "0.3"),
             ("CRUCIBLE_FAULT_ACK", "1.5"),
             ("CRUCIBLE_LANES", "many"),
+            ("CRUCIBLE_FAULT_TARGETS", " Bank.view:Payments/ ,, Bank.agg:"),
         ]);
         let config = Config::from_vars(|name| vars.get(name).map(|v| v.to_string()));
         assert_eq!(config.limits.max_attempts, 50);
         assert_eq!(config.limits.lanes, 6);
         assert_eq!(config.call_timeout, Duration::from_millis(2500));
-        assert_eq!(config.faults, Faults { fail_delivery: 0.3, lose_ack: 0.0 });
+        let targets = vec!["Bank.view:Payments/".to_string(), "Bank.agg:".to_string()];
+        assert_eq!(config.faults, Faults { fail_delivery: 0.3, lose_ack: 0.0, targets });
+        assert!(config.faults.aimed_at("Bank.view:Payments/p1"));
+        assert!(!config.faults.aimed_at("Bank.view:AccountSummary/a1"));
+        assert!(Faults::default().aimed_at("anything"));
         assert_eq!(Config::from_vars(|_| None), Config::default());
     }
 }

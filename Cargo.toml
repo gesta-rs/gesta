@@ -9,6 +9,7 @@ members = [
     "crates/crucible-conformance",
     "crates/crucible-conformance/worker",
     "crates/crucible-cloudflare",
+    "crates/crucible-client",
     "crates/crucible-iac",
     "crates/crucible-iac-cloudflare",
     "crates/crucible-infisical",
@@ -40,6 +41,7 @@ crucible-host = { path = "crates/crucible-host" }
 crucible-memory = { path = "crates/crucible-memory" }
 crucible-conformance = { path = "crates/crucible-conformance" }
 crucible-cloudflare = { path = "crates/crucible-cloudflare" }
+crucible-client = { path = "crates/crucible-client" }
 crucible-iac = { path = "crates/crucible-iac" }
 crucible-iac-cloudflare = { path = "crates/crucible-iac-cloudflare" }
 crucible-infisical = { path = "crates/crucible-infisical" }

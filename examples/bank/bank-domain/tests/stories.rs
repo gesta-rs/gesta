@@ -23,7 +23,7 @@ fn bank() -> Story {
 fn the_model_is_valid() {
     let manifest = model().manifest();
     assert_eq!(manifest.class_name, "BankDomain");
-    assert_eq!(manifest.views, vec!["AccountSummary"]);
+    assert_eq!(manifest.views, vec!["AccountSummary", "Payments"]);
     assert_eq!(manifest.policies, vec!["LargeWithdrawals", "Transfers", "WelcomeBonus"]);
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!(
@@ -39,7 +39,7 @@ fn the_model_is_valid() {
     assert_eq!(bank_domain::builder().build().unwrap().manifest(), manifest);
     // The bank with its late consumers is the same bank, plus them.
     let late = definition_with_late_consumers().unwrap().manifest();
-    assert_eq!(late.views, vec!["AccountSummary", "AccountTotals", "OwnerActivity"]);
+    assert_eq!(late.views, vec!["AccountSummary", "AccountTotals", "OwnerActivity", "Payments"]);
     assert_eq!(late.projections, vec!["Accounts", "Movements"]);
     let late_bindings: Vec<_> = late.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!((late.policies, late_bindings), (manifest.policies, bindings));

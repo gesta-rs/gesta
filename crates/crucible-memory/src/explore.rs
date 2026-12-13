@@ -45,10 +45,14 @@ pub enum Step {
     Client,
     /// One lane of `from`'s outbox: planned, delivered to `to`, completed.
     Deliver { from: String, to: String },
-    /// One transaction or archive call of `object`'s background `job` (`refold`, `archive`).
+    /// One transaction or archive call of `object`'s background `job` (`refold`, `archive`), or
+    /// one step of its local lane `job` (`~timer:{key}`, `~local`).
     Background { object: String, job: String },
     /// `object` moves to the build being rolled out.
     Upgrade { object: String },
+    /// Time moves to the earliest pending timer, `object`'s `lane`, which fires: as if every
+    /// delivery still in flight were slower than it.
+    Fire { object: String, lane: String },
 }
 
 impl Step {
@@ -57,7 +61,9 @@ impl Step {
         match self {
             Self::Client => "",
             Self::Deliver { from, .. } => from,
-            Self::Background { object, .. } | Self::Upgrade { object } => object,
+            Self::Background { object, .. }
+            | Self::Upgrade { object }
+            | Self::Fire { object, .. } => object,
         }
     }
 
@@ -66,16 +72,16 @@ impl Step {
         match self {
             Self::Deliver { .. } => &[Fault::Fail, Fault::LostAck, Fault::CrashAfter],
             Self::Background { .. } => &[Fault::CrashBefore, Fault::CrashAfter],
-            Self::Client | Self::Upgrade { .. } => &[],
+            Self::Client | Self::Upgrade { .. } | Self::Fire { .. } => &[],
         }
     }
 
     /// Whether the two steps commute: they touch disjoint objects. A client action may touch
-    /// anything.
+    /// anything, and moving the clock changes what every object may do.
     fn independent(&self, other: &Self) -> bool {
         let touches = |step: &Self| -> Option<Vec<String>> {
             match step {
-                Self::Client => None,
+                Self::Client | Self::Fire { .. } => None,
                 Self::Deliver { from, to } => Some(vec![from.clone(), to.clone()]),
                 Self::Background { object, .. } | Self::Upgrade { object } => {
                     Some(vec![object.clone()])
@@ -96,6 +102,7 @@ impl fmt::Display for Step {
             Self::Deliver { from, to } => write!(f, "deliver {from} -> {to}"),
             Self::Background { object, job } => write!(f, "{job} {object}"),
             Self::Upgrade { object } => write!(f, "upgrade {object}"),
+            Self::Fire { object, lane } => write!(f, "fire {lane} of {object} early"),
         }
     }
 }

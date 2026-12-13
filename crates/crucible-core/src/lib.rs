@@ -33,17 +33,19 @@ mod json;
 mod kit;
 mod model;
 mod projection;
+mod saga;
 pub mod upcast;
 
 pub use address::{Address, MAX_OBJECT_NAME_LEN, ObjectKind, StreamId};
 pub use bindings::{Binding, BindingKind, RequiredBinding};
-/// Derives for [`Event`] and [`Command`], and [`macro@aggregate`] for [`Aggregate`] and
-/// [`Handles`]. See `crucible-macros`.
+/// Derives for [`Event`] and [`Command`], [`macro@aggregate`] for [`Aggregate`] and
+/// [`Handles`], and [`macro@saga`] for [`Saga`], [`SagaOf`] and [`SagaSends`]. See
+/// `crucible-macros`.
 #[cfg(feature = "macros")]
-pub use crucible_macros::{Command, Event, aggregate};
+pub use crucible_macros::{Command, Event, aggregate, saga};
 pub use domain::{
-    Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, Millis, Policy,
-    PolicyOf, View, ViewOf,
+    Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, MAX_TIMER_KEY_LEN,
+    Millis, Policy, PolicyOf, View, ViewOf, When,
 };
 pub use error::{CommandIdError, DefinitionError, KitError, ObjectNameTooLong};
 pub use json::{
@@ -52,8 +54,8 @@ pub use json::{
 };
 pub use kit::{
     AggregateKit, Commit, ConsumerKit, Control, Counts, EventMeta, HandleInput, Handled, Joiner,
-    Message, Outgoing, Path, Plan, Queued, RecordInput, Report, Route, SendMeta, StoredEvent,
-    Target,
+    MAX_MARKS, Mark, Message, Outcome, Outgoing, Path, Plan, Queued, Reaction, RecordInput, Report,
+    Route, SendMeta, StoredEvent, Target, Timer, TimerOp,
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,
@@ -63,6 +65,7 @@ pub use projection::{
     MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,
     Statement, check_migration_name, migration_sql,
 };
+pub use saga::{Saga, SagaBuilder, SagaOf, SagaRecord, SagaSends, Steps};
 pub use upcast::Upcaster;
 
 /// Version of the wire format between hosts (outbox bodies, receipts, object names).

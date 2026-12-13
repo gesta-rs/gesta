@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use crucible_conformance::{Driver, Failure, fixture, run_all};
-use crucible_core::Address;
+use crucible_conformance::{Failure, Harness, failure, fixture, run_all};
+use crucible_core::{Address, Millis};
 use crucible_host::{
-    CommandRequest, CommandResponse, HostError, ReadAfter, RunStatus, Snapshot, Token, Touched,
+    CommandRequest, CommandResponse, DeadLetter, Domain, ReadAfter, RunStatus, Snapshot, Token,
+    Touched,
 };
-use crucible_memory::{Faults, JournalEntry, Limits, Memory};
+use crucible_memory::{Faults, JournalEntry, Limits, Memory, MemoryError};
 
 struct InMemory {
     memory: Memory,
@@ -18,36 +19,47 @@ impl InMemory {
         let model = fixture::model().unwrap_or_else(|errors| panic!("invalid fixture: {errors:?}"));
         let memory = Memory::shared(Arc::new(model));
         memory.set_faults(faults);
-        memory.set_limits(Limits { max_attempts: 50, ..Limits::default() }).unwrap();
+        // The conformance Worker's limits (`worker/wrangler.toml`): retries come quickly, so
+        // the clock a settle moves through backoff stays well inside the sagas' deadlines.
+        let limits =
+            Limits { max_attempts: 50, base_backoff: 20, max_backoff: 500, ..Limits::default() };
+        memory.set_limits(limits).unwrap();
         Self { memory }
     }
 }
 
-/// An object's error as the platforms answer it: its status and message.
-fn failure(error: HostError) -> Failure {
-    Failure { status: error.status(), error: error.to_string() }
-}
+impl Domain for InMemory {
+    type Error = MemoryError;
 
-impl Driver for InMemory {
-    async fn send(
+    async fn command(
         &self,
         target: &Address,
         request: &CommandRequest,
-    ) -> Result<CommandResponse, Failure> {
-        self.memory.send(target, request).map_err(failure)
+    ) -> Result<CommandResponse, MemoryError> {
+        self.memory.command(target, request).await
     }
 
-    async fn read(&self, target: &Address) -> Result<Snapshot, Failure> {
-        self.memory.read(target).map_err(failure)
+    async fn read(&self, target: &Address) -> Result<Snapshot, MemoryError> {
+        Domain::read(&self.memory, target).await
     }
 
-    async fn read_after(&self, target: &Address, token: &str) -> Result<ReadAfter, String> {
-        let token = Token::decode(token).map_err(|e| e.to_string())?;
-        self.memory.read_after(target, &token).map_err(|e| e.to_string())
+    async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
+        Domain::read_after(&self.memory, target, token).await
     }
+}
 
+impl Harness for InMemory {
     async fn settle(&self) -> Result<(), String> {
         self.memory.settle().map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    async fn wait(&self, millis: Millis) -> Result<(), String> {
+        self.memory.advance(millis);
+        self.settle().await
+    }
+
+    async fn dead_at(&self, target: &Address) -> Result<Vec<DeadLetter>, Failure> {
+        self.memory.dead_letters(target).map_err(failure)
     }
 
     async fn backfill(&self, target: &str) -> Result<RunStatus, Failure> {
@@ -95,7 +107,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 15);
+    assert_eq!(report.results.len(), 20);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

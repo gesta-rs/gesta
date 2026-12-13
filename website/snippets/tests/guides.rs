@@ -1,5 +1,5 @@
 //! Code the Guides pages include: stories, the in-memory platform, faults and crashes, revisions
-//! and upcasters, and storage limits.
+//! and upcasters, storage limits, and a client generic over `Domain`.
 
 use bank_domain::{
     ALERTS, Account, AccountEvent, AccountEvent::*, AccountState, AccountSummary, Alert, Balance,
@@ -10,7 +10,8 @@ use crucible_core::{
     Address, Effects, Envelope, Json, Model, Policy, PolicyOf, SendMeta, StoredEvent, StreamId,
 };
 use crucible_host::{
-    CommandRequest, CommandResponse, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY,
+    CodecError, CommandRequest, CommandResponse, Domain, DomainExt, HostError, REFOLDING_RETRY,
+    STORAGE_FULL_RETRY, Sent, Token,
 };
 use crucible_memory::{Crash, EPOCH, Faults, JournalEntry, Limits, Memory, Origin, Story};
 use serde_json::json;
@@ -580,4 +581,43 @@ fn the_soft_mark_is_seventy_percent_of_the_budget() {
     let limits = Limits::default();
     assert_eq!(limits.storage_budget + limits.max_commit_bytes, 9_500_000_000);
     assert_eq!(limits.soft_mark(), 6_300_000_000);
+}
+
+// ---- clients -------------------------------------------------------------------------------
+
+// ANCHOR: domain-deposit
+/// Deposit into account `id`, then read its summary once the deposit has reached it. `None` if
+/// the account refused.
+async fn deposit_and_read<D: Domain>(
+    bank: &D,
+    id: &str,
+    amount: u64,
+    command_id: &str,
+) -> Result<Option<Summary>, D::Error> {
+    let deposit = Deposit { amount };
+    let Sent::Accepted { receipt, .. } =
+        bank.send::<Account, Deposit>(id, &deposit, command_id).await?
+    else {
+        return Ok(None);
+    };
+    let token = Token::decode(&receipt.token).map_err(|e| CodecError::Decode(e.to_string()))?;
+    let summary = bank.view_after::<AccountSummary>(id, &token).await?;
+    Ok(Some(summary.state))
+}
+// ANCHOR_END: domain-deposit
+
+#[tokio::test]
+async fn a_function_over_domain_runs_in_memory() {
+    // ANCHOR: domain-in-memory
+    let bank = Memory::new(model());
+    bank.migrate(LEDGER.name(), MIGRATIONS).unwrap();
+    let open = Open { owner: "ann".into() };
+    DomainExt::send::<Account, Open>(&bank, "a-1", &open, "open-a-1").await.unwrap();
+    bank.settle().unwrap();
+
+    let summary = deposit_and_read(&bank, "a-1", 50, "dep-a-1").await.unwrap();
+    assert_eq!(summary.map(|s| s.balance), Some(WELCOME_BONUS + 50));
+    let refused = deposit_and_read(&bank, "b-1", 50, "dep-b-1").await.unwrap();
+    assert_eq!(refused, None);
+    // ANCHOR_END: domain-in-memory
 }

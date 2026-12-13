@@ -482,9 +482,12 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     let first = accepted(object.handle(&db, &add("one", 1), 1_000).unwrap().value);
     assert!(!first.token.is_empty(), "two views follow the counter");
 
-    // Turn it into what schema 1 wrote: receipts had no token column, and nothing had a causal
-    // stamp (schema 3).
+    // Turn it into what schema 1 wrote: receipts had no token column, nothing had a causal
+    // stamp (schema 3), and the outbox had no lanes (schema 5).
     for statement in [
+        "DROP INDEX crucible_outbox_lane",
+        "ALTER TABLE crucible_outbox DROP COLUMN lane",
+        "CREATE INDEX crucible_outbox_target ON crucible_outbox (target, id)",
         "CREATE TABLE old_receipts AS SELECT command_id, fingerprint, version, events, reply, at FROM crucible_receipts",
         "DROP TABLE crucible_receipts",
         "ALTER TABLE old_receipts RENAME TO crucible_receipts",
@@ -508,7 +511,11 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
+    // Each staged row is in the lane to its target, none of them local.
+    let lanes = object.lanes(&db).unwrap();
+    assert!(lanes.iter().any(|(lane, _)| lane == "Test.view:Sum/all"), "{lanes:?}");
+    assert!(lanes.iter().all(|(lane, _)| !lane.starts_with('~')), "{lanes:?}");
 
     // The event from before stamps reads as stamped at its wall-clock time; the new one follows.
     let events = object.events(&db, 0, 10).unwrap();

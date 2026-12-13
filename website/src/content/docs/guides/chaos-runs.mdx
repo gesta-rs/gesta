@@ -39,6 +39,9 @@ The story above asserts exactly what it would without faults. Under any seed:
   receipt and answers a redelivery with it;
 - views and projections apply each event once, in each stream's order. The bank's projection adds
   to a balance (`balance = balance + ?`), so an event applied twice would show;
+- an effect reaches a view key or projection after its cause, however the deliveries race
+  ([causal parking](/how-it-works/causal-parking/));
+- a saga hears each reply or rejection to its commands once, and each timer fires once;
 - nothing is dead-lettered, and every outbox drains.
 
 Queues are the exception. A queue delivers at least once: when the acknowledgement of a send is
@@ -58,8 +61,9 @@ deliveries and 35% lost acknowledgements over four seeds.
 
 Archiving and refolding are multi-step operations that call R2 between transactions. A run must
 reach the same result wherever the process dies. `Memory::crash_at(step, crash)` kills the object
-at one background step: every archive or refold transaction, and every archive read or write, is a
-step. The object restarts with its storage intact, and its alarm runs again.
+at one background step: every archive or refold transaction, every archive read or write, every
+local step (a timer firing, a saga hearing a reply) and every release of parked events is a step.
+The object restarts with its storage intact, and its alarm runs again.
 
 ```rust snippet="website/snippets/tests/guides.rs#crash-everywhere"
 ```
@@ -85,6 +89,12 @@ The Worker runtime has the same two faults, set by vars:
 Both default to 0. They apply to every lane: deliveries to objects, to queues and to D1. Unlike
 memory, they are not seeded: each run differs. They are for chaos testing only.
 
+`CRUCIBLE_FAULT_TARGETS` aims them: a comma-separated list of prefixes of target names, such as
+`Bank.view:Payments/`. Only lanes whose target starts with one of them fail or lose
+acknowledgements; the rest deliver at once. Aimed at a view keyed across sources, faults make
+effects overtake their causes there, which is what [causal parking](/how-it-works/causal-parking/)
+must absorb. In memory, `Memory::set_fault_targets` does the same.
+
 To run the conformance suite under faults, start its Worker with them in one terminal:
 
 ```bash
@@ -108,12 +118,26 @@ cargo run -p bank-infra -- dev --port 8788 -- \
 and run its end-to-end tests against it:
 
 ```bash
-BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test bank --test payments -- --ignored
 ```
 
 Every check must pass, as it does without faults. Faults make deliveries retry, so both Workers run
 with fast retries locally: 50 attempts, with backoff from 20 ms to 500 ms. With the defaults, a
 retry can wait up to 5 minutes.
+
+To race the bank's payments to their timelines, aim the faults there and run many payments:
+
+```bash
+cargo run -p bank-infra -- dev --port 8788 -- \
+  --var CRUCIBLE_FAULT_DELIVER:0.5 --var CRUCIBLE_FAULT_ACK:0.5 \
+  --var CRUCIBLE_FAULT_TARGETS:Bank.view:Payments/
+```
+
+```bash
+BANK_URL=http://127.0.0.1:8788 BANK_PAYMENTS=40 cargo test -p bank-e2e --test payments -- --ignored
+```
+
+Every payment's timeline must list its debit before its credit.
 
 :::tip
 For long runs, set `X_LOCAL_OBSERVABILITY=false`. Wrangler's local trace store otherwise grows by

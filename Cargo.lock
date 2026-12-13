@@ -92,8 +92,11 @@ name = "bank-e2e"
 version = "0.0.0"
 dependencies = [
  "bank-domain",
+ "crucible-client",
  "crucible-core",
+ "futures-util",
  "serde_json",
+ "tokio",
  "ureq",
 ]
 
@@ -346,6 +349,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-client"
+version = "0.0.0"
+dependencies = [
+ "crucible-core",
+ "crucible-host",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "crucible-cloudflare"
 version = "0.0.0"
 dependencies = [
@@ -362,12 +378,14 @@ dependencies = [
 name = "crucible-conformance"
 version = "0.0.0"
 dependencies = [
+ "crucible-client",
  "crucible-core",
  "crucible-host",
  "crucible-memory",
  "pollster",
  "serde",
  "serde_json",
+ "tokio",
  "ureq",
 ]
 

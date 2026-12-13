@@ -97,7 +97,7 @@ GET /_crucible/storage/{kind}/{name}/{key}
 {"bytes": 14680064}
 ```
 
-`{kind}` is `agg`, `view` or `policy`. The bytes are the object's database size, the number the
+`{kind}` is `agg`, `view`, `policy` or `saga`. The bytes are the object's database size, the number the
 budget is compared with. From Rust, `Client::storage(&address)` returns the same. The admin routes
 expose every object's state: keep them behind an access key, as the bank does, or off.
 

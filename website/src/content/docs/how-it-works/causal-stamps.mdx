@@ -48,11 +48,17 @@ A stamp moves with everything that crosses between objects:
   raises its own clock to at least that stamp.
 - **Policy commands.** A policy's command carries the stamp of the event that triggered it. The
   aggregate's `next` makes everything the command records later than that event.
+- **Saga commands.** A saga's clock rises to the stamp of every event and accepted answer it hears.
+  Its commands carry that clock.
+- **Timers.** An aggregate's timer carries the stamp of the commit that set it.
 - **Receipts and tokens.** A receipt carries the aggregate's clock after the commit, and so does
   its consistency token.
 - **Clients.** A client passes a token back to have its next command stamped after it: with the
-  router's `crucible-after: TOKEN` header, or by setting `SendMeta::hlc`. The router reads only the
-  token's stamp; a malformed token is refused with 400.
+  router's `crucible-after: TOKEN` header, with `.after(&token)` on a `DomainExt::send`, or by
+  setting `SendMeta::hlc`. A malformed token is refused with 400.
+- **Marks.** Every [mark](/how-it-works/causal-parking/#marks) carries the stamp of the event it
+  names, and a token's marks carry the token's stamp when a command is sent after it. When a
+  message holds more than 512 marks, the newest stamps stay.
 
 ```rust snippet="website/snippets/tests/how_it_works.rs#stamp-order"
 ```
@@ -92,11 +98,11 @@ to 15 minutes in both directions, under failed deliveries and lost acknowledgeme
 
 - **An order for unrelated events.** Two events with no causal path between them may be stamped in
   either order, and may carry equal stamps.
-- **The order deliveries arrive in.** A view key applies each source's events in `seq` order, but
-  events from two sources arrive in whatever order their lanes deliver them. Stamps record causal
-  order; they do not hold back an effect until its cause has been applied. Holding live deliveries
-  until their causes are covered is [planned](/project/roadmap/). Backfill already merges history
-  in stamp order ([Backfill](/how-it-works/backfill/#the-merge)).
+- **The order deliveries arrive in.** Events from two sources arrive in whatever order their lanes
+  deliver them. Stamps record causal order; they do not hold back an effect. Marks do: a view key
+  parks an effect until its causes are applied, along chains of messages
+  ([Causal parking](/how-it-works/causal-parking/)). Backfill merges history in stamp order
+  ([Backfill](/how-it-works/backfill/#the-merge)).
 - **Order between a client's commands to different aggregates** when the client does not pass its
   token.
 

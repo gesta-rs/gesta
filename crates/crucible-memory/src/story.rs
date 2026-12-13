@@ -150,6 +150,14 @@ impl Story {
         self
     }
 
+    /// Move time forward `millis`, then settle: the timers due by then fire. (Settling alone
+    /// never moves time to a timer.)
+    pub fn wait(self, millis: Millis) -> Self {
+        self.memory.advance(millis);
+        self.settle("wait");
+        self
+    }
+
     /// Deploy a new version of the model over the same storage.
     pub fn upgrade(self, model: Model) -> Self {
         self.memory.upgrade(model);
@@ -283,12 +291,14 @@ impl Window {
                         streams.insert(stream);
                     }
                 }
-                JournalEntry::Rejected {
-                    target,
-                    command,
-                    rejection,
-                    origin: Origin::Delivery { from },
-                } if !self.asserted_entries.contains(&index) => {
+                JournalEntry::Rejected { target, command, rejection, origin }
+                    if !self.asserted_entries.contains(&index) =>
+                {
+                    let from = match origin {
+                        Origin::Delivery { from } => from,
+                        Origin::Timer => "a timer".to_string(),
+                        Origin::Client | Origin::Seed => continue,
+                    };
                     problems.push(format!(
                         "{target} rejected {command} sent by {from} with {rejection} (assert it with then_rejected_by)"
                     ));
@@ -421,7 +431,8 @@ impl<C: Command> Then<C> {
         self
     }
 
-    /// A command a policy sent to `A/id` was rejected with this rejection.
+    /// A command a policy sent to `A/id`, or a timer `A/id` scheduled for itself, was rejected
+    /// with this rejection.
     pub fn then_rejected_by<A, C2>(mut self, id: &str, rejection: C2::Rejection) -> Self
     where
         A: Handles<C2>,
@@ -435,7 +446,7 @@ impl<C: Command> Then<C> {
                 target: t,
                 command,
                 rejection,
-                origin: Origin::Delivery { .. },
+                origin: Origin::Delivery { .. } | Origin::Timer,
             } if t == target
                 && command == C2::NAME
                 && rejection == expected
@@ -505,6 +516,27 @@ impl<C: Command> Then<C> {
         if actual != expected {
             panic!("story: then_state {address}:\n  expected {expected}\n  actual   {actual}");
         }
+        self
+    }
+
+    /// Check this step, then move time forward `millis` and settle: the timers due by then fire,
+    /// and what they cause is asserted next, as what a `when` caused is.
+    pub fn wait(mut self, millis: Millis) -> Self {
+        let window = self.window.take().expect("story window is present until the story ends");
+        window.verify();
+        let Window { story, response, .. } = window;
+        let start = story.memory.journal_len();
+        story.memory.advance(millis);
+        story.settle("wait");
+        self.window = Some(Window {
+            story,
+            start,
+            response,
+            outcome_asserted: true,
+            asserted_streams: BTreeSet::new(),
+            asserted_entries: BTreeSet::new(),
+            asserted_queues: BTreeSet::new(),
+        });
         self
     }
 

@@ -1,5 +1,5 @@
 use crucible_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
-use crucible_host::{CommandRequest, CommandResponse, Token};
+use crucible_host::{CommandRequest, CommandResponse, Domain, Token};
 use serde::{Deserialize, Serialize};
 use worker::{Method, Request, Response};
 
@@ -13,7 +13,8 @@ pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 /// Optional header tying a command to the work that caused it; defaults to the command id.
 pub const CORRELATION_ID: &str = "x-correlation-id";
 /// Optional request header: a consistency token from an earlier receipt. The command's events are
-/// stamped after that receipt's ([`crucible_core::hlc`]), so causal order holds across aggregates.
+/// stamped after that receipt's ([`crucible_core::hlc`]) and carry its view-key marks, so they
+/// reach each ordered view key after what the receipt's command sent there.
 pub const AFTER: &str = "crucible-after";
 
 /// A ready-made HTTP front for a model.
@@ -25,7 +26,7 @@ pub const AFTER: &str = "crucible-after";
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
 ///
 /// With [`Router::admin`], also the routes below. They expose every object's state: enable them
-/// only for tests and operators. `{kind}` is `agg`, `view` or `policy`.
+/// only for tests and operators. `{kind}` is `agg`, `view`, `policy` or `saga`.
 ///
 /// | admin route | answers |
 /// |---|---|
@@ -154,16 +155,26 @@ impl<'a> Router<'a> {
         let command_id = header(IDEMPOTENCY_KEY)
             .ok_or_else(|| Failure::BadRequest(format!("missing {IDEMPOTENCY_KEY} header")))?;
         let correlation_id = header(CORRELATION_ID).unwrap_or_else(|| command_id.clone());
-        let hlc = match header(AFTER) {
-            None => 0,
-            Some(token) => Token::decode(&token)
-                .map_err(|e| Failure::BadRequest(format!("{AFTER}: {e}")))?
-                .hlc(),
+        // After a token: the command's events are stamped after it, and its deliveries wait for
+        // the view keys the token reached.
+        let (hlc, marks) = match header(AFTER) {
+            None => (0, Vec::new()),
+            Some(token) => {
+                let token = Token::decode(&token)
+                    .map_err(|e| Failure::BadRequest(format!("{AFTER}: {e}")))?;
+                (token.hlc(), token.causes())
+            }
         };
         let request = CommandRequest {
             command: command.to_string(),
             payload,
-            meta: SendMeta { command_id, correlation_id, context: self.context.clone(), hlc },
+            meta: SendMeta {
+                command_id,
+                correlation_id,
+                context: self.context.clone(),
+                hlc,
+                marks,
+            },
         };
         let response = self.client.command(&Address::aggregate(aggregate, id), &request).await?;
         let status = match response {

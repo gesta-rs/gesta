@@ -13,8 +13,9 @@ use crucible_core::{
 use crucible_host::{
     Applied, Archive, ArchiveError, CommandRequest, CommandResponse, Cursor, DeadLetter,
     DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, Lane, LaneReport, Limits,
-    MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter, Receipt, RefoldStep,
-    RunStatus, SegmentPlan, SegmentRef, Snapshot, Token, Work, projections,
+    LocalStep, MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter, Receipt,
+    RefoldStep, RunStatus, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token, Work,
+    projections,
 };
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
     archive::{ArchiveFaults, MemoryArchive},
     d1::FakeD1,
     explore::{Fault, Step},
+    oracle::{Causes, Oracle, Traced},
 };
 
 /// Upper bound on alarms per `settle`, to turn a policy loop into an error instead of a hang.
@@ -55,6 +57,8 @@ pub enum Origin {
     Seed,
     /// A delivery from another object's outbox (a policy's command).
     Delivery { from: String },
+    /// A timer the aggregate scheduled for itself (`Cx::schedule_self`).
+    Timer,
 }
 
 /// Something observable that happened, in order.
@@ -81,6 +85,18 @@ pub enum JournalEntry {
         message: Queued,
         from: String,
     },
+    /// A commit or saga step at `object` dropped `count` marks to keep a message under
+    /// [`crucible_core::MAX_MARKS`].
+    MarksDropped {
+        object: String,
+        count: usize,
+    },
+    /// View key `object` applied `count` parked events out of order: their causes never came
+    /// within [`Limits::park_timeout`].
+    ParkedTooLong {
+        object: String,
+        count: usize,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +107,56 @@ pub enum MemoryError {
     NotSettling(usize),
     #[error("database {database}: {error}")]
     Database { database: String, error: String },
+}
+
+impl From<crucible_host::CodecError> for MemoryError {
+    fn from(error: crucible_host::CodecError) -> Self {
+        MemoryError::Host(error.into())
+    }
+}
+
+impl crucible_host::DomainError for MemoryError {
+    /// An object's error maps as on every platform; a domain that does not settle (a policy
+    /// loop) and a database error are 500s.
+    fn status(&self) -> u16 {
+        match self {
+            MemoryError::Host(error) => error.status(),
+            MemoryError::NotSettling(_) | MemoryError::Database { .. } => 500,
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        matches!(self, MemoryError::Host(error) if error.retryable())
+    }
+
+    fn defer(&self) -> Option<Millis> {
+        match self {
+            MemoryError::Host(error) => error.defer(),
+            _ => None,
+        }
+    }
+}
+
+/// The in-process client: a command is handled at once ([`Memory::send`]), a read after a token
+/// runs deliveries until the key catches up ([`Memory::read_after`]).
+impl crucible_host::Domain for Memory {
+    type Error = MemoryError;
+
+    async fn command(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+    ) -> Result<CommandResponse, MemoryError> {
+        Ok(self.send(target, request)?)
+    }
+
+    async fn read(&self, target: &Address) -> Result<Snapshot, MemoryError> {
+        Ok(Memory::read(self, target)?)
+    }
+
+    async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
+        Memory::read_after(self, target, token)
+    }
 }
 
 /// What a `settle` did.
@@ -145,6 +211,7 @@ enum Continuation {
 const REFOLD: &str = "refold";
 const DISCOVER: &str = "discover";
 const MERGE: &str = "merge";
+const RELEASE: &str = "release";
 
 /// The order an alarm runs background jobs in: refold, discover, merge, then archive.
 fn job_rank(job: &str) -> u8 {
@@ -259,6 +326,74 @@ impl Slot {
     }
 }
 
+/// Where a transaction the oracle traces started: the outbox's last row, the stream's last
+/// seq, a saga's record.
+struct TraceStart {
+    row: i64,
+    seq: i64,
+    state: Option<String>,
+}
+
+/// The integers in the first column of `sql`'s rows; none if it fails (a table not created yet,
+/// or dropped).
+fn ints(db: &SqliteConn, sql: &str, params: &[SqlValue]) -> Vec<i64> {
+    db.query(sql, params)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| match row.first() {
+                    Some(SqlValue::Integer(value)) => Some(*value),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Slot {
+    fn trace_start(&self) -> TraceStart {
+        let kind = self.object.address().kind;
+        let last = |sql: &str| ints(&self.db, sql, &[]).first().copied().unwrap_or(0);
+        TraceStart {
+            row: last("SELECT MAX(id) FROM crucible_outbox"),
+            seq: if kind == ObjectKind::Aggregate {
+                last("SELECT MAX(seq) FROM crucible_events")
+            } else {
+                0
+            },
+            state: (kind == ObjectKind::Saga).then(|| self.saga_record()).flatten(),
+        }
+    }
+
+    fn saga_record(&self) -> Option<String> {
+        let rows = self.db.query("SELECT state FROM crucible_meta WHERE id = 1", &[]).ok()?;
+        match rows.first()?.first()? {
+            SqlValue::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// What the transactions since `start` committed and staged.
+    fn trace_end(&self, start: &TraceStart) -> Traced {
+        let address = self.object.address();
+        let committed = (address.kind == ObjectKind::Aggregate).then(|| {
+            let seqs = ints(
+                &self.db,
+                "SELECT seq FROM crucible_events WHERE seq > ?1 ORDER BY seq",
+                &[start.seq.into()],
+            );
+            let stream = StreamId::new(&address.name, &address.key).to_string();
+            (stream, seqs.into_iter().filter_map(|seq| u64::try_from(seq).ok()).collect())
+        });
+        let staged = ints(
+            &self.db,
+            "SELECT id FROM crucible_outbox WHERE id > ?1 ORDER BY id",
+            &[start.row.into()],
+        );
+        let stepped = address.kind == ObjectKind::Saga && self.saga_record() != start.state;
+        Traced { committed, staged, stepped }
+    }
+}
+
 struct Inner {
     model: Arc<Model>,
     objects: BTreeMap<String, Slot>,
@@ -268,6 +403,8 @@ struct Inner {
     now: Millis,
     limits: Limits,
     faults: Faults,
+    /// Prefixes of the targets faults reach; every target when empty.
+    fault_targets: Vec<String>,
     rng: u64,
     journal: Vec<JournalEntry>,
     /// Every message each queue received, duplicates included.
@@ -285,6 +422,8 @@ struct Inner {
     /// A delivery fault the explorer forces on the next delivery ([`Fault::Fail`],
     /// [`Fault::LostAck`]), consumed by it.
     forced: Option<Fault>,
+    /// Causality as the transactions ran ([`Memory::causes`]).
+    oracle: Oracle,
 }
 
 impl Inner {
@@ -339,26 +478,32 @@ impl Inner {
         ((z >> 11) as f64 / (1u64 << 53) as f64) < probability
     }
 
-    /// Whether this delivery fails before the receiver sees it: forced by the explorer, or
-    /// rolled against [`Faults::fail_delivery`].
-    fn fails(&mut self) -> bool {
+    /// Whether injected faults reach the lane to `target` ([`Memory::set_fault_targets`]).
+    fn aimed(&self, target: &str) -> bool {
+        self.fault_targets.is_empty()
+            || self.fault_targets.iter().any(|prefix| target.starts_with(prefix.as_str()))
+    }
+
+    /// Whether this delivery to `target` fails before the receiver sees it: forced by the
+    /// explorer, or rolled against [`Faults::fail_delivery`].
+    fn fails(&mut self, target: &str) -> bool {
         if self.forced == Some(Fault::Fail) {
             self.forced = None;
             return true;
         }
         let probability = self.faults.fail_delivery;
-        self.roll(probability)
+        self.aimed(target) && self.roll(probability)
     }
 
     /// Whether this delivery's acknowledgement is lost: forced, or rolled against
     /// [`Faults::lose_ack`].
-    fn loses_ack(&mut self) -> bool {
+    fn loses_ack(&mut self, target: &str) -> bool {
         if self.forced == Some(Fault::LostAck) {
             self.forced = None;
             return true;
         }
         let probability = self.faults.lose_ack;
-        self.roll(probability)
+        self.aimed(target) && self.roll(probability)
     }
 
     fn journal_response(
@@ -391,9 +536,9 @@ impl Inner {
         Ok(())
     }
 
-    /// The object whose alarm runs next. Virtual time jumps straight to a delivery that is
-    /// backing off, but not to housekeeping (receipt pruning, due weeks later): that runs only
-    /// once the clock has been moved past it ([`Memory::advance`]).
+    /// The object whose alarm runs next. Virtual time jumps straight to work that is waiting
+    /// out a backoff or a retry, but not to a timer (it fires once the clock has been moved to
+    /// it, [`Memory::advance`]) nor to housekeeping (receipt pruning, due weeks later).
     fn next_due(&mut self, until: Option<Millis>) -> Option<String> {
         let mut alarms: Vec<(Millis, String)> = self
             .objects
@@ -401,20 +546,23 @@ impl Inner {
             .filter_map(|(name, slot)| slot.alarm.map(|at| (at, name.clone())))
             .collect();
         alarms.sort();
+        let mut waiting: Option<(Millis, String)> = None;
         for (at, name) in alarms {
             if at <= self.now {
                 return Some(name);
             }
-            let busy = self
-                .slot(&name)
-                .and_then(|slot| slot.tx(|db, object| object.busy(db).map(Applied::new)))
-                .unwrap_or(false);
-            if busy && until.is_none_or(|until| at <= until) {
-                self.now = at;
-                return Some(name);
+            let Ok(work) = self.slot(&name).and_then(Slot::work) else { continue };
+            let next = work.lanes.iter().chain(&work.background).map(|(_, at)| *at).min();
+            if let Some(next) = next
+                && until.is_none_or(|until| next <= until)
+                && waiting.as_ref().is_none_or(|(earliest, _)| next < *earliest)
+            {
+                waiting = Some((next, name));
             }
         }
-        None
+        let (at, name) = waiting?;
+        self.now = self.now.max(at);
+        Some(name)
     }
 
     /// One background step of object `name` (an archive or refold transaction, an archive
@@ -501,6 +649,84 @@ impl Inner {
         }
     }
 
+    /// Run `f`, which transacts on object `name`, and record in the oracle what it committed
+    /// and staged, as following `input`.
+    fn traced<T>(
+        &mut self,
+        name: &str,
+        input: &Causes,
+        f: impl FnOnce(&mut Self) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let start = self.slot(name)?.trace_start();
+        let result = f(self);
+        if let Ok(slot) = self.slot(name) {
+            let saga = slot.object.address().kind == ObjectKind::Saga;
+            let traced = slot.trace_end(&start);
+            let warnings = slot.object.take_warnings();
+            self.oracle.record(name, saga, input, traced);
+            self.journal_warnings(name, warnings);
+        }
+        result
+    }
+
+    fn journal_warnings(&mut self, name: &str, warnings: crucible_host::Warnings) {
+        let object = name.to_string();
+        if warnings.dropped_marks > 0 {
+            let count = warnings.dropped_marks;
+            self.journal.push(JournalEntry::MarksDropped { object: object.clone(), count });
+        }
+        if warnings.overdue > 0 {
+            self.journal.push(JournalEntry::ParkedTooLong { object, count: warnings.overdue });
+        }
+    }
+
+    /// Complete a drain of `name`, tracing the outcomes it stages for a saga: each follows the
+    /// command it answers.
+    fn complete(
+        &mut self,
+        name: &str,
+        reports: &[LaneReport],
+        now: Millis,
+    ) -> Result<crucible_host::DrainSummary, HostError> {
+        let slot = self.slot(name)?;
+        let saga = slot.object.address().kind == ObjectKind::Saga;
+        let mut answered = Vec::new();
+        if saga {
+            for report in reports {
+                for id in &report.delivered {
+                    let pending = !ints(
+                        &slot.db,
+                        "SELECT id FROM crucible_outbox WHERE id = ?1",
+                        &[(*id).into()],
+                    )
+                    .is_empty();
+                    if pending && report.outcomes.iter().any(|(answered, _)| answered == id) {
+                        answered.push(*id);
+                    }
+                }
+            }
+        }
+        let start = slot.trace_start();
+        let summary = slot.tx(|db, object| object.complete_drain(db, reports, now))?;
+        let warnings = slot.object.take_warnings();
+        let staged = ints(
+            &slot.db,
+            "SELECT id FROM crucible_outbox WHERE id > ?1 AND lane = '~local' ORDER BY id",
+            &[start.row.into()],
+        );
+        for (row, command) in staged.into_iter().zip(answered) {
+            let causes = self.oracle.reply(name, command);
+            self.oracle.stage(name, row, causes);
+        }
+        for report in reports {
+            for id in &report.delivered {
+                self.oracle.delivered(name, *id);
+            }
+        }
+        self.journal_warnings(name, warnings);
+        Ok(summary)
+    }
+
     fn run_alarm(&mut self, name: &str) -> Result<usize, HostError> {
         let now = self.now;
         let slot = self.slot(name)?;
@@ -508,15 +734,64 @@ impl Inner {
         let plan = slot.tx(|db, object| object.plan_drain(db, now))?;
         let reports: Vec<LaneReport> =
             plan.lanes.iter().map(|lane| self.deliver_lane(name, lane)).collect();
-        let summary = self.slot(name)?.tx(|db, object| object.complete_drain(db, &reports, now))?;
+        let summary = self.complete(name, &reports, now)?;
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
         }
-        // A crash during the refold, discovery or merge ends the alarm there.
-        if self.run_refold(name)? && self.run_discover(name)? && self.run_merge(name)? {
+        // A crash during the local steps, refold, discovery or merge ends the alarm there.
+        if self.run_local(name)?
+            && self.run_refold(name)?
+            && self.run_discover(name)?
+            && self.run_merge(name)?
+        {
             self.run_archive(name)?;
         }
         Ok(summary.delivered)
+    }
+
+    /// Local steps due, oldest first, at most [`Limits::rows_per_lane`] of them, each a step.
+    /// `false` if a crash ended the alarm.
+    fn run_local(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        for _ in 0..self.limits.rows_per_lane.max(1) {
+            let due = self.slot(name)?.tx(|db, object| object.due_local(db, now).map(Applied::new));
+            let Some(lane) = due?.into_iter().next() else { return Ok(true) };
+            if self.step(name, |inner| inner.local_step(name, &lane))?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// One local step of `name`'s lane `lane`, journaled; a failure is recorded as a platform
+    /// records it, in a transaction of its own.
+    fn local_step(&mut self, name: &str, lane: &str) -> Result<(), HostError> {
+        let head = ints(
+            &self.slot(name)?.db,
+            "SELECT id FROM crucible_outbox WHERE lane = ?1 ORDER BY id LIMIT 1",
+            &[lane.into()],
+        );
+        let input = head.first().map(|id| self.oracle.row(name, *id)).unwrap_or_default();
+        self.traced(name, &input, |inner| inner.run_local_step(name, lane))
+    }
+
+    fn run_local_step(&mut self, name: &str, lane: &str) -> Result<(), HostError> {
+        let now = self.now;
+        match self.slot(name)?.tx(|db, object| object.run_local(db, lane, now)) {
+            Ok(LocalStep::Handled { command, response }) => {
+                let address = self.slot(name)?.object.address().clone();
+                self.journal_response(name, &address, &command, &response, Origin::Timer)
+            }
+            Ok(LocalStep::Idle | LocalStep::Moved { .. } | LocalStep::Stepped) => Ok(()),
+            Err(error) => {
+                let failed =
+                    |db: &SqliteConn, object: &Object| object.local_failed(db, lane, &error, now);
+                if let Some(dead) = self.slot(name)?.tx(failed)? {
+                    self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Discovery until it waits or is done, each page a step, and each archived segment read
@@ -669,11 +944,14 @@ impl Inner {
 
     /// Every step enabled now, each with the time it fell due: per object, its continuation if
     /// it has one, else its first due job (a refold before archiving, as the alarm runs them);
-    /// every lane whose head is due; and an upgrade if a rollout has not reached it yet.
+    /// every lane whose head is due, local lanes (timers due, saga steps) included; and an
+    /// upgrade if a rollout has not reached it yet. While any of those is enabled, firing the
+    /// earliest pending timer early is one more ([`Step::Fire`]).
     pub(crate) fn enabled(&mut self) -> Result<Vec<(Step, Millis)>, HostError> {
         let now = self.now;
         let latest = self.model.clone();
         let mut steps = Vec::new();
+        let mut earliest: Option<(Millis, String, String)> = None;
         for (name, slot) in &mut self.objects {
             if !Arc::ptr_eq(&slot.model, &latest) {
                 steps.push((Step::Upgrade { object: name.clone() }, 0));
@@ -688,26 +966,44 @@ impl Inner {
                     steps.push((Step::Deliver { from: name.clone(), to: to.clone() }, *at));
                 }
             }
+            let (local, jobs): (Vec<_>, Vec<_>) =
+                work.background.iter().partition(|(job, _)| job.starts_with('~'));
+            for (lane, at) in local.into_iter().chain(&work.timers) {
+                if *at <= now {
+                    steps.push((Step::Background { object: name.clone(), job: lane.clone() }, *at));
+                }
+            }
+            for (lane, at) in &work.timers {
+                if *at > now && earliest.as_ref().is_none_or(|(first, ..)| *at < *first) {
+                    earliest = Some((*at, name.clone(), lane.clone()));
+                }
+            }
             if slot.next.is_none() {
                 let mut jobs: Vec<&(String, Millis)> =
-                    work.background.iter().filter(|(_, at)| *at <= now).collect();
+                    jobs.into_iter().filter(|(_, at)| *at <= now).collect();
                 jobs.sort_by_key(|(job, at)| (job_rank(job), *at));
                 if let Some((job, at)) = jobs.first() {
                     steps.push((Step::Background { object: name.clone(), job: job.clone() }, *at));
                 }
             }
         }
+        if let Some((at, object, lane)) = earliest
+            && !steps.is_empty()
+        {
+            steps.push((Step::Fire { object, lane }, at));
+        }
         Ok(steps)
     }
 
     /// When the next step that is not enabled yet falls due (a backed-off lane, a job waiting
-    /// out a retry), ignoring receipt pruning.
+    /// out a retry, a timer), ignoring receipt pruning.
     pub(crate) fn next_at(&mut self) -> Result<Option<Millis>, HostError> {
         let now = self.now;
         let mut next: Option<Millis> = None;
         for slot in self.objects.values_mut() {
             let work = slot.work()?;
-            let times = work.lanes.iter().chain(&work.background).map(|(_, at)| *at);
+            let times =
+                work.lanes.iter().chain(&work.background).chain(&work.timers).map(|(_, at)| *at);
             if let Some(at) = times.filter(|at| *at > now).min() {
                 next = Some(next.map_or(at, |next| next.min(at)));
             }
@@ -730,6 +1026,13 @@ impl Inner {
                     self.restart(object)?;
                 }
                 Ok(())
+            }
+            Step::Fire { object, lane } => {
+                let work = self.slot(object)?.work()?;
+                if let Some((_, at)) = work.timers.iter().find(|(timer, _)| timer == lane) {
+                    self.now = self.now.max(*at);
+                }
+                self.local_step(object, lane)
             }
             Step::Upgrade { object } => {
                 let model = self.model.clone();
@@ -774,8 +1077,7 @@ impl Inner {
         if fault == Some(Fault::CrashAfter) {
             return self.restart(from);
         }
-        let summary =
-            self.slot(from)?.tx(|db, object| object.complete_drain(db, &[report], now))?;
+        let summary = self.complete(from, &[report], now)?;
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: from.to_string(), dead });
         }
@@ -785,6 +1087,9 @@ impl Inner {
     /// One transaction or archive call of `name`'s background work: its continuation, else
     /// the first step of `job`.
     fn background_step(&mut self, name: &str, job: &str) -> Result<(), HostError> {
+        if job.starts_with('~') {
+            return self.local_step(name, job);
+        }
         let now = self.now;
         let next = self.slot(name)?.next.take();
         let next = match next {
@@ -799,6 +1104,11 @@ impl Inner {
                         DiscoverStep::Fetch(segment) => Some(Continuation::DiscoverFetch(segment)),
                         _ => None,
                     }
+                } else if job == RELEASE {
+                    self.slot(name)?.tx(|db, object| object.release_job(db, now))?;
+                    let warnings = self.slot(name)?.object.take_warnings();
+                    self.journal_warnings(name, warnings);
+                    None
                 } else if job == MERGE {
                     match self.slot(name)?.tx(|db, object| object.merge(db, None, now))? {
                         MergeStep::Pull(request) => Some(Continuation::MergePull(request)),
@@ -900,7 +1210,7 @@ impl Inner {
 
     /// The same code the Durable Object host runs, against an in-memory SQLite database.
     fn deliver_to_d1(&mut self, name: &str, lane: &Lane) -> LaneReport {
-        if self.fails() {
+        if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let report = match self.database(name) {
@@ -909,7 +1219,7 @@ impl Inner {
             }),
             Err(error) => LaneReport::failed(lane, error.to_string(), true),
         };
-        if report.failure.is_none() && self.loses_ack() {
+        if report.failure.is_none() && self.loses_ack(&lane.target) {
             return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
         }
         report
@@ -917,7 +1227,7 @@ impl Inner {
 
     /// Queues accept a batch whole: like `sendBatch`, all of it or (a fault) none of it.
     fn deliver_to_queue(&mut self, from: &str, queue: &str, lane: &Lane) -> LaneReport {
-        if self.fails() {
+        if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let mut outcomes = Vec::with_capacity(lane.items.len());
@@ -938,7 +1248,7 @@ impl Inner {
             });
             outcomes.push(ItemOutcome::Delivered { note: Note::Sent });
         }
-        if self.loses_ack() {
+        if self.loses_ack(&lane.target) {
             return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
         }
         LaneReport::from_outcomes(lane, &outcomes)
@@ -948,13 +1258,22 @@ impl Inner {
         let now = self.clock(&lane.target);
         let mut outcomes = Vec::with_capacity(lane.items.len());
         for item in &lane.items {
-            if self.fails() {
+            if self.fails(&lane.target) {
                 outcomes.push(ItemOutcome::failed("injected fault: delivery failed", true));
                 break;
             }
-            let received = self
-                .slot(&lane.target)
-                .and_then(|slot| slot.tx(|db, object| object.receive(db, &item.message, now)));
+            let input = match &item.message {
+                Message::Command { .. } => self.oracle.row(from, item.id),
+                Message::Event { source, event, .. } => {
+                    self.oracle.through(&(source.to_string(), event.seq))
+                }
+                _ => Causes::new(),
+            };
+            let received = self.traced(&lane.target, &input, |inner| {
+                inner
+                    .slot(&lane.target)
+                    .and_then(|slot| slot.tx(|db, object| object.receive(db, &item.message, now)))
+            });
             let note = match received {
                 Ok(note) => note,
                 Err(error) => {
@@ -962,11 +1281,25 @@ impl Inner {
                     break;
                 }
             };
+            match &note {
+                Note::Accepted { receipt } => {
+                    let address = self.slot(&lane.target).map(|slot| slot.object.address().clone());
+                    let mut reply = input;
+                    if let Ok(address) = address {
+                        let stream = StreamId::new(&address.name, &address.key).to_string();
+                        let first = receipt.version.saturating_sub(receipt.events) + 1;
+                        reply.extend((first..=receipt.version).map(|seq| (stream.clone(), seq)));
+                    }
+                    self.oracle.answered(from, item.id, reply);
+                }
+                Note::Rejected { .. } => self.oracle.answered(from, item.id, input),
+                _ => {}
+            }
             if let Err(error) = self.journal_note(from, &lane.target, &item.message, &note) {
                 outcomes.push(ItemOutcome::failed(error.to_string(), true));
                 break;
             }
-            if self.loses_ack() {
+            if self.loses_ack(&lane.target) {
                 outcomes.push(ItemOutcome::failed("injected fault: acknowledgement lost", true));
                 break;
             }
@@ -990,7 +1323,9 @@ impl Inner {
             Note::Rejected { rejection, .. } => {
                 CommandResponse::Rejected { rejection: rejection.clone() }
             }
-            Note::Applied | Note::Duplicate | Note::Sent | Note::Answered { .. } => return Ok(()),
+            Note::Applied | Note::Duplicate | Note::Parked | Note::Sent | Note::Answered { .. } => {
+                return Ok(());
+            }
         };
         self.journal_response(target, &address, command, &response, origin)
     }
@@ -1015,6 +1350,7 @@ impl Memory {
                 now: EPOCH,
                 limits: Limits::default(),
                 faults: Faults::default(),
+                fault_targets: Vec::new(),
                 rng: 0,
                 orphans: BTreeMap::new(),
                 journal: Vec::new(),
@@ -1025,6 +1361,7 @@ impl Memory {
                 steps: 0,
                 crash: None,
                 forced: None,
+                oracle: Oracle::default(),
             }),
         }
     }
@@ -1059,6 +1396,13 @@ impl Memory {
         let mut inner = self.inner.borrow_mut();
         inner.faults = faults;
         inner.rng = faults.seed;
+    }
+
+    /// Aim [`Faults`] at the lanes whose target object name starts with one of `prefixes`
+    /// (`Bank.view:Payments/`, say); empty, the default, aims them at every lane. As
+    /// `CRUCIBLE_FAULT_TARGETS` does on Cloudflare.
+    pub fn set_fault_targets(&self, prefixes: impl IntoIterator<Item = impl Into<String>>) {
+        self.inner.borrow_mut().fault_targets = prefixes.into_iter().map(Into::into).collect();
     }
 
     /// Limits for every object (existing ones are rebuilt; their storage is kept).
@@ -1105,7 +1449,9 @@ impl Memory {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
         let now = inner.clock(&name);
-        let response = inner.slot(&name)?.tx(|db, object| object.handle(db, request, now))?;
+        let response = inner.traced(&name, &Causes::new(), |inner| {
+            inner.slot(&name)?.tx(|db, object| object.handle(db, request, now))
+        })?;
         inner.journal_response(&name, target, &request.command, &response, Origin::Client)?;
         Ok(response)
     }
@@ -1122,7 +1468,9 @@ impl Memory {
         let target = Address::aggregate(&stream.aggregate, &stream.id);
         let name = inner.model.object_name(&target);
         let now = inner.clock(&name);
-        let response = inner.slot(&name)?.tx(|db, object| object.record(db, events, meta, now))?;
+        let response = inner.traced(&name, &Causes::new(), |inner| {
+            inner.slot(&name)?.tx(|db, object| object.record(db, events, meta, now))
+        })?;
         inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
         Ok(response)
     }
@@ -1142,9 +1490,11 @@ impl Memory {
         let payloads: Vec<Json> = events.iter().map(|(_, _, payload)| payload.clone()).collect();
         let stored_as: Vec<(String, u32)> =
             events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
-        let response = inner
-            .slot(&name)?
-            .tx(|db, object| object.record_stored(db, &payloads, &stored_as, meta, now))?;
+        let response = inner.traced(&name, &Causes::new(), |inner| {
+            inner
+                .slot(&name)?
+                .tx(|db, object| object.record_stored(db, &payloads, &stored_as, meta, now))
+        })?;
         inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
         Ok(response)
     }
@@ -1395,18 +1745,63 @@ impl Memory {
         }))
     }
 
-    /// What breaks exactly-once or per-source order in any consumer's inbox: an event applied
-    /// twice, or before an earlier event of its source. Empty when every inbox is in order.
+    /// Deliver `message` to `target` as a lane would, outside any outbox: for tests of what a
+    /// receiver does with an order no schedule would choose (a view key handed an effect before
+    /// its cause).
+    pub fn deliver(&self, target: &Address, message: &Message) -> Result<Note, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let now = inner.clock(&name);
+        let input = match message {
+            Message::Event { source, event, .. } => {
+                inner.oracle.through(&(source.to_string(), event.seq))
+            }
+            _ => Causes::new(),
+        };
+        inner.traced(&name, &input, |inner| {
+            inner.slot(&name)?.tx(|db, object| object.receive(db, message, now))
+        })
+    }
+
+    /// What `target` dead-lettered: deliveries it gave up on, and (a view key) events whose
+    /// cause was dead-lettered on its way.
+    pub fn dead_letters(&self, target: &Address) -> Result<Vec<DeadLetter>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.dead_letters(db).map(Applied::new))
+    }
+
+    /// The causes of event `seq` of `stream`, as the transactions ran: what its commit followed
+    /// along chains of commands, reactions, timers and saga steps. Recorded from what memory
+    /// ran, never from marks.
+    pub fn causes(&self, stream: &StreamId, seq: u64) -> Vec<(StreamId, u64)> {
+        let inner = self.inner.borrow();
+        inner
+            .oracle
+            .causes(&(stream.to_string(), seq))
+            .into_iter()
+            .filter_map(|(stream, seq)| StreamId::parse(&stream).map(|stream| (stream, seq)))
+            .collect()
+    }
+
+    /// What breaks exactly-once, per-source order or causal order in any view key's inbox: an
+    /// event applied twice, before an earlier event of its source, or (ordered views) before
+    /// one of its causes ([`Memory::causes`]). And, once settled, what is still parked.
+    /// Empty when every inbox is in order.
     pub fn inbox_violations(&self) -> Result<Vec<String>, HostError> {
         let mut inner = self.inner.borrow_mut();
         let names: Vec<String> = inner.objects.keys().cloned().collect();
         let mut violations = Vec::new();
         for name in names {
-            if inner.slot(&name)?.object.address().kind != ObjectKind::View {
+            let address = inner.slot(&name)?.object.address().clone();
+            if address.kind != ObjectKind::View {
                 continue;
             }
+            let ordered = inner.model.ordered(&format!("view:{}", address.name));
+            let entries = inner.history(&name)?;
             let mut last: BTreeMap<String, u64> = BTreeMap::new();
-            for entry in inner.history(&name)? {
+            let mut at: BTreeMap<(String, u64), usize> = BTreeMap::new();
+            for (index, entry) in entries.iter().enumerate() {
                 let source = entry.source.to_string();
                 let seq = entry.event.seq;
                 if let Some(&before) = last.get(&source)
@@ -1417,7 +1812,25 @@ impl Memory {
                         entry.position
                     ));
                 }
-                last.insert(source, seq);
+                last.insert(source.clone(), seq);
+                at.entry((source, seq)).or_insert(index);
+            }
+            if ordered {
+                for (index, entry) in entries.iter().enumerate() {
+                    let event = (entry.source.to_string(), entry.event.seq);
+                    for cause in inner.oracle.causes(&event) {
+                        if at.get(&cause).is_some_and(|&later| later > index) {
+                            violations.push(format!(
+                                "{name} applied {}:{} at position {} before its cause {}:{}",
+                                event.0, event.1, entry.position, cause.0, cause.1
+                            ));
+                        }
+                    }
+                }
+            }
+            let parked = ints(&inner.slot(&name)?.db, "SELECT COUNT(*) FROM crucible_parked", &[]);
+            if let Some(&count) = parked.first().filter(|&&count| count > 0) {
+                violations.push(format!("{name} still has {count} parked events"));
             }
         }
         Ok(violations)

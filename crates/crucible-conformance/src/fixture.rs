@@ -1,4 +1,5 @@
-//! The model every platform runs for conformance: ledgers, two views and a mirroring policy.
+//! The model every platform runs for conformance: ledgers, three views, a mirroring policy and a
+//! saga that moves money between ledgers.
 //!
 //! Ids look like `{prefix}:{name}`. The `Activity` view is keyed by the prefix, so each scenario
 //! (and each run against a persistent deployment) gets its own fan-in key.
@@ -7,14 +8,20 @@
 //! key, in stream order), `Activity` merges many ledgers at one key (a new ledger holds what it
 //! routes there until `Activity`'s backfill run has passed its barrier).
 //!
+//! `Causal` sees each mirrored credit and the credit `Mirror` made of it, at one key: the effect
+//! must never be applied first. A credit of [`POISON`] is one `Causal` cannot apply, so its
+//! effect waits on a cause that is dead-lettered. The `Move` saga debits a ledger, credits
+//! another, and waits for the second to confirm, within a deadline.
+//!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
 //! so a Worker rebuilt with it refolds both from their history.
 
 use crucible_core::{
-    Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, Policy,
-    PolicyOf, View, ViewOf,
+    Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, ObjectKind,
+    Policy, PolicyOf, Steps, View, ViewOf, When,
     bindings::{Binding, R2},
+    saga,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,9 +44,23 @@ pub enum LedgerEvent {
         /// Padding from `Bulk`; absent from other credits.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         memo: String,
+        /// The credit this one mirrors, `{id}#{seq}` ([`Mirror`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<String>,
     },
     Debited {
         amount: u64,
+    },
+    /// A [`Transfer`] asked for: the `Move` saga at `key` takes it from here.
+    Transferring {
+        key: String,
+        to: String,
+        amount: u64,
+        within_ms: u64,
+    },
+    /// The ledger confirmed the transfer at `key` reached it.
+    Confirmed {
+        key: String,
     },
 }
 
@@ -48,6 +69,8 @@ impl Event for LedgerEvent {
         match self {
             LedgerEvent::Credited { .. } => "Credited",
             LedgerEvent::Debited { .. } => "Debited",
+            LedgerEvent::Transferring { .. } => "Transferring",
+            LedgerEvent::Confirmed { .. } => "Confirmed",
         }
     }
 }
@@ -61,7 +84,12 @@ pub struct Balance {
 #[serde(tag = "type")]
 pub enum LedgerRejection {
     InvalidAmount,
-    Insufficient { balance: u64, requested: u64 },
+    Insufficient {
+        balance: u64,
+        requested: u64,
+    },
+    /// A transfer needs a saga key.
+    MissingKey,
 }
 
 /// Credit a ledger. With `mirror`, the `Mirror` policy credits `{id}~mirror` the same amount.
@@ -70,7 +98,14 @@ pub struct Credit {
     pub amount: u64,
     #[serde(default)]
     pub mirror: bool,
+    /// The credit this one mirrors, `{id}#{seq}`: set by [`Mirror`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
 }
+
+/// A credit of this amount cannot be applied by `Causal` (its `evolve` panics): the cause in the
+/// stuck-cause scenario.
+pub const POISON: u64 = 13_013;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Debit {
@@ -112,6 +147,34 @@ impl Command for Bulk {
     type Rejection = LedgerRejection;
 }
 
+/// Move `amount` to ledger `to` through the `Move` saga at `key`. It finishes once `to`
+/// confirms ([`Confirm`]), and gives up `within_ms` after it started.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transfer {
+    pub key: String,
+    pub to: String,
+    pub amount: u64,
+    pub within_ms: u64,
+}
+
+impl Command for Transfer {
+    const NAME: &'static str = "Transfer";
+    type Reply = ();
+    type Rejection = LedgerRejection;
+}
+
+/// Confirm that the transfer at `key` reached this ledger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Confirm {
+    pub key: String,
+}
+
+impl Command for Confirm {
+    const NAME: &'static str = "Confirm";
+    type Reply = ();
+    type Rejection = LedgerRejection;
+}
+
 /// The most credits one `Bulk` commits.
 pub const MAX_BULK: u32 = 10_000;
 
@@ -133,6 +196,7 @@ impl Aggregate for Ledger {
             LedgerEvent::Debited { amount } => {
                 state.balance = state.balance.saturating_sub(*amount)
             }
+            LedgerEvent::Transferring { .. } | LedgerEvent::Confirmed { .. } => {}
         }
     }
 }
@@ -150,6 +214,7 @@ impl Handles<Credit> for Ledger {
             amount: command.amount,
             mirror: command.mirror,
             memo: String::new(),
+            of: command.of.clone(),
         }])
     }
 
@@ -168,7 +233,7 @@ impl Handles<Bulk> for Ledger {
             return Err(LedgerRejection::InvalidAmount);
         }
         let memo = "m".repeat(command.memo_bytes as usize);
-        let credit = LedgerEvent::Credited { amount: 1, mirror: false, memo };
+        let credit = LedgerEvent::Credited { amount: 1, mirror: false, memo, of: None };
         Ok(vec![credit; command.count as usize])
     }
 
@@ -209,6 +274,44 @@ impl Handles<Debit> for Ledger {
     }
 }
 
+impl Handles<Transfer> for Ledger {
+    fn decide(
+        _: &Balance,
+        command: &Transfer,
+        _: &Cx<'_>,
+    ) -> Result<Vec<LedgerEvent>, LedgerRejection> {
+        if command.key.is_empty() {
+            return Err(LedgerRejection::MissingKey);
+        }
+        if command.amount == 0 {
+            return Err(LedgerRejection::InvalidAmount);
+        }
+        Ok(vec![LedgerEvent::Transferring {
+            key: command.key.clone(),
+            to: command.to.clone(),
+            amount: command.amount,
+            within_ms: command.within_ms,
+        }])
+    }
+
+    fn reply(_: &Balance, _: &[LedgerEvent]) {}
+}
+
+impl Handles<Confirm> for Ledger {
+    fn decide(
+        _: &Balance,
+        command: &Confirm,
+        _: &Cx<'_>,
+    ) -> Result<Vec<LedgerEvent>, LedgerRejection> {
+        if command.key.is_empty() {
+            return Err(LedgerRejection::MissingKey);
+        }
+        Ok(vec![LedgerEvent::Confirmed { key: command.key.clone() }])
+    }
+
+    fn reply(_: &Balance, _: &[LedgerEvent]) {}
+}
+
 /// Per-ledger totals, plus a check that events arrived in stream order. Keyed by source.
 pub struct Totals;
 
@@ -244,6 +347,7 @@ impl ViewOf<Ledger> for Totals {
                 totals.debits += 1;
                 totals.balance = totals.balance.saturating_sub(amount);
             }
+            LedgerEvent::Transferring { .. } | LedgerEvent::Confirmed { .. } => {}
         }
     }
 }
@@ -281,6 +385,52 @@ impl ViewOf<Ledger> for Activity {
     }
 }
 
+/// Each credit made with `mirror: true` and each credit `Mirror` made of one, keyed by id prefix.
+/// Ordered (the default): a mirror's credit must never be applied before the credit it mirrors.
+pub struct Causal;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CausalState {
+    /// Credits applied, `{id}#{seq}`, in the order they were.
+    pub applied: Vec<String>,
+    /// Effects applied before their causes: always empty.
+    pub early: Vec<String>,
+}
+
+impl View for Causal {
+    const NAME: &'static str = "Causal";
+    type State = CausalState;
+
+    fn initial(_: &str) -> CausalState {
+        CausalState::default()
+    }
+}
+
+impl ViewOf<Ledger> for Causal {
+    fn keys(e: &Envelope<LedgerEvent>) -> Keys {
+        match &e.event {
+            LedgerEvent::Credited { mirror: true, .. }
+            | LedgerEvent::Credited { of: Some(_), .. } => Keys::one(prefix_of(&e.stream.id)),
+            _ => Keys::none(),
+        }
+    }
+
+    #[allow(clippy::panic)]
+    fn evolve(causal: &mut CausalState, e: &Envelope<LedgerEvent>) {
+        let LedgerEvent::Credited { amount, of, .. } = &e.event else { return };
+        if *amount == POISON {
+            panic!("Causal cannot apply a credit of {POISON}: a deliberate bug");
+        }
+        let id = format!("{}#{}", e.stream.id, e.seq);
+        if let Some(cause) = of
+            && !causal.applied.contains(cause)
+        {
+            causal.early.push(format!("{id} before {cause}"));
+        }
+        causal.applied.push(id);
+    }
+}
+
 /// Credits `{id}~mirror` whenever a ledger is credited with `mirror: true`.
 pub struct Mirror;
 
@@ -295,8 +445,11 @@ pub fn mirror_of(id: &str) -> String {
 impl PolicyOf<Ledger> for Mirror {
     fn react(e: &Envelope<LedgerEvent>, effects: &mut Effects) {
         if let LedgerEvent::Credited { amount, mirror: true, .. } = e.event {
-            effects
-                .send::<Ledger, Credit>(mirror_of(&e.stream.id), Credit { amount, mirror: false });
+            let of = Some(format!("{}#{}", e.stream.id, e.seq));
+            effects.send::<Ledger, Credit>(
+                mirror_of(&e.stream.id),
+                Credit { amount, mirror: false, of },
+            );
         }
     }
 }
@@ -318,14 +471,113 @@ pub fn senders(id: &str) -> Vec<Address> {
     .collect()
 }
 
+/// A transfer between ledgers ([`Transfer`]): debit `from`, credit `to`, then wait for `to` to
+/// confirm. A refused debit ends it; so does the deadline, which finishing cancels.
+pub struct Move;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveState {
+    pub from: String,
+    pub to: String,
+    pub amount: u64,
+    pub phase: String,
+    /// Every phase, in order.
+    pub log: Vec<String>,
+}
+
+impl MoveState {
+    fn step(&mut self, phase: impl Into<String>) {
+        self.phase = phase.into();
+        self.log.push(self.phase.clone());
+    }
+}
+
+/// The `Move` saga's timer.
+pub const DEADLINE: &str = "deadline";
+
+#[saga(state = MoveState)]
+impl Move {
+    #[keys(Ledger)]
+    fn key(e: &Envelope<LedgerEvent>) -> Keys {
+        match &e.event {
+            LedgerEvent::Transferring { key, .. } | LedgerEvent::Confirmed { key } => {
+                Keys::one(key)
+            }
+            _ => Keys::none(),
+        }
+    }
+
+    #[start(Ledger)]
+    fn transferring(e: &Envelope<LedgerEvent>, steps: &mut Steps) -> Option<MoveState> {
+        let LedgerEvent::Transferring { to, amount, within_ms, .. } = &e.event else {
+            return None;
+        };
+        steps.send::<Ledger, Debit>(&e.stream.id, Debit { amount: *amount });
+        steps.schedule(DEADLINE, When::After(*within_ms));
+        let mut state = MoveState {
+            from: e.stream.id.clone(),
+            to: to.clone(),
+            amount: *amount,
+            phase: String::new(),
+            log: Vec::new(),
+        };
+        state.step("debiting");
+        Some(state)
+    }
+
+    #[on(Ledger)]
+    fn confirmed(state: &mut MoveState, e: &Envelope<LedgerEvent>, steps: &mut Steps) {
+        if matches!(e.event, LedgerEvent::Confirmed { .. }) && state.phase == "credited" {
+            state.step("done");
+            steps.finish();
+        }
+    }
+
+    #[reply(Ledger)]
+    fn debited(state: &mut MoveState, _: &Debit, _: &Balance, steps: &mut Steps) {
+        let credit = Credit { amount: state.amount, mirror: false, of: None };
+        steps.send::<Ledger, Credit>(&state.to, credit);
+        state.step("crediting");
+    }
+
+    #[rejected(Ledger)]
+    fn debit_refused(state: &mut MoveState, _: &Debit, _: &LedgerRejection, steps: &mut Steps) {
+        state.step("refused");
+        steps.finish();
+    }
+
+    #[reply(Ledger)]
+    fn credited(state: &mut MoveState, _: &Credit, _: &Balance, _: &mut Steps) {
+        state.step("credited");
+    }
+
+    #[timeout]
+    fn deadline(state: &mut MoveState, _: &str, steps: &mut Steps) {
+        state.step(format!("timed out {}", state.phase));
+        steps.finish();
+    }
+}
+
+/// The `Move` saga at `key`.
+pub fn saga(key: &str) -> Address {
+    Address::new(ObjectKind::Saga, "Move", key)
+}
+
 pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {
     Model::builder(MODEL)
         .archive(ARCHIVE)
         .aggregate::<Ledger>(|a| {
-            a.handles::<Credit>().handles::<Debit>().handles::<Panic>().handles::<Bulk>()
+            a.handles::<Credit>()
+                .handles::<Debit>()
+                .handles::<Panic>()
+                .handles::<Bulk>()
+                .handles::<Transfer>()
+                .handles::<Confirm>()
         })
         .view::<Totals>(|v| v.of::<Ledger>().keyed_by_source())
         .view::<Activity>(|v| v.of::<Ledger>())
+        .view::<Causal>(|v| v.of::<Ledger>())
         .policy::<Mirror>(|p| p.of::<Ledger>().sends::<Ledger, Credit>())
+        .saga::<Move>(Move::wire)
         .build()
 }

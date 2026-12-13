@@ -1,0 +1,109 @@
+---
+title: Timers
+description: Durable timers let a saga, an aggregate or a policy act later. Each is written with the commit that sets it, waits in a lane of its own, and fires once.
+sidebar:
+  order: 14
+---
+
+A timer makes something happen later. It is written in the transaction that sets it, and fires
+once, across failures and crashes. A saga, an aggregate and a policy can each set one.
+
+## A saga's timers
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment-timers"
+```
+
+The [payment saga](/concepts/sagas/) sets two timers. Its first step calls
+`steps.schedule(DEADLINE, When::After(PAYMENT_TIMEOUT))`. A refused credit calls
+`steps.schedule(RETRY, When::After(PAYMENT_RETRY))`. When a timer fires, the saga's `#[timeout]`
+handler runs with the timer's key. A paid payment calls `steps.cancel(DEADLINE)`, and
+`steps.finish()` cancels every timer still pending.
+
+`When` says when a timer fires:
+
+- `When::After(ms)` fires `ms` milliseconds after the commit that sets it. The host resolves it
+  against its own clock as it writes the commit, so domain code stays pure.
+- `When::At(ms)` fires at a time in milliseconds since the Unix epoch. A time in the past fires at
+  once.
+
+## An aggregate's timers
+
+`decide` can send a command to its own instance later: `cx.schedule_self(When::After(ms), command)`.
+
+The timer is part of the commit. A rejected decision schedules nothing, and an accepted one
+schedules it exactly once. The command's id is derived from the id of the command that scheduled
+it, and it carries that command's correlation id and context.
+
+When the timer fires, `decide` sees the command like any other. There is no other way to cancel
+it: `decide` refuses a command that no longer applies, such as an `Expire` for an order that was
+paid. The aggregate must handle the command, or the decision that schedules it fails, naming the
+command, and nothing is written.
+
+`Cx::new`, which unit tests of `decide` use, drops timers. Test them with a story.
+
+## A policy's timers
+
+A policy schedules a command for later with `effects.schedule::<A, C>(key, when, id, command)`. It
+sends command `C` to aggregate `A`'s instance `id` at `when`, unless timer `key` is cancelled first.
+Declare the command with `sends`, as for `effects.send`.
+
+A policy's timers belong to its key. A later event for the same key can call `effects.cancel(key)`.
+Cancelling and firing are transactions of the same object, so a timer either fires or is
+cancelled, never both.
+
+When the timer fires, its command joins the end of the lane to `A`'s instance, behind whatever the
+policy key sent before. It is delivered as a sent command is: at least once, and deduplicated by its
+derived id.
+
+## Timer keys
+
+A key is 1 to 128 bytes (`MAX_TIMER_KEY_LEN`). Any other key fails the decision or step with 500,
+and nothing is written.
+
+Scheduling a key that has a pending timer replaces it. Cancelling removes the timer of that key and
+no other, and does nothing if none is pending. An aggregate's timers have no key you choose: each
+has one derived from its command and its position, so they never replace each other.
+
+## Each timer is a lane of its own
+
+A pending timer is one outbox row, in a local lane named `~timer:{key}`, due at its time. The drain
+never delivers local lanes. After each drain, the alarm runs the due ones as local steps: up to 128
+per alarm, oldest first, each in a transaction of its own. Scheduling a timer moves the object's
+alarm to the timer's time, if that is earlier.
+
+So a timer never blocks a delivery lane. A delivery that is backing off does not delay a timer, and
+a timer waiting for its time does not hold back a delivery.
+
+## Each timer fires once
+
+A local step deletes its row in the transaction that runs it. A step that fails rolls back, and is
+retried with backoff and dead-lettered after `max_attempts`, as a delivery is. So the step runs at
+least once and takes effect once:
+
+- a saga's timer runs its `#[timeout]` handler and deletes the row in one transaction;
+- an aggregate's timer is handled as a delivered command is, and its derived id makes a second run
+  return the first receipt;
+- a policy's timer moves its command to the lane of its target, where the target's receipts
+  deduplicate it.
+
+[Crash safety](/how-it-works/crash-safety/#crashing-at-every-step) crashes a run at every local
+step to prove it.
+
+## Time in tests
+
+```rust snippet="examples/bank/bank-domain/tests/payments.rs#payee-opened-late"
+```
+
+`cy.1` is not open, so it refuses the credit, and the payment schedules a retry. `cy.1` opens.
+`.wait(PAYMENT_RETRY)` moves the clock forward 6 s and settles. The retry fires, and the credit
+goes through.
+
+The in-memory platform has a virtual clock, and only tests move it. `settle` jumps time forward to
+retries that are backing off, but never to a timer. `wait(ms)` after a `then` checks the step so
+far, moves the clock on and settles: the timers due by then fire, and what they cause is asserted
+next. Without a story, `memory.advance(ms)` moves the clock, and `memory.settle()` fires what is
+due. [Testing with stories](/guides/testing-with-stories/) shows the payment's deadline.
+
+The [explorer](/guides/exploring-schedules/) fires timers early. At any step, time may move to
+the earliest pending timer, as if every delivery still in flight were slower than it. A timer that
+races a command is explored both ways.

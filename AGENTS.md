@@ -47,6 +47,15 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Directory**: a tree of objects per aggregate type that every instance lists itself in. A
   consumer's **run** walks it in passes until every instance has delivered its history.
 - **Explorer**: runs a scenario in memory under every schedule within bounds, and checks each.
+- **Saga**: a process at a key that an event starts. It keeps state, sends commands, hears each
+  one's reply or rejection once, sets timers, and finishes. **Timer**: a named, durable wake-up an
+  aggregate, policy or saga sets; it fires once. Timers and a saga's outcomes run as **local
+  steps**, each a lane of the object's own outbox (`~timer:{key}`, `~local`).
+- **Mark**: a cause a message carries: a view key or projection that must have applied
+  `(source, seq)` first. A view key **parks** an event until its causes are applied (15 minutes at
+  most); a projection's batch waits for them.
+- **Client**: code outside the objects reaches them through `Domain` (`Memory`, the Worker's
+  `Client`, `crucible-client`'s `Http`) and its typed calls, `DomainExt`.
 
 **Infrastructure** (`crucible-iac`, `crucible-iac-cloudflare`):
 
@@ -84,6 +93,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/crucible-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
 | `crates/crucible-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens. |
 | `crates/crucible-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
+| `crates/crucible-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker. |
 | `crates/crucible-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
 | `crates/crucible-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/crucible-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
@@ -95,7 +105,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `crucible-docs` crate. |
 | `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
 
-Dependencies point one way: `core ← host ← {memory, cloudflare}`, `iac ← iac-cloudflare → core`
+Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`
 (for the manifest only), `state ← {state-worker, iac-cloudflare}`, and `iac ← infisical`. The IaC
 crates never depend on the runtime crates. `core`, `host`, `state` and the bank's domain must build
 for `wasm32-unknown-unknown` with no tokio, mio or getrandom.

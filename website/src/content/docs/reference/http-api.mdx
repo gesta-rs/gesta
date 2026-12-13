@@ -35,7 +35,7 @@ is the outcome: a receipt when accepted, the rejection when rejected. Each recei
 |---|---|
 | `idempotency-key` | Header carrying a command's idempotency key. Required: a resend must reuse it. |
 | `x-correlation-id` | Optional header tying a command to the work that caused it; defaults to the command id. |
-| `crucible-after` | Optional request header: a consistency token from an earlier receipt. The command's events are stamped after that receipt's (`crucible_core::hlc`), so causal order holds across aggregates. |
+| `crucible-after` | Optional request header: a consistency token from an earlier receipt. The command's events are stamped after that receipt's (`crucible_core::hlc`) and carry its view-key marks, so they reach each ordered view key after what the receipt's command sent there. |
 
 {/* generated:end headers */}
 

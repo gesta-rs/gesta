@@ -62,7 +62,9 @@ GET /view/SkuSummary/sku-1
 { "version": 2, "state": { "available": 7, "orders": 0 } }
 ```
 
-From a Worker, `Client::view::<SkuSummary>("sku-1")` returns the same, typed.
+From Rust, `domain.view::<SkuSummary>("sku-1")` returns the same, typed. It is one of the
+[`DomainExt`](/api/crucible_host/trait.DomainExt.html) calls, which a Worker's `Client`, the
+in-memory platform and the HTTP client `Http` all offer.
 
 A view is updated after the command commits, by a delivery from the aggregate's outbox, so a read
 right after a command may not show it yet. To read your own write, read after the receipt's
@@ -79,13 +81,26 @@ It also keeps an **inbox**: every event it applied, in the order it applied them
 ([Revisions and upcasters](/concepts/revisions-and-upcasters/)). With an archive, old inbox rows
 move to R2 as old events do ([History and storage](/concepts/history-and-storage/)).
 
-Events from one stream reach a key in `seq` order. Events from different streams have no order
-between them: `SkuSummary/sku-1` may apply an item's reservation before the order that caused it.
-`SkuSummary` gives the same state either way, because each field comes from one aggregate.
-[Ordering](/concepts/ordering/) explains what is guaranteed.
-
 A view registered after history exists is filled from that history by
 [backfill](/concepts/backfill/), then kept live.
+
+## Causes before effects
+
+Events from one stream reach a key in `seq` order. An event from another stream may arrive before
+the event that caused it, and the key then parks it until it has applied the cause.
+`SkuSummary/sku-1` parks an item's reservation until it has applied the order that caused it: the
+order's `Placed` led `Fulfilment` to send `Reserve`. A parked event is not applied, so reads do not
+show it yet. [Causal parking](/how-it-works/causal-parking/) explains how a key knows the causes.
+
+Events from unrelated streams have no order between them. `SkuSummary` gives the same state in
+either order, because each field comes from one aggregate. [Ordering](/concepts/ordering/) explains
+what is guaranteed.
+
+A view that does not need causal order can opt out:
+`.view::<SkuSummary>(|v| v.of::<Item>().of::<Order>().unordered())`. Deliveries to its keys then
+carry no marks, so effects reach them as they arrive. Each source is still applied in order, and a
+read after a token still waits for the token's events.
+A `keyed_by_source()` view needs no marks: each key is fed by one stream.
 
 ## Hot keys
 

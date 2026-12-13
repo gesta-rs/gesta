@@ -13,13 +13,17 @@ message is written if and only if the commit that produced it is.
 
 | Message | From | To | Target name |
 |---|---|---|---|
-| An event | aggregate | each view key and policy key its `keys` route it to | the object's name |
-| A policy's command | policy | an aggregate instance | the object's name |
+| An event | aggregate | each view key, policy key and saga key its `keys` route it to | the object's name |
+| A command | policy or saga | an aggregate instance | the object's name |
 | A queue message | policy | a queue binding | `queue:NAME` |
 | A projection's statements | aggregate | a D1 binding | `d1:NAME` |
+| A timer | aggregate, policy or saga | itself, or the aggregate a policy's timer sends to | the object's name |
+| A saga's outcome | saga | itself | the object's name |
+| `Skipped` | aggregate | a view key or D1 binding, in place of a dead-lettered event | as the event's |
 
 Fan-out happens at commit time. An event routed to three view keys is three outbox rows, written
-with the event.
+with the event. Each event and command carries its marks: the causes it must wait for at its
+target ([Causal parking](/how-it-works/causal-parking/)).
 
 ## Lanes
 
@@ -45,6 +49,26 @@ source committed them: a view key applies a stream's events in `seq` order, and 
 receives a policy object's commands in the order the policy produced them. See
 [Ordering](/concepts/ordering/) for what this does and does not promise across sources.
 
+## Local lanes
+
+A lane whose name starts with `~` is local: the object runs it itself, and the drain never plans
+it.
+
+- `~timer:{key}` holds one pending timer, due at its time. Scheduling the key again replaces the
+  row; cancelling deletes it ([Timers](/concepts/timers/)).
+- `~local` holds a saga's outcomes, in the order the saga hears them.
+
+After each drain, the alarm runs due local steps: up to `rows_per_lane` (128), oldest first, each in
+a transaction of its own. A step deletes its row in the transaction that runs it:
+
+- a saga's timer or outcome runs the saga's handler;
+- an aggregate's timer is handled as a delivered command;
+- a policy's timer moves its command to the end of the lane to its target, due at once.
+
+A step that fails rolls back. A transaction of its own then backs it off, or dead-letters it after
+`max_attempts`, as for a delivery. A timer never waits behind a delivery lane, and no delivery waits
+behind a timer.
+
 ## Retries and dead letters
 
 A failed delivery counts an attempt and waits before the next: 1 s after the first failure,
@@ -57,6 +81,11 @@ panicked, a policy command whose id was reused for a different command, a delive
 `TooLarge` (such as a policy enqueuing a queue message over 120 KiB). They go to the dead letters on
 the first attempt, so a poison message never blocks its lane for long.
 
+Other messages may wait on a dead-lettered event for a view key, or on dead-lettered projection
+statements. So the source puts `Skipped` in the lane in its place, and delivers it in order. The
+target then dead-letters what waits on it, rather than wait forever
+([Causal parking](/how-it-works/causal-parking/#a-cause-that-is-dead-lettered)).
+
 Calls between objects have a timeout (`CRUCIBLE_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
 retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's
 deduplication decides.
@@ -66,6 +95,10 @@ deduplication decides.
 A target can answer "not yet": 507 when its storage is full, or 503 while it refolds its state.
 The message waits (30 s or 5 s) and tries again, but the wait is not counted as an attempt. A
 message deferred this way never reaches the dead letters, however long the target takes.
+
+A projection's batch whose cause is not applied yet waits the same way, 1 s at a time. A view key
+never says "not yet" to an event waiting for a cause: it parks the event and answers `Parked`, so
+the lane moves on.
 
 ## Effects land once
 
@@ -98,6 +131,20 @@ Callers cannot use ids starting with `~`, so they cannot claim a policy's id fir
 its effect. A rejection of a policy's command is a domain outcome: it counts as delivered and is
 not retried.
 
+A saga's command id is numbered from the saga's name, its key and how many commands it has sent. A
+timer's command id is derived from the command or event that set it. Both are in the `~` namespace.
+
+### Sagas: outcomes
+
+A saga hears the outcome of each command it sends once. The aggregate answers each delivered
+command with its reply or rejection, and the lane's report returns them by message id
+(`LaneReport::outcomes`). When the saga's drain deletes a delivered row, the same transaction stages
+its outcome in the saga's `~local` lane.
+
+A delivery sent again after a lost acknowledgement finds the receipt and returns the same outcome.
+The row is deleted once, so the outcome is staged once. The alarm then runs it as a local step of
+its own.
+
 ### Queues: ids for consumers
 
 A queue message's id is derived the same way. A queue delivers at least once, so a consumer
@@ -129,8 +176,9 @@ Only the aggregate that owns a stream sends that stream's projection lanes, so e
 
 ## One drain at a time
 
-The alarm drains, then runs the object's background work: a pending refold, then archiving. A drain
-repeats while it makes progress: messages remain, the last lap delivered some and retried none,
+The alarm drains, then runs the object's due local steps, then its background work: a pending
+refold, backfill discovery, a view key's merge, then archiving. A drain repeats while it makes
+progress: messages remain, the last lap delivered some and retried none,
 and less than `CRUCIBLE_DRAIN_BUDGET_MS` (10 s) has passed. Otherwise it re-arms the alarm for the
 next due message and returns.
 
@@ -140,6 +188,12 @@ when the drain ends, even if it unwinds from a panic.
 
 An alarm never fails. If a drain hits a storage error, it logs it and re-arms the alarm 5 s later.
 Nothing was lost: the outbox rows are still there.
+
+On Cloudflare, every transaction arms the alarm at the next due time or 1 ms from now, whichever
+is later. workerd drops an alarm that its own handler sets again for the time it is running for,
+when the handler runs within that millisecond: a timer that fires and sends a command due at once
+did that, and about one saga in four that retried a payment never woke again. A time in the past
+fires at once anyway, so arming 1 ms ahead changes nothing else.
 
 See [Crash safety](/how-it-works/crash-safety/) for how this is tested with failed deliveries,
 lost acknowledgements and crashes.

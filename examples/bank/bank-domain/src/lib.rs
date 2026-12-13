@@ -4,16 +4,21 @@
 //! amount is withdrawn; and a projection listing every account in a D1 database. Old history is
 //! archived to an R2 bucket.
 //!
+//! Payments go through the [`Payment`] saga: it debits the payer, credits the payee, retries a
+//! payee that is not open yet, and refunds the payer at the deadline. The [`Payments`] view lists
+//! each payment's events from both accounts in causal order.
+//!
 //! [`late_consumers`] are consumers that arrive after accounts have history, which backfill
 //! fills: [`OwnerActivity`], [`AccountTotals`] and the [`Movements`] projection.
 //! [`definition_with_late_consumers`] is the bank with them; `bank-worker` deploys it when built
 //! with its `late-consumers` feature.
 
 use crucible_core::{
-    Command, DefinitionError, Effects, Envelope, Event, Keys, Migration, Model, ModelBuilder,
-    Policy, PolicyOf, Projection, ProjectionOf, Queued, Sql, SqlArg, Statement, View, ViewOf,
-    aggregate,
+    Command, Cx, DefinitionError, Effects, Envelope, Event, Keys, Migration, Millis, Model,
+    ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued, Sql, SqlArg, Statement,
+    Steps, View, ViewOf, When, aggregate,
     bindings::{Binding, D1, Queue, R2, StoreSecret},
+    saga,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +49,11 @@ pub enum AccountEvent {
     Withdrew { amount: u64 },
     TransferredOut { to: String, amount: u64 },
     TransferredIn { from: String, amount: u64 },
+    // The steps of a payment, which the `Payment` saga carries out.
+    PaymentRequested { payment: String, to: String, amount: u64 },
+    Debited { payment: String, amount: u64 },
+    Credited { payment: String, from: String, amount: u64 },
+    Refunded { payment: String, amount: u64 },
 }
 // ANCHOR_END: account-events
 
@@ -107,6 +117,47 @@ pub struct ReceiveTransfer {
 }
 // ANCHOR_END: commands
 
+// ANCHOR: payment-commands
+/// Pay `amount` to account `to`, through a [`Payment`]. The reply names the payment.
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Paying, rejection = Rejection)]
+pub struct Pay {
+    pub to: String,
+    pub amount: u64,
+}
+
+/// The reply to [`Pay`]: the payment's id, which keys its saga and its [`Payments`] timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paying {
+    pub payment: String,
+}
+
+/// Sent by [`Payment`]: take the payment's money from the payer.
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
+pub struct Debit {
+    pub payment: String,
+    pub amount: u64,
+}
+
+/// Sent by [`Payment`]: give the money to the payee, if its account is open.
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
+pub struct Credit {
+    pub payment: String,
+    pub from: String,
+    pub amount: u64,
+}
+
+/// Sent by [`Payment`]: give the money back to the payer.
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Balance, rejection = Rejection)]
+pub struct Refund {
+    pub payment: String,
+    pub amount: u64,
+}
+// ANCHOR_END: payment-commands
+
 fn require_open(state: &AccountState) -> Result<(), Rejection> {
     if state.owner.is_some() { Ok(()) } else { Err(Rejection::NotOpen) }
 }
@@ -120,12 +171,17 @@ impl Account {
             AccountEvent::Deposited { amount } => {
                 state.balance = state.balance.saturating_add(*amount)
             }
-            AccountEvent::Withdrew { amount } | AccountEvent::TransferredOut { amount, .. } => {
+            AccountEvent::Withdrew { amount }
+            | AccountEvent::TransferredOut { amount, .. }
+            | AccountEvent::Debited { amount, .. } => {
                 state.balance = state.balance.saturating_sub(*amount)
             }
-            AccountEvent::TransferredIn { amount, .. } => {
+            AccountEvent::TransferredIn { amount, .. }
+            | AccountEvent::Credited { amount, .. }
+            | AccountEvent::Refunded { amount, .. } => {
                 state.balance = state.balance.saturating_add(*amount)
             }
+            AccountEvent::PaymentRequested { .. } => {}
         }
     }
     // ANCHOR_END: evolve
@@ -190,6 +246,66 @@ impl Account {
     }
     // ANCHOR_END: transfer
 
+    // ANCHOR: payment-handlers
+    /// Starts a payment; the [`Payment`] saga takes it from there. Funds are checked by its debit.
+    #[handles(reply = paying)]
+    fn pay(state: &AccountState, command: &Pay, cx: &Cx) -> Result<Vec<AccountEvent>, Rejection> {
+        require_open(state)?;
+        if command.amount == 0 {
+            return Err(Rejection::InvalidAmount);
+        }
+        let payment = cx.derive_id("payment");
+        Ok(vec![AccountEvent::PaymentRequested {
+            payment,
+            to: command.to.clone(),
+            amount: command.amount,
+        }])
+    }
+
+    #[handles(reply = balance)]
+    fn debit(state: &AccountState, command: &Debit) -> Result<Vec<AccountEvent>, Rejection> {
+        require_open(state)?;
+        if command.amount == 0 {
+            return Err(Rejection::InvalidAmount);
+        }
+        if command.amount > state.balance {
+            return Err(Rejection::InsufficientFunds {
+                balance: state.balance,
+                requested: command.amount,
+            });
+        }
+        Ok(vec![AccountEvent::Debited { payment: command.payment.clone(), amount: command.amount }])
+    }
+
+    #[handles(reply = balance)]
+    fn credit(state: &AccountState, command: &Credit) -> Result<Vec<AccountEvent>, Rejection> {
+        require_open(state)?;
+        Ok(vec![AccountEvent::Credited {
+            payment: command.payment.clone(),
+            from: command.from.clone(),
+            amount: command.amount,
+        }])
+    }
+
+    /// Always accepted: the money left this account, so it comes back, open or not.
+    #[handles(reply = balance)]
+    fn refund(_: &AccountState, command: &Refund) -> Result<Vec<AccountEvent>, Rejection> {
+        Ok(vec![AccountEvent::Refunded {
+            payment: command.payment.clone(),
+            amount: command.amount,
+        }])
+    }
+
+    /// The reply to [`Pay`]: the payment's id.
+    fn paying(_: &AccountState, events: &[AccountEvent]) -> Paying {
+        let payment = events.iter().find_map(|event| match event {
+            AccountEvent::PaymentRequested { payment, .. } => Some(payment.clone()),
+            _ => None,
+        });
+        Paying { payment: payment.unwrap_or_default() }
+    }
+    // ANCHOR_END: payment-handlers
+
     // ANCHOR: balance-reply
     /// The reply to deposits and withdrawals: the balance after them.
     fn balance(state: &AccountState, _: &[AccountEvent]) -> Balance {
@@ -228,14 +344,20 @@ impl ViewOf<Account> for AccountSummary {
     fn evolve(summary: &mut Summary, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
             AccountEvent::Opened { owner } => summary.owner = Some(owner.clone()),
-            AccountEvent::Deposited { amount } | AccountEvent::TransferredIn { amount, .. } => {
+            AccountEvent::Deposited { amount }
+            | AccountEvent::TransferredIn { amount, .. }
+            | AccountEvent::Credited { amount, .. }
+            | AccountEvent::Refunded { amount, .. } => {
                 summary.balance = summary.balance.saturating_add(*amount);
                 summary.transactions += 1;
             }
-            AccountEvent::Withdrew { amount } | AccountEvent::TransferredOut { amount, .. } => {
+            AccountEvent::Withdrew { amount }
+            | AccountEvent::TransferredOut { amount, .. }
+            | AccountEvent::Debited { amount, .. } => {
                 summary.balance = summary.balance.saturating_sub(*amount);
                 summary.transactions += 1;
             }
+            AccountEvent::PaymentRequested { .. } => {}
         }
     }
 }
@@ -372,22 +494,217 @@ impl ProjectionOf<Account> for Accounts {
                 [id.into(), owner.into(), e.at.into()],
             ),
             // Not idempotent, and need not be: each event is applied exactly once.
-            AccountEvent::Deposited { amount } | AccountEvent::TransferredIn { amount, .. } => sql
-                .exec(
-                    "UPDATE accounts SET balance = balance + ?2, transactions = transactions + 1
-                     WHERE id = ?1",
-                    [id.into(), (*amount).into()],
-                ),
-            AccountEvent::Withdrew { amount } | AccountEvent::TransferredOut { amount, .. } => sql
-                .exec(
-                    "UPDATE accounts SET balance = balance - ?2, transactions = transactions + 1
+            AccountEvent::Deposited { amount }
+            | AccountEvent::TransferredIn { amount, .. }
+            | AccountEvent::Credited { amount, .. }
+            | AccountEvent::Refunded { amount, .. } => sql.exec(
+                "UPDATE accounts SET balance = balance + ?2, transactions = transactions + 1
                  WHERE id = ?1",
-                    [id.into(), (*amount).into()],
-                ),
+                [id.into(), (*amount).into()],
+            ),
+            AccountEvent::Withdrew { amount }
+            | AccountEvent::TransferredOut { amount, .. }
+            | AccountEvent::Debited { amount, .. } => sql.exec(
+                "UPDATE accounts SET balance = balance - ?2, transactions = transactions + 1
+                 WHERE id = ?1",
+                [id.into(), (*amount).into()],
+            ),
+            AccountEvent::PaymentRequested { .. } => {}
         }
     }
 }
 // ANCHOR_END: accounts-projection
+
+// ---------------------------------------------------------------------------------------------
+// Payment saga
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: payment-timers
+/// How long a payment may take to reach its payee before the payer is refunded.
+pub const PAYMENT_TIMEOUT: Millis = 20_000;
+
+/// How long a payment waits before crediting again a payee that refused (not open yet). Not a
+/// divisor of [`PAYMENT_TIMEOUT`], so a retry never falls due at the deadline's instant.
+pub const PAYMENT_RETRY: Millis = 6_000;
+
+/// The [`Payment`] saga's timers.
+pub const DEADLINE: &str = "deadline";
+pub const RETRY: &str = "retry";
+// ANCHOR_END: payment-timers
+
+// ANCHOR: payment-state
+/// Moves money between two accounts in steps: debit the payer, credit the payee (again every
+/// [`PAYMENT_RETRY`] while its account is not open), and refund the payer if the payee has not
+/// taken the money by [`PAYMENT_TIMEOUT`]. Keyed by payment id.
+pub struct Payment;
+
+/// Where a payment stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    Debiting,
+    Crediting,
+    /// The payee refused; a retry is scheduled.
+    Waiting,
+    Refunding,
+    /// Finished: the payee has the money.
+    Paid,
+    /// Finished: the payer could not pay.
+    Failed,
+    /// Finished: the payer has the money back.
+    Refunded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentState {
+    pub payment: String,
+    pub from: String,
+    pub to: String,
+    pub amount: u64,
+    pub phase: Phase,
+    /// The deadline passed: a refused credit is refunded, not retried.
+    pub expired: bool,
+    /// Credits sent, retries included.
+    pub credits: u32,
+}
+
+impl PaymentState {
+    fn credit(&mut self, steps: &mut Steps) {
+        let credit =
+            Credit { payment: self.payment.clone(), from: self.from.clone(), amount: self.amount };
+        steps.send::<Account, Credit>(&self.to, credit);
+        self.credits += 1;
+        self.phase = Phase::Crediting;
+    }
+
+    fn refund(&mut self, steps: &mut Steps) {
+        let refund = Refund { payment: self.payment.clone(), amount: self.amount };
+        steps.send::<Account, Refund>(&self.from, refund);
+        self.phase = Phase::Refunding;
+    }
+}
+// ANCHOR_END: payment-state
+
+// ANCHOR: payment
+#[saga(state = PaymentState)]
+impl Payment {
+    #[keys(Account)]
+    fn key(e: &Envelope<AccountEvent>) -> Keys {
+        match &e.event {
+            AccountEvent::PaymentRequested { payment, .. } => Keys::one(payment),
+            _ => Keys::none(),
+        }
+    }
+
+    #[start(Account)]
+    fn requested(e: &Envelope<AccountEvent>, steps: &mut Steps) -> Option<PaymentState> {
+        let AccountEvent::PaymentRequested { payment, to, amount } = &e.event else {
+            return None;
+        };
+        let debit = Debit { payment: payment.clone(), amount: *amount };
+        steps.send::<Account, Debit>(&e.stream.id, debit);
+        steps.schedule(DEADLINE, When::After(PAYMENT_TIMEOUT));
+        Some(PaymentState {
+            payment: payment.clone(),
+            from: e.stream.id.clone(),
+            to: to.clone(),
+            amount: *amount,
+            phase: Phase::Debiting,
+            expired: false,
+            credits: 0,
+        })
+    }
+
+    #[reply(Account)]
+    fn debited(state: &mut PaymentState, _: &Debit, _: &Balance, steps: &mut Steps) {
+        state.credit(steps);
+    }
+
+    #[rejected(Account)]
+    fn debit_refused(state: &mut PaymentState, _: &Debit, _: &Rejection, steps: &mut Steps) {
+        state.phase = Phase::Failed;
+        steps.cancel(DEADLINE);
+        steps.finish();
+    }
+
+    #[reply(Account)]
+    fn credited(state: &mut PaymentState, _: &Credit, _: &Balance, steps: &mut Steps) {
+        state.phase = Phase::Paid;
+        steps.cancel(DEADLINE);
+        steps.finish();
+    }
+
+    #[rejected(Account)]
+    fn credit_refused(state: &mut PaymentState, _: &Credit, _: &Rejection, steps: &mut Steps) {
+        if state.expired {
+            state.refund(steps);
+        } else {
+            state.phase = Phase::Waiting;
+            steps.schedule(RETRY, When::After(PAYMENT_RETRY));
+        }
+    }
+
+    #[reply(Account)]
+    fn refunded(state: &mut PaymentState, _: &Refund, _: &Balance, steps: &mut Steps) {
+        state.phase = Phase::Refunded;
+        steps.finish();
+    }
+
+    #[timeout]
+    fn timer(state: &mut PaymentState, key: &str, steps: &mut Steps) {
+        match (key, state.phase) {
+            (RETRY, Phase::Waiting) => state.credit(steps),
+            (DEADLINE, Phase::Waiting) => {
+                steps.cancel(RETRY);
+                state.refund(steps);
+            }
+            // A debit or credit is in flight: its outcome decides, now as expired.
+            (DEADLINE, _) => state.expired = true,
+            _ => {}
+        }
+    }
+}
+// ANCHOR_END: payment
+
+// ---------------------------------------------------------------------------------------------
+// Payments view
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: payments
+/// One payment's timeline: its events from both accounts, in causal order. The money leaves the
+/// payer before it reaches the payee, so `Debited` always comes before `Credited`. Keyed by
+/// payment id.
+pub struct Payments;
+
+impl View for Payments {
+    const NAME: &'static str = "Payments";
+    type State = Vec<Line>;
+
+    fn initial(_: &str) -> Vec<Line> {
+        Vec::new()
+    }
+}
+
+impl ViewOf<Account> for Payments {
+    fn keys(envelope: &Envelope<AccountEvent>) -> Keys {
+        match &envelope.event {
+            AccountEvent::PaymentRequested { payment, .. }
+            | AccountEvent::Debited { payment, .. }
+            | AccountEvent::Credited { payment, .. }
+            | AccountEvent::Refunded { payment, .. } => Keys::one(payment),
+            _ => Keys::none(),
+        }
+    }
+
+    fn evolve(lines: &mut Vec<Line>, envelope: &Envelope<AccountEvent>) {
+        lines.push(Line {
+            account: envelope.stream.id.clone(),
+            seq: envelope.seq,
+            stamp: envelope.hlc,
+            event: envelope.event.clone(),
+        });
+    }
+}
+// ANCHOR_END: payments
 
 // ---------------------------------------------------------------------------------------------
 // Model
@@ -416,6 +733,8 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
         .projection::<Accounts>(|p| p.of::<Account>())
+        .saga::<Payment>(Payment::wire)
+        .view::<Payments>(|v| v.of::<Account>())
         .build()
 }
 // ANCHOR_END: model
@@ -451,6 +770,8 @@ pub fn builder() -> ModelBuilder {
         .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
         .projection::<Accounts>(|p| p.of::<Account>())
+        .saga::<Payment>(Payment::wire)
+        .view::<Payments>(|v| v.of::<Account>())
 }
 
 /// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
@@ -503,11 +824,15 @@ impl ViewOf<Account> for OwnerActivity {
 pub struct AccountTotals;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Totals {
     pub deposited: u64,
     pub withdrawn: u64,
     pub transferred_in: u64,
     pub transferred_out: u64,
+    pub paid: u64,
+    pub received: u64,
+    pub refunded: u64,
 }
 
 impl View for AccountTotals {
@@ -527,6 +852,10 @@ impl ViewOf<Account> for AccountTotals {
             AccountEvent::Withdrew { amount } => totals.withdrawn += amount,
             AccountEvent::TransferredIn { amount, .. } => totals.transferred_in += amount,
             AccountEvent::TransferredOut { amount, .. } => totals.transferred_out += amount,
+            AccountEvent::PaymentRequested { .. } => {}
+            AccountEvent::Debited { amount, .. } => totals.paid += amount,
+            AccountEvent::Credited { amount, .. } => totals.received += amount,
+            AccountEvent::Refunded { amount, .. } => totals.refunded += amount,
         }
     }
 }
@@ -542,14 +871,14 @@ impl Projection for Movements {
 impl ProjectionOf<Account> for Movements {
     fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
         let (amount, counterparty) = match &e.event {
-            AccountEvent::Opened { .. } => return,
-            AccountEvent::Deposited { amount } | AccountEvent::Withdrew { amount } => {
-                (*amount, None)
-            }
+            AccountEvent::Opened { .. } | AccountEvent::PaymentRequested { .. } => return,
+            AccountEvent::Deposited { amount }
+            | AccountEvent::Withdrew { amount }
+            | AccountEvent::Debited { amount, .. }
+            | AccountEvent::Refunded { amount, .. } => (*amount, None),
             AccountEvent::TransferredOut { to: other, amount }
-            | AccountEvent::TransferredIn { from: other, amount } => {
-                (*amount, Some(other.as_str()))
-            }
+            | AccountEvent::TransferredIn { from: other, amount }
+            | AccountEvent::Credited { from: other, amount, .. } => (*amount, Some(other.as_str())),
         };
         sql.exec(
             "INSERT INTO movements (account, seq, kind, amount, counterparty, at)

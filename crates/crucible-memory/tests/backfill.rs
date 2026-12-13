@@ -350,9 +350,15 @@ fn the_schema_4_upgrade_marks_the_running_builds_routes_live() {
     for n in 1..=2 {
         object.handle(&db, &add(&n.to_string(), n), 1_000).unwrap();
     }
-    // What schema 3 wrote: no cursors.
-    db.exec("DROP TABLE crucible_routed", &[]).unwrap();
-    db.exec("UPDATE crucible_meta SET schema = 3", &[]).unwrap();
+    // What schema 3 wrote: no cursors, and no lanes (schema 5).
+    for statement in [
+        "DROP TABLE crucible_routed",
+        "DROP INDEX crucible_outbox_lane",
+        "ALTER TABLE crucible_outbox DROP COLUMN lane",
+        "UPDATE crucible_meta SET schema = 3",
+    ] {
+        db.exec(statement, &[]).unwrap();
+    }
 
     // The history reached the consumers of the build that wrote it: nothing to discover.
     let object = Object::from_name(model, &name).unwrap();

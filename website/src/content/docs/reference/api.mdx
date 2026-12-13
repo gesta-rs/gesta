@@ -1,6 +1,6 @@
 ---
 title: API docs
-description: The rustdoc for crucible's ten library crates, what each one holds, and how to build it locally.
+description: The rustdoc for crucible's eleven library crates, what each one holds, and how to build it locally.
 sidebar:
   order: 7
 ---
@@ -10,31 +10,36 @@ the API. Rustdoc states each item's contract: what it takes, what it returns, th
 give and the guarantees it keeps. The rest of this site explains how the pieces fit together and
 links into rustdoc for the details.
 
-The site publishes rustdoc for the ten library crates under `/api/`. They are built in one run,
-so the search box on any crate's page searches all ten. The bank example, the Workers and the docs
-crate are not included.
+The site publishes rustdoc for the eleven library crates under `/api/`. They are built in one run,
+so the search box on any crate's page searches all eleven. The bank example, the Workers and the
+docs crate are not included.
 
 ## The crates
 
 **[`crucible_core`](/api/crucible_core/)** is the domain kernel: the `Event`, `Command`,
-`Aggregate`, `View`, `Policy` and `Projection` traits, `Model::builder`, bindings, upcasters and
-causal stamps. It has no I/O and no async, and builds for `wasm32-unknown-unknown`.
+`Aggregate`, `View`, `Policy`, `Saga` and `Projection` traits, `Model::builder`, bindings,
+upcasters, causal stamps and marks. It has no I/O and no async, and builds for
+`wasm32-unknown-unknown`.
 
-**[`crucible_macros`](/api/crucible_macros/)** holds `#[derive(Event)]`, `#[derive(Command)]` and
-the `#[aggregate]` attribute. Use them through `crucible_core`, which re-exports them (its
-`macros` feature, on by default).
+**[`crucible_macros`](/api/crucible_macros/)** holds `#[derive(Event)]`, `#[derive(Command)]`, and
+the `#[aggregate]` and `#[saga]` attributes. Use them through `crucible_core`, which re-exports
+them (its `macros` feature, on by default).
 
 **[`crucible_host`](/api/crucible_host/)** is the object protocol, written once over a synchronous
-`SqlConn`: commits and receipts, the outbox and its drain, consistency tokens, the archive and
-refolds. Its `Limits` holds an object's size and delivery limits; `HostError` is every way an object
-call can fail.
+`SqlConn`: commits and receipts, the outbox and its drain, timers and sagas, causal parking,
+consistency tokens, the archive and refolds. Its `Limits` holds an object's size and delivery
+limits; `HostError` is every way an object call can fail. `Domain` and `DomainExt` are how a
+client reaches a model's objects on any platform: see [Clients](/guides/clients/).
 
 **[`crucible_memory`](/api/crucible_memory/)** runs a model in process for tests, on rusqlite. It
-has a deterministic scheduler with injected faults and crashes (`Memory`) and the given, when, then
-DSL (`Story`).
+has a deterministic scheduler with injected faults and crashes (`Memory`), the given, when, then
+DSL (`Story`), and the interleaving explorer (`Explorer`).
+
+**[`crucible_client`](/api/crucible_client/)** is `Http`: the `Domain` calls over HTTP to a
+Worker's `Router`, and its admin routes, from native code.
 
 **[`crucible_conformance`](/api/crucible_conformance/)** is the scenarios every platform must
-pass. A platform implements `Driver` and calls `run_all`, in memory or over HTTP against a Worker.
+pass. A platform implements `Harness` and calls `run_all`, in memory or over HTTP against a Worker.
 
 **[`crucible_cloudflare`](/api/crucible_cloudflare/)** runs a model on Cloudflare: the Durable
 Object host, `export_model!`, the `Client` a Worker calls objects with, the `Router` HTTP front,
@@ -62,7 +67,7 @@ SQLite, and `crucible_state::server` (the `rusqlite` feature) runs it on rusqlit
 
 ## Building it locally
 
-From the repository root, `npm run api` in `website/` builds all ten crates into
+From the repository root, `npm run api` in `website/` builds all eleven crates into
 `target/site-doc` and copies the result to `website/public/api/`, where `npm run dev` serves it:
 
 ```bash

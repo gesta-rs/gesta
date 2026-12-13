@@ -255,11 +255,13 @@ impl Object {
     ) -> Result<u64, HostError> {
         let pending = match self.route_lane(route)? {
             Some(lane) => conn.query(
-                "SELECT COUNT(*) FROM crucible_outbox WHERE target = ?1 AND id <= ?2",
+                "SELECT COUNT(*) FROM crucible_outbox WHERE lane = ?1 AND id <= ?2",
                 &[lane.as_str().into(), SqlValue::int(through)],
             )?,
+            // Local lanes (timers) deliver to no route: a timer due in a week must not hold
+            // discovery back.
             None => conn.query(
-                "SELECT COUNT(*) FROM crucible_outbox WHERE id <= ?1",
+                "SELECT COUNT(*) FROM crucible_outbox WHERE id <= ?1 AND lane NOT LIKE '~%'",
                 &[SqlValue::int(through)],
             )?,
         };
@@ -331,8 +333,8 @@ impl Object {
         now: Millis,
     ) -> Result<(), HostError> {
         let moved = conn.query(
-            "INSERT INTO crucible_outbox (target, body, attempts, next_at)
-             SELECT target, body, 0, ?2 FROM crucible_held WHERE route = ?1 ORDER BY id
+            "INSERT INTO crucible_outbox (target, lane, body, attempts, next_at)
+             SELECT target, target, body, 0, ?2 FROM crucible_held WHERE route = ?1 ORDER BY id
              RETURNING id",
             &[route.into(), SqlValue::int(now)],
         )?;
@@ -580,7 +582,7 @@ impl Object {
         outgoing: Outgoing,
     ) -> Result<Option<Outgoing>, HostError> {
         let Outgoing { target: key, message } = outgoing;
-        let Message::Event { source, event } = message else {
+        let Message::Event { source, event, .. } = message else {
             return Ok(Some(Outgoing { target: key, message }));
         };
         let name = self.model.target_name(&key);

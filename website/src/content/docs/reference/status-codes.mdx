@@ -58,6 +58,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `Kit(Decode)` | the body does not decode as the command; or stored state or events do not decode as the current types (a shape change without a revision bump) | no |
 | `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name | no |
 | `400` | `ClockDrift` | the stamp of the command's `crucible-after` token is more than 60 s ahead of the object's clock | no |
+| `400` | `TooManyMarks` | the command's `crucible-after` token carries more than 512 marks | no |
 | `400` | `ClientError::BadId`, `TooMany` | `POST /_crucible/touch` named a string that is not a Durable Object id of this namespace, or more than 100 ids | no |
 | `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_crucible/*` route unless the router enables them | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
@@ -67,6 +68,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
 | `500` | `Identity`, `SchemaTooNew`, `Corrupt` | the object's storage belongs to another name, was written by newer code, or cannot be read | no |
 | `500` | `ClientError` | the model failed to build, the Durable Object namespace binding is missing or refused the object's name, or a typed call could not encode or decode | no |
+| `500` | `Codec` | a typed call made in memory could not encode its command or decode a reply or state | no |
 | `502` | `CallError::Decode` | an object answered `2xx` with a body the front could not read | no |
 | `503` | `Timeout`, `Transport` | the object did not answer within `CRUCIBLE_CALL_TIMEOUT_MS` (10 s), or the call failed | yes |
 | `503` | `Sql` | a storage error | yes |
@@ -113,6 +115,11 @@ separately, inside a `200`, and the sender records the outcome:
   command whose id was already used for another command, a message sent to an object of the wrong
   kind (`WrongMessage`, `400`). Domain code is deterministic, so
   the message is dead-lettered at once.
+- **Waiting on a cause.** A view key parks an event whose cause it has not applied, and answers
+  `200` (the event is delivered). A projection's D1 batch that finds a cause not applied yet fails
+  its guard: the item waits 1 s without counting an attempt. A cause that was dead-lettered fails
+  the guard for good, and the item is dead-lettered.
+  [Causal parking](/how-it-works/causal-parking/) explains both.
 
 A lane stops at its first failure, so later messages to the same target wait behind it and keep
 their order. A rejected policy command is delivered, not failed: rejections are domain outcomes.
@@ -120,10 +127,10 @@ their order. A rejected policy command is delivered, not failed: rejections are 
 
 ## In a Worker: `ClientError`
 
-A Worker that calls objects through `crucible_cloudflare::Client` gets typed outcomes
-(`Sent::Accepted`, `Sent::Rejected`, `Sent::CommandIdReused`) or a
-[`ClientError`](/api/crucible_cloudflare/enum.ClientError.html). Its `status()` is what the router
-answers, `retryable()` and `defer()` are as above.
+A Worker that calls objects through `crucible_cloudflare::Client`, a
+[`Domain`](/guides/clients/), gets typed outcomes (`Sent::Accepted`, `Sent::Rejected`,
+`Sent::CommandIdReused`) or a [`ClientError`](/api/crucible_cloudflare/enum.ClientError.html). Its
+`status()` is what the router answers, `retryable()` and `defer()` are as above.
 
 | variant | status | retryable |
 |---|---|---|
@@ -140,3 +147,15 @@ answers, `retryable()` and `defer()` are as above.
 A [`CallError::Status`](/api/crucible_cloudflare/enum.CallError.html) carries the object's
 `error`, `retryable` and `defer`. When an object's error body is not JSON (a platform error page,
 say), the front treats it as retryable if its status is `500` or above.
+
+## From a native client: `crucible_client::Error`
+
+A program that calls a Worker through [`crucible_client::Http`](/guides/clients/) gets the same
+typed outcomes, or an [`Error`](/api/crucible_client/enum.Error.html):
+
+| variant | `status()` | retryable |
+|---|---|---|
+| `Status` (the Worker answered with an error) | the answer's | the Worker's `retryable`, with its `defer` |
+| `Transport` (no answer: refused, timed out or cut off; or a success whose body is not what the route sends) | `0` | yes |
+| `Request` (refused before sending: a command to anything but an aggregate, or with a context) | `400` | no |
+| `Codec` (a typed command, reply or state that does not encode or decode) | `500` | no |

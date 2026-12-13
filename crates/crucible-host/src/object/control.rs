@@ -882,7 +882,7 @@ impl Object {
             }
         }
         .map_err(HostError::corrupt)?;
-        Ok(crate::Snapshot { version: 0, state, merging: false })
+        Ok(crate::Snapshot::new(0, state))
     }
 
     fn idle_run(&self) -> Result<RunStatus, HostError> {

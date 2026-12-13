@@ -15,6 +15,11 @@ first, take each step so that repeating it is harmless, and converge on retry.
 |---|---|---|
 | A command | Nothing: it is one transaction | A resend finds the receipt and returns it |
 | A delivery | The outbox row, in the commit's transaction | Rows are deleted only after delivery; a redelivery is a duplicate at the target |
+| A timer | Its row in `~timer:{key}`, in the transaction that schedules it | The step that fires it deletes the row in its own transaction; a command it sends has a derived id, so a resend is a duplicate |
+| A saga hearing an outcome | The outcome's row in `~local`, in the transaction that deletes the delivered row | The row is deleted once, so the outcome is staged once; the step deletes it as it runs |
+| Parking an event | The parked row, in the delivery's transaction | A redelivery finds it parked or applied; a release applies it in the transaction that deletes the row |
+| Dead-lettering what waits on a skipped cause | The skipped cause, in `crucible_skipped` | A dead letter at a key is written once per event; a skip already recorded is ignored |
+| Pruning a finished saga | The `forget` job, when the saga finishes | One transaction drops every table, and only once the outbox is empty |
 | Archiving a segment | A pending row in `crucible_segments`, with key and checksum | The segment's bytes depend only on its rows, so a second write stores the same bytes |
 | A background refold | The staged state in `crucible_refold`, with how far it got | Each page is one transaction that resumes from the staged position |
 | An IaC change | The resource's row in an `-ing` status, with its instance id | Providers find what a crashed call made by its derived name; deletes treat "gone" as done |
@@ -55,8 +60,9 @@ and seal segments of 10. It returns the account's state and full history, its su
 every key in the archive.
 
 `Memory::crash_at(step, crash)` crashes the object at one background step, counted from the
-start: every archive and refold transaction, and every archive write and read. `Crash::Before`
-crashes before the step runs. `Crash::After` lets the step take effect, then loses its answer.
+start: every archive and refold transaction, every archive write and read, and every local step (a
+timer firing, a saga hearing an outcome). `Crash::Before` crashes before the step runs.
+`Crash::After` lets the step take effect, then loses its answer.
 
 Either way the object restarts as a platform restarts a dead isolate: its memory is gone, its
 storage is kept, and its alarm runs again. The test runs the script once without a crash, counts
@@ -68,6 +74,17 @@ The runtime suite does this for an archive-then-refold script: 42 steps, 84 cras
 converging. Commands and deliveries need no step-level crashes. Each is one transaction, so a crash
 during it is the rollback that the panic tests exercise, and a crash after it is the lost answer
 that `lose_ack` simulates.
+
+Timers and sagas are crashed the same way. `timers_fire_once_whatever_step_crashes` sets an
+aggregate's timers and a policy's, and crashes before and after each step. Every run must end in
+the uncrashed run's state, so a timer that fired twice or never would show.
+`every_outcome_is_heard_once_whatever_step_crashes` does the same for a saga that sends commands
+and hears their outcomes. Both suites also run under failed deliveries and lost acknowledgements.
+
+Parking and releasing take no step of their own. A view key parks an event in the delivery's
+transaction, and releases it in the transaction that covers it, so a crash is a rollback or a lost
+answer. The `release` job, which applies an event whose cause never came, is one transaction too.
+Pruning a finished saga runs inside the drain's closing transaction.
 
 ## Crashing the IaC engine
 

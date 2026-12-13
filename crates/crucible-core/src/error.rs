@@ -41,10 +41,18 @@ pub enum KitError {
     Encode { what: String, error: String },
     #[error("aggregate {aggregate} does not handle command {command}")]
     UnknownCommand { aggregate: String, command: String },
+    /// A decision scheduled a command for its own instance ([`crate::Cx::schedule_self`]) that
+    /// the aggregate does not handle: a bug in domain code, not in the request.
+    #[error("aggregate {aggregate} scheduled {command} for itself, which it does not handle")]
+    UnhandledSelfCommand { aggregate: String, command: String },
     #[error("{consumer} does not consume events from {aggregate}")]
     UnknownSource { consumer: String, aggregate: String },
     #[error("policy {policy} sent {command} to {aggregate} without declaring it with .sends()")]
     UndeclaredSend { policy: String, aggregate: String, command: String },
+    #[error("saga {saga} sent {command} to {aggregate} without declaring it with .sends()")]
+    UndeclaredSagaSend { saga: String, aggregate: String, command: String },
+    #[error("saga {saga} heard the outcome of {command}, which it does not send")]
+    UnknownOutcome { saga: String, command: String },
     #[error("policy {policy} enqueued to {queue} without declaring it (PolicyBuilder::enqueues)")]
     UndeclaredEnqueue { policy: String, queue: String },
     #[error("projection {projection}: {error}")]
@@ -58,6 +66,11 @@ pub enum KitError {
     Revision { aggregate: String, kind: String, stored: u32, read: u32, current: u32 },
     #[error("view {view} is keyed by source, but routed an event of {stream} to key {key:?}")]
     KeyedBySource { view: String, stream: String, key: String },
+    #[error(
+        "timer key {key:?} is {bytes} bytes: keys are 1 to {limit} bytes",
+        limit = crate::MAX_TIMER_KEY_LEN
+    )]
+    InvalidTimerKey { key: String, bytes: usize },
 }
 
 impl KitError {

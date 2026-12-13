@@ -26,6 +26,8 @@
 //!
 //! // Model::builder("Bank").aggregate::<Account>(Account::handles_all)
 //! ```
+//!
+//! `#[saga]` does the same for a saga's traits ([`macro@saga`]).
 
 use proc_macro::TokenStream;
 
@@ -65,4 +67,27 @@ pub fn derive_command(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn aggregate(args: TokenStream, item: TokenStream) -> TokenStream {
     finish(expand::aggregate(args.into(), item.into()))
+}
+
+/// On an inherent `impl` block: implement `crucible_core::Saga`, a `SagaOf<A>` for each
+/// aggregate it reads, and a `SagaSends<C>` for each command it sends. Arguments:
+/// `state = S`, and optionally `name = "..."` (default: the type's name).
+///
+/// Mark the block's functions with their role:
+///
+/// - `#[keys(A)] fn(event: &Envelope<A::Event>) -> Keys`: which saga key an event of `A` goes
+///   to. Needed for every aggregate the saga reads.
+/// - `#[start(A)] fn(event, steps: &mut Steps) -> Option<S>`: starts a saga. At least one.
+/// - `#[on(A)] fn(state: &mut S, event, steps)`: an event for a running saga.
+/// - `#[reply(A)] fn(state, command: &C, reply: &C::Reply, steps)` and
+///   `#[rejected(A)] fn(state, command: &C, rejection: &C::Rejection, steps)`: the outcome of
+///   command `C` (read from the second parameter), sent to aggregate `A`. A missing one of the
+///   two does nothing.
+/// - `#[timeout] fn(state, key: &str, steps)`: a timer fired.
+///
+/// A `fn retention() -> Millis` in the block sets `Saga::retention`. Also adds `wire`, for
+/// `Model::builder(..).saga::<S>(S::wire)`.
+#[proc_macro_attribute]
+pub fn saga(args: TokenStream, item: TokenStream) -> TokenStream {
+    finish(expand::saga(args.into(), item.into()))
 }

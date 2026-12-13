@@ -16,7 +16,9 @@ no state of its own.
 `PolicyOf<A>::react` receives one event and records what to do in `Effects`:
 
 - `effects.send::<A, C>(id, command)` sends command `C` to aggregate `A`'s instance `id`;
-- `effects.enqueue(QUEUE, &message)` puts a message on a queue ([Queues](/concepts/queues/)).
+- `effects.enqueue(QUEUE, &message)` puts a message on a queue ([Queues](/concepts/queues/));
+- `effects.schedule::<A, C>(key, when, id, command)` sends the command later, unless
+  `effects.cancel(key)` cancels it first ([Timers](/concepts/timers/#a-policys-timers)).
 
 `react` is pure and must not panic. It does nothing itself: its effects are written to the policy
 object's outbox, in the transaction that marks the event applied, and delivered from there.
@@ -36,8 +38,8 @@ id. Each policy key is an object, and it applies one stream's events in order.
 
 The policy sends `Reserve`, and the item refuses it. A rejection is an answer, so the delivery
 succeeds and nothing is retried. The story asserts it with `then_rejected_by`. A policy never sees
-the reply or rejection to a command it sent. Sagas, which react to them, are planned for M10
-([roadmap](/project/roadmap/)).
+the reply or rejection to a command it sent. A [saga](/concepts/sagas/) does: it keeps state, and
+hears each of its commands' outcomes once.
 
 ## Each reaction takes effect once
 
@@ -58,6 +60,11 @@ events. A command sent again from the outbox carries the same id, so the aggrega
 receipt instead of deciding again. Delivery is at least once; the effect happens once. The command
 also carries the event's correlation id, and its causal stamp, so the events it produces are
 stamped after the event that caused them ([Ordering](/concepts/ordering/)).
+
+The command carries the event's marks too: the view keys and projections the event reached, and
+the causes the event itself followed. The events the command records reach those targets after
+the event that caused them
+([Causal parking](/how-it-works/causal-parking/)).
 
 ## History does not trigger policies
 

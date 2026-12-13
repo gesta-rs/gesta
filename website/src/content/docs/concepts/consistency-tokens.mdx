@@ -63,8 +63,9 @@ overflowed token (`token_overflowed` in its receipt) answers 202 at once.
 A delivery that is dead-lettered never arrives, so a read waiting for it answers 202 when the wait
 runs out.
 
-From a Worker, `Client::view_after::<V>(key, &token)` returns the typed state, with `caught_up`
-false when the wait ran out.
+From Rust, `domain.view_after::<V>(key, &token)` returns the typed state, with `caught_up` false
+when the wait ran out. It is one of the [`DomainExt`](/api/crucible_host/trait.DomainExt.html)
+calls, which a Worker's `Client`, the in-memory platform and the HTTP client `Http` all offer.
 
 ## Wait for several commands
 
@@ -111,6 +112,15 @@ content-type: application/json
 
 {"quantity": 1}
 ```
+
+The command carries the token's marks too. Where its events reach a view key that the earlier
+command reached, they wait there until the key has applied the earlier command's events
+([Causal parking](/how-it-works/causal-parking/)). So a key that both commands reach never shows
+the second without the first.
+
+From Rust, `domain.send::<Item, Receive>("sku-2", &receive, "receive-2").after(&token).await` does
+the same. Call `after` once per token to send after several commands. A command may carry at most
+512 marks: more is refused with 400.
 
 [Ordering](/concepts/ordering/) explains stamps, and
 [how tokens work](/how-it-works/consistency-tokens/) describes the marks and the wait.

@@ -1,13 +1,13 @@
 ---
 title: Ordering
-description: The order crucible guarantees today (per source, and causal stamps), what it does not guarantee, and what is planned.
+description: The order crucible guarantees (per source, causes before effects along chains, and causal stamps), and what it does not guarantee.
 sidebar:
   order: 11
 ---
 
-Crucible guarantees two things about order today: each source's events arrive in order, and every
-event carries a causal stamp that puts causes before effects. It does not order events from
-unrelated sources.
+Crucible guarantees three things about order. Each source's events arrive in order. An effect
+reaches a view key or projection after its causes, along chains of messages. Every event carries a
+causal stamp that puts causes before effects. It does not order events from unrelated sources.
 
 ## Per-source order
 
@@ -19,19 +19,37 @@ The order comes from the outbox. An object delivers to each target in one lane, 
 consumer key skips any `seq` it has already applied
 ([Outbox and delivery](/how-it-works/outbox-and-delivery/)).
 
-## No order between sources
+## Causes before effects
 
-Events from different streams have no order between them. Each source object delivers to each
-target on its own lane, retried on its own schedule. A key fed by several streams can apply their
-events in either order, and an effect can arrive before its cause:
+Each source object delivers to each target on its own lane, retried on its own schedule. So a key
+fed by several streams can receive an effect before its cause:
 
 1. `Order/o-1` commits `Placed`. Its lanes carry it to `SkuSummary/sku-1` and to `Fulfilment/o-1`.
 2. `Fulfilment` sends `Reserve` to `Item/sku-1`, which commits `Reserved`.
 3. `Item/sku-1`'s lane can deliver `Reserved` to `SkuSummary/sku-1` before `Order/o-1`'s lane
    delivers `Placed`.
 
-Write a view so that the order between its sources does not matter. `SkuSummary` takes `available`
-only from item events and `orders` only from order events, so either order gives the same state.
+`SkuSummary/sku-1` does not apply `Reserved` then. `Placed` reached that key, so the commit made a
+**mark** for it: "`SkuSummary/sku-1` must apply `Order/o-1` through `seq` 1 first". The mark went
+to `Fulfilment` with `Placed`, to `Reserve` with the policy's command, and to `SkuSummary/sku-1`
+with `Reserved`. The key **parks** `Reserved` until it has applied `Placed`.
+
+A chain runs through policies, sagas, timers and the commands they send. A client's command joins
+a chain when the client sends it after an earlier receipt's token. Two separate commits of one
+aggregate are not a chain. [Causal parking](/how-it-works/causal-parking/) has the details, and
+what happens when a cause is dead-lettered or never comes.
+
+A view or projection declared `unordered()` opts out: its keys apply deliveries as they arrive,
+each source still in order.
+
+## No order between unrelated sources
+
+Events with no chain between them have no order between them. Two orders placed by two clients can
+reach `SkuSummary/sku-1` in either order.
+
+Write a view so that the order between unrelated sources does not matter. `SkuSummary` takes
+`available` only from item events and `orders` only from order events, so either order gives the
+same state.
 
 ## Causal stamps
 
@@ -58,6 +76,9 @@ stamped in either order.
 A command carries its cause's stamp when:
 
 - a policy sends it: the command carries the stamp of the event the policy reacted to;
+- a saga sends it: the command carries the saga's clock, past every event and accepted answer it
+  heard;
+- an aggregate's timer fires it: the command carries the stamp of the commit that set the timer;
 - a client sends it with an earlier receipt's token, in the `crucible-after` header.
 
 ## Order your own commands
@@ -70,24 +91,22 @@ HTTP, that is the receipt's token in the `crucible-after` header
 ([Consistency tokens](/concepts/consistency-tokens/)). The new command's events are stamped after
 the receipt's, on any aggregate.
 
+The token carries its marks too. The new command's events wait at each view key the earlier
+command reached until that key has applied the earlier command's events. From Rust,
+`domain.send::<A, C>(id, &command, command_id).after(&token).await` sends both.
+
 A stamp too far ahead is refused. A command whose stamp is more than 60,000 ms ahead of the
 object's clock (`max_drift`) fails with 400, so a forged or broken stamp cannot drag clocks into the
 future.
 
 ## Stamps and backfill
 
-Live delivery applies stamps nowhere: a key applies each source's events in `seq` order, and
-sources in the order their deliveries arrive. Backfill does use them. A view key fed by several
+Live delivery orders by marks, not stamps. Backfill uses stamps. A view key fed by several
 instances merges their histories by stamp, then stream, then `seq`, so a cause is applied before its
-effect ([Backfill](/concepts/backfill/#two-paths)).
+effect ([Backfill](/concepts/backfill/#two-paths)). A live event that reaches a merging key keeps
+its marks, and waits for its causes there too.
 
-## What stamps do not do yet
+## What is not ordered yet
 
-Two milestones build on stamps for live traffic:
-
-- **M10**: causal holds for live views. A view key holds a delivery until it has applied every cause
-  routed to it, so it never shows an effect before its cause.
-- **M13**: decisions across several aggregates, with atomic visibility. A view never shows part of a
-  decision.
-
-Neither exists yet. See the [roadmap](/project/roadmap/).
+**M13** adds decisions across several aggregates, with atomic visibility: a view never shows part
+of a decision. It does not exist yet. See the [roadmap](/project/roadmap/).
