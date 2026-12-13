@@ -15,7 +15,8 @@
 //! `BANK_BACKFILL_OWNERS` (default 60) sets the size: owner `{run}o{i}` has 2–5 accounts, named
 //! `{run}o{i}.{n}` (60 owners: 210 accounts; 570 owners: 1,993). `BANK_BACKFILL_ROUNDS` (default 3)
 //! sets how many rounds of deposits, transfers and withdrawals each account makes, and
-//! `BANK_BACKFILL_THREADS` (default 16) how many requests are in flight. In phase two, traffic
+//! `BANK_BACKFILL_THREADS` (default 16) how many requests are in flight.
+//! `BANK_BACKFILL_TRANSFERS=false` leaves transfers out, for a bank built before them. In phase two, traffic
 //! starts the runs unless `BANK_BACKFILL_TRAFFIC=false`, when the admin route does;
 //! `BANK_PATIENCE_SECS` (default 1,800) bounds the wait. The check compares every late
 //! consumer's keys with a replay of the history the bank stored, read back through
@@ -144,14 +145,16 @@ fn in_parallel<T: Sync>(items: &[T], work: impl Fn(usize, &T) + Sync) {
 }
 
 /// Phase one, on the base build: every account opens, then each round deposits, transfers (to the
-/// next account, often the same owner's, or to one halfway round) and sometimes withdraws. Safe
-/// to repeat: every command has a fixed idempotency key.
+/// next account, often the same owner's, or to one halfway round; unless
+/// `BANK_BACKFILL_TRANSFERS=false`) and sometimes withdraws. Safe to repeat: every command has a
+/// fixed idempotency key.
 #[test]
 #[ignore = "needs the bank Worker running (see the module docs)"]
 fn write_history() {
     let (bank, run) = (bank(), run_id());
     let accounts = accounts(&run);
     let rounds: usize = env("BANK_BACKFILL_ROUNDS", 3);
+    let transfers: bool = env("BANK_BACKFILL_TRANSFERS", true);
     let started = Instant::now();
     in_parallel(&accounts, |_, id| {
         bank.command(id, "Open", &format!("{id}-open"), json!({ "owner": owner_of(id) }));
@@ -162,8 +165,10 @@ fn write_history() {
             bank.command(id, "Deposit", &key("d"), json!({ "amount": 10 + k % 7 }));
             let step = if round % 2 == 0 { 1 } else { 1 + accounts.len() / 2 };
             let to = &accounts[(k + step) % accounts.len()];
-            let transfer = json!({ "to": to, "amount": 1 + round % 3 });
-            bank.command(id, "Transfer", &key("t"), transfer);
+            if transfers {
+                let transfer = json!({ "to": to, "amount": 1 + round % 3 });
+                bank.command(id, "Transfer", &key("t"), transfer);
+            }
             if k % 3 == round % 3 {
                 bank.command(id, "Withdraw", &key("w"), json!({ "amount": 2 }));
             }

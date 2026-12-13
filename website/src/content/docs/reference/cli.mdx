@@ -7,7 +7,8 @@ sidebar:
 
 An infra program's `main` runs a `crucible_iac_cloudflare::Runner` (or its shorthand,
 `crucible_iac_cloudflare::run`), and gets this command line. `crucible_iac::Runner` gives the same
-commands without `dev`. The usage text below is generated from the code.
+commands without `dev`, `directory` and `backfill`. The usage text below is generated from the
+code.
 
 ## Deploying
 
@@ -76,3 +77,38 @@ buckets, Secrets Store secrets (put in the local store) and vars the stack decla
 {/* generated:end dev */}
 
 `dev` needs no Cloudflare credentials. See [Local `dev`](/infrastructure/local-dev/).
+
+## Backfill
+
+`crucible_iac_cloudflare::Runner` also adds two commands that reach a deployed model's admin
+routes:
+
+{/* generated:begin admin */}
+
+```text
+usage: <program> directory seed [--stage STAGE] [--worker FQN] [--color WHEN]
+       <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
+                 [--url URL] [--wait] [--color WHEN]
+
+directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
+Worker's classes through the Cloudflare API and posts their ids to /_crucible/touch, 100 at a
+time: an aggregate written before the directory existed lists itself and catches up the
+consumers it feeds. Run it after deploying the first version with backfill. Cloudflare's listing
+trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
+often as needed. Objects touched again later need no seed.
+
+backfill start begins a run for a view or projection and prints its status; a run already under
+way or complete is left as it is. backfill status prints where the run stands. --wait polls until
+the run is complete, printing each change of state.
+
+The Worker is the stage's model Worker (a script with Durable Object classes) in the state;
+--worker picks one of several by its id. --url reaches another, such as one under wrangler dev.
+The Worker's admin routes must be on (CRUCIBLE_ADMIN). If the program names an admin key
+(Runner::admin_key) and the secret sources hold it, it is sent as Authorization: Bearer.
+```
+
+{/* generated:end admin */}
+
+`directory seed` needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, to list the Durable
+Objects; `backfill` needs only the Worker. Neither prints the Worker's URL. See
+[Backfill](/concepts/backfill/#runs).

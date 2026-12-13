@@ -489,7 +489,7 @@ Choices made with the user:
 |---|---|---|
 | M6 History at scale: guards, watermarks, upcasters, bounded refold, R2 archive, HLC stamps ✅ | runtime | — |
 | M7 Colors, secret sources, encrypted state ✅ | IaC | — |
-| M8 Interleaving explorer, directory, catch-up, backfill with an ordered merge | runtime | M6 (history reader, upcasters, HLC) |
+| M8 Interleaving explorer, directory, catch-up, backfill with an ordered merge ✅ | runtime | M6 (history reader, upcasters, HLC) |
 | M9 Remote state on a Durable Object, stack references | IaC | M7 (encryption, secret sources) |
 | M10 Durable timers, sagas, causal holds, the async `Domain` client | runtime | M6 (HLC), M8 (explorer) |
 | M11 Drift, adopt, nuke, protect/retain, class renames | IaC | M9 |
@@ -497,6 +497,7 @@ Choices made with the user:
 | M13 Multi-aggregate decisions (2PC) with atomic visibility | runtime | M8 (explorer, merge), M10 (marks, holds) |
 | M14 Live views over hibernatable WebSockets | runtime | — |
 | M15 External projections: Postgres exactly once, any store at least once | runtime + IaC | M7 (secret sources), M8 (stream path, explorer), M12 (sealed values) |
+| M16 Backfill on the real account | runtime | M8, and some of M9–M15; a plan that allows the writes, or a smaller run |
 
 Crypto-shredding comes before 2PC and live views: the more plaintext history and archives exist, the harder
 encryption is to retrofit. External projections could start once M8 is done, but come after M12 for the same
@@ -856,79 +857,176 @@ Decisions and deviations:
     another stage's secrets are in it.
   - A passphrase prompt needs a terminal. CI uses a state key.
 
-**M8: Interleaving explorer, directory, catch-up and backfill** — planned.
-Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (it wins where the two differ).
-- **The explorer comes first**, because it is the proof tool for this milestone, M10 and M13.
-  - `crucible_memory::explore::Explorer` runs a scenario under many schedules. A step is one lane delivery, one
-    background transaction or fetch, one pull, one scripted client action, or one object moving to another build
-    (so rollouts and rollbacks are schedules). Faults: a failed delivery, a lost ack, a crash before or after a
-    step (memory dropped, SQL kept).
-  - Stateless re-execution, as loom does. Bounded depth-first search (deviations, faults, crashes, depth) with
-    sleep sets: steps on disjoint objects commute. Iterative deepening reports the smallest failing budget first.
-  - Larger scenarios run as seeded random walks, shrunk on failure. A failure prints a replayable trace.
-  - Every schedule is checked: convergence to the fault-free run, exactly-once, merge order, token reads,
-    run status, liveness.
-  - Alchemy's explorer differs: it reads TypeScript and asks z3 for inputs. Ours explores schedules. Symbolic inputs
-    stay deferred.
-- **Catch-up cursors** (Alchemy `CatchUp.ts`).
-  - Each aggregate instance keeps a cursor per target (`view:Name`, `projection:Name`): lagging, holding or live.
-  - A target new to a source with history is lagging. Its live deliveries are dropped (token marks are computed
-    first, so reads wait for backfill), and the source discovers its history.
-  - The discovery step that reaches the version switches the cursor in the same transaction: no gap, no overlap.
-  - A cursor behind the version (a rollback, a consumer removed and re-added) turns lagging from where it was.
-  - The schema v4 upgrade marks existing targets live: deploy M8 before adding a consumer that needs history.
-  - **Policies are never backfilled**: a new policy acts on new events only.
-- **Discovery.** The source scans its own history in bounded background steps through the M6 reader (archives,
-  then the tail, upcast), routing each event for the lagging target only. Commands commit between steps. Flow
-  control keeps about two pages per target in the outbox.
-- **Two paths.**
-  - **Stream:** views declared `keyed_by_source()` and projections. History streams down the source's lane, then
-    the source switches to live. Checkpoints and the projection fence work unchanged.
-  - **Merge:** any other view (below).
-- **Directory.** Aggregate instances list themselves through their outbox, at their first commit or on the v4
-  upgrade, in a tree of directory objects per aggregate type (Alchemy's hashed paths, fan-out 16, depth 2, leaves
-  split past 256). The shape is fixed, so a walk never waits for links.
-  - Deployments that predate it: `crucible directory seed` (after M7) lists the namespace's object ids over REST and
-    posts them to `/_crucible/touch`. An object reached by id reads its name from `crucible_meta`, and a stray id
-    writes nothing.
-- **Backfill runs.** One run object per consumer. A source with a lagging target and
-  `POST /_crucible/backfill/{kind}/{name}` both send `Begin`, which inserts the run only if absent. A changed plan
-  under the same name is refused: rename the consumer to rebuild it.
-  - A run moves in passes (`discover`, then `go` for merge targets). Directory nodes relay each pass down to their
-    children and instances and report back up. A listing that arrives after a pass passed is handled as late.
-- **Ordered merge** (Alchemy's design, ordered by M6's stamps instead of wall clock).
-  - **Why it is needed.** Live delivery reorders sources by delivery latency, which is milliseconds to minutes. A
-    backfill without a merge reorders them by the length of the whole history: source A's years, then B's. Views
-    that depend on order (timelines, "latest N", first-to-X, thresholds on running totals) would come out unlike the
-    live-built view, and differently on every rebuild.
-  - **Feeds.** Discovery pushes each key the first 100 events of each source's share, then the key pulls the rest
-    through read-only calls. A key's buffer is bounded by its feeds times the page.
-  - **The barrier.** `discover` completes only when every feed is delivered; `Go` then starts each key's merge.
-  - **The merge** applies the smallest `(hlc, stream, seq)` among its feeds' heads. It never applies past a feed
-    that has history left and nothing buffered.
-  - **The resulting order** puts causes before effects across sources, is identical between rebuilds, and stays
-    close to commit order. Events stored before M6 order by wall clock, so only approximately causally.
-  - **Live during the merge.** Until the barrier passes a source (its `go`), its live deliveries carry `held`, and
-    the key holds them in the merge until their turn (Alchemy's `held`). A new instance holds too, until its leaf
-    says the barrier has passed, so a key never applies new events before older history.
-  - **Hot keys.** A key fed by very many sources (a bank-wide total) is hot, live as well (one object handles about
-    1,000 requests a second). Partition it by day, region or hash, and sum the parts on read; the run reports keys
-    with more than 1,000 feeds.
-  - Progress: `GET /_crucible/backfill/{kind}/{name}`, and `crucible backfill status` after M7.
-- Verification:
-  - The explorer is proven on M6 first: a reintroduced M6 bug is found.
-  - Within bounds (2–3 sources × a few events, with crashes and rollouts), the switch to live neither loses nor
-    duplicates, and every key applies history in `(hlc, stream, seq)` order.
-  - Mutations caught with minimal traces: a switch one page early, marks computed after the drop, no `held`,
-    `Go` before feeds are delivered, applying before the barrier, a pull accepted at the wrong cursor.
-  - A timeline view (`OwnerActivity`) is rebuilt over choreographed history (transfers through policies, with
-    per-object clock skew). It lists every cause before its effect, and two rebuilds give identical state.
-  - The bank gains a merge view, a keyed view and a projection after history exists, including archived history:
-    - in memory;
-    - under `wrangler dev` (~10k accounts);
-    - on the real account, starting from a stage deployed with `main`'s build and seeded.
+**M8: Interleaving explorer, directory, catch-up and backfill** — ✅ done 2026-12-12.
+Spec: `docs/superpowers/specs/2026-12-12-m8-explorer-backfill-design.md` (approved 2026-12-12).
 
-    The backfilled result equals a live-built one, including under chaos.
+*Why.* A view or projection added after aggregates had history started empty and saw only new events. Rebuilding
+one from history in order needs a source for every instance, a cursor that switches to live without a gap, and an
+order across sources. Proving that needs every interleaving, not a few hand-written ones.
+
+What shipped:
+- **The explorer.** `crucible_memory::explore::Explorer` runs a scenario under every schedule within `Bounds`
+  (deviations from the default order, faults, crashes, depth), and `.walks(n, bounds)` adds seeded random walks.
+  - A step is one lane delivery, one background transaction or fetch, one pull, one scripted client action, or
+    one object moving to another build. A rollout and a rollback gap are therefore schedules.
+  - Checks run on every schedule: convergence to the default schedule's state (objects, inboxes, D1 rows),
+    `.check(..)` after the run and `.invariant(..)` after every step. A failure prints a trace such as `14:2`, and
+    `Explorer::replay` re-runs it exactly. Walks shrink a failing trace.
+  - Sleep sets skip reorderings of steps on unrelated objects. Each object's due work is cached on SQLite's
+    `total_changes()`.
+- **Catch-up cursors.** `crucible_routed` keeps one row per (instance, target): lagging, holding or live. A target
+  new to an instance with history is lagging. Its live deliveries are dropped, and token marks are computed before
+  the drop, so a read after a token waits for backfill.
+- **Discovery.** A background job per lagging target reads history in steps of `discover_rows` (1,000) through
+  the M6 reader, archived segments included, upcasts it and routes it for that target only. The step that reaches
+  the version switches the cursor in the same transaction. A step stages only while the target has less than a
+  page waiting, and pauses at the storage watermark. Schema v4 marks existing targets live.
+- **Two paths.** Projections and views declared `keyed_by_source()` stream history down the source's lane.
+  Other views merge.
+- **The directory.** `{Model}.dir:{Aggregate}/{path}` objects, fan-out 16, instances at depth 2, a leaf splits past
+  256: a walk visits 273 nodes per aggregate type. An instance lists itself at its first commit or on the v4
+  upgrade.
+- **Runs.** `{Model}.run:{kind}/{Name}`, one per consumer, started by traffic or by
+  `POST /_crucible/backfill/{view|projection}/{name}` (`202` with the status). `Begin` inserts the run only if
+  absent; a different plan under the same name is refused with `409` (`PlanChanged`). A run moves in passes,
+  `discover` then `go` for a merge view. Nodes relay passes down and reports up, and a listing that arrives after
+  its pass gets a late poke. `GET` on the same route reads the status: state (`idle`, `discovering`, `merging`,
+  `complete`), passes with counts and times, late and joined sources, and up to 20 hot keys.
+- **The merge.** Discovery pushes each key the first `feed_page` (100) events of each feed; the key pulls the
+  rest through `/pull`, a read-only call. After the barrier (`go`), a key applies the smallest
+  `(hlc, stream, seq)` among its feeds' heads, `merge_rows` (200) per transaction, and never passes a feed that
+  has history left and nothing buffered. A new instance holds its live events at the source (`crucible_held`)
+  until its leaf says the barrier passed. A key fed by more than `hot_feeds` (1,000) feeds is reported hot.
+- **Objects reached by id.** `POST /_crucible/touch` wakes up to 100 objects by Durable Object id. Such an object
+  reads its name from `crucible_meta`; an id with no stored name counts as missing and writes nothing (`400` for
+  an id that does not parse).
+- **The CLI** (`crucible-iac-cloudflare`, beside `dev`): `directory seed` lists the Worker's Durable Objects
+  through the Cloudflare API and touches every one that stored data, 100 per request, 8 requests at once.
+  `backfill start|status view/NAME|projection/NAME [--wait]` wraps the two routes. The Worker comes from the
+  stage's state, or `--url`; `Runner::admin_key` names the secret sent as the bearer key. Nothing prints the
+  Worker's URL, and errors have its host replaced.
+- **Config.** `CRUCIBLE_DISCOVER_ROWS` (1,000), `CRUCIBLE_FEED_PAGE` (100) and `CRUCIBLE_MERGE_ROWS` (200).
+  `hot_feeds` (1,000) is a `Limits` field only.
+- **The bank** gains transfers (`Transfer`, `ReceiveTransfer`, the `Transfers` policy) in its base model, and
+  three late consumers in `definition_with_late_consumers`, behind bank-worker's `late-consumers` feature:
+  `OwnerActivity` (a merge view, a timeline per owner), `AccountTotals` (`keyed_by_source()`) and `Movements` (a
+  projection, migration 0003). `GET /movements?account=` and `GET /accounts?id=` read the ledger.
+- **Docs.** New pages: concepts/backfill, how-it-works/backfill, guides/exploring-schedules. Updated: views,
+  projections, policies, ordering, causal stamps, upgrading state, testing with stories, the tutorial (transfers),
+  limits, status codes, and the generated configuration, HTTP and CLI references.
+
+Results:
+- **Offline.** `cargo test --workspace` passes 422 tests (30 ignored) on the branch with `main` merged. Clippy is
+  clean native and wasm (bank-worker with and without `late-consumers`), and the site builds.
+- **The explorer on M6** (release unless noted):
+  - An order-dependent view is found at one deviation in 4 schedules; the walk shrinks it to `1:1`.
+  - Relay, two chains of policy-relayed commands with faults: 1,946 schedules (998 pruned) in 14.3 s; at wider
+    bounds 29,290 in 210 s. A rollout refolding archived history while commands race it: 906 in 8.6 s.
+    Archiving under faults and crashes: 4,210 in 18.8 s.
+  - Two reintroduced M6 bugs are found: the pending segment not reused after a crash (`36:1`, a duplicate segment)
+    and a view's duplicate check off by one (`14:2`, an event applied twice).
+- **M8's scenarios**, all passing:
+
+  | Search | Schedules | Time |
+  |---|---|---|
+  | commands racing the switch to live (release, wide) | 2,212 | 13.2 s |
+  | discovery of archived history with crashes (release, wide) | 4,658 (1,363 pruned) | 35.5 s |
+  | a walk racing listings and a split (release, 1 deviation) | 296 | 7.0 s |
+  | a delayed listing | 66 (32 pruned, 30 walks) | 1.5 s |
+  | racing the merge | 59 (36 pruned, 30 walks) | 5.3 s |
+  | settled after the barrier, a fault and a crash | 36 | 2.4 s |
+  | relay, archive, rollout over the explorer (debug, one-node directory) | 1,084, 623, 315 | 55, 30, 22 s |
+  | a transfer between bank accounts (debug) | 417 (29 pruned) | 12.6 s |
+
+  The first draft of the transfer scenario failed after 10,682 schedules: the welcome bonus and the transfer can
+  reach the second account in either order, so its history depends on the schedule. That is correct behaviour;
+  the scenario now settles its setup first, and the guide shows both versions.
+- **Mutation checks.** Every file restored (checked with `cmp`).
+
+  | Mutation | Caught by |
+  |---|---|
+  | the switch to live one page early | 4 tests, 2 of them explorer searches |
+  | token marks computed after the drop | 4 tests |
+  | a lagging target's live deliveries kept | 6 tests |
+  | a source reports settled before its history is delivered | the walk racing listings (invariant) |
+  | a split node stops relaying passes to its children | 2 tests |
+  | a run completes while a late listing is outstanding | 1 test |
+  | a lagging target never joins its run | 4 tests |
+  | a holding route's deliveries sent at once | 2 tests, one the merge explorer's invariant |
+  | the go pass before discovery (`Go` before feeds are delivered) | 3 tests |
+  | a waiting key applies a delivery instead of buffering it | the merge explorer |
+  | a pull answer accepted at the wrong cursor | 1 test |
+  | a new instance starts live, not holding | 2 tests |
+  | a redelivered listing answers nothing | 1 search (21 schedules), added after the mutation first survived |
+  | a pull answers two pages | the merge buffer bound (peak 27 > 15) |
+  | a feed's next page pulled before its page is applied | the merge buffer bound (peak 109 > 15) |
+  | `directory seed` stops after the first page of the listing | 1 test |
+
+  Two mutations survive by design: a split node keeping its rows (a node relays passes to its own rows too, so
+  moving them is a size bound, not a safety one), and no poke for a late listing (a lagging route's own alarm
+  joins the run).
+- **Merge buffer.** `Memory::merge_peak` records each view key's high-water mark after every commit. With
+  `feed_page` 3, `merge_rows` 1 and owners of up to 5 accounts, the peak is 15: the bound, five feeds times a page.
+- **Conformance.** 15 scenarios, 3 new: a merge view backfills by itself, a repeated backfill changes nothing,
+  objects touched by id. Under `wrangler dev` they pass with 3 HTTP tests in 5.5 s, and in 10.8 s with 30% failed
+  deliveries and 30% lost acks.
+- **The bank under `wrangler dev`** (archive_keep 4, segment_rows 5: most history archived):
+  - 1,993 accounts written in 165 s (2.9 GB of local state), then the late build. Traffic started all three runs:
+    2,063 sources and 24,761 events, pass 1 41.9 s (the three targets together), `OwnerActivity`'s go pass
+    22.4 s, complete at 64.9 s. Every late consumer equals a replay of the stored history at the first check.
+  - Under chaos (30% failed deliveries, 30% lost acks), fresh state, started by the admin route: 1,993 sources,
+    23,916 events, pass 1 54 s, go pass 28.0 s, complete at 82.5 s, equal to the replay at the first check.
+  - Base e2e 7/7.
+  - The CLI's `backfill start --wait` and `backfill status` follow a run that traffic started, and refuse an
+    unknown consumer with the Worker's own message.
+- **Real account** (stage `m8`), stopped at the seed by the free plan's cap on Durable Object writes:
+  - `main`'s bank wrote 1,993 accounts in 64.2 s. M8's base build then took the stage over: migration 0003 and
+    the Worker updated in place. It wrote 210 accounts with transfers in 11.4 s.
+  - A rerun on a fresh stage: 140 accounts through `main`'s build in 6.4 s, then M8's base build, base e2e 7/7 in
+    17.9 s, and 70 accounts with transfers in 4.8 s.
+  - Cloudflare's listing of a namespace's objects trails writes. A seed right after the writes touched 97
+    objects. Sampled each minute, the listing grew for about 25 minutes (1,591, 2,535, 3,859, 5,974, 7,733,
+    8,764, 9,102, 9,219, 9,252) and settled at 9,253 objects, all with stored data. The rerun's settled at 1,058
+    after 9 minutes. One page at `limit=10000` held them all.
+  - The next seeds got `503`: "Exceeded allowed rows written in Durable Objects free tier". The account's
+    analytics show 788,392 rows written on the first day, about 360 per account or 36 per command, counting
+    every object, outbox row, delivery and index. The free plan allows 100,000 a day, account-wide. The rerun hit
+    the cap again on the next day.
+  - The backfill did not run there: M16 runs it. Both stages were destroyed, and nothing with the `bank-m8-`
+    prefix remains in scripts, D1 databases, queues, R2 buckets or Durable Object namespaces.
+
+Decisions and deviations:
+- **Hold at the source, not at the key** (chosen with the user). A key-side hold cost every new instance four
+  messages per merge key forever, and the explorer's delivery search went from seconds to over a minute.
+- **The explorer is a separate `Explorer`**, not `Story::explore`: a story asserts one outcome, an exploration
+  properties of every outcome.
+- **The real account deployed `main`'s bank first**, so the v4 upgrade and the seed met objects written before M8.
+- **About 2,000 accounts under `wrangler dev`, not 10,000.** Local workerd keeps about 0.5 MB per object and the
+  bank has about 6 objects per account: 10,000 accounts needed about 30 GB, and the disk had 29 GB free.
+- **No `crucible-backfill: merging` read header.** A read of a merging key answers its state so far; the run's
+  status says when it is complete.
+- **A discovery step cannot be timed in a Worker.** Workers advance `Date.now()` only across I/O, and a step is
+  synchronous SQL. Pass times stand in for it.
+- **`OwnerActivity` is keyed by the account id's owner prefix** (`{owner}.{n}`), not by the owner in the event:
+  only `Opened` carries the owner.
+- **Migration 0003 (`movements`) is always applied**, so `bank-infra` needs no feature of its own.
+- **`RunState::Merging`** was added: a merge target's go pass is its own state.
+- **A new instance's listing carries its holding plans** (about 200 bytes), so the runtime test of oversized
+  messages needed a first command.
+- **Memory keeps orphaned objects** (dormant) and revives them when a later build hosts them again, so a run
+  survives a rollback.
+- **Rollout gaps stay memory-only** in conformance: a Worker build cannot change its model mid-suite. The explorer
+  and the bank's two builds cover them.
+- **A merge view's first run walks the whole default directory** (273 nodes a pass). Pruning empty subtrees needs a
+  registration protocol, left out of M8.
+- **`/accounts?id=`.** On a stage with thousands of accounts the ledger test's account fell outside `/accounts`'
+  last 100, so the test reads its own row.
+- **No backfill on the real account** (decided with the user). The free plan's 100,000 Durable Object rows a day
+  hold about 250 of the bank's accounts, and both attempts blocked the account's Durable Object writes for the
+  rest of the day. Backfill is verified in memory and under `wrangler dev` at 2,000 accounts, calm and under
+  chaos. M16 repeats the real-account run.
+- **A seed waits for the listing.** Cloudflare's listing trails new objects by up to about 25 minutes, so
+  `directory seed` says to run again once it has caught up. Touching an object twice changes nothing.
 
 **M9: Remote state on a Durable Object, and stack references** — planned.
 - **Async `StateStore`.** The trait becomes async (RPITIT); `LocalFileStore` wraps its file I/O.
@@ -1171,7 +1269,27 @@ Alchemy's projections write to any store through a handler (`Projection.ts`). Cr
   - Under `wrangler dev`, with a local Postgres.
   - On the real account, a Hyperdrive config reaches a test database. Recorded as not run until one exists.
 
-**Still deferred after M15:**
+**M16: Backfill on the real account** — planned.
+
+*Why.* M8 verified backfill in memory and under `wrangler dev`, but its real-account run stopped at the seed. The
+account was on the free plan, which allows 100,000 Durable Object rows written a day, and the bank wrote about 360
+per account (about 36 per command). This milestone repeats the test after some of the other milestones, so it
+covers what they change on the write path too (M10's marks and holds, M12's sealed values, M13's decisions).
+- **The run M8 planned**, on an account whose plan allows the writes (Workers Paid), or at a size that fits the
+  free plan's daily cap:
+  1. `main`'s build of the bank writes history on a fresh stage, most of it archived.
+  2. The build with backfill takes the stage over without the late consumers.
+  3. `directory seed`, once Cloudflare's listing has caught up (it trailed writes by up to 25 minutes in M8).
+  4. The late consumers deploy, and their runs start: one by traffic, the others by `backfill start`.
+- **What it writes.** The account's analytics give the rows written per command and per backfilled event, on each
+  path (stream and merge).
+- Verification:
+  - Every late consumer equals a replay of the stored history, and `backfill status` reports each run complete.
+  - The same with 30% failed deliveries and 30% lost acks.
+  - Rows written per command and per backfilled event, recorded in the done section.
+  - Nothing with the stage's prefix remains.
+
+**Still deferred after M16:**
 - compaction rollups;
 - symbolic (input) exploration;
 - saved plans (sealed by M7);

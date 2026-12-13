@@ -18,6 +18,7 @@ const CONFIG_RS: &str = include_str!("../../../crates/crucible-cloudflare/src/co
 const ROUTER_RS: &str = include_str!("../../../crates/crucible-cloudflare/src/router.rs");
 const CLI_RS: &str = include_str!("../../../crates/crucible-iac/src/cli.rs");
 const DEV_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/dev.rs");
+const ADMIN_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/admin.rs");
 
 /// One generated part of a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub fn regions() -> Result<Vec<Region>, String> {
         region("reference/http-api.mdx", "headers", headers(ROUTER_RS)?),
         region("reference/cli.mdx", "cli", fenced(&usage(CLI_RS)?)),
         region("reference/cli.mdx", "dev", fenced(&usage(DEV_RS)?)),
+        region("reference/cli.mdx", "admin", fenced(&usage(ADMIN_RS)?)),
     ])
 }
 
@@ -202,11 +204,12 @@ mod tests {
     #[test]
     fn every_region_renders_from_the_current_source() {
         let regions = regions().unwrap();
-        assert_eq!(regions.len(), 6);
+        assert_eq!(regions.len(), 7);
         let config = &regions[0].text;
         assert!(config.contains("`CRUCIBLE_STORAGE_BUDGET`"), "{config}");
         assert!(regions[1].text.contains("POST /cmd/{aggregate}/{id}/{command}"));
         assert!(regions[3].text.contains("`crucible-after`"), "{}", regions[3].text);
         assert!(regions[4].text.contains("unprotect ID"), "{}", regions[4].text);
+        assert!(regions[6].text.contains("directory seed"), "{}", regions[6].text);
     }
 }

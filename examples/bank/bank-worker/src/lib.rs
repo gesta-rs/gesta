@@ -1,10 +1,12 @@
 //! The bank on Cloudflare: [`bank_domain`]'s objects in one Durable Object class, behind
 //! Crucible's generic HTTP routes (`POST /cmd/Account/{id}/{command}` with an `Idempotency-Key`,
 //! for `Open`, `Deposit`, `Withdraw` and `Transfer`, and
-//! `GET /view/AccountSummary/{id}[?after=<token>]`), plus routes reading the
-//! ledger database: `GET /accounts` (the [`bank_domain::Accounts`] projection), `GET /alerts`
-//! (what this Worker's queue consumer recorded) and `GET /movements?account={id}` (one account's
-//! rows of the [`bank_domain::Movements`] projection, which the `late-consumers` build keeps).
+//! `GET /view/AccountSummary/{id}[?after=<token>]`), plus routes reading the ledger database:
+//! - `GET /accounts[?id={id}]`: the [`bank_domain::Accounts`] projection, the last 100 accounts
+//!   by id, or one;
+//! - `GET /alerts`: what this Worker's queue consumer recorded;
+//! - `GET /movements?account={id}`: one account's rows of the [`bank_domain::Movements`]
+//!   projection, which the `late-consumers` build keeps.
 //!
 //! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {key}`, where the
 //! key is what the deployment binds as [`ACCESS_KEY`] (a Worker secret, or a Secrets Store
@@ -52,18 +54,22 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             "/alerts" => Some("SELECT id, account, amount FROM alerts ORDER BY id DESC LIMIT 100"),
             _ => None,
         };
+        let url = req.url()?;
+        let param = |wanted: &str| {
+            let found = url.query_pairs().find(|(name, _)| name == wanted);
+            found.map(|(_, value)| value.into_owned())
+        };
         let statement = match (listing, req.path().as_str()) {
+            (Some(_), "/accounts") if param("id").is_some() => Some(Statement::new(
+                "SELECT id, owner, balance, transactions FROM accounts WHERE id = ?1",
+                [param("id").unwrap_or_default().into()],
+            )),
             (Some(sql), _) => Some(Statement::new(sql, [])),
-            (None, "/movements") => {
-                let url = req.url()?;
-                let account = url.query_pairs().find(|(name, _)| name == "account");
-                let account = account.map(|(_, id)| id.into_owned()).unwrap_or_default();
-                Some(Statement::new(
-                    "SELECT account, seq, kind, amount, counterparty FROM movements
-                     WHERE account = ?1 ORDER BY seq",
-                    [account.into()],
-                ))
-            }
+            (None, "/movements") => Some(Statement::new(
+                "SELECT account, seq, kind, amount, counterparty FROM movements
+                 WHERE account = ?1 ORDER BY seq",
+                [param("account").unwrap_or_default().into()],
+            )),
             (None, _) => None,
         };
         if let Some(statement) = statement {

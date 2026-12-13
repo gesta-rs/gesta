@@ -420,7 +420,8 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 }
 
 /// The command line for a Cloudflare stack: [`crucible_iac::Runner`]'s commands with this
-/// crate's providers, plus `dev`, which looks secrets up through the same sources.
+/// crate's providers, plus `dev`, which looks secrets up through the same sources, and
+/// `directory seed` and `backfill start|status`, which reach a deployed model's admin routes.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
@@ -435,11 +436,12 @@ pub struct Runner {
     stack: String,
     sources: Option<Box<SourcesFn>>,
     env_source: bool,
+    admin_key: Option<String>,
 }
 
 impl Runner {
     pub fn new(stack: impl Into<String>) -> Self {
-        Self { stack: stack.into(), sources: None, env_source: true }
+        Self { stack: stack.into(), sources: None, env_source: true, admin_key: None }
     }
 
     /// See [`crucible_iac::Runner::secrets`].
@@ -457,9 +459,22 @@ impl Runner {
         self
     }
 
+    /// The secret whose value `directory seed` and `backfill` send as `Authorization: Bearer`,
+    /// for a Worker that guards its admin routes with a key. Looked up through the secret
+    /// sources; when none holds it, the commands send no key.
+    pub fn admin_key(mut self, secret: impl Into<String>) -> Self {
+        self.admin_key = Some(secret.into());
+        self
+    }
+
     /// Run the command the process's arguments name, and return its exit code.
     pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|command| crate::admin::handles(command)) {
+            let env = self.env_source.then(Env::process);
+            let (sources, key) = (self.sources.as_deref(), self.admin_key.as_deref());
+            return crate::admin::run(&self.stack, &args, env, sources, key).await;
+        }
         if args.first().map(String::as_str) != Some("dev") {
             let mut runner = crucible_iac::Runner::new(self.stack, providers(&Api::from_env()));
             if let Some(sources) = self.sources {

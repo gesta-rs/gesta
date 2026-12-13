@@ -91,6 +91,32 @@ finished. A complete run means every instance listed has delivered its history, 
 merge view has merged it. `late` counts instances that joined the run on their own, because they
 found the consumer lagging, and have not reported yet; `joined` sums what they reported.
 
+The infra program's [command line](/reference/cli/#backfill) wraps both routes. It finds the
+stage's Worker in its state, and sends the secret `Runner::admin_key` names as the bearer key:
+
+```bash
+cargo run -p bank-infra -- backfill start view/OwnerActivity --stage staging --wait
+```
+
+## Seed the directory
+
+An aggregate instance lists itself in the directory at its first commit, or on its first touch
+after an upgrade. An instance written before the directory existed and never touched again is not
+listed, so no pass reaches it. `directory seed` wakes every object once:
+
+```bash
+cargo run -p bank-infra -- directory seed --stage staging
+```
+
+It lists the Worker's Durable Objects through the Cloudflare API and posts their ids to
+`/_crucible/touch`, 100 at a time. An id with no object behind it is counted as missing, and
+nothing is written for it. Run it after the first deploy of a version with backfill, and before
+adding consumers that need history from instances that may stay quiet.
+
+Cloudflare's listing trails new objects by minutes. A seed run soon after a burst of writes can
+miss the newest objects, so run it again once the listing has caught up. Touching an object
+twice changes nothing.
+
 ## Specify it in memory
 
 ```rust snippet="examples/bank/bank-domain/tests/late.rs#backfill-in-memory"
@@ -133,6 +159,11 @@ A revision bump (`REV`) rebuilds each key from its own inbox, not through backfi
   [storage budget](/reference/limits/#storage).
 - A merge key fed by more than 1,000 instances is a hot key. The run's status lists it under `hot`:
   partition it, by day, region or hash, and sum the parts on read.
+- Every event a consumer receives is a write, in the source's outbox and at the consumer. On the
+  Workers free plan, Durable Objects may write 100,000 rows a day across the account; past that,
+  writes are refused with `503` until 00:00 UTC. The bank writes about 360 rows for an account's
+  history, about 36 per command, so a free account can write the history of under 300 of its
+  accounts a day, before any backfill.
 
 A read of a key during backfill returns what the key has applied so far. A read after a
 [consistency token](/concepts/consistency-tokens/) waits until the token's events are applied, which

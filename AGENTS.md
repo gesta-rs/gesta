@@ -40,6 +40,13 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Archive**: old history sealed into **segments** in R2 and read back for refolds and history reads.
 - **Storage budget**: the bytes an object may use; at it, writes are refused with 507 until
   archiving makes room.
+- **Backfill**: filling a view or projection added after history exists. Each aggregate instance
+  keeps a **catch-up cursor** per consumer: lagging (its history is being discovered), holding
+  (live events wait for a merge) or live. Projections and `keyed_by_source()` views stream
+  history; other views **merge** it, in `(stamp, stream, seq)` order.
+- **Directory**: a tree of objects per aggregate type that every instance lists itself in. A
+  consumer's **run** walks it in passes until every instance has delivered its history.
+- **Explorer**: runs a scenario in memory under every schedule within bounds, and checks each.
 
 **Infrastructure** (`crucible-iac`, `crucible-iac-cloudflare`):
 
@@ -66,11 +73,11 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/crucible-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
 | `crates/crucible-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
 | `crates/crucible-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens. |
-| `crates/crucible-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL. |
+| `crates/crucible-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
 | `crates/crucible-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
 | `crates/crucible-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/crucible-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
-| `crates/crucible-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`. |
+| `crates/crucible-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
 | `crates/crucible-infisical` | native | The Infisical secret source. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `crucible-docs` crate. |

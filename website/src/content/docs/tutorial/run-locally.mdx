@@ -30,7 +30,7 @@ instead, which adds consumers that [backfill](/concepts/backfill/) fills from th
 HTTP: `POST /cmd/{aggregate}/{id}/{command}` sends a command and `GET /view/{view}/{key}` reads a
 view. `.admin(…)` adds the `/_crucible/*` routes, which expose every object's state; the bank turns
 them on when its `CRUCIBLE_ADMIN` var is `1`. Before the router, the bank's `fetch` answers
-`GET /accounts` and `GET /alerts` from the ledger. Every route is on the
+`GET /accounts`, `GET /alerts` and `GET /movements` from the ledger. Every route is on the
 [HTTP API](/reference/http-api/) page.
 
 ## The program
@@ -39,8 +39,11 @@ them on when its `CRUCIBLE_ADMIN` var is `1`. Before the router, the bank's `fet
 ```
 
 `bank-infra` hands the function that declares its stack, `bank`, to a `Runner`, which looks
-secrets up in the environment, then in a `.env` file. That gives it a [command line](/reference/cli/): `plan`, `deploy`, `destroy`, `outputs`,
-`unprotect`, `unlock`, and `dev`, which this page uses.
+secrets up in the environment, then in a `.env` file. That gives it a
+[command line](/reference/cli/): `plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`,
+`dev`, which this page uses, and `directory seed` and `backfill`, which reach a deployed bank's
+admin routes for [backfill](/concepts/backfill/). `admin_key` names the secret those two send as
+the bearer key: the bank guards its admin routes with its access key.
 
 ## The database and the queue
 

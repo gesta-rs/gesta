@@ -75,6 +75,8 @@ An instance lists itself at its first commit. One written before the directory e
 when it upgrades, on first touch. `POST /_crucible/touch` reaches the rest by Durable Object id: an
 object reached by id reads its name from its own `crucible_meta`, and an id with no object behind it
 writes nothing.
+[`directory seed`](/concepts/backfill/#seed-the-directory) feeds it every id the Cloudflare API
+lists for the Worker's classes, skipping objects that never stored anything.
 
 ## Runs and passes
 

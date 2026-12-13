@@ -10,6 +10,8 @@
 //! cargo run -p bank-infra -- plan|deploy|destroy|outputs|unlock [--stage NAME] [--yes]
 //! cargo run -p bank-infra -- unprotect archive [--stage NAME] [--yes]
 //! cargo run -p bank-infra -- dev [--port 8787] [-- --var CRUCIBLE_FAULT_DELIVER:0.3]
+//! cargo run -p bank-infra -- directory seed [--stage NAME]
+//! cargo run -p bank-infra -- backfill start|status view/NAME [--stage NAME] [--wait]
 //! ```
 //!
 //! Deploying needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and an access key that
@@ -28,6 +30,8 @@
 //! archive sooner than the defaults (the Worker's `CRUCIBLE_ARCHIVE_KEEP` and
 //! `CRUCIBLE_SEGMENT_ROWS`), and `BANK_FEATURES=rev2` builds the Worker with `bank-domain`'s
 //! revisions bumped, so it refolds every account and summary from its (archived) history.
+//! `BANK_FEATURES=late-consumers` adds consumers that backfill fills from the accounts' history
+//! (`bank_domain::late_consumers`); `backfill status` follows their runs.
 
 use std::process::ExitCode;
 
@@ -147,6 +151,8 @@ fn access_key(stack: &mut Stack) -> Option<Secret> {
 async fn main() -> ExitCode {
     Runner::new("bank")
         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
+        // `directory seed` and `backfill` send it to the admin routes, which it guards.
+        .admin_key("BANK_ACCESS_KEY")
         .run(bank)
         .await
 }

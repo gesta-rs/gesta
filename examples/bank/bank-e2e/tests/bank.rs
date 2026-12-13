@@ -230,7 +230,8 @@ fn the_ledger_lists_accounts_and_records_large_withdrawals_once() {
     assert_eq!(status, 200, "{body}");
 
     // The projection: opened, bonus, deposit and two withdrawals, each applied once.
-    let row = bank.row("/accounts", |row| row["id"] == id.as_str() && row["transactions"] == 4);
+    let path = format!("/accounts?id={id}");
+    let row = bank.row(&path, |row| row["id"] == id.as_str() && row["transactions"] == 4);
     assert_eq!(row["owner"], "ann");
     assert_eq!(row["balance"], WELCOME_BONUS + 5_000 - 10 - 2_000);
 
