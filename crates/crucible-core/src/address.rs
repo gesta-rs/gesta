@@ -55,6 +55,8 @@ pub enum ObjectKind {
     Directory,
     /// A consumer's backfill run: framework code only.
     Run,
+    /// A saga instance ([`crate::Saga`]).
+    Saga,
 }
 
 impl ObjectKind {
@@ -66,6 +68,7 @@ impl ObjectKind {
             ObjectKind::Policy => "policy",
             ObjectKind::Directory => "dir",
             ObjectKind::Run => "run",
+            ObjectKind::Saga => "saga",
         }
     }
 
@@ -76,6 +79,7 @@ impl ObjectKind {
             "policy" => Some(ObjectKind::Policy),
             "dir" => Some(ObjectKind::Directory),
             "run" => Some(ObjectKind::Run),
+            "saga" => Some(ObjectKind::Saga),
             _ => None,
         }
     }

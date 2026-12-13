@@ -19,7 +19,17 @@ fn the_account_alone_makes_a_model() {
     assert_eq!(manifest.aggregates[0].name, "Account");
     assert_eq!(
         manifest.aggregates[0].commands,
-        ["Deposit", "Open", "ReceiveTransfer", "Transfer", "Withdraw"]
+        [
+            "Credit",
+            "Debit",
+            "Deposit",
+            "Open",
+            "Pay",
+            "ReceiveTransfer",
+            "Refund",
+            "Transfer",
+            "Withdraw"
+        ]
     );
 }
 

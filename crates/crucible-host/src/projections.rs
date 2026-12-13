@@ -20,7 +20,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use crucible_core::{Json, Message, SqlArg, Statement, StreamId};
+use crucible_core::{Json, Mark, Message, Millis, SqlArg, Statement, StreamId};
 
 use crate::{ItemOutcome, Lane, LaneReport, Note};
 
@@ -32,6 +32,45 @@ pub const SETUP: &str = "CREATE TABLE IF NOT EXISTS crucible_projections (
     PRIMARY KEY (projection, stream)
 )";
 
+/// Guards (one row each would fail the batch): `waiting` while a cause is not applied, `dead`
+/// once a cause was dead-lettered.
+pub const GUARD_SETUP: &str = "CREATE TABLE IF NOT EXISTS crucible_guard (
+    waiting INTEGER NOT NULL,
+    dead INTEGER NOT NULL
+)";
+
+/// Per projection, the events dead-lettered on their way here, and why. Applying one (a later
+/// backfill round can) deletes its row.
+pub const SKIPPED_SETUP: &str = "CREATE TABLE IF NOT EXISTS crucible_skipped (
+    projection TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    error TEXT NOT NULL,
+    PRIMARY KEY (projection, stream, seq)
+)";
+
+/// Fail for good if the cause (`?1` projection, `?2` stream, `?3` seq) was dead-lettered: that
+/// event, not merely one before or after it.
+const GUARD_DEAD: &str = "INSERT INTO crucible_guard (waiting, dead) SELECT 0, NULL
+    WHERE EXISTS (SELECT 1 FROM crucible_skipped WHERE projection = ?1 AND stream = ?2 AND seq = ?3)";
+
+/// Wait if the cause is not applied yet.
+const GUARD_WAITING: &str = "INSERT INTO crucible_guard (waiting, dead) SELECT NULL, 0
+    WHERE COALESCE((SELECT seq FROM crucible_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3";
+
+/// Record a skipped cause.
+const SKIP: &str =
+    "INSERT INTO crucible_skipped (projection, stream, seq, error) VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT (projection, stream, seq) DO NOTHING";
+
+/// An event applied is no longer skipped.
+const UNSKIP: &str =
+    "DELETE FROM crucible_skipped WHERE projection = ?1 AND stream = ?2 AND seq = ?3";
+
+/// How long a projection item whose cause is not applied yet waits before its lane tries again.
+/// It is no attempt.
+pub const CAUSE_WAIT: Millis = 1_000;
+
 /// Advance the checkpoint to `seq`, or (when it is already at or past it) set it to NULL, which
 /// the NOT NULL constraint refuses, failing the whole transaction.
 const FENCE: &str = "INSERT INTO crucible_projections (projection, stream, seq) VALUES (?1, ?2, ?3)
@@ -41,6 +80,20 @@ const FENCE: &str = "INSERT INTO crucible_projections (projection, stream, seq) 
 /// What a fence's refusal says (SQLite: `NOT NULL constraint failed: crucible_projections.seq`).
 fn is_fence_refusal(error: &str) -> bool {
     error.contains("crucible_projections.seq")
+}
+
+/// A guard's refusal: a cause is not applied yet.
+fn is_waiting(error: &str) -> bool {
+    error.contains("crucible_guard.waiting")
+}
+
+/// A guard's refusal: a cause was dead-lettered.
+fn is_dead_cause(error: &str) -> bool {
+    error.contains("crucible_guard.dead")
+}
+
+fn setup() -> Vec<Statement> {
+    [SETUP, GUARD_SETUP, SKIPPED_SETUP].into_iter().map(|sql| Statement::new(sql, [])).collect()
 }
 
 /// A database that runs statements in one transaction.
@@ -56,23 +109,57 @@ struct Item<'a> {
     projection: &'a str,
     source: &'a StreamId,
     seq: u64,
-    statements: &'a [Statement],
+    kind: ItemKind<'a>,
+}
+
+enum ItemKind<'a> {
+    /// A projection's statements, after its causes.
+    Project { statements: &'a [Statement], marks: &'a [Mark] },
+    /// A cause dead-lettered at its source: waiting guards fail for good.
+    Skipped { error: &'a str },
 }
 
 impl Item<'_> {
-    fn fence(&self) -> Statement {
-        Statement::new(
-            FENCE,
-            [self.projection.into(), self.source.to_string().into(), self.seq.into()],
-        )
+    fn statements(&self) -> Vec<Statement> {
+        match &self.kind {
+            ItemKind::Project { statements, marks } => {
+                let target = Mark::projection_target(self.projection);
+                let mut out = Vec::with_capacity(statements.len() + 2 + 2 * marks.len());
+                for mark in marks.iter().filter(|mark| mark.target == target) {
+                    for guard in [GUARD_DEAD, GUARD_WAITING] {
+                        out.push(Statement::new(
+                            guard,
+                            [
+                                self.projection.into(),
+                                mark.source.to_string().into(),
+                                mark.seq.into(),
+                            ],
+                        ));
+                    }
+                }
+                let at = [self.projection.into(), self.source.to_string().into(), self.seq.into()];
+                out.push(Statement::new(FENCE, at.clone()));
+                out.push(Statement::new(UNSKIP, at));
+                out.extend(statements.iter().cloned());
+                out
+            }
+            ItemKind::Skipped { error } => vec![Statement::new(
+                SKIP,
+                [
+                    self.projection.into(),
+                    self.source.to_string().into(),
+                    self.seq.into(),
+                    (*error).into(),
+                ],
+            )],
+        }
     }
 }
 
 fn transaction<'a>(items: impl IntoIterator<Item = &'a Item<'a>>) -> Vec<Statement> {
-    let mut statements = vec![Statement::new(SETUP, [])];
+    let mut statements = setup();
     for item in items {
-        statements.push(item.fence());
-        statements.extend(item.statements.iter().cloned());
+        statements.extend(item.statements());
     }
     statements
 }
@@ -81,10 +168,24 @@ fn transaction<'a>(items: impl IntoIterator<Item = &'a Item<'a>>) -> Vec<Stateme
 pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
     let mut items = Vec::with_capacity(lane.items.len());
     for item in &lane.items {
-        let Message::Project { projection, source, seq, statements } = &item.message else {
-            return LaneReport::failed(lane, "a database takes only projection statements", false);
-        };
-        items.push(Item { projection, source, seq: *seq, statements });
+        items.push(match &item.message {
+            Message::Project { projection, source, seq, statements, marks } => Item {
+                projection,
+                source,
+                seq: *seq,
+                kind: ItemKind::Project { statements, marks },
+            },
+            Message::Skipped { source, seq, error, projection: Some(projection) } => {
+                Item { projection, source, seq: *seq, kind: ItemKind::Skipped { error } }
+            }
+            _ => {
+                return LaneReport::failed(
+                    lane,
+                    "a database takes only projection statements",
+                    false,
+                );
+            }
+        });
     }
     let applied = |n: usize| (0..n).map(|_| ItemOutcome::Delivered { note: Note::Applied });
     let first = match db.batch(transaction(&items)).await {
@@ -106,7 +207,8 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
     let mut outcomes = Vec::with_capacity(items.len());
     for item in &items {
         let done = checkpoints.get(&(item.projection, item.source.to_string())).copied();
-        if done.is_some_and(|seq| item.seq <= seq) {
+        if matches!(item.kind, ItemKind::Project { .. }) && done.is_some_and(|seq| item.seq <= seq)
+        {
             outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             continue;
         }
@@ -116,9 +218,18 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
                 outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             }
             Err(error) => {
-                let error =
-                    format!("{} event {} of {}: {error}", item.projection, item.seq, item.source);
-                outcomes.push(ItemOutcome::failed(error, true));
+                let what = format!("{} event {} of {}", item.projection, item.seq, item.source);
+                outcomes.push(if is_waiting(&error) {
+                    ItemOutcome::Failed {
+                        error: format!("{what}: waiting for a cause"),
+                        retryable: true,
+                        defer: Some(CAUSE_WAIT),
+                    }
+                } else if is_dead_cause(&error) {
+                    ItemOutcome::failed(format!("{what}: a cause was dead-lettered"), false)
+                } else {
+                    ItemOutcome::failed(format!("{what}: {error}"), true)
+                });
                 break;
             }
         }
@@ -141,8 +252,11 @@ async fn checkpoints<'a, D: Database>(
         ),
         streams.into_iter().map(SqlArg::Text),
     );
-    let results = db.batch(vec![Statement::new(SETUP, []), query]).await?;
-    let rows = results.get(1).ok_or("no rows for the checkpoint query")?;
+    let mut statements = setup();
+    let at = statements.len();
+    statements.push(query);
+    let results = db.batch(statements).await?;
+    let rows = results.get(at).ok_or("no rows for the checkpoint query")?;
     let mut checkpoints = BTreeMap::new();
     for row in rows {
         let (Some(projection), Some(stream), Some(seq)) = (

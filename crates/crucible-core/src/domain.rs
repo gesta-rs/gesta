@@ -1,6 +1,6 @@
-use std::{collections::BTreeMap, fmt::Debug};
+use std::{cell::RefCell, collections::BTreeMap, fmt::Debug};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     Json, KitError, StreamId,
@@ -10,6 +10,43 @@ use crate::{
 
 /// Milliseconds since the Unix epoch. Always supplied by the host; domain code never reads a clock.
 pub type Millis = u64;
+
+/// The longest timer key, in bytes ([`Effects::schedule`]).
+pub const MAX_TIMER_KEY_LEN: usize = 128;
+
+/// When a timer fires. The host resolves `After` against its clock as it writes the commit that
+/// scheduled the timer, so `decide` and `react` stay pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// This many milliseconds after the commit that schedules it.
+    After(Millis),
+    /// At this time, in milliseconds since the Unix epoch. A time in the past fires at once.
+    At(Millis),
+}
+
+impl When {
+    /// The time this fires at, for a commit written at `now`. Capped at
+    /// [`crate::MAX_SAFE_INTEGER`], which every platform stores exactly.
+    pub fn resolve(self, now: Millis) -> Millis {
+        let at = match self {
+            Self::After(millis) => now.saturating_add(millis),
+            Self::At(at) => at,
+        };
+        at.min(crate::MAX_SAFE_INTEGER as Millis)
+    }
+}
+
+/// Refuse a timer key that is empty or over [`MAX_TIMER_KEY_LEN`] bytes.
+pub(crate) fn check_timer_key(key: &str) -> Result<(), KitError> {
+    if key.is_empty() || key.len() > MAX_TIMER_KEY_LEN {
+        return Err(KitError::InvalidTimerKey {
+            key: key.chars().take(40).collect(),
+            bytes: key.len(),
+        });
+    }
+    Ok(())
+}
 
 /// Request context captured at the edge (e.g. the authenticated actor) and passed to `decide`.
 ///
@@ -82,7 +119,7 @@ pub trait Handles<C: Command>: Aggregate {
     fn reply(state: &Self::State, events: &[Self::Event]) -> C::Reply;
 }
 
-/// What `decide` may know besides state and command.
+/// What `decide` may know besides state and command, and the timers it may schedule.
 #[derive(Debug, Clone, Copy)]
 pub struct Cx<'a> {
     /// The aggregate instance id.
@@ -93,12 +130,53 @@ pub struct Cx<'a> {
     pub now: Millis,
     pub command_id: &'a str,
     pub context: &'a Context,
+    /// Where [`Cx::schedule_self`] collects timers; `None` drops them ([`Cx::new`]).
+    pub(crate) timers: Option<&'a RefCell<SelfTimers>>,
 }
 
-impl Cx<'_> {
+/// Commands `decide` scheduled for its own instance ([`Cx::schedule_self`]), in order.
+#[derive(Debug, Default)]
+pub(crate) struct SelfTimers {
+    pub timers: Vec<(When, &'static str, Json)>,
+    pub error: Option<KitError>,
+}
+
+impl<'a> Cx<'a> {
+    /// A context for calling `decide` directly, as a unit test does. Timers it schedules are
+    /// dropped: test those with a story, which can wait for them (`Story::wait`).
+    pub fn new(
+        id: &'a str,
+        version: u64,
+        now: Millis,
+        command_id: &'a str,
+        context: &'a Context,
+    ) -> Self {
+        Self { id, version, now, command_id, context, timers: None }
+    }
+
     /// A deterministic id for something this command creates (stable across resends).
     pub fn derive_id(&self, salt: &str) -> String {
         derive_id(&[self.command_id, salt])
+    }
+
+    /// Send `command` to this same instance at `when`. The timer is part of the commit: a
+    /// rejected decision schedules nothing, and an accepted one schedules it exactly once. When
+    /// it fires, `decide` sees the command like any other, so it refuses one that no longer
+    /// applies; there is no other way to cancel it. Its command id is derived from this
+    /// command's, and it carries this command's correlation id and context.
+    ///
+    /// The aggregate must handle `C`: otherwise the decision fails with 500
+    /// ([`KitError::UnhandledSelfCommand`](crate::KitError::UnhandledSelfCommand)) and nothing
+    /// is written.
+    pub fn schedule_self<C: Command>(&self, when: When, command: C) {
+        let Some(cell) = self.timers else { return };
+        let Ok(mut timers) = cell.try_borrow_mut() else { return };
+        match serde_json::to_value(&command) {
+            Ok(payload) => timers.timers.push((when, C::NAME, payload)),
+            Err(error) => {
+                timers.error.get_or_insert(KitError::encode(C::NAME, error));
+            }
+        }
     }
 }
 
@@ -184,12 +262,14 @@ pub trait PolicyOf<A: Aggregate>: Policy {
     fn react(event: &Envelope<A::Event>, effects: &mut Effects);
 }
 
-/// What a policy wants done: commands to send (each declared with `PolicyBuilder::sends`) and
-/// messages to enqueue (each queue declared with `PolicyBuilder::enqueues`).
+/// What a policy wants done: commands to send (each declared with `PolicyBuilder::sends`),
+/// messages to enqueue (each queue declared with `PolicyBuilder::enqueues`), and timers to
+/// schedule or cancel.
 #[derive(Debug, Default)]
 pub struct Effects {
     pub(crate) sends: Vec<PendingSend>,
     pub(crate) enqueues: Vec<(&'static str, Json)>,
+    pub(crate) timers: Vec<PendingTimer>,
     pub(crate) error: Option<KitError>,
 }
 
@@ -201,24 +281,80 @@ pub(crate) struct PendingSend {
     pub payload: Json,
 }
 
+/// A timer a policy scheduled or cancelled ([`Effects::schedule`], [`Effects::cancel`]).
+#[derive(Debug)]
+pub(crate) enum PendingTimer {
+    Schedule { key: String, when: When, send: PendingSend },
+    Cancel(String),
+}
+
 impl Effects {
+    fn pending<A, C>(&mut self, id: impl Into<String>, command: &C) -> Option<PendingSend>
+    where
+        A: Handles<C>,
+        C: Command,
+    {
+        match serde_json::to_value(command) {
+            Ok(payload) => {
+                Some(PendingSend { aggregate: A::NAME, id: id.into(), command: C::NAME, payload })
+            }
+            Err(error) => {
+                self.error.get_or_insert(KitError::encode(C::NAME, error));
+                None
+            }
+        }
+    }
+
     /// Send `command` to aggregate `A` instance `id`.
     pub fn send<A, C>(&mut self, id: impl Into<String>, command: C)
     where
         A: Handles<C>,
         C: Command,
     {
-        match serde_json::to_value(&command) {
-            Ok(payload) => self.sends.push(PendingSend {
-                aggregate: A::NAME,
-                id: id.into(),
-                command: C::NAME,
-                payload,
-            }),
-            Err(error) => {
-                self.error.get_or_insert(KitError::encode(C::NAME, error));
-            }
+        if let Some(send) = self.pending::<A, C>(id, &command) {
+            self.sends.push(send);
         }
+    }
+
+    /// Send `command` to aggregate `A` instance `id` at `when`, unless the timer `key` is
+    /// cancelled first. Declare the command with `PolicyBuilder::sends`, as for
+    /// [`Effects::send`].
+    ///
+    /// A policy's timers belong to its key: scheduling a key that has a pending timer replaces
+    /// it, and a later event for the same key may [`Effects::cancel`] it. Keys are 1 to
+    /// [`MAX_TIMER_KEY_LEN`] bytes. When the timer fires, its command joins the end of the lane
+    /// to `A`'s instance, and is delivered (at least once, deduplicated by its derived id) as a
+    /// sent command is.
+    pub fn schedule<A, C>(
+        &mut self,
+        key: impl Into<String>,
+        when: When,
+        id: impl Into<String>,
+        command: C,
+    ) where
+        A: Handles<C>,
+        C: Command,
+    {
+        let key = key.into();
+        if let Err(error) = check_timer_key(&key) {
+            self.error.get_or_insert(error);
+            return;
+        }
+        if let Some(send) = self.pending::<A, C>(id, &command) {
+            self.timers.push(PendingTimer::Schedule { key, when, send });
+        }
+    }
+
+    /// Cancel the timer `key` of this policy key, if it has not fired. Cancelling and firing
+    /// are transactions of the same object, so a timer either fires or is cancelled, never
+    /// both. Cancelling a key with no pending timer does nothing.
+    pub fn cancel(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if let Err(error) = check_timer_key(&key) {
+            self.error.get_or_insert(error);
+            return;
+        }
+        self.timers.push(PendingTimer::Cancel(key));
     }
 
     /// Put `message` on the queue bound as `queue`. It is sent from the outbox like a command
@@ -238,6 +374,6 @@ impl Effects {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sends.is_empty() && self.enqueues.is_empty()
+        self.sends.is_empty() && self.enqueues.is_empty() && self.timers.is_empty()
     }
 }

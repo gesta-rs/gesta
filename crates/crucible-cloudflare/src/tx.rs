@@ -66,8 +66,16 @@ pub(crate) fn transaction<T: 'static>(
     }
 }
 
-/// Schedule the object's alarm. Not awaited: inside a transaction it commits with the SQL.
+/// Schedule the object's alarm, at `at` or 1 ms from now, whichever is later. Not awaited:
+/// inside a transaction it commits with the SQL.
+///
+/// workerd loses an alarm that its own handler sets again for the time it is running for, when
+/// the handler runs within that millisecond: the object keeps the alarm, the scheduler drops it
+/// as done, and it never fires. A step that stages work due at once (a saga's timer sending a
+/// command) does exactly that. A time in the past fires at once anyway, so arming 1 ms ahead
+/// changes nothing else.
 pub(crate) fn set_alarm(storage: &DurableObjectStorage, at: Millis) -> Result<(), HostError> {
+    let at = at.max(worker::Date::now().as_millis().saturating_add(1));
     let when = js_sys::Date::new(&JsValue::from_f64(at as f64));
     storage
         .set_alarm(when, js_sys::Object::new())

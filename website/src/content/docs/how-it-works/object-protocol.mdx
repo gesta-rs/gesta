@@ -19,9 +19,10 @@ runs.
 ```rust snippet="website/snippets/tests/how_it_works.rs#object-names"
 ```
 
-An object's name is `{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view` or `policy`.
-Model, aggregate, view and policy names may not contain `.`, `:` or `/`, so the key after the
-first `/` can hold any text.
+An object's name is `{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view`, `policy` or
+`saga` (`dir` and `run` name a backfill's directory nodes and runs). Model, aggregate, view,
+policy and saga names may not contain `.`, `:` or `/`, so the key after the first `/` can hold any
+text.
 
 The name is the object's identity. On Cloudflare the host addresses each Durable Object by name
 (`get_by_name`) and reads the name back from `state.id().name()`. An object reached any other way

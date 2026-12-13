@@ -21,6 +21,7 @@ mod archive;
 mod d1;
 pub mod explore;
 mod memory;
+mod oracle;
 mod sqlite;
 mod story;
 

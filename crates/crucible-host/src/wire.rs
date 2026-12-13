@@ -3,7 +3,7 @@
 use std::ops::RangeInclusive;
 
 use crucible_core::{
-    Control, Counts, Json, Message, Millis, Plan, SendMeta, StoredEvent, StreamId,
+    Control, Counts, Json, Message, Millis, Outcome, Plan, SendMeta, StoredEvent, StreamId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,16 @@ pub struct Snapshot {
     /// A view key still merging history from a backfill: `state` is the prefix applied so far.
     #[serde(default, skip_serializing_if = "is_false")]
     pub merging: bool,
+    /// A saga that has finished: `state` is its last, kept until it is pruned.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub finished: bool,
+}
+
+impl Snapshot {
+    /// A snapshot of `state` at `version`, neither merging nor finished.
+    pub fn new(version: u64, state: Json) -> Self {
+        Self { version, state, merging: false, finished: false }
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -238,6 +248,9 @@ pub enum Note {
     Applied,
     /// A consumer had already applied the event.
     Duplicate,
+    /// A view key parked the event until it has applied the event's causes: the sender's lane
+    /// moves on.
+    Parked,
     /// A binding (a queue) accepted the message.
     Sent,
     /// Backfill messages for the sender, applied as it completes the delivery, once: a node or
@@ -295,6 +308,9 @@ pub struct LaneReport {
     /// What delivered messages were answered with ([`Note::Answered`]), by message id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<(i64, Control)>,
+    /// How delivered commands were answered, by message id: what a saga hears back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<(i64, Outcome)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -315,13 +331,30 @@ impl LaneReport {
             delivered: Vec::new(),
             failure: None,
             answers: Vec::new(),
+            outcomes: Vec::new(),
         };
         for (item, outcome) in lane.items.iter().zip(outcomes) {
             match outcome {
                 ItemOutcome::Delivered { note } => {
                     report.delivered.push(item.id);
-                    if let Note::Answered { answers } = note {
-                        report.answers.extend(answers.iter().map(|a| (item.id, a.clone())));
+                    match note {
+                        Note::Answered { answers } => {
+                            report.answers.extend(answers.iter().map(|a| (item.id, a.clone())));
+                        }
+                        Note::Accepted { receipt } => report.outcomes.push((
+                            item.id,
+                            Outcome::Accepted {
+                                reply: receipt.reply.clone(),
+                                hlc: receipt.hlc,
+                                marks: crate::Token::decode(&receipt.token)
+                                    .map(|token| token.causes())
+                                    .unwrap_or_default(),
+                            },
+                        )),
+                        Note::Rejected { rejection, .. } => report
+                            .outcomes
+                            .push((item.id, Outcome::Rejected { rejection: rejection.clone() })),
+                        Note::Applied | Note::Duplicate | Note::Parked | Note::Sent => {}
                     }
                 }
                 ItemOutcome::Failed { error, retryable, defer } => {
@@ -344,6 +377,7 @@ impl LaneReport {
             target: lane.target.clone(),
             delivered: Vec::new(),
             answers: Vec::new(),
+            outcomes: Vec::new(),
             failure: lane.items.first().map(|item| LaneFailure {
                 id: item.id,
                 error: error.into(),

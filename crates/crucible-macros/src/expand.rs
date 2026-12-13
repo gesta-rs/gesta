@@ -403,6 +403,282 @@ pub fn aggregate(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// #[saga]
+// ---------------------------------------------------------------------------------------------
+
+/// The type `T` of parameter `index`, which must be `&T`.
+fn param_type(function: &ImplItemFn, index: usize, shape: &str) -> Result<Type> {
+    match function.sig.inputs.iter().nth(index) {
+        Some(FnArg::Typed(arg)) => match arg.ty.as_ref() {
+            Type::Reference(reference) => Ok((*reference.elem).clone()),
+            other => Err(Error::new(other.span(), shape)),
+        },
+        Some(other) => Err(Error::new(other.span(), shape)),
+        None => Err(Error::new(function.sig.span(), shape)),
+    }
+}
+
+/// What a `#[saga]` block's marked functions say, by role.
+#[derive(Default)]
+struct SagaParts {
+    /// (aggregate, function) for `#[keys(A)]`, `#[start(A)]` and `#[on(A)]`.
+    keys: Vec<(Path, Ident)>,
+    start: Vec<(Path, Ident)>,
+    on: Vec<(Path, Ident)>,
+    /// (aggregate, command, function) for `#[reply(A)]` and `#[rejected(A)]`.
+    reply: Vec<(Path, Type, Ident)>,
+    rejected: Vec<(Path, Type, Ident)>,
+    timeout: Option<Ident>,
+    retention: bool,
+}
+
+fn same(a: &impl quote::ToTokens, b: &impl quote::ToTokens) -> bool {
+    a.to_token_stream().to_string() == b.to_token_stream().to_string()
+}
+
+/// `#[saga(state = S)]` on an inherent `impl`: implements `Saga`, a `SagaOf<A>` for each
+/// aggregate it reads, a `SagaSends<C>` for each command it sends, and adds `wire`.
+pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
+    use quote::ToTokens;
+    let mut block: ItemImpl = syn::parse2(item)?;
+    if let Some((_, path, _)) = &block.trait_ {
+        return Err(Error::new(path.span(), "#[saga] goes on an inherent impl block"));
+    }
+    let (mut state, mut name) = (None, None);
+    for (key, value) in pairs(args)? {
+        match key.to_string().as_str() {
+            "state" => state = Some(as_type(&value)?),
+            "name" => name = Some(as_str(&value)?),
+            _ => return Err(unknown(&key, "`state` or `name`")),
+        }
+    }
+    let state =
+        state.ok_or_else(|| Error::new(Span::call_site(), "missing `state = YourState`"))?;
+    let ty = block.self_ty.clone();
+    let name = match name {
+        Some(name) => name,
+        None => match ty.as_ref() {
+            Type::Path(path) => match path.path.segments.last() {
+                Some(last) => LitStr::new(&last.ident.to_string(), last.ident.span()),
+                None => return Err(Error::new(ty.span(), "cannot name this type")),
+            },
+            other => return Err(Error::new(other.span(), "name the saga: `name = \"...\"`")),
+        },
+    };
+
+    let roles = ["keys", "start", "on", "reply", "rejected", "timeout"];
+    let mut parts = SagaParts::default();
+    for item in &mut block.items {
+        let ImplItem::Fn(function) = item else { continue };
+        if function.sig.ident == "retention" {
+            parts.retention = true;
+        }
+        let mut marked: Option<(String, Option<Path>, Span)> = None;
+        let mut kept = Vec::with_capacity(function.attrs.len());
+        for attr in std::mem::take(&mut function.attrs) {
+            let Some(role) = roles.iter().find(|role| attr.path().is_ident(role)) else {
+                kept.push(attr);
+                continue;
+            };
+            if marked.is_some() {
+                return Err(Error::new(attr.span(), "a function has one saga role"));
+            }
+            let aggregate = match &attr.meta {
+                Meta::List(list) => Some(syn::parse2::<Path>(list.tokens.clone())?),
+                _ => None,
+            };
+            marked = Some((role.to_string(), aggregate, attr.span()));
+        }
+        function.attrs = kept;
+        let Some((role, aggregate, span)) = marked else { continue };
+        let ident = function.sig.ident.clone();
+        let needs = |aggregate: Option<Path>| {
+            aggregate.ok_or_else(|| {
+                Error::new(span, format!("name the aggregate: `#[{role}(YourAggregate)]`"))
+            })
+        };
+        let outcome = "an outcome handler is `fn(state: &mut State, command: &Command, \
+                       reply_or_rejection: &R, steps: &mut Steps)`";
+        match role.as_str() {
+            "keys" => parts.keys.push((needs(aggregate)?, ident)),
+            "start" => parts.start.push((needs(aggregate)?, ident)),
+            "on" => parts.on.push((needs(aggregate)?, ident)),
+            "reply" => {
+                let command = param_type(function, 1, outcome)?;
+                parts.reply.push((needs(aggregate)?, command, ident));
+            }
+            "rejected" => {
+                let command = param_type(function, 1, outcome)?;
+                parts.rejected.push((needs(aggregate)?, command, ident));
+            }
+            _ => {
+                if aggregate.is_some() {
+                    return Err(Error::new(span, "`#[timeout]` takes no aggregate"));
+                }
+                if parts.timeout.replace(ident).is_some() {
+                    return Err(Error::new(span, "#[timeout] appears twice"));
+                }
+            }
+        }
+    }
+    if parts.start.is_empty() {
+        return Err(Error::new(
+            ty.span(),
+            "a saga needs a `#[start(Aggregate)]` function: an event must start it",
+        ));
+    }
+
+    // One `SagaOf<A>` per aggregate read, which needs its keys.
+    let mut aggregates: Vec<Path> = Vec::new();
+    for (aggregate, _) in parts.start.iter().chain(&parts.on).chain(&parts.keys) {
+        if !aggregates.iter().any(|seen| same(seen, aggregate)) {
+            aggregates.push(aggregate.clone());
+        }
+    }
+    let find = |list: &[(Path, Ident)], aggregate: &Path| {
+        list.iter().find(|(a, _)| same(a, aggregate)).map(|(_, f)| f.clone())
+    };
+    let mut saga_of = Vec::new();
+    for aggregate in &aggregates {
+        let keys = find(&parts.keys, aggregate).ok_or_else(|| {
+            Error::new(
+                aggregate.span(),
+                format!(
+                    "a saga that reads {} needs `#[keys({})]`",
+                    aggregate.to_token_stream(),
+                    aggregate.to_token_stream()
+                ),
+            )
+        })?;
+        let event = quote!(<#aggregate as ::crucible_core::Aggregate>::Event);
+        let start = match find(&parts.start, aggregate) {
+            Some(f) => quote!(#ty::#f(event, steps)),
+            None => quote!(::core::option::Option::None),
+        };
+        let on = find(&parts.on, aggregate).map(|f| {
+            quote! {
+                fn on(
+                    state: &mut #state,
+                    event: &::crucible_core::Envelope<#event>,
+                    steps: &mut ::crucible_core::Steps,
+                ) {
+                    #ty::#f(state, event, steps)
+                }
+            }
+        });
+        saga_of.push(quote! {
+            impl ::crucible_core::SagaOf<#aggregate> for #ty {
+                fn keys(event: &::crucible_core::Envelope<#event>) -> ::crucible_core::Keys {
+                    #ty::#keys(event)
+                }
+
+                #[allow(unused_variables)]
+                fn start(
+                    event: &::crucible_core::Envelope<#event>,
+                    steps: &mut ::crucible_core::Steps,
+                ) -> ::core::option::Option<#state> {
+                    #start
+                }
+
+                #on
+            }
+        });
+    }
+
+    // One `SagaSends<C>` per command sent; one registration per (aggregate, command).
+    let mut commands: Vec<(Path, Type)> = Vec::new();
+    for (aggregate, command, _) in parts.reply.iter().chain(&parts.rejected) {
+        if let Some((seen, _)) = commands.iter().find(|(_, c)| same(c, command)) {
+            if !same(seen, aggregate) {
+                return Err(Error::new(
+                    aggregate.span(),
+                    "a command's reply and rejection handlers name the same aggregate",
+                ));
+            }
+        } else {
+            commands.push((aggregate.clone(), command.clone()));
+        }
+    }
+    let mut sends = Vec::new();
+    for (_, command) in &commands {
+        let handler = |list: &[(Path, Type, Ident)]| {
+            list.iter().find(|(_, c, _)| same(c, command)).map(|(_, _, f)| f.clone())
+        };
+        let on_reply = match handler(&parts.reply) {
+            Some(f) => quote!(#ty::#f(state, command, reply, steps)),
+            None => quote!(),
+        };
+        let on_rejection = match handler(&parts.rejected) {
+            Some(f) => quote!(#ty::#f(state, command, rejection, steps)),
+            None => quote!(),
+        };
+        sends.push(quote! {
+            impl ::crucible_core::SagaSends<#command> for #ty {
+                #[allow(unused_variables)]
+                fn on_reply(
+                    state: &mut #state,
+                    command: &#command,
+                    reply: &<#command as ::crucible_core::Command>::Reply,
+                    steps: &mut ::crucible_core::Steps,
+                ) {
+                    #on_reply
+                }
+
+                #[allow(unused_variables)]
+                fn on_rejection(
+                    state: &mut #state,
+                    command: &#command,
+                    rejection: &<#command as ::crucible_core::Command>::Rejection,
+                    steps: &mut ::crucible_core::Steps,
+                ) {
+                    #on_rejection
+                }
+            }
+        });
+    }
+
+    let on_timeout = parts.timeout.map(|f| {
+        quote! {
+            fn on_timeout(state: &mut #state, key: &str, steps: &mut ::crucible_core::Steps) {
+                #ty::#f(state, key, steps)
+            }
+        }
+    });
+    let retention = parts.retention.then(|| {
+        quote! {
+            fn retention() -> ::crucible_core::Millis {
+                #ty::retention()
+            }
+        }
+    });
+    let reads = aggregates.iter();
+    let sent = commands.iter().map(|(aggregate, command)| quote!(.sends::<#aggregate, #command>()));
+    Ok(quote! {
+        #block
+
+        impl ::crucible_core::Saga for #ty {
+            const NAME: &'static str = #name;
+            type State = #state;
+            #on_timeout
+            #retention
+        }
+
+        #(#saga_of)*
+
+        #(#sends)*
+
+        impl #ty {
+            /// Registers what this saga reads and sends: `.saga::<S>(S::wire)`.
+            pub fn wire(
+                builder: ::crucible_core::SagaBuilder<#ty>,
+            ) -> ::crucible_core::SagaBuilder<#ty> {
+                builder #(.of::<#reads>())* #(#sent)*
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +835,62 @@ mod tests {
             quote!(impl A { fn evolve(s: &mut S, e: &E) {} }),
         );
         assert!(error(none).contains("at least one command handler"));
+    }
+
+    #[test]
+    fn a_saga_needs_a_start_and_keys_for_what_it_reads() {
+        let no_start = saga(
+            quote!(state = S),
+            quote! {
+                impl Pay {
+                    #[keys(Account)]
+                    fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                }
+            },
+        );
+        assert!(error(no_start).contains("#[start(Aggregate)]"));
+        let no_keys = saga(
+            quote!(state = S),
+            quote! {
+                impl Pay {
+                    #[start(Account)]
+                    fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                }
+            },
+        );
+        assert!(error(no_keys).contains("needs `#[keys(Account)]`"));
+        let bare = saga(
+            quote!(state = S),
+            quote! {
+                impl Pay {
+                    #[start]
+                    fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                }
+            },
+        );
+        assert!(error(bare).contains("`#[start(YourAggregate)]`"));
+    }
+
+    #[test]
+    fn a_saga_registers_each_command_once() {
+        let out = saga(
+            quote!(state = S),
+            quote! {
+                impl Pay {
+                    #[keys(Account)]
+                    fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                    #[start(Account)]
+                    fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                    #[reply(Account)]
+                    fn debited(s: &mut S, c: &Debit, r: &Balance, steps: &mut Steps) {}
+                    #[rejected(Account)]
+                    fn refused(s: &mut S, c: &Debit, r: &Rejection, steps: &mut Steps) {}
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert_eq!(out.matches(". sends :: < Account , Debit > ()").count(), 1, "{out}");
+        assert_eq!(out.matches("SagaSends < Debit >").count(), 1, "{out}");
     }
 }

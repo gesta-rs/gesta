@@ -155,7 +155,7 @@ fn late_consumers_over_archived_history_equal_a_replay_of_it() {
             };
             <AccountTotals as ViewOf<bank_domain::Account>>::evolve(&mut expected, &envelope);
             let (kind, amount, counterparty) = match &line.event {
-                AccountEvent::Opened { .. } => continue,
+                AccountEvent::Opened { .. } | AccountEvent::PaymentRequested { .. } => continue,
                 AccountEvent::Deposited { amount } => ("Deposited", amount, Value::Null),
                 AccountEvent::Withdrew { amount } => ("Withdrew", amount, Value::Null),
                 AccountEvent::TransferredOut { to, amount } => {
@@ -164,6 +164,9 @@ fn late_consumers_over_archived_history_equal_a_replay_of_it() {
                 AccountEvent::TransferredIn { from, amount } => {
                     ("TransferredIn", amount, json!(from))
                 }
+                AccountEvent::Debited { amount, .. } => ("Debited", amount, Value::Null),
+                AccountEvent::Credited { from, amount, .. } => ("Credited", amount, json!(from)),
+                AccountEvent::Refunded { amount, .. } => ("Refunded", amount, Value::Null),
             };
             expected_rows.push(json!({
                 "account": id, "seq": line.seq, "kind": kind, "amount": amount,

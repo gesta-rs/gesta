@@ -1,7 +1,7 @@
 //! # crucible-conformance
 //!
 //! What every Crucible platform must do, as scenarios over the [`fixture`] model. A platform
-//! passes by implementing [`Driver`] (front-door send, read, settle) and running [`run_all`]:
+//! passes by implementing [`Harness`] over its client (a [`Domain`]) and running [`run_all`]:
 //! in-process for `crucible-memory`, over HTTP for a Worker under `wrangler dev` or deployed.
 #![cfg_attr(
     not(test),
@@ -10,37 +10,32 @@
 
 use std::fmt;
 
-use crucible_core::Address;
-use crucible_host::{CommandRequest, CommandResponse, ReadAfter, RunStatus, Snapshot, Touched};
+use crucible_core::{Address, Millis};
+use crucible_host::{DeadLetter, Domain, DomainError, RunStatus, Touched};
 
 pub mod fixture;
 mod scenarios;
 
-/// How the suite reaches a platform running [`fixture::model`].
+/// How the suite reaches a platform running [`fixture::model`]: its client ([`Domain`]), and
+/// the hooks a test needs besides.
 ///
 /// Futures need not be `Send` (Workers' are not).
 #[allow(async_fn_in_trait)]
-pub trait Driver {
-    /// Send a command to an aggregate instance through the platform's front door.
-    async fn send(
-        &self,
-        target: &Address,
-        request: &CommandRequest,
-    ) -> Result<CommandResponse, Failure>;
-
-    async fn read(&self, target: &Address) -> Result<Snapshot, Failure>;
-
-    /// Read a view key after a consistency token, without settling first: the platform waits
-    /// (in memory: runs deliveries) until the key has applied what the token lists, or gives up
-    /// and answers its state then with `caught_up: false`.
-    async fn read_after(&self, target: &Address, token: &str) -> Result<ReadAfter, String>;
-
+pub trait Harness: Domain {
     /// Let deliveries caused so far make progress. In memory: run until idle. Over HTTP: wait.
     async fn settle(&self) -> Result<(), String>;
 
+    /// Let `millis` pass, so timers due by then fire, and settle. In memory: the clock moves.
+    /// Over HTTP: a sleep.
+    async fn wait(&self, millis: Millis) -> Result<(), String>;
+
     /// Messages the platform gave up on since the run started, described for humans. Every
-    /// scenario is designed to dead-letter nothing, so any entry fails the run.
+    /// scenario but the stuck cause's is designed to dead-letter nothing, so any other entry
+    /// fails the run.
     async fn dead_letters(&self) -> Result<Vec<String>, String>;
+
+    /// Messages `target` gave up on, oldest first.
+    async fn dead_at(&self, target: &Address) -> Result<Vec<DeadLetter>, Failure>;
 
     /// Start the backfill run of `target` (`view:{Name}` or `projection:{Name}`), or another
     /// round over a complete one. Over HTTP: `POST /_crucible/backfill/…`.
@@ -85,6 +80,11 @@ impl From<Failure> for String {
     }
 }
 
+/// A client's error as the suite compares them: its status and message.
+pub fn failure<E: DomainError>(error: E) -> Failure {
+    Failure { status: error.status(), error: error.to_string() }
+}
+
 /// Each scenario's name and outcome.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -117,11 +117,11 @@ impl fmt::Display for Report {
 }
 
 /// Run every scenario, in order, and report each one's outcome.
-pub async fn run_all<D: Driver>(driver: &D) -> Report {
+pub async fn run_all<H: Harness>(harness: &H) -> Report {
     let mut report = Report::default();
     macro_rules! run {
         ($($scenario:ident),* $(,)?) => {
-            $(report.results.push((stringify!($scenario), scenarios::$scenario(driver).await));)*
+            $(report.results.push((stringify!($scenario), scenarios::$scenario(harness).await));)*
         };
     }
     run!(
@@ -139,9 +139,14 @@ pub async fn run_all<D: Driver>(driver: &D) -> Report {
         merge_views_backfill_by_themselves,
         a_repeated_backfill_changes_nothing,
         objects_are_touched_by_id,
+        a_saga_hears_replies_and_events_to_the_end,
+        a_saga_finishes_on_a_rejection,
+        a_saga_times_out_once,
+        an_effect_never_reaches_a_view_before_its_cause,
+        a_stuck_cause_dead_letters_what_waits_on_it,
     );
     report
         .results
-        .push(("nothing_was_dead_lettered", scenarios::nothing_was_dead_lettered(driver).await));
+        .push(("nothing_was_dead_lettered", scenarios::nothing_was_dead_lettered(harness).await));
     report
 }

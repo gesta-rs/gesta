@@ -15,11 +15,11 @@
 //!   `Merged` to every source that sent `Go`, and applies deliveries as they arrive.
 
 use crucible_core::{
-    Address, ConsumerKit, Control, Message, Millis, ObjectKind, Outgoing, Path, StoredEvent,
+    Address, ConsumerKit, Control, Mark, Message, Millis, ObjectKind, Outgoing, Path, StoredEvent,
     StreamId,
 };
 
-use super::{ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object};
+use super::{ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object, park::Staged};
 use crate::{HostError, Note, PullAnswer, PullRequest, SqlConn, SqlValue, archive::SegmentRef};
 
 /// Job: apply a merging key's buffer.
@@ -115,8 +115,20 @@ impl Object {
         conn: &dyn SqlConn,
         source: &StreamId,
         event: &StoredEvent,
+        marks: &[Mark],
         history: bool,
     ) -> Result<(), HostError> {
+        if !marks.is_empty() {
+            conn.exec(
+                "INSERT INTO crucible_merge_marks (source, seq, marks) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (source, seq) DO NOTHING",
+                &[
+                    source.to_string().into(),
+                    SqlValue::int(event.seq),
+                    serde_json::to_string(marks).map_err(HostError::corrupt)?.into(),
+                ],
+            )?;
+        }
         let body = serde_json::to_string(event).map_err(HostError::corrupt)?;
         conn.exec(
             "INSERT INTO crucible_merge (source, seq, hlc, history, event) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -139,6 +151,7 @@ impl Object {
         conn: &dyn SqlConn,
         source: &StreamId,
         event: &StoredEvent,
+        marks: &[Mark],
         now: Millis,
     ) -> Result<Option<Applied<Note>>, HostError> {
         match self.merge_state(conn)?.as_deref() {
@@ -151,7 +164,7 @@ impl Object {
             Some(_) => {}
         }
         self.check_storage(conn)?;
-        self.buffer(conn, source, event, false)?;
+        self.buffer(conn, source, event, marks, false)?;
         Ok(Some(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? }))
     }
 
@@ -170,7 +183,7 @@ impl Object {
             // A feed reaching a key that finished merging (a source listed late, or a rollback
             // gap) applies at once, out of merge order.
             Control::Feed { source, event } if done => {
-                self.apply_events(conn, kit, &[(source.clone(), event.clone())], now)
+                self.apply_events(conn, kit, &[(source.clone(), event.clone(), Vec::new())], now)
             }
             Control::Feed { source, event } => {
                 if self.is_duplicate(conn, source, event.seq)? {
@@ -182,7 +195,7 @@ impl Object {
                      ON CONFLICT (source) DO UPDATE SET cursor = MAX(cursor, excluded.cursor)",
                     &[source.to_string().into(), SqlValue::int(event.seq)],
                 )?;
-                self.buffer(conn, source, event, true)?;
+                self.buffer(conn, source, event, &[], true)?;
                 match state.as_deref() {
                     None => self.set_merge_state(conn, WAITING)?,
                     Some(MERGING) => self.schedule_merge(conn, now)?,
@@ -294,7 +307,7 @@ impl Object {
                 self.store_pull(conn, answer)?;
             }
             let kit = self.consumer_kit()?;
-            let mut batch: Vec<(StreamId, StoredEvent)> = Vec::new();
+            let mut batch: Vec<(StreamId, StoredEvent, Vec<Mark>)> = Vec::new();
             let mut blocked = None;
             while batch.len() < self.limits.merge_rows.max(1) {
                 if let Some(feed) = self.blocking_feed(conn)? {
@@ -315,7 +328,15 @@ impl Object {
                     "DELETE FROM crucible_merge WHERE source = ?1 AND seq = ?2",
                     &[source.to_string().into(), SqlValue::int(seq)],
                 )?;
-                batch.push((source, event));
+                let marks = conn.query(
+                    "DELETE FROM crucible_merge_marks WHERE source = ?1 AND seq = ?2 RETURNING marks",
+                    &[source.to_string().into(), SqlValue::int(seq)],
+                )?;
+                let marks: Vec<Mark> = match marks.first() {
+                    Some(row) => Cols::new(row, "buffered marks").decode(0)?,
+                    None => Vec::new(),
+                };
+                batch.push((source, event, marks));
             }
             let mut alarm = if batch.is_empty() {
                 None
@@ -387,7 +408,7 @@ impl Object {
         self.check_storage(conn)?;
         for event in &answer.events {
             if event.seq > cursor && event.seq <= until {
-                self.buffer(conn, &answer.source, event, true)?;
+                self.buffer(conn, &answer.source, event, &[], true)?;
             }
         }
         let more = !answer.done && answer.reached < until;
@@ -506,65 +527,27 @@ impl Object {
     }
 
     /// Apply `events` in order, in this transaction: each one not yet applied is folded into the
-    /// state, recorded in the inbox (views) and checkpointed, and what it causes is staged.
-    /// `Duplicate` if every one had been applied.
+    /// state, recorded in the inbox (views) and checkpointed, and what it causes is staged. A
+    /// view key parks an event whose causes it has not applied, and releases what becomes ready
+    /// ([`super::park`]). `Duplicate` if every one had been applied.
     pub(super) fn apply_events(
         &self,
         conn: &dyn SqlConn,
         kit: &dyn ConsumerKit,
-        events: &[(StreamId, StoredEvent)],
+        events: &[(StreamId, StoredEvent, Vec<Mark>)],
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         self.check_storage(conn)?;
         let mut current = self.load_consumer(conn, kit)?;
-        let mut outgoing = Vec::new();
-        let mut stamp = 0;
-        let mut applied = 0usize;
-        for (source, event) in events {
-            if self.is_duplicate(conn, source, event.seq)? {
-                continue;
-            }
-            let source_text = source.to_string();
-            outgoing.extend(kit.apply(&self.address.key, &mut current.state, source, event)?);
-            current.version = current.version.saturating_add(1);
-            if kit.kind() == ObjectKind::View {
-                let stored = serde_json::to_string(event).map_err(HostError::corrupt)?;
-                // The id is the view's version after this row, so ids stay contiguous (and
-                // are never reused) when old rows are archived.
-                conn.exec(
-                    "INSERT INTO crucible_inbox (id, source, seq, event) VALUES (?1, ?2, ?3, ?4)",
-                    &[
-                        SqlValue::int(current.version),
-                        source_text.as_str().into(),
-                        SqlValue::int(event.seq),
-                        stored.into(),
-                    ],
-                )?;
-            }
-            conn.exec(
-                "INSERT INTO crucible_checkpoints (source, seq) VALUES (?1, ?2)
-                 ON CONFLICT (source) DO UPDATE SET seq = excluded.seq",
-                &[source_text.into(), SqlValue::int(event.seq)],
-            )?;
-            stamp = stamp.max(event.meta.stamp());
-            applied += 1;
+        let before = current.state.clone();
+        let mut staged = Staged::default();
+        for (source, event, marks) in events {
+            self.place(conn, kit, &mut current, &mut staged, source, event, marks, now)?;
         }
-        if applied == 0 {
-            return Ok(Applied::new(Note::Duplicate));
+        if staged.applied > 0 {
+            self.release_parked(conn, kit, &mut current, &mut staged, now)?;
         }
-        conn.exec(
-            "UPDATE crucible_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?3) WHERE id = 1",
-            &[
-                SqlValue::int(current.version),
-                self.encode("state", &current.state)?.into(),
-                SqlValue::int(stamp),
-            ],
-        )?;
-        let mut alarm = self.enqueue(conn, &outgoing, now)?;
-        if self.schedule_archive(conn, now)? {
-            alarm = self.next_alarm(conn)?;
-        }
-        Ok(Applied { value: Note::Applied, alarm })
+        self.finish_applying(conn, &current, &before, staged, now)
     }
 }
 

@@ -62,9 +62,10 @@ its data. Renaming the Durable Object class is planned for M11 ([roadmap](/proje
 ```rust snippet="website/snippets/tests/concepts.rs#object-names"
 ```
 
-An object is one aggregate instance, one view key or one policy key. Its name is
-`{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view` or `policy`. The key is the aggregate
-instance's id, or the key a view or policy routed an event to. A key may contain `/`.
+An object is one aggregate instance, one view key, one policy key or one saga. Its name is
+`{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view`, `policy` or `saga`. The key is the
+aggregate instance's id, or the key a view, policy or saga routed an event to. A key may contain
+`/`.
 
 An object is the only writer of its database. Every change to it runs in one SQLite transaction:
 the new state, the events or applied event, and every message the change must deliver to other

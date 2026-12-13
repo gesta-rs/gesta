@@ -217,12 +217,16 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
             };
             <AccountTotals as ViewOf<Account>>::evolve(&mut totals, &envelope);
             let (amount, counterparty) = match &event {
-                AccountEvent::Opened { .. } => (None, Value::Null),
-                AccountEvent::Deposited { amount } | AccountEvent::Withdrew { amount } => {
-                    (Some(*amount), Value::Null)
+                AccountEvent::Opened { .. } | AccountEvent::PaymentRequested { .. } => {
+                    (None, Value::Null)
                 }
+                AccountEvent::Deposited { amount }
+                | AccountEvent::Withdrew { amount }
+                | AccountEvent::Debited { amount, .. }
+                | AccountEvent::Refunded { amount, .. } => (Some(*amount), Value::Null),
                 AccountEvent::TransferredOut { to: other, amount }
-                | AccountEvent::TransferredIn { from: other, amount } => {
+                | AccountEvent::TransferredIn { from: other, amount }
+                | AccountEvent::Credited { from: other, amount, .. } => {
                     (Some(*amount), json!(other))
                 }
             };

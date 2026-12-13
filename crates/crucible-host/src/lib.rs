@@ -25,6 +25,7 @@
 )]
 
 pub mod archive;
+mod domain;
 mod error;
 mod object;
 pub mod projections;
@@ -34,10 +35,13 @@ mod token;
 pub mod wire;
 
 pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
+pub use domain::{
+    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, Sent, Versioned,
+};
 pub use error::{BUILD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
 pub use object::{
-    Applied, Cursor, DiscoverStep, HistoryPage, Limits, MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object,
-    PullStep, RefoldStep, SegmentPlan, Work,
+    Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,
+    MergeStep, Object, PullStep, RefoldStep, SegmentPlan, Warnings, Work,
 };
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};

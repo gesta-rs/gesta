@@ -22,12 +22,21 @@ The marks are computed at commit, from the commit's outbox. Every event the comm
 key adds a mark for that key; several events from the same stream to the same key keep only the
 highest `seq`. The token is stored in the receipt, so a resend returns the same one.
 
+These are the marks of [causal parking](/how-it-works/causal-parking/#marks), addressed to view
+keys: the token's mark `(view, key, source, seq)` is the cause `view:{view}/{key}`, `source`,
+`seq`.
+
+A token also lists the D1 projections the commit sent statements to, as `(projection, source,
+seq)`. A read never waits for them. They are for a [saga](/concepts/sagas/) that hears the
+command was accepted: its next command carries them on, so its effects reach each database after
+the command's.
+
 The stamp is the aggregate's causal clock after the commit. A client that sends it back with its
 next command has that command stamped later: see [Causal stamps](/how-it-works/causal-stamps/).
 
-A token covers the command's own events and nothing else. It has no marks for policies, queues or
-D1 projections. It also does not follow reactions: a read after the token of an `Open` waits for
-`Opened`, not for the `Deposited` that the `WelcomeBonus` policy sends in response.
+A token covers the command's own events and nothing else. It has no marks for policies or queues.
+It also does not follow reactions: a read after the token of an `Open` waits for `Opened`, not for
+the `Deposited` that the `WelcomeBonus` policy sends in response.
 
 ## Encoding
 
@@ -37,9 +46,11 @@ A token travels as text: `ct2.` followed by the unpadded base64url of a JSON obj
 {"h":1809639014400000,"m":[["AccountSummary","a-1","Account/a-1",1]]}
 ```
 
-`h` is the stamp; `m` lists the marks as `[view, key, source, seq]`. A command whose events reach
-no view key has an empty token, encoded as the empty string. Tokens of the first format, `ct1.`,
-hold marks only; they are still read, with a stamp of 0.
+`h` is the stamp; `m` lists the marks as `[view, key, source, seq]`; `p`, left out when empty,
+lists the projections as `[projection, source, seq]`. A decoder that predates `p` ignores it. A
+command whose events reach no view key or projection has an empty token, encoded as the empty
+string. Tokens of the first format, `ct1.`, hold marks only; they are still read, with a stamp of
+0.
 
 A token whose marks do not fit the caps below encodes its stamp alone, flagged as overflowed:
 `{"h": …, "m": [], "o": true}`.
@@ -53,7 +64,7 @@ overflowed if either side is.
 A token comes from the client, so it is untrusted. `Token::decode` refuses:
 
 - text longer than 16 KiB (`MAX_TOKEN_LEN`), which is also the longest URL Cloudflare accepts;
-- more than 512 marks (`MAX_MARKS`);
+- more than 512 marks (`MAX_MARKS`), view keys and projections together;
 - anything without a known prefix, valid base64url, or the expected JSON.
 
 The router answers a refused token with 400. The marks cap bounds the work a forged token can cause:
@@ -85,6 +96,26 @@ waker, removed when the read ends; a read that times out leaves nothing behind.
 
 A delivery that was dead-lettered never arrives. A read after its token answers 202 when the wait
 runs out, never a false 200.
+
+## A command sent after a token
+
+A token orders a command as well as a read. The router turns a `crucible-after` header into the
+command's stamp and its causes. `Token::causes` makes one cause per mark, addressed to the mark's
+view key, carrying the token's stamp. From Rust, `.after(&token)` on `DomainExt::send` does the
+same, and the HTTP client `Http` sends it as `crucible-after`.
+
+The command's deliveries to those view keys carry the causes addressed to them. A key that has not
+applied the token's events parks the command's events until it has
+([Causal parking](/how-it-works/causal-parking/#parking-at-a-view-key)). Policies and sagas that
+react to the command's events pass the causes on.
+
+A command from a client is ordered at view keys only. The host drops a caller's causes that name
+a projection: a projection's batch waits for its causes with no timeout, so a cause that never
+comes would hold the database for good.
+
+A token is not authenticated, so its marks may name events that do not exist. A command may carry
+at most 512 marks (400 beyond), and an event parked for a cause that never comes is applied after
+15 minutes.
 
 ## Why marks name keys
 

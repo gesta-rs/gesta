@@ -29,7 +29,7 @@ aggregate's name is part of every object's name, so it never changes.
 
 An event is a fact. `#[derive(Event)]` names each variant's kind after it (`Opened`, `Deposited`,
 `Withdrew`, and the two sides of a transfer, `TransferredOut` and `TransferredIn`) and gives it
-revision 1. Every event is stored forever with its kind and revision, so
+revision 1. The last four are the steps of a payment, which [Sagas](/tutorial/sagas/) adds. Every event is stored forever with its kind and revision, so
 its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
 `{"type": "Deposited", "amount": 100}`.
 
@@ -109,7 +109,7 @@ add each part.
 
 ## What you have now
 
-- `AccountEvent`: five kinds of fact, stored forever.
+- `AccountEvent`: five kinds of fact, stored forever, and four more for payments.
 - `AccountState`, folded from them by `evolve`.
 - `Open`, `Deposit`, `Withdraw`, `Transfer` and `ReceiveTransfer`, each with a typed reply and the
   `Rejection` type.

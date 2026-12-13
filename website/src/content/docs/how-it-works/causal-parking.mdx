@@ -1,0 +1,183 @@
+---
+title: Causal parking
+description: How marks travel with every message so that a view key or projection applies an effect after its causes, and what happens when a cause is dead-lettered or never comes.
+sidebar:
+  order: 10
+---
+
+An effect can reach a view key before the event that caused it. The two come from different
+streams, down different lanes, and either lane can be slower. Causal parking keeps the view from
+showing the effect first. Every message carries **marks**: the causes it must wait for. A view key
+**parks** an event until it has applied the event's causes. A projection's D1 batch waits the same
+way.
+
+## The guarantee
+
+An effect never reaches a view key or projection before its cause, along a chain of messages. A
+chain runs from an event to the policy or saga that hears it, to the commands they send, to the
+events those commands record, and so on. A client's command joins a chain when it is sent after a
+consistency token.
+
+Two things weaken the guarantee, and the platform logs both: a mark dropped over the cap of 512,
+and a cause that has not come after 15 minutes.
+
+Marks follow messages, not an aggregate's history. Two separate commits of one aggregate are not a
+chain. If `a-1` commits `Opened`, then `Deposited` in another command, an effect of `Deposited`
+waits at a key for `Deposited`, if `Deposited` reached that key. It does not wait for `Opened`.
+
+Parking does not cover:
+
+- events from unrelated sources, which have no order between them;
+- views and projections declared `unordered()`, and views declared `keyed_by_source()`: deliveries
+  to them carry no marks, whatever the command was sent after;
+- projections, for a command a client sends after a token: the host drops a caller's marks that
+  name a projection;
+- queues.
+
+## Marks
+
+A mark names a cause: `target` must have applied `source` through `seq` first. `target` is a view
+key, `view:{Name}/{key}`, or a projection, `projection:{Name}`. A mark also carries `hlc`, the
+stamp of the event it names. See [`Mark`](/api/crucible_core/struct.Mark.html).
+
+### Made at commit
+
+A commit routes each of its events to view keys, policy keys, saga keys and projections. Each route
+to an ordered view key or projection is a mark: the target, the commit's stream, the event's `seq`
+and its stamp. A view is ordered unless it is declared `unordered()` or `keyed_by_source()`. A
+projection is ordered unless it is declared `unordered()`.
+
+### Carried along the chain
+
+Messages inherit marks and pass them on:
+
+- An event delivered to a policy key or saga key carries the marks its command inherited, and the
+  commit's marks so far.
+- A policy's command inherits the marks of the event it reacted to.
+- A saga's command carries the marks of every event delivered to the saga and of every command of
+  its that was accepted. An accepted command's answer brings back its receipt's token: a mark for
+  each view key and projection the command's events reached.
+- An aggregate's own timer carries the marks of the command that scheduled it, and its commit's.
+- An event delivered to a view key, or statements delivered to a projection, carry only the
+  inherited marks addressed to that target, less those of the event's own stream. Per-source order
+  already covers those. Deliveries to an unordered target carry none.
+
+### Merged and capped
+
+Merging keeps one mark per target and source, with the highest `seq`: a source is applied in
+order, so its latest mark covers the rest. At most 512 marks stay (`MAX_MARKS`), the newest by
+stamp.
+
+A commit or saga step that drops marks over the cap logs a warning:
+`dropped N marks over the cap of 512: causal order for their targets is no longer guaranteed`. In
+memory, the journal records `MarksDropped`. Each dropped mark weakens causal order for its target.
+
+### In the bank
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payments"
+```
+
+`Payments` reads both accounts of a payment, at the payment's key. The payer's `Debited` comes from
+one stream, and the payee's `Credited` from another.
+
+The [payment saga](/concepts/sagas/) hears that the debit was accepted. The answer brings back
+three marks, all through the payer's `Debited`: the payment's `Payments` key, the payer's
+`AccountSummary` key, and the `Accounts` projection. The `Credit` the saga sends next carries all
+three: 594 bytes. The payee's `Credited` reaches the `Payments` key with the 1 mark addressed to
+it, 474 bytes. That key parks `Credited` until it has applied `Debited`, and the `Accounts`
+batch for `Credited` waits until the database has applied `Debited`.
+
+## Parking at a view key
+
+A view key checks each delivery's marks against its checkpoints, one per source:
+
+- **Every cause applied.** The key applies the event.
+- **A cause not applied yet.** The key parks the event in `crucible_parked`, and answers
+  `Parked`. The delivery has succeeded, so the source's lane moves on.
+- **An earlier event of the same source parked.** The key parks this one behind it, so each source
+  is still applied in order.
+
+A parked event is not applied. Reads do not show it, and a read after a token that names it waits.
+
+Whatever covers a parked event releases it, in the same transaction. Each time the key applies an
+event, it releases the parked heads, the lowest `seq` of each source, whose causes are now applied,
+oldest stamp first, until none is. One transaction releases at most 200 (`merge_rows`); the
+`release` job carries on.
+
+## Waiting in a projection
+
+A projection is applied in D1 batches, and a batch cannot park. Instead, each item whose marks name
+the projection starts with two guards per mark, run before its fence:
+
+```sql
+-- The cause was dead-lettered: fail for good.
+INSERT INTO crucible_guard (waiting, dead) SELECT 0, NULL
+WHERE EXISTS (SELECT 1 FROM crucible_skipped WHERE projection = ?1 AND stream = ?2 AND seq = ?3)
+
+-- The cause is not applied yet: wait.
+INSERT INTO crucible_guard (waiting, dead) SELECT NULL, 0
+WHERE COALESCE((SELECT seq FROM crucible_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3
+```
+
+A guard that inserts a row puts NULL in a `NOT NULL` column, so the batch fails and rolls back. The
+drain tells the two apart by the error: `NOT NULL constraint failed: crucible_guard.waiting` or
+`crucible_guard.dead`.
+
+- **Waiting.** The item is retried after 1 s without counting an attempt. The lane waits behind
+  it, so the source's later items for that database wait too.
+- **Dead.** The item fails for good, and is dead-lettered at once.
+
+## A cause that is dead-lettered
+
+A cause can be dead-lettered on its way, and what waits on it would then wait forever. So when an
+outbox row holding an event for a view key, or a projection's statements, is dead-lettered, its
+source puts `Skipped` in its place in the lane. `Skipped` names the source, the `seq` and the
+error, and it is delivered in order, as the event would have been.
+
+At a view key, `Skipped` records the cause in `crucible_skipped`. The key then dead-letters every
+parked event whose marks name that cause. Each event it dead-letters is recorded as skipped too, so
+what waits on it is dead-lettered in turn. The key repeats this until a pass finds nothing more.
+
+At a projection, `Skipped` records the cause in the database's own `crucible_skipped` table. The
+waiting item's dead guard then fails it for good, and its source dead-letters it, and sends a
+`Skipped` for it in turn.
+
+Skips are exact. A skipped `seq` 3 marks only `seq` 3: a mark for `seq` 2 or 4 of the same source
+does not die with it, and the skip stays after the source's later events are applied. An event that
+is applied after all, as a later backfill round can, deletes its skipped row.
+
+Dead-lettering at a key is idempotent. A waiting event that is delivered again is dead-lettered
+once.
+
+## A cause that never comes
+
+A client's token is not authenticated, so a mark in it can name an event that does not exist. A
+parked event that has waited `Limits::park_timeout` (15 min) is applied anyway, out of order. The
+platform warns: `applied N parked events out of order: their causes never came`. In memory, the
+journal records `ParkedTooLong`. The `release` job wakes the key at the oldest parked event's time
+plus the timeout.
+
+15 minutes is longer than the retry window (511 s with the defaults), so a genuine cause is
+delivered or skipped first.
+
+A projection has no such timeout: an item waits for its cause as long as it takes. So the host
+drops the marks a caller sends that name a projection. A token lists projections, and a saga
+passes them on, but a client cannot make a database wait.
+
+## What a client sends
+
+A command may carry at most 512 marks. One with more is refused with `TooManyMarks` (400), before
+anything is written.
+
+A client passes marks with a consistency token. Over HTTP, the `crucible-after` header carries the
+token. From Rust, `domain.send::<A, C>(id, &command, command_id).after(&token).await` does the same.
+Each of the token's marks becomes a cause, carrying the token's stamp
+([Consistency tokens](/how-it-works/consistency-tokens/#a-command-sent-after-a-token)).
+
+## How it is tested
+
+The parking suite in `crates/crucible-memory/tests/parking.rs` runs chains through a policy, through
+a saga, into a projection, and racing a backfill merge, under every schedule the
+[explorer](/guides/exploring-schedules/) reaches within its bounds. A happens-before oracle,
+recorded from the transactions themselves, checks that no target applies an effect before its
+cause.

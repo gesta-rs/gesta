@@ -144,6 +144,18 @@ Settling jumps the clock forward to retries that are backing off. It does not ju
 such as pruning receipts after their retention. Advance the clock and settle to run it. Here the
 receipt of `dep-1` is gone after 31 days, so the same command is decided again.
 
+Settling never jumps to a [timer](/concepts/timers/) either. `wait(ms)` after a `then` checks the
+step so far, moves the clock on and settles: the timers due by then fire, and what they cause is
+asserted next, as what a `when` caused is. This payment retries a payee that never opens, every
+6 s, until its 20 s deadline refunds the payer:
+
+```rust snippet="examples/bank/bank-domain/tests/payments.rs#payee-never-opened"
+```
+
+Each `wait` step asserts the refused credit its retry caused. The last one asserts the refund. A
+`wait` that causes nothing asserts nothing: the story's last `wait` checks that the cancelled
+retry never fires.
+
 ## Faults
 
 `with_faults` makes deliveries fail, or lose their acknowledgement, at random, from a seed. A story

@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `crucible_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -19,7 +19,20 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
     // Catch-up cursors. The upgrade also marks every route of the running build live
     // (`Object::prepare`): history before it reached the consumers that existed then.
     (4, &[]),
+    // Lanes: every row staged before them is a delivery, in the lane to its target.
+    (
+        5,
+        &[
+            "ALTER TABLE crucible_outbox ADD COLUMN lane TEXT NOT NULL DEFAULT ''",
+            "UPDATE crucible_outbox SET lane = target",
+            "DROP INDEX IF EXISTS crucible_outbox_target",
+        ],
+    ),
 ];
+
+/// Run after [`STATEMENTS`] and any upgrade, on every object: what needs the newest columns.
+pub(crate) const INDEXES: &[&str] =
+    &["CREATE INDEX IF NOT EXISTS crucible_outbox_lane ON crucible_outbox (lane, id)"];
 
 /// Run one at a time (Durable Objects bind parameters only to the last statement of a batch).
 pub(crate) const STATEMENTS: &[&str] = &[
@@ -60,16 +73,20 @@ pub(crate) const STATEMENTS: &[&str] = &[
         hlc INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE INDEX IF NOT EXISTS crucible_receipts_at ON crucible_receipts (at)",
-    // Everyone: messages staged in the same transaction as the change that caused them.
+    // Everyone: messages staged in the same transaction as the change that caused them, each in
+    // a lane delivered in order (by `id`) and due when its head is (`next_at`). A delivery's lane
+    // is its target. Lanes starting with `~` are local: the object runs them itself, one step
+    // each. `~timer:{key}` holds one timer, its message for `target` (often the object itself);
+    // `~local`, a saga's outcomes. Indexed by `(lane, id)` ([`INDEXES`]).
     "CREATE TABLE IF NOT EXISTS crucible_outbox (
         id INTEGER PRIMARY KEY,
         target TEXT NOT NULL,
         body TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         next_at INTEGER NOT NULL,
-        last_error TEXT
+        last_error TEXT,
+        lane TEXT NOT NULL DEFAULT ''
     )",
-    "CREATE INDEX IF NOT EXISTS crucible_outbox_target ON crucible_outbox (target, id)",
     // Consumers: highest sequence applied per source stream (redelivery dedupe).
     "CREATE TABLE IF NOT EXISTS crucible_checkpoints (
         source TEXT PRIMARY KEY,
@@ -192,6 +209,33 @@ pub(crate) const STATEMENTS: &[&str] = &[
         PRIMARY KEY (source, seq)
     )",
     "CREATE INDEX IF NOT EXISTS crucible_merge_order ON crucible_merge (hlc, source, seq)",
+    // View keys: the marks of buffered live deliveries, applied with them.
+    "CREATE TABLE IF NOT EXISTS crucible_merge_marks (
+        source TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        marks TEXT NOT NULL,
+        PRIMARY KEY (source, seq)
+    )",
+    // View keys: events parked until their causes are applied (`object::park`), released by
+    // stamp.
+    "CREATE TABLE IF NOT EXISTS crucible_parked (
+        source TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        hlc INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        marks TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (source, seq)
+    )",
+    "CREATE INDEX IF NOT EXISTS crucible_parked_order ON crucible_parked (hlc, source, seq)",
+    // View keys: events that will never be applied here, and why: dead-lettered on their way
+    // (the source said so), or here, waiting on such an event. Applying one deletes its row.
+    "CREATE TABLE IF NOT EXISTS crucible_skipped (
+        source TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        error TEXT NOT NULL,
+        PRIMARY KEY (source, seq)
+    )",
     // Directory nodes: per merge target, `asked` (this leaf sent the run `Begin`) or `passed`
     // (the run's barrier has passed).
     "CREATE TABLE IF NOT EXISTS crucible_barrier (

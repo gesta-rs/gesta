@@ -81,6 +81,10 @@ and segments stay far below that size.
 | call timeout | 10,000 ms | var `CRUCIBLE_CALL_TIMEOUT_MS` | each call from the front to an object, or from one object to another |
 | receipt retention | 2,592,000,000 ms (30 days) | var `CRUCIBLE_RECEIPT_RETENTION_MS` | how long a resent command returns its first receipt |
 | receipts pruned per drain | 5,000 | fixed | the work one alarm spends on expired receipts |
+| marks per message | 512 | fixed ([`MAX_MARKS`](/api/crucible_core/constant.MAX_MARKS.html)) | a commit or saga step keeps the newest 512 and logs how many it dropped; each dropped mark weakens [causal order](/how-it-works/causal-parking/) for its target |
+| how long a parked event waits for its cause | 900,000 ms (15 min) | `Limits::park_timeout` | then it is applied without its cause, and logged |
+| wait for a projection's cause | 1,000 ms | fixed | a D1 item whose cause is not applied yet is sent again after it, without counting an attempt |
+| how long a finished saga stays readable | 7 days, at least the retry window and an hour | `Saga::retention` | then its object is emptied, and reads as never written |
 
 The delay before attempt `n + 1` is `base × 2^(n−1)`, capped at the longest delay. With the
 defaults, the nine retries wait 1, 2, 4, 8, 16, 32, 64, 128 and 256 s: a retry window of 511 s.
@@ -117,6 +121,7 @@ reach it while it merges. The buffer counts toward its storage budget.
 | reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/crucible_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
 | consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/crucible_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
 | marks in one token | 512 | fixed ([`MAX_MARKS`](/api/crucible_host/constant.MAX_MARKS.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
+| timer key | 1 to 128 bytes | fixed ([`MAX_TIMER_KEY_LEN`](/api/crucible_core/constant.MAX_TIMER_KEY_LEN.html)) | the decision or saga step fails with `500` and writes nothing |
 | read wait after a token | 5,000 ms | var `CRUCIBLE_READ_WAIT_MS` | `202` with the state so far |
 | longest read wait | 30,000 ms | fixed | a larger `CRUCIBLE_READ_WAIT_MS` is cut to it |
 | clock drift | 60,000 ms | `Limits::max_drift` | a command whose `crucible-after` stamp is further ahead of the object's clock answers `400` |

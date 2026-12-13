@@ -55,8 +55,9 @@ mod sql;
 mod tx;
 mod waiters;
 
-pub use client::{Client, ClientError, Sent, Versioned};
+pub use client::{Client, ClientError};
 pub use config::{Config, Faults};
+pub use crucible_host::{Domain, DomainExt, SagaState, Sent, Versioned};
 pub use d1::{Bindings, error_text, query};
 pub use host::Host;
 pub use models::{ModelFn, load_model};

@@ -1,0 +1,145 @@
+---
+title: Sagas
+description: A saga is a process at a key that an event starts. It keeps state, sends commands and hears each one's reply or rejection once, sets timers, and finishes.
+sidebar:
+  order: 13
+---
+
+A saga runs a process that takes several commands. An event starts it at a key. It keeps typed
+state, sends commands, hears each command's reply or rejection exactly once, sets timers, and
+finishes.
+
+A saga is a policy with memory. A [policy](/concepts/policies/) reacts to one event and forgets it,
+and never hears what became of the commands it sent. A saga remembers where it stands, and the
+outcome of each of its commands comes back to it as a step of its own.
+
+## The bank's payment
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment-state"
+```
+
+A payment moves money between two accounts: debit the payer, then credit the payee. A payee whose
+account is not open yet refuses the credit, so the payment tries again every 6 s. If the payee has
+not taken the money within 20 s, the payer is refunded.
+
+`PaymentState` is what the saga keeps between steps. It is stored as JSON in the saga's object and
+read back on every step. `credit` and `refund` are helpers that the steps share.
+
+## Define a saga
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment"
+```
+
+`#[saga(state = PaymentState)]` on an inherent `impl` block implements `Saga`, a `SagaOf<A>` for each
+aggregate the saga reads, and a `SagaSends<C>` for each command it sends. `name = "..."` overrides
+the saga's name, which defaults to the type's.
+
+Each function in the block has a role, given by its attribute:
+
+- `#[keys(A)]` routes an event of aggregate `A` to a saga key, as a policy's `keys` does.
+  `Keys::none()` ignores the event. The payment keys `PaymentRequested` by its payment id.
+- `#[start(A)]` sees an event for a key with no saga yet. It returns `Some(state)` to start one,
+  or `None` to ignore the event. A saga needs at least one.
+- `#[on(A)]` sees an event for a running saga: `fn(state: &mut S, event, steps)`. The payment has
+  none.
+- `#[reply(A)]` and `#[rejected(A)]` hear the outcome of command `C`, sent to aggregate `A`. `C` is
+  the type of the second parameter. A missing one of the two does nothing.
+- `#[timeout]` hears a timer fire, with the timer's key.
+
+A `fn retention() -> Millis` in the block sets how long a finished saga stays readable.
+
+Every handler is pure and synchronous, as `decide` is, and must not panic.
+
+## Register it
+
+The macro also generates `wire`. Register the saga with it:
+`.saga::<Payment>(Payment::wire)`. `wire` declares each aggregate the saga reads (one per
+`#[keys]`) and each command it sends (one per `#[reply]` or `#[rejected]` command).
+
+The builder refuses a saga that reads no aggregate, and one that sends a command its target does
+not handle. A step that sends a command `wire` did not declare fails with 500, and is
+dead-lettered.
+
+## Steps
+
+`Steps` records what a step wants done. It is written in the same transaction as the saga's new
+state:
+
+- `steps.send::<A, C>(id, command)` sends command `C` to aggregate `A`'s instance `id`.
+- `steps.schedule(key, when)` sets timer `key` to fire at `when`
+  ([Timers](/concepts/timers/)). Scheduling a key that has a pending timer replaces it.
+- `steps.cancel(key)` cancels timer `key`. Cancelling a key with no pending timer does nothing.
+- `steps.finish()` finishes the saga.
+
+A sent command's id is numbered from the saga's name, its key and how many commands it has sent,
+in the reserved `~` namespace. A step that runs again sends the same command with the same id, and
+the aggregate returns its first receipt. The command carries the saga's correlation id.
+
+## Each outcome is heard once
+
+```rust snippet="examples/bank/bank-domain/tests/payments.rs#payment-story"
+```
+
+`Pay` records `PaymentRequested`, which starts the saga. The saga sends `Debit` to the payer and
+schedules its deadline. The debit is accepted, so `debited` sends `Credit` to the payee. The credit
+is accepted, so `credited` cancels the deadline and finishes. `saga` and `timeline` are helpers in
+the same file: `saga` reads the saga's object and decodes its state; `timeline` reads the
+`Payments` view.
+
+Each command the saga sends is answered once, by exactly one of its two handlers, in the order the
+saga hears them. The aggregate answers each delivery with its reply or rejection. When the saga's
+drain deletes the delivered row, the same transaction stages the answer in the saga's local lane,
+`~local`. The alarm then runs it as a step of its own. A delivery sent twice, after a lost
+acknowledgement, returns the same receipt, and the row is deleted once, so the saga hears it once.
+[The outbox and delivery](/how-it-works/outbox-and-delivery/#sagas-outcomes) has the details.
+
+A command that is dead-lettered is answered by neither handler. Cover that case with a timer: the
+payment's deadline refunds the payer whatever happened to the credit.
+
+## Causes travel with a saga's commands
+
+Every command a saga sends carries marks: the causes its events must wait for
+([Causal parking](/how-it-works/causal-parking/)). They come from every event delivered to the saga,
+and from the view keys each of its accepted commands reached. A view key or projection that the
+command's events reach applies them after those causes. An accepted command brings back no marks
+for projections.
+
+The payment's `Credit` carries the marks of the payer's `Debited`. So the `Payments` view applies
+the payee's `Credited` after the payer's `Debited`, though the two come from different accounts:
+the payment's timeline always reads `PaymentRequested`, `Debited`, `Credited`.
+
+## Read a saga
+
+A saga's object answers a read with its state and whether it has finished:
+
+- in memory, `memory.read(&Address::new(ObjectKind::Saga, "Payment", key))` returns a `Snapshot`;
+  its `finished` is true once the saga has finished;
+- from Rust, `domain.saga::<Payment>(key)` ([`DomainExt`](/api/crucible_host/trait.DomainExt.html))
+  returns a `SagaState`, whose `state` is `None` until an event starts the saga, and again once it
+  is pruned;
+- over HTTP, `GET /_crucible/read/saga/Payment/{key}`, one of the admin routes that
+  `Router::admin` enables ([HTTP API](/reference/http-api/)).
+
+## Finish, retention and prune
+
+`steps.finish()` finishes a saga. Its pending timers are cancelled, later events and outcomes are
+ignored, and its state stays readable.
+
+Retention is 7 days by default. The host keeps a finished saga for at least one retry window and an
+hour (4,111 s with the defaults), so no redelivery can arrive after it. Once retention has passed,
+the object drops its tables in one transaction, and reads as never written. While its outbox still
+holds messages, it waits another retry window.
+
+## Sagas act on new events only
+
+Like a policy, a saga hears events as they are committed. Events recorded as history (a story's
+`given`) never reach it, and a saga registered after history exists is never
+[backfilled](/concepts/backfill/).
+
+## What sagas do not do
+
+- **Revisions.** A saga keeps no event log, so it has no `REV` and never refolds. Its state must
+  stay decodable as its type changes: give new fields serde defaults.
+- **Dead letters.** A saga hears nothing of a command that was dead-lettered. A timer covers it.
+- **Private commands.** A saga's commands are ordinary commands. Any client may send the bank's
+  `Credit` too.

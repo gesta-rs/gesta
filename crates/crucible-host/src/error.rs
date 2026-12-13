@@ -40,6 +40,9 @@ pub enum HostError {
         "the command's causal stamp is {ahead} ms ahead of this object's clock (at most {limit} ms)"
     )]
     ClockDrift { ahead: u64, limit: u64 },
+    /// A client's command carries more marks than a token can ([`crucible_core::MAX_MARKS`]).
+    #[error("the command carries {marks} marks (at most {limit})")]
+    TooManyMarks { marks: usize, limit: usize },
     #[error(
         "storage is full: {size} bytes used of a {budget}-byte budget (old history must be archived first)"
     )]
@@ -67,6 +70,10 @@ pub enum HostError {
     Corrupt(String),
     #[error("panicked: {0}")]
     Panicked(String),
+    /// A typed call's command did not encode, or its answer did not decode as the caller's
+    /// types ([`crate::DomainExt`]).
+    #[error(transparent)]
+    Codec(#[from] crate::CodecError),
 }
 
 impl HostError {
@@ -77,6 +84,7 @@ impl HostError {
             HostError::InvalidCommandId(_)
             | HostError::ObjectNameTooLong(_)
             | HostError::ClockDrift { .. }
+            | HostError::TooManyMarks { .. }
             | HostError::WrongMessage { .. }
             | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
             HostError::UnknownObject(_) => 404,
@@ -93,6 +101,7 @@ impl HostError {
             | HostError::Identity { .. }
             | HostError::SchemaTooNew { .. }
             | HostError::Corrupt(_)
+            | HostError::Codec(_)
             | HostError::Panicked(_) => 500,
         }
     }
@@ -117,5 +126,19 @@ impl HostError {
 
     pub(crate) fn corrupt(what: impl std::fmt::Display) -> Self {
         HostError::Corrupt(what.to_string())
+    }
+}
+
+impl crate::DomainError for HostError {
+    fn status(&self) -> u16 {
+        HostError::status(self)
+    }
+
+    fn retryable(&self) -> bool {
+        HostError::retryable(self)
+    }
+
+    fn defer(&self) -> Option<Millis> {
+        HostError::defer(self)
     }
 }

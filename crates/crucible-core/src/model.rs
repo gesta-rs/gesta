@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     marker::PhantomData,
@@ -12,11 +13,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DefinitionError,
-    Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError,
+    Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError, Mark,
     Message, ObjectKind, Outgoing, Path, Plan, Policy, PolicyOf, Projection, ProjectionOf,
-    RecordInput, Route, SendMeta, Sql, StoredEvent, StreamId, Target, View, ViewOf, WIRE_REV,
+    Reaction, RecordInput, Route, Saga, SagaBuilder, SendMeta, Sql, StoredEvent, StreamId, Target,
+    Timer, TimerOp, View, ViewOf, WIRE_REV,
     bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
+    domain::{PendingTimer, SelfTimers},
     json::reserved_id,
+    saga::SagaKit,
 };
 
 const DEFAULT_BINDING: &str = "DOMAIN";
@@ -48,7 +52,7 @@ fn decode_stored<A: Aggregate>(kind: &str, rev: u32, payload: &Json) -> Result<A
     Ok(event)
 }
 
-fn envelope<A: Aggregate>(
+pub(crate) fn envelope<A: Aggregate>(
     source: &StreamId,
     event: &StoredEvent,
 ) -> Result<Envelope<A::Event>, KitError> {
@@ -100,7 +104,8 @@ fn check_model_name(name: &str) -> Result<(), &'static str> {
 // Subscriptions: computed by consumers, evaluated by aggregates at commit time.
 // ---------------------------------------------------------------------------------------------
 
-type KeysFn = Box<dyn Fn(&StreamId, &StoredEvent) -> Result<Keys, KitError> + Send + Sync>;
+pub(crate) type KeysFn =
+    Box<dyn Fn(&StreamId, &StoredEvent) -> Result<Keys, KitError> + Send + Sync>;
 
 struct Subscription {
     kind: ObjectKind,
@@ -108,9 +113,17 @@ struct Subscription {
     keys: KeysFn,
     /// A view declared [`ViewBuilder::keyed_by_source`]: every key is the event's stream id.
     keyed_by_source: bool,
+    /// A view declared [`ViewBuilder::unordered`]: commits make no marks for it.
+    unordered: bool,
 }
 
 impl Subscription {
+    /// Whether deliveries to this subscriber's keys make marks: a view's, unless it opted out
+    /// or is keyed by source (no other stream shares its keys, so per-source order suffices).
+    fn ordered(&self) -> bool {
+        self.kind == ObjectKind::View && !self.unordered && !self.keyed_by_source
+    }
+
     /// What `event` of `stream` delivers to this subscriber: one message per key.
     fn deliver(
         &self,
@@ -128,7 +141,11 @@ impl Subscription {
             }
             outbox.push(Outgoing {
                 target: Address::new(self.kind, self.name, key).into(),
-                message: Message::Event { source: stream.clone(), event: event.clone() },
+                message: Message::Event {
+                    source: stream.clone(),
+                    event: event.clone(),
+                    marks: Vec::new(),
+                },
             });
         }
         Ok(())
@@ -142,6 +159,8 @@ struct ProjectionSub {
     name: &'static str,
     database: &'static str,
     project: ProjectFn,
+    /// Declared [`ProjectionBuilder::unordered`]: commits make no marks for it.
+    unordered: bool,
 }
 
 impl ProjectionSub {
@@ -164,10 +183,47 @@ impl ProjectionSub {
                     source: stream.clone(),
                     seq: event.seq,
                     statements: sql.statements,
+                    marks: Vec::new(),
                 },
             });
         }
         Ok(())
+    }
+}
+
+/// The marks a delivery of this commit carries: at a view key or projection, the inherited
+/// marks addressed to it (less its own stream's, which per-source order covers); at a policy or
+/// saga, the inherited marks and the commit's routes so far, which its effects follow. Returns
+/// how many were dropped to stay under [`crate::MAX_MARKS`].
+fn attach_marks(
+    out: &mut Outgoing,
+    stream: &StreamId,
+    inherited: &[Mark],
+    routes: &[Mark],
+) -> usize {
+    let addressed = |target: String| -> Vec<Mark> {
+        inherited
+            .iter()
+            .filter(|mark| mark.target == target && mark.source != *stream)
+            .cloned()
+            .collect()
+    };
+    match (&out.target, &mut out.message) {
+        (Target::Object(address), Message::Event { marks, .. }) => match address.kind {
+            ObjectKind::View => {
+                *marks = addressed(Mark::view_target(&address.name, &address.key));
+                0
+            }
+            _ => {
+                *marks = inherited.to_vec();
+                Mark::merge(marks, routes.iter().cloned())
+            }
+        },
+        (_, Message::Project { projection, marks, .. }) => {
+            *marks = addressed(Mark::projection_target(projection));
+            0
+        }
+        _ => 0,
     }
 }
 
@@ -246,7 +302,7 @@ impl<A: Aggregate> AggregateKitImpl<A> {
         now: crate::Millis,
         hlc: u64,
         to_policies: bool,
-    ) -> Result<Commit, KitError> {
+    ) -> Result<(Commit, Vec<Mark>), KitError> {
         let stream = StreamId::new(A::NAME, id);
         let mut stored = Vec::with_capacity(events.len());
         for (offset, event) in (0u64..).zip(events) {
@@ -264,25 +320,114 @@ impl<A: Aggregate> AggregateKitImpl<A> {
             });
         }
         // Fan-out happens here, at commit time, so deliveries are persisted with the events.
+        // Each ordered view key and projection an event reaches is a route: a mark later
+        // messages of this commit's causal chain carry. Deliveries to unordered ones carry no
+        // marks, so they apply as they arrive, whatever token the command was sent after.
         let mut outbox = Vec::new();
+        let mut routes = Vec::new();
+        let mut dropped_marks = 0;
         for event in &stored {
+            let start = outbox.len();
+            let mut unordered = Vec::new();
+            let route = |target: String| Mark {
+                target,
+                source: stream.clone(),
+                seq: event.seq,
+                hlc: event.meta.stamp(),
+            };
             for subscription in &self.subscriptions {
-                if subscription.kind == ObjectKind::Policy && !to_policies {
+                // Recorded history never re-triggers effects: no policy or saga hears it.
+                let effects = matches!(subscription.kind, ObjectKind::Policy | ObjectKind::Saga);
+                if effects && !to_policies {
                     continue;
                 }
+                let before = outbox.len();
                 subscription.deliver(&stream, event, &mut outbox)?;
+                if subscription.ordered() {
+                    for out in outbox.get(before..).unwrap_or_default() {
+                        if let Some(address) = out.target.object() {
+                            routes.push(route(Mark::view_target(&address.name, &address.key)));
+                        }
+                    }
+                } else if subscription.kind == ObjectKind::View {
+                    unordered.extend(before..outbox.len());
+                }
             }
             for projection in &self.projections {
+                let before = outbox.len();
                 projection.deliver(&stream, event, &mut outbox)?;
+                if projection.unordered {
+                    unordered.extend(before..outbox.len());
+                } else if outbox.len() > before {
+                    routes.push(route(Mark::projection_target(projection.name)));
+                }
+            }
+            for (index, out) in outbox.iter_mut().enumerate().skip(start) {
+                if !unordered.contains(&index) {
+                    dropped_marks += attach_marks(out, &stream, &meta.marks, &routes);
+                }
             }
         }
-        Ok(Commit {
+        let commit = Commit {
             state: encode(format_args!("{} state", A::NAME), state)?,
             version: version + stored.len() as u64,
             events: stored,
             reply,
             outbox,
-        })
+            timers: Vec::new(),
+            dropped_marks,
+        };
+        Ok((commit, routes))
+    }
+
+    /// The timers `decide` scheduled for this instance, as staged by `commit`: each command id
+    /// derived from the command's and the timer's position, its stamp after the commit's.
+    fn self_timers(
+        &self,
+        id: &str,
+        scheduled: SelfTimers,
+        meta: &SendMeta,
+        commit: &Commit,
+        routes: &[Mark],
+        hlc: u64,
+    ) -> Result<(Vec<TimerOp>, usize), KitError> {
+        if let Some(error) = scheduled.error {
+            return Err(error);
+        }
+        let stamp = commit.events.last().map_or(hlc, |event| event.meta.stamp());
+        // A timer's command follows the commit: it waits for what the commit's events reached.
+        let mut marks = meta.marks.clone();
+        let dropped = Mark::merge(&mut marks, routes.iter().cloned());
+        let mut timers = Vec::with_capacity(scheduled.timers.len());
+        for (index, (when, command, payload)) in scheduled.timers.into_iter().enumerate() {
+            if !self.commands.contains_key(command) {
+                return Err(KitError::UnhandledSelfCommand {
+                    aggregate: A::NAME.to_string(),
+                    command: command.to_string(),
+                });
+            }
+            let command_id = reserved_id(&["self", &meta.command_id, &index.to_string()]);
+            timers.push(TimerOp::Schedule(Box::new(Timer {
+                key: command_id.clone(),
+                when,
+                outgoing: Outgoing {
+                    target: Address::aggregate(A::NAME, id).into(),
+                    message: Message::Command {
+                        command: command.to_string(),
+                        payload,
+                        meta: SendMeta {
+                            command_id,
+                            correlation_id: meta.correlation_id.clone(),
+                            context: meta.context.clone(),
+                            hlc: stamp,
+                            marks: marks.clone(),
+                        },
+                    },
+                },
+            })));
+        }
+        let dropped = if timers.is_empty() { 0 } else { dropped };
+        Ok((timers, dropped))
     }
 }
 
@@ -309,26 +454,43 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
             command: input.command.to_string(),
         })?;
         let state = self.state(input.state)?;
+        let scheduled = RefCell::new(SelfTimers::default());
         let cx = Cx {
             id: input.id,
             version: input.version,
             now: input.now,
             command_id: &input.meta.command_id,
             context: &input.meta.context,
+            timers: Some(&scheduled),
         };
-        match command(&state, input.payload, &cx)? {
+        let outcome = command(&state, input.payload, &cx)?;
+        match outcome {
+            // A rejected decision schedules nothing: its timers are dropped with it.
             Outcome::Rejected(rejection) => Ok(Handled::Rejected { rejection }),
-            Outcome::Accepted { state, events, reply } => Ok(Handled::Accepted(self.commit(
-                input.id,
-                input.version,
-                &state,
-                &events,
-                reply,
-                input.meta,
-                input.now,
-                input.hlc,
-                true,
-            )?)),
+            Outcome::Accepted { state, events, reply } => {
+                let (mut commit, routes) = self.commit(
+                    input.id,
+                    input.version,
+                    &state,
+                    &events,
+                    reply,
+                    input.meta,
+                    input.now,
+                    input.hlc,
+                    true,
+                )?;
+                let (timers, dropped) = self.self_timers(
+                    input.id,
+                    scheduled.into_inner(),
+                    input.meta,
+                    &commit,
+                    &routes,
+                    input.hlc,
+                )?;
+                commit.timers = timers;
+                commit.dropped_marks += dropped;
+                Ok(Handled::Accepted(commit))
+            }
         }
     }
 
@@ -344,7 +506,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
             events.push(event);
         }
         // History (seeded or imported) reaches views but never re-triggers policies.
-        let mut commit = self.commit(
+        let (mut commit, _) = self.commit(
             input.id,
             input.version,
             &state,
@@ -400,12 +562,13 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
     fn routes(&self) -> Vec<Route> {
         let views = self.subscriptions.iter().filter(|s| s.kind == ObjectKind::View).map(|s| {
             let path = if s.keyed_by_source { Path::Stream } else { Path::Merge };
-            Route { target: Route::view(s.name), path, database: None }
+            Route { target: Route::view(s.name), path, database: None, ordered: s.ordered() }
         });
         let projections = self.projections.iter().map(|p| Route {
             target: Route::projection(p.name),
             path: Path::Stream,
             database: Some(p.database),
+            ordered: !p.unordered,
         });
         views.chain(projections).collect()
     }
@@ -443,10 +606,19 @@ type ViewApplyFn =
 pub struct ViewBuilder<V: View> {
     sources: Vec<(&'static str, KeysFn, ViewApplyFn)>,
     keyed_by_source: bool,
+    unordered: bool,
     _marker: PhantomData<fn() -> V>,
 }
 
 impl<V: View> ViewBuilder<V> {
+    /// Apply each delivery as it arrives: deliveries to the view's keys carry no marks, even
+    /// from a command sent after a token that names them, so its keys never park an event to
+    /// wait for its causes. Each source is still applied in order.
+    pub fn unordered(mut self) -> Self {
+        self.unordered = true;
+        self
+    }
+
     /// Declare that each key is fed by one source: the event's own stream, whose id is the key
     /// (as [`ViewOf::keys`] defaults to). Backfill then sends each source's history down its own
     /// lane, in order, instead of merging sources at the key. The builder refuses it on a view
@@ -509,14 +681,15 @@ impl<V: View> ConsumerKit for ViewKit<V> {
         state: &mut Json,
         source: &StreamId,
         event: &StoredEvent,
-    ) -> Result<Vec<Outgoing>, KitError> {
+        _marks: &[Mark],
+    ) -> Result<Reaction, KitError> {
         let apply =
             self.sources.get(source.aggregate.as_str()).ok_or_else(|| KitError::UnknownSource {
                 consumer: V::NAME.into(),
                 aggregate: source.aggregate.clone(),
             })?;
         apply(state, source, event)?;
-        Ok(Vec::new())
+        Ok(Reaction::default())
     }
 }
 
@@ -604,7 +777,8 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
         _state: &mut Json,
         source: &StreamId,
         event: &StoredEvent,
-    ) -> Result<Vec<Outgoing>, KitError> {
+        marks: &[Mark],
+    ) -> Result<Reaction, KitError> {
         let react =
             self.sources.get(source.aggregate.as_str()).ok_or_else(|| KitError::UnknownSource {
                 consumer: P::NAME.into(),
@@ -619,30 +793,24 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
         let seq = event.seq.to_string();
         let mut outgoing = Vec::with_capacity(effects.sends.len());
         for (index, send) in effects.sends.into_iter().enumerate() {
-            if !self.sends.contains(&(send.aggregate, send.command)) {
-                return Err(KitError::UndeclaredSend {
-                    policy: P::NAME.into(),
-                    aggregate: send.aggregate.into(),
-                    command: send.command.into(),
-                });
-            }
             // Same event redelivered => same command id => the target aggregate dedupes it.
             let command_id =
                 reserved_id(&["policy", P::NAME, key, &source_name, &seq, &index.to_string()]);
-            outgoing.push(Outgoing {
-                target: Address::aggregate(send.aggregate, send.id).into(),
-                message: Message::Command {
-                    command: send.command.to_string(),
-                    payload: send.payload,
-                    meta: SendMeta {
-                        command_id,
-                        correlation_id: event.meta.correlation_id.clone(),
-                        context: Context::new(),
-                        // What the command records is stamped after the event that caused it.
-                        hlc: event.meta.stamp(),
-                    },
-                },
-            });
+            outgoing.push(self.command(send, command_id, event, marks)?);
+        }
+        let mut timers = Vec::with_capacity(effects.timers.len());
+        for timer in effects.timers {
+            match timer {
+                PendingTimer::Schedule { key: timer, when, send } => {
+                    // As for a send, with the timer's key in place of its position: the key
+                    // is unique among this policy key's timers.
+                    let command_id =
+                        reserved_id(&["policy", P::NAME, key, &source_name, &seq, "timer", &timer]);
+                    let outgoing = self.command(send, command_id, event, marks)?;
+                    timers.push(TimerOp::Schedule(Box::new(Timer { key: timer, when, outgoing })));
+                }
+                PendingTimer::Cancel(timer) => timers.push(TimerOp::Cancel(timer)),
+            }
         }
         for (index, (queue, body)) in effects.enqueues.into_iter().enumerate() {
             if !self.queues.contains(queue) {
@@ -662,7 +830,42 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
                 },
             });
         }
-        Ok(outgoing)
+        Ok(Reaction { outbox: outgoing, timers, dropped_marks: 0 })
+    }
+}
+
+impl<P: Policy> PolicyKit<P> {
+    /// A command the policy sends (now, or when a timer fires) in reaction to `event`. It
+    /// inherits the delivery's `marks`: it follows the event and everything the event followed.
+    fn command(
+        &self,
+        send: crate::domain::PendingSend,
+        command_id: String,
+        event: &StoredEvent,
+        marks: &[Mark],
+    ) -> Result<Outgoing, KitError> {
+        if !self.sends.contains(&(send.aggregate, send.command)) {
+            return Err(KitError::UndeclaredSend {
+                policy: P::NAME.into(),
+                aggregate: send.aggregate.into(),
+                command: send.command.into(),
+            });
+        }
+        Ok(Outgoing {
+            target: Address::aggregate(send.aggregate, send.id).into(),
+            message: Message::Command {
+                command: send.command.to_string(),
+                payload: send.payload,
+                meta: SendMeta {
+                    command_id,
+                    correlation_id: event.meta.correlation_id.clone(),
+                    context: Context::new(),
+                    // What the command records is stamped after the event that caused it.
+                    hlc: event.meta.stamp(),
+                    marks: marks.to_vec(),
+                },
+            },
+        })
     }
 }
 
@@ -673,10 +876,19 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
 /// Registers the aggregates a projection reads. See [`ModelBuilder::projection`].
 pub struct ProjectionBuilder<P: Projection> {
     sources: Vec<(&'static str, ProjectFn)>,
+    unordered: bool,
     _marker: PhantomData<fn() -> P>,
 }
 
 impl<P: Projection> ProjectionBuilder<P> {
+    /// Apply each event's statements as they arrive: batches for this projection carry no
+    /// marks, even from a command sent after a token that names it, so none waits for its
+    /// causes in other streams. Each source is still applied in order.
+    pub fn unordered(mut self) -> Self {
+        self.unordered = true;
+        self
+    }
+
     /// Project events of aggregate `A` with `<P as ProjectionOf<A>>::project`.
     pub fn of<A>(mut self) -> Self
     where
@@ -696,6 +908,7 @@ impl<P: Projection> ProjectionBuilder<P> {
 struct ProjectionReg {
     name: &'static str,
     database: &'static str,
+    unordered: bool,
     sources: Vec<(&'static str, ProjectFn)>,
 }
 
@@ -712,6 +925,7 @@ struct ConsumerReg {
     kind: ObjectKind,
     name: &'static str,
     keyed_by_source: bool,
+    unordered: bool,
     sources: Vec<(&'static str, KeysFn)>,
     sends: Vec<(&'static str, &'static str)>,
     kit: Arc<dyn ConsumerKit>,
@@ -812,6 +1026,7 @@ impl ModelBuilder {
         let builder = configure(ViewBuilder {
             sources: Vec::new(),
             keyed_by_source: false,
+            unordered: false,
             _marker: PhantomData,
         });
         if let Err(error) = round_trip(&V::initial("")) {
@@ -838,6 +1053,7 @@ impl ModelBuilder {
             kind: ObjectKind::View,
             name: V::NAME,
             keyed_by_source: builder.keyed_by_source,
+            unordered: builder.unordered,
             sources,
             sends: Vec::new(),
             kit: Arc::new(ViewKit::<V> { sources: applies, _marker: PhantomData }),
@@ -875,6 +1091,7 @@ impl ModelBuilder {
             kind: ObjectKind::Policy,
             name: P::NAME,
             keyed_by_source: false,
+            unordered: true,
             sources,
             sends: builder.sends.clone(),
             kit: Arc::new(PolicyKit::<P> {
@@ -887,12 +1104,59 @@ impl ModelBuilder {
         self
     }
 
+    /// Run saga `S` ([`crate::Saga`]): `configure` declares the aggregates it reads
+    /// ([`SagaBuilder::of`]) and the commands it sends ([`SagaBuilder::sends`]).
+    pub fn saga<S: Saga>(
+        mut self,
+        configure: impl FnOnce(SagaBuilder<S>) -> SagaBuilder<S>,
+    ) -> Self {
+        let builder = configure(SagaBuilder::new());
+        let mut events = BTreeMap::new();
+        let mut sources = Vec::new();
+        for (aggregate, keys, on) in builder.sources {
+            if events.insert(aggregate, on).is_some() {
+                self.errors.push(DefinitionError::DuplicateSource {
+                    kind: ObjectKind::Saga,
+                    name: S::NAME.into(),
+                    aggregate: aggregate.into(),
+                });
+            } else {
+                sources.push((aggregate, keys));
+            }
+        }
+        let mut sends = Vec::new();
+        let mut outcomes = BTreeMap::new();
+        for (aggregate, command, outcome) in builder.sends {
+            sends.push((aggregate, command));
+            outcomes.insert(command, outcome);
+        }
+        self.consumers.push(ConsumerReg {
+            kind: ObjectKind::Saga,
+            name: S::NAME,
+            keyed_by_source: false,
+            unordered: true,
+            sources,
+            sends: sends.clone(),
+            kit: Arc::new(SagaKit::<S> {
+                sources: events,
+                sends: sends.into_iter().collect(),
+                outcomes,
+                _marker: PhantomData,
+            }),
+        });
+        self
+    }
+
     /// Keep projection `P` in its database ([`Projection::DATABASE`], which the Worker must bind).
     pub fn projection<P: Projection>(
         mut self,
         configure: impl FnOnce(ProjectionBuilder<P>) -> ProjectionBuilder<P>,
     ) -> Self {
-        let builder = configure(ProjectionBuilder { sources: Vec::new(), _marker: PhantomData });
+        let builder = configure(ProjectionBuilder {
+            sources: Vec::new(),
+            unordered: false,
+            _marker: PhantomData,
+        });
         self.bindings.push((
             P::DATABASE.name(),
             BindingKind::D1,
@@ -902,6 +1166,7 @@ impl ModelBuilder {
             name: P::NAME,
             database: P::DATABASE.name(),
             sources: builder.sources,
+            unordered: builder.unordered,
         });
         self
     }
@@ -1054,6 +1319,7 @@ impl ModelBuilder {
         let mut subscriptions: BTreeMap<&'static str, Vec<Subscription>> = BTreeMap::new();
         let mut views = BTreeMap::new();
         let mut policies = BTreeMap::new();
+        let mut sagas = BTreeMap::new();
         for reg in self.consumers {
             for (aggregate, keys) in reg.sources {
                 let subscription = Subscription {
@@ -1061,12 +1327,14 @@ impl ModelBuilder {
                     name: reg.name,
                     keys,
                     keyed_by_source: reg.keyed_by_source,
+                    unordered: reg.unordered,
                 };
                 subscriptions.entry(aggregate).or_default().push(subscription);
             }
             match reg.kind {
                 ObjectKind::View => views.insert(reg.name, reg.kit),
                 ObjectKind::Policy => policies.insert(reg.name, reg.kit),
+                ObjectKind::Saga => sagas.insert(reg.name, reg.kit),
                 ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run => None,
             };
         }
@@ -1075,7 +1343,12 @@ impl ModelBuilder {
         for reg in self.projections {
             projections.push(reg.name);
             for (aggregate, project) in reg.sources {
-                let sub = ProjectionSub { name: reg.name, database: reg.database, project };
+                let sub = ProjectionSub {
+                    name: reg.name,
+                    database: reg.database,
+                    project,
+                    unordered: reg.unordered,
+                };
                 projecting.entry(aggregate).or_default().push(sub);
             }
         }
@@ -1098,6 +1371,7 @@ impl ModelBuilder {
             aggregates,
             views,
             policies,
+            sagas,
             projections,
             bindings,
             archive: self.archive.map(str::to_string),
@@ -1143,6 +1417,7 @@ pub struct Model {
     aggregates: BTreeMap<&'static str, Arc<dyn AggregateKit>>,
     views: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
+    sagas: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     projections: Vec<&'static str>,
     bindings: Vec<RequiredBinding>,
     archive: Option<String>,
@@ -1190,6 +1465,7 @@ impl Model {
         match kind {
             ObjectKind::View => self.views.get(name),
             ObjectKind::Policy => self.policies.get(name),
+            ObjectKind::Saga => self.sagas.get(name),
             ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run => None,
         }
         .map(|kit| kit.as_ref())
@@ -1225,6 +1501,14 @@ impl Model {
             plan.aggregates.push((*name).to_string());
         }
         plan
+    }
+
+    /// Whether route target `target` (`view:Name` or `projection:Name`) is applied in causal
+    /// order: its deliveries carry marks, and a view key parks what arrives before its causes.
+    pub fn ordered(&self, target: &str) -> bool {
+        self.aggregates
+            .values()
+            .any(|kit| kit.routes().into_iter().any(|r| r.target == target && r.ordered))
     }
 
     pub fn object_name(&self, address: &Address) -> String {
@@ -1709,14 +1993,16 @@ mod tests {
                 hlc: 77,
             },
         };
-        let first = policy.apply("c-1", &mut Json::Null, &source, &event).unwrap();
-        let again = policy.apply("c-1", &mut Json::Null, &source, &event).unwrap();
+        let first = policy.apply("c-1", &mut Json::Null, &source, &event, &[]).unwrap();
+        let again = policy.apply("c-1", &mut Json::Null, &source, &event, &[]).unwrap();
         assert_eq!(first, again);
-        let Message::Command { meta, .. } = &first[0].message else { panic!("expected command") };
+        let Message::Command { meta, .. } = &first.outbox[0].message else {
+            panic!("expected command")
+        };
         assert_eq!(meta.correlation_id, "corr");
         // What the command records is stamped after the event that caused it.
         assert_eq!(meta.hlc, 77);
-        assert_eq!(first[0].target, Address::aggregate("Counter", "echo").into());
+        assert_eq!(first.outbox[0].target, Address::aggregate("Counter", "echo").into());
         // Policy ids live in a namespace callers cannot use, so a caller cannot pre-empt one.
         assert!(meta.command_id.starts_with(crate::RESERVED_ID_PREFIX), "{}", meta.command_id);
         assert_eq!(crate::check_command_id(&meta.command_id), Err(crate::CommandIdError::Reserved));
@@ -1770,20 +2056,20 @@ mod tests {
                 hlc: 77,
             },
         };
-        let first = policy.apply("c-1", &mut Json::Null, &source, &event(2)).unwrap();
-        assert_eq!(first, policy.apply("c-1", &mut Json::Null, &source, &event(2)).unwrap());
-        assert_eq!(first[0].target, Target::queue("ALERTS"));
-        assert_eq!(model.target_name(&first[0].target), "queue:ALERTS");
+        let first = policy.apply("c-1", &mut Json::Null, &source, &event(2), &[]).unwrap();
+        assert_eq!(first, policy.apply("c-1", &mut Json::Null, &source, &event(2), &[]).unwrap());
+        assert_eq!(first.outbox[0].target, Target::queue("ALERTS"));
+        assert_eq!(model.target_name(&first.outbox[0].target), "queue:ALERTS");
         assert_eq!(model.parse_target("queue:ALERTS"), Some(Target::queue("ALERTS")));
         assert_eq!(model.parse_target("queue:NOPE"), None, "only bindings the model declares");
-        let Message::Enqueue { id, body, correlation_id } = &first[0].message else {
+        let Message::Enqueue { id, body, correlation_id } = &first.outbox[0].message else {
             panic!("expected a queue message")
         };
         assert!(id.starts_with(crate::RESERVED_ID_PREFIX));
         assert_eq!((body, correlation_id.as_str()), (&json!(2), "corr"));
 
         // Enqueuing to a queue the policy did not declare fails the delivery.
-        let error = policy.apply("c-1", &mut Json::Null, &source, &event(9)).unwrap_err();
+        let error = policy.apply("c-1", &mut Json::Null, &source, &event(9), &[]).unwrap_err();
         assert_eq!(
             error,
             KitError::UndeclaredEnqueue { policy: "Alarm".into(), queue: "OTHER".into() }
@@ -1913,5 +2199,220 @@ mod tests {
         assert_eq!(manifest.class_name, "TestDomain");
         assert_eq!(manifest.binding, "DOMAIN");
         assert_eq!(manifest.aggregates[0].commands, vec!["Add".to_string()]);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Timers
+    // -----------------------------------------------------------------------------------------
+
+    /// Schedules an `Add { n: 1 }` to itself for every `Add` over 1, a second later; an `Add`
+    /// of 7 also schedules a command the counter does not handle.
+    struct Ticker;
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Stop;
+
+    impl Command for Stop {
+        const NAME: &'static str = "Stop";
+        type Reply = ();
+        type Rejection = String;
+    }
+
+    impl Aggregate for Ticker {
+        const NAME: &'static str = "Ticker";
+        type State = u32;
+        type Event = CounterEvent;
+
+        fn initial() -> u32 {
+            0
+        }
+
+        fn evolve(state: &mut u32, event: &CounterEvent) {
+            Counter::evolve(state, event);
+        }
+    }
+
+    impl Handles<Add> for Ticker {
+        fn decide(_: &u32, cmd: &Add, cx: &Cx<'_>) -> Result<Vec<CounterEvent>, String> {
+            if cmd.n > 1 {
+                cx.schedule_self(crate::When::After(1_000), Add { n: 1 });
+            }
+            if cmd.n == 7 {
+                cx.schedule_self(crate::When::After(1_000), Stop);
+            }
+            if cmd.n == 0 { Err("zero".into()) } else { Ok(vec![CounterEvent::Added { n: cmd.n }]) }
+        }
+
+        fn reply(state: &u32, _: &[CounterEvent]) -> u32 {
+            *state
+        }
+    }
+
+    #[test]
+    fn scheduled_self_commands_are_part_of_the_commit() {
+        let model = Model::builder("Test").aggregate::<Ticker>(|a| a.handles::<Add>()).build();
+        let model = model.unwrap();
+        let kit = model.aggregate("Ticker").unwrap();
+        let handle = |n: u32, meta: &SendMeta| {
+            kit.handle(HandleInput {
+                id: "t",
+                state: None,
+                version: 3,
+                command: "Add",
+                payload: &json!({ "n": n }),
+                meta,
+                now: 5_000,
+                hlc: 900,
+            })
+        };
+        let meta =
+            SendMeta { context: Context::from([("actor".into(), json!("ann"))]), ..meta("c-1") };
+        let Handled::Accepted(commit) = handle(2, &meta).unwrap() else { panic!("accepted") };
+        assert_eq!(commit.timers.len(), 1);
+        let TimerOp::Schedule(timer) = &commit.timers[0] else { panic!("a schedule") };
+        assert_eq!(timer.when, crate::When::After(1_000));
+        assert_eq!(timer.outgoing.target, Address::aggregate("Ticker", "t").into());
+        let Message::Command { command, payload, meta: sent } = &timer.outgoing.message else {
+            panic!("a command")
+        };
+        assert_eq!((command.as_str(), payload), ("Add", &json!({ "n": 1 })));
+        assert_eq!(sent.command_id, reserved_id(&["self", "c-1", "0"]), "derived, so stable");
+        assert_eq!(timer.key, sent.command_id);
+        assert_eq!(sent.correlation_id, "c-1");
+        assert_eq!(sent.context, meta.context, "it acts for the same caller");
+        assert_eq!(sent.hlc, commit.events[0].meta.hlc, "stamped after the commit's events");
+        let Handled::Accepted(again) = handle(2, &meta).unwrap() else { panic!("accepted") };
+        assert_eq!(again.timers, commit.timers);
+
+        // A command that schedules nothing, a rejected one, and one that schedules a command
+        // the aggregate does not handle.
+        let Handled::Accepted(plain) = handle(1, &meta).unwrap() else { panic!("accepted") };
+        assert!(plain.timers.is_empty());
+        assert!(matches!(handle(0, &meta).unwrap(), Handled::Rejected { .. }));
+        assert_eq!(
+            handle(7, &meta).unwrap_err(),
+            KitError::UnhandledSelfCommand { aggregate: "Ticker".into(), command: "Stop".into() }
+        );
+    }
+
+    #[test]
+    fn decide_called_directly_drops_its_timers() {
+        let context = Context::new();
+        let cx = Cx::new("t", 0, 0, "c-1", &context);
+        assert_eq!(
+            <Ticker as Handles<Add>>::decide(&0, &Add { n: 2 }, &cx),
+            Ok(vec![CounterEvent::Added { n: 2 }])
+        );
+    }
+
+    /// Schedules a reminder (`Add { n: 1 }` to "echo") keyed "remind" on every event, and
+    /// cancels it on an `Add` of 5; on an `Add` of 9, uses a key that is too long.
+    struct Snooze;
+
+    impl Policy for Snooze {
+        const NAME: &'static str = "Snooze";
+    }
+
+    impl PolicyOf<Counter> for Snooze {
+        fn react(e: &Envelope<CounterEvent>, fx: &mut Effects) {
+            let CounterEvent::Added { n } = e.event;
+            fx.send::<Counter, Add>("echo", Add { n });
+            match n {
+                5 => fx.cancel("remind"),
+                9 => fx.schedule::<Counter, Add>(
+                    "k".repeat(crate::MAX_TIMER_KEY_LEN + 1),
+                    crate::When::At(0),
+                    "echo",
+                    Add { n: 1 },
+                ),
+                _ => fx.schedule::<Counter, Add>(
+                    "remind",
+                    crate::When::After(500),
+                    "echo",
+                    Add { n: 1 },
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_timers_take_ids_from_their_event_and_key() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .policy::<Snooze>(|p| p.of::<Counter>().sends::<Counter, Add>())
+            .build()
+            .unwrap();
+        let policy = model.consumer(ObjectKind::Policy, "Snooze").unwrap();
+        let source = StreamId::new("Counter", "c-1");
+        let event = |n: u32| StoredEvent {
+            seq: 4,
+            kind: "Added".into(),
+            rev: 1,
+            payload: json!({"type": "Added", "n": n}),
+            meta: EventMeta {
+                command_id: "x".into(),
+                correlation_id: "corr".into(),
+                at: 0,
+                hlc: 77,
+            },
+        };
+        let first = policy.apply("p", &mut Json::Null, &source, &event(2), &[]).unwrap();
+        assert_eq!(first, policy.apply("p", &mut Json::Null, &source, &event(2), &[]).unwrap());
+        let [TimerOp::Schedule(timer)] = first.timers.as_slice() else { panic!("{first:?}") };
+        assert_eq!((timer.key.as_str(), timer.when), ("remind", crate::When::After(500)));
+        let (Message::Command { meta: sent, .. }, Message::Command { meta: timed, .. }) =
+            (&first.outbox[0].message, &timer.outgoing.message)
+        else {
+            panic!("commands")
+        };
+        assert_eq!(
+            timed.command_id,
+            reserved_id(&["policy", "Snooze", "p", "Counter/c-1", "4", "timer", "remind"])
+        );
+        assert_ne!(timed.command_id, sent.command_id, "a send and a timer never share an id");
+        assert_eq!((timed.correlation_id.as_str(), timed.hlc), ("corr", 77));
+
+        let cancelled = policy.apply("p", &mut Json::Null, &source, &event(5), &[]).unwrap();
+        assert_eq!(cancelled.timers, [TimerOp::Cancel("remind".into())]);
+        assert_eq!(
+            policy.apply("p", &mut Json::Null, &source, &event(9), &[]).unwrap_err(),
+            KitError::InvalidTimerKey { key: "k".repeat(40), bytes: crate::MAX_TIMER_KEY_LEN + 1 }
+        );
+    }
+
+    #[test]
+    fn a_policy_timer_must_send_a_declared_command() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .policy::<Snooze>(|p| p.of::<Counter>())
+            .build()
+            .unwrap();
+        let policy = model.consumer(ObjectKind::Policy, "Snooze").unwrap();
+        let event = StoredEvent {
+            seq: 1,
+            kind: "Added".into(),
+            rev: 1,
+            payload: json!({"type": "Added", "n": 2}),
+            meta: EventMeta {
+                command_id: "x".into(),
+                correlation_id: "corr".into(),
+                at: 0,
+                hlc: 77,
+            },
+        };
+        let source = StreamId::new("Counter", "c-1");
+        assert!(matches!(
+            policy.apply("p", &mut Json::Null, &source, &event, &[]).unwrap_err(),
+            KitError::UndeclaredSend { .. }
+        ));
+    }
+
+    #[test]
+    fn when_resolves_against_the_commit_and_stays_exact() {
+        use crate::When;
+        assert_eq!(When::After(500).resolve(1_000), 1_500);
+        assert_eq!(When::At(200).resolve(1_000), 200, "a time in the past fires at once");
+        assert_eq!(When::After(u64::MAX).resolve(1_000), crate::MAX_SAFE_INTEGER as u64);
+        assert_eq!(serde_json::to_value(When::After(5)).unwrap(), json!({"after": 5}));
     }
 }

@@ -1,0 +1,147 @@
+---
+title: Sagas
+description: Pay between accounts with a saga that debits the payer, credits the payee, retries on a timer and refunds at a deadline; tell its stories with time travel and explore every schedule.
+sidebar:
+  order: 9
+---
+
+A transfer moves money in one command and one policy. A payment takes more steps: debit the payer,
+credit the payee, try again while the payee's account is not open, and give the money back if it
+never opens. This page adds the bank's `Payment` saga, which runs those steps, and the `Payments`
+view, which lists each payment's events in causal order.
+
+## Ask for a payment
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment-commands"
+```
+
+`Pay` is the command a client sends to the payer's account. Its reply, `Paying`, names the payment.
+`Debit`, `Credit` and `Refund` are the steps. Only the saga sends them, and each replies with the
+account's balance.
+
+## Decide each step
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment-handlers"
+```
+
+`pay` records `PaymentRequested` and moves no money. `cx.derive_id("payment")` derives the
+payment's id from the command's id, so a resent `Pay` names the same payment. `debit` refuses an
+amount the balance does not cover. `credit` refuses an account that is not open. `refund` is always
+accepted: the money left this account, so it comes back.
+
+## The saga's timers
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment-timers"
+```
+
+A payment has two timers, each named by a key. `deadline` fires 20 s after the payment starts.
+`retry` fires 6 s after a credit is refused. 6 does not divide 20, so a retry never falls due at the
+deadline's instant. See [Timers](/concepts/timers/).
+
+## The saga's state
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment-state"
+```
+
+`PaymentState` is what the saga keeps between its steps, stored as JSON in its own object. `phase`
+says where the payment stands. `expired` records that the deadline passed while a debit or credit
+was in flight. `credit` and `refund` send a command through `Steps` and move to the next phase.
+
+## The saga
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payment"
+```
+
+`#[keys]` routes `PaymentRequested` to the saga at the payment's id. `#[start]` begins the saga
+there: it sends the `Debit` and sets the deadline. Each `#[reply]` and `#[rejected]` hears one
+command's outcome, once. `#[timeout]` hears a timer fire: a retry credits again, and the deadline
+refunds a payment that is waiting. `steps.finish()` ends the saga; it stays readable for 7 days.
+See [Sagas](/concepts/sagas/).
+
+## A payment's timeline
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#payments"
+```
+
+`Payments` is a view keyed by payment id. It reads events from two accounts: the payer's `Debited`
+and the payee's `Credited`. `Credited` is caused by `Debited`, through the saga, so the view applies
+`Debited` first, whichever arrives first. A view key that receives an effect before its cause
+[parks](/how-it-works/causal-parking/) it until the cause arrives.
+
+## Register them
+
+```diff
+         .projection::<Accounts>(|p| p.of::<Account>())
++        .saga::<Payment>(Payment::wire)
++        .view::<Payments>(|v| v.of::<Account>())
+         .build()
+```
+
+`#[saga]` generates `wire`, which declares the aggregate the saga reads and the commands it sends.
+The builder checks both: a saga that sends a command `Account` does not handle is a definition
+error.
+
+## A payment story
+
+```rust snippet="examples/bank/bank-domain/tests/payments.rs#payment-story"
+```
+
+`when_as` sends `Pay` with the command id `pay-1`, so the test can derive the payment's id. The
+story settles the saga's whole chain before its `then` steps: the debit at `ann.1`, the credit at
+`bob.1`. The saga finished `Paid` after one credit, and the timeline lists the payment's events in
+causal order.
+
+## A payee opened late
+
+```rust snippet="examples/bank/bank-domain/tests/payments.rs#payee-opened-late"
+```
+
+`cy.1` refuses the first credit: its account is not open. `wait(PAYMENT_RETRY)` moves the story's
+clock 6 s forward and fires the timers due by then. The retry credits again, and `cy.1`, now open,
+accepts. Settling never fires a timer on its own, so a story says when time passes.
+
+## A payee never opened
+
+```rust snippet="examples/bank/bank-domain/tests/payments.rs#payee-never-opened"
+```
+
+`zed.1` never opens. The saga credits it at 0, 6, 12 and 18 s, and each credit is refused. At 20 s
+the deadline cancels the retry and refunds `ann.1`. The last `wait` checks that the cancelled retry
+never fires.
+
+## Every schedule
+
+```rust snippet="examples/bank/bank-domain/tests/explore.rs#explore-payment"
+```
+
+The [explorer](/guides/exploring-schedules/) runs the payment under every schedule within its
+bounds: deliveries in any order, a failed delivery or lost ack, and a timer fired early.
+`EXPLORE_CRASHES=1` adds a crash. `search` checks each schedule's end. Money is conserved, the
+saga finished, each account moved the money at most once, and the timeline is in causal order.
+Every schedule of this payment must end `Paid`.
+
+## Run it end to end
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+# in another terminal:
+cargo test -p bank-e2e --test payments -- --ignored
+```
+
+The payments suite pays through `crucible_client::Http`, the bank's [client](/guides/clients/). It
+waits for each saga to finish and for each timeline to list its events, up to `BANK_PATIENCE_SECS`
+(20 by default). The refund test waits out the 20 s deadline.
+`many_payments_keep_every_timeline_in_causal_order` sends `BANK_PAYMENTS` payments at once (12 by
+default) and checks every timeline. `many_payments_to_payees_never_opened_are_all_refunded` sends
+`BANK_STRANDED` (40) to payees that never open, and checks that every one is refunded.
+
+## What you have now
+
+- `Pay`, and the three steps a payment takes: `Debit`, `Credit` and `Refund`.
+- A `Payment` saga that retries every 6 s and refunds at 20 s.
+- A `Payments` view that lists each payment's events in causal order, across two accounts.
+- Stories that move time forward with `wait`.
+- A search of every schedule within bounds, each ending once.
+
+The concepts in depth: [Sagas](/concepts/sagas/), [Timers](/concepts/timers/) and
+[Causal parking](/how-it-works/causal-parking/).

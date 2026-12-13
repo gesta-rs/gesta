@@ -13,6 +13,7 @@ export const CRATES = [
   "crucible-macros",
   "crucible-host",
   "crucible-memory",
+  "crucible-client",
   "crucible-conformance",
   "crucible-cloudflare",
   "crucible-iac",

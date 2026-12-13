@@ -10,6 +10,10 @@
 //! client that sends its next command with the token (to any aggregate) has that command's events
 //! stamped after the first command's, however far apart the two objects' clocks are.
 //!
+//! It lists the projections the command's events were sent to as well. A read never waits on
+//! them; a command sent after the token, by a client or by a saga hearing the command's outcome,
+//! carries them as causes ([`Token::causes`]), so its effects reach each database after them.
+//!
 //! An encoded token is capped ([`MAX_MARKS`], [`MAX_TOKEN_LEN`]). A command whose events reach
 //! more view keys than fit, or a merge of that many, encodes as its stamp alone,
 //! [overflowed](Token::overflowed): it still orders the next command, but a read after it cannot
@@ -50,6 +54,9 @@ pub struct Mark {
 pub struct Token {
     /// (view, key, source) → seq. Always empty when `overflowed`.
     marks: BTreeMap<(String, String, StreamId), u64>,
+    /// (projection, source) → seq: what each projection's database was sent. Always empty when
+    /// `overflowed`.
+    projections: BTreeMap<(String, StreamId), u64>,
     /// Causal stamp of the latest command it reflects (0: none).
     hlc: u64,
     /// Some marks did not fit, so it lists none ([`Token::overflowed`]).
@@ -63,6 +70,9 @@ struct Encoded {
     hlc: u64,
     #[serde(rename = "m", default)]
     marks: Vec<(String, String, String, u64)>,
+    /// Added within `ct2`: a decoder that predates it ignores the field.
+    #[serde(rename = "p", default, skip_serializing_if = "Vec::is_empty")]
+    projections: Vec<(String, String, u64)>,
     #[serde(rename = "o", default, skip_serializing_if = "std::ops::Not::not")]
     overflowed: bool,
 }
@@ -79,7 +89,12 @@ impl Token {
     /// No marks, no stamp, not overflowed: reading after it never waits, sending with it orders
     /// nothing.
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty() && self.hlc == 0 && !self.overflowed
+        self.marks.is_empty() && self.projections.is_empty() && self.hlc == 0 && !self.overflowed
+    }
+
+    /// How many marks it lists, view keys and projections together: what [`MAX_MARKS`] caps.
+    pub fn len(&self) -> usize {
+        self.marks.len().saturating_add(self.projections.len())
     }
 
     /// Whether the token lost its marks because they did not fit an encoded token: past
@@ -101,23 +116,38 @@ impl Token {
         self
     }
 
-    /// The view keys a commit's outbox sends events to.
+    /// The view keys and projections a commit's outbox sends events to.
     pub fn of_outbox(outbox: &[Outgoing]) -> Self {
         let mut token = Self::new();
         for outgoing in outbox {
-            let Some(target) = outgoing.target.object() else { continue };
-            if let (ObjectKind::View, Message::Event { source, event }) =
-                (target.kind, &outgoing.message)
-            {
-                token.add(Mark {
-                    view: target.name.clone(),
-                    key: target.key.clone(),
-                    source: source.clone(),
-                    seq: event.seq,
-                });
+            match (outgoing.target.object(), &outgoing.message) {
+                (Some(target), Message::Event { source, event, .. })
+                    if target.kind == ObjectKind::View =>
+                {
+                    token.add(Mark {
+                        view: target.name.clone(),
+                        key: target.key.clone(),
+                        source: source.clone(),
+                        seq: event.seq,
+                    });
+                }
+                (_, Message::Project { projection, source, seq, .. }) => {
+                    token.add_projection(projection, source, *seq);
+                }
+                _ => {}
             }
         }
         token
+    }
+
+    /// Also order what follows after event `seq` of `source` reached `projection`'s database.
+    /// Does nothing to an [overflowed](Token::overflowed) token.
+    pub fn add_projection(&mut self, projection: &str, source: &StreamId, seq: u64) {
+        if self.overflowed {
+            return;
+        }
+        let at = self.projections.entry((projection.to_string(), source.clone())).or_insert(0);
+        *at = (*at).max(seq);
     }
 
     /// Also wait for `mark`. Does nothing to an [overflowed](Token::overflowed) token. A token
@@ -135,13 +165,61 @@ impl Token {
         if other.overflowed {
             self.overflowed = true;
             self.marks.clear();
+            self.projections.clear();
         }
         for mark in other.marks() {
             self.add(mark);
         }
+        for ((projection, source), seq) in &other.projections {
+            self.add_projection(projection, source, *seq);
+        }
         self.hlc = self.hlc.max(other.hlc);
     }
 
+    /// The token's marks as causes ([`crucible_core::Mark`]), for a command sent after it: what
+    /// its deliveries must wait for. Each carries the token's stamp.
+    pub fn causes(&self) -> Vec<crucible_core::Mark> {
+        let views = self.marks.iter().map(|((view, key, source), seq)| {
+            (crucible_core::Mark::view_target(view, key), source, seq)
+        });
+        let projections = self.projections.iter().map(|((projection, source), seq)| {
+            (crucible_core::Mark::projection_target(projection), source, seq)
+        });
+        views
+            .chain(projections)
+            .map(|(target, source, seq)| crucible_core::Mark {
+                target,
+                source: source.clone(),
+                seq: *seq,
+                hlc: self.hlc,
+            })
+            .collect()
+    }
+
+    /// The token a command's stamp and causes came from ([`Token::causes`]): how a client that
+    /// speaks HTTP passes them on, as `crucible-after`. Causes addressed to anything but a view
+    /// key or a projection are left out; tokens carry no others.
+    pub fn from_causes(hlc: u64, causes: &[crucible_core::Mark]) -> Self {
+        let mut token = Self::new().with_hlc(hlc);
+        for cause in causes {
+            if let Some(projection) = cause.target.strip_prefix("projection:") {
+                token.add_projection(projection, &cause.source, cause.seq);
+            } else if let Some((view, key)) =
+                cause.target.strip_prefix("view:").and_then(|rest| rest.split_once('/'))
+            {
+                token.add(Mark {
+                    view: view.to_string(),
+                    key: key.to_string(),
+                    source: cause.source.clone(),
+                    seq: cause.seq,
+                });
+            }
+        }
+        token
+    }
+
+    /// Its view-key marks. Its projection marks are only ever passed on, as
+    /// [causes](Token::causes).
     pub fn marks(&self) -> impl Iterator<Item = Mark> + '_ {
         self.marks.iter().map(|((view, key, source), seq)| Mark {
             view: view.clone(),
@@ -164,15 +242,16 @@ impl Token {
             .collect()
     }
 
-    /// `ct2.` + base64url of `{"h": stamp, "m": [[view, key, source, seq], …]}`; empty for an
-    /// empty token. Never what [`Token::decode`] refuses: when the marks do not fit
-    /// ([`MAX_MARKS`], [`MAX_TOKEN_LEN`]), it encodes `{"h": stamp, "m": [], "o": true}`, which decodes
+    /// `ct2.` + base64url of `{"h": stamp, "m": [[view, key, source, seq], …], "p":
+    /// [[projection, source, seq], …]}`; empty for an empty token. Never what [`Token::decode`]
+    /// refuses: when the marks do not fit ([`MAX_MARKS`] of both kinds together,
+    /// [`MAX_TOKEN_LEN`]), it encodes `{"h": stamp, "m": [], "o": true}`, which decodes
     /// [overflowed](Token::overflowed).
     pub fn encode(&self) -> String {
         if self.is_empty() {
             return String::new();
         }
-        if !self.overflowed && self.marks.len() <= MAX_MARKS {
+        if !self.overflowed && self.len() <= MAX_MARKS {
             let marks = self
                 .marks
                 .iter()
@@ -180,12 +259,23 @@ impl Token {
                     (view.clone(), key.clone(), source.to_string(), *seq)
                 })
                 .collect();
-            let text = Self::write(&Encoded { hlc: self.hlc, marks, overflowed: false });
+            let projections = self
+                .projections
+                .iter()
+                .map(|((projection, source), seq)| (projection.clone(), source.to_string(), *seq))
+                .collect();
+            let text =
+                Self::write(&Encoded { hlc: self.hlc, marks, projections, overflowed: false });
             if text.len() <= MAX_TOKEN_LEN {
                 return text;
             }
         }
-        Self::write(&Encoded { hlc: self.hlc, marks: Vec::new(), overflowed: true })
+        Self::write(&Encoded {
+            hlc: self.hlc,
+            marks: Vec::new(),
+            projections: Vec::new(),
+            overflowed: true,
+        })
     }
 
     fn write(encoded: &Encoded) -> String {
@@ -212,17 +302,21 @@ impl Token {
         let encoded = if v1 {
             let marks =
                 serde_json::from_slice(&json).map_err(|_| TokenError("not a list of marks"))?;
-            Encoded { hlc: 0, marks, overflowed: false }
+            Encoded { hlc: 0, marks, projections: Vec::new(), overflowed: false }
         } else {
             serde_json::from_slice(&json).map_err(|_| TokenError("not a token"))?
         };
-        if encoded.marks.len() > MAX_MARKS {
+        if encoded.marks.len().saturating_add(encoded.projections.len()) > MAX_MARKS {
             return Err(TokenError("too many marks"));
         }
         let mut token = Self { hlc: encoded.hlc, overflowed: encoded.overflowed, ..Self::new() };
         for (view, key, source, seq) in encoded.marks {
             let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
             token.add(Mark { view, key, source, seq });
+        }
+        for (projection, source, seq) in encoded.projections {
+            let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
+            token.add_projection(&projection, &source, seq);
         }
         Ok(token)
     }
@@ -358,7 +452,8 @@ mod tests {
         // At the length cap too: the one key that encodes to exactly MAX_TOKEN_LEN.
         let unflagged_len = |key_len: usize| {
             let marks = vec![(String::new(), "k".repeat(key_len), "A/0".into(), 1)];
-            Token::write(&Encoded { hlc: 9, marks, overflowed: false }).len()
+            Token::write(&Encoded { hlc: 9, marks, projections: Vec::new(), overflowed: false })
+                .len()
         };
         let longest = (MAX_TOKEN_LEN * 3 / 4 - 64..MAX_TOKEN_LEN * 3 / 4)
             .find(|key_len| unflagged_len(*key_len) == MAX_TOKEN_LEN)
@@ -402,16 +497,77 @@ mod tests {
     }
 
     #[test]
+    fn tokens_pass_projections_on_as_causes_and_never_wait_on_them() {
+        let source = StreamId::new("Account", "a/1");
+        let mut token = Token::new().with_hlc(7);
+        token.add(mark("Summary", "a/1", "a/1", 3));
+        token.add_projection("Accounts", &source, 2);
+        token.add_projection("Accounts", &source, 1);
+        let decoded = Token::decode(&token.encode()).unwrap();
+        assert_eq!(decoded, token);
+        assert_eq!(
+            (decoded.len(), decoded.marks().count()),
+            (2, 1),
+            "reads see the view key alone"
+        );
+
+        let causes = decoded.causes();
+        let cause = |target: &str, seq| crucible_core::Mark {
+            target: target.into(),
+            source: source.clone(),
+            seq,
+            hlc: 7,
+        };
+        assert_eq!(causes, [cause("view:Summary/a/1", 3), cause("projection:Accounts", 2)]);
+        assert_eq!(Token::from_causes(7, &causes), decoded, "causes pass on as the same token");
+
+        let mut merged = Token::new();
+        merged.add_projection("Accounts", &source, 5);
+        merged.merge(&decoded);
+        assert_eq!(
+            merged.causes().last(),
+            Some(&crucible_core::Mark { hlc: 7, ..cause("projection:Accounts", 5) })
+        );
+
+        // A token with no projections encodes as before: decoders that predate `p` read it.
+        let plain = mark("Summary", "a/1", "a/1", 3);
+        let mut views_only = Token::new();
+        views_only.add(plain);
+        let json = base64url::decode(views_only.encode().trim_start_matches(PREFIX)).unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("\"p\""));
+
+        // Projection marks count toward the cap.
+        let mut full = token_of(0..MAX_MARKS, 0);
+        full.add_projection("Accounts", &source, 1);
+        assert!(Token::decode(&full.encode()).unwrap().overflowed());
+        let forged = Token::write(&Encoded {
+            hlc: 0,
+            marks: (0..MAX_MARKS)
+                .map(|i| (String::new(), String::new(), format!("A/{i}"), 1))
+                .collect(),
+            projections: vec![("Accounts".into(), "A/0".into(), 1)],
+            overflowed: false,
+        });
+        assert_eq!(Token::decode(&forged).unwrap_err().0, "too many marks");
+    }
+
+    #[test]
     fn forged_oversized_tokens_are_refused() {
         let marks = (0..=MAX_MARKS).map(|i| (String::new(), String::new(), format!("A/{i}"), 1));
-        let forged = Token::write(&Encoded { hlc: 0, marks: marks.collect(), overflowed: false });
+        let forged = Token::write(&Encoded {
+            hlc: 0,
+            marks: marks.collect(),
+            projections: Vec::new(),
+            overflowed: false,
+        });
         assert!(forged.len() <= MAX_TOKEN_LEN, "{} bytes", forged.len());
         assert_eq!(Token::decode(&forged).unwrap_err().0, "too many marks");
         let long = format!("{PREFIX}{}", "A".repeat(MAX_TOKEN_LEN));
         assert_eq!(Token::decode(&long).unwrap_err().0, "too long");
         // Marks forged into a flagged token are dropped: it lists none.
         let marks = vec![("Summary".into(), "a/1".into(), "Account/a/1".into(), 3)];
-        let flagged = Token::write(&Encoded { hlc: 5, marks, overflowed: true });
+        let flagged =
+            Token::write(&Encoded { hlc: 5, marks, projections: Vec::new(), overflowed: true });
         let decoded = Token::decode(&flagged).unwrap();
         assert_eq!((decoded.overflowed(), decoded.marks().count(), decoded.hlc()), (true, 0, 5));
     }

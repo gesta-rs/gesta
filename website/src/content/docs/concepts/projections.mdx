@@ -48,11 +48,28 @@ fine.
 
 The faults fail deliveries and lose acknowledgements, so the same statements are sent more than
 once. The table still adds every quantity once. The checkpoints live in a table named
-`crucible_projections`, in the projection's own database.
+`crucible_projections`, in the projection's own database, beside `crucible_guard` and
+`crucible_skipped`, which the causal guards use.
 
 A statement that fails is retried with backoff, and dead-lettered after `max_attempts` (10 by
 default). The stream's later events wait behind it, to keep its order.
 [Outbox and delivery](/how-it-works/outbox-and-delivery/) describes the drain.
+
+## After its causes
+
+An event's statements can reach the database before those of the event that caused it in another
+stream. Each delivery carries the causes it must wait for, as marks, and a guard checks each one
+against the checkpoints before the fence runs:
+
+- a cause not applied yet fails the batch, and the event is sent again 1 s later, without counting
+  an attempt;
+- a cause that was dead-lettered on its way fails the batch for good, and the event is
+  dead-lettered too.
+
+[Causal parking](/how-it-works/causal-parking/#waiting-in-a-projection) shows the guards. A
+projection that does not need causal order can opt out:
+`.projection::<StockTable>(|p| p.of::<Item>().unordered())`. Its deliveries then carry no marks, and
+no batch waits for a cause in another stream. Each stream is still applied in order.
 
 ## Migrations
 

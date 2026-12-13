@@ -1,12 +1,12 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use crucible_core::{
-    Address, Aggregate, Command, CommandIdError, Handles, Json, Model, ObjectKind,
-    ObjectNameTooLong, SendMeta, StoredEvent, StreamId, View, check_command_id,
+    Address, CommandIdError, Json, Model, ObjectKind, ObjectNameTooLong, SendMeta, StoredEvent,
+    StreamId, check_command_id,
 };
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, ReadAfter, Receipt, RunStatus, Snapshot, Token,
-    Touched,
+    CodecError, CommandRequest, CommandResponse, DeadLetter, Domain, DomainError, ReadAfter,
+    RunStatus, Snapshot, Token, Touched,
 };
 use serde::de::DeserializeOwned;
 use worker::{Env, Method, ObjectNamespace, Stub};
@@ -55,6 +55,29 @@ pub enum ClientError {
     TooMany { what: &'static str, limit: usize },
 }
 
+impl From<CodecError> for ClientError {
+    fn from(error: CodecError) -> Self {
+        match error {
+            CodecError::Encode(what) => ClientError::Encode(what),
+            CodecError::Decode(what) => ClientError::Decode(what),
+        }
+    }
+}
+
+impl DomainError for ClientError {
+    fn status(&self) -> u16 {
+        ClientError::status(self)
+    }
+
+    fn retryable(&self) -> bool {
+        ClientError::retryable(self)
+    }
+
+    fn defer(&self) -> Option<u64> {
+        ClientError::defer(self)
+    }
+}
+
 impl ClientError {
     /// The status the front answers with.
     pub fn status(&self) -> u16 {
@@ -85,43 +108,6 @@ impl ClientError {
     }
 }
 
-/// A typed command outcome.
-pub enum Sent<C: Command> {
-    Accepted {
-        reply: C::Reply,
-        receipt: Receipt,
-    },
-    Rejected(C::Rejection),
-    /// The command id was already used for a different command (or by a different actor).
-    CommandIdReused,
-}
-
-impl<C: Command> fmt::Debug for Sent<C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Sent::Accepted { reply, receipt } => {
-                f.debug_struct("Accepted").field("reply", reply).field("receipt", receipt).finish()
-            }
-            Sent::Rejected(rejection) => f.debug_tuple("Rejected").field(rejection).finish(),
-            Sent::CommandIdReused => f.write_str("CommandIdReused"),
-        }
-    }
-}
-
-/// A typed read: state plus the version it reflects.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Versioned<T> {
-    pub version: u64,
-    pub state: T,
-    /// False only for a read after a token whose wait ran out: the state then lacks some of the
-    /// token's events.
-    pub caught_up: bool,
-}
-
-fn decode<T: DeserializeOwned>(what: &str, value: Json) -> Result<T, ClientError> {
-    serde_json::from_value(value).map_err(|e| ClientError::Decode(format!("{what}: {e}")))
-}
-
 impl Client {
     /// A client for `model`'s objects, through the namespace binding its manifest names.
     pub fn new(env: &Env, model: ModelFn) -> Result<Self, ClientError> {
@@ -144,70 +130,7 @@ impl Client {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Typed
-
-    /// Send `command` to aggregate `A`'s instance `id`.
-    pub async fn send<A, C>(
-        &self,
-        id: &str,
-        command: &C,
-        meta: SendMeta,
-    ) -> Result<Sent<C>, ClientError>
-    where
-        A: Handles<C>,
-        C: Command,
-    {
-        let payload = serde_json::to_value(command)
-            .map_err(|e| ClientError::Encode(format!("{}: {e}", C::NAME)))?;
-        let request = CommandRequest { command: C::NAME.to_string(), payload, meta };
-        Ok(match self.command(&Address::aggregate(A::NAME, id), &request).await? {
-            CommandResponse::Accepted { receipt } => {
-                let reply = decode(C::NAME, receipt.reply.clone())?;
-                Sent::Accepted { reply, receipt }
-            }
-            CommandResponse::Rejected { rejection } => Sent::Rejected(decode(C::NAME, rejection)?),
-            CommandResponse::CommandIdReused { .. } => Sent::CommandIdReused,
-        })
-    }
-
-    /// View `V`'s state at `key`.
-    pub async fn view<V: View>(&self, key: &str) -> Result<Versioned<V::State>, ClientError> {
-        let snapshot = self.read(&Address::view(V::NAME, key)).await?;
-        let state = decode(V::NAME, snapshot.state)?;
-        Ok(Versioned { version: snapshot.version, state, caught_up: true })
-    }
-
-    /// View `V`'s state at `key` once it reflects the commands whose receipts' tokens were merged
-    /// into `token` (or after the configured wait, with `caught_up: false`).
-    pub async fn view_after<V: View>(
-        &self,
-        key: &str,
-        token: &Token,
-    ) -> Result<Versioned<V::State>, ClientError> {
-        let read = self.read_after(&Address::view(V::NAME, key), token).await?;
-        let state = decode(V::NAME, read.snapshot.state)?;
-        Ok(Versioned { version: read.snapshot.version, state, caught_up: read.caught_up })
-    }
-
-    /// Aggregate `A`'s state for instance `id`.
-    pub async fn state<A: Aggregate>(&self, id: &str) -> Result<Versioned<A::State>, ClientError> {
-        let snapshot = self.read(&Address::aggregate(A::NAME, id)).await?;
-        let state = decode(A::NAME, snapshot.state)?;
-        Ok(Versioned { version: snapshot.version, state, caught_up: true })
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // Untyped
-
-    pub async fn command(
-        &self,
-        target: &Address,
-        request: &CommandRequest,
-    ) -> Result<CommandResponse, ClientError> {
-        check_command_id(&request.meta.command_id)?;
-        let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
-        Ok(call(&stub, Method::Post, protocol::COMMAND, Some(request), self.timeout).await?)
-    }
+    // Untyped (and see the `Domain` impl)
 
     /// Append already-decided events to a stream (imports). Idempotent by `meta.command_id`.
     pub async fn record(
@@ -220,24 +143,6 @@ impl Client {
         let stub = self.stub(&Address::aggregate(&stream.aggregate, &stream.id), None)?;
         let request = RecordRequest { events, meta };
         Ok(call(&stub, Method::Post, protocol::RECORD, Some(&request), self.timeout).await?)
-    }
-
-    pub async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {
-        self.get(target, protocol::READ).await
-    }
-
-    /// Read a view key after `token` (see [`Token`]): its object waits, up to the configured
-    /// `CRUCIBLE_READ_WAIT_MS`, until it has applied what the token lists.
-    pub async fn read_after(
-        &self,
-        target: &Address,
-        token: &Token,
-    ) -> Result<ReadAfter, ClientError> {
-        let stub = self.stub(target, Some(ObjectKind::View))?;
-        let wait = self.read_wait;
-        // Encoded tokens are URL-safe.
-        let path = format!("{}?after={}&wait={}", protocol::READ, token.encode(), wait.as_millis());
-        Ok(call::<(), ReadAfter>(&stub, Method::Get, &path, None, self.timeout + wait).await?)
     }
 
     pub async fn events(
@@ -347,5 +252,35 @@ impl Client {
         }
         self.model.check_object_name(target)?;
         self.namespace.get_by_name(&name).map_err(|e| ClientError::Binding(e.to_string()))
+    }
+}
+
+/// The typed calls come from [`crucible_host::DomainExt`]:
+/// `client.send::<Account, Deposit>(id, &deposit, command_id).await`.
+impl Domain for Client {
+    type Error = ClientError;
+
+    async fn command(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+    ) -> Result<CommandResponse, ClientError> {
+        check_command_id(&request.meta.command_id)?;
+        let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
+        Ok(call(&stub, Method::Post, protocol::COMMAND, Some(request), self.timeout).await?)
+    }
+
+    async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {
+        self.get(target, protocol::READ).await
+    }
+
+    /// Its object waits, up to the configured `CRUCIBLE_READ_WAIT_MS`, until it has applied
+    /// what the token lists.
+    async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, ClientError> {
+        let stub = self.stub(target, Some(ObjectKind::View))?;
+        let wait = self.read_wait;
+        // Encoded tokens are URL-safe.
+        let path = format!("{}?after={}&wait={}", protocol::READ, token.encode(), wait.as_millis());
+        Ok(call::<(), ReadAfter>(&stub, Method::Get, &path, None, self.timeout + wait).await?)
     }
 }

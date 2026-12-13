@@ -30,7 +30,7 @@ fn json(value: ValueRef<'_>) -> Json {
 
 impl FakeD1 {
     pub(crate) fn new() -> Result<Self, String> {
-        Ok(Self { conn: rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())? })
+        Ok(Self { conn: crate::sqlite::open_in_memory().map_err(|e| e.to_string())? })
     }
 
     /// Apply the migrations not yet recorded in `d1_migrations`, in order, as wrangler does.

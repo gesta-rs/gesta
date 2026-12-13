@@ -10,14 +10,14 @@ use std::{
 use crucible_core::{Address, BindingKind, Joiner, Millis, Model, Plan, Target};
 use crucible_host::{
     Applied, Archive, CommandRequest, DeliverRequest, DeliverResponse, DiscoverStep, HistoryPage,
-    HostError, ItemOutcome, Lane, LaneReport, MergeStep, Object, PullAnswer, PullRequest, PullStep,
-    ReadAfter, RefoldStep, SegmentPlan, SegmentRef, Token,
+    HostError, ItemOutcome, Lane, LaneReport, LocalStep, MergeStep, Object, PullAnswer,
+    PullRequest, PullStep, ReadAfter, RefoldStep, SegmentPlan, SegmentRef, Token,
 };
 use futures_util::future::{join_all, select};
 use serde::{Serialize, de::DeserializeOwned};
 use worker::{
-    Date, Delay, Env, Method, ObjectNamespace, Request, Response, State, console_error, js_sys,
-    worker_sys::DurableObjectStorage,
+    Date, Delay, Env, Method, ObjectNamespace, Request, Response, State, console_error,
+    console_warn, js_sys, worker_sys::DurableObjectStorage,
 };
 
 use crate::{
@@ -331,7 +331,10 @@ impl Host {
 
     /// Deliver one lane: to an object in one call (it applies the items in order), or to a queue.
     async fn deliver(&self, namespace: &ObjectNamespace, from: &str, lane: &Lane) -> LaneReport {
-        let faults = self.config.faults;
+        let faults = &self.config.faults;
+        // Faults aimed elsewhere (`CRUCIBLE_FAULT_TARGETS`) never strike this lane.
+        let aimed = faults.aimed_at(&lane.target);
+        let roll = |probability: f64| aimed && roll(probability);
         if roll(faults.fail_delivery) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
@@ -398,6 +401,23 @@ impl Host {
         let alarms = self.raw_storage()?;
         let inner = object.clone();
         let result = transaction(&storage, alarms, move || work(&db, &inner));
+        let warnings = object.take_warnings();
+        if result.is_ok() && warnings.dropped_marks > 0 {
+            console_warn!(
+                "{}: dropped {} marks over the cap of {}: causal order for their targets is no \
+                 longer guaranteed",
+                self.label(),
+                warnings.dropped_marks,
+                crucible_core::MAX_MARKS
+            );
+        }
+        if result.is_ok() && warnings.overdue > 0 {
+            console_warn!(
+                "{}: applied {} parked events out of order: their causes never came",
+                self.label(),
+                warnings.overdue
+            );
+        }
         if let Err(error) = &result {
             // Rolled back: cached schema state may be stale.
             object.invalidate();
@@ -480,11 +500,12 @@ impl Host {
         }
     }
 
-    /// After a drain: the background jobs, each bounded per alarm. A refold first (commands
-    /// wait for it), then backfill discovery, a view key's merge and archiving, while time is
-    /// left. Each reschedules itself if unfinished.
+    /// After a drain: local steps (timers, saga steps), then the background jobs, each bounded
+    /// per alarm. A refold first (commands wait for it), then backfill discovery, a view key's
+    /// merge and archiving, while time is left. Each reschedules itself if unfinished.
     async fn background(&self) -> Result<(), Failure> {
         let started = now();
+        self.local_steps()?;
         let archive = self.archive()?;
         self.refold(archive.as_ref()).await?;
         let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
@@ -494,6 +515,39 @@ impl Host {
         while now().saturating_sub(started) < budget {
             if !self.archive_segment(&archive).await? {
                 break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Up to `rows_per_lane` local steps, oldest first, each in a transaction of its own. A step
+    /// that fails rolls back and is recorded in another: retried with backoff, or
+    /// dead-lettered.
+    fn local_steps(&self) -> Result<(), Failure> {
+        for _ in 0..self.config.limits.rows_per_lane.max(1) {
+            let at = now();
+            let due = self.tx(move |db, object| object.due_local(db, at).map(Applied::new))?;
+            let Some(lane) = due.into_iter().next() else { return Ok(()) };
+            let step_lane = lane.clone();
+            let step = self.tx(move |db, object| object.run_local(db, &step_lane, at));
+            match step {
+                Ok(LocalStep::Handled { .. } | LocalStep::Moved { .. } | LocalStep::Stepped) => {}
+                // Not due after all (another alarm ran it): nothing more to do this time.
+                Ok(LocalStep::Idle) => return Ok(()),
+                Err(failure) => {
+                    let error = failure.into_host();
+                    let dead =
+                        self.tx(move |db, object| object.local_failed(db, &lane, &error, now()))?;
+                    if let Some(dead) = dead {
+                        console_error!(
+                            "{}: dead-lettered a local step for {} after {} attempts: {}",
+                            self.label(),
+                            dead.target,
+                            dead.attempts,
+                            dead.error
+                        );
+                    }
+                }
             }
         }
         Ok(())

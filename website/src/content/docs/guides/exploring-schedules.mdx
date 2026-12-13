@@ -18,10 +18,10 @@ crashes, and checks each outcome.
 `explore` runs the closure once per schedule, each time on a fresh `Memory`. What the closure does
 through `world.memory()` and settles is setup: here, two open accounts and a deposit. What it does
 through `world` is the schedule's client steps: here, the transfer. `check` runs at the end of every
-schedule. This search covers 417 schedules in about 12 seconds in a debug build, and prints:
+schedule. This search covers 417 schedules in about 16 seconds in a debug build, and prints:
 
 ```text
-417 schedules (29 pruned, 0 walks), up to 13 steps, in 12.62s
+417 schedules (29 pruned, 0 walks), up to 14 steps, in 15.55s
 ```
 
 ## Steps
@@ -31,6 +31,10 @@ The explorer picks the next step at every point. A step is one of:
 - **a delivery**: one outbox lane planned, delivered to its target and completed;
 - **a background step**: one transaction or archive call of a refold, an archive, a backfill
   discovery or a merge, or one pull;
+- **a local step**: a timer that is due firing (`~timer:{key}`), or a saga hearing a command's
+  outcome (`~local`);
+- **an early fire**: the clock moving to the earliest pending timer, which fires, as if every
+  delivery still in flight were slower than it;
 - **an upgrade**: one object moving to a build that `world.rollout(model)` started;
 - **a client step**: the scenario's next action through `world` (`send`, `read`, `read_after`,
   `rollout`, `backfill`, `advance`).
@@ -55,6 +59,8 @@ override a test's bounds, to search wider than `cargo test` does.
 
 - It settles within `depth` steps.
 - Every view key applies each source's events once, and in `seq` order.
+- Every ordered view key applies each event after its causes, and has nothing left parked. See
+  [Causal parking](/how-it-works/causal-parking/).
 - It converges: its end state equals the default schedule's.
 - The scenario's `check`s hold at the end, and its `invariant`s after every step.
 
@@ -82,6 +88,35 @@ as the balances.
 A failure prints its trace: the choices that were not the default, as `point:option`.
 `Explorer::replay(trace, scenario)` runs that one schedule again, with every check, so a failure can
 be debugged like any test.
+
+## Timers and sagas
+
+A search never waits for a timer: settling leaves it pending. A timer fires early instead, as one of
+the search's choices, at any point where it is the earliest pending timer. So a search of the bank's
+payment covers the deadline arriving before the debit's answer, between the credit and its answer,
+and after the payment has finished. `world.advance(ms)` moves the clock forward as a client step, as
+[`wait`](/guides/testing-with-stories/#time) does in a story.
+
+Firing a timer early changes the saga's path, not the bank's money. The payment's searches compare
+what must not depend on the schedule:
+
+```rust snippet="examples/bank/bank-domain/tests/explore.rs#payment-fingerprint"
+```
+
+A saga's phase must converge; how many credits it sent, and when, need not. Neither need the command
+ids derived from that count, nor the timeline's stamps, which follow the clock.
+
+## Keep each schedule small
+
+Every schedule starts from a fresh `Memory`, so whatever a scenario creates, every schedule creates
+again. A view keyed across sources, such as the bank's `Payments`, starts a backfill run when first
+deployed, and the run walks the aggregate's [directory](/concepts/backfill/): 17 objects with the
+default shape. A search that is not about the walk can shrink it to the root alone:
+
+```rust snippet="examples/bank/bank-domain/tests/explore.rs#one-directory-node"
+```
+
+`Explorer::limits` passes the limits to every object of every schedule.
 
 ## Random walks
 

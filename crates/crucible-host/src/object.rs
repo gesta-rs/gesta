@@ -2,8 +2,8 @@ use std::{cell::Cell, sync::Arc};
 
 use crucible_core::{
     Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, MAX_OBJECT_NAME_LEN,
-    Message, Millis, Model, ObjectKind, Outgoing, Queued, RecordInput, SendMeta, StoredEvent,
-    StreamId, check_command_id, directory::Shape, fingerprint, hlc,
+    Message, Millis, Model, ObjectKind, Outcome, Outgoing, Queued, RecordInput, SagaRecord,
+    SendMeta, StoredEvent, StreamId, TimerOp, check_command_id, directory::Shape, fingerprint, hlc,
 };
 
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
@@ -11,6 +11,7 @@ use crate::archive::{self, HistoryEntry, Log, SegmentRef};
 mod control;
 mod discover;
 mod merge;
+mod park;
 
 pub use discover::{Cursor, DiscoverStep};
 pub use merge::{MergeStep, PullStep};
@@ -18,12 +19,16 @@ pub use merge::{MergeStep, PullStep};
 use crate::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary, HostError,
     Lane, LaneReport, Note, Receipt, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
-    schema::{STATEMENTS, UPGRADES},
+    schema::{INDEXES, STATEMENTS, UPGRADES},
 };
 
 const DRAIN_JOB: &str = "drain";
 /// Deletes receipts older than the retention window.
 const PRUNE_JOB: &str = "prune";
+/// A finished saga's: empty the object once its retention has passed.
+const FORGET_JOB: &str = "forget";
+/// The local lane of a saga's outcome steps.
+const LOCAL_LANE: &str = "~local";
 /// Receipts deleted per prune run (more are left for the next alarm).
 const PRUNE_BATCH: u64 = 5_000;
 /// Job: seal old history into the archive.
@@ -33,6 +38,14 @@ const ARCHIVE_RETRY: Millis = 30_000;
 /// Job: rebuild state from history after a `STATE_REV` (view `REV`) change, a page at a time.
 const REFOLD_JOB: &str = "refold";
 const HOUR: Millis = 60 * 60 * 1_000;
+/// Lanes starting with this are local: the object runs them itself ([`Object::run_local`]).
+const LOCAL: &str = "~";
+/// A timer's lane: `~timer:{key}`, one timer each.
+const TIMER: &str = "~timer:";
+
+fn timer_lane(key: &str) -> String {
+    format!("{TIMER}{key}")
+}
 /// Command name used to fingerprint `record` calls (`$` cannot appear in registered names).
 const RECORD_COMMAND: &str = "$record";
 
@@ -106,6 +119,11 @@ pub struct Limits {
     pub merge_rows: usize,
     /// Feeds above which a merge key tells its run it is hot. Platforms keep the default.
     pub hot_feeds: u64,
+    /// How long a view key keeps an event parked for a cause that neither arrives nor is
+    /// skipped: a mark forged into a client's token, or a cause lost. It is then applied out of
+    /// order, and platforms log it. Longer than the retry window, so that a genuine cause is
+    /// delivered or skipped first.
+    pub park_timeout: Millis,
     /// The backfill directory's shape. Platforms keep the default: changing it once nodes exist
     /// would strand every listing. Tests shrink it.
     pub directory: Shape,
@@ -134,6 +152,7 @@ impl Default for Limits {
             feed_page: 100,
             merge_rows: 200,
             hot_feeds: 1_000,
+            park_timeout: 15 * 60 * 1_000,
             directory: Shape::default(),
         }
     }
@@ -200,14 +219,42 @@ pub enum RefoldStep {
     Done,
 }
 
-/// What an object's alarm would do now ([`Object::work`]): the lanes whose head is due and the
-/// background jobs due (refold, archive), each with the time it fell due, and when the next
-/// piece of work falls due.
+/// What an object's alarm would do now ([`Object::work`]), each piece with the time it fell
+/// due.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Work {
+    /// Delivery lanes whose head is due.
     pub lanes: Vec<(String, Millis)>,
+    /// Background jobs due (refold, archive, ...), and local lanes whose head is due
+    /// ([`Object::run_local`]), by lane name.
     pub background: Vec<(String, Millis)>,
+    /// Timers not yet fired, by lane, whenever they fall due. A timer that fired and failed is
+    /// retried like a delivery, and listed under `background` from then on.
+    pub timers: Vec<(String, Millis)>,
+    /// When the next lane or job that is not due yet falls due (timers aside).
     pub next_at: Option<Millis>,
+}
+
+/// What one local step did ([`Object::run_local`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalStep {
+    /// The lane is empty, or its head is not due.
+    Idle,
+    /// A timer's command for this aggregate was handled: accepted (a duplicate, if it had been
+    /// already), or refused by `decide`.
+    Handled { command: String, response: CommandResponse },
+    /// A timer for another object fired: its message joined the end of the lane to `target`.
+    Moved { target: String },
+    /// A saga ran a step: a command's outcome, or a timer.
+    Stepped,
+}
+
+/// What became of a message that failed.
+enum Failed {
+    /// "Not yet": retried later, no attempt counted.
+    Deferred,
+    Retrying,
+    Dead(DeadLetter),
 }
 
 /// A method's result plus the alarm the platform must arm in the same transaction.
@@ -243,6 +290,25 @@ pub struct Object {
     name: String,
     limits: Limits,
     ready: Cell<bool>,
+    /// What to warn of since [`Object::take_warnings`] last asked.
+    warnings: Cell<Warnings>,
+}
+
+/// What a platform logs after a transaction ([`Object::take_warnings`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Warnings {
+    /// Marks dropped to keep a message under [`crucible_core::MAX_MARKS`]: each one weakens
+    /// causal order for its target.
+    pub dropped_marks: usize,
+    /// Parked events applied out of order after [`Limits::park_timeout`]: their cause never
+    /// arrived.
+    pub overdue: usize,
+}
+
+impl Warnings {
+    pub fn any(&self) -> bool {
+        self.dropped_marks > 0 || self.overdue > 0
+    }
 }
 
 impl Object {
@@ -256,7 +322,14 @@ impl Object {
             return Err(HostError::UnknownObject(name));
         }
         model.check_object_name(&address)?;
-        Ok(Self { model, address, name, limits: Limits::default(), ready: Cell::new(false) })
+        Ok(Self {
+            model,
+            address,
+            name,
+            limits: Limits::default(),
+            ready: Cell::new(false),
+            warnings: Cell::new(Warnings::default()),
+        })
     }
 
     /// Build the object an incoming object name refers to.
@@ -307,6 +380,25 @@ impl Object {
     /// Forget cached knowledge about storage (call after an externally caused rollback).
     pub fn invalidate(&self) {
         self.ready.set(false);
+        self.warnings.set(Warnings::default());
+    }
+
+    /// What the transactions since the last call have to warn of. Platforms log it after each
+    /// transaction that commits.
+    pub fn take_warnings(&self) -> Warnings {
+        self.warnings.take()
+    }
+
+    fn dropped_marks(&self, count: usize) {
+        let mut warnings = self.warnings.get();
+        warnings.dropped_marks = warnings.dropped_marks.saturating_add(count);
+        self.warnings.set(warnings);
+    }
+
+    fn overdue(&self, count: usize) {
+        let mut warnings = self.warnings.get();
+        warnings.overdue = warnings.overdue.saturating_add(count);
+        self.warnings.set(warnings);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -326,9 +418,21 @@ impl Object {
         if ahead > self.limits.max_drift {
             return Err(HostError::ClockDrift { ahead, limit: self.limits.max_drift });
         }
-        self.guard(|| {
-            self.handle_parts(conn, &request.command, &request.payload, &request.meta, now)
-        })
+        let marks = request.meta.marks.len();
+        if marks > crucible_core::MAX_MARKS {
+            return Err(HostError::TooManyMarks { marks, limit: crucible_core::MAX_MARKS });
+        }
+        // A caller's marks may name view keys only. A view key gives up on a cause that never
+        // comes ([`Limits::park_timeout`]); a projection's batch would wait for it forever.
+        let viewed;
+        let meta = if request.meta.marks.iter().all(|mark| mark.target.starts_with("view:")) {
+            &request.meta
+        } else {
+            let marks = request.meta.marks.iter().filter(|mark| mark.target.starts_with("view:"));
+            viewed = SendMeta { marks: marks.cloned().collect(), ..request.meta.clone() };
+            &viewed
+        };
+        self.guard(|| self.handle_parts(conn, &request.command, &request.payload, meta, now))
     }
 
     /// Append already-decided events (imports, story `given`). Idempotent by `meta.command_id`.
@@ -499,6 +603,8 @@ impl Object {
             )?;
         }
         let events = commit.events.len() as u64;
+        let timers = commit.timers;
+        self.dropped_marks(commit.dropped_marks);
         // Marks before lagging routes' deliveries are dropped: a read after the token waits
         // until backfill has applied the write.
         let token = Token::of_outbox(&commit.outbox).with_hlc(clock).encode();
@@ -527,6 +633,10 @@ impl Object {
             None if !scheduled.is_empty() || discovering => self.next_alarm(conn)?,
             alarm => alarm,
         };
+        if !timers.is_empty() {
+            self.stage_timers(conn, &timers, now)?;
+            alarm = self.next_alarm(conn)?;
+        }
         if self.schedule_archive(conn, now)? {
             alarm = self.next_alarm(conn)?;
         }
@@ -585,8 +695,19 @@ impl Object {
                 };
                 Ok(Applied { value: note, alarm: applied.alarm })
             }
-            (ObjectKind::View | ObjectKind::Policy, Message::Event { source, event }) => {
-                self.consume(conn, source, event, now)
+            (
+                ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga,
+                Message::Event { source, event, marks },
+            ) => self.consume(conn, source, event, marks, now),
+            (ObjectKind::View, Message::Skipped { source, seq, error, projection: None }) => {
+                self.skipped(conn, source, *seq, error, now)
+            }
+            (_, Message::Skipped { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a skipped cause",
+            }),
+            (_, Message::Timeout { .. } | Message::Outcome { .. }) => {
+                Err(HostError::WrongMessage { object: self.name.clone(), message: "a local step" })
             }
             (_, Message::Command { .. }) => {
                 Err(HostError::WrongMessage { object: self.name.clone(), message: "a command" })
@@ -611,6 +732,7 @@ impl Object {
         conn: &dyn SqlConn,
         source: &StreamId,
         event: &StoredEvent,
+        marks: &[crucible_core::Mark],
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         let kit = self.consumer_kit()?;
@@ -620,11 +742,11 @@ impl Object {
         }
         // A view key waiting for, or merging, a backfill's history buffers live deliveries.
         if self.is_merge_key()
-            && let Some(buffered) = self.buffer_unless_done(conn, source, event, now)?
+            && let Some(buffered) = self.buffer_unless_done(conn, source, event, marks, now)?
         {
             return Ok(buffered);
         }
-        self.apply_events(conn, kit, &[(source.clone(), event.clone())], now)
+        self.apply_events(conn, kit, &[(source.clone(), event.clone(), marks.to_vec())], now)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -646,12 +768,52 @@ impl Object {
         for outgoing in outbox {
             let (target, body) = self.outbox_row(outgoing)?;
             conn.exec(
-                "INSERT INTO crucible_outbox (target, body, attempts, next_at) VALUES (?1, ?2, 0, ?3)",
+                "INSERT INTO crucible_outbox (target, lane, body, attempts, next_at)
+                 VALUES (?1, ?1, ?2, 0, ?3)",
                 &[target.into(), body.into(), SqlValue::int(now)],
             )?;
         }
         self.schedule_drain(conn, now)?;
         self.next_alarm(conn)
+    }
+
+    /// Stage `timers` in the transaction that scheduled them, in order: each in its own lane
+    /// (`~timer:{key}`), replacing the key's pending timer; a cancel deletes it. A message the
+    /// platform could never deliver fails the commit, as [`Object::enqueue`] does.
+    fn stage_timers(
+        &self,
+        conn: &dyn SqlConn,
+        timers: &[TimerOp],
+        now: Millis,
+    ) -> Result<(), HostError> {
+        let mut earliest: Option<Millis> = None;
+        for op in timers {
+            match op {
+                TimerOp::Schedule(timer) => {
+                    let lane = timer_lane(&timer.key);
+                    let (target, body) = self.outbox_row(&timer.outgoing)?;
+                    let at = timer.when.resolve(now);
+                    conn.exec(
+                        "DELETE FROM crucible_outbox WHERE lane = ?1",
+                        &[lane.as_str().into()],
+                    )?;
+                    conn.exec(
+                        "INSERT INTO crucible_outbox (target, lane, body, attempts, next_at)
+                         VALUES (?1, ?2, ?3, 0, ?4)",
+                        &[target.into(), lane.into(), body.into(), SqlValue::int(at)],
+                    )?;
+                    earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
+                }
+                TimerOp::Cancel(key) => {
+                    let lane = timer_lane(key);
+                    conn.exec("DELETE FROM crucible_outbox WHERE lane = ?1", &[lane.into()])?;
+                }
+            }
+        }
+        if let Some(at) = earliest {
+            self.schedule_drain(conn, at.max(now))?;
+        }
+        Ok(())
     }
 
     /// An outbox row's lane and body, refused with [`HostError::TooLarge`] if the platform could
@@ -689,13 +851,145 @@ impl Object {
         Ok((self.model.target_name(&outgoing.target), body))
     }
 
-    fn schedule_drain(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
+    /// Make the drain job due at `at`, or earlier if it already is.
+    fn schedule_drain(&self, conn: &dyn SqlConn, at: Millis) -> Result<(), HostError> {
         conn.exec(
             "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
              ON CONFLICT (name) DO UPDATE SET due_at = MIN(due_at, excluded.due_at)",
-            &[DRAIN_JOB.into(), SqlValue::int(now)],
+            &[DRAIN_JOB.into(), SqlValue::int(at)],
         )?;
         Ok(())
+    }
+
+    /// Re-arm the drain job for the earliest lane head, local lanes and timers included (or
+    /// drop it when the outbox is empty). Returns how many rows the outbox holds.
+    fn rearm_drain(&self, conn: &dyn SqlConn, now: Millis) -> Result<u64, HostError> {
+        let next = conn.query(
+            "SELECT MIN(o.next_at), (SELECT COUNT(*) FROM crucible_outbox) FROM crucible_outbox o
+             WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.lane = o.lane)",
+            &[],
+        )?;
+        let row = next.first().ok_or_else(|| HostError::corrupt("outbox summary"))?;
+        let cols = Cols::new(row, "outbox summary");
+        match cols.get(0)? {
+            SqlValue::Null => {
+                conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[DRAIN_JOB.into()])?
+            }
+            value => {
+                let due = value.as_u64().ok_or_else(|| HostError::corrupt("outbox next_at"))?;
+                conn.exec(
+                    "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
+                     ON CONFLICT (name) DO UPDATE SET due_at = excluded.due_at",
+                    &[DRAIN_JOB.into(), SqlValue::int(due.max(now))],
+                )?;
+            }
+        }
+        cols.u64(1)
+    }
+
+    /// Outbox row `id` (to `target`, carrying `body`) was dead-lettered. If others may wait on
+    /// it (an event for a view key, a projection's statements), put `Message::Skipped` at its
+    /// place in the lane, so they are dead-lettered too rather than wait forever. A dead
+    /// `Skipped` is not replaced.
+    fn skip_in_place(
+        &self,
+        conn: &dyn SqlConn,
+        id: i64,
+        target: &str,
+        body: &str,
+        error: &str,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        let Ok(message) = serde_json::from_str::<Message>(body) else { return Ok(()) };
+        let skipped = match message {
+            Message::Event { source, event, .. }
+                if self
+                    .model
+                    .parse_object_name(target)
+                    .is_some_and(|address| address.kind == ObjectKind::View) =>
+            {
+                Message::Skipped {
+                    source,
+                    seq: event.seq,
+                    error: error.to_string(),
+                    projection: None,
+                }
+            }
+            Message::Project { projection, source, seq, .. } => Message::Skipped {
+                source,
+                seq,
+                error: error.to_string(),
+                projection: Some(projection),
+            },
+            _ => return Ok(()),
+        };
+        let body = serde_json::to_string(&skipped).map_err(HostError::corrupt)?;
+        conn.exec(
+            "INSERT INTO crucible_outbox (id, target, lane, body, attempts, next_at)
+             VALUES (?1, ?2, ?2, ?3, 0, ?4)",
+            &[id.into(), target.into(), body.into(), SqlValue::int(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failed attempt at outbox row `id`: wait without counting it (`defer`), back off,
+    /// or dead-letter it once it is not `retryable` or out of attempts. `None` if the row is gone.
+    fn fail_row(
+        &self,
+        conn: &dyn SqlConn,
+        id: i64,
+        error: &str,
+        retryable: bool,
+        defer: Option<Millis>,
+        now: Millis,
+    ) -> Result<Option<Failed>, HostError> {
+        let rows = conn.query(
+            "SELECT target, body, attempts FROM crucible_outbox WHERE id = ?1",
+            &[id.into()],
+        )?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let cols = Cols::new(row, "outbox row");
+        if let Some(wait) = defer {
+            // "Not yet" (the target is full, or refolding): wait, but it is no attempt.
+            conn.exec(
+                "UPDATE crucible_outbox SET next_at = ?1, last_error = ?2 WHERE id = ?3",
+                &[SqlValue::int(now.saturating_add(wait)), error.into(), id.into()],
+            )?;
+            return Ok(Some(Failed::Deferred));
+        }
+        let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
+        if !retryable || attempts >= self.limits.max_attempts {
+            let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
+            conn.exec(
+                "INSERT INTO crucible_dead (target, body, attempts, error, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    target.as_str().into(),
+                    body.as_str().into(),
+                    attempts.into(),
+                    error.into(),
+                    SqlValue::int(now),
+                ],
+            )?;
+            conn.exec("DELETE FROM crucible_outbox WHERE id = ?1", &[id.into()])?;
+            self.skip_in_place(conn, id, &target, &body, error, now)?;
+            return Ok(Some(Failed::Dead(DeadLetter {
+                target,
+                message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
+                attempts,
+                error: error.to_string(),
+            })));
+        }
+        conn.exec(
+            "UPDATE crucible_outbox SET attempts = ?1, next_at = ?2, last_error = ?3 WHERE id = ?4",
+            &[
+                attempts.into(),
+                SqlValue::int(now.saturating_add(self.limits.backoff(attempts))),
+                error.into(),
+                id.into(),
+            ],
+        )?;
+        Ok(Some(Failed::Retrying))
     }
 
     /// Refuse to write once storage reaches the budget ([`Limits::storage_budget`]).
@@ -729,10 +1023,11 @@ impl Object {
             self.prepare(conn)?;
             let discovering = self.check_routes(conn, now)?;
             // A lane is due when its *head* is due: later rows never overtake a backed-off head.
+            // Local lanes are the object's own to run ([`Object::run_local`]).
             let heads = conn.query(
-                "SELECT o.target FROM crucible_outbox o
-                 WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.target = o.target)
-                   AND o.next_at <= ?1
+                "SELECT o.lane FROM crucible_outbox o
+                 WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.lane = o.lane)
+                   AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
                  ORDER BY o.id LIMIT ?2",
                 &[SqlValue::int(now), SqlValue::int(self.limits.lanes as u64)],
             )?;
@@ -765,13 +1060,14 @@ impl Object {
             let discovering = self.check_routes(conn, now)?;
             let alarm = if discovering { self.next_alarm(conn)? } else { None };
             let head = conn.query(
-                "SELECT next_at FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT 1",
+                "SELECT next_at FROM crucible_outbox WHERE lane = ?1 ORDER BY id LIMIT 1",
                 &[target.into()],
             )?;
             let due = match head.first() {
                 Some(row) => Cols::new(row, "outbox head").u64(0)? <= now,
                 None => false,
             };
+            let due = due && !target.starts_with(LOCAL);
             let lane = if due { self.lane(conn, target)? } else { None };
             Ok(Applied { value: lane, alarm })
         })
@@ -782,7 +1078,7 @@ impl Object {
         // Sizes first, so a lane of large messages is cut at `lane_bytes` without loading the
         // messages past the cut.
         let sizes = conn.query(
-            "SELECT id, length(body) FROM crucible_outbox WHERE target = ?1 ORDER BY id LIMIT ?2",
+            "SELECT id, length(body) FROM crucible_outbox WHERE lane = ?1 ORDER BY id LIMIT ?2",
             &[target.into(), SqlValue::int(self.limits.rows_per_lane as u64)],
         )?;
         let (mut last, mut bytes) = (None, 0usize);
@@ -796,7 +1092,7 @@ impl Object {
         }
         let Some(last) = last else { return Ok(None) };
         let rows = conn.query(
-            "SELECT id, body FROM crucible_outbox WHERE target = ?1 AND id <= ?2 ORDER BY id",
+            "SELECT id, body FROM crucible_outbox WHERE lane = ?1 AND id <= ?2 ORDER BY id",
             &[target.into(), last.into()],
         )?;
         let mut items = Vec::with_capacity(rows.len());
@@ -816,24 +1112,29 @@ impl Object {
                 return Ok(Work::default());
             }
             let heads = conn.query(
-                "SELECT o.target, o.next_at FROM crucible_outbox o
-                 WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.target = o.target)
+                "SELECT o.lane, o.next_at, o.attempts FROM crucible_outbox o
+                 WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.lane = o.lane)
                  ORDER BY o.id",
                 &[],
             )?;
             let mut work = Work::default();
             for head in &heads {
                 let cols = Cols::new(head, "outbox head");
-                let at = cols.u64(1)?;
-                if at <= now {
-                    work.lanes.push((cols.str(0)?.to_string(), at));
-                } else {
+                let (lane, at) = (cols.str(0)?.to_string(), cols.u64(1)?);
+                if lane.starts_with(TIMER) && cols.u64(2)? == 0 {
+                    work.timers.push((lane, at));
+                } else if at > now {
                     work.next_at = Some(work.next_at.map_or(at, |next| next.min(at)));
+                } else if lane.starts_with(LOCAL) {
+                    work.background.push((lane, at));
+                } else {
+                    work.lanes.push((lane, at));
                 }
             }
             let jobs = conn.query(
-                "SELECT name, due_at FROM crucible_jobs WHERE name NOT IN (?1, ?2) ORDER BY due_at",
-                &[DRAIN_JOB.into(), PRUNE_JOB.into()],
+                "SELECT name, due_at FROM crucible_jobs WHERE name NOT IN (?1, ?2, ?3)
+                 ORDER BY due_at",
+                &[DRAIN_JOB.into(), PRUNE_JOB.into(), FORGET_JOB.into()],
             )?;
             for job in &jobs {
                 let cols = Cols::new(job, "job");
@@ -865,71 +1166,40 @@ impl Object {
             for report in reports {
                 for id in &report.delivered {
                     let deleted = conn.query(
-                        "DELETE FROM crucible_outbox WHERE id = ?1 RETURNING id",
+                        "DELETE FROM crucible_outbox WHERE id = ?1 RETURNING body",
                         &[(*id).into()],
                     )?;
-                    if deleted.is_empty() {
-                        continue;
-                    }
+                    let Some(row) = deleted.first() else { continue };
                     summary.delivered += 1;
+                    // A saga hears what became of its command once: with the row.
+                    if self.address.kind == ObjectKind::Saga
+                        && let Some((_, outcome)) =
+                            report.outcomes.iter().find(|(answered, _)| answered == id)
+                    {
+                        let sent: Message = Cols::new(row, "outbox row").decode(0)?;
+                        self.stage_outcome(conn, sent, outcome.clone(), now)?;
+                    }
                     // The receiver's answers (a backfill report, a `Settled`), applied once: with
                     // the row.
-                    for (_, answer) in report.answers.iter().filter(|(answered, _)| answered == id) {
+                    for (_, answer) in report.answers.iter().filter(|(answered, _)| answered == id)
+                    {
                         self.control(conn, answer, now)?;
                     }
                 }
                 let Some(failure) = &report.failure else { continue };
-                let rows = conn.query(
-                    "SELECT target, body, attempts FROM crucible_outbox WHERE id = ?1",
-                    &[failure.id.into()],
+                let failed = self.fail_row(
+                    conn,
+                    failure.id,
+                    &failure.error,
+                    failure.retryable,
+                    failure.defer,
+                    now,
                 )?;
-                let Some(row) = rows.first() else { continue };
-                let cols = Cols::new(row, "outbox row");
-                if let Some(wait) = failure.defer {
-                    // "Not yet" (the target is full, or refolding): wait, but it is no attempt.
-                    conn.exec(
-                        "UPDATE crucible_outbox SET next_at = ?1, last_error = ?2 WHERE id = ?3",
-                        &[
-                            SqlValue::int(now.saturating_add(wait)),
-                            failure.error.as_str().into(),
-                            failure.id.into(),
-                        ],
-                    )?;
-                    summary.deferred += 1;
-                    continue;
-                }
-                let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
-                if !failure.retryable || attempts >= self.limits.max_attempts {
-                    let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
-                    conn.exec(
-                        "INSERT INTO crucible_dead (target, body, attempts, error, at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        &[
-                            target.as_str().into(),
-                            body.as_str().into(),
-                            attempts.into(),
-                            failure.error.as_str().into(),
-                            SqlValue::int(now),
-                        ],
-                    )?;
-                    conn.exec("DELETE FROM crucible_outbox WHERE id = ?1", &[failure.id.into()])?;
-                    summary.dead.push(DeadLetter {
-                        target,
-                        message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
-                        attempts,
-                        error: failure.error.clone(),
-                    });
-                } else {
-                    conn.exec(
-                        "UPDATE crucible_outbox SET attempts = ?1, next_at = ?2, last_error = ?3 WHERE id = ?4",
-                        &[
-                            attempts.into(),
-                            SqlValue::int(now.saturating_add(self.limits.backoff(attempts))),
-                            failure.error.as_str().into(),
-                            failure.id.into(),
-                        ],
-                    )?;
-                    summary.retrying += 1;
+                match failed {
+                    None => {}
+                    Some(Failed::Deferred) => summary.deferred += 1,
+                    Some(Failed::Retrying) => summary.retrying += 1,
+                    Some(Failed::Dead(dead)) => summary.dead.push(dead),
                 }
             }
 
@@ -937,27 +1207,274 @@ impl Object {
                 self.resume_discovery(conn, now)?;
                 self.settle_pokes(conn, now)?;
             }
-            let next = conn.query(
-                "SELECT MIN(o.next_at), (SELECT COUNT(*) FROM crucible_outbox) FROM crucible_outbox o
-                 WHERE o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.target = o.target)",
-                &[],
-            )?;
-            let row = next.first().ok_or_else(|| HostError::corrupt("outbox summary"))?;
-            let cols = Cols::new(row, "outbox summary");
-            summary.remaining = cols.u64(1)?;
+            summary.remaining = self.rearm_drain(conn, now)?;
             summary.pruned = self.prune_receipts(conn, now)?;
-            match cols.get(0)? {
-                SqlValue::Null => conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[DRAIN_JOB.into()])?,
-                value => {
-                    let due = value.as_u64().ok_or_else(|| HostError::corrupt("outbox next_at"))?;
-                    conn.exec(
-                        "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
-                         ON CONFLICT (name) DO UPDATE SET due_at = excluded.due_at",
-                        &[DRAIN_JOB.into(), SqlValue::int(due.max(now))],
-                    )?;
-                }
+            if self.address.kind == ObjectKind::View {
+                self.release_if_due(conn, now)?;
+            }
+            if self.forget_if_due(conn, now)? {
+                return Ok(Applied::new(summary));
             }
             Ok(Applied { value: summary, alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    /// A saga's snapshot shows its state and whether it finished, not its stored record.
+    fn snapshot(&self, snapshot: Snapshot) -> Result<Snapshot, HostError> {
+        if self.address.kind != ObjectKind::Saga {
+            return Ok(snapshot);
+        }
+        let record = SagaRecord::decode(&snapshot.state)?;
+        Ok(Snapshot { state: record.state, finished: record.finished, ..snapshot })
+    }
+
+    /// The saga's command `sent` was answered with `outcome`: stage the step that hears it.
+    fn stage_outcome(
+        &self,
+        conn: &dyn SqlConn,
+        sent: Message,
+        outcome: Outcome,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        let Message::Command { command, payload, .. } = sent else { return Ok(()) };
+        let body = serde_json::to_string(&Message::Outcome { command, payload, outcome })
+            .map_err(HostError::corrupt)?;
+        conn.exec(
+            "INSERT INTO crucible_outbox (target, lane, body, attempts, next_at)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            &[self.name.as_str().into(), LOCAL_LANE.into(), body.into(), SqlValue::int(now)],
+        )?;
+        Ok(())
+    }
+
+    /// One saga step (an outcome or a timer), in this transaction: `step` updates the stored
+    /// record and says what to send and which timers change. Stamped after `stamp` and the
+    /// saga's own clock.
+    fn saga_step(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+        stamp: u64,
+        step: impl FnOnce(
+            &dyn ConsumerKit,
+            &str,
+            &mut Json,
+            u64,
+        ) -> Result<crucible_core::Reaction, crucible_core::KitError>,
+    ) -> Result<(), HostError> {
+        let kit = self.consumer_kit()?;
+        self.check_storage(conn)?;
+        let mut current = self.load_consumer(conn, kit)?;
+        let hlc = current.hlc.max(stamp);
+        let before = current.state.clone();
+        let reaction = step(kit, &self.address.key, &mut current.state, hlc)?;
+        self.dropped_marks(reaction.dropped_marks);
+        if current.state == before {
+            // Finished, or never started: nothing to record.
+            return Ok(());
+        }
+        conn.exec(
+            "UPDATE crucible_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?3) WHERE id = 1",
+            &[
+                SqlValue::int(current.version.saturating_add(1)),
+                self.encode("state", &current.state)?.into(),
+                SqlValue::int(hlc),
+            ],
+        )?;
+        self.enqueue(conn, &reaction.outbox, now)?;
+        self.stage_timers(conn, &reaction.timers, now)?;
+        self.saga_finished(conn, &before, &current.state, now)
+    }
+
+    /// If a saga's step finished it: schedule the job that empties the object once its
+    /// retention has passed (at least a retry window and an hour, so no redelivery outlives it).
+    pub(super) fn saga_finished(
+        &self,
+        conn: &dyn SqlConn,
+        before: &Json,
+        after: &Json,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        if self.address.kind != ObjectKind::Saga
+            || SagaRecord::decode(before)?.finished
+            || !SagaRecord::decode(after)?.finished
+        {
+            return Ok(());
+        }
+        let floor = self.limits.retry_window().saturating_add(HOUR);
+        let retention = self.consumer_kit()?.retention().unwrap_or(floor).max(floor);
+        conn.exec(
+            "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET due_at = excluded.due_at",
+            &[FORGET_JOB.into(), SqlValue::int(now.saturating_add(retention))],
+        )?;
+        Ok(())
+    }
+
+    /// If a finished saga's retention has passed: drop its tables, so it holds nothing and
+    /// reads as never written. Waits another retry window while its outbox still holds rows.
+    /// True if the object is now empty.
+    fn forget_if_due(&self, conn: &dyn SqlConn, now: Millis) -> Result<bool, HostError> {
+        let due = conn.query(
+            "SELECT 1 FROM crucible_jobs WHERE name = ?1 AND due_at <= ?2",
+            &[FORGET_JOB.into(), SqlValue::int(now)],
+        )?;
+        if due.is_empty() {
+            return Ok(false);
+        }
+        if !conn.query("SELECT 1 FROM crucible_outbox LIMIT 1", &[])?.is_empty() {
+            conn.exec(
+                "UPDATE crucible_jobs SET due_at = ?1 WHERE name = ?2",
+                &[SqlValue::int(now.saturating_add(self.limits.retry_window())), FORGET_JOB.into()],
+            )?;
+            return Ok(false);
+        }
+        conn.exec("DELETE FROM crucible_jobs", &[])?;
+        let tables = conn.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'crucible_%'",
+            &[],
+        )?;
+        for table in &tables {
+            let name = Cols::new(table, "table").str(0)?.to_string();
+            // Names come from this database; only plain identifiers are interpolated.
+            if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                conn.exec(&format!("DROP TABLE {name}"), &[])?;
+            }
+        }
+        self.invalidate();
+        Ok(true)
+    }
+
+    /// The local lanes whose head is due, oldest first: timers whose time has come, and saga
+    /// steps. Run each with [`Object::run_local`].
+    pub fn due_local(&self, conn: &dyn SqlConn, now: Millis) -> Result<Vec<String>, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(Vec::new());
+            }
+            self.prepare(conn)?;
+            let heads = conn.query(
+                "SELECT o.lane FROM crucible_outbox o
+                 WHERE o.lane LIKE '~%' AND o.next_at <= ?1
+                   AND o.id = (SELECT MIN(i.id) FROM crucible_outbox i WHERE i.lane = o.lane)
+                 ORDER BY o.next_at, o.id",
+                &[SqlValue::int(now)],
+            )?;
+            heads.iter().map(|row| Ok(Cols::new(row, "local lane").str(0)?.to_string())).collect()
+        })
+    }
+
+    /// One local step, in this transaction: the head of local lane `lane`, if it is due.
+    ///
+    /// - A timer for this object: its command is handled as a delivered one is (its receipt
+    ///   dedupes it), and `decide` may refuse it.
+    /// - A timer for another object (a policy's): its message moves to the end of the lane to
+    ///   its target, due now, behind whatever was staged before it fired.
+    ///
+    /// The row is deleted in the same transaction. If the step fails, the platform rolls back
+    /// and calls [`Object::local_failed`] in a transaction of its own.
+    pub fn run_local(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        now: Millis,
+    ) -> Result<Applied<LocalStep>, HostError> {
+        self.guard(|| {
+            let idle = || Ok(Applied::new(LocalStep::Idle));
+            if !lane.starts_with(LOCAL) || !self.exists(conn)? {
+                return idle();
+            }
+            self.prepare(conn)?;
+            let rows = conn.query(
+                "SELECT id, target, body, next_at FROM crucible_outbox WHERE lane = ?1
+                 ORDER BY id LIMIT 1",
+                &[lane.into()],
+            )?;
+            let Some(row) = rows.first() else { return idle() };
+            let cols = Cols::new(row, "local step");
+            if cols.u64(3)? > now {
+                return idle();
+            }
+            let (id, target) = (cols.i64(0)?, cols.str(1)?.to_string());
+            let step = if target != self.name {
+                // Inserted before the delete, so it takes an id after every row staged so far.
+                conn.exec(
+                    "INSERT INTO crucible_outbox (target, lane, body, attempts, next_at)
+                     SELECT target, target, body, 0, ?2 FROM crucible_outbox WHERE id = ?1",
+                    &[id.into(), SqlValue::int(now)],
+                )?;
+                conn.exec("DELETE FROM crucible_outbox WHERE id = ?1", &[id.into()])?;
+                LocalStep::Moved { target }
+            } else {
+                let message: Message = cols.decode(2)?;
+                conn.exec("DELETE FROM crucible_outbox WHERE id = ?1", &[id.into()])?;
+                match (self.address.kind, message) {
+                    (ObjectKind::Saga, Message::Timeout { key }) => {
+                        self.saga_step(conn, now, 0, |kit, key_, state, hlc| {
+                            kit.timeout(key_, state, &key, hlc)
+                        })?;
+                        LocalStep::Stepped
+                    }
+                    (ObjectKind::Saga, Message::Outcome { command, payload, outcome }) => {
+                        let stamp = match &outcome {
+                            Outcome::Accepted { hlc, .. } => *hlc,
+                            Outcome::Rejected { .. } => 0,
+                        };
+                        self.saga_step(conn, now, stamp, |kit, key, state, hlc| {
+                            kit.outcome(key, state, &command, &payload, &outcome, hlc)
+                        })?;
+                        LocalStep::Stepped
+                    }
+                    (ObjectKind::Aggregate, Message::Command { command, payload, meta }) => {
+                        let applied = self.handle_parts(conn, &command, &payload, &meta, now)?;
+                        // Derived ids are never reused by a deterministic `decide`.
+                        if let CommandResponse::CommandIdReused { command_id } = applied.value {
+                            return Err(HostError::CommandIdReused { command_id });
+                        }
+                        LocalStep::Handled { command, response: applied.value }
+                    }
+                    _ => {
+                        return Err(HostError::WrongMessage {
+                            object: self.name.clone(),
+                            message: "this local step",
+                        });
+                    }
+                }
+            };
+            self.rearm_drain(conn, now)?;
+            Ok(Applied { value: step, alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    /// A local step of `lane` failed with `error` (and rolled back): wait without counting an
+    /// attempt if the error says "not yet", back off, or dead-letter the step, as for a
+    /// delivery. Returns the dead letter, if it made one.
+    pub fn local_failed(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        error: &HostError,
+        now: Millis,
+    ) -> Result<Applied<Option<DeadLetter>>, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(Applied::new(None));
+            }
+            self.prepare(conn)?;
+            let head = conn.query(
+                "SELECT id FROM crucible_outbox WHERE lane = ?1 ORDER BY id LIMIT 1",
+                &[lane.into()],
+            )?;
+            let Some(row) = head.first() else { return Ok(Applied::new(None)) };
+            let id = Cols::new(row, "local step").i64(0)?;
+            let text = error.to_string();
+            let failed = self.fail_row(conn, id, &text, error.retryable(), error.defer(), now)?;
+            self.rearm_drain(conn, now)?;
+            let dead = match failed {
+                Some(Failed::Dead(dead)) => Some(dead),
+                _ => None,
+            };
+            Ok(Applied { value: dead, alarm: self.next_alarm(conn)? })
         })
     }
 
@@ -1002,7 +1519,7 @@ impl Object {
         match self.address.kind {
             ObjectKind::Aggregate => Some(Log::Events),
             ObjectKind::View => Some(Log::Inbox),
-            ObjectKind::Policy | ObjectKind::Directory | ObjectKind::Run => None,
+            ObjectKind::Policy | ObjectKind::Saga | ObjectKind::Directory | ObjectKind::Run => None,
         }
     }
 
@@ -1449,11 +1966,11 @@ impl Object {
                 ObjectKind::View | ObjectKind::Policy => {
                     let kit = self.consumer_kit()?;
                     for entry in &entries {
-                        kit.apply(&self.address.key, &mut state, &entry.source, &entry.event)?;
+                        kit.apply(&self.address.key, &mut state, &entry.source, &entry.event, &[])?;
                     }
                 }
-                // Framework objects keep no log, and never refold.
-                ObjectKind::Directory | ObjectKind::Run => {}
+                // Sagas and framework objects keep no log, and never refold.
+                ObjectKind::Saga | ObjectKind::Directory | ObjectKind::Run => {}
             }
             conn.exec(
                 "INSERT INTO crucible_refold (id, rev, through, state) VALUES (1, ?1, ?2, ?3)
@@ -1483,17 +2000,20 @@ impl Object {
         Ok(Applied { value: RefoldStep::Done, alarm: self.next_alarm(conn)? })
     }
 
-    /// Whether the object has work left: messages to deliver, or a job other than draining
-    /// and receipt pruning (archiving, refolding).
+    /// Whether the object has work left: messages to deliver or local steps to run (timers not
+    /// yet fired aside), or a job other than draining and receipt pruning (archiving,
+    /// refolding).
     pub fn busy(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
         self.guard(|| {
             if !self.exists(conn)? {
                 return Ok(false);
             }
+            // A timer waiting for its time is no work left: nothing can make it come sooner.
             let rows = conn.query(
-                "SELECT EXISTS (SELECT 1 FROM crucible_outbox)
-                     OR EXISTS (SELECT 1 FROM crucible_jobs WHERE name NOT IN (?1, ?2))",
-                &[PRUNE_JOB.into(), DRAIN_JOB.into()],
+                "SELECT EXISTS (SELECT 1 FROM crucible_outbox
+                                WHERE lane NOT LIKE '~timer:%' OR attempts > 0)
+                     OR EXISTS (SELECT 1 FROM crucible_jobs WHERE name NOT IN (?1, ?2, ?3))",
+                &[PRUNE_JOB.into(), DRAIN_JOB.into(), FORGET_JOB.into()],
             )?;
             let row = rows.first().ok_or_else(|| HostError::corrupt("busy"))?;
             Ok(Cols::new(row, "busy").u64(0)? == 1)
@@ -1512,18 +2032,18 @@ impl Object {
                 return self.read_framework(conn);
             }
             if !self.exists(conn)? {
-                return Ok(Snapshot { version: 0, state: self.initial_state()?, merging: false });
+                return self.snapshot(Snapshot::new(0, self.initial_state()?));
             }
             self.prepare(conn)?;
             let current = match self.address.kind {
                 ObjectKind::Aggregate => self.load_aggregate(conn, self.aggregate_kit()?)?,
                 _ => self.load_consumer(conn, self.consumer_kit()?)?,
             };
-            Ok(Snapshot {
-                version: current.version,
-                state: current.state,
+            let snapshot = Snapshot {
                 merging: self.merging(conn)?,
-            })
+                ..Snapshot::new(current.version, current.state)
+            };
+            self.snapshot(snapshot)
         })
     }
 
@@ -1617,14 +2137,15 @@ impl Object {
         })
     }
 
-    /// Messages waiting in the outbox, by lane (target name).
+    /// Messages waiting in the outbox, by lane: a delivery's is its target's name, a timer's
+    /// `~timer:{key}`.
     pub fn lanes(&self, conn: &dyn SqlConn) -> Result<Vec<(String, u64)>, HostError> {
         self.guard(|| {
             if !self.exists(conn)? {
                 return Ok(Vec::new());
             }
             let rows = conn.query(
-                "SELECT target, COUNT(*) FROM crucible_outbox GROUP BY target ORDER BY target",
+                "SELECT lane, COUNT(*) FROM crucible_outbox GROUP BY lane ORDER BY lane",
                 &[],
             )?;
             rows.iter()
@@ -1669,7 +2190,7 @@ impl Object {
     fn initial_state(&self) -> Result<Json, HostError> {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.initial()?,
-            ObjectKind::View | ObjectKind::Policy => {
+            ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga => {
                 self.consumer_kit()?.initial(&self.address.key)?
             }
             ObjectKind::Directory => serde_json::json!({ "split": false }),
@@ -1680,7 +2201,7 @@ impl Object {
     fn state_rev(&self) -> Result<u32, HostError> {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.state_rev(),
-            ObjectKind::View | ObjectKind::Policy => self.consumer_kit()?.rev(),
+            ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga => self.consumer_kit()?.rev(),
             ObjectKind::Directory | ObjectKind::Run => 0,
         })
     }
@@ -1765,6 +2286,9 @@ impl Object {
                 }
             }
         }
+        for statement in INDEXES {
+            conn.exec(statement, &[])?;
+        }
         self.ready.set(true);
         Ok(())
     }
@@ -1819,7 +2343,7 @@ impl Object {
                 conn.query("SELECT id, source, seq, event FROM crucible_inbox ORDER BY id", &[])?;
             for row in &rows {
                 let entry = inbox_entry(row)?;
-                kit.apply(&self.address.key, &mut state, &entry.source, &entry.event)?;
+                kit.apply(&self.address.key, &mut state, &entry.source, &entry.event, &[])?;
             }
             meta.state = state;
         }

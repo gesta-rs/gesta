@@ -15,8 +15,9 @@ suite is what says the Worker does the same.
 ## The scenarios
 
 The scenarios run over a small fixture model, `crucible_conformance::fixture`: ledgers that credit
-and debit, two views, and a policy that mirrors credits into a second ledger. It archives old
-history to an R2 binding, `ARCHIVE`.
+and debit, three views, a policy that mirrors credits into a second ledger, and a `Move` saga that
+moves money between two ledgers within a deadline. It archives old history to an R2 binding,
+`ARCHIVE`.
 
 | scenario | checks |
 |---|---|
@@ -29,27 +30,40 @@ history to an R2 binding, `ARCHIVE`.
 | `deliveries_keep_per_source_order` | a view sees each stream's events in order |
 | `policy_effects_apply_once` | a policy's command takes effect once, and a resend does not trigger it again |
 | `reads_after_a_token_see_the_write` | a read after a receipt's token waits until the view has applied it |
-| `nothing_was_dead_lettered` | runs last: no message from any scenario was dead-lettered |
+| `a_token_too_large_to_list_is_flagged` | a token past the mark cap carries its stamp alone, flagged, and a read after it is never caught up |
+| `object_names_over_1024_bytes_are_refused` | a name over 1,024 bytes answers 400; a commit that would reach one answers 413 and writes nothing |
+| `merge_views_backfill_by_themselves` | a view keyed across sources holds a new source's events until its backfill run passes, then applies each once |
+| `a_repeated_backfill_changes_nothing` | another backfill round over a complete view applies nothing twice |
+| `objects_are_touched_by_id` | objects woken by their platform id; an id with no object stays without one |
+| `a_saga_hears_replies_and_events_to_the_end` | a saga hears its commands' replies and an event, in order, and finishes |
+| `a_saga_finishes_on_a_rejection` | a saga hears its command's rejection and finishes |
+| `a_saga_times_out_once` | a saga's deadline fires once, and nothing fires after it finished |
+| `an_effect_never_reaches_a_view_before_its_cause` | a mirrored credit reaches a shared view key only after the credit that caused it |
+| `a_stuck_cause_dead_letters_what_waits_on_it` | a cause dead-lettered on its way dead-letters its effect at the key, once, and never applies it |
+| `nothing_was_dead_lettered` | runs last: no other scenario dead-lettered a message |
 
-Every id a run uses starts with the driver's run id, so runs against a deployment that keeps its
+Every id a run uses starts with the harness's run id, so runs against a deployment that keeps its
 state never collide.
 
-## The driver
+## The harness
 
-A platform joins the suite by implementing `Driver`:
+A platform joins the suite with a client of the fixture model, a
+[`Domain`](/guides/clients/), and the hooks a test needs besides. Together they are `Harness`:
 
 | method | does |
 |---|---|
-| `send(target, request)` | sends a command through the platform's front door |
-| `read(target)` | reads an object's version and state |
-| `read_after(target, token)` | reads a view key after a consistency token, without settling first |
+| `command`, `read`, `read_after` | the platform's `Domain`: send a command, read an object, read a view key after a token |
 | `settle()` | lets deliveries make progress: in memory, run until idle; over HTTP, wait |
+| `wait(millis)` | lets `millis` pass so timers due by then fire: in memory, the clock moves; over HTTP, a sleep |
 | `dead_letters()` | every message the platform gave up on, described for humans |
+| `dead_at(target)` | the dead letters one object holds |
+| `backfill(target)`, `backfill_status(target)` | start a backfill run, and read where it stands |
+| `touch(targets)` | wake objects by their platform id |
 | `patience()` | how many settle-and-check rounds an eventual check gets; default 1 |
 | `run_id()` | the prefix for every id this run touches |
 
-`run_all(&driver)` runs the scenarios in order and returns a `Report`, which prints one line per
-scenario (`ok` or `FAIL` with the reason). The driver's futures need not be `Send`.
+`run_all(&harness)` runs the scenarios in order and returns a `Report`, which prints one line per
+scenario (`ok` or `FAIL` with the reason). The harness's futures need not be `Send`.
 
 ## In memory
 
@@ -59,7 +73,9 @@ The suite's own test drives `crucible-memory`:
 ```
 
 It runs twice: calm, and under four seeds of injected faults, where 35% of deliveries fail and 35%
-of acknowledgements are lost. After each run every outbox must have drained.
+of acknowledgements are lost. It uses the conformance Worker's backoff (20 ms to 500 ms), so the
+clock a settle moves through retries stays inside the sagas' deadlines. After each run every outbox
+must have drained.
 
 ```bash
 cargo test -p crucible-conformance --test memory
@@ -92,13 +108,16 @@ cargo test -p crucible-conformance --test http -- --ignored
 | `CRUCIBLE_URL` | `http://127.0.0.1:8787` | where the Worker is |
 | `CRUCIBLE_PATIENCE` | `100` | rounds of 100 ms an eventual check gets |
 
-The HTTP driver sends commands to `POST /cmd/...`, reads objects through the admin route
-`GET /_crucible/read/...`, and reads after a token through `GET /view/{view}/{key}?after=`. It finds
-dead letters through `GET /_crucible/dead/...`, asking each object that sent messages in the run. After the scenarios, it waits for every outbox the run touched to drain.
+The HTTP harness wraps [`crucible_client::Http`](/guides/clients/): commands go to
+`POST /cmd/...`, objects are read through the admin route `GET /_crucible/read/...`, and reads
+after a token through `GET /view/{view}/{key}?after=`. It finds dead letters through
+`GET /_crucible/dead/...`, asking each ledger and saga that sent messages in the run. `wait` sleeps.
+After the scenarios, it waits for every outbox the run touched to drain.
 
-The same file has two more checks of the Worker. One shows that a panic in `decide` costs one
-request, answered with 500 or 503 well inside the call timeout, and leaves the object working. The
-other shows that a read after a token waits for the delivery.
+The same file has three more checks of the Worker. One shows that a panic in `decide` costs one
+request, answered with 500 or 503 well inside the call timeout, and leaves the object working.
+Another shows that a read after a token waits for the delivery. The third shows that a token too
+large to list its marks answers a read at once and still orders a command sent after it.
 
 To run the suite under injected faults, see [Chaos runs](/guides/chaos-runs/).
 
@@ -107,19 +126,20 @@ To run the suite under injected faults, see [Chaos runs](/guides/chaos-runs/).
 A scenario is an async function in `crates/crucible-conformance/src/scenarios.rs`:
 
 ```rust
-pub(crate) async fn my_scenario<D: Driver>(driver: &D) -> Outcome
+pub(crate) async fn my_scenario<H: Harness>(harness: &H) -> Outcome
 ```
 
-It talks to the platform only through the driver, and returns `Err` with a message a person can act
-on. Build ids with the file's `ids` helper, so they carry the run id and the scenario's name. Check
-eventual outcomes with its `read_until` helper, which settles and reads until a condition holds,
-within the driver's patience. Never wait with a fixed sleep.
+It talks to the platform only through the harness, and returns `Err` with a message a person can
+act on. Build ids with the file's `ids` helper, so they carry the run id and the scenario's name.
+Check eventual outcomes with its `read_until` helper, which settles and reads until a condition
+holds, within the harness's patience. Never wait with a fixed sleep: `harness.wait` is for
+letting a timer's time come, and a check after it still reads until its condition holds.
 
 Then:
 
 1. add the function's name to the `run!` list in `run_all`, in `src/lib.rs`, before
    `nothing_was_dead_lettered`;
-2. update the expected count in `tests/memory.rs` (`report.results.len()`, 10 today);
+2. update the expected count in `tests/memory.rs` (`report.results.len()`, 20 today);
 3. if the scenario needs something the fixture model lacks, add it to `src/fixture.rs`, and rebuild
    the conformance Worker.
 

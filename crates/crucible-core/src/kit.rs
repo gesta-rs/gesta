@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Address, BindingKind, Context, Json, KitError, Millis, ObjectKind, Statement, StreamId,
+    Address, BindingKind, Context, Json, KitError, Millis, ObjectKind, Statement, StreamId, When,
 };
 
 /// Who caused an event and when.
@@ -40,6 +40,61 @@ pub struct StoredEvent {
     pub meta: EventMeta,
 }
 
+/// Most marks a message carries ([`Mark::merge`]).
+pub const MAX_MARKS: usize = 512;
+
+/// A cause a message must wait for: its `target` (`view:{Name}/{key}`, or `projection:{Name}`)
+/// must have applied `source` through `seq` first. `hlc` is that event's stamp.
+///
+/// Commits make one for each ordered view key and projection an event is delivered to, and
+/// messages carry them on through policies, sagas and commands, so an effect is applied after
+/// its causes wherever they were routed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Mark {
+    pub target: String,
+    pub source: StreamId,
+    pub seq: u64,
+    pub hlc: u64,
+}
+
+impl Mark {
+    /// The target of a view key's marks.
+    pub fn view_target(view: &str, key: &str) -> String {
+        format!("view:{view}/{key}")
+    }
+
+    /// The target of a projection's marks.
+    pub fn projection_target(projection: &str) -> String {
+        format!("projection:{projection}")
+    }
+
+    /// Merge `more` into `marks`: one mark per (target, source), the highest `seq` (each source
+    /// is applied in order, so it covers the rest). At most [`MAX_MARKS`] stay, the newest by
+    /// `hlc`. Returns how many were dropped.
+    pub fn merge(marks: &mut Vec<Mark>, more: impl IntoIterator<Item = Mark>) -> usize {
+        let mut merged: std::collections::BTreeMap<(String, StreamId), Mark> =
+            std::collections::BTreeMap::new();
+        for mark in std::mem::take(marks).into_iter().chain(more) {
+            let key = (mark.target.clone(), mark.source.clone());
+            match merged.get(&key) {
+                Some(kept) if kept.seq >= mark.seq => {}
+                _ => {
+                    merged.insert(key, mark);
+                }
+            }
+        }
+        let mut all: Vec<Mark> = merged.into_values().collect();
+        let dropped = all.len().saturating_sub(MAX_MARKS);
+        if dropped > 0 {
+            all.sort_by(|a, b| b.hlc.cmp(&a.hlc).then_with(|| a.cmp(b)));
+            all.truncate(MAX_MARKS);
+            all.sort();
+        }
+        *marks = all;
+        dropped
+    }
+}
+
 /// Metadata travelling with a command.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SendMeta {
@@ -53,24 +108,76 @@ pub struct SendMeta {
     /// idempotency fingerprint.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub hlc: u64,
+    /// The causes this command inherited ([`Mark`]): what the command's deliveries must wait
+    /// for at their targets. Not part of the idempotency fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
 }
 
 /// What travels between objects through outboxes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
-    /// An aggregate's event, delivered to a view or policy key.
-    Event { source: StreamId, event: StoredEvent },
+    /// An aggregate's event, delivered to a view, policy or saga key, with the causes it must
+    /// wait for there ([`Mark`]).
+    Event {
+        source: StreamId,
+        event: StoredEvent,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<Mark>,
+    },
     /// A command sent by a policy to an aggregate.
     Command { command: String, payload: Json, meta: SendMeta },
     /// A message a policy enqueued, for a queue binding. Its `id` is the same every time the
     /// policy reacts to the same event, so consumers can dedupe (queues deliver at least once).
     Enqueue { id: String, body: Json, correlation_id: String },
-    /// What a projection made of event `seq` of `source`, for its database.
-    Project { projection: String, source: StreamId, seq: u64, statements: Vec<Statement> },
+    /// What a projection made of event `seq` of `source`, for its database, with the causes it
+    /// must wait for there ([`Mark`]).
+    Project {
+        projection: String,
+        source: StreamId,
+        seq: u64,
+        statements: Vec<Statement>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<Mark>,
+    },
+    /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
+    /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
+    /// order.
+    Skipped {
+        source: StreamId,
+        seq: u64,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projection: Option<String>,
+    },
     /// Backfill's own messages, between aggregates, directory nodes and runs. Domain code never
     /// sees them.
     Control { control: Control },
+    /// A saga's timer `key` fired: a local step of the saga ([`crate::Saga::on_timeout`]).
+    Timeout { key: String },
+    /// What became of a command a saga sent: a local step of the saga ([`crate::SagaSends`]).
+    Outcome { command: String, payload: Json, outcome: Outcome },
+}
+
+/// How the aggregate answered a command a saga sent ([`Message::Outcome`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Outcome {
+    /// Accepted with `reply`; what it recorded is stamped up to `hlc`, and the saga's next
+    /// commands are stamped after it.
+    Accepted {
+        reply: Json,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        hlc: u64,
+        /// The view keys and projections the command's events reached: the saga's next
+        /// commands wait for them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        marks: Vec<Mark>,
+    },
+    Rejected {
+        rejection: Json,
+    },
 }
 
 /// Backfill's messages ([`Message::Control`]).
@@ -226,6 +333,32 @@ pub struct Outgoing {
     pub message: Message,
 }
 
+/// A timer staged in the same transaction as the commit or reaction that scheduled it: at
+/// `when`, `outgoing` is delivered. Its key names it within its object, so scheduling the key
+/// again replaces it and cancelling the key removes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Timer {
+    pub key: String,
+    pub when: When,
+    pub outgoing: Outgoing,
+}
+
+/// A change to an object's timers, applied in order ([`Reaction::timers`], [`Commit::timers`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimerOp {
+    Schedule(Box<Timer>),
+    Cancel(String),
+}
+
+/// What a consumer's key made of one event: messages to send, and changes to its timers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reaction {
+    pub outbox: Vec<Outgoing>,
+    pub timers: Vec<TimerOp>,
+    /// Marks dropped to keep a message under [`MAX_MARKS`] (a saga's set). Platforms log it.
+    pub dropped_marks: usize,
+}
+
 impl Outgoing {
     /// The route this delivery belongs to ([`Route::target`]): `view:{Name}` for a view's,
     /// `projection:{Name}` for a projection's, `None` for a policy's or a command.
@@ -264,6 +397,9 @@ pub struct Route {
     pub path: Path,
     /// A projection's database binding, whose lane (`d1:{NAME}`) carries its statements.
     pub database: Option<&'static str>,
+    /// Whether deliveries to it carry marks and wait for their causes: views and projections
+    /// are ordered unless declared `unordered()`; a view keyed by source needs no marks.
+    pub ordered: bool,
 }
 
 impl Route {
@@ -329,6 +465,11 @@ pub struct Commit {
     pub reply: Json,
     /// Deliveries to every consumer key the new events route to, computed at commit time.
     pub outbox: Vec<Outgoing>,
+    /// Timers `decide` scheduled for this instance ([`crate::Cx::schedule_self`]).
+    pub timers: Vec<TimerOp>,
+    /// Marks dropped to keep a message under [`MAX_MARKS`]: what was dropped is no longer
+    /// waited for. Platforms log it.
+    pub dropped_marks: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,21 +508,55 @@ pub trait AggregateKit: Send + Sync {
     -> Result<Vec<Outgoing>, KitError>;
 }
 
-/// A view or a policy, erased to JSON.
+/// A view, a policy or a saga, erased to JSON.
 pub trait ConsumerKit: Send + Sync {
     fn kind(&self) -> ObjectKind;
     fn name(&self) -> &'static str;
     fn rev(&self) -> u32;
     /// Aggregates this consumer reads.
     fn sources(&self) -> Vec<&'static str>;
-    /// Initial state for a key (`null` for policies).
+    /// Initial state for a key (`null` for policies and sagas).
     fn initial(&self, key: &str) -> Result<Json, KitError>;
-    /// Apply one event to one key: views update `state`, policies return commands to send.
+    /// Apply one event to one key: views update `state`; policies return commands to send and
+    /// timers to schedule or cancel; sagas do both ([`crate::SagaRecord`] is their state).
     fn apply(
         &self,
         key: &str,
         state: &mut Json,
         source: &StreamId,
         event: &StoredEvent,
-    ) -> Result<Vec<Outgoing>, KitError>;
+        marks: &[Mark],
+    ) -> Result<Reaction, KitError>;
+
+    /// Sagas: the outcome of `command` (sent with `payload`) reached saga `key`. Its sends are
+    /// stamped after `hlc`. Ignored by a saga that is finished.
+    fn outcome(
+        &self,
+        key: &str,
+        state: &mut Json,
+        command: &str,
+        payload: &Json,
+        outcome: &Outcome,
+        hlc: u64,
+    ) -> Result<Reaction, KitError> {
+        let _ = (key, state, payload, outcome, hlc);
+        Err(KitError::UnknownOutcome { saga: self.name().into(), command: command.into() })
+    }
+
+    /// Sagas: timer `timer` of saga `key` fired. Ignored by a saga that is finished.
+    fn timeout(
+        &self,
+        key: &str,
+        state: &mut Json,
+        timer: &str,
+        hlc: u64,
+    ) -> Result<Reaction, KitError> {
+        let _ = (key, state, timer, hlc);
+        Ok(Reaction::default())
+    }
+
+    /// Sagas: how long a finished saga stays readable ([`crate::Saga::retention`]).
+    fn retention(&self) -> Option<Millis> {
+        None
+    }
 }

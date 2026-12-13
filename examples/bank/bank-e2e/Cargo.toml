@@ -11,6 +11,9 @@ publish.workspace = true
 
 [dev-dependencies]
 bank-domain = { workspace = true }
+crucible-client = { workspace = true }
 crucible-core = { workspace = true }
+futures-util = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 ureq = { workspace = true }
