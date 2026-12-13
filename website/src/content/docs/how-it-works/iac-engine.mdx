@@ -137,6 +137,9 @@ readable only by the owner. Its lock is a `.lock` file created exclusively.
 A run that dies cannot release its lock. `unlock` removes it; the next run then resumes from the
 rows. See [State](/infrastructure/state/).
 
+The remote store's lock is a lease with a fencing token, renewed from a thread of its own while the
+session lasts, and released by `Session::close`. See [The state store](/how-it-works/state-store/).
+
 ## Protect
 
 `Stack::protect(&handle)` is stored in the resource's row. A plan that would replace, delete or

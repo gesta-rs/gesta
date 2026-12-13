@@ -12,15 +12,20 @@ publish.workspace = true
 [dependencies]
 crucible-core = { workspace = true }
 crucible-iac = { workspace = true }
+crucible-state = { workspace = true }
 futures-util = { workspace = true }
+getrandom = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+# `rt`: each remote-state lease's heartbeat thread runs its own current-thread runtime.
+tokio = { workspace = true, features = ["time", "rt"] }
 
 [dev-dependencies]
+crucible-state = { workspace = true, features = ["rusqlite"] }
 pollster = { workspace = true }
-tokio = { workspace = true, features = ["time", "rt", "macros"] }
+# rt-multi-thread: the HTTP store tests block on futures while reqwest runs on its threads.
+tokio = { workspace = true, features = ["time", "rt", "rt-multi-thread", "macros"] }
 ureq = { workspace = true }

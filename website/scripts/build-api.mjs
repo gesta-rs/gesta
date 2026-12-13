@@ -18,6 +18,7 @@ export const CRATES = [
   "crucible-iac",
   "crucible-iac-cloudflare",
   "crucible-infisical",
+  "crucible-state",
 ];
 
 const target = join(ROOT, "target/site-doc");

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::secrets::{Command, DotEnv, Env, SecretSource};
 use crucible_iac::{Cli, GeneratedSecret, Stack, StageId, StateStore};
+use pollster::FutureExt as _;
 use support::*;
 
 fn program(stack: &mut Stack) {
@@ -314,12 +315,13 @@ fn outputs_come_from_state_and_unlock_frees_a_stuck_stage() {
 
     // A run that died without releasing its lock.
     let engine = world.engine();
-    std::mem::forget(engine.open(&stage()).unwrap());
+    std::mem::forget(engine.open(&stage()).block_on().unwrap());
     let (code, out) = cli(&world, "plan --stage test", "");
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("is locked by process"), "{out}");
     let (code, out) = cli(&world, "unlock --stage test", "");
-    assert_eq!((code, out.as_str()), (0, "Unlocked app/test.\n"));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("Unlocked app/test, held by process "), "{out}");
     assert_eq!(cli(&world, "plan --stage test", "").0, 0);
     assert_eq!(cli(&world, "unlock --stage test", "").1, "app/test was not locked.\n");
 }
@@ -446,7 +448,7 @@ fn with_env<'a>(env: &'a [(&'a str, &'a str)]) -> Opts<'a> {
 }
 
 fn sealed_rows(world: &World) -> bool {
-    let rows = world.store.list(&stage()).unwrap();
+    let rows = world.store.list(&stage()).block_on().unwrap();
     !rows.is_empty() && rows.values().all(|r| r.starts_with(br#"{"sealed":1,"#))
 }
 
@@ -465,7 +467,7 @@ fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
         ),
         "{out}"
     );
-    assert!(world.store.keyring(&stage()).unwrap().is_none());
+    assert!(world.store.keyring(&stage()).block_on().unwrap().is_none());
 
     let (code, out) = run_cli(&world, &program, "state seal --stage test", with_env(&env));
     assert_eq!(code, 0, "{out}");
@@ -529,7 +531,8 @@ fn a_secret_output_is_shown_only_with_reveal_and_state_show_hides_it() {
     assert_eq!(code, 0, "{out}");
     assert!(out.ends_with("Outputs:\n  access_key = (secret)\n"), "{out}");
     let engine = world.engine().with_state_key(StateKey::new(Key::parse(&key).unwrap()));
-    let row = engine.read(&stage()).unwrap().into_iter().find(|r| r.fqn == "key").unwrap();
+    let row =
+        engine.read(&stage()).block_on().unwrap().into_iter().find(|r| r.fqn == "key").unwrap();
     let value = row.props["value"].as_str().unwrap().to_owned();
     assert!(!out.contains(&value), "{out}");
 
@@ -559,7 +562,7 @@ fn a_state_key_that_is_not_a_key_is_refused_without_showing_it() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("CRUCIBLE_STATE_KEY is not a key") && out.contains("32 bytes"), "{out}");
     assert!(!out.contains("c2hvcnQta2V5LXZhbHVl"), "{out}");
-    assert!(world.store.keyring(&stage()).unwrap().is_none());
+    assert!(world.store.keyring(&stage()).block_on().unwrap().is_none());
 }
 
 #[test]
@@ -662,7 +665,7 @@ fn state_seal_asks_for_a_new_passphrase_twice() {
         let opts = Opts { typist: Some(&typist), ..Opts::default() };
         let (code, out) = run_cli(&world, &program, "state seal --stage test", opts);
         assert_eq!(code, 1, "{out}");
-        assert!(world.store.keyring(&stage()).unwrap().is_none(), "{out}");
+        assert!(world.store.keyring(&stage()).block_on().unwrap().is_none(), "{out}");
     }
     let typist = Typist::new(&["long enough one", "long enough one"]);
     let opts = Opts { typist: Some(&typist), ..Opts::default() };
@@ -738,16 +741,16 @@ fn state_rekey_can_rotate_the_data_key() {
     let key = new_key();
     let env = [("CRUCIBLE_STATE_KEY", key.as_str())];
     run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
-    let before = world.store.list(&stage()).unwrap();
+    let before = world.store.list(&stage()).block_on().unwrap();
     let args = "state rekey --rotate-data-key --stage test";
     let (code, out) = run_cli(&world, &program, args, with_env(&env));
     assert_eq!(code, 0, "{out}");
     assert_eq!(out, "Sealed the 3 rows of app/test under a new data key, d2, and dropped d1.\n");
-    let after = world.store.list(&stage()).unwrap();
+    let after = world.store.list(&stage()).block_on().unwrap();
     assert!(after.values().all(|r| String::from_utf8_lossy(r).contains(r#""dek":"d2""#)));
 
     // A row from before no longer opens.
-    world.store.put(&stage(), "photos", &before["photos"]).unwrap();
+    world.store.put(&stage(), "photos", &before["photos"]).block_on().unwrap();
     let (code, out) = run_cli(&world, &program, "plan --stage test", with_env(&env));
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("photos") && out.contains("d1"), "{out}");
@@ -791,4 +794,57 @@ fn state_commands_check_their_usage() {
         let (code, out) = cli(&world, args, "");
         assert_eq!(code, 2, "{args:?}: {out}");
     }
+}
+
+#[test]
+fn state_history_lists_the_log_and_state_restore_asks_then_says_how_to_undo() {
+    let world = World::default();
+    deploy(&world, &program);
+    let (code, out) = cli(&world, "state history --limit 2", "");
+    assert_eq!(code, 0, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with("The version log of app/test, newest first:"), "{out}");
+    // The outputs record is written after every step; thumbs is the last row: it waits for
+    // photos.
+    assert!(lines[1].contains("     7  ") && lines[1].contains("outputs  .outputs"), "{out}");
+    assert!(lines[2].contains("put      thumbs  created i0003"), "{out}");
+    assert!(lines[2].contains(" UTC  ") && lines[2].contains("by process "), "{out}");
+    let (code, out) = cli(&world, "state history photos", "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.lines().filter(|l| l.contains(" photos ")).count(), 2, "{out}");
+
+    // Deleting thumbs and logs writes `deleting` and removes each (seq 8 to 11), then the
+    // record without `photos_url` (seq 12).
+    deploy(&world, &|stack: &mut Stack| {
+        stack.add("photos", Bucket::new("eu"));
+    });
+    let (code, out) = cli(&world, "state restore --to 7", "n\n");
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("Restoring app/test to seq 7 changes 2 row(s) and the outputs record:"),
+        "{out}"
+    );
+    assert!(out.contains("  logs: (none) -> created i"), "{out}");
+    assert!(out.contains("  the outputs record: written 20"), "{out}");
+    assert!(out.contains("Cancelled; nothing changed."), "{out}");
+    let (code, out) = cli(&world, "state restore --to 7 --yes", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(
+            "Restored app/test to seq 7: 2 row(s) and the outputs record. To undo, restore to \
+             seq 12."
+        ),
+        "{out}"
+    );
+    let (code, out) = cli(&world, "outputs", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("photos_url"), "{out}");
+    let (code, out) = cli(&world, "state restore --to 7", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("already as it was at seq 7"), "{out}");
+    let (code, out) = cli(&world, "state restore", "");
+    assert_eq!(code, 2, "{out}");
+    let (code, out) = cli(&world, "plan --to 3", "");
+    assert_eq!(code, 2, "{out}");
 }

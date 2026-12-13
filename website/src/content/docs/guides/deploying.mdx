@@ -40,10 +40,11 @@ Every command takes `--stage NAME`, else `$CRUCIBLE_STAGE`, else `$USER`. Give e
 own stage, and keep `prod` for production. Each stage has its own resources, named
 `{stack}-{stage}-…`, its own state and its own lock.
 
-State is kept in `.crucible/state/{stack}/{stage}/` on the machine that deployed. Deploy each stage
-from one place. A second machine with no state would plan to create everything again, and create a
-second copy under new instance ids. Remote state, shared between machines, is
-[planned](/project/roadmap/).
+By default, state is kept in `.crucible/state/{stack}/{stage}/` on the machine that deployed. A
+second machine with no state would plan to create everything again, and create a second copy under
+new instance ids. To deploy a stage from more than one machine, such as a laptop and CI, keep its
+state in the account's state Worker: see [Remote state](/infrastructure/remote-state/). An
+existing stage moves there with `state migrate --to cloudflare`.
 
 ## First deploy
 

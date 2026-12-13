@@ -51,12 +51,13 @@ stack locally under `wrangler dev`, with no credentials. See [Stacks and resourc
 
 ## Status
 
-Crucible is pre-alpha. Milestones M1 to M8 are built. M1 to M7 are verified on a real Cloudflare
+Crucible is pre-alpha. Milestones M1 to M9 are built. M1 to M7 are verified on a real Cloudflare
 account: the domain kernel, the Durable Object runtime, the IaC engine and its Cloudflare providers,
 D1 projections, queues, consistency tokens, history at scale and secret sources.
-[Backfill](/concepts/backfill/) (M8) is verified in memory and under `wrangler dev`, and its run on a
-real account is planned. Sagas, multi-aggregate decisions and live views are planned too. See the
-[roadmap](/project/roadmap/).
+[Backfill](/concepts/backfill/) (M8), and [remote state](/infrastructure/remote-state/) with
+[stack references](/infrastructure/stack-references/) (M9), are verified in memory and under
+`wrangler dev`; their runs on a real account are planned. Sagas, multi-aggregate decisions and live
+views are planned too. See the [roadmap](/project/roadmap/).
 
 Crucible is inspired by [Alchemy](https://alchemy.run), a TypeScript framework with the same goals,
 and borrows its designs where they fit.

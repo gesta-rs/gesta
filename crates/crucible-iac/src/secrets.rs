@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -388,6 +388,32 @@ impl SecretSource for Command {
         self.cache.borrow_mut().insert(key.to_owned(), value.clone());
         Ok(Some(value))
     }
+}
+
+/// Append `KEY=value` to the dotenv file `path`, made `0600` if it is new. A file that does not
+/// parse, or already sets `key`, is refused, and nothing is written. Errors never hold the value.
+pub fn append_to_dotenv(path: &Path, key: &str, value: &str) -> Result<(), String> {
+    let shown = path.display();
+    let failed = |e: std::io::Error| format!("{shown}: {e}; nothing written");
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(failed(e)),
+    };
+    let vars = parse_dotenv(&existing).map_err(|e| format!("{shown}: {e}; nothing written"))?;
+    if vars.contains_key(key) {
+        return Err(format!("{shown} already sets {key}; nothing written"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(failed)?;
+    let separator = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    let line = format!("{separator}{key}={value}\n");
+    std::io::Write::write_all(&mut file, line.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(failed)
 }
 
 #[cfg(test)]

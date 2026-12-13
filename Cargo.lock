@@ -108,6 +108,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bank-ops"
+version = "0.0.0"
+dependencies = [
+ "crucible-iac",
+ "crucible-iac-cloudflare",
+ "tokio",
+]
+
+[[package]]
 name = "bank-worker"
 version = "0.0.0"
 dependencies = [
@@ -395,6 +404,7 @@ dependencies = [
  "crucible-iac-cloudflare",
  "crucible-infisical",
  "crucible-memory",
+ "pollster",
  "serde",
  "serde_json",
  "tokio",
@@ -435,7 +445,9 @@ version = "0.0.0"
 dependencies = [
  "crucible-core",
  "crucible-iac",
+ "crucible-state",
  "futures-util",
+ "getrandom 0.4.4",
  "pollster",
  "reqwest",
  "serde",
@@ -476,6 +488,27 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "crucible-state"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "crucible-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "crucible-state-worker"
+version = "0.0.0"
+dependencies = [
+ "crucible-state",
+ "worker",
 ]
 
 [[package]]

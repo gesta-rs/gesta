@@ -17,15 +17,16 @@ use std::{
     rc::Rc,
 };
 
+use crucible_iac::seal::{Key, KeyWrapper, Passphrase, STATE_KEY, STATE_PASSPHRASE, StateKey};
 use crucible_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
 use crucible_iac::style::{self, ColorChoice, Role, Styles};
-use crucible_iac::{Declared, Input, Resource, Secret, Stack, StageId};
+use crucible_iac::{Declared, Input, Resource, Secret, Stack, StageId, StoreChoice};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, MigrationFile, Queue, QueueConsumer, R2Bucket, SecretsStore, Source,
-    StoreSecret, WorkerScript, api::set, providers,
+    Api, Binding, D1Database, MigrationFile, Opener, Queue, QueueConsumer, R2Bucket, SecretsStore,
+    Source, StoreSecret, WorkerScript, api::set, providers,
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -68,6 +69,25 @@ fn props<R: Resource + DeserializeOwned>(declared: &Declared) -> Result<R, Strin
 /// A name for a resource that exists only locally.
 fn local_name(stage: &StageId, fqn: &str) -> String {
     format!("{}-{}-{}", stage.stack(), stage.stage(), fqn.replace('/', "-"))
+}
+
+/// The keys the stage's secret sources hold, for opening other stages' outputs.
+fn state_keys(secrets: &Secrets) -> Result<Vec<Box<dyn KeyWrapper>>, String> {
+    let mut keys: Vec<Box<dyn KeyWrapper>> = Vec::new();
+    if let Some(text) = secrets.get(STATE_KEY).map_err(|e| e.to_string())? {
+        let key = Key::parse(&text).map_err(|e| format!("{STATE_KEY} is not a key: {e}"))?;
+        keys.push(Box::new(StateKey::new(key)));
+    }
+    if let Some(text) = secrets.get(STATE_PASSPHRASE).map_err(|e| e.to_string())? {
+        keys.push(Box::new(Passphrase::new(text)));
+    }
+    Ok(keys)
+}
+
+/// The value bound as `binding`. Another stage's outputs were read before rendering; a value
+/// from a resource of this stack is known only to a deploy.
+fn known<'a, T>(binding: &str, input: &'a Input<T>) -> Result<&'a T, String> {
+    input.get().map_err(|e| format!("{binding} is bound to {}, which only a deploy knows", e.0))
 }
 
 /// The resource of type `R` that `input` references, if it is a reference.
@@ -205,10 +225,10 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
                     .push(json!({ "binding": name, "bucket_name": bucket_name(stack, bucket)? }));
             }
             Binding::PlainText { name, text } => {
-                vars.insert(name.clone(), json!(text));
+                vars.insert(name.clone(), json!(known(name, text)?));
             }
             Binding::SecretText { name, secret } => {
-                if let Ok(value) = secret.reveal() {
+                if let Ok(value) = known(name, secret)?.reveal() {
                     dev_vars.push((name.clone(), value));
                 }
             }
@@ -365,17 +385,19 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
 }
 
 const USAGE: &str = "\
-usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--color WHEN]
-                     [-- WRANGLER ARGS]
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--state STORE]
+                     [--color WHEN] [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
 buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
-.crucible/dev/STAGE/ and touches nothing in the account.
+.crucible/dev/STAGE/ and touches nothing in the account. A stack that references other stages
+reads their outputs from the store --state or CRUCIBLE_STATE names, as deploy does.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.";
 
 #[derive(Debug)]
 struct DevArgs {
     stage: Option<String>,
+    store: Option<String>,
     worker: Option<String>,
     port: String,
     render_only: bool,
@@ -386,6 +408,7 @@ struct DevArgs {
 fn parse(args: &[String]) -> Result<DevArgs, String> {
     let mut parsed = DevArgs {
         stage: None,
+        store: None,
         worker: None,
         port: "8787".into(),
         render_only: false,
@@ -397,6 +420,10 @@ fn parse(args: &[String]) -> Result<DevArgs, String> {
         let mut value = |name: &str| iter.next().cloned().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "--stage" => parsed.stage = Some(value("--stage")?),
+            "--state" => parsed.store = Some(value("--state")?),
+            other if other.starts_with("--state=") => {
+                parsed.store = other.strip_prefix("--state=").map(str::to_owned);
+            }
             "--worker" => parsed.worker = Some(value("--worker")?),
             "--port" => parsed.port = value("--port")?,
             "--render-only" => parsed.render_only = true,
@@ -437,11 +464,25 @@ pub struct Runner {
     sources: Option<Box<SourcesFn>>,
     env_source: bool,
     admin_key: Option<String>,
+    state: StoreChoice,
 }
 
 impl Runner {
     pub fn new(stack: impl Into<String>) -> Self {
-        Self { stack: stack.into(), sources: None, env_source: true, admin_key: None }
+        Self {
+            stack: stack.into(),
+            sources: None,
+            env_source: true,
+            admin_key: None,
+            state: StoreChoice::Local,
+        }
+    }
+
+    /// Where state lives when neither `--state` nor `CRUCIBLE_STATE` says: `local` unless set.
+    /// See [`crucible_iac::Runner::state`].
+    pub fn state(mut self, choice: StoreChoice) -> Self {
+        self.state = choice;
+        self
     }
 
     /// See [`crucible_iac::Runner::secrets`].
@@ -470,13 +511,20 @@ impl Runner {
     /// Run the command the process's arguments name, and return its exit code.
     pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if crate::remote::handles(&args) {
+            let env = self.env_source.then(Env::process);
+            let sources = self.sources.as_deref();
+            return crate::remote::run(&self.stack, &args, env, sources, &self.state).await;
+        }
         if args.first().is_some_and(|command| crate::admin::handles(command)) {
             let env = self.env_source.then(Env::process);
             let (sources, key) = (self.sources.as_deref(), self.admin_key.as_deref());
-            return crate::admin::run(&self.stack, &args, env, sources, key).await;
+            return crate::admin::run(&self.stack, &args, env, sources, key, &self.state).await;
         }
         if args.first().map(String::as_str) != Some("dev") {
-            let mut runner = crucible_iac::Runner::new(self.stack, providers(&Api::from_env()));
+            let mut runner = crucible_iac::Runner::new(self.stack, providers(&Api::from_env()))
+                .state(self.state)
+                .opener(Opener::new(Api::from_env()));
             if let Some(sources) = self.sources {
                 runner = runner.secrets(sources);
             }
@@ -496,7 +544,7 @@ impl Runner {
         let env = |name: &str| std::env::var(name).ok();
         let stderr = Styles::new(args.color.enabled(&env, std::io::stderr().is_terminal()));
         let env = self.env_source.then(Env::process);
-        match dev(&self.stack, args, &program, env, self.sources.as_deref()).await {
+        match dev(&self.stack, args, &program, env, self.sources.as_deref(), &self.state).await {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -512,6 +560,7 @@ async fn dev(
     program: &dyn Fn(&mut Stack),
     env: Option<Env>,
     sources: Option<&SourcesFn>,
+    default: &StoreChoice,
 ) -> Result<ExitCode, String> {
     let stage = args
         .stage
@@ -519,11 +568,24 @@ async fn dev(
         .or_else(|| std::env::var("USER").ok())
         .ok_or("no stage: pass --stage, or set CRUCIBLE_STAGE")?;
     let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
-    let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
-    let mut stack = Stack::for_dev(stage.clone()).with_secrets(Rc::new(secrets));
+    let secrets =
+        Rc::new(Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?);
+    let mut stack = Stack::for_dev(stage.clone()).with_secrets(secrets.clone());
     program(&mut stack);
     if !stack.errors().is_empty() {
         return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
+    }
+    if stack.references_other_stages() {
+        let keys = state_keys(&secrets)?;
+        let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
+        let store = crate::remote::selected_store(args.store.as_deref(), &secrets, default).await?;
+        let reads = stack.read_references(&store, &keys).await.map_err(|errors| {
+            format!("cannot read other stages' outputs:\n  - {}", errors.join("\n  - "))
+        })?;
+        for read in reads {
+            let names: Vec<&str> = read.outputs.iter().map(|(name, _)| name.as_str()).collect();
+            println!("Read {} from {}", names.join(", "), read.stage);
+        }
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let dir = cwd.join(DEV_DIR).join(stage.stage());
@@ -701,5 +763,31 @@ mod tests {
         }
         assert!(render(&stack, None, dir).unwrap_err().contains("several Workers (a, b)"));
         assert_eq!(render(&stack, Some("b"), dir).unwrap().config["name"], "app-dev-b");
+    }
+
+    #[test]
+    fn another_stages_outputs_render_once_read() {
+        use crucible_iac::{MemoryStore, StateStore};
+        use pollster::FutureExt as _;
+
+        let store = MemoryStore::new();
+        let bank = StageId::new("bank", "prod").unwrap();
+        let record = br#"{"format":1,"deployed_at":0,"outputs":{"url":"https://bank.example"}}"#;
+        store.put_outputs(&bank, record).block_on().unwrap();
+        let mut stack = Stack::for_dev(StageId::new("ops", "dev").unwrap());
+        let reference = stack.reference("bank", "prod");
+        let script = WorkerScript::new(Module::text("index.js", ""), "2026-11-01")
+            .var("BANK_URL", reference.output("url"));
+        stack.add("ops", script);
+        assert!(stack.references_other_stages());
+        let dir = Path::new("/tmp/dev");
+        assert_eq!(
+            render(&stack, None, dir).unwrap_err(),
+            "BANK_URL is bound to @bank/prod.url, which only a deploy knows"
+        );
+        let reads = stack.read_references(&store, &[]).block_on().unwrap();
+        assert_eq!(reads[0].stage, "bank/prod");
+        let rendered = render(&stack, None, dir).unwrap();
+        assert_eq!(rendered.config["vars"]["BANK_URL"], "https://bank.example");
     }
 }

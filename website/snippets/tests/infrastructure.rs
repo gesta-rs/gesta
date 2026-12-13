@@ -23,6 +23,7 @@ use crucible_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
     write_dev,
 };
+use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -96,6 +97,28 @@ mod binary_with_secrets {
     }
 }
 
+mod binary_with_remote_state {
+    use super::*;
+    use crucible_iac::StoreChoice;
+
+    // ANCHOR: remote-runner
+    #[tokio::main(flavor = "current_thread")]
+    async fn main() -> ExitCode {
+        crucible_iac_cloudflare::Runner::new("shop")
+            .secrets(sources)
+            .state(StoreChoice::Cloudflare(None))
+            .run(shop)
+            .await
+    }
+    // ANCHOR_END: remote-runner
+
+    #[test]
+    fn a_runner_with_remote_state_is_a_binary_main() {
+        let _: fn() -> ExitCode = main;
+        assert_eq!("cloudflare".parse::<StoreChoice>(), Ok(StoreChoice::Cloudflare(None)));
+    }
+}
+
 fn dev() -> StageId {
     StageId::new("shop", "dev").unwrap()
 }
@@ -137,10 +160,10 @@ fn a_program_declares_resources_and_the_references_between_them() {
 fn a_first_plan_creates_everything_and_needs_no_account() {
     // Planning only diffs: no provider call, so the API needs no token here.
     let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
-    let session = engine.open(&dev()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&dev()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     shop(&mut stack);
-    let plan = session.plan(&stack).unwrap();
+    let plan = session.plan(&stack).block_on().unwrap();
     assert_eq!(
         plan.to_string(),
         "\
@@ -160,15 +183,15 @@ fn mistakes_are_reported_together_when_planning() {
     let mut elsewhere = Stack::new(dev());
     let foreign = elsewhere.add("elsewhere", Queue::default());
     let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
-    let session = engine.open(&dev()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&dev()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     stack.add("bad id", Queue::default());
     stack.add("emails", Queue::default());
     stack.add("emails", Queue::default());
     let api =
         stack.add("api", WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01"));
     stack.add("sender", QueueConsumer::new(&foreign, &api));
-    let error = session.plan(&stack).unwrap_err().to_string();
+    let error = session.plan(&stack).block_on().unwrap_err().to_string();
     assert_eq!(
         error,
         "\
@@ -529,7 +552,7 @@ impl World {
     }
 
     fn row(&self, fqn: &str) -> ResourceState {
-        let rows = self.engine_on(&self.store).read(&dev()).unwrap();
+        let rows = self.engine_on(&self.store).read(&dev()).block_on().unwrap();
         rows.into_iter().find(|r| r.fqn == fqn).unwrap()
     }
 }
@@ -740,7 +763,7 @@ async fn state_is_one_file_per_resource() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files, ["photos.json", "web.site.json"]);
+    assert_eq!(files, [".outputs.json", "photos.json", "web.site.json"]);
     assert_eq!(
         std::fs::read_to_string(stage_dir.join("web.site.json")).unwrap(),
         r#"{
@@ -783,29 +806,51 @@ impl Crashing<'_> {
 }
 
 impl StateStore for Crashing<'_> {
-    fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
-        self.inner.lock(stage, holder)
+    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+        self.inner.lock(stage, holder).await
     }
-    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
-        self.inner.list(stage)
+    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+        self.inner.list(stage).await
     }
-    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, fqn, row)
+        self.inner.put(stage, fqn, row).await
     }
-    fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.delete(stage, fqn)
+        self.inner.delete(stage, fqn).await
     }
-    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.keyring(stage)
+    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage).await
     }
-    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put_keyring(stage, keyring)
+        self.inner.put_keyring(stage, keyring).await
     }
-    fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
-        self.inner.force_unlock(stage)
+    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.outputs(stage).await
+    }
+    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_outputs(stage, record).await
+    }
+    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.delete_outputs(stage).await
+    }
+    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.moved(stage).await
+    }
+    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.set_moved(stage, to).await
+    }
+    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.migrated(stage, from).await
+    }
+    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.force_unlock(stage).await
     }
 }
 
@@ -842,7 +887,7 @@ async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
     let world = World::default();
     let store = LocalFileStore::new(dir.0.join(".crucible/state"));
     // A run that died holding the lock.
-    std::mem::forget(world.engine_on(&store).open(&dev()).unwrap());
+    std::mem::forget(world.engine_on(&store).open(&dev()).block_on().unwrap());
 
     let (code, out) = world.cli_on(&store, &v1, "plan").await;
     assert_eq!(code, 1, "{out}");
@@ -855,7 +900,8 @@ async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
     );
 
     let (code, out) = world.cli_on(&store, &v1, "unlock").await;
-    assert_eq!((code, out.as_str()), (0, "Unlocked shop/dev.\n"));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("Unlocked shop/dev, held by process "), "{out}");
     assert_eq!(world.cli_on(&store, &v1, "plan").await.0, 0);
 }
 
@@ -921,16 +967,16 @@ fn sealed_engine(key: &str) -> Result<Engine<MemoryStore>, crucible_iac::seal::S
 fn an_engine_with_a_state_key_seals_what_it_writes() {
     let key = Key::generate().unwrap().encode();
     let engine = sealed_engine(&key).unwrap();
-    let session = engine.open(&dev()).unwrap();
+    let session = engine.open(&dev()).block_on().unwrap();
     assert_eq!(session.sealing(), crucible_iac::Sealing::SealedNow);
     drop(session);
-    assert!(engine.store().keyring(&dev()).unwrap().is_some());
+    assert!(engine.store().keyring(&dev()).block_on().unwrap().is_some());
     // Another key opens nothing.
     let other = Key::generate().unwrap().encode();
     let wrong = sealed_engine(&other).unwrap();
-    let keyring = engine.store().keyring(&dev()).unwrap().unwrap();
-    wrong.store().put_keyring(&dev(), &keyring).unwrap();
-    let error = wrong.open(&dev()).unwrap_err().to_string();
+    let keyring = engine.store().keyring(&dev()).block_on().unwrap().unwrap();
+    wrong.store().put_keyring(&dev(), &keyring).block_on().unwrap();
+    let error = wrong.open(&dev()).block_on().unwrap_err().to_string();
     assert!(error.contains("does not open the keyring of shop/dev"), "{error}");
 }
 

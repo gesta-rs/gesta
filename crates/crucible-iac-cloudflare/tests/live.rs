@@ -112,14 +112,14 @@ async fn deploy(
     stage: &StageId,
     program: Option<&dyn Fn(&mut Stack)>,
 ) -> (Plan, Report) {
-    let session = engine.open(stage).unwrap();
+    let session = engine.open(stage).await.unwrap();
     let plan = match program {
         Some(program) => {
-            let mut stack = session.stack();
+            let mut stack = session.stack().await;
             program(&mut stack);
-            session.plan(&stack).unwrap()
+            session.plan(&stack).await.unwrap()
         }
-        None => session.plan_destroy().unwrap(),
+        None => session.plan_destroy().await.unwrap(),
     };
     println!("{plan}");
     let started = Instant::now();
@@ -196,10 +196,10 @@ async fn checks(engine: &Engine<&MemoryStore>, stage: &StageId, keys: &Keys) -> 
     }
 
     // Unchanged: nothing to do.
-    let session = engine.open(stage).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(stage).await.unwrap();
+    let mut stack = session.stack().await;
     v1(&mut stack);
-    let again = session.plan(&stack).unwrap();
+    let again = session.plan(&stack).await.unwrap();
     drop(session);
     if again.has_changes() {
         return Err(format!("an unchanged redeploy plans changes:\n{again}"));

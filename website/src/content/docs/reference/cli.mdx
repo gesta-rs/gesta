@@ -15,7 +15,7 @@ code.
 {/* generated:begin cli */}
 
 ```text
-usage: <program> <command> [--stage STAGE] [--yes] [--color WHEN]
+usage: <program> <command> [--stage STAGE] [--state STORE] [--yes] [--color WHEN]
 
 commands:
   plan           show what a deploy would change
@@ -32,8 +32,19 @@ commands:
   state rekey --remove ID        remove a key (asks first unless --yes; never the last)
   state rekey --rotate-data-key  seal every row again under a new data key
   state show [ID]                print the state's rows (or one), opened, as JSON
+  state history [ID] [--limit N] list the stage's version log (or one row's), newest first
+  state restore --to SEQ         put the rows back as they were at log entry SEQ (asks first
+                                 unless --yes); restoring to the seq it prints undoes it
+  state migrate --to STORE       move the stage's state to another store, byte for byte (asks
+                                 first unless --yes); runs against the old store are refused
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+
+The store is --state, else CRUCIBLE_STATE from the environment or any secret source, else the
+program's default, else local. A store is local (files under .crucible/state), cloudflare or
+cloudflare:NAME (the state Worker crucible-state[-NAME] on the account), or the https URL of a
+state Worker. A remote store needs CRUCIBLE_STATE_TOKEN from the environment or a secret source.
+unlock reads the secret sources only to find the store: --state local skips them.
 
 State is sealed (encrypted) with CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE, from the
 environment or any secret source. With one set, a stage with no state is sealed by its first run,
@@ -65,12 +76,13 @@ The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad
 {/* generated:begin dev */}
 
 ```text
-usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--color WHEN]
-                     [-- WRANGLER ARGS]
+usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only] [--state STORE]
+                     [--color WHEN] [-- WRANGLER ARGS]
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
 buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
-.crucible/dev/STAGE/ and touches nothing in the account.
+.crucible/dev/STAGE/ and touches nothing in the account. A stack that references other stages
+reads their outputs from the store --state or CRUCIBLE_STATE names, as deploy does.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.
 ```
 
@@ -86,9 +98,9 @@ routes:
 {/* generated:begin admin */}
 
 ```text
-usage: <program> directory seed [--stage STAGE] [--worker FQN] [--color WHEN]
+usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
        <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
-                 [--url URL] [--wait] [--color WHEN]
+                 [--url URL] [--state STORE] [--wait] [--color WHEN]
 
 directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
 Worker's classes through the Cloudflare API and posts their ids to /_crucible/touch, 100 at a
@@ -101,8 +113,9 @@ backfill start begins a run for a view or projection and prints its status; a ru
 way or complete is left as it is. backfill status prints where the run stands. --wait polls until
 the run is complete, printing each change of state.
 
-The Worker is the stage's model Worker (a script with Durable Object classes) in the state;
---worker picks one of several by its id. --url reaches another, such as one under wrangler dev.
+The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
+from the store --state or CRUCIBLE_STATE names, as deploy does; --worker picks one of several by
+its id. --url reaches another, such as one under wrangler dev.
 The Worker's admin routes must be on (CRUCIBLE_ADMIN). If the program names an admin key
 (Runner::admin_key) and the secret sources hold it, it is sent as Authorization: Bearer.
 ```
@@ -112,3 +125,35 @@ The Worker's admin routes must be on (CRUCIBLE_ADMIN). If the program names an a
 `directory seed` needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, to list the Durable
 Objects; `backfill` needs only the Worker. Neither prints the Worker's URL. See
 [Backfill](/concepts/backfill/#runs).
+
+## The state Worker
+
+`crucible_iac_cloudflare::Runner` adds three commands for the account's state Worker, the remote
+store `CRUCIBLE_STATE=cloudflare` names:
+
+{/* generated:begin state-worker */}
+
+```text
+usage: <program> state init [--state STORE] [--write FILE] [--history-days N] [--yes]
+       <program> state list [--state STORE]
+       <program> state destroy [--state STORE] [--yes]
+       (each also takes --stage STAGE, whose secret sources it reads, and --color WHEN)
+
+state init deploys the state Worker for STORE, cloudflare or cloudflare:NAME (--state, else
+CRUCIBLE_STATE, else the program's default): the script crucible-state[-NAME] on the account
+CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). It builds
+crucible-state-worker with worker-build. The Worker's token is CRUCIBLE_STATE_TOKEN from the
+environment or a secret source; --write FILE makes a new one and appends it to that dotenv file.
+Running init again upgrades the Worker in place; every stage's state stays.
+
+state list prints every stage the store has seen: its rows, its live lease, and where it moved.
+
+state destroy deletes the state Worker and every stage's state and log. It is refused while any
+stage holds rows: destroy those stages' resources, or migrate them, first.
+```
+
+{/* generated:end state-worker */}
+
+`init` and `destroy` need `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; `list` needs them to
+find a `cloudflare[:NAME]` store's URL, and only `CRUCIBLE_STATE_TOKEN` for a URL. None prints the
+store's URL. See [State](/infrastructure/state/).

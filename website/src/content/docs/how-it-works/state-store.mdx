@@ -1,0 +1,102 @@
+---
+title: The state store
+description: How the state Worker keeps two runs from writing one stage at once, makes every request safe to repeat, and logs every write.
+sidebar:
+  order: 10
+---
+
+The [remote state](/infrastructure/remote-state/) store has one job: keep a stage's bytes safe
+from two runs writing at once, over a network that loses answers. Its protocol is written once, in
+`crucible-state`, over a synchronous SQL trait. The state Worker runs it on Durable Object SQLite,
+and the tests run the same SQL on rusqlite.
+
+## One object per stage
+
+The Worker routes `/v1/s/{stack}/{stage}/…` to the Durable Object named `{stack}/{stage}`. Each
+request runs in one SQLite transaction, which rolls back when the protocol returns an error. A
+write and its log entry therefore commit together or not at all. Stages never share an object, so
+two stages never wait on each other.
+
+A second object, the index, lists every stage that has taken a lease, for `state list` and
+`state destroy`. The Worker lists a stage in the index before forwarding its first lease take, so
+the index never misses a stage that holds rows.
+
+## Leases and fencing tokens
+
+A run takes a lease with `{holder, nonce, ttl_ms}` and gets `{token, expires_at}`. The token is a
+per-stage counter that grows by one with every lease taken, and with every lease broken. The store
+keeps only the current token, and refuses a write with any other:
+
+| a run with token… | is refused when |
+|---|---|
+| 7, taking the lease | 8 holds it and has not expired: `409 lease_held` |
+| 7, writing | 8 has been taken since, whether or not 8 expired: `409 lease_lost` |
+| 7, writing after its lease expired | nobody else took it: the write is accepted, and renewing works again |
+
+The third row is deliberate. A lease that expired untouched still names the last run that held
+it, and that run's writes cannot conflict with anyone's. Only a newer token proves another run
+took over.
+
+The client renews from a thread of its own, every third of the lease (20 s of 60 s). The thread has
+its own HTTP connection, so a program that blocks its async runtime, such as a long `worker-build`,
+keeps its lease. When a renewal is refused, the thread stops, and the run's next write reports
+`lease_lost`. The run stops there; write-ahead state lets the next run resume.
+
+`unlock` breaks the lease: the store clears the holder and advances the token, so the broken run
+can write nothing more.
+
+## Repeating a request is harmless
+
+The client retries a request that got no answer, `429` or `5xx`, so the store may see a request
+twice. Each kind of request is made idempotent:
+
+- A take carries a random nonce. A second take with the holder's nonce gets the same lease back,
+  not `lease_held`.
+- A write carries a request id in `crucible-request`. The store records each id it applied, and
+  answers a repeat without applying it again or logging it twice. The ids are kept until the next
+  lease is taken.
+- A break carries a request id too, so a repeated break reports the holder it broke the first
+  time, not "not locked".
+
+## The version log
+
+Every write appends an entry `(seq, at, holder, token, request, op, fqn, bytes)` in the
+transaction that applies it. `op` is `put`, `delete`, `outputs`, `delete_outputs`, `keyring`,
+`moved` or `migrated`. A `put` or `outputs` entry holds the bytes written: on a sealed stage,
+ciphertext. A `keyring` entry holds only the active data key's id and the ids of the keys that wrap
+it, never a wrapped key.
+
+The log keeps `history_days` of entries (30 by default). Older entries are pruned, at most 100 per
+write, except each fqn's newest entry from before the window: the **baseline**. With the baselines,
+the stage can be rebuilt as it was at any seq from the window's start, and `GET …/history`
+reports that seq as the oldest it can restore.
+
+`state restore --to SEQ` rebuilds the rows and the outputs record at SEQ from the log, then writes
+the difference through the normal write path, under the run's lease. The restore is logged like
+any write, so restoring to the seq before it undoes it. The keyring is never restored: an old
+keyring could bring back a removed key.
+
+Rotating the data key seals every row and the outputs record again, then every `put` and
+`outputs` entry of the log, in place (`PUT …/history/{seq}`), and only then drops the old key from
+the keyring. No entry needs the old key afterwards, and a crash at any step converges on the next
+run.
+
+A `migrated` entry, written when a stage arrives from another store, is a floor: the log restores
+nothing older than it, because the rows before it are in the other store's log.
+
+## The protocol version
+
+Every request but `GET /v1/version` carries `crucible-state-protocol`. A store refuses another
+version with `426` and its own; a client refuses a store whose `/v1/version` differs. An old client
+and a new Worker therefore fail with a message naming both versions, never by misreading each
+other's bytes.
+
+## Tested by crashing
+
+The store suite runs against `MemoryStore`, `LocalFileStore` and `DurableStateStore` over an
+in-process transport. The engine's crash suite (each state write) and fault suite (each provider
+call, before and after it takes effect) pass on the durable store. A transport fault suite drops
+each store request of a deploy, before and after the store applies it, and every run converges.
+Moving a stage between stores converges from a crash at each of its writes.
+
+The routes are listed in the [state store API](/reference/state-store-api/).

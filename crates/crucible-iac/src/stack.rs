@@ -8,12 +8,14 @@ use serde::Serialize;
 use serde_json::Value as Json;
 
 use crate::generated::{GeneratedSecret, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES, generate};
-use crate::input::{Input, Reference, references};
+use crate::input::{Input, Reference, references, resolve_known};
 use crate::names::{StageId, check_id};
+use crate::outputs::{self, Read, StackRef, is_external};
 use crate::resource::Resource;
+use crate::seal::KeyWrapper;
 use crate::secret::{SECRET_KEY, Secret, SecretError};
 use crate::secrets::Secrets;
-use crate::state::ResourceState;
+use crate::state::{ResourceState, StateStore};
 
 /// A resource as declared: its props as JSON, references included (as [`Input::Ref`] sentinels).
 #[derive(Clone, Debug, PartialEq)]
@@ -232,6 +234,7 @@ impl Stack {
             Some(fqn) => serde_json::to_value(Input::<Secret>::Ref(Reference {
                 fqn: fqn.clone(),
                 path: vec!["secret".to_owned()],
+                secret: false,
             })),
             None => serde_json::to_value(secret),
         };
@@ -245,7 +248,19 @@ impl Stack {
         }
     }
 
-    /// Publish a value after deploying, e.g. a URL. It may contain [`Handle::output`] references.
+    /// Another stage's outputs: `stack.reference("bank", "prod").output::<String>("url")` is an
+    /// [`Input`] that plans resolve from that stage's outputs record, which its last fully
+    /// successful deploy wrote. The record is opened with this run's keys, so one of them must
+    /// be in the other stage's keyring. A bad stack or stage name is a stack error.
+    pub fn reference(&mut self, stack: &str, stage: &str) -> StackRef {
+        if let Err(e) = StageId::new(stack, stage) {
+            self.errors.push(format!("cannot reference {stack}/{stage}: {e}"));
+        }
+        StackRef { fqn: format!("@{stack}/{stage}") }
+    }
+
+    /// Publish a value after deploying, e.g. a URL. It may contain [`Handle::output`] references,
+    /// and references to other stages' outputs.
     pub fn output(&mut self, name: &str, value: impl Serialize) {
         match serde_json::to_value(value) {
             Ok(value) => match self.upstream_of(&format!("output {name:?}"), &value) {
@@ -282,12 +297,45 @@ impl Stack {
     fn upstream_of(&self, who: &str, json: &Json) -> Result<Vec<String>, String> {
         let mut upstream = BTreeSet::new();
         for Reference { fqn, .. } in references(json) {
+            // Another stage's outputs are read when planning, not deployed in this run.
+            if fqn.starts_with('@') {
+                continue;
+            }
             if !self.resources.iter().any(|r| r.fqn == fqn) {
                 return Err(format!("{who} references {fqn:?}, which is not declared before it"));
             }
             upstream.insert(fqn);
         }
         Ok(upstream.into_iter().collect())
+    }
+
+    /// Whether any prop or output references another stage's outputs ([`Stack::reference`]).
+    pub fn references_other_stages(&self) -> bool {
+        let json = self.resources.iter().map(|d| &d.props).chain(self.outputs.values());
+        json.flat_map(references).any(|r| is_external(&r))
+    }
+
+    /// Replace every reference to another stage's outputs with its value now, read from the
+    /// stages' outputs records in `store` and opened with `keys`, as a plan reads them. For
+    /// `dev`, which plans nothing. Returns the stages read, or every problem together.
+    pub async fn read_references<S: StateStore>(
+        &mut self,
+        store: &S,
+        keys: &[&dyn KeyWrapper],
+    ) -> Result<Vec<Read>, Vec<String>> {
+        let json = self.resources.iter().map(|d| &d.props).chain(self.outputs.values());
+        let (externals, errors) = outputs::read(store, json, keys).await;
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let lookup = |reference: &Reference| externals.get(reference);
+        for declared in &mut self.resources {
+            declared.props = resolve_known(&declared.props, &lookup).0;
+        }
+        for value in self.outputs.values_mut() {
+            *value = resolve_known(value, &lookup).0;
+        }
+        Ok(externals.reads)
     }
 
     /// The resources declared so far, in order.
@@ -329,6 +377,7 @@ impl<R: Resource> Handle<R> {
         Input::Ref(Reference {
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
+            secret: false,
         })
     }
 }

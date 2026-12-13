@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 
 use crate::input::{Reference, pick, resolve_known};
 use crate::names::StageId;
+use crate::outputs::{Externals, Read, is_external};
 use crate::resource::{Diff, Erased, Providers};
 use crate::stack::{Declared, Stack};
 use crate::state::{ResourceState, Status};
@@ -99,6 +100,8 @@ pub struct Plan {
     pub(crate) stage: StageId,
     pub(crate) declared: Vec<Declared>,
     pub(crate) outputs: BTreeMap<String, Json>,
+    /// What it read from other stages' outputs; the apply uses these values.
+    pub(crate) externals: Externals,
     /// The rows the plan was made from; the apply refuses to run if they have changed.
     pub(crate) rows: Vec<ResourceState>,
     pub(crate) steps: Vec<Step>,
@@ -127,6 +130,11 @@ impl Plan {
 
     pub fn is_destroy(&self) -> bool {
         self.destroy
+    }
+
+    /// The other stages whose outputs the plan read ([`Stack::reference`]).
+    pub fn reads(&self) -> &[Read] {
+        &self.externals.reads
     }
 
     pub fn summary(&self) -> Summary {
@@ -162,6 +170,24 @@ impl Plan {
     fn write(&self, f: &mut impl fmt::Write, styles: Styles) -> fmt::Result {
         let what = if self.destroy { "Destroy" } else { "Plan" };
         writeln!(f, "{}", styles.paint(Role::Heading, format!("{what} for {}:", self.stage)))?;
+        for read in &self.externals.reads {
+            let names: Vec<String> = read
+                .outputs
+                .iter()
+                .map(
+                    |(name, secret)| {
+                        if *secret { format!("{name} (secret)") } else { name.clone() }
+                    },
+                )
+                .collect();
+            let line = format!(
+                "Reads {} (deployed {}): {}",
+                read.stage,
+                crate::cli::utc(read.deployed_at_ms),
+                names.join(", ")
+            );
+            writeln!(f, "  {}", styles.paint(Role::Dim, line))?;
+        }
         let width = self.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
         for step in self.steps.iter().filter(|s| s.action != Action::Noop || s.protect.is_some()) {
             let action = match (step.action, step.protect) {
@@ -284,6 +310,7 @@ pub(crate) fn plan(
     stage: &StageId,
     stack: Option<&Stack>,
     rows: Vec<ResourceState>,
+    externals: Externals,
 ) -> Result<Plan, Vec<String>> {
     let mut errors: Vec<String> = stack.map(|s| s.errors().to_vec()).unwrap_or_default();
     errors.extend(
@@ -315,6 +342,11 @@ pub(crate) fn plan(
         }
         // References resolve now only to upstreams whose attributes cannot change in this run.
         let known = |reference: &Reference| -> bool {
+            // Another stage's outputs were read before planning: a reference that did not
+            // resolve is already a plan error.
+            if is_external(reference) {
+                return externals.values.contains_key(reference);
+            }
             let Some(up_row) = by_fqn.get(reference.fqn.as_str()) else {
                 return false;
             };
@@ -330,6 +362,9 @@ pub(crate) fn plan(
         let lookup = |reference: &Reference| -> Option<Json> {
             if !known(reference) {
                 return None;
+            }
+            if is_external(reference) {
+                return externals.get(reference);
             }
             let attrs = by_fqn.get(reference.fqn.as_str())?.attrs.as_ref()?;
             pick(attrs, &reference.path).cloned()
@@ -420,6 +455,7 @@ pub(crate) fn plan(
         stage: stage.clone(),
         declared,
         outputs: stack.map(|s| s.outputs().clone()).unwrap_or_default(),
+        externals,
         rows,
         steps,
         destroy: stack.is_none(),

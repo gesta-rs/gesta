@@ -65,6 +65,16 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
   The **keyring** (`.keyring.json`) holds the data key wrapped by each **key-encryption key**: a
   state key or a passphrase.
+- **Store**: where a stage's state lives, chosen by `--state`, `CRUCIBLE_STATE` or
+  `Runner::state`: `local` (files), `cloudflare[:NAME]` (the account's **state Worker**,
+  `crucible-state[-NAME]`, one Durable Object per stage) or a state Worker's URL. `state migrate`
+  moves a stage and leaves a **moved marker** that refuses runs against the old store.
+- **Lease**: a remote stage's lock, 60 s, renewed by a heartbeat thread. Its **fencing token** is a
+  per-stage counter; the store refuses a write carrying any other.
+- **Version log**: an entry per remote write, in the write's transaction, kept `history_days`
+  (30) plus each row's **baseline**. `state history`; `state restore --to SEQ`.
+- **Outputs record**: a stage's outputs as its last fully successful deploy resolved them, sealed.
+  A **stack reference** (`stack.reference(stack, stage).output::<T>(path)`) reads it at plan time.
 
 # Repository map
 
@@ -79,13 +89,16 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/crucible-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
 | `crates/crucible-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
 | `crates/crucible-infisical` | native | The Infisical secret source. |
-| `examples/bank` | both | The reference app: domain, Worker, infra, end-to-end tests. Every milestone proves itself on it. |
+| `crates/crucible-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
+| `crates/crucible-state-worker` | wasm | The state Worker: `crucible-state` on Durable Object SQLite. `state init` deploys it. |
+| `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `crucible-docs` crate. |
 | `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
 
 Dependencies point one way: `core ← host ← {memory, cloudflare}`, `iac ← iac-cloudflare → core`
-(for the manifest only), and `iac ← infisical`. The IaC crates never depend on the runtime crates. `core`, `host` and the
-bank's domain must build for `wasm32-unknown-unknown` with no tokio, mio or getrandom.
+(for the manifest only), `state ← {state-worker, iac-cloudflare}`, and `iac ← infisical`. The IaC
+crates never depend on the runtime crates. `core`, `host`, `state` and the bank's domain must build
+for `wasm32-unknown-unknown` with no tokio, mio or getrandom.
 
 Tests live beside what they test: unit tests in modules, `crates/*/tests/` for suites, the bank's
 stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a running Worker.
@@ -159,6 +172,7 @@ Every milestone climbs all three rungs, and so does any change to runtime or pro
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p crucible-cloudflare -p bank-worker -p crucible-conformance-worker \
+  -p crucible-state -p crucible-state-worker \
   --target wasm32-unknown-unknown --all-targets -- -D warnings
 cargo test --workspace
 ```
@@ -171,6 +185,11 @@ cargo test -p crucible-conformance --test http -- --ignored
 
 cargo run -p bank-infra -- dev --port 8788
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+
+(cd crates/crucible-state-worker && npx wrangler@4 dev --port 8797 \
+  --var CRUCIBLE_STATE_TOKEN:$CRUCIBLE_STATE_TOKEN)
+CRUCIBLE_STATE_URL=http://127.0.0.1:8797 cargo test -p crucible-iac-cloudflare --test store \
+  -- --ignored --test-threads 1
 ```
 
 Chaos: add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `wrangler dev` (after
@@ -197,10 +216,11 @@ Footguns:
 # Cloudflare account safety
 
 - **Touch only what crucible created**: resources whose names start with the stack's
-  `{stack}-{stage}-` prefix. The account holds unrelated Workers, buckets and databases: never modify
+  `{stack}-{stage}-` prefix, and the state Worker `crucible-state[-NAME]` a run deployed. The account holds unrelated Workers, buckets and databases: never modify
   them, and never print their names.
 - **Never print secrets or identifiers**: not `CLOUDFLARE_API_TOKEN`, not `CLOUDFLARE_ACCOUNT_ID`, not
-  the account's workers.dev subdomain (write `<subdomain>`), not access keys. Pass a token to `curl`
+  the account's workers.dev subdomain (write `<subdomain>`), not access keys, not
+  `CRUCIBLE_STATE_TOKEN`, not a state Worker's URL. Pass a token to `curl`
   on stdin (`curl -K -`), never on the command line.
 - **Leave nothing behind**: destroy every stage a run deployed, then list scripts, D1 databases,
   queues and R2 buckets through the REST API and confirm none with the prefix remains.

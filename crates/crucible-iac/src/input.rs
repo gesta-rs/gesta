@@ -14,11 +14,16 @@ use serde_json::{Map, Value as Json};
 pub const REF_KEY: &str = "$crucible:ref";
 
 /// A pointer to a value in another resource's attributes: `fqn` names the resource, `path` walks
-/// its attributes (object keys, or array indices as decimal strings).
+/// its attributes (object keys, or array indices as decimal strings). An `fqn` of the form
+/// `@stack/stage` points into that stage's outputs instead ([`StackRef`](crate::StackRef)).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Reference {
     pub fqn: String,
     pub path: Vec<String>,
+    /// For a reference into another stage's outputs: the output is read as a
+    /// [`Secret`](crate::Secret).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
 }
 
 impl fmt::Display for Reference {
@@ -200,7 +205,11 @@ mod tests {
     use serde_json::json;
 
     fn reference(fqn: &str, path: &[&str]) -> Reference {
-        Reference { fqn: fqn.into(), path: path.iter().map(|s| (*s).to_owned()).collect() }
+        Reference {
+            fqn: fqn.into(),
+            path: path.iter().map(|s| (*s).to_owned()).collect(),
+            secret: false,
+        }
     }
 
     #[test]

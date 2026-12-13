@@ -10,6 +10,7 @@ use crucible_iac_cloudflare::{
     Api, Bundle, ConsumerSettings, D1Database, DomainWorker, Module, Queue, QueueConsumer,
     QueueSettings, R2Bucket, SecretsStore, StoreSecret, WorkerScript,
 };
+use pollster::FutureExt as _;
 use support::*;
 
 fn worker(
@@ -544,8 +545,8 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
 
     // A module rebuilt after the plan is not uploaded.
     let engine = world.engine();
-    let session = engine.open(&stage()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&stage()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     let changed = |stack: &mut Stack| {
         let ledger = stack.add("ledger", D1Database::default());
         DomainWorker::from_bundle(manifest(), Bundle::read(&dir.0).unwrap())
@@ -554,7 +555,7 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
             .add(stack, "api");
     };
     changed(&mut stack);
-    let plan = session.plan(&stack).unwrap();
+    let plan = session.plan(&stack).block_on().unwrap();
     std::fs::write(dir.0.join("index_bg.wasm"), b"\0asm-rebuilt").unwrap();
     let report = pollster::block_on(session.apply(&plan)).unwrap();
     let step = report.steps.iter().find(|s| s.fqn == "api").unwrap();

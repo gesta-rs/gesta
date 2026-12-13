@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -492,14 +492,19 @@ impl Provider<Trigger> for Triggers {
 // ---- stores -------------------------------------------------------------------------------
 
 /// A store that fails every write after the first `writes` of them, as if the process died.
-pub struct Crashing<'a> {
-    pub inner: &'a MemoryStore,
-    writes_left: Cell<usize>,
+pub struct Crashing<'a, S = MemoryStore> {
+    pub inner: &'a S,
+    writes_left: Rc<Cell<usize>>,
 }
 
-impl<'a> Crashing<'a> {
-    pub fn after(inner: &'a MemoryStore, writes: usize) -> Self {
-        Self { inner, writes_left: Cell::new(writes) }
+impl<'a, S> Crashing<'a, S> {
+    pub fn after(inner: &'a S, writes: usize) -> Self {
+        Self { inner, writes_left: Rc::new(Cell::new(writes)) }
+    }
+
+    /// A store that crashes with others: `writes` counts the writes to all of them.
+    pub fn sharing(inner: &'a S, writes: &Rc<Cell<usize>>) -> Self {
+        Self { inner, writes_left: writes.clone() }
     }
 
     pub fn writes_left(&self) -> usize {
@@ -517,30 +522,69 @@ impl<'a> Crashing<'a> {
     }
 }
 
-impl StateStore for Crashing<'_> {
-    fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
-        self.inner.lock(stage, holder)
+impl<S: StateStore> StateStore for Crashing<'_, S> {
+    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+        self.inner.lock(stage, holder).await
     }
-    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
-        self.inner.list(stage)
+    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+        self.inner.list(stage).await
     }
-    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, fqn, row)
+        self.inner.put(stage, fqn, row).await
     }
-    fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.delete(stage, fqn)
+        self.inner.delete(stage, fqn).await
     }
-    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.keyring(stage)
+    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage).await
     }
-    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put_keyring(stage, keyring)
+        self.inner.put_keyring(stage, keyring).await
     }
-    fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
-        self.inner.force_unlock(stage)
+    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.outputs(stage).await
+    }
+    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_outputs(stage, record).await
+    }
+    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.delete_outputs(stage).await
+    }
+    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.moved(stage).await
+    }
+    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.set_moved(stage, to).await
+    }
+    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.migrated(stage, from).await
+    }
+    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.force_unlock(stage).await
+    }
+    async fn history(
+        &self,
+        stage: &StageId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Option<crucible_iac::History>, StoreError> {
+        self.inner.history(stage, before, limit).await
+    }
+    async fn reseal_entry(
+        &self,
+        stage: &StageId,
+        seq: u64,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.reseal_entry(stage, seq, bytes).await
     }
 }
 
@@ -578,10 +622,9 @@ pub fn stage() -> StageId {
 }
 
 /// A cloud, a state store, and deterministic instance ids shared by every engine made here.
-#[derive(Default)]
-pub struct World {
+pub struct World<S = MemoryStore> {
     pub cloud: Rc<Cloud>,
-    pub store: MemoryStore,
+    pub store: S,
     ids: Rc<Cell<u64>>,
     /// How the trigger provider plans a bucket id it cannot see yet.
     pub unknowns: Cell<Unknowns>,
@@ -589,15 +632,39 @@ pub struct World {
     pub key: Option<Key>,
 }
 
-impl World {
+impl Default for World<MemoryStore> {
+    fn default() -> Self {
+        Self::on(MemoryStore::new())
+    }
+}
+
+impl World<MemoryStore> {
     /// A world whose state is sealed with a random key.
     pub fn sealed() -> Self {
-        Self { key: Some(Key::generate().unwrap()), ..Self::default() }
+        Self::sealed_on(MemoryStore::new())
     }
 
     /// A plain world and a sealed one, for suites that must pass on both.
     pub fn both() -> [Self; 2] {
         [Self::default(), Self::sealed()]
+    }
+}
+
+impl<S> World<S> {
+    /// A plain world whose state lives in `store`.
+    pub fn on(store: S) -> Self {
+        Self {
+            cloud: Rc::default(),
+            store,
+            ids: Rc::default(),
+            unknowns: Cell::default(),
+            key: None,
+        }
+    }
+
+    /// A world sealed with a random key, whose state lives in `store`.
+    pub fn sealed_on(store: S) -> Self {
+        Self { key: Some(Key::generate().unwrap()), ..Self::on(store) }
     }
 
     pub fn providers(&self) -> Providers {
@@ -607,7 +674,7 @@ impl World {
             .with::<Trigger>(Triggers { cloud: self.cloud.clone(), unknowns: self.unknowns.get() })
     }
 
-    pub fn engine_on<S: StateStore>(&self, store: S) -> Engine<S> {
+    pub fn engine_on<T: StateStore>(&self, store: T) -> Engine<T> {
         let ids = self.ids.clone();
         let engine = Engine::new(store, self.providers()).with_instance_ids(move |_| {
             ids.set(ids.get() + 1);
@@ -619,23 +686,6 @@ impl World {
         }
     }
 
-    pub fn engine(&self) -> Engine<&MemoryStore> {
-        self.engine_on(&self.store)
-    }
-
-    pub fn rows(&self) -> Vec<ResourceState> {
-        self.engine().read(&stage()).unwrap()
-    }
-
-    /// Write `row` behind the engine's back, as plaintext JSON.
-    pub fn put_row(&self, row: &ResourceState) {
-        self.store.put(&stage(), &row.fqn, &serde_json::to_vec(row).unwrap()).unwrap();
-    }
-
-    pub fn row(&self, fqn: &str) -> ResourceState {
-        self.rows().into_iter().find(|r| r.fqn == fqn).unwrap_or_else(|| panic!("no row for {fqn}"))
-    }
-
     pub fn log(&self) -> Vec<String> {
         self.cloud.log.borrow().clone()
     }
@@ -645,30 +695,52 @@ impl World {
     }
 }
 
+impl<S: StateStore> World<S> {
+    pub fn engine(&self) -> Engine<&S> {
+        self.engine_on(&self.store)
+    }
+
+    pub fn rows(&self) -> Vec<ResourceState> {
+        pollster::block_on(self.engine().read(&stage())).unwrap()
+    }
+
+    /// Write `row` behind the engine's back, as plaintext JSON.
+    pub fn put_row(&self, row: &ResourceState) {
+        pollster::block_on(self.store.put(&stage(), &row.fqn, &serde_json::to_vec(row).unwrap()))
+            .unwrap();
+    }
+
+    pub fn row(&self, fqn: &str) -> ResourceState {
+        self.rows().into_iter().find(|r| r.fqn == fqn).unwrap_or_else(|| panic!("no row for {fqn}"))
+    }
+}
+
 /// Plan and apply `program` (or a destroy, with `None`) on `engine`.
 pub fn run<S: StateStore>(
     engine: &Engine<S>,
     program: Option<&dyn Fn(&mut Stack)>,
 ) -> Result<(Plan, Report), Error> {
-    let session = engine.open(&stage())?;
-    let plan = match program {
-        Some(program) => {
-            let mut stack = session.stack();
-            program(&mut stack);
-            session.plan(&stack)?
-        }
-        None => session.plan_destroy()?,
-    };
-    let report = pollster::block_on(session.apply(&plan))?;
-    Ok((plan, report))
+    pollster::block_on(async {
+        let session = engine.open(&stage()).await?;
+        let plan = match program {
+            Some(program) => {
+                let mut stack = session.stack().await;
+                program(&mut stack);
+                session.plan(&stack).await?
+            }
+            None => session.plan_destroy().await?,
+        };
+        let report = session.apply(&plan).await?;
+        Ok((plan, report))
+    })
 }
 
-pub fn deploy(world: &World, program: &dyn Fn(&mut Stack)) -> (Plan, Report) {
+pub fn deploy<S: StateStore>(world: &World<S>, program: &dyn Fn(&mut Stack)) -> (Plan, Report) {
     run(&world.engine(), Some(program)).unwrap()
 }
 
 /// Every row settled (`created`/`updated`, no old copies), and nothing left to do.
-pub fn assert_settled(world: &World, program: Option<&dyn Fn(&mut Stack)>) {
+pub fn assert_settled<S: StateStore>(world: &World<S>, program: Option<&dyn Fn(&mut Stack)>) {
     for row in world.rows() {
         assert!(
             matches!(row.status, Status::Created | Status::Updated) && row.old.is_empty(),
@@ -676,18 +748,231 @@ pub fn assert_settled(world: &World, program: Option<&dyn Fn(&mut Stack)>) {
         );
     }
     let engine = world.engine();
-    let session = engine.open(&stage()).unwrap();
-    let plan = match program {
-        Some(program) => {
-            let mut stack = session.stack();
-            program(&mut stack);
-            session.plan(&stack).unwrap()
+    let plan = pollster::block_on(async {
+        let session = engine.open(&stage()).await.unwrap();
+        match program {
+            Some(program) => {
+                let mut stack = session.stack().await;
+                program(&mut stack);
+                session.plan(&stack).await.unwrap()
+            }
+            None => session.plan_destroy().await.unwrap(),
         }
-        None => session.plan_destroy().unwrap(),
-    };
+    });
     if program.is_some() {
         assert!(!plan.has_changes(), "expected no changes, got:\n{plan}");
     } else {
         assert!(plan.steps().is_empty(), "expected empty state, got:\n{plan}");
     }
+}
+
+// ---- the script and its suites ------------------------------------------------------------
+
+pub fn v1(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 128 });
+    stack.add("logs", Bucket::new("us"));
+    stack.output("photos_url", photos.output::<String>("url"));
+}
+
+/// photos moves region (create-first replace), thumbs grows (update), logs goes (orphan delete),
+/// archive appears (create, with a fixed name).
+pub fn v2(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("us"));
+    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 256 });
+    stack.add("archive", Bucket { name: Some("archive".into()), ..Bucket::new("eu") });
+}
+
+/// archive moves region: a fixed name cannot exist twice, so it is replaced delete-first.
+pub fn v3(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("us"));
+    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 256 });
+    stack.add("archive", Bucket { name: Some("archive".into()), ..Bucket::new("us") });
+}
+
+pub type Program = Option<fn(&mut Stack)>;
+
+/// Deploy v1, v2, v3, then destroy.
+pub const SCRIPT: [Program; 4] = [Some(v1), Some(v2), Some(v3), None];
+
+pub fn program(p: &Program) -> Option<&dyn Fn(&mut Stack)> {
+    p.as_ref().map(|f| f as &dyn Fn(&mut Stack))
+}
+
+/// The cloud's shape after each step of [`SCRIPT`], without crashes or faults.
+pub fn reference_shapes() -> Vec<Vec<String>> {
+    let world = World::default();
+    SCRIPT
+        .iter()
+        .map(|p| {
+            let (_, report) = run(&world.engine(), program(p)).unwrap();
+            assert!(report.succeeded(), "{report:#?}");
+            world.cloud.shape()
+        })
+        .collect()
+}
+
+/// Everything a stage holds: rows, keyring and outputs record.
+pub type Held = (BTreeMap<String, Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+pub fn held(store: &impl StateStore) -> Held {
+    let stage = stage();
+    pollster::block_on(async {
+        (
+            store.list(&stage).await.unwrap(),
+            store.keyring(&stage).await.unwrap(),
+            store.outputs(&stage).await.unwrap(),
+        )
+    })
+}
+
+pub fn moved_to(store: &impl StateStore) -> Option<String> {
+    pollster::block_on(store.moved(&stage())).unwrap()
+}
+
+/// Whether a run opens the stage in `store`. Refused only as moved; an empty, unmarked store
+/// is not tried, since opening it with a key would seal it.
+fn opens<S, T: StateStore>(world: &World<S>, store: &T) -> bool {
+    if held(store) == (BTreeMap::new(), None, None) && moved_to(store).is_none() {
+        return false;
+    }
+    let engine = world.engine_on(store);
+    let opened = pollster::block_on(async {
+        let session = engine.open(&stage()).await?;
+        session.close().await
+    });
+    assert!(opened.is_ok() || matches!(opened, Err(StoreError::Moved { .. })), "{opened:?}");
+    opened.is_ok()
+}
+
+/// Deploy v1 to a sealed world from `source`, then migrate it to a store from `target`,
+/// crashing after each write of the migrate, to either store, and running it again. Every run
+/// ends where an uncrashed migrate does; after every crash the state is whole in one store,
+/// and a run opens at most one of them, only a whole one. Returns the crashes.
+pub fn every_crash_while_migrating_converges_in<A: StateStore, B: StateStore>(
+    source: impl Fn() -> World<A>,
+    from: &str,
+    target: impl Fn() -> B,
+    to: &str,
+) -> usize {
+    for writes in 0.. {
+        let world = source();
+        assert!(world.key.is_some(), "migrate a sealed stage: its keyring moves too");
+        deploy(&world, &v1);
+        let original = held(&world.store);
+        // An uncrashed migrate leaves the source its keyring and its marker.
+        let moved_out = (BTreeMap::new(), original.1.clone(), None);
+        let target = target();
+        let budget = Rc::new(Cell::new(writes));
+        let (crashing_source, crashing_target) =
+            (Crashing::sharing(&world.store, &budget), Crashing::sharing(&target, &budget));
+        let crashed = pollster::block_on(crucible_iac::migrate(
+            &crashing_source,
+            from,
+            &crashing_target,
+            to,
+            &stage(),
+        ));
+        if crashed.is_ok() {
+            assert!(held(&target) == original && held(&world.store) == moved_out);
+            return writes;
+        }
+        let at = format!("a crash after {writes} writes");
+        let whole = held(&world.store) == original || held(&target) == original;
+        assert!(whole, "{at} lost the state");
+        let (from_opens, to_opens) = (opens(&world, &world.store), opens(&world, &target));
+        assert!(!(from_opens && to_opens), "{at}: both stores open");
+        assert!(!from_opens || held(&world.store) == original, "{at}: a partial source opens");
+        assert!(!to_opens || held(&target) == original, "{at}: a partial target opens");
+        pollster::block_on(crucible_iac::migrate(&world.store, from, &target, to, &stage()))
+            .unwrap_or_else(|e| panic!("{at}, then: {e}"));
+        assert!(held(&target) == original, "{at}: the target");
+        assert!(held(&world.store) == moved_out, "{at}: the source");
+        assert_eq!(moved_to(&target), None, "{at}");
+        assert_eq!(moved_to(&world.store).as_deref(), Some(to), "{at}");
+        // The stage carries on in the target.
+        let (_, report) = run(&world.engine_on(&target), Some(&v2)).unwrap();
+        assert!(report.succeeded(), "{at}: {report:#?}");
+    }
+    unreachable!()
+}
+
+/// Crash the store at every write of every step of [`SCRIPT`], restart, and finish the script.
+/// Every recovery must converge to exactly what an uncrashed run builds. Returns the crashes.
+pub fn every_crash_point_recovers_in<S: StateStore>(new_world: impl Fn() -> World<S>) -> usize {
+    let shapes = reference_shapes();
+    let mut crashes = 0;
+    for (i, step) in SCRIPT.iter().enumerate() {
+        for writes in 0.. {
+            let world = new_world();
+            for earlier in &SCRIPT[..i] {
+                run(&world.engine(), program(earlier)).unwrap();
+            }
+            let crashed =
+                run(&world.engine_on(Crashing::after(&world.store, writes)), program(step));
+            match crashed {
+                Ok((_, report)) => {
+                    assert!(report.succeeded(), "{report:#?}");
+                    break; // the step needs fewer writes than allowed: every point is covered
+                }
+                Err(Error::Store(StoreError::Io { .. })) => crashes += 1,
+                Err(e) => panic!("step {i}, crash after {writes} writes: {e}"),
+            }
+            let (_, report) = run(&world.engine(), program(step)).unwrap();
+            let at = format!("step {i}, crash after {writes} writes");
+            assert!(report.succeeded(), "{at}: {report:#?}");
+            assert_eq!(world.cloud.shape(), shapes[i], "{at}");
+            assert_settled(&world, program(step));
+            for later in &SCRIPT[i + 1..] {
+                let (_, report) = run(&world.engine(), program(later)).unwrap();
+                assert!(report.succeeded(), "{at}, later step: {report:#?}");
+            }
+            assert!(world.cloud.shape().is_empty(), "{at}: leaked {:?}", world.cloud.shape());
+        }
+    }
+    crashes
+}
+
+/// Fail every provider call of every step of [`SCRIPT`], before it takes effect and after, then
+/// rerun: each must converge like an unfaulted run. Returns the faults.
+pub fn every_provider_failure_recovers_in<S: StateStore>(
+    new_world: impl Fn() -> World<S>,
+) -> usize {
+    let shapes = reference_shapes();
+    let mut faults = 0;
+    for (i, step) in SCRIPT.iter().enumerate() {
+        let calls: BTreeSet<(String, bool)> = {
+            let world = new_world();
+            for earlier in &SCRIPT[..i] {
+                run(&world.engine(), program(earlier)).unwrap();
+            }
+            world.cloud.calls.borrow_mut().clear();
+            run(&world.engine(), program(step)).unwrap();
+            let calls = world.cloud.calls.borrow();
+            calls.iter().map(|(op, fqn)| (fqn.clone(), *op == Op::Delete)).collect()
+        };
+        for (fqn, is_delete) in &calls {
+            let op = if *is_delete { Op::Delete } else { Op::Reconcile };
+            for when in [When::Before, When::After] {
+                let at = format!("step {i}, {op:?} {fqn} failing {when:?}");
+                let world = new_world();
+                for earlier in &SCRIPT[..i] {
+                    run(&world.engine(), program(earlier)).unwrap();
+                }
+                world.cloud.fail(op, fqn, when);
+                let (_, report) = run(&world.engine(), program(step)).unwrap();
+                assert!(!report.succeeded(), "{at}: the fault did not strike");
+                faults += 1;
+                let (_, report) = run(&world.engine(), program(step)).unwrap();
+                assert!(report.succeeded(), "{at}: {report:#?}");
+                assert_eq!(world.cloud.shape(), shapes[i], "{at}");
+                assert_settled(&world, program(step));
+                for later in &SCRIPT[i + 1..] {
+                    run(&world.engine(), program(later)).unwrap();
+                }
+                assert!(world.cloud.shape().is_empty(), "{at}: leaked");
+            }
+        }
+    }
+    faults
 }

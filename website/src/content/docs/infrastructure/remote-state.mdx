@@ -1,0 +1,166 @@
+---
+title: Remote state
+description: Keeping stages' state in the account's state Worker, so any machine can deploy them; choosing the store, its token, leases, the version log, restores, and moving a stage between stores.
+sidebar:
+  order: 8
+---
+
+By default a stage's [state](/infrastructure/state/) is files under `.crucible/state/`, on the
+machine that ran the program. **Remote state** keeps it in the **state Worker**, a Worker crucible
+deploys to your account, so a laptop and CI can deploy the same stage. The Worker keeps each stage
+in a Durable Object of its own, refuses a second run while one holds the stage, and logs every
+write.
+
+The state Worker keeps bytes and never sees a key. On a
+[sealed](/infrastructure/encrypted-state/) stage, every row it holds is ciphertext. Seal any stage
+you keep remotely.
+
+## Deploy the state Worker
+
+```bash
+cargo run -p bank-infra -- state init --write .env
+```
+
+```text
+Deploy the state Worker crucible-state to the account, keeping 30 days of history? [y/N] y
+Wrote a new CRUCIBLE_STATE_TOKEN to .env. Keep a copy.
+Deployed crucible-state: it answers, and takes the token. Runs choose it with CRUCIBLE_STATE=cloudflare.
+```
+
+`state init` builds `crucible-state-worker` with worker-build and uploads it as the script
+`crucible-state`, on the account `CLOUDFLARE_ACCOUNT_ID` names. Every request to it must carry
+`CRUCIBLE_STATE_TOKEN`, which the Worker holds as a secret and compares in constant time.
+`--write FILE` makes a new token (32 random bytes) and appends it to a dotenv file. Without
+`--write`, init uses the token the [secret sources](/infrastructure/secrets/) hold.
+
+`--history-days N` sets how long the version log is kept, 1 to 3,650 days. `--state
+cloudflare:NAME` deploys a separate store, `crucible-state-NAME`, with its own token.
+
+Running init again upgrades the Worker in place, and every stage's state stays. init keeps no state
+of its own: it runs crucible's `WorkerScript` provider against an empty in-memory state, with a
+fixed script name. Any machine with the token and the account's credentials can init or upgrade.
+
+## Choose the store
+
+A run uses the first of:
+
+1. `--state STORE`;
+2. `CRUCIBLE_STATE`, from the environment or a secret source;
+3. the program's default, `Runner::state`;
+4. `local`.
+
+| store | where state lives |
+|---|---|
+| `local` | `.crucible/state/` under the current directory |
+| `cloudflare` | the state Worker `crucible-state` |
+| `cloudflare:NAME` | the state Worker `crucible-state-NAME` |
+| `https://…` | the state Worker at that URL |
+
+A program makes the state Worker its default with `Runner::state`:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#remote-runner"
+```
+
+A `cloudflare` store's URL is its script's workers.dev address, which the run finds through the
+Cloudflare API, so it needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. A URL store needs
+only the token. Opening a store checks that a state Worker answers and speaks the same protocol,
+before the program runs:
+
+```text
+error: the state Worker crucible-state does not answer: deploy it with state init --state cloudflare
+```
+
+No message prints a store's URL: it names your account's workers.dev subdomain.
+
+## Leases
+
+A run takes the stage's **lease** where local state takes a lock file: before it reads state. A
+lease lasts 60 s, and a thread renews it every 20 s while the run lasts, so a long build or a
+blocked program keeps it. A second run on the stage is refused, naming the holder:
+
+```text
+error: bank/m9 is locked by process 4242 (since unix time 1797050000) (at the state store); if that run is no longer running, unlock it
+```
+
+Each lease has a **fencing token**: a per-stage counter that grows with every lease taken. Every
+write carries the token, and the store refuses any other. A run that froze past its lease, such as
+a laptop that went to sleep mid-deploy, cannot overwrite the run that took over. Its next write
+fails, and it stops:
+
+```text
+error: bank/m9's lease was taken over by process 5151 (since unix time 1797050090); this run stopped, and the next run resumes where it left off
+```
+
+A run that was killed holds its lease until it expires, at most 60 s. `unlock` breaks it at once,
+and advances the token, so the broken run can write nothing more.
+
+## The version log
+
+Every write appends an entry to the stage's **version log**, in the same transaction as the write.
+The log keeps 30 days of entries, and each row's newest entry from before them, so the stage can be
+rebuilt as it was at any entry the log lists:
+
+```bash
+cargo run -p bank-infra -- state history --stage m9 --limit 3
+```
+
+```text
+The version log of bank/m9, newest first:
+    48  2026-12-13 10:42:17 UTC  outputs  .outputs  the outputs record  by process 4242 (since unix time 1797050000)
+    47  2026-12-13 10:42:17 UTC  put      worker  created i0000004  by process 4242 (since unix time 1797050000)
+    46  2026-12-13 10:42:09 UTC  put      worker  updating i0000004  by process 4242 (since unix time 1797050000)
+```
+
+`state history ID` lists one resource's entries. Local state keeps no log.
+
+`state restore --to SEQ` puts every row and the outputs record back as they were after entry SEQ.
+It shows what changes and asks first. The restore goes through the normal write path, so it is
+logged too, and it prints the seq that undoes it:
+
+```text
+Restored bank/m9 to seq 41: 1 row(s) and the outputs record. To undo, restore to seq 49. Plan next: it shows what the restored state means for the cloud.
+```
+
+A restore changes state, not the cloud. Plan after it: the plan shows what the cloud needs to match
+the restored state. The keyring is never restored, and rotating the data key
+(`state rekey --rotate-data-key`) seals the log's entries again too, so the old data key opens
+nothing.
+
+## Move a stage
+
+```bash
+cargo run -p bank-infra -- state migrate --to cloudflare --stage m9
+```
+
+```text
+Move the state of bank/m9 from local to cloudflare? Runs against local are refused afterwards. [y/N] y
+Moved bank/m9 from local to cloudflare: 5 rows, the keyring and the outputs record. Set CRUCIBLE_STATE=cloudflare for its runs.
+```
+
+`state migrate` takes both stores' locks, copies the stage's rows, keyring and outputs record byte
+for byte, and reads them back. It then deletes them from the old store, and leaves a **moved
+marker** there. A later run against the old store is refused, before it reads anything:
+
+```text
+error: bank/m9 moved to cloudflare; set CRUCIBLE_STATE=cloudflare
+```
+
+A crash at any step leaves the state whole in one store, and running the migrate again finishes it.
+Migrating back clears the marker. The version log does not move: the new store's log starts at the
+migration, and nothing older can be restored there.
+
+## List and destroy the store
+
+`state list` prints every stage the store has seen: its rows, the run holding its lease, and where
+it moved.
+
+```text
+bank/m9: 5 rows, locked by process 4242 (since unix time 1797050000)
+bank-ops/m9: 1 row
+```
+
+`state destroy` deletes the state Worker, and with it every stage's state and log. It is refused
+while any stage holds rows: destroy those stages' resources, or migrate them, first.
+
+The commands and their flags are listed in the [command line reference](/reference/cli/#the-state-worker),
+and the Worker's routes in the [state store API](/reference/state-store-api/).

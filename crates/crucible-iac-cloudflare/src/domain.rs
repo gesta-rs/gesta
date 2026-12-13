@@ -6,7 +6,7 @@ use crucible_core::{
     BindingKind, Manifest,
     bindings::{D1, R2, StoreSecret as StoreSecretKind},
 };
-use crucible_iac::{Handle, Secret, Stack};
+use crucible_iac::{Handle, Input, Secret, Stack};
 
 use crate::bundle::{BuildOptions, Bundle};
 use crate::d1::D1Database;
@@ -81,15 +81,19 @@ impl DomainWorker {
         self
     }
 
+    /// Bind a text: a value, or a reference such as another stage's output
+    /// ([`Stack::reference`](crucible_iac::Stack::reference)).
     #[must_use]
-    pub fn var(mut self, binding: impl Into<String>, text: impl Into<String>) -> Self {
+    pub fn var(mut self, binding: impl Into<String>, text: impl Into<Input<String>>) -> Self {
         self.bindings.push(Binding::PlainText { name: binding.into(), text: text.into() });
         self
     }
 
+    /// Bind a secret as a Worker secret: a value, or a reference such as another stage's
+    /// secret output.
     #[must_use]
-    pub fn secret(mut self, binding: impl Into<String>, secret: Secret) -> Self {
-        self.bindings.push(Binding::SecretText { name: binding.into(), secret });
+    pub fn secret(mut self, binding: impl Into<String>, secret: impl Into<Input<Secret>>) -> Self {
+        self.bindings.push(Binding::SecretText { name: binding.into(), secret: secret.into() });
         self
     }
 

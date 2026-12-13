@@ -1,0 +1,73 @@
+---
+title: State store API
+description: The routes, headers and errors of the state Worker, the remote store that keeps IaC state on Durable Objects.
+sidebar:
+  order: 6
+---
+
+The state Worker (`crucible-state-worker`) keeps each stage's state in a Durable Object of its own,
+and lists the stages in an index object. `DurableStateStore` is its client; nothing else needs to
+call it. Names are URL path segments, and a row's fqn is one segment with `/` written as `%2F`.
+The tables on this page are generated from the protocol crate's docs (`crucible_state::front::route`).
+How the store keeps two runs apart is on [How the state store works](/how-it-works/state-store/).
+
+## Routes
+
+{/* generated:begin state-routes */}
+
+| route | answers |
+|---|---|
+| `GET /v1/version` | `{"protocol": 1}`; the one route that takes no token |
+| `GET /v1/stages?after=STACK/STAGE&limit=N` | the stages that have taken a lease, in name order, up to 1,000 a page, and `next` when more follow |
+| `POST …/lease` | takes the lease, given `{holder, nonce, ttl_ms}`: `{token, expires_at}`. A repeat with the same nonce gets the same lease |
+| `PUT …/lease/{token}` | renews the lease |
+| `DELETE …/lease/{token}` | releases the lease |
+| `DELETE …/lease` | breaks whatever lease is held, and advances the token (`unlock`): `{holder}` |
+| `GET …/rows?after=FQN&limit=N` | a page of rows in fqn order, up to 256 rows or 4 MiB |
+| `PUT …/rows/{fqn}`, `DELETE …/rows/{fqn}` | writes or deletes a row |
+| `GET …/keyring`, `PUT …/keyring` | the keyring |
+| `GET`, `PUT`, `DELETE …/outputs` | the outputs record |
+| `GET`, `PUT`, `DELETE …/moved` | the moved marker: the store the stage moved to, as UTF-8 |
+| `PUT …/migrated` | logs that the stage arrived from another store; the log restores nothing older |
+| `GET …/summary` | `{rows, holder, expires_at, moved}` |
+| `GET …/history?before=SEQ&limit=N` | the version log, newest first, up to 256 entries a page, and the oldest seq it can restore |
+| `PUT …/history/{seq}` | replaces a log entry's sealed bytes, when the data key is rotated |
+
+{/* generated:end state-routes */}
+
+Rows, the keyring, the outputs record and the moved marker are bytes the store does not read. On a
+sealed stage, rows and the outputs record are ciphertext, and the keyring holds the data key only
+wrapped. Every write appends an entry to the stage's version log in the same transaction.
+
+## Headers
+
+{/* generated:begin state-headers */}
+
+| header | meaning |
+|---|---|
+| `crucible-state-protocol` | Sent with every request but `GET /v1/version`: the protocol version the client speaks. |
+| `crucible-lease` | Sent with every write: the lease's fencing token. |
+| `crucible-request` | Sent with every write: an id that makes a repeat of the request harmless. |
+
+{/* generated:end state-headers */}
+
+## Errors
+
+{/* generated:begin state-errors */}
+
+| status | `error` | when |
+|---|---|---|
+| 400 | `bad_request` | a bad name, fqn, id, number or body |
+| 401 | `unauthorized` | no token, or the wrong one |
+| 404 | `not_found` | no such route, row, record or log entry |
+| 409 | `lease_held` | taking a lease another run holds; with `holder` and `expires_at` |
+| 409 | `lease_lost` | writing, renewing or releasing with a token that is no longer the stage's; with `holder` |
+| 413 | `too_large` | a value over 4 MiB |
+| 426 | `protocol` | no protocol header, or another protocol; with `protocol` |
+| 500 | `internal` | the store's SQL failed; nothing was written |
+
+{/* generated:end state-errors */}
+
+`DurableStateStore` retries 429, 5xx and a request with no answer up to 6 times, with backoff from
+100 ms to 2 s. A repeated take or write is harmless: the nonce and the request id make it take
+effect once.

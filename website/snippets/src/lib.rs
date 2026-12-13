@@ -19,6 +19,9 @@ const ROUTER_RS: &str = include_str!("../../../crates/crucible-cloudflare/src/ro
 const CLI_RS: &str = include_str!("../../../crates/crucible-iac/src/cli.rs");
 const DEV_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/dev.rs");
 const ADMIN_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/admin.rs");
+const REMOTE_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/remote.rs");
+const STATE_FRONT_RS: &str = include_str!("../../../crates/crucible-state/src/front.rs");
+const STATE_HTTP_RS: &str = include_str!("../../../crates/crucible-state/src/http.rs");
 
 /// One generated part of a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +44,13 @@ pub fn regions() -> Result<Vec<Region>, String> {
             router.len()
         ));
     };
+    let state = tables(&doc_before(STATE_FRONT_RS, "pub fn route(")?);
+    let [state_routes, state_errors] = state.as_slice() else {
+        return Err(format!(
+            "crucible_state::front::route's docs hold {} tables, not 2 (routes, errors)",
+            state.len()
+        ));
+    };
     Ok(vec![
         region("reference/configuration.mdx", "configuration", configuration()?),
         region("reference/http-api.mdx", "routes", routes.clone()),
@@ -49,6 +59,10 @@ pub fn regions() -> Result<Vec<Region>, String> {
         region("reference/cli.mdx", "cli", fenced(&usage(CLI_RS)?)),
         region("reference/cli.mdx", "dev", fenced(&usage(DEV_RS)?)),
         region("reference/cli.mdx", "admin", fenced(&usage(ADMIN_RS)?)),
+        region("reference/cli.mdx", "state-worker", fenced(&usage(REMOTE_RS)?)),
+        region("reference/state-store-api.mdx", "state-routes", state_routes.clone()),
+        region("reference/state-store-api.mdx", "state-headers", headers(STATE_HTTP_RS)?),
+        region("reference/state-store-api.mdx", "state-errors", state_errors.clone()),
     ])
 }
 
@@ -204,12 +218,16 @@ mod tests {
     #[test]
     fn every_region_renders_from_the_current_source() {
         let regions = regions().unwrap();
-        assert_eq!(regions.len(), 7);
+        assert_eq!(regions.len(), 11);
         let config = &regions[0].text;
         assert!(config.contains("`CRUCIBLE_STORAGE_BUDGET`"), "{config}");
         assert!(regions[1].text.contains("POST /cmd/{aggregate}/{id}/{command}"));
         assert!(regions[3].text.contains("`crucible-after`"), "{}", regions[3].text);
         assert!(regions[4].text.contains("unprotect ID"), "{}", regions[4].text);
         assert!(regions[6].text.contains("directory seed"), "{}", regions[6].text);
+        assert!(regions[7].text.contains("state destroy"), "{}", regions[7].text);
+        assert!(regions[8].text.contains("`POST …/lease`"), "{}", regions[8].text);
+        assert!(regions[9].text.contains("`crucible-lease`"), "{}", regions[9].text);
+        assert!(regions[10].text.contains("`lease_lost`"), "{}", regions[10].text);
     }
 }

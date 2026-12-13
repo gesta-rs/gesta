@@ -11,6 +11,7 @@ use crucible_iac::{
     Action, Cx, Engine, GeneratedSecret, MemoryStore, Prior, Provider, ProviderError, Resource,
     Secret, Stack, StateStore, StoreError,
 };
+use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use support::*;
 
@@ -62,12 +63,12 @@ impl Provider<Holder> for Holders {
     }
 }
 
-fn engine_on<'s>(
+fn engine_on<S: StateStore>(
     world: &World,
-    store: &'s dyn StateStore,
+    store: S,
     holders: &Holders,
     key: Option<&Key>,
-) -> Engine<&'s dyn StateStore> {
+) -> Engine<S> {
     let engine = Engine::new(store, world.providers().with::<Holder>(holders.clone()));
     match key {
         Some(key) => engine.with_state_key(StateKey::new(key.clone())),
@@ -83,8 +84,9 @@ fn with_key(bytes: usize, rotation: u32) -> impl Fn(&mut Stack) {
 }
 
 /// The value the stage's state holds for the generated secret `key`.
-fn stored_value(engine: &Engine<&dyn StateStore>) -> String {
-    let row = engine.read(&stage()).unwrap().into_iter().find(|r| r.fqn == "key").unwrap();
+fn stored_value<S: StateStore>(engine: &Engine<S>) -> String {
+    let row =
+        engine.read(&stage()).block_on().unwrap().into_iter().find(|r| r.fqn == "key").unwrap();
     assert_eq!(row.resource_type, "Crucible.GeneratedSecret");
     row.props["value"].as_str().unwrap().to_owned()
 }
@@ -115,11 +117,12 @@ fn a_generated_secret_is_made_once_and_kept_sealed() {
     assert_eq!(holders.given(), std::slice::from_ref(&value));
 
     // The holder depends on the secret, so the secret's row is written before it is given.
-    let holder = engine.read(&stage()).unwrap().into_iter().find(|r| r.fqn == "holder").unwrap();
+    let holder =
+        engine.read(&stage()).block_on().unwrap().into_iter().find(|r| r.fqn == "holder").unwrap();
     assert_eq!(holder.upstream, ["key"]);
 
     // The value is sealed at rest.
-    for (fqn, bytes) in store.list(&stage()).unwrap() {
+    for (fqn, bytes) in store.list(&stage()).block_on().unwrap() {
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains(&value), "{fqn} holds the value");
     }
@@ -167,7 +170,7 @@ fn a_rotation_or_a_new_size_replaces_a_generated_secret() {
     let (plan, report) = run(&engine, None).unwrap();
     assert!(report.succeeded(), "{report:?}");
     assert_eq!(plan.summary().delete, 2);
-    assert!(engine.read(&stage()).unwrap().is_empty());
+    assert!(engine.read(&stage()).block_on().unwrap().is_empty());
 }
 
 /// Crash a run of `program` at every write (after deploying `before`, if given), then run it
@@ -203,7 +206,7 @@ fn every_crash_converges(before: Option<&dyn Fn(&mut Stack)>, program: &dyn Fn(&
         assert_eq!(given, kept, "{at}");
         let (plan, _) = run(&engine, Some(program)).unwrap();
         assert!(!plan.has_changes(), "{at}: {plan}");
-        assert_eq!(engine.read(&stage()).unwrap().len(), 2, "{at}");
+        assert_eq!(engine.read(&stage()).block_on().unwrap().len(), 2, "{at}");
     }
     assert!(crashes >= 4, "only {crashes} crashes");
 }
@@ -224,13 +227,13 @@ fn generated_secrets_and_secret_outputs_need_a_sealed_stage() {
     let store = MemoryStore::new();
     let holders = Holders::default();
     let engine = engine_on(&world, &store, &holders, None);
-    let session = engine.open(&stage()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&stage()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     assert!(!stack.is_sealed());
     let key = stack.generated_secret("key", GeneratedSecret::default());
     stack.output_secret("key", &key);
     stack.output_secret("token", &Secret::new("TOKEN", "a-token-from-a-source"));
-    let error = session.plan(&stack).unwrap_err().to_string();
+    let error = session.plan(&stack).block_on().unwrap_err().to_string();
     for wanted in [
         "generated secret \"key\" needs sealed state",
         "secret output \"key\" needs sealed state",
@@ -241,8 +244,8 @@ fn generated_secrets_and_secret_outputs_need_a_sealed_stage() {
     drop(session);
 
     let sealed = engine_on(&world, &store, &holders, Some(&Key::generate().unwrap()));
-    let session = sealed.open(&stage()).unwrap();
-    assert!(session.stack().is_sealed());
+    let session = sealed.open(&stage()).block_on().unwrap();
+    assert!(session.stack().block_on().is_sealed());
 }
 
 #[test]
@@ -251,11 +254,11 @@ fn a_generated_secret_has_16_to_1024_bytes() {
     let store = MemoryStore::new();
     let holders = Holders::default();
     let engine = engine_on(&world, &store, &holders, Some(&Key::generate().unwrap()));
-    let session = engine.open(&stage()).unwrap();
+    let session = engine.open(&stage()).block_on().unwrap();
     for bytes in [0, 15, 1025] {
-        let mut stack = session.stack();
+        let mut stack = session.stack().block_on();
         stack.generated_secret("key", GeneratedSecret::bytes(bytes));
-        let error = session.plan(&stack).unwrap_err().to_string();
+        let error = session.plan(&stack).block_on().unwrap_err().to_string();
         assert!(
             error.contains(&format!(
                 "generated secret \"key\" has {bytes} bytes; it needs 16 to 1024"
@@ -264,8 +267,8 @@ fn a_generated_secret_has_16_to_1024_bytes() {
         );
     }
     for bytes in [16, 1024] {
-        let mut stack = session.stack();
+        let mut stack = session.stack().block_on();
         stack.generated_secret("key", GeneratedSecret::bytes(bytes));
-        assert!(session.plan(&stack).is_ok());
+        assert!(session.plan(&stack).block_on().is_ok());
     }
 }

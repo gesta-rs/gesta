@@ -11,7 +11,9 @@ program with state.
 
 ## Where state lives
 
-State is a directory under the directory you run the program from:
+By default, state is a directory under the directory you run the program from. To share a stage
+between machines, keep it in the account's state Worker instead: see
+[Remote state](/infrastructure/remote-state/). Local state is:
 
 ```text
 .crucible/state/{stack}/{stage}/
@@ -63,8 +65,15 @@ characters; this example uses short fixed ones.
 
 Empty and false fields are left out.
 
+A deploy whose every step succeeded also writes `.outputs.json`, the stage's **outputs record**:
+its outputs as that deploy resolved them, for other stages'
+[references](/infrastructure/stack-references/) to read. A destroy deletes it before its first
+step. A stage [moved](/infrastructure/remote-state/#move-a-stage) to another store keeps only its
+keyring and a `.moved` file naming the store.
+
 A [sealed](/infrastructure/encrypted-state/) stage keeps the same files, each holding the row
-encrypted instead, and a `.keyring.json` beside them that holds the key to open them.
+encrypted instead, and a `.keyring.json` beside them that holds the key to open them. The outputs
+record is sealed like a row.
 
 Each file is written to a temporary file, synced, then renamed over the row, so a crash leaves the
 old row or the new one, never a torn one. On Unix the files are readable only by their owner and
@@ -75,8 +84,6 @@ the directories are `0700`.
 [sealed](/infrastructure/encrypted-state/).
 :::
 
-State is kept on the machine that runs the program. Remote state on a Durable Object, which several
-machines could share, is [planned](/project/roadmap/).
 
 ## Write-ahead
 
@@ -128,10 +135,14 @@ cargo run -p bank-infra -- unlock --stage dev
 ```
 
 ```text
-Unlocked bank/dev.
+Unlocked bank/dev, held by process 4242 (since unix time 1797050000).
 ```
 
 `unlock` does not ask. On a stage that was not locked it prints `bank/dev was not locked.`
+
+[Remote state](/infrastructure/remote-state/#leases) takes a lease instead of a lock file. A lease
+expires 60 s after its run stops renewing it, and carries a fencing token that refuses writes from
+a run that lost it.
 
 ## Secrets in state
 

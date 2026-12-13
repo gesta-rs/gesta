@@ -414,12 +414,12 @@ async fn an_interrupted_create_resumes_with_the_same_instance_id() {
     let engine = Engine::new(MemoryStore::new(), Providers::new().with(notes.clone()));
     let stage = StageId::new("docs", "dev").unwrap();
     let deploy = || async {
-        let session = engine.open(&stage).unwrap();
-        let mut stack = session.stack();
+        let session = engine.open(&stage).await.unwrap();
+        let mut stack = session.stack().await;
         stack.add("note", Note { text: "hello".into() });
-        let plan = session.plan(&stack).unwrap();
+        let plan = session.plan(&stack).await.unwrap();
         let report = session.apply(&plan).await.unwrap();
-        (report.succeeded(), session.rows().unwrap())
+        (report.succeeded(), session.rows().await.unwrap())
     };
 
     // The note is made, but the answer is lost: the row written ahead of the call stays.

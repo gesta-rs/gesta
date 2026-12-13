@@ -1,0 +1,73 @@
+---
+title: Stack references
+description: Using another stage's outputs as inputs, such as a URL or a secret, read at plan time from the outputs record its last deploy wrote.
+sidebar:
+  order: 9
+---
+
+A **stack reference** reads another stage's outputs into this stack's props. One program deploys
+the bank and publishes its URL and access key; another deploys an operations Worker that calls the
+bank with them. Nothing is copied between the two programs by hand.
+
+## Publish outputs
+
+The referenced stage publishes outputs as usual. The bank publishes its URL, and on a sealed stage
+its generated access key as a secret output:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#access-key-source"
+```
+
+A deploy whose every step succeeded writes the stage's **outputs record**: its outputs as that
+deploy resolved them, sealed under the stage's data key like its rows. A failed deploy leaves the
+previous record. A destroy deletes the record before its first step, so nothing reads the outputs
+of a stage that is going away.
+
+## Reference them
+
+`bank-ops` deploys one JavaScript Worker that checks the bank:
+
+```rust snippet="examples/bank/bank-ops/src/main.rs#ops"
+```
+
+`stack.reference("bank", stage)` names the other stage, and `.output::<T>(path)` is an `Input<T>`
+for one of its outputs. A path is an output's name, then keys and array indices inside its value,
+joined by `.`: `"url"`, `"routes.0"`. Read a secret output as an `Input<Secret>`; plain outputs
+are read as any other type.
+
+The plan reads the record and names what it read:
+
+```text
+Plan for bank-ops/m9:
+  Reads bank/m9 (deployed 2026-12-13 10:42:17 UTC): access_key (secret), url
+  + create                     ops      Cloudflare.WorkerScript
+1 to create, 0 to update, 0 to replace, 0 to delete, 0 unchanged.
+```
+
+Secret outputs are never shown, in plans or state: a resource receives the value, and state keeps
+its name and hash, as for any [secret](/infrastructure/state/#secrets-in-state).
+
+## What a plan refuses
+
+A plan reports every problem with its references at once:
+
+- the stage has no outputs record: it was never deployed, or its last deploy failed before writing
+  one;
+- the record has no such output, or no such key or index on the path;
+- a secret output read as a plain value, or a plain one as a `Secret`;
+- the record does not open: none of this run's keys is in the other stage's keyring;
+- the stage [moved](/infrastructure/remote-state/#move-a-stage) to another store.
+
+## Keys and stores
+
+The record is opened with this run's keys, so one of them must be in the referenced stage's
+keyring, as in OpenTofu. Seal both stages with the same state key, or add this stage's key to the
+other's keyring with `state rekey --add`. See [Encrypted state](/infrastructure/encrypted-state/).
+
+References resolve within one store: the stage and the stages it reads must share
+[`CRUCIBLE_STATE`](/infrastructure/remote-state/#choose-the-store).
+
+## When the other stage changes
+
+A dependent is not redeployed when the stage it reads changes. Its next plan reads the new record
+and shows an update for each resource whose input changed. A new bank URL or key reaches `ops` at
+ops' next deploy.

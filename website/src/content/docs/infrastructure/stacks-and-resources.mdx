@@ -68,6 +68,10 @@ Deletes run the other way. See [Plan and apply](/infrastructure/plan-and-apply/)
 the Worker's workers.dev URL, `https://shop-dev-api-<suffix>.<subdomain>.workers.dev`. The
 `outputs` command prints the outputs again from the current state, without changing anything.
 
+Another stage can read them: `stack.reference("shop", "dev").output::<String>("url")` is an input
+that plans resolve from the outputs `shop/dev`'s last deploy published. See
+[Stack references](/infrastructure/stack-references/).
+
 ## Mistakes are reported together
 
 `add` never fails. Invalid ids, an id declared twice, props that do not encode and a reference to

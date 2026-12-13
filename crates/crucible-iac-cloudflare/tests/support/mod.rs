@@ -802,29 +802,51 @@ impl<'a> Crashing<'a> {
 }
 
 impl StateStore for Crashing<'_> {
-    fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
-        self.inner.lock(stage, holder)
+    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+        self.inner.lock(stage, holder).await
     }
-    fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
-        self.inner.list(stage)
+    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+        self.inner.list(stage).await
     }
-    fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put(stage, fqn, row)
+        self.inner.put(stage, fqn, row).await
     }
-    fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.delete(stage, fqn)
+        self.inner.delete(stage, fqn).await
     }
-    fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.keyring(stage)
+    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage).await
     }
-    fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
         self.write()?;
-        self.inner.put_keyring(stage, keyring)
+        self.inner.put_keyring(stage, keyring).await
     }
-    fn force_unlock(&self, stage: &StageId) -> Result<bool, StoreError> {
-        self.inner.force_unlock(stage)
+    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.outputs(stage).await
+    }
+    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_outputs(stage, record).await
+    }
+    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.delete_outputs(stage).await
+    }
+    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.moved(stage).await
+    }
+    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.set_moved(stage, to).await
+    }
+    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.migrated(stage, from).await
+    }
+    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.force_unlock(stage).await
     }
 }
 
@@ -876,15 +898,17 @@ pub fn run<S: StateStore>(
     engine: &Engine<S>,
     program: Option<&dyn Fn(&mut Stack)>,
 ) -> Result<(Plan, Report), Error> {
-    let session = engine.open(&stage())?;
-    let plan = match program {
-        Some(program) => {
-            let mut stack = session.stack();
-            program(&mut stack);
-            session.plan(&stack)?
-        }
-        None => session.plan_destroy()?,
-    };
-    let report = pollster::block_on(session.apply(&plan))?;
-    Ok((plan, report))
+    pollster::block_on(async {
+        let session = engine.open(&stage()).await?;
+        let plan = match program {
+            Some(program) => {
+                let mut stack = session.stack().await;
+                program(&mut stack);
+                session.plan(&stack).await?
+            }
+            None => session.plan_destroy().await?,
+        };
+        let report = session.apply(&plan).await?;
+        Ok((plan, report))
+    })
 }

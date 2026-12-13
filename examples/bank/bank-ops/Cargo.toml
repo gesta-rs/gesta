@@ -1,0 +1,13 @@
+[package]
+name = "bank-ops"
+description = "An operations stack that reaches the bank through stack references."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crucible-iac = { workspace = true }
+crucible-iac-cloudflare = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

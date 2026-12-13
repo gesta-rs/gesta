@@ -16,16 +16,17 @@ use crate::seal::{
     STATE_PASSPHRASE, SealError, Sealing, StateKey,
 };
 use crate::secret;
-use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn, parse_dotenv};
+use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn};
+use crate::select::{STATE_CHOICE, SelectedStore, StoreChoice, StoreOpener};
 use crate::stack::Stack;
-use crate::state::{LocalFileStore, StateStore};
+use crate::state::{KeyringSummary, Op, StateStore, StoreError, moved_hint};
 use crate::style::{self, ColorChoice, Role, Styles};
 
 /// Where [`run`] keeps state, relative to the working directory.
 pub const STATE_DIR: &str = ".crucible/state";
 
 const USAGE: &str = "\
-usage: <program> <command> [--stage STAGE] [--yes] [--color WHEN]
+usage: <program> <command> [--stage STAGE] [--state STORE] [--yes] [--color WHEN]
 
 commands:
   plan           show what a deploy would change
@@ -42,8 +43,19 @@ commands:
   state rekey --remove ID        remove a key (asks first unless --yes; never the last)
   state rekey --rotate-data-key  seal every row again under a new data key
   state show [ID]                print the state's rows (or one), opened, as JSON
+  state history [ID] [--limit N] list the stage's version log (or one row's), newest first
+  state restore --to SEQ         put the rows back as they were at log entry SEQ (asks first
+                                 unless --yes); restoring to the seq it prints undoes it
+  state migrate --to STORE       move the stage's state to another store, byte for byte (asks
+                                 first unless --yes); runs against the old store are refused
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+
+The store is --state, else CRUCIBLE_STATE from the environment or any secret source, else the
+program's default, else local. A store is local (files under .crucible/state), cloudflare or
+cloudflare:NAME (the state Worker crucible-state[-NAME] on the account), or the https URL of a
+state Worker. A remote store needs CRUCIBLE_STATE_TOKEN from the environment or a secret source.
+unlock reads the secret sources only to find the store: --state local skips them.
 
 State is sealed (encrypted) with CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE, from the
 environment or any secret source. With one set, a stage with no state is sealed by its first run,
@@ -82,11 +94,32 @@ pub struct Runner {
     providers: Providers,
     sources: Option<Box<SourcesFn>>,
     env_source: bool,
+    state: StoreChoice,
+    opener: Option<Box<dyn StoreOpener>>,
 }
 
 impl Runner {
     pub fn new(stack: impl Into<String>, providers: Providers) -> Self {
-        Self { stack: stack.into(), providers, sources: None, env_source: true }
+        Self {
+            stack: stack.into(),
+            providers,
+            sources: None,
+            env_source: true,
+            state: StoreChoice::Local,
+            opener: None,
+        }
+    }
+
+    /// Where state lives when neither `--state` nor `CRUCIBLE_STATE` says: `local` unless set.
+    pub fn state(mut self, choice: StoreChoice) -> Self {
+        self.state = choice;
+        self
+    }
+
+    /// How to open stores other than `local` (`crucible-iac-cloudflare` sets its own).
+    pub fn opener(mut self, opener: impl StoreOpener + 'static) -> Self {
+        self.opener = Some(Box::new(opener));
+        self
     }
 
     /// Where [`Stack::secret`] looks after the environment: `sources` builds a stage's list, in
@@ -107,10 +140,15 @@ impl Runner {
 
     /// Run the command the process's arguments name, and return its exit code.
     pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
-        let engine = Engine::new(LocalFileStore::new(STATE_DIR), self.providers);
+        let mut selected = SelectedStore::new(STATE_DIR).default(self.state);
+        if let Some(opener) = self.opener {
+            selected = selected.opener(opener);
+        }
+        let engine = Engine::new(&selected, self.providers);
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let mut cli =
-            Cli::new(&self.stack, &engine, &program).terminal(std::io::stdout().is_terminal());
+        let mut cli = Cli::new(&self.stack, &engine, &program)
+            .terminal(std::io::stdout().is_terminal())
+            .selector(&selected);
         if let Some(sources) = &self.sources {
             cli = cli.secrets(sources.as_ref());
         }
@@ -146,6 +184,7 @@ pub struct Cli<'a, S> {
     sources: Option<&'a SourcesFn>,
     env_source: bool,
     prompt: Option<&'a PromptFn<'a>>,
+    selector: Option<&'a SelectedStore>,
 }
 
 impl<'a, S> Cli<'a, S> {
@@ -159,7 +198,16 @@ impl<'a, S> Cli<'a, S> {
             sources: None,
             env_source: true,
             prompt: None,
+            selector: None,
         }
+    }
+
+    /// Choose the store with `--state`, `CRUCIBLE_STATE` and `selector`'s default, once the
+    /// secret sources are read: give the same selection the engine was built over. Without one,
+    /// the engine's store is the only one, and `--state` and `state migrate` are refused.
+    pub fn selector(mut self, selector: &'a SelectedStore) -> Self {
+        self.selector = Some(selector);
+        self
     }
 
     /// How to ask someone at a terminal for a passphrase: to open a sealed stage when no
@@ -198,6 +246,8 @@ struct Args {
     /// What `state` does.
     state: Option<StateCommand>,
     stage: Option<String>,
+    /// `--state`: the store.
+    store: Option<String>,
     yes: bool,
     color: ColorChoice,
     /// `outputs --reveal`: print secret outputs' values.
@@ -209,7 +259,13 @@ enum StateCommand {
     Seal,
     Rekey(Rekey),
     Show(Option<String>),
+    History { fqn: Option<String>, limit: usize },
+    Restore { to: u64 },
+    Migrate { to: String },
 }
+
+/// Entries `state history` lists unless `--limit` says otherwise.
+const HISTORY_LIMIT: usize = 20;
 
 enum Rekey {
     Replace,
@@ -224,6 +280,8 @@ const COMMANDS: [&str; 7] =
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut stage, mut yes, mut color, mut reveal) = (None, false, ColorChoice::Auto, false);
     let (mut write, mut add, mut remove, mut rotate) = (None, false, None, false);
+    let (mut limit, mut to): (Option<usize>, Option<String>) = (None, None);
+    let mut store = None;
     let mut positional = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -235,6 +293,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             other if other.starts_with("--stage=") => {
                 stage = other.strip_prefix("--stage=").map(str::to_owned);
             }
+            "--state" => store = Some(iter.next().ok_or("--state needs a store")?.clone()),
+            other if other.starts_with("--state=") => {
+                store = other.strip_prefix("--state=").map(str::to_owned);
+            }
             "--color" => color = iter.next().ok_or("--color needs a value")?.parse()?,
             other if other.starts_with("--color=") => {
                 color = other.trim_start_matches("--color=").parse()?;
@@ -245,6 +307,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 remove = Some(iter.next().ok_or("--remove needs the id of a key")?.clone())
             }
             "--rotate-data-key" => rotate = true,
+            "--limit" => {
+                let value = iter.next().ok_or("--limit needs a number")?;
+                limit = Some(value.parse().ok().filter(|n| *n > 0).ok_or("--limit is a number")?);
+            }
+            "--to" => to = Some(iter.next().ok_or("--to needs a value")?.clone()),
             "--reveal" => reveal = true,
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             other => positional.push(other.to_owned()),
@@ -261,7 +328,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
         target = Some(positional.next().ok_or("unprotect needs the id of a resource")?);
     }
     if command == "state" {
-        let sub = positional.next().ok_or("state needs a command: keygen, seal, rekey or show")?;
+        let sub = positional.next().ok_or(
+            "state needs a command: keygen, seal, rekey, show, history, restore or migrate",
+        )?;
         state = Some(match sub.as_str() {
             "keygen" => StateCommand::Keygen { write: write.take() },
             "seal" => StateCommand::Seal,
@@ -277,6 +346,19 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }),
             "show" => StateCommand::Show(positional.next()),
+            "history" => StateCommand::History {
+                fqn: positional.next(),
+                limit: limit.take().unwrap_or(HISTORY_LIMIT),
+            },
+            "restore" => {
+                let seq = to.take().ok_or("state restore needs --to SEQ")?;
+                StateCommand::Restore {
+                    to: seq.parse().map_err(|_| "--to is a seq from state history")?,
+                }
+            }
+            "migrate" => {
+                StateCommand::Migrate { to: to.take().ok_or("state migrate needs --to STORE")? }
+            }
             other => return Err(format!("unknown state command {other}")),
         });
         (add, rotate) = (false, false);
@@ -293,7 +375,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if reveal && command != "outputs" {
         return Err("--reveal is an option of outputs".into());
     }
-    Ok(Args { command, target, state, stage, yes, color, reveal })
+    if limit.is_some() {
+        return Err("--limit is an option of state history".into());
+    }
+    if to.is_some() {
+        return Err("--to is an option of state restore and state migrate".into());
+    }
+    Ok(Args { command, target, state, stage, store, yes, color, reveal })
 }
 
 fn print_report(out: &mut dyn Write, report: &Report, styles: Styles) {
@@ -399,27 +487,7 @@ fn keygen(write: Option<&Path>, out: &mut dyn Write) -> Result<(), SealError> {
         return Ok(());
     };
     let shown = path.display();
-    let failed = |e: std::io::Error| SealError::Invalid(format!("{shown}: {e}; nothing written"));
-    let existing = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(failed(e)),
-    };
-    let vars = parse_dotenv(&existing)
-        .map_err(|e| SealError::Invalid(format!("{shown}: {e}; nothing written")))?;
-    if vars.contains_key(STATE_KEY) {
-        return Err(SealError::Refused(format!(
-            "{shown} already sets {STATE_KEY}; nothing written"
-        )));
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.append(true).create(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).map_err(failed)?;
-    let separator = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
-    let line = format!("{separator}{STATE_KEY}={}\n", key.encode());
-    file.write_all(line.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
+    crate::secrets::append_to_dotenv(path, STATE_KEY, &key.encode()).map_err(SealError::Refused)?;
     let _ = writeln!(
         out,
         "Wrote a new state key ({}) to {shown}. Keep a copy: without it, a stage sealed with it \
@@ -490,26 +558,52 @@ impl<S: StateStore> Cli<'_, S> {
         out: &mut dyn Write,
         styles: Styles,
     ) -> Result<u8, Error> {
+        let migrating = matches!(args.state, Some(StateCommand::Migrate { .. }));
+        if self.selector.is_none() && (args.store.is_some() || migrating) {
+            return Err(Error::Choice(
+                "this program keeps its state in one store: --state and state migrate need a \
+                 program run by crucible_iac::Runner"
+                    .into(),
+            ));
+        }
+        let env_source = self.env_source.then(|| {
+            let env = env.clone();
+            Env::from_fn(move |key| env(key))
+        });
+        // unlock needs no key, and reads the secret sources only to find the store: when
+        // neither --state nor the environment settles it as local.
+        let settled_local = || {
+            let named =
+                args.store.clone().or_else(|| env(STATE_CHOICE).filter(|_| self.env_source));
+            named.is_some_and(|named| named == "local")
+        };
+        let read_sources =
+            args.command != "unlock" || (self.selector.is_some() && !settled_local());
+        let sources = if read_sources { self.sources } else { None };
+        let secrets = Rc::new(Secrets::for_stage(stage, env_source, sources).await?);
+        if let Some(selector) = self.selector {
+            let choice = selector.resolve(args.store.as_deref(), |key| secrets.get(key))?;
+            if let Some(StateCommand::Migrate { to }) = &args.state {
+                return self
+                    .migrate(selector, choice, to, stage, &secrets, args.yes, input, out)
+                    .await;
+            }
+            selector.select(choice, &secrets).await?;
+        }
         if args.command == "unlock" {
-            let removed = self.engine.store().force_unlock(stage)?;
+            let removed = self.engine.store().force_unlock(stage).await?;
             let _ = writeln!(
                 out,
                 "{}",
-                if removed {
-                    format!("Unlocked {stage}.")
-                } else {
-                    format!("{stage} was not locked.")
+                match removed {
+                    Some(holder) => format!("Unlocked {stage}, held by {holder}."),
+                    None => format!("{stage} was not locked."),
                 }
             );
             return Ok(0);
         }
-        let env = self.env_source.then(|| {
-            let env = env.clone();
-            Env::from_fn(move |key| env(key))
-        });
-        let secrets = Rc::new(Secrets::for_stage(stage, env, self.sources).await?);
         let mut keys = Keys::from_sources(&secrets, STATE_KEY, STATE_PASSPHRASE)?;
-        let keyring = match self.engine.store().keyring(stage)? {
+        let keyring = match self.engine.store().keyring(stage).await? {
             Some(bytes) => Some(Keyring::parse(stage, &bytes)?),
             None => None,
         };
@@ -533,29 +627,44 @@ impl<S: StateStore> Cli<'_, S> {
             }
         }
         let mut session = if sealing {
-            self.engine.seal_with(stage, &keys.refs())?
+            self.engine.seal_with(stage, &keys.refs()).await?
         } else {
-            self.engine.open_with(stage, &keys.refs())?
+            self.engine.open_with(stage, &keys.refs()).await?
         };
         if session.sealing() == Sealing::SealedNow {
             let _ = writeln!(
                 out,
                 "Sealed the state of {stage} ({} rows); its keyring holds {}.",
-                session.rows()?.len(),
+                session.rows().await?.len(),
                 holds(session.keyring())
             );
         }
+        // The lock is released however the command ends; a release that fails after a command
+        // that worked is reported.
+        let result =
+            self.in_session(args, stage, &mut session, secrets, keys, input, out, styles).await;
+        let closed = session.close().await;
+        let code = result?;
+        closed?;
+        Ok(code)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn in_session(
+        &self,
+        args: &Args,
+        stage: &StageId,
+        session: &mut crate::engine::Session<'_, S>,
+        secrets: Rc<Secrets>,
+        keys: Keys,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        styles: Styles,
+    ) -> Result<u8, Error> {
         if let Some(state) = &args.state {
-            return self.state_command(
-                state,
-                args.yes,
-                &mut session,
-                &secrets,
-                keys,
-                input,
-                out,
-                styles,
-            );
+            return self
+                .state_command(state, args.yes, session, &secrets, keys, input, out, styles)
+                .await;
         }
         if let Some(fqn) = args.target.as_deref().filter(|_| args.command == "unprotect") {
             let question = format!("Let plans delete or replace {fqn} in {stage}?");
@@ -563,7 +672,7 @@ impl<S: StateStore> Cli<'_, S> {
                 let _ = writeln!(out, "Cancelled; nothing changed.");
                 return Ok(1);
             }
-            let done = session.unprotect(fqn)?;
+            let done = session.unprotect(fqn).await?;
             let _ = writeln!(
                 out,
                 "{}",
@@ -575,13 +684,14 @@ impl<S: StateStore> Cli<'_, S> {
             );
             return Ok(if done { 0 } else { 1 });
         }
-        let mut stack = session.stack().with_secrets(secrets);
+        let mut stack = session.stack().await.with_secrets(secrets);
         (self.program)(&mut stack);
         let plan: Plan = match args.command.as_str() {
-            "plan" | "deploy" => session.plan(&stack)?,
-            "destroy" => session.plan_destroy()?,
+            "plan" | "deploy" => session.plan_with(&stack, &keys.refs()).await?,
+            "destroy" => session.plan_destroy().await?,
             "outputs" => {
-                print_outputs(out, &session.outputs(&stack)?, styles, args.reveal);
+                let outputs = session.outputs_with(&stack, &keys.refs()).await?;
+                print_outputs(out, &outputs, styles, args.reveal);
                 return Ok(0);
             }
             other => {
@@ -609,6 +719,65 @@ impl<S: StateStore> Cli<'_, S> {
         Ok(if report.succeeded() { 0 } else { 1 })
     }
 
+    /// `state migrate --to STORE`: move the stage from the store `from` to `to`. Needs no key:
+    /// sealed bytes open in any store.
+    #[allow(clippy::too_many_arguments)]
+    async fn migrate(
+        &self,
+        selector: &SelectedStore,
+        from: StoreChoice,
+        to: &str,
+        stage: &StageId,
+        secrets: &Secrets,
+        yes: bool,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> Result<u8, Error> {
+        let to: StoreChoice = to.parse().map_err(Error::Choice)?;
+        let (from_name, to_name) = (from.describe(), to.describe());
+        if from == to {
+            return Err(Error::Migrate(format!("{stage} is already in {to_name}")));
+        }
+        if from_name == to_name {
+            return Err(Error::Migrate(format!(
+                "both stores are {to_name}, and a migrate tells them apart by name: name one of \
+                 them as cloudflare:NAME"
+            )));
+        }
+        let question = format!(
+            "Move the state of {stage} from {from_name} to {to_name}? Runs against {from_name} \
+             are refused afterwards."
+        );
+        if !yes && !confirm(input, out, &question) {
+            let _ = writeln!(out, "Cancelled; nothing changed.");
+            return Ok(1);
+        }
+        selector.select(from, secrets).await?;
+        let target = selector.open(&to, secrets).await?;
+        let moved = crate::migrate::migrate(selector, &from_name, &target, &to_name, stage).await?;
+        let mut parts = vec![match moved.rows {
+            1 => "1 row".to_owned(),
+            n => format!("{n} rows"),
+        }];
+        if moved.keyring {
+            parts.push("the keyring".to_owned());
+        }
+        if moved.outputs {
+            parts.push("the outputs record".to_owned());
+        }
+        let moved_what = match parts.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => parts.concat(),
+        };
+        let hint = moved_hint(&to_name);
+        let hint = hint.strip_prefix("set").unwrap_or(&hint);
+        let _ = writeln!(
+            out,
+            "Moved {stage} from {from_name} to {to_name}: {moved_what}. Set{hint} for its runs."
+        );
+        Ok(0)
+    }
+
     /// The keys `state rekey` and `state rekey --add` wrap the data key under.
     fn new_keys(&self, secrets: &Secrets, stage: &StageId) -> Result<Keys, Error> {
         let mut keys = Keys::from_sources(secrets, NEW_STATE_KEY, NEW_STATE_PASSPHRASE)?;
@@ -626,7 +795,7 @@ impl<S: StateStore> Cli<'_, S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn state_command(
+    async fn state_command(
         &self,
         command: &StateCommand,
         yes: bool,
@@ -639,7 +808,8 @@ impl<S: StateStore> Cli<'_, S> {
     ) -> Result<u8, Error> {
         let stage = session.stage().clone();
         match command {
-            StateCommand::Keygen { .. } => Ok(2),
+            // Handled before a session is opened.
+            StateCommand::Keygen { .. } | StateCommand::Migrate { .. } => Ok(2),
             StateCommand::Seal => {
                 if session.sealing() == Sealing::Sealed {
                     let _ = writeln!(
@@ -651,7 +821,7 @@ impl<S: StateStore> Cli<'_, S> {
                 Ok(0)
             }
             StateCommand::Show(id) => {
-                let mut rows = session.rows()?;
+                let mut rows = session.rows().await?;
                 rows.iter_mut().for_each(crate::generated::redact_row);
                 let shown = match id {
                     None => serde_json::Value::Object(
@@ -678,13 +848,13 @@ impl<S: StateStore> Cli<'_, S> {
                     let _ = writeln!(out, "Cancelled; nothing changed.");
                     return Ok(1);
                 }
-                session.remove_key(id)?;
+                session.remove_key(id).await?;
                 let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
                 Ok(0)
             }
             StateCommand::Rekey(Rekey::Add) => {
                 let new = self.new_keys(secrets, &stage)?;
-                session.add_keys(&new.refs())?;
+                session.add_keys(&new.refs()).await?;
                 let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
                 Ok(0)
             }
@@ -698,8 +868,50 @@ impl<S: StateStore> Cli<'_, S> {
                     let _ = writeln!(out, "Cancelled; nothing changed.");
                     return Ok(1);
                 }
-                session.rekey(&new.refs())?;
+                session.rekey(&new.refs()).await?;
                 let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                Ok(0)
+            }
+            StateCommand::History { fqn, limit } => {
+                print_history(session, fqn.as_deref(), *limit, out, styles).await
+            }
+            StateCommand::Restore { to } => {
+                let restore = session.plan_restore(*to).await?;
+                if restore.is_empty() {
+                    let _ =
+                        writeln!(out, "{stage} is already as it was at seq {to}; nothing changed.");
+                    return Ok(0);
+                }
+                let n = restore.changes.len();
+                let also = if restore.outputs.is_some() { " and the outputs record" } else { "" };
+                let _ = writeln!(out, "Restoring {stage} to seq {to} changes {n} row(s){also}:");
+                for change in &restore.changes {
+                    let _ = writeln!(
+                        out,
+                        "  {}: {} -> {}",
+                        change.fqn,
+                        row_at(change.now.as_ref()),
+                        row_at(change.then.as_ref())
+                    );
+                }
+                if let Some(change) = &restore.outputs {
+                    let written = |at: Option<u64>| {
+                        at.map_or_else(|| "none".to_owned(), |ms| format!("written {}", utc(ms)))
+                    };
+                    let (now, then) = (written(change.now), written(change.then));
+                    let _ = writeln!(out, "  the outputs record: {now} -> {then}");
+                }
+                if !yes && !confirm(input, out, &format!("Restore {stage} to seq {to}?")) {
+                    let _ = writeln!(out, "Cancelled; nothing changed.");
+                    return Ok(1);
+                }
+                session.restore(&restore).await?;
+                let _ = writeln!(
+                    out,
+                    "Restored {stage} to seq {to}: {n} row(s){also}. To undo, restore to seq \
+                     {}. Plan next: it shows what the restored state means for the cloud.",
+                    restore.undo
+                );
                 Ok(0)
             }
             StateCommand::Rekey(Rekey::Rotate) => {
@@ -709,15 +921,106 @@ impl<S: StateStore> Cli<'_, S> {
                     keys.push_passphrase(ask(prompt, &format!("Passphrase for {stage}: "))?);
                 }
                 let old = session.keyring().map(|k| k.active.clone()).unwrap_or_default();
-                session.rotate_data_key(&keys.refs())?;
+                session.rotate_data_key(&keys.refs()).await?;
                 let new = session.keyring().map(|k| k.active.clone()).unwrap_or_default();
                 let _ = writeln!(
                     out,
                     "Sealed the {} rows of {stage} under a new data key, {new}, and dropped {old}.",
-                    session.rows()?.len()
+                    session.rows().await?.len()
                 );
                 Ok(0)
             }
         }
     }
+}
+
+/// `state history`: up to `limit` entries (of `fqn` only, if given), newest first.
+async fn print_history<S: StateStore>(
+    session: &crate::engine::Session<'_, S>,
+    fqn: Option<&str>,
+    limit: usize,
+    out: &mut dyn Write,
+    styles: Styles,
+) -> Result<u8, Error> {
+    let stage = session.stage();
+    let (mut shown, mut before) = (0usize, None);
+    let _ = writeln!(out, "The version log of {stage}, newest first:");
+    while shown < limit {
+        let Some(page) = session.history(before, crate::history::PAGE).await? else {
+            return Err(StoreError::NoHistory { stage: stage.to_string() }.into());
+        };
+        let wanted =
+            page.entries.iter().filter(|e| fqn.is_none_or(|f| e.fqn.as_deref() == Some(f)));
+        for entry in wanted.take(limit - shown) {
+            shown += 1;
+            let name = entry.fqn.as_deref().unwrap_or("-");
+            let what = match entry.op {
+                Op::Put => session.open_entry(entry).map_or_else(
+                    || "(does not open)".to_owned(),
+                    |row| row_at(Some(&crate::history::RowAt::of(&row))),
+                ),
+                Op::Outputs => "the outputs record".to_owned(),
+                Op::Keyring => entry
+                    .bytes
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<KeyringSummary>(b).ok())
+                    .map(|k| format!("{} under {}", k.active, k.wrappers.join(", ")))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let seq = styles.paint(Role::Dim, format!("{:>6}", entry.seq));
+            let _ = writeln!(
+                out,
+                "{seq}  {}  {:<8} {name}  {what}  by {}",
+                utc(entry.at_ms),
+                entry.op.as_str(),
+                entry.holder
+            );
+        }
+        match page.next {
+            Some(next) => before = Some(next),
+            None => break,
+        }
+    }
+    if shown == 0 {
+        let _ = writeln!(out, "  (no entries)");
+    }
+    Ok(0)
+}
+
+/// A row's status and instance id, or `(none)`.
+fn row_at(row: Option<&crate::history::RowAt>) -> String {
+    match row {
+        Some(row) => format!("{} {}", status_name(row.status), row.instance_id),
+        None => "(none)".to_owned(),
+    }
+}
+
+fn status_name(status: crate::state::Status) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `ms` since the Unix epoch as `YYYY-MM-DD HH:MM:SS UTC`.
+pub(crate) fn utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Howard Hinnant's civil_from_days, for days since 1970-01-01.
+    let z = i64::try_from(days).unwrap_or(0) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }

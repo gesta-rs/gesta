@@ -13,6 +13,7 @@ use crucible_iac_cloudflare::{
     R2Bucket, R2Buckets, SecretsStore, StoreSecret, StoreSecrets, WorkerScript, WorkerScripts,
     providers,
 };
+use pollster::FutureExt as _;
 
 /// A hand-written Worker: one Durable Object class, a fetch handler and a queue handler.
 const WORKER_JS: &str = r#"import { DurableObject } from "cloudflare:workers";
@@ -46,8 +47,8 @@ fn declare(program: impl FnOnce(&mut Stack)) -> Stack {
 /// Plan `stack` against an empty state: one line per step.
 fn plan(stack: &Stack) -> Result<Vec<String>, Error> {
     let engine = Engine::new(MemoryStore::default(), providers(&api()));
-    let session = engine.open(&stage())?;
-    let plan = session.plan(stack)?;
+    let session = engine.open(&stage()).block_on()?;
+    let plan = session.plan(stack).block_on()?;
     Ok(plan
         .steps()
         .iter()

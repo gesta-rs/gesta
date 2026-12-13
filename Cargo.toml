@@ -12,10 +12,13 @@ members = [
     "crates/crucible-iac",
     "crates/crucible-iac-cloudflare",
     "crates/crucible-infisical",
+    "crates/crucible-state",
+    "crates/crucible-state-worker",
     "examples/bank/bank-domain",
     "examples/bank/bank-worker",
     "examples/bank/bank-e2e",
     "examples/bank/bank-infra",
+    "examples/bank/bank-ops",
     "website/snippets",
 ]
 # Spikes are throwaway experiments with their own toolchain needs (wasm-only, worker-build);
@@ -40,6 +43,7 @@ crucible-cloudflare = { path = "crates/crucible-cloudflare" }
 crucible-iac = { path = "crates/crucible-iac" }
 crucible-iac-cloudflare = { path = "crates/crucible-iac-cloudflare" }
 crucible-infisical = { path = "crates/crucible-infisical" }
+crucible-state = { path = "crates/crucible-state" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
 worker = { version = "0.9.0", features = ["d1", "queue"] }

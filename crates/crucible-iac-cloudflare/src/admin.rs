@@ -11,16 +11,16 @@ use std::time::Duration;
 use crucible_iac::seal::{Key, Passphrase, STATE_KEY, STATE_PASSPHRASE, StateKey};
 use crucible_iac::secrets::{Env, Secrets, SourcesFn};
 use crucible_iac::style::{ColorChoice, Role, Styles};
-use crucible_iac::{Engine, LocalFileStore, Resource, ResourceState, STATE_DIR, StageId};
+use crucible_iac::{Engine, Resource, ResourceState, StageId, StoreChoice};
 use futures_util::{StreamExt as _, stream};
 use serde_json::{Value as Json, json};
 
 use crate::{Api, Request, WorkerScript, WorkerScriptAttrs, providers};
 
 const USAGE: &str = "\
-usage: <program> directory seed [--stage STAGE] [--worker FQN] [--color WHEN]
+usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
        <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
-                 [--url URL] [--wait] [--color WHEN]
+                 [--url URL] [--state STORE] [--wait] [--color WHEN]
 
 directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
 Worker's classes through the Cloudflare API and posts their ids to /_crucible/touch, 100 at a
@@ -33,8 +33,9 @@ backfill start begins a run for a view or projection and prints its status; a ru
 way or complete is left as it is. backfill status prints where the run stands. --wait polls until
 the run is complete, printing each change of state.
 
-The Worker is the stage's model Worker (a script with Durable Object classes) in the state;
---worker picks one of several by its id. --url reaches another, such as one under wrangler dev.
+The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
+from the store --state or CRUCIBLE_STATE names, as deploy does; --worker picks one of several by
+its id. --url reaches another, such as one under wrangler dev.
 The Worker's admin routes must be on (CRUCIBLE_ADMIN). If the program names an admin key
 (Runner::admin_key) and the secret sources hold it, it is sent as Authorization: Bearer.";
 
@@ -62,6 +63,7 @@ enum Command {
 struct Args {
     command: Command,
     stage: Option<String>,
+    store: Option<String>,
     worker: Option<String>,
     url: Option<String>,
     wait: bool,
@@ -76,12 +78,14 @@ pub(crate) fn handles(command: &str) -> bool {
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut words = Vec::new();
     let (mut stage, mut worker, mut url, mut wait) = (None, None, None, false);
+    let mut store = None;
     let mut color = ColorChoice::Auto;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| iter.next().cloned().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "--stage" => stage = Some(value("--stage")?),
+            "--state" => store = Some(value("--state")?),
             "--worker" => worker = Some(value("--worker")?),
             "--url" => url = Some(value("--url")?),
             "--wait" => wait = true,
@@ -105,7 +109,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if command == Command::Seed && (url.is_some() || wait) {
         return Err("directory seed takes neither --url nor --wait".into());
     }
-    Ok(Args { command, stage, worker, url, wait, color })
+    Ok(Args { command, stage, store, worker, url, wait, color })
 }
 
 /// `view/NAME` or `projection/NAME`, checked: the path under `/_crucible/backfill/`.
@@ -130,6 +134,7 @@ pub(crate) async fn run(
     env: Option<Env>,
     sources: Option<&SourcesFn>,
     admin_key: Option<&str>,
+    default: &StoreChoice,
 ) -> std::process::ExitCode {
     let args = match parse(args) {
         Ok(args) => args,
@@ -142,7 +147,7 @@ pub(crate) async fn run(
     let stderr = Styles::new(
         args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
     );
-    match command(stack_name, args, env, sources, admin_key).await {
+    match command(stack_name, args, env, sources, admin_key, default).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -157,6 +162,7 @@ async fn command(
     env: Option<Env>,
     sources: Option<&SourcesFn>,
     admin_key: Option<&str>,
+    default: &StoreChoice,
 ) -> Result<(), String> {
     let stage = args
         .stage
@@ -174,7 +180,11 @@ async fn command(
     // directory seed refuses --url: it always needs the state, for the script's name.
     let worker = match &args.url {
         Some(_) => None,
-        None => Some(worker(&read_state(&stage, &secrets, &api)?, args.worker.as_deref(), &stage)?),
+        None => Some(worker(
+            &read_state(&stage, &secrets, &api, args.store.as_deref(), default).await?,
+            args.worker.as_deref(),
+            &stage,
+        )?),
     };
     let url = match (&args.url, &worker) {
         (Some(url), _) => url.trim_end_matches('/').to_owned(),
@@ -235,8 +245,15 @@ fn state_of(status: &Json) -> Option<&str> {
 
 /// The stage's rows, opened with `CRUCIBLE_STATE_KEY` or `CRUCIBLE_STATE_PASSPHRASE` when the
 /// secret sources hold one. Nothing is locked or written.
-fn read_state(stage: &StageId, secrets: &Secrets, api: &Api) -> Result<Vec<ResourceState>, String> {
-    let mut engine = Engine::new(LocalFileStore::new(STATE_DIR), providers(api));
+async fn read_state(
+    stage: &StageId,
+    secrets: &Secrets,
+    api: &Api,
+    flag: Option<&str>,
+    default: &StoreChoice,
+) -> Result<Vec<ResourceState>, String> {
+    let store = crate::remote::selected_store(flag, secrets, default).await?;
+    let mut engine = Engine::new(&store, providers(api));
     if let Some(text) = secrets.get(STATE_KEY).map_err(|e| e.to_string())? {
         let key = Key::parse(&text).map_err(|e| format!("{STATE_KEY} is not a key: {e}"))?;
         engine = engine.with_state_key(StateKey::new(key));
@@ -244,7 +261,7 @@ fn read_state(stage: &StageId, secrets: &Secrets, api: &Api) -> Result<Vec<Resou
     if let Some(text) = secrets.get(STATE_PASSPHRASE).map_err(|e| e.to_string())? {
         engine = engine.with_state_key(Passphrase::new(text));
     }
-    engine.read(stage).map_err(|e| e.to_string())
+    engine.read(stage).await.map_err(|e| e.to_string())
 }
 
 /// The model Worker among `rows`: a script with Durable Object classes, the one `fqn` names if

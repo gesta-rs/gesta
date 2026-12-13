@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::names::StageId;
-use crate::state::{Codec, ResourceState, StateStore, StoreError};
+use crate::state::{Codec, OUTPUTS_NAME, Op, ResourceState, StateStore, StoreError};
 
 /// The variable holding a stage's state key (32 bytes, base64url).
 pub const STATE_KEY: &str = "CRUCIBLE_STATE_KEY";
@@ -616,14 +616,14 @@ pub enum Sealing {
 /// so sealing whatever it holds would accept forged rows. Sealing writes the keyring marked
 /// `sealing`, each row sealed, then the keyring unmarked. Any run finishes sealing or a
 /// rotation that a crash interrupted.
-pub(crate) fn open_stage<S: StateStore>(
+pub(crate) async fn open_stage<S: StateStore>(
     store: &S,
     stage: &StageId,
     wrappers: &[&dyn KeyWrapper],
     seal: bool,
 ) -> Result<(Option<OpenKeyring>, Sealing), StoreError> {
-    let stored = store.list(stage)?;
-    let (mut ring, sealing, fresh) = match store.keyring(stage)? {
+    let stored = store.list(stage).await?;
+    let (mut ring, sealing, fresh) = match store.keyring(stage).await? {
         None if wrappers.is_empty() => (None, Sealing::Plain, false),
         None if stored.is_empty() || seal => {
             (Some(OpenKeyring::create(stage, wrappers)?), Sealing::SealedNow, true)
@@ -660,47 +660,72 @@ pub(crate) fn open_stage<S: StateStore>(
             // Nothing to convert: the keyring is written finished, in one write.
             ring_ref.finish()?;
         }
-        store.put_keyring(stage, &ring_ref.keyring().to_bytes()?)?;
+        store.put_keyring(stage, &ring_ref.keyring().to_bytes()?).await?;
     }
     if ring_ref.needs_finish() {
-        finish_stage(store, stage, ring_ref)?;
+        finish_stage(store, stage, ring_ref).await?;
     }
     Ok((ring, sealing))
 }
 
 /// Finish sealing or a rotation: seal each row that is plaintext or under an old data key with
-/// the active one, then write the keyring finished, which drops the old keys. Every step can be
-/// repeated, so a crash anywhere converges on the next locked run.
-pub(crate) fn finish_stage<S: StateStore>(
+/// the active one, then each such entry of the version log (in place, unlogged), then write the
+/// keyring finished, which drops the old keys. Every step can be repeated, so a crash anywhere
+/// converges on the next locked run.
+pub(crate) async fn finish_stage<S: StateStore>(
     store: &S,
     stage: &StageId,
     ring: &mut OpenKeyring,
 ) -> Result<(), StoreError> {
     let sealer = ring.sealer();
     let codec = Codec::new(stage, Some(ring.sealer()));
-    for (fqn, bytes) in store.list(stage)? {
+    for (fqn, bytes) in store.list(stage).await? {
         if sealer.needs_reseal(&bytes) {
             let row = codec.decode(&fqn, &bytes)?;
-            store.put(stage, &fqn, &codec.encode(&row)?)?;
+            store.put(stage, &fqn, &codec.encode(&row)?).await?;
+        }
+    }
+    if let Some(bytes) = store.outputs(stage).await?
+        && sealer.needs_reseal(&bytes)
+    {
+        let opened = sealer.open(OUTPUTS_NAME, &bytes)?;
+        store.put_outputs(stage, &sealer.seal(OUTPUTS_NAME, &opened)?).await?;
+    }
+    // The log holds every row as it was written: once the old key is dropped, it opens none.
+    let mut before = None;
+    while let Some(page) = store.history(stage, before, crate::history::PAGE).await? {
+        for entry in &page.entries {
+            if !matches!(entry.op, Op::Put | Op::Outputs) {
+                continue;
+            }
+            let (Some(name), Some(bytes)) = (&entry.fqn, &entry.bytes) else { continue };
+            if sealer.needs_reseal(bytes) {
+                let opened = sealer.open(name, bytes)?;
+                store.reseal_entry(stage, entry.seq, &sealer.seal(name, &opened)?).await?;
+            }
+        }
+        match page.next {
+            Some(next) => before = Some(next),
+            None => break,
         }
     }
     ring.finish()?;
-    store.put_keyring(stage, &ring.keyring().to_bytes()?)
+    store.put_keyring(stage, &ring.keyring().to_bytes()?).await
 }
 
 /// Read `stage`'s rows without its lock, writing nothing: rows of a stage being sealed or rotated
 /// open as they are.
-pub(crate) fn read_stage<S: StateStore>(
+pub(crate) async fn read_stage<S: StateStore>(
     store: &S,
     stage: &StageId,
     wrappers: &[&dyn KeyWrapper],
 ) -> Result<Vec<ResourceState>, StoreError> {
-    let ring = match store.keyring(stage)? {
+    let ring = match store.keyring(stage).await? {
         None => None,
         Some(bytes) => Some(OpenKeyring::open(stage, Keyring::parse(stage, &bytes)?, wrappers)?),
     };
     let codec = Codec::new(stage, ring.as_ref().map(OpenKeyring::sealer));
-    let stored = store.list(stage)?;
+    let stored = store.list(stage).await?;
     stored.iter().map(|(fqn, bytes)| codec.decode(fqn, bytes)).collect()
 }
 

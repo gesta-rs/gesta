@@ -2,48 +2,14 @@
 
 mod support;
 
-use std::collections::BTreeSet;
-
 use crucible_iac::{
     Action, Error, LocalFileStore, MemoryStore, Providers, Resource, Stack, StageId, StateStore,
     Status, StepResult, StoreError,
 };
+use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use support::*;
-
-// ---- programs -----------------------------------------------------------------------------
-
-fn v1(stack: &mut Stack) {
-    let photos = stack.add("photos", Bucket::new("eu"));
-    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 128 });
-    stack.add("logs", Bucket::new("us"));
-    stack.output("photos_url", photos.output::<String>("url"));
-}
-
-/// photos moves region (create-first replace), thumbs grows (update), logs goes (orphan delete),
-/// archive appears (create, with a fixed name).
-fn v2(stack: &mut Stack) {
-    let photos = stack.add("photos", Bucket::new("us"));
-    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 256 });
-    stack.add("archive", Bucket { name: Some("archive".into()), ..Bucket::new("eu") });
-}
-
-/// archive moves region: a fixed name cannot exist twice, so it is replaced delete-first.
-fn v3(stack: &mut Stack) {
-    let photos = stack.add("photos", Bucket::new("us"));
-    stack.add("thumbs", Function { bucket: photos.output("id"), memory: 256 });
-    stack.add("archive", Bucket { name: Some("archive".into()), ..Bucket::new("us") });
-}
-
-type Program = Option<fn(&mut Stack)>;
-
-/// Deploy v1, v2, v3, then destroy.
-const SCRIPT: [Program; 4] = [Some(v1), Some(v2), Some(v3), None];
-
-fn program(p: &Program) -> Option<&dyn Fn(&mut Stack)> {
-    p.as_ref().map(|f| f as &dyn Fn(&mut Stack))
-}
 
 fn steps(plan: &crucible_iac::Plan) -> Vec<(&str, Action)> {
     plan.steps().iter().map(|s| (s.fqn.as_str(), s.action)).collect()
@@ -51,19 +17,6 @@ fn steps(plan: &crucible_iac::Plan) -> Vec<(&str, Action)> {
 
 fn results(report: &crucible_iac::Report) -> Vec<(&str, Action, StepResult)> {
     report.steps.iter().map(|s| (s.fqn.as_str(), s.action, s.result.clone())).collect()
-}
-
-/// The cloud's shape after each step of [`SCRIPT`], without crashes or faults.
-fn reference_shapes() -> Vec<Vec<String>> {
-    let world = World::default();
-    SCRIPT
-        .iter()
-        .map(|p| {
-            let (_, report) = run(&world.engine(), program(p)).unwrap();
-            assert!(report.succeeded(), "{report:#?}");
-            world.cloud.shape()
-        })
-        .collect()
 }
 
 // ---- plans and ordering -------------------------------------------------------------------
@@ -283,10 +236,10 @@ fn outputs_resolve_after_apply_and_from_state() {
     let world = World::default();
     let (_, report) = deploy(&world, &v1);
     let engine = world.engine();
-    let session = engine.open(&stage()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&stage()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     v1(&mut stack);
-    let outputs = session.outputs(&stack).unwrap();
+    let outputs = session.outputs(&stack).block_on().unwrap();
     assert_eq!(outputs, report.outputs);
     assert!(outputs["photos_url"].as_str().unwrap().starts_with("https://app-test-photos-"));
 }
@@ -322,107 +275,34 @@ fn a_crash_after_the_provider_created_something_does_not_duplicate_it() {
 /// nothing leaked, and nothing left to do.
 #[test]
 fn every_crash_point_recovers() {
-    every_crash_point_recovers_in(World::default);
+    // Every write of the script: v1 creates 3 resources (2 writes each: `creating`, `created`);
+    // v2 replaces (2), updates (2), creates (2), cleans up the old copy (1) and deletes an orphan
+    // (`deleting`, then the row's removal: 2); v3's delete-first replace writes `replacing`, the
+    // old copy's removal and `created` (3); destroy deletes 3 resources (2 each). v1 and v2
+    // then write the outputs record (v1 publishes `photos_url`, v2 nothing); v3 leaves v2's
+    // record alone, as it holds the same; destroy deletes it before its first step.
+    assert_eq!(every_crash_point_recovers_in(World::default), (6 + 1) + (9 + 1) + 3 + (1 + 6));
 }
 
 /// The same over a sealed store: the first write of the script also seals the stage.
 #[test]
 fn every_crash_point_recovers_sealed() {
-    every_crash_point_recovers_in(World::sealed);
-}
-
-fn every_crash_point_recovers_in(new_world: fn() -> World) {
-    let shapes = reference_shapes();
-    let sealed = new_world().key.is_some();
-    let mut crashes = 0;
-    for (i, step) in SCRIPT.iter().enumerate() {
-        for writes in 0.. {
-            let world = new_world();
-            for earlier in &SCRIPT[..i] {
-                run(&world.engine(), program(earlier)).unwrap();
-            }
-            let crashed =
-                run(&world.engine_on(Crashing::after(&world.store, writes)), program(step));
-            match crashed {
-                Ok((_, report)) => {
-                    assert!(report.succeeded(), "{report:#?}");
-                    break; // the step needs fewer writes than allowed: every point is covered
-                }
-                Err(Error::Store(StoreError::Io { .. })) => crashes += 1,
-                Err(e) => panic!("step {i}, crash after {writes} writes: {e}"),
-            }
-            let (_, report) = run(&world.engine(), program(step)).unwrap();
-            let at = format!("step {i}, crash after {writes} writes");
-            assert!(report.succeeded(), "{at}: {report:#?}");
-            assert_eq!(world.cloud.shape(), shapes[i], "{at}");
-            assert_settled(&world, program(step));
-            for later in &SCRIPT[i + 1..] {
-                let (_, report) = run(&world.engine(), program(later)).unwrap();
-                assert!(report.succeeded(), "{at}, later step: {report:#?}");
-            }
-            assert!(world.cloud.shape().is_empty(), "{at}: leaked {:?}", world.cloud.shape());
-        }
-    }
-    // Every write of the script: v1 creates 3 resources (2 writes each: `creating`, `created`);
-    // v2 replaces (2), updates (2), creates (2), cleans up the old copy (1) and deletes an orphan
-    // (`deleting`, then the row's removal: 2); v3's delete-first replace writes `replacing`, the
-    // old copy's removal and `created` (3); destroy deletes 3 resources (2 each). Sealed, v1's
-    // first write is the keyring of the stage it seals.
-    assert_eq!(crashes, 6 + 9 + 3 + 6 + usize::from(sealed));
+    // Sealed, v1's first write is the keyring of the stage it seals.
+    assert_eq!(every_crash_point_recovers_in(World::sealed), (6 + 1) + (9 + 1) + 3 + (1 + 6) + 1);
 }
 
 /// Fail every provider call of every step, before it takes effect and after (the answer lost),
 /// then rerun: each must converge like an unfaulted run.
 #[test]
 fn every_provider_failure_recovers_on_the_next_run() {
-    every_provider_failure_recovers_in(World::default);
+    // Distinct provider calls: v1 reconciles 3; v2 reconciles 3 and deletes 2 (the old photos
+    // copy, logs); v3 reconciles and deletes archive; destroy deletes 3. Each fails two ways.
+    assert_eq!(every_provider_failure_recovers_in(World::default), 2 * (3 + 5 + 2 + 3));
 }
 
 #[test]
 fn every_provider_failure_recovers_on_the_next_run_sealed() {
-    every_provider_failure_recovers_in(World::sealed);
-}
-
-fn every_provider_failure_recovers_in(new_world: fn() -> World) {
-    let shapes = reference_shapes();
-    let mut faults = 0;
-    for (i, step) in SCRIPT.iter().enumerate() {
-        let calls: BTreeSet<(String, bool)> = {
-            let world = new_world();
-            for earlier in &SCRIPT[..i] {
-                run(&world.engine(), program(earlier)).unwrap();
-            }
-            world.cloud.calls.borrow_mut().clear();
-            run(&world.engine(), program(step)).unwrap();
-            let calls = world.cloud.calls.borrow();
-            calls.iter().map(|(op, fqn)| (fqn.clone(), *op == Op::Delete)).collect()
-        };
-        for (fqn, is_delete) in &calls {
-            let op = if *is_delete { Op::Delete } else { Op::Reconcile };
-            for when in [When::Before, When::After] {
-                let at = format!("step {i}, {op:?} {fqn} failing {when:?}");
-                let world = new_world();
-                for earlier in &SCRIPT[..i] {
-                    run(&world.engine(), program(earlier)).unwrap();
-                }
-                world.cloud.fail(op, fqn, when);
-                let (_, report) = run(&world.engine(), program(step)).unwrap();
-                assert!(!report.succeeded(), "{at}: the fault did not strike");
-                faults += 1;
-                let (_, report) = run(&world.engine(), program(step)).unwrap();
-                assert!(report.succeeded(), "{at}: {report:#?}");
-                assert_eq!(world.cloud.shape(), shapes[i], "{at}");
-                assert_settled(&world, program(step));
-                for later in &SCRIPT[i + 1..] {
-                    run(&world.engine(), program(later)).unwrap();
-                }
-                assert!(world.cloud.shape().is_empty(), "{at}: leaked");
-            }
-        }
-    }
-    // Distinct provider calls: v1 reconciles 3; v2 reconciles 3 and deletes 2 (the old photos
-    // copy, logs); v3 reconciles and deletes archive; destroy deletes 3. Each fails two ways.
-    assert_eq!(faults, 2 * (3 + 5 + 2 + 3));
+    assert_eq!(every_provider_failure_recovers_in(World::sealed), 2 * (3 + 5 + 2 + 3));
 }
 
 // ---- validation, locking and state --------------------------------------------------------
@@ -487,10 +367,10 @@ fn stale_plans_and_plans_for_other_stages_are_refused() {
     let world = World::default();
     deploy(&world, &v1);
     let engine = world.engine();
-    let session = engine.open(&stage()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&stage()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     v2(&mut stack);
-    let plan = session.plan(&stack).unwrap();
+    let plan = session.plan(&stack).block_on().unwrap();
     // Someone changes the state behind the plan's back.
     let mut row = world.row("logs");
     row.props["tags"] = json!(["changed"]);
@@ -499,23 +379,23 @@ fn stale_plans_and_plans_for_other_stages_are_refused() {
     assert!(matches!(stale, Err(Error::StalePlan)), "{stale:?}");
 
     let other = Stack::new(StageId::new("app", "other").unwrap());
-    assert!(matches!(session.plan(&other), Err(Error::WrongStage { .. })));
+    assert!(matches!(session.plan(&other).block_on(), Err(Error::WrongStage { .. })));
 }
 
 #[test]
 fn a_stage_is_locked_while_a_session_is_open() {
     let world = World::default();
     let engine = world.engine();
-    let first = engine.open(&stage()).unwrap();
-    match engine.open(&stage()) {
+    let first = engine.open(&stage()).block_on().unwrap();
+    match engine.open(&stage()).block_on() {
         Err(StoreError::Locked { holder, .. }) => assert!(holder.starts_with("process ")),
         other => panic!("expected the stage to be locked, got {other:?}"),
     }
     // Other stages are independent.
     let other = StageId::new("app", "other").unwrap();
-    drop(engine.open(&other).unwrap());
+    drop(engine.open(&other).block_on().unwrap());
     drop(first);
-    assert!(engine.open(&stage()).is_ok());
+    assert!(engine.open(&stage()).block_on().is_ok());
 }
 
 #[test]
@@ -535,7 +415,7 @@ fn local_state_files_round_trip_and_lock_across_stores() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files, ["media.photos.json", "media.thumbs.json"]);
+    assert_eq!(files, [".outputs.json", "media.photos.json", "media.thumbs.json"]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -546,18 +426,18 @@ fn local_state_files_round_trip_and_lock_across_stores() {
 
     // A second store on the same directory sees the same state, and the same lock.
     let (store_a, store_b) = (LocalFileStore::new(&*dir), LocalFileStore::new(&*dir));
-    let rows = world.engine_on(&store_b).read(&stage()).unwrap();
+    let rows = world.engine_on(&store_b).read(&stage()).block_on().unwrap();
     assert_eq!(
         rows.iter().map(|r| r.fqn.as_str()).collect::<Vec<_>>(),
         ["media/photos", "media/thumbs"]
     );
     assert_eq!(
-        store_b.list(&stage()).unwrap().keys().collect::<Vec<_>>(),
+        store_b.list(&stage()).block_on().unwrap().keys().collect::<Vec<_>>(),
         ["media/photos", "media/thumbs"]
     );
-    let lock = store_a.lock(&stage(), "first").unwrap();
+    let lock = store_a.lock(&stage(), "first").block_on().unwrap();
     assert!(stage_dir.join(".lock").exists());
-    match store_b.lock(&stage(), "second") {
+    match store_b.lock(&stage(), "second").block_on() {
         Err(StoreError::Locked { holder, .. }) => assert_eq!(holder, "first"),
         other => panic!("expected a lock conflict, got {other:?}"),
     }
@@ -565,17 +445,17 @@ fn local_state_files_round_trip_and_lock_across_stores() {
     assert!(!stage_dir.join(".lock").exists());
 
     // A lock left by a run that died can be removed.
-    std::mem::forget(store_a.lock(&stage(), "crashed run").unwrap());
-    assert!(store_b.lock(&stage(), "next").is_err());
-    assert!(store_b.force_unlock(&stage()).unwrap());
-    drop(store_b.lock(&stage(), "next").unwrap());
+    std::mem::forget(store_a.lock(&stage(), "crashed run").block_on().unwrap());
+    assert!(store_b.lock(&stage(), "next").block_on().is_err());
+    assert_eq!(store_b.force_unlock(&stage()).block_on().unwrap().as_deref(), Some("crashed run"));
+    drop(store_b.lock(&stage(), "next").block_on().unwrap());
 
     let engine = world.engine_on(LocalFileStore::new(&*dir));
     let (plan, _) = run(&engine, Some(&nested)).unwrap();
     assert!(!plan.has_changes(), "{plan}");
     let (_, report) = run(&engine, None).unwrap();
     assert!(report.succeeded());
-    assert!(LocalFileStore::new(&*dir).list(&stage()).unwrap().is_empty());
+    assert!(LocalFileStore::new(&*dir).list(&stage()).block_on().unwrap().is_empty());
 }
 
 #[test]
@@ -595,7 +475,7 @@ fn rows_from_a_newer_format_are_refused() {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     row["format"] = json!(crucible_iac::STATE_FORMAT + 1);
     std::fs::write(&path, row.to_string()).unwrap();
-    let refused = world.engine_on(&store).read(&stage());
+    let refused = world.engine_on(&store).read(&stage()).block_on();
     assert!(matches!(refused, Err(StoreError::Corrupt { .. })), "{refused:?}");
 }
 
@@ -604,10 +484,10 @@ fn plans_print_what_will_happen() {
     let world = World::default();
     deploy(&world, &v1);
     let engine = world.engine();
-    let session = engine.open(&stage()).unwrap();
-    let mut stack = session.stack();
+    let session = engine.open(&stage()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
     v2(&mut stack);
-    let text = session.plan(&stack).unwrap().to_string();
+    let text = session.plan(&stack).block_on().unwrap().to_string();
     for line in [
         "Plan for app/test:",
         "± replace",
@@ -619,7 +499,7 @@ fn plans_print_what_will_happen() {
         assert!(text.contains(line), "{line:?} missing from:\n{text}");
     }
     // Memory stores are per-stage too.
-    assert!(MemoryStore::new().list(&stage()).unwrap().is_empty());
+    assert!(MemoryStore::new().list(&stage()).block_on().unwrap().is_empty());
 }
 
 // ---- the plan is a ceiling ----------------------------------------------------------------

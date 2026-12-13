@@ -10,6 +10,7 @@ use crucible_iac::{
     Engine, LocalFileStore, MemoryStore, ResourceState, Sealing, Stack, StageId, StateStore,
     StoreError,
 };
+use pollster::FutureExt as _;
 use support::*;
 
 fn app(stack: &mut Stack) {
@@ -20,7 +21,7 @@ fn app(stack: &mut Stack) {
 
 /// Everything the store holds for the stage: its rows and its keyring, as bytes.
 fn snapshot(store: &MemoryStore) -> (BTreeMap<String, Vec<u8>>, Option<Vec<u8>>) {
-    (store.list(&stage()).unwrap(), store.keyring(&stage()).unwrap())
+    (store.list(&stage()).block_on().unwrap(), store.keyring(&stage()).block_on().unwrap())
 }
 
 fn sealed_engine<'w>(world: &'w World, key: &Key) -> Engine<&'w MemoryStore> {
@@ -30,7 +31,7 @@ fn sealed_engine<'w>(world: &'w World, key: &Key) -> Engine<&'w MemoryStore> {
 /// The error opening the stage gives, and a check that it wrote nothing.
 fn refusal(world: &World, engine: &Engine<&MemoryStore>) -> String {
     let before = snapshot(&world.store);
-    let error = engine.open(&stage()).expect_err("opening should fail");
+    let error = engine.open(&stage()).block_on().expect_err("opening should fail");
     assert_eq!(snapshot(&world.store), before, "a refused open wrote: {error}");
     let text = error.to_string();
     assert!(text.contains("app/test"), "the error should name the stage: {text}");
@@ -42,14 +43,15 @@ fn a_key_seals_a_stage_with_rows_only_when_asked() {
     let world = World::default();
     deploy(&world, &app);
     let plain = world.rows();
-    assert!(world.store.keyring(&stage()).unwrap().is_none());
+    assert!(world.store.keyring(&stage()).block_on().unwrap().is_none());
 
     // A stage that lost its keyring looks like one never sealed: opening it with a key refuses,
     // writing nothing, rather than sealing whatever rows it holds.
     let key = Key::generate().unwrap();
     let engine = sealed_engine(&world, &key);
     let before = snapshot(&world.store);
-    let error = engine.open(&stage()).expect_err("sealing rows needs Engine::seal").to_string();
+    let error =
+        engine.open(&stage()).block_on().expect_err("sealing rows needs Engine::seal").to_string();
     assert!(
         error.starts_with(
             "the state of app/test is not sealed, but a key was given: seal its 3 rows"
@@ -59,9 +61,9 @@ fn a_key_seals_a_stage_with_rows_only_when_asked() {
     assert!(error.contains("state seal"), "{error}");
     assert_eq!(snapshot(&world.store), before);
 
-    let session = engine.seal(&stage()).unwrap();
+    let session = engine.seal(&stage()).block_on().unwrap();
     assert_eq!(session.sealing(), Sealing::SealedNow);
-    assert_eq!(session.rows().unwrap(), plain);
+    assert_eq!(session.rows().block_on().unwrap(), plain);
     drop(session);
 
     let (rows, keyring) = snapshot(&world.store);
@@ -76,11 +78,11 @@ fn a_key_seals_a_stage_with_rows_only_when_asked() {
 
     // Later runs open it, and change nothing more to do so.
     let before = snapshot(&world.store);
-    let session = engine.open(&stage()).unwrap();
+    let session = engine.open(&stage()).block_on().unwrap();
     assert_eq!(session.sealing(), Sealing::Sealed);
     drop(session);
     assert_eq!(snapshot(&world.store), before);
-    assert_eq!(engine.read(&stage()).unwrap(), plain);
+    assert_eq!(engine.read(&stage()).block_on().unwrap(), plain);
 }
 
 #[test]
@@ -89,7 +91,7 @@ fn a_sealed_stage_whose_keyring_was_removed_is_not_sealed_again_with_forged_rows
     let store = LocalFileStore::new(&*dir);
     let world = World::sealed();
     run(&world.engine_on(&store), Some(&app)).unwrap();
-    let rows = world.engine_on(&store).read(&stage()).unwrap();
+    let rows = world.engine_on(&store).read(&stage()).block_on().unwrap();
 
     // Someone who can write the state directory removes the keyring, and puts plaintext rows of
     // their own in place of the sealed ones.
@@ -101,7 +103,8 @@ fn a_sealed_stage_whose_keyring_was_removed_is_not_sealed_again_with_forged_rows
         std::fs::write(file, serde_json::to_vec_pretty(&row).unwrap()).unwrap();
     }
 
-    let error = world.engine_on(&store).open(&stage()).expect_err("forged rows").to_string();
+    let error =
+        world.engine_on(&store).open(&stage()).block_on().expect_err("forged rows").to_string();
     assert!(error.contains("is not sealed, but a key was given"), "{error}");
     assert!(error.contains("its keyring was removed and its rows cannot be trusted"), "{error}");
     assert!(!stage_dir.join(".keyring.json").exists());
@@ -134,7 +137,7 @@ fn sealed_files_hold_no_known_plaintext() {
         );
     };
     run(&world.engine_on(&store), Some(&named)).unwrap();
-    let rows = world.engine_on(&store).read(&stage()).unwrap();
+    let rows = world.engine_on(&store).read(&stage()).block_on().unwrap();
     // Whatever the rows hold, other than their fqns (which name the files). Each is long enough
     // that random base64 holds it by chance with negligible probability.
     let mut known: Vec<String> =
@@ -156,10 +159,10 @@ fn sealed_files_hold_no_known_plaintext() {
         }
         files += 1;
     }
-    // Four rows and the keyring; the lock is gone with the session.
-    assert_eq!(files, 5);
+    // Four rows, the outputs record and the keyring; the lock is gone with the session.
+    assert_eq!(files, 6);
     assert!(stage_dir.join(".keyring.json").exists());
-    assert_eq!(world.engine_on(&store).read(&stage()).unwrap(), rows);
+    assert_eq!(world.engine_on(&store).read(&stage()).block_on().unwrap(), rows);
 }
 
 #[test]
@@ -172,9 +175,9 @@ fn a_resource_named_like_the_keyring_is_just_a_row() {
     };
     let (_, report) = run(&world.engine_on(&store), Some(&program)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
-    let rows = world.engine_on(&store).read(&stage()).unwrap();
+    let rows = world.engine_on(&store).read(&stage()).block_on().unwrap();
     assert_eq!(rows.iter().map(|r| r.fqn.as_str()).collect::<Vec<_>>(), ["_keyring"]);
-    assert!(store.keyring(&stage()).unwrap().is_some());
+    assert!(store.keyring(&stage()).block_on().unwrap().is_some());
 }
 
 #[test]
@@ -210,22 +213,23 @@ fn rows_that_were_changed_moved_or_left_plaintext_are_refused() {
         envelope["ciphertext"] = format!("{first}{}", &text[1..]).into();
         serde_json::to_vec(&envelope).unwrap()
     };
-    let plaintext = serde_json::to_vec(&world.engine().read(&stage()).unwrap()[0]).unwrap();
+    let plaintext =
+        serde_json::to_vec(&world.engine().read(&stage()).block_on().unwrap()[0]).unwrap();
     let cases: [(&str, &str, Vec<u8>, &str); 3] = [
         ("a changed row", "photos", flipped, "failed authentication"),
         ("a row moved to another fqn", "photos", logs.clone(), "failed authentication"),
         ("a plaintext row", "logs", plaintext, "is plaintext"),
     ];
     for (case, fqn, bytes, expected) in cases {
-        world.store.put(&stage(), fqn, &bytes).unwrap();
+        world.store.put(&stage(), fqn, &bytes).block_on().unwrap();
         let text = refusal(&world, &world.engine());
         assert!(text.contains(expected) && text.contains(fqn), "{case}: {text}");
-        let failed = world.engine().read(&stage());
+        let failed = world.engine().read(&stage()).block_on();
         assert!(matches!(failed, Err(StoreError::Seal(_))), "{case}: {failed:?}");
-        world.store.put(&stage(), "photos", &photos).unwrap();
-        world.store.put(&stage(), "logs", &logs).unwrap();
+        world.store.put(&stage(), "photos", &photos).block_on().unwrap();
+        world.store.put(&stage(), "logs", &logs).block_on().unwrap();
     }
-    world.engine().open(&stage()).unwrap();
+    world.engine().open(&stage()).block_on().unwrap();
 }
 
 #[test]
@@ -234,22 +238,22 @@ fn rows_and_keyrings_from_another_stage_are_refused() {
     deploy(&world, &app);
     let other = StageId::new("app", "other").unwrap();
     let engine = world.engine();
-    drop(engine.open(&other).unwrap()); // sealed, with its own data key, under the same key
+    drop(engine.open(&other).block_on().unwrap()); // sealed, with its own data key, under the same key
     let (rows, keyring) = snapshot(&world.store);
 
     // A row copied from the test stage into the other one.
-    world.store.put(&other, "photos", &rows["photos"]).unwrap();
-    let error = engine.open(&other).err().unwrap().to_string();
+    world.store.put(&other, "photos", &rows["photos"]).block_on().unwrap();
+    let error = engine.open(&other).block_on().err().unwrap().to_string();
     assert!(error.contains("app/other") && error.contains("photos"), "{error}");
     assert!(error.contains("failed authentication"), "{error}");
-    world.store.delete(&other, "photos").unwrap();
+    world.store.delete(&other, "photos").block_on().unwrap();
 
     // The test stage's keyring and rows copied whole into the other one.
-    world.store.put_keyring(&other, keyring.as_ref().unwrap()).unwrap();
+    world.store.put_keyring(&other, keyring.as_ref().unwrap()).block_on().unwrap();
     for (fqn, bytes) in &rows {
-        world.store.put(&other, fqn, bytes).unwrap();
+        world.store.put(&other, fqn, bytes).block_on().unwrap();
     }
-    let error = engine.open(&other).err().unwrap().to_string();
+    let error = engine.open(&other).block_on().err().unwrap().to_string();
     assert!(error.contains("app/other") && error.contains("failed authentication"), "{error}");
 }
 
@@ -260,9 +264,9 @@ fn a_sealed_row_in_a_stage_without_a_keyring_is_refused() {
     let (rows, _) = snapshot(&world.store);
     let plain = World::default();
     for (fqn, bytes) in &rows {
-        plain.store.put(&stage(), fqn, bytes).unwrap();
+        plain.store.put(&stage(), fqn, bytes).block_on().unwrap();
     }
-    let error = plain.engine().open(&stage()).err().unwrap().to_string();
+    let error = plain.engine().open(&stage()).block_on().err().unwrap().to_string();
     assert!(error.contains("sealed") && error.contains("no keyring"), "{error}");
 }
 
@@ -278,7 +282,7 @@ fn every_crash_while_sealing_converges() {
         let key = Key::generate().unwrap();
         let crashing = Crashing::after(&world.store, writes);
         let crashed = world.engine_on(&crashing).with_state_key(StateKey::new(key.clone()));
-        match crashed.seal(&stage()) {
+        match crashed.seal(&stage()).block_on() {
             Ok(session) => {
                 assert_eq!(session.sealing(), Sealing::SealedNow);
                 break;
@@ -289,22 +293,36 @@ fn every_crash_while_sealing_converges() {
         let engine = sealed_engine(&world, &key);
         // Before the sealing mark is written the stage is still plaintext, and only an explicit
         // seal seals it; once the mark is written, any run finishes the job.
-        let session = if world.store.keyring(&stage()).unwrap().is_none() {
-            assert!(engine.open(&stage()).is_err());
-            engine.seal(&stage()).unwrap()
+        let session = if world.store.keyring(&stage()).block_on().unwrap().is_none() {
+            assert!(engine.open(&stage()).block_on().is_err());
+            engine.seal(&stage()).block_on().unwrap()
         } else {
-            engine.open(&stage()).unwrap()
+            engine.open(&stage()).block_on().unwrap()
         };
         let at = format!("crash after {writes} writes");
-        assert_eq!(session.rows().unwrap(), plain, "{at}");
+        assert_eq!(session.rows().block_on().unwrap(), plain, "{at}");
         drop(session);
         let (rows, keyring) = snapshot(&world.store);
         assert!(rows.values().all(|r| r.starts_with(br#"{"sealed":1,"#)), "{at}");
+        let record = world.store.outputs(&stage()).block_on().unwrap().unwrap();
+        assert!(record.starts_with(br#"{"sealed":1,"#), "{at}: a plaintext outputs record");
         let keyring: serde_json::Value = serde_json::from_slice(&keyring.unwrap()).unwrap();
         assert_eq!(keyring["sealing"], false, "{at}");
+        for entry in logged_rows(&world.store) {
+            assert!(entry.starts_with(r#"{"sealed":1,"#), "{at}: a plaintext log entry");
+        }
     }
-    // The sealing mark, three rows, and the finished keyring.
-    assert_eq!(crashes, 5);
+    // The sealing mark, three rows, the outputs record, the deploy's seven log entries
+    // (`creating` and `created` for each row, then the record), and the finished keyring.
+    assert_eq!(crashes, 1 + 3 + 1 + 7 + 1);
+}
+
+/// The bytes of every row and outputs record write in the stage's log.
+fn logged_rows(store: &MemoryStore) -> Vec<String> {
+    use crucible_iac::Op;
+    let history = store.history(&stage(), None, usize::MAX).block_on().unwrap().unwrap();
+    let puts = history.entries.into_iter().filter(|e| matches!(e.op, Op::Put | Op::Outputs));
+    puts.map(|e| String::from_utf8(e.bytes.unwrap()).unwrap()).collect()
 }
 
 #[test]
@@ -313,7 +331,7 @@ fn an_empty_stage_is_sealed_in_one_write() {
     let key = Key::generate().unwrap();
     let crashing = Crashing::after(&world.store, 1);
     let engine = world.engine_on(&crashing).with_state_key(StateKey::new(key));
-    assert_eq!(engine.open(&stage()).unwrap().sealing(), Sealing::SealedNow);
+    assert_eq!(engine.open(&stage()).block_on().unwrap().sealing(), Sealing::SealedNow);
     assert_eq!(crashing.writes_left(), 0);
 }
 
@@ -322,9 +340,9 @@ fn a_session_reports_a_plain_stage() {
     let world = World::default();
     deploy(&world, &app);
     let engine = world.engine();
-    let session = engine.open(&stage()).unwrap();
+    let session = engine.open(&stage()).block_on().unwrap();
     assert_eq!(session.sealing(), Sealing::Plain);
-    let rows: Vec<ResourceState> = session.rows().unwrap();
+    let rows: Vec<ResourceState> = session.rows().block_on().unwrap();
     assert_eq!(rows.len(), 3);
 }
 
@@ -332,7 +350,7 @@ fn a_session_reports_a_plain_stage() {
 
 /// Whether `key` alone opens the stage.
 fn opens(world: &World, key: &dyn KeyWrapperBox) -> bool {
-    key.engine(world).open(&stage()).is_ok()
+    key.engine(world).open(&stage()).block_on().is_ok()
 }
 
 /// A key wrapper that can make an engine holding only itself.
@@ -367,32 +385,32 @@ fn keys_are_added_removed_and_replaced_in_one_write_each() {
     // Each change is one keyring write: a crash before it changes nothing.
     let crashing = Crashing::after(&world.store, 0);
     let crashed = world.engine_on(&crashing);
-    let mut session = crashed.open(&stage()).unwrap();
-    let failed = session.add_keys(&[&StateKey::new(new.clone())]);
+    let mut session = crashed.open(&stage()).block_on().unwrap();
+    let failed = session.add_keys(&[&StateKey::new(new.clone())]).block_on();
     assert!(matches!(failed, Err(crucible_iac::Error::Store(StoreError::Io { .. }))), "{failed:?}");
     drop(session);
     assert!(opens(&world, &old) && !opens(&world, &new));
 
-    let mut session = engine.open(&stage()).unwrap();
-    session.add_keys(&[&StateKey::new(new.clone())]).unwrap();
+    let mut session = engine.open(&stage()).block_on().unwrap();
+    session.add_keys(&[&StateKey::new(new.clone())]).block_on().unwrap();
     drop(session);
     assert!(opens(&world, &old) && opens(&world, &new));
 
-    let mut session = engine.open(&stage()).unwrap();
+    let mut session = engine.open(&stage()).block_on().unwrap();
     let old_id = StateKey::new(old.clone()).id().to_owned();
-    session.remove_key(&old_id).unwrap();
+    session.remove_key(&old_id).block_on().unwrap();
     assert_eq!(session.keyring().unwrap().wrapper_ids(), [StateKey::new(new.clone()).id()]);
-    let last = session.remove_key(StateKey::new(new.clone()).id());
+    let last = session.remove_key(StateKey::new(new.clone()).id()).block_on();
     assert!(last.unwrap_err().to_string().contains("the only key"));
     drop(session);
     assert!(!opens(&world, &old) && opens(&world, &new));
 
     let session_engine = new.engine(&world);
-    let mut session = session_engine.open(&stage()).unwrap();
-    session.rekey(&[&passphrase("team passphrase")]).unwrap();
+    let mut session = session_engine.open(&stage()).block_on().unwrap();
+    session.rekey(&[&passphrase("team passphrase")]).block_on().unwrap();
     drop(session);
     assert!(!opens(&world, &new) && opens(&world, &"team passphrase"));
-    assert_eq!("team passphrase".engine(&world).read(&stage()).unwrap().len(), 3);
+    assert_eq!("team passphrase".engine(&world).read(&stage()).block_on().unwrap().len(), 3);
 }
 
 #[test]
@@ -400,10 +418,10 @@ fn a_plain_stage_has_no_keys_to_change() {
     let world = World::default();
     deploy(&world, &app);
     let engine = world.engine();
-    let mut session = engine.open(&stage()).unwrap();
-    let refused = session.add_keys(&[&StateKey::new(Key::generate().unwrap())]);
+    let mut session = engine.open(&stage()).block_on().unwrap();
+    let refused = session.add_keys(&[&StateKey::new(Key::generate().unwrap())]).block_on();
     assert!(refused.unwrap_err().to_string().contains("not sealed"));
-    assert!(world.store.keyring(&stage()).unwrap().is_none());
+    assert!(world.store.keyring(&stage()).block_on().unwrap().is_none());
 }
 
 /// Crash at every write of a data key rotation, then open the stage again: each run ends with
@@ -417,8 +435,8 @@ fn every_crash_while_rotating_the_data_key_converges() {
         let rows = world.rows();
         let crashing = Crashing::after(&world.store, writes);
         let crashed = world.engine_on(&crashing);
-        let mut session = crashed.open(&stage()).unwrap();
-        match session.rotate_data_key(&[]) {
+        let mut session = crashed.open(&stage()).block_on().unwrap();
+        match session.rotate_data_key(&[]).block_on() {
             Ok(()) => {
                 assert_eq!(session.keyring().unwrap().active, "d2");
                 break;
@@ -429,19 +447,25 @@ fn every_crash_while_rotating_the_data_key_converges() {
         drop(session);
         let at = format!("crash after {writes} writes");
         let engine = world.engine();
-        let session = engine.open(&stage()).unwrap();
-        assert_eq!(session.rows().unwrap(), rows, "{at}");
+        let session = engine.open(&stage()).block_on().unwrap();
+        assert_eq!(session.rows().block_on().unwrap(), rows, "{at}");
         let keyring = session.keyring().unwrap().clone();
         drop(session);
         assert_eq!(keyring.data_keys.len(), 1, "{at}");
         let dek = format!(r#""dek":"{}""#, keyring.active);
-        for (fqn, bytes) in world.store.list(&stage()).unwrap() {
+        for (fqn, bytes) in world.store.list(&stage()).block_on().unwrap() {
             let text = String::from_utf8(bytes).unwrap();
             assert!(text.contains(&dek), "{at}: {fqn} {text}");
         }
+        let record = world.store.outputs(&stage()).block_on().unwrap().unwrap();
+        assert!(String::from_utf8(record).unwrap().contains(&dek), "{at}: the outputs record");
+        for entry in logged_rows(&world.store) {
+            assert!(entry.contains(&dek), "{at}: a log entry under the old key");
+        }
     }
-    // The keyring with the new key, three rows, and the keyring without the old one.
-    assert_eq!(crashes, 5);
+    // The keyring with the new key, three rows, the outputs record, the deploy's seven log
+    // entries, and the keyring without the old one.
+    assert_eq!(crashes, 1 + 3 + 1 + 7 + 1);
 }
 
 #[test]
@@ -449,13 +473,13 @@ fn a_rotation_needs_every_key_that_wraps_the_data_key() {
     let world = World::sealed();
     deploy(&world, &app);
     let engine = world.engine();
-    let mut session = engine.open(&stage()).unwrap();
-    session.add_keys(&[&passphrase("team passphrase")]).unwrap();
+    let mut session = engine.open(&stage()).block_on().unwrap();
+    session.add_keys(&[&passphrase("team passphrase")]).block_on().unwrap();
     let before = snapshot(&world.store);
-    let refused = session.rotate_data_key(&[]).unwrap_err().to_string();
+    let refused = session.rotate_data_key(&[]).block_on().unwrap_err().to_string();
     assert!(refused.contains("passphrase:"), "{refused}");
     assert_eq!(snapshot(&world.store), before);
-    session.rotate_data_key(&[&passphrase("team passphrase")]).unwrap();
+    session.rotate_data_key(&[&passphrase("team passphrase")]).block_on().unwrap();
     drop(session);
     assert!(opens(&world, &"team passphrase") && opens(&world, &world.key.clone().unwrap()));
 }

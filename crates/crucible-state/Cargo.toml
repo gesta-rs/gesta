@@ -1,0 +1,25 @@
+[package]
+name = "crucible-state"
+description = "The protocol of Crucible's remote state store: leases with fencing tokens, rows and the version log, over a sync SQL connection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Pure and platform-neutral (wasm and native, no I/O): the state Worker runs it on Durable Object
+# SQLite, and `server` runs it on rusqlite for tests.
+[features]
+rusqlite = ["dep:rusqlite"]
+
+[dependencies]
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The suites in tests/ run the in-process server.
+crucible-state = { path = ".", features = ["rusqlite"] }

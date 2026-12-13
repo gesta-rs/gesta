@@ -194,6 +194,8 @@ struct Run<'a, S> {
     stage: &'a StageId,
     new_id: &'a dyn Fn(&str) -> String,
     declared: BTreeMap<&'a str, &'a Declared>,
+    /// What the plan read from other stages' outputs.
+    externals: &'a crate::outputs::Externals,
     /// What the plan said for each declared resource: the most the apply may do to it.
     planned: BTreeMap<&'a str, Action>,
     rows: RefCell<BTreeMap<String, ResourceState>>,
@@ -211,14 +213,14 @@ impl<S: StateStore> Run<'_, S> {
         }
     }
 
-    fn put(&self, row: &ResourceState) -> Result<(), StoreError> {
-        self.store.put(self.stage, &row.fqn, &self.codec.encode(row)?)?;
+    async fn put(&self, row: &ResourceState) -> Result<(), StoreError> {
+        self.store.put(self.stage, &row.fqn, &self.codec.encode(row)?).await?;
         self.rows.borrow_mut().insert(row.fqn.clone(), row.clone());
         Ok(())
     }
 
-    fn remove(&self, fqn: &str) -> Result<(), StoreError> {
-        self.store.delete(self.stage, fqn)?;
+    async fn remove(&self, fqn: &str) -> Result<(), StoreError> {
+        self.store.delete(self.stage, fqn).await?;
         self.rows.borrow_mut().remove(fqn);
         Ok(())
     }
@@ -246,7 +248,7 @@ impl<S: StateStore> Run<'_, S> {
             if row.old.is_empty() && row.status == Status::Replaced {
                 row.status = Status::Created;
             }
-            self.put(row)?;
+            self.put(row).await?;
         }
         Ok(Ok(()))
     }
@@ -262,7 +264,10 @@ impl<S: StateStore> Run<'_, S> {
         };
         let news = {
             let attrs = self.attrs.borrow();
-            let lookup = |r: &crate::Reference| pick(attrs.get(&r.fqn)?, &r.path).cloned();
+            let lookup = |r: &crate::Reference| match self.externals.values.get(r) {
+                Some(value) => Some(value.clone()),
+                None => pick(attrs.get(&r.fqn)?, &r.path).cloned(),
+            };
             resolve(&resource.props, &lookup)
         };
         let planned = self.planned.get(fqn).copied().unwrap_or(Action::Noop);
@@ -309,7 +314,7 @@ impl<S: StateStore> Run<'_, S> {
             (Decision::Noop, Some(mut row)) => {
                 if row.protected != resource.protected {
                     row.protected = resource.protected;
-                    self.put(&row)?;
+                    self.put(&row).await?;
                 }
                 row
             }
@@ -320,14 +325,14 @@ impl<S: StateStore> Run<'_, S> {
                 };
                 let old = row.map(|r| r.old).unwrap_or_default();
                 let mut next = template(Status::Creating, instance_id, old);
-                self.put(&next)?;
+                self.put(&next).await?;
                 let cx = self.cx(fqn, &next.instance_id);
                 match provider.reconcile(&cx, &news, None).await {
                     Ok(attrs) => next.attrs = Some(attrs),
                     Err(e) => return failed(e),
                 }
                 next.status = Status::Created;
-                self.put(&next)?;
+                self.put(&next).await?;
                 next
             }
             (Decision::Update, Some(row)) => {
@@ -341,7 +346,7 @@ impl<S: StateStore> Run<'_, S> {
                 let mut next = template(Status::Updating, row.instance_id.clone(), row.old);
                 next.attrs = Some(prior.attrs.clone());
                 next.prior = Some(prior);
-                self.put(&next)?;
+                self.put(&next).await?;
                 let cx = self.cx(fqn, &next.instance_id);
                 let prior = next.prior.take();
                 let applied = prior.as_ref().map(|p| (&p.props, &p.attrs));
@@ -350,7 +355,7 @@ impl<S: StateStore> Run<'_, S> {
                     Err(e) => return failed(e),
                 }
                 next.status = Status::Updated;
-                self.put(&next)?;
+                self.put(&next).await?;
                 next
             }
             (Decision::Replace { delete_first, resume }, Some(row)) => {
@@ -371,7 +376,7 @@ impl<S: StateStore> Run<'_, S> {
                 };
                 let mut next = template(Status::Replacing, instance_id, old);
                 next.delete_first = delete_first;
-                self.put(&next)?;
+                self.put(&next).await?;
                 if delete_first && let Err(e) = self.delete_old(provider, &mut next).await? {
                     return failed(e);
                 }
@@ -382,7 +387,7 @@ impl<S: StateStore> Run<'_, S> {
                 }
                 next.delete_first = false;
                 next.status = if next.old.is_empty() { Status::Created } else { Status::Replaced };
-                self.put(&next)?;
+                self.put(&next).await?;
                 next
             }
             (_, None) => return failed("its state row is missing".into()),
@@ -410,7 +415,7 @@ impl<S: StateStore> Run<'_, S> {
         };
         if orphan && row.status != Status::Deleting {
             row.status = Status::Deleting;
-            self.put(&row)?;
+            self.put(&row).await?;
         }
         if let Err(e) = self.delete_old(provider, &mut row).await? {
             return Ok(Finished::Failed(action, e));
@@ -420,7 +425,7 @@ impl<S: StateStore> Run<'_, S> {
             if let Err(e) = provider.delete(&cx, &row.props, row.attrs.as_ref()).await {
                 return Ok(Finished::Failed(action, e));
             }
-            self.remove(fqn)?;
+            self.remove(fqn).await?;
         }
         Ok(Finished::Done(action))
     }
@@ -440,6 +445,7 @@ pub(crate) async fn apply<S: StateStore>(
         stage: &plan.stage,
         new_id,
         declared: plan.declared.iter().map(|d| (d.fqn.as_str(), d)).collect(),
+        externals: &plan.externals,
         planned: plan
             .steps
             .iter()
@@ -507,7 +513,10 @@ pub(crate) async fn apply<S: StateStore>(
     }
 
     let attrs = run.attrs.borrow();
-    let lookup = |r: &crate::Reference| pick(attrs.get(&r.fqn)?, &r.path).cloned();
+    let lookup = |r: &crate::Reference| match plan.externals.values.get(r) {
+        Some(value) => Some(value.clone()),
+        None => pick(attrs.get(&r.fqn)?, &r.path).cloned(),
+    };
     let outputs = plan
         .outputs
         .iter()

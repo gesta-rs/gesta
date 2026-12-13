@@ -239,6 +239,25 @@ with `.name(..)` or `::named(..)` is used as given.
 A passphrase keeps the cost and salt of its first wrapping, so its id stays the same when it wraps a
 new data key.
 
+## Remote state
+
+The [state Worker](/infrastructure/remote-state/)'s limits, and its client's:
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| lease | 60 s, renewed every 20 s | [`DEFAULT_TTL`](/api/crucible_iac_cloudflare/constant.DEFAULT_TTL.html), `DurableStateStore::with_ttl` | a run that stops renewing loses the lease when it expires; its next write is refused with `409` |
+| lease the store accepts | 1 s to 10 min | fixed ([`MIN_TTL_MS`](/api/crucible_state/stage/constant.MIN_TTL_MS.html), [`MAX_TTL_MS`](/api/crucible_state/stage/constant.MAX_TTL_MS.html)) | `400` |
+| version log | 30 days, plus each row's newest entry before them | `state init --history-days` (1 to 3,650), the Worker var `CRUCIBLE_STATE_HISTORY_DAYS` | older entries are pruned, 100 per write |
+| one value (a row, the keyring, the outputs record) | 4 MiB | fixed ([`MAX_VALUE_BYTES`](/api/crucible_state/constant.MAX_VALUE_BYTES.html)) | `413`, nothing written |
+| stack, stage or id segment | 64 bytes | fixed | `400` |
+| fqn | 512 bytes | fixed | `400` |
+| holder, nonce, request id | 256, 128 and 128 bytes | fixed | `400` |
+| page of rows | 256 rows or 4 MiB | fixed | the next page |
+| page of the version log | 256 entries | fixed | the next page |
+| page of stages | 1,000 | fixed ([`PAGE_STAGES`](/api/crucible_state/index/constant.PAGE_STAGES.html)) | the next page |
+| store requests | 6 attempts, 100 ms doubling to 2 s | fixed | the run fails, naming the request |
+| `cloudflare:NAME` | 1 to 48 lowercase letters, digits and `-`, neither first nor last | fixed | `CRUCIBLE_STATE` is refused |
+
 ## Deploys
 
 | limit | value | set by |

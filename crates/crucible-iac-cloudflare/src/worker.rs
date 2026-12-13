@@ -126,11 +126,11 @@ pub enum Binding {
     },
     PlainText {
         name: String,
-        text: String,
+        text: Input<String>,
     },
     SecretText {
         name: String,
-        secret: Secret,
+        secret: Input<Secret>,
     },
     /// A secret in the account's Secrets Store ([`StoreSecret`](crate::StoreSecret)).
     StoreSecret {
@@ -169,12 +169,17 @@ impl Binding {
                 json!({ "type": "r2_bucket", "name": name, "bucket_name": bucket_name.get()? })
             }
             Self::PlainText { name, text } => {
+                let text = text.get().map_err(|e| ProviderError::new(e.to_string()))?;
                 json!({ "type": "plain_text", "name": name, "text": text })
             }
             Self::SecretText { name, secret } => json!({
                 "type": "secret_text",
                 "name": name,
-                "text": secret.reveal().map_err(|e| ProviderError::new(e.to_string()))?,
+                "text": secret
+                    .get()
+                    .map_err(|e| ProviderError::new(e.to_string()))?
+                    .reveal()
+                    .map_err(|e| ProviderError::new(e.to_string()))?,
             }),
             Self::StoreSecret { name, store_id, secret_name } => json!({
                 "type": "secrets_store_secret",
@@ -323,15 +328,19 @@ impl WorkerScript {
         self
     }
 
+    /// Bind a text: a value, or a reference such as another stage's output
+    /// ([`Stack::reference`](crucible_iac::Stack::reference)).
     #[must_use]
-    pub fn var(mut self, binding: impl Into<String>, text: impl Into<String>) -> Self {
+    pub fn var(mut self, binding: impl Into<String>, text: impl Into<Input<String>>) -> Self {
         self.bindings.push(Binding::PlainText { name: binding.into(), text: text.into() });
         self
     }
 
+    /// Bind a secret as a Worker secret: a value, or a reference such as another stage's
+    /// secret output.
     #[must_use]
-    pub fn secret(mut self, binding: impl Into<String>, secret: Secret) -> Self {
-        self.bindings.push(Binding::SecretText { name: binding.into(), secret });
+    pub fn secret(mut self, binding: impl Into<String>, secret: impl Into<Input<Secret>>) -> Self {
+        self.bindings.push(Binding::SecretText { name: binding.into(), secret: secret.into() });
         self
     }
 
@@ -551,19 +560,24 @@ impl Provider<WorkerScript> for WorkerScripts {
             .map(|a| a.name.clone())
             .or_else(|| props.name.clone())
             .unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
-        let request = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
-        let mut attempt = 0;
-        loop {
-            match self.api.call(&request).await {
-                Ok(_) => return Ok(()),
-                Err(e) if e.is_not_found() || e.has_code(10007) => return Ok(()),
-                // A queue consumer of this script is still being removed.
-                Err(e) if e.has_code(10064) && attempt < 10 => {
-                    attempt += 1;
-                    self.api.pause(Duration::from_secs(2)).await;
-                }
-                Err(e) => return Err(e.into()),
+        Ok(delete_script(&self.api, &name).await?)
+    }
+}
+
+/// Delete the script `name` and its Durable Objects' data; one already gone is success.
+pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError> {
+    let request = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
+    let mut attempt = 0;
+    loop {
+        match api.call(&request).await {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_not_found() || e.has_code(10007) => return Ok(()),
+            // A queue consumer of this script is still being removed.
+            Err(e) if e.has_code(10064) && attempt < 10 => {
+                attempt += 1;
+                api.pause(Duration::from_secs(2)).await;
             }
+            Err(e) => return Err(e),
         }
     }
 }

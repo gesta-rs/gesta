@@ -39,7 +39,9 @@ mod domain;
 mod names;
 mod queue;
 mod r2;
+mod remote;
 mod secrets_store;
+mod state;
 mod worker;
 
 pub use api::{
@@ -57,10 +59,15 @@ pub use queue::{
     QueueConsumers, QueueSettings, Queues,
 };
 pub use r2::{MAX_BUCKET_NAME, R2Bucket, R2BucketAttrs, R2Buckets};
+pub use remote::{
+    DEFAULT_HISTORY_DAYS, Opener, STATE_SCRIPT, STATE_TOKEN, deploy_state_worker, destroy_refusal,
+    probe, stage_summaries, state_script_name, state_url, state_worker,
+};
 pub use secrets_store::{
     MAX_STORE_SECRET_BYTES, MAX_STORE_SECRET_NAME, SecretsStore, SecretsStoreAttrs, SecretsStores,
     StoreSecret, StoreSecretAttrs, StoreSecrets,
 };
+pub use state::{Connect, DEFAULT_TTL, DurableStateStore, HttpTransport, StateTransport};
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type, durable_object_exports,
