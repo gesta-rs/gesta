@@ -2,12 +2,15 @@
 
 use std::time::Duration;
 
-use crucible_iac::{Cx, Diff, Handle, Input, Prior, Provider, ProviderError, Resource};
+use crucible_iac::{
+    Cx, Diff, Evidence, Handle, Input, Listed, Observed, Owner, Prior, Provider, ProviderError,
+    Resource, Scope,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::api::{Api, ApiError, Request, set};
-use crate::worker::WorkerScript;
+use crate::worker::{WorkerScript, tagged_scripts};
 
 /// The longest queue name crucible derives.
 pub const MAX_QUEUE_NAME: usize = 63;
@@ -47,11 +50,14 @@ impl Queue {
     }
 }
 
+/// A queue as the account reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueAttrs {
     pub id: String,
-    /// What Worker bindings name.
     pub name: String,
+    /// The settings it reports, the ones the props leave alone included.
+    #[serde(default)]
+    pub settings: QueueSettings,
 }
 
 impl Resource for Queue {
@@ -67,49 +73,109 @@ pub struct Queues {
 
 /// A queue as the API reports it. Every answer that describes a queue (get, list, create, edit)
 /// carries its `settings`.
-struct Observed {
-    attrs: QueueAttrs,
-    settings: Option<Json>,
-}
-
-fn observed(json: &Json) -> Option<Observed> {
-    Some(Observed {
-        attrs: QueueAttrs {
-            id: json.get("queue_id").and_then(Json::as_str)?.to_owned(),
-            name: json.get("queue_name").and_then(Json::as_str)?.to_owned(),
-        },
-        settings: json.get("settings").cloned(),
+/// The queue a get, list or create answer describes.
+fn queue_attrs(json: &Json) -> Option<QueueAttrs> {
+    Some(QueueAttrs {
+        id: json.get("queue_id").and_then(Json::as_str)?.to_owned(),
+        name: json.get("queue_name").and_then(Json::as_str)?.to_owned(),
+        settings: json
+            .get("settings")
+            .and_then(|s| serde_json::from_value(s.clone()).ok())
+            .unwrap_or_default(),
     })
 }
 
-/// The `PATCH` body that gives a queue reporting `reported` the settings `wanted` sets, or `None`
-/// when it already has every one of them. Settings `wanted` leaves unset are neither compared nor
-/// sent.
-fn settings_patch(wanted: &QueueSettings, reported: Option<&Json>) -> Option<Json> {
-    let Json::Object(wanted) = json!(wanted) else { return None };
-    let differs =
-        wanted.iter().any(|(field, value)| reported.and_then(|r| r.get(field)) != Some(value));
+/// The body that sets each setting `wanted` gives and `reported` lacks, if any.
+fn settings_patch(wanted: &QueueSettings, reported: &QueueSettings) -> Option<Json> {
+    let differs = |w: Option<u32>, r: Option<u32>| w.is_some() && w != r;
+    let differs = differs(wanted.delivery_delay, reported.delivery_delay)
+        || differs(wanted.message_retention_period, reported.message_retention_period);
     differs.then(|| json!({ "settings": wanted }))
 }
 
 impl Queues {
-    async fn by_id(&self, id: &str) -> Result<Option<Observed>, ApiError> {
+    async fn by_id(&self, id: &str) -> Result<Option<QueueAttrs>, ApiError> {
         match self.api.call(&Request::get(format!("/queues/{id}"))).await {
-            Ok(found) => Ok(observed(&found)),
+            Ok(found) => Ok(queue_attrs(&found)),
             Err(e) if e.is_not_found() || e.has_code(11000) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// The list endpoint has no name filter, so this reads every page.
-    async fn by_name(&self, name: &str) -> Result<Option<Observed>, ApiError> {
+    async fn by_name(&self, name: &str) -> Result<Option<QueueAttrs>, ApiError> {
         let found = self.api.list(&Request::get("/queues")).await?;
-        Ok(found.iter().filter_map(observed).find(|q| q.attrs.name == name))
+        Ok(found.iter().filter_map(queue_attrs).find(|q| q.name == name))
+    }
+
+    /// Create the queue `name`. A create that fails may have succeeded (its answer lost), or met
+    /// a queue someone else just made: either way the listing says which is there.
+    async fn create(
+        &self,
+        cx: &Cx,
+        news: &Queue,
+        name: &str,
+        what: &str,
+    ) -> Result<QueueAttrs, ProviderError> {
+        let error =
+            match self.api.call(&Request::post("/queues", json!({ "queue_name": name }))).await {
+                Ok(created) => {
+                    return queue_attrs(&created).ok_or_else(|| {
+                        ProviderError::new(format!("creating {what}: no queue_id"))
+                    });
+                }
+                Err(error) => error,
+            };
+        let Some(found) = self.by_name(name).await? else { return Err(error.into()) };
+        let owner = if error.may_have_taken_effect() || news.name.is_none() {
+            Owner::Ours
+        } else {
+            Owner::Unmarked
+        };
+        cx.claim(what, &owner)?;
+        Ok(found)
     }
 }
 
 impl Provider<Queue> for Queues {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
+
+    /// Queues under a name of the stage's shape: queues keep no marker.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Queue>>, ProviderError> {
+        let found = self.api.list(&Request::get("/queues")).await?;
+        Ok(found
+            .iter()
+            .filter_map(queue_attrs)
+            .filter(|q| scope.derived(&q.name))
+            .map(|q| Listed::new(Queue::named(&q.name), q, Evidence::Name))
+            .collect())
+    }
+
+    /// Found by its recorded id or by a name derived from its instance id, the queue is this
+    /// stage's. One under a fixed name carries no marker, so without a record it is
+    /// [`Owner::Unmarked`].
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &Queue,
+        attrs: Option<&QueueAttrs>,
+    ) -> Result<Observed<QueueAttrs>, ProviderError> {
+        let derived = props.name.is_none();
+        if attrs.is_none() && derived && cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        if let Some(attrs) = attrs
+            && let Some(found) = self.by_id(&attrs.id).await?
+        {
+            return Ok(Observed::Found { attrs: found, owner: Owner::Ours });
+        }
+        let name = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_QUEUE_NAME));
+        let owner = if derived { Owner::Ours } else { Owner::Unmarked };
+        Ok(match self.by_name(&name).await? {
+            Some(attrs) => Observed::Found { attrs, owner },
+            None => Observed::Gone,
+        })
+    }
 
     fn diff(&self, news: &Queue, olds: &Queue, _attrs: Option<&QueueAttrs>) -> Diff {
         if news.name != olds.name {
@@ -127,34 +193,36 @@ impl Provider<Queue> for Queues {
         prior: Option<Prior<'_, Queue>>,
     ) -> Result<QueueAttrs, ProviderError> {
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_QUEUE_NAME));
-        // Observe: by the recorded id, else by name (an interrupted create recorded no id).
-        let mut found = None;
-        if let Some(prior) = &prior {
-            found = self.by_id(&prior.attrs.id).await?;
-        }
-        if found.is_none() {
-            found = self.by_name(&name).await?;
-        }
-        // Ensure it exists.
-        let queue = match found {
-            Some(queue) => queue,
-            None => {
-                match self.api.call(&Request::post("/queues", json!({ "queue_name": name }))).await
-                {
-                    Ok(created) => observed(&created).ok_or_else(|| {
-                        ProviderError::new(format!("creating queue {name}: no queue_id"))
-                    })?,
-                    // An earlier attempt may have created it after all.
-                    Err(e) => self.by_name(&name).await?.ok_or(e)?,
-                }
+        let what = format!("queue {name}");
+        let recorded = prior.as_ref().map(|p| &p.attrs.settings);
+        let mut queue = match self.read(cx, news, prior.as_ref().map(|p| p.attrs)).await? {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&what, &owner)?;
+                attrs
             }
+            Observed::Gone => self.create(cx, news, &name, &what).await?,
         };
         // Sync the settings it reports, however it was found: a run that stopped between the
         // create and this `PATCH` resumes with a queue found by name and still at the defaults.
-        if let Some(body) = settings_patch(&news.settings, queue.settings.as_ref()) {
-            self.api.call(&Request::patch(format!("/queues/{}", queue.attrs.id), body)).await?;
+        // A setting the props leave alone keeps the value the last deploy recorded, so one
+        // changed outside crucible is set back.
+        let wanted = QueueSettings {
+            delivery_delay: news
+                .settings
+                .delivery_delay
+                .or(recorded.and_then(|r| r.delivery_delay)),
+            message_retention_period: news
+                .settings
+                .message_retention_period
+                .or(recorded.and_then(|r| r.message_retention_period)),
+        };
+        if let Some(body) = settings_patch(&wanted, &queue.settings) {
+            self.api.call(&Request::patch(format!("/queues/{}", queue.id), body)).await?;
+            queue.settings.delivery_delay = wanted.delivery_delay.or(queue.settings.delivery_delay);
+            queue.settings.message_retention_period =
+                wanted.message_retention_period.or(queue.settings.message_retention_period);
         }
-        Ok(queue.attrs)
+        Ok(queue)
     }
 
     async fn delete(
@@ -168,7 +236,7 @@ impl Provider<Queue> for Queues {
             None => {
                 let name = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_QUEUE_NAME));
                 match self.by_name(&name).await? {
-                    Some(found) => found.attrs.id,
+                    Some(found) => found.id,
                     None => return Ok(()),
                 }
             }
@@ -242,11 +310,17 @@ impl QueueConsumer {
     }
 }
 
+/// A queue's Worker consumer as the account reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueConsumerAttrs {
     pub id: String,
     pub queue_id: String,
     pub script: String,
+    #[serde(default)]
+    pub settings: ConsumerSettings,
+    /// The dead-letter queue's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_queue: Option<String>,
 }
 
 impl Resource for QueueConsumer {
@@ -260,36 +334,34 @@ pub struct QueueConsumers {
     pub api: Api,
 }
 
-struct Found {
-    id: String,
-    script: Option<String>,
-}
-
-fn found_of(json: &Json) -> Option<Found> {
+/// The Worker consumer a listing or an answer describes on `queue_id`.
+fn consumer_attrs(queue_id: &str, json: &Json) -> Option<QueueConsumerAttrs> {
     if json.get("type").and_then(Json::as_str).is_some_and(|t| t != "worker") {
         return None;
     }
-    Some(Found {
-        id: json.get("consumer_id").and_then(Json::as_str)?.to_owned(),
-        script: json
-            .get("script_name")
-            .or_else(|| json.get("script"))
-            .and_then(Json::as_str)
-            .map(str::to_owned),
+    let text = |key: &str| json.get(key).and_then(Json::as_str).filter(|s| !s.is_empty());
+    Some(QueueConsumerAttrs {
+        id: text("consumer_id")?.to_owned(),
+        queue_id: queue_id.to_owned(),
+        script: text("script_name").or_else(|| text("script")).unwrap_or_default().to_owned(),
+        settings: json
+            .get("settings")
+            .and_then(|s| serde_json::from_value(s.clone()).ok())
+            .unwrap_or_default(),
+        dead_letter_queue: text("dead_letter_queue").map(str::to_owned),
     })
 }
 
 impl QueueConsumers {
-    /// The queue's Worker consumer, if it has one.
-    async fn existing(&self, queue_id: &str) -> Result<Option<Found>, ApiError> {
+    /// The queue's Worker consumers: none if the queue is gone.
+    async fn listed(&self, queue_id: &str) -> Result<Vec<QueueConsumerAttrs>, ApiError> {
         match self.api.list(&Request::get(format!("/queues/{queue_id}/consumers"))).await {
-            Ok(found) => Ok(found.iter().find_map(found_of)),
-            Err(e) if e.is_not_found() || e.has_code(11000) => Ok(None),
+            Ok(found) => Ok(found.iter().filter_map(|c| consumer_attrs(queue_id, c)).collect()),
+            Err(e) if e.is_not_found() || e.has_code(11000) => Ok(Vec::new()),
             Err(e) => Err(e),
         }
     }
 
-    /// Wait until a deleted consumer is gone, so deleting its script next does not race it.
     async fn await_gone(&self, queue_id: &str, id: &str) -> Result<(), ApiError> {
         let request = Request::get(format!("/queues/{queue_id}/consumers/{id}"));
         for _ in 0..30 {
@@ -313,6 +385,71 @@ fn consumer_body(news: &QueueConsumer, script: &str) -> Result<Json, ProviderErr
 
 impl Provider<QueueConsumer> for QueueConsumers {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "queue_id", "script"];
+    /// Before the Worker it runs and the queue it drains.
+    const NUKE_RANK: Option<u8> = Some(0);
+
+    /// Consumers of the stage's queues (by name shape), and consumers whose script is one of
+    /// the stage's Workers (by tags). The queue list carries each queue's consumers; a queue
+    /// that leaves them out is asked.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<QueueConsumer>>, ProviderError> {
+        let scripts: Vec<String> = tagged_scripts(&self.api, scope)
+            .await?
+            .iter()
+            .filter_map(|s| Some(s.get("id")?.as_str()?.to_owned()))
+            .collect();
+        let mut found = Vec::new();
+        for queue in self.api.list(&Request::get("/queues")).await? {
+            let Some(attrs) = queue_attrs(&queue) else { continue };
+            let consumers = match queue.get("consumers").and_then(Json::as_array) {
+                Some(listed) => {
+                    listed.iter().filter_map(|c| consumer_attrs(&attrs.id, c)).collect()
+                }
+                None => self.listed(&attrs.id).await?,
+            };
+            for consumer in consumers {
+                let evidence = if scripts.contains(&consumer.script) {
+                    Evidence::Tags
+                } else if scope.derived(&attrs.name) {
+                    Evidence::Name
+                } else {
+                    continue;
+                };
+                let props = QueueConsumer {
+                    queue: Input::Value(consumer.queue_id.clone()),
+                    script: Input::Value(consumer.script.clone()),
+                    settings: consumer.settings.clone(),
+                    dead_letter_queue: consumer.dead_letter_queue.clone().map(Input::Value),
+                };
+                found.push(Listed::new(props, consumer, evidence));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The consumer by its recorded id, or the one that joins the queue to the script its props
+    /// name: this stage's either way. A queue not known yet (it is being created) has none.
+    async fn read(
+        &self,
+        _cx: &Cx,
+        props: &QueueConsumer,
+        attrs: Option<&QueueConsumerAttrs>,
+    ) -> Result<Observed<QueueConsumerAttrs>, ProviderError> {
+        let queue_id = match (attrs, props.queue.get()) {
+            (Some(attrs), _) => attrs.queue_id.clone(),
+            (None, Ok(queue_id)) => queue_id.clone(),
+            (None, Err(_)) => return Ok(Observed::Gone),
+        };
+        let consumers = self.listed(&queue_id).await?;
+        let by_id = attrs.and_then(|a| consumers.iter().find(|c| c.id == a.id));
+        let joining = || {
+            let script = props.script.get().ok()?;
+            consumers.iter().find(|c| c.script == *script)
+        };
+        Ok(match by_id.or_else(joining) {
+            Some(found) => Observed::Found { attrs: found.clone(), owner: Owner::Ours },
+            None => Observed::Gone,
+        })
+    }
 
     fn diff(
         &self,
@@ -338,7 +475,7 @@ impl Provider<QueueConsumer> for QueueConsumers {
 
     async fn reconcile(
         &self,
-        _cx: &Cx,
+        cx: &Cx,
         news: &QueueConsumer,
         prior: Option<Prior<'_, QueueConsumer>>,
     ) -> Result<QueueConsumerAttrs, ProviderError> {
@@ -346,28 +483,18 @@ impl Provider<QueueConsumer> for QueueConsumers {
         let script = news.script.get()?.clone();
         let base = format!("/queues/{queue_id}/consumers");
         let body = consumer_body(news, &script)?;
-        let attrs = |id: String| QueueConsumerAttrs {
-            id,
-            queue_id: queue_id.clone(),
-            script: script.clone(),
+        let answered = |answer: &Json| {
+            consumer_attrs(&queue_id, answer).ok_or_else(|| {
+                ProviderError::new(format!("the consumer on queue {queue_id}: no consumer_id"))
+            })
         };
 
-        let existing = match prior.as_ref().filter(|p| p.attrs.queue_id == queue_id) {
-            Some(prior) => {
-                Some(Found { id: prior.attrs.id.clone(), script: Some(prior.attrs.script.clone()) })
-            }
-            None => self.existing(&queue_id).await?,
-        };
-        if let Some(found) = existing {
-            if found.script.as_deref().is_some_and(|s| s != script) {
-                return Err(ProviderError::new(format!(
-                    "queue {queue_id} already has a Worker consumer ({}); a queue takes one",
-                    found.script.unwrap_or_default()
-                )));
-            }
-            match self.api.call(&Request::put(format!("{base}/{}", found.id), body.clone())).await {
-                Ok(_) => return Ok(attrs(found.id)),
-                // Gone since it was recorded: create it again below.
+        let recorded = prior.as_ref().map(|p| p.attrs).filter(|a| a.queue_id == queue_id);
+        if let Observed::Found { attrs, owner } = self.read(cx, news, recorded).await? {
+            cx.claim(&format!("the consumer on queue {queue_id}"), &owner)?;
+            match self.api.call(&Request::put(format!("{base}/{}", attrs.id), body.clone())).await {
+                Ok(answer) => return answered(&answer),
+                // Gone since it was read: create it again below.
                 Err(e) if e.is_not_found() => {}
                 Err(e) => return Err(e.into()),
             }
@@ -375,27 +502,26 @@ impl Provider<QueueConsumer> for QueueConsumers {
         let mut attempt = 0;
         loop {
             match self.api.call(&Request::post(base.clone(), body.clone())).await {
-                Ok(created) => {
-                    let found = found_of(&created).ok_or_else(|| {
-                        ProviderError::new(format!(
-                            "creating consumer on queue {queue_id}: no consumer_id"
-                        ))
-                    })?;
-                    return Ok(attrs(found.id));
-                }
+                Ok(created) => return answered(&created),
                 // The script's queue handler, or the queue, is not visible yet.
                 Err(e) if (e.has_code(11001) || e.has_code(11000)) && attempt < 15 => {
                     attempt += 1;
                     self.api.pause(Duration::from_secs(2)).await;
                 }
-                // An earlier attempt may have created it after all.
+                // An earlier attempt may have created it after all; or the queue has another
+                // Worker's consumer, and takes only one.
                 Err(e) => {
-                    return match self.existing(&queue_id).await? {
-                        Some(found) if found.script.as_deref() == Some(script.as_str()) => {
-                            Ok(attrs(found.id))
-                        }
-                        _ => Err(e.into()),
-                    };
+                    let consumers = self.listed(&queue_id).await?;
+                    if let Some(found) = consumers.iter().find(|c| c.script == script) {
+                        return Ok(found.clone());
+                    }
+                    return Err(match consumers.first() {
+                        Some(other) => ProviderError::new(format!(
+                            "queue {queue_id} already has a Worker consumer ({}); a queue takes one",
+                            other.script
+                        )),
+                        None => e.into(),
+                    });
                 }
             }
         }
@@ -412,11 +538,9 @@ impl Provider<QueueConsumer> for QueueConsumers {
             None => {
                 let queue_id = props.queue.get()?.clone();
                 let script = props.script.get()?.clone();
-                match self.existing(&queue_id).await? {
-                    Some(found) if found.script.as_deref() == Some(script.as_str()) => {
-                        (queue_id, found.id)
-                    }
-                    _ => return Ok(()),
+                match self.listed(&queue_id).await?.into_iter().find(|c| c.script == script) {
+                    Some(found) => (queue_id, found.id),
+                    None => return Ok(()),
                 }
             }
         };

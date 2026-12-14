@@ -51,6 +51,17 @@ apply may then do less, never more.
 | `id` | `String` | yes | the consumer's id |
 | `queue_id` | `String` | yes | the queue it consumes |
 | `script` | `String` | yes | the script that consumes it |
+| `settings` | `ConsumerSettings` | no | `batch_size`, `max_retries`, `max_wait_time_ms`, `max_concurrency` and `retry_delay` as the consumer reports them |
+| `dead_letter_queue` | `Option<String>` | no | the dead-letter queue's name |
+
+## Read and ownership
+
+The provider lists the consumers of the recorded queue, or of the queue its props name. It finds
+the one with the recorded id, else the one whose script is the script its props name. A queue not
+known yet, because it is being created, has none.
+
+A consumer carries no marker. It is the stage's (`Ours`) when found either way: by the id state
+recorded, or as the link between the stage's own queue and script.
 
 ## Reconcile
 
@@ -73,6 +84,12 @@ already gone (`404` or code 11000) is success.
 After the `DELETE`, the provider polls the consumer until it is gone, up to 30 times, 1 s apart.
 The script's own delete would otherwise race it.
 
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) reads the account's queues, with the consumers each embeds. It
+finds a consumer whose script is tagged for the stage, or whose queue has a name of the stage's
+derived shape. Consumers rank 0: they are deleted before their scripts and queues.
+
 ## Eventual consistency
 
 - A just-uploaded script's `queue` handler, or a just-created queue, may not be visible to the
@@ -94,7 +111,8 @@ All paths are under `/accounts/{account_id}`.
 
 | call | when |
 |---|---|
-| `GET /queues/{queue_id}/consumers` | find the queue's Worker consumer |
+| `GET /queues/{queue_id}/consumers` | read: find the queue's Worker consumer |
+| `GET /queues` (every page) | nuke |
 | `PUT /queues/{queue_id}/consumers/{id}` | update |
 | `POST /queues/{queue_id}/consumers` | create |
 | `DELETE /queues/{queue_id}/consumers/{id}` | delete |

@@ -31,6 +31,21 @@ impl Resource for Note {
 struct Notes;
 
 impl Provider<Note> for Notes {
+    async fn read(
+        &self,
+        _cx: &Cx,
+        _props: &Note,
+        attrs: Option<&NoteAttrs>,
+    ) -> Result<crucible_iac::Observed<NoteAttrs>, ProviderError> {
+        Ok(match attrs {
+            Some(attrs) => crucible_iac::Observed::Found {
+                attrs: attrs.clone(),
+                owner: crucible_iac::Owner::Ours,
+            },
+            None => crucible_iac::Observed::Gone,
+        })
+    }
+
     async fn reconcile(
         &self,
         _cx: &Cx,

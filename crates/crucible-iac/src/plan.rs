@@ -5,12 +5,13 @@ use std::fmt;
 
 use serde_json::Value as Json;
 
+use crate::drift::compare;
 use crate::input::{Reference, pick, resolve_known};
 use crate::names::StageId;
 use crate::outputs::{Externals, Read, is_external};
-use crate::resource::{Diff, Erased, Providers};
+use crate::resource::{Diff, Erased, Observed, Owner, Providers};
 use crate::stack::{Declared, Stack};
-use crate::state::{ResourceState, Status};
+use crate::state::{Removal, ResourceState, Status};
 use crate::style::{Role, Styles};
 
 /// What happens to a resource in a run.
@@ -19,15 +20,21 @@ pub enum Action {
     Noop,
     Create,
     Update,
+    /// Take over a resource found under its name ([`Finding::Adopted`]), then make it match.
+    Adopt,
     Replace {
         delete_first: bool,
     },
     /// No longer declared: deleted after every create, update and replace has succeeded.
     Delete,
-    /// Old copies left by a replace, deleted after every create, update and replace has
-    /// succeeded.
+    /// No longer declared, and retained ([`Stack::retain`]): its row is removed, with its old
+    /// copies', and nothing is deleted. Runs with the deletes.
+    Forget,
+    /// Old copies left by a replace, deleted (or, for copies retained when they were replaced,
+    /// forgotten) after every create, update and replace has succeeded.
     Cleanup {
-        copies: usize,
+        delete: usize,
+        forget: usize,
     },
 }
 
@@ -37,33 +44,47 @@ impl fmt::Display for Action {
             Self::Noop => f.write_str("  no change"),
             Self::Create => f.write_str("+ create"),
             Self::Update => f.write_str("~ update"),
+            Self::Adopt => f.write_str("~ adopt"),
             Self::Replace { delete_first: false } => f.write_str("± replace"),
             Self::Replace { delete_first: true } => f.write_str("± replace (delete first)"),
             Self::Delete => f.write_str("- delete"),
-            Self::Cleanup { copies: 1 } => f.write_str("- delete 1 old copy"),
-            Self::Cleanup { copies } => write!(f, "- delete {copies} old copies"),
+            Self::Forget => f.write_str("- forget"),
+            Self::Cleanup { delete, forget } => {
+                let copies =
+                    |n: usize| if n == 1 { "1 old copy".into() } else { format!("{n} old copies") };
+                match (delete, forget) {
+                    (n, 0) => write!(f, "- delete {}", copies(*n)),
+                    (0, n) => write!(f, "- forget {}", copies(*n)),
+                    (d, n) => write!(f, "- delete {d}, forget {}", copies(*n)),
+                }
+            }
         }
     }
 }
 
 impl Action {
-    /// The colour an action is shown in. A no-op only shows when it (un)protects: an update.
+    /// The colour an action is shown in. A no-op only shows when its removal policy changes: an
+    /// update. A forget changes state alone.
     pub(crate) fn role(self) -> Role {
         match self {
-            Self::Noop | Self::Update => Role::Update,
+            Self::Noop
+            | Self::Update
+            | Self::Adopt
+            | Self::Forget
+            | Self::Cleanup { delete: 0, .. } => Role::Update,
             Self::Create => Role::Create,
             Self::Replace { .. } => Role::Replace,
             Self::Delete | Self::Cleanup { .. } => Role::Delete,
         }
     }
 
-    /// How destructive an action is, for holding an apply to its plan: no change; then create or
-    /// update; then replace; then delete-first replace (nothing of the resource exists while its
-    /// new copy is made); then delete.
+    /// How destructive an action is, for holding an apply to its plan: no change (or forget,
+    /// which deletes nothing); then create or update; then replace; then delete-first replace
+    /// (nothing of the resource exists while its new copy is made); then delete.
     pub(crate) fn severity(self) -> u8 {
         match self {
-            Self::Noop => 0,
-            Self::Create | Self::Update => 1,
+            Self::Noop | Self::Forget | Self::Cleanup { delete: 0, .. } => 0,
+            Self::Create | Self::Update | Self::Adopt => 1,
             Self::Replace { delete_first: false } => 2,
             Self::Replace { delete_first: true } => 3,
             Self::Delete | Self::Cleanup { .. } => 4,
@@ -83,8 +104,57 @@ pub struct Step {
     /// `action` depended on them. The provider's diff saw them as
     /// [`Input::Ref`](crate::Input::Ref) and chose `action` anyway.
     pub unknown: Vec<Reference>,
-    /// Its protection changes to this ([`Stack::protect`](crate::Stack::protect)).
-    pub protect: Option<bool>,
+    /// Its removal policy changes ([`Stack::retain`](crate::Stack::retain),
+    /// [`Stack::protect`](crate::Stack::protect)): from the policy in its state, to this.
+    pub removal: Option<(Removal, Removal)>,
+    /// A replace forgets the old copy instead of deleting it: the resource is retained, in state
+    /// or as declared.
+    pub forget_old: bool,
+    /// What reading the cloud found, if it changed the step.
+    pub finding: Option<Finding>,
+}
+
+/// What reading the cloud before planning found about a resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Finding {
+    /// `--refresh`: nothing is where state says it is. The step creates it again under the same
+    /// instance id.
+    Missing,
+    /// `--refresh`: these attributes differ from state. The step updates it, even when its props
+    /// are unchanged.
+    Drifted(Vec<String>),
+    /// It exists under its name: the step takes it over. Without `--adopt`, only one whose
+    /// markers name this stage ([`Owner::Ours`]) is adopted.
+    Adopted(Owner),
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("missing"),
+            Self::Drifted(paths) => write!(f, "drifted: {}", paths.join(", ")),
+            Self::Adopted(Owner::Ours) => write!(f, "{}", Owner::Ours),
+            Self::Adopted(owner) => write!(f, "--adopt: {owner}"),
+        }
+    }
+}
+
+/// The action a decision shows as, given what was found.
+pub(crate) fn action_of(decision: Decision, finding: Option<&Finding>) -> Action {
+    match (finding, decision) {
+        (Some(Finding::Adopted(_)), Decision::Create { .. } | Decision::Update) => Action::Adopt,
+        (_, decision) => decision.action(),
+    }
+}
+
+/// How a step names a change of removal policy.
+fn removal_change((from, to): (Removal, Removal)) -> &'static str {
+    match (from, to) {
+        (_, Removal::Protect) => "protect",
+        (_, Removal::Retain) => "retain",
+        (Removal::Retain, Removal::Destroy) => "unretain",
+        (_, Removal::Destroy) => "unprotect",
+    }
 }
 
 /// What a run will do, made by [`Session::plan`](crate::Session::plan) or
@@ -106,6 +176,68 @@ pub struct Plan {
     pub(crate) rows: Vec<ResourceState>,
     pub(crate) steps: Vec<Step>,
     pub(crate) destroy: bool,
+    /// Attributes `--refresh` read, by fqn: what the diffs and references used.
+    pub(crate) observed: BTreeMap<String, Json>,
+    /// How many rows `--refresh` read; `None` without it.
+    pub(crate) refreshed: Option<usize>,
+    /// The instance id each create's new copy takes, minted when planning so that the probe and
+    /// the create name the same copy.
+    pub(crate) minted: BTreeMap<String, String>,
+    /// What to look for before creating; taken and settled by the session.
+    pub(crate) probes: Vec<Probe>,
+}
+
+/// A create's look for something already under the resource's name.
+#[derive(Clone, Debug)]
+pub(crate) struct Probe {
+    pub(crate) fqn: String,
+    pub(crate) resource_type: String,
+    /// Its props. A reference to a resource changing in this run is not resolved yet: a
+    /// provider that needs it to find the resource answers [`Observed::Gone`], since what it
+    /// would find there does not exist yet.
+    pub(crate) props: Json,
+    pub(crate) instance_id: String,
+    /// The instance id is new (no row), so a name derived from it is new too. Otherwise the probe
+    /// is for a create a run left `creating`.
+    pub(crate) fresh: bool,
+}
+
+/// Fold what the probes found into `plan`: a resource whose markers name this stage is adopted,
+/// and anything else under the name is a plan error unless `adopt`. An unmarked resource found by
+/// a resumed create may be what the interrupted create made, so the resume takes it.
+pub(crate) fn settle_probes(
+    plan: &mut Plan,
+    found: Vec<(Probe, Result<Observed<Json>, String>)>,
+    adopt: bool,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for (probe, result) in found {
+        let owner = match result {
+            Err(e) => {
+                errors.push(format!("cannot look for {:?} before creating it: {e}", probe.fqn));
+                continue;
+            }
+            Ok(Observed::Gone) => continue,
+            Ok(Observed::Found { owner, .. }) => owner,
+        };
+        let resumes = !probe.fresh && matches!(owner, Owner::Ours | Owner::Unmarked);
+        if resumes {
+            continue;
+        }
+        if owner != Owner::Ours && !adopt {
+            errors.push(format!(
+                "{:?}: a {} already exists under its name and is not this stage's: {owner}; \
+                 deploy with --adopt to take it over",
+                probe.fqn, probe.resource_type
+            ));
+            continue;
+        }
+        if let Some(step) = plan.steps.iter_mut().find(|s| s.fqn == probe.fqn) {
+            step.action = Action::Adopt;
+            step.finding = Some(Finding::Adopted(owner));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
 /// Step counts by kind.
@@ -113,9 +245,11 @@ pub struct Plan {
 pub struct Summary {
     pub create: usize,
     pub update: usize,
+    pub adopt: usize,
     pub replace: usize,
     pub delete: usize,
     pub cleanup: usize,
+    pub forget: usize,
     pub unchanged: usize,
 }
 
@@ -144,17 +278,20 @@ impl Plan {
                 Action::Noop => summary.unchanged += 1,
                 Action::Create => summary.create += 1,
                 Action::Update => summary.update += 1,
+                Action::Adopt => summary.adopt += 1,
                 Action::Replace { .. } => summary.replace += 1,
                 Action::Delete => summary.delete += 1,
+                Action::Forget | Action::Cleanup { delete: 0, .. } => summary.forget += 1,
                 Action::Cleanup { .. } => summary.cleanup += 1,
             }
         }
         summary
     }
 
-    /// Whether applying this plan would change anything: call a provider, or (un)protect.
+    /// Whether applying this plan would change anything: call a provider, forget a resource, or
+    /// change a removal policy.
     pub fn has_changes(&self) -> bool {
-        self.steps.iter().any(|s| s.action != Action::Noop || s.protect.is_some())
+        self.steps.iter().any(|s| s.action != Action::Noop || s.removal.is_some())
     }
 }
 
@@ -188,19 +325,43 @@ impl Plan {
             );
             writeln!(f, "  {}", styles.paint(Role::Dim, line))?;
         }
+        if let Some(read) = self.refreshed {
+            let found = |f: &dyn Fn(&Finding) -> bool| {
+                self.steps.iter().filter(|s| s.finding.as_ref().is_some_and(f)).count()
+            };
+            let counts: Vec<String> = [
+                (found(&|f| matches!(f, Finding::Drifted(_))), "drifted"),
+                (found(&|f| *f == Finding::Missing), "missing"),
+                (found(&|f| matches!(f, Finding::Adopted(_))), "taken back"),
+            ]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+            let counts = if counts.is_empty() { "no drift".to_owned() } else { counts.join(", ") };
+            let resources =
+                if read == 1 { "1 resource".to_owned() } else { format!("{read} resources") };
+            let line = format!("Refreshed {resources}: {counts}.");
+            writeln!(f, "  {}", styles.paint(Role::Dim, line))?;
+        }
         let width = self.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
-        for step in self.steps.iter().filter(|s| s.action != Action::Noop || s.protect.is_some()) {
-            let action = match (step.action, step.protect) {
-                (Action::Noop, Some(true)) => "  protect".to_owned(),
-                (Action::Noop, Some(false)) => "  unprotect".to_owned(),
+        for step in self.steps.iter().filter(|s| s.action != Action::Noop || s.removal.is_some()) {
+            let action = match (step.action, step.removal) {
+                (Action::Noop, Some(change)) => format!("  {}", removal_change(change)),
                 (action, _) => action.to_string(),
             };
             let action = styles.paint(step.action.role(), format!("{action:<28}"));
             write!(f, "  {action} {:<width$}  {}", step.fqn, step.resource_type)?;
-            match (step.action, step.protect) {
-                (Action::Noop, _) | (_, None) => {}
-                (_, Some(true)) => write!(f, "  (and protect)")?,
-                (_, Some(false)) => write!(f, "  (and unprotect)")?,
+            if let (action, Some(change)) = (step.action, step.removal)
+                && action != Action::Noop
+            {
+                write!(f, "  (and {})", removal_change(change))?;
+            }
+            if step.forget_old {
+                write!(f, "  (forgets the old copy)")?;
+            }
+            if let Some(finding) = &step.finding {
+                write!(f, "  {}", styles.paint(Role::Warning, format!("({finding})")))?;
             }
             if let Some(status) = step.resuming {
                 let note = format!("(resuming: left {status:?})");
@@ -223,8 +384,14 @@ impl Plan {
             "{} to create, {} to update, {} to replace, {} to delete",
             s.create, s.update, s.replace, s.delete
         )?;
+        if s.adopt > 0 {
+            write!(f, ", {} to adopt", s.adopt)?;
+        }
         if s.cleanup > 0 {
             write!(f, ", {} with old copies to delete", s.cleanup)?;
+        }
+        if s.forget > 0 {
+            write!(f, ", {} to forget", s.forget)?;
         }
         writeln!(f, ", {} unchanged.", s.unchanged)
     }
@@ -267,21 +434,27 @@ impl Decision {
 
 /// Decide what a declared resource needs. While planning, `news` may still hold references to
 /// values not known yet; the provider's diff sees them as [`Input::Ref`](crate::Input::Ref).
+///
+/// `finding` is what reading the cloud found, and `observed` the attributes it read: a missing
+/// resource is created again under its instance id, and a drifted or adopted one is updated even
+/// when its props are unchanged.
 pub(crate) fn decide(
     provider: &dyn Erased,
     row: Option<&ResourceState>,
     news: &Json,
+    finding: Option<&Finding>,
+    observed: Option<&Json>,
 ) -> Result<Decision, String> {
     let Some(row) = row else {
         return Ok(Decision::Create { reuse: false });
     };
-    if row.status == Status::Deleting {
+    if row.status == Status::Deleting || finding == Some(&Finding::Missing) {
         return Ok(Decision::Create { reuse: true });
     }
     // A copy whose create or replace was interrupted has no known attributes.
     let attrs = match row.status {
         Status::Creating | Status::Replacing => None,
-        _ => row.attrs.as_ref(),
+        _ => observed.or(row.attrs.as_ref()),
     };
     let diff = provider.diff(news, &row.props, attrs)?;
     let decision = match (row.status, diff) {
@@ -294,7 +467,16 @@ pub(crate) fn decide(
         (_, Diff::Noop) => Decision::Noop,
         (_, Diff::Update) => Decision::Update,
     };
-    Ok(decision)
+    Ok(match (finding, decision) {
+        (Some(Finding::Drifted(_) | Finding::Adopted(_)), Decision::Noop) => Decision::Update,
+        (_, decision) => decision,
+    })
+}
+
+/// What phase 2 does with a declared row's old copies.
+pub(crate) fn cleanup(row: &ResourceState) -> Action {
+    let forget = row.old.iter().filter(|g| g.retained).count();
+    Action::Cleanup { delete: row.old.len() - forget, forget }
 }
 
 fn resuming(status: Status) -> Option<Status> {
@@ -305,12 +487,25 @@ fn resuming(status: Status) -> Option<Status> {
 }
 
 /// Plan `stack` (or, with `None`, the destruction of everything in `rows`).
+/// What was read from the cloud before planning.
+#[derive(Debug, Default)]
+pub(crate) struct Observations {
+    /// `--refresh`: how many rows were read.
+    pub(crate) refreshed: Option<usize>,
+    /// What each refreshed row's read returned, by fqn.
+    pub(crate) rows: BTreeMap<String, Observed<Json>>,
+    /// `--adopt`: take over what is found and is not this stage's.
+    pub(crate) adopt: bool,
+}
+
 pub(crate) fn plan(
     providers: &Providers,
     stage: &StageId,
     stack: Option<&Stack>,
     rows: Vec<ResourceState>,
     externals: Externals,
+    observations: Observations,
+    new_id: &dyn Fn(&str) -> String,
 ) -> Result<Plan, Vec<String>> {
     let mut errors: Vec<String> = stack.map(|s| s.errors().to_vec()).unwrap_or_default();
     errors.extend(
@@ -318,8 +513,18 @@ pub(crate) fn plan(
     );
     let declared: Vec<Declared> = stack.map(|s| s.resources().to_vec()).unwrap_or_default();
     let by_fqn: BTreeMap<&str, &ResourceState> = rows.iter().map(|r| (r.fqn.as_str(), r)).collect();
+    // What --refresh read replaces what state recorded, for diffs and references alike.
+    let observed: BTreeMap<String, Json> = observations
+        .rows
+        .iter()
+        .filter_map(|(fqn, seen)| match seen {
+            Observed::Found { attrs, .. } => Some((fqn.clone(), attrs.clone())),
+            Observed::Gone => None,
+        })
+        .collect();
 
     let mut actions: BTreeMap<&str, Action> = BTreeMap::new();
+    let (mut minted, mut probes) = (BTreeMap::new(), Vec::new());
     let mut steps = Vec::new();
     for resource in &declared {
         let row = by_fqn.get(resource.fqn.as_str()).copied();
@@ -366,7 +571,10 @@ pub(crate) fn plan(
             if is_external(reference) {
                 return externals.get(reference);
             }
-            let attrs = by_fqn.get(reference.fqn.as_str())?.attrs.as_ref()?;
+            let attrs = match observed.get(&reference.fqn) {
+                Some(attrs) => attrs,
+                None => by_fqn.get(reference.fqn.as_str())?.attrs.as_ref()?,
+            };
             pick(attrs, &reference.path).cloned()
         };
         let (news, unknown) = resolve_known(&resource.props, &lookup);
@@ -378,24 +586,78 @@ pub(crate) fn plan(
             ));
             continue;
         }
-        // Without a row (or with one being deleted) the action is a create whatever the props are,
-        // so nothing unknown can change it.
+        let finding = match (row, observations.rows.get(&resource.fqn)) {
+            (Some(_), Some(Observed::Gone)) => Some(Finding::Missing),
+            (Some(row), Some(Observed::Found { attrs, owner: Owner::Ours })) => {
+                let stored = row.attrs.clone().unwrap_or(Json::Null);
+                let (changes, _) = compare(&stored, attrs, provider.unobserved());
+                (!changes.is_empty())
+                    .then(|| Finding::Drifted(changes.into_iter().map(|c| c.path).collect()))
+            }
+            (Some(_), Some(Observed::Found { owner, .. })) if observations.adopt => {
+                Some(Finding::Adopted(owner.clone()))
+            }
+            (Some(_), Some(Observed::Found { owner, .. })) => {
+                errors.push(format!(
+                    "{:?} is no longer this stage's: {owner}; deploy with --adopt to take it back",
+                    resource.fqn
+                ));
+                continue;
+            }
+            _ => None,
+        };
+        // Without a row (or with one being deleted, or gone from the cloud) the action is a
+        // create whatever the props are, so nothing unknown can change it.
         let unknown = match row {
-            Some(row) if row.status != Status::Deleting => unknown,
+            Some(row) if row.status != Status::Deleting && finding != Some(Finding::Missing) => {
+                unknown
+            }
             _ => Vec::new(),
         };
-        let action = match decide(provider, row, &news) {
-            Ok(decision) => decision.action(),
+        let decided = decide(provider, row, &news, finding.as_ref(), observed.get(&resource.fqn));
+        let decision = match decided {
+            Ok(decision) => decision,
             Err(e) => {
                 errors.push(format!("cannot diff {:?}: {e}", resource.fqn));
                 continue;
             }
         };
-        let was_protected = row.is_some_and(|r| r.protected);
-        if matches!(action, Action::Replace { .. }) && (was_protected || resource.protected) {
+        let action = action_of(decision, finding.as_ref());
+        // A create looks first for what is already under the resource's name. Names never come
+        // from references, so props with one not known yet are probed too.
+        let probe = |instance_id: &str, fresh| Probe {
+            fqn: resource.fqn.clone(),
+            resource_type: resource.resource_type.to_owned(),
+            props: news.clone(),
+            instance_id: instance_id.to_owned(),
+            fresh,
+        };
+        match (decision, row) {
+            (Decision::Create { reuse: false }, _) => {
+                let instance_id = new_id(&resource.fqn);
+                probes.push(probe(&instance_id, true));
+                minted.insert(resource.fqn.clone(), instance_id);
+            }
+            (Decision::Create { reuse: true }, Some(row)) if row.status == Status::Creating => {
+                probes.push(probe(&row.instance_id, false));
+            }
+            _ => {}
+        }
+        // A policy in state holds for this run, whatever the program now declares.
+        let has =
+            |removal| row.is_some_and(|r| r.removal == removal) || resource.removal == removal;
+        if matches!(action, Action::Replace { .. }) && has(Removal::Protect) {
             errors.push(format!(
                 "{:?} is protected, and its change needs a replace, which deletes its current \
                  copy; unprotect it first (deploy without `protect`, or run `unprotect`)",
+                resource.fqn
+            ));
+            continue;
+        }
+        if action == (Action::Replace { delete_first: true }) && has(Removal::Retain) {
+            errors.push(format!(
+                "{:?} is retained, and its change needs a delete-first replace, which deletes its \
+                 only copy; deploy it without `retain` first, or give it another id",
                 resource.fqn
             ));
             continue;
@@ -407,7 +669,11 @@ pub(crate) fn plan(
             action,
             resuming: row.and_then(|r| resuming(r.status)),
             unknown,
-            protect: row.filter(|r| r.protected != resource.protected).map(|_| resource.protected),
+            removal: row
+                .filter(|r| r.removal != resource.removal)
+                .map(|r| (r.removal, resource.removal)),
+            forget_old: matches!(action, Action::Replace { .. }) && has(Removal::Retain),
+            finding,
         });
     }
 
@@ -424,7 +690,7 @@ pub(crate) fn plan(
             ));
             continue;
         }
-        if !is_declared && row.protected {
+        if !is_declared && row.removal == Removal::Protect {
             let why = if stack.is_some() { "is no longer declared" } else { "would be destroyed" };
             errors.push(format!(
                 "{:?} is protected, and {why}; to delete it, unprotect it first (deploy it \
@@ -434,7 +700,9 @@ pub(crate) fn plan(
             continue;
         }
         let (action, resuming) = if is_declared {
-            (Action::Cleanup { copies: row.old.len() }, None)
+            (cleanup(row), None)
+        } else if row.removal == Removal::Retain {
+            (Action::Forget, None)
         } else {
             (Action::Delete, resuming(row.status))
         };
@@ -444,7 +712,9 @@ pub(crate) fn plan(
             action,
             resuming,
             unknown: Vec::new(),
-            protect: None,
+            removal: None,
+            forget_old: false,
+            finding: None,
         });
     }
 
@@ -459,5 +729,9 @@ pub(crate) fn plan(
         rows,
         steps,
         destroy: stack.is_none(),
+        observed,
+        refreshed: observations.refreshed,
+        minted,
+        probes,
     })
 }

@@ -20,15 +20,28 @@
 //! ```text
 //! cargo test -p crucible-iac-cloudflare --test live secrets_store -- --ignored --nocapture
 //! ```
+//!
+//! A third covers operations. A bucket made through the API under a name the program fixes is
+//! refused, then adopted with `--adopt`. A retained queue is forgotten by destroy and stays in the
+//! account. The program then deploys again, its state is dropped, and nuke finds exactly what the
+//! stage made, the forgotten queue among it, and deletes it.
+//!
+//! ```text
+//! cargo test -p crucible-iac-cloudflare --test live operations -- --ignored --nocapture
+//! ```
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crucible_iac::{Engine, MemoryStore, Plan, Report, Secret, Stack, StageId};
-use crucible_iac_cloudflare::{
-    Api, ConsumerSettings, D1Database, Module, Queue, QueueConsumer, Request, SecretsStore,
-    StoreSecret, WorkerScript, providers,
+use std::collections::BTreeMap;
+
+use crucible_iac::{
+    Action, Engine, MemoryStore, NukeOptions, Plan, PlanOptions, Report, Secret, Stack, StageId,
 };
-use serde_json::Value as Json;
+use crucible_iac_cloudflare::{
+    Api, ConsumerSettings, D1Database, Module, Queue, QueueConsumer, R2Bucket, Request,
+    SecretsStore, StoreSecret, WorkerScript, providers,
+};
+use serde_json::{Value as Json, json};
 
 const STACK: &str = "smoke";
 
@@ -354,5 +367,182 @@ async fn a_secrets_store_secret_on_cloudflare() {
     left.extend(store_leftovers(&api, &prefix).await);
     outcome.unwrap();
     assert!(report.succeeded(), "destroy failed: {report:#?}");
+    assert!(left.is_empty(), "left behind: {left:#?}");
+}
+
+/// A Worker that consumes a queue and binds a database: enough for nuke's order to matter.
+const OPS_WORKER_JS: &str = r#"export default {
+  async fetch() { return new Response("ok"); },
+  async queue(batch) { batch.ackAll(); },
+};
+"#;
+
+/// A retained queue, a consumed queue, a database and a Worker; with `taken`, a bucket under a
+/// fixed name too.
+fn ops_program(prefix: &str, taken: bool) -> impl Fn(&mut Stack) + '_ {
+    move |stack: &mut Stack| {
+        if taken {
+            stack.add("taken", R2Bucket::named(format!("{prefix}taken")));
+        }
+        let kept = stack.add("kept", Queue::default());
+        stack.retain(&kept);
+        let jobs = stack.add("jobs", Queue::default());
+        let db = stack.add("db", D1Database::default());
+        let worker =
+            WorkerScript::new(Module::text("index.js", OPS_WORKER_JS), "2026-11-01").d1("DB", &db);
+        let worker = stack.add("worker", worker);
+        stack.add("consumer", QueueConsumer::new(&jobs, &worker));
+    }
+}
+
+/// Plan `program` with `options` and, if the plan stands, apply it.
+async fn deploy_with(
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    program: &dyn Fn(&mut Stack),
+    options: PlanOptions,
+) -> Result<(Plan, Report), String> {
+    let session = engine.open(stage).await.map_err(|e| e.to_string())?;
+    let mut stack = session.stack().await;
+    program(&mut stack);
+    let plan = session.plan_with_options(&stack, &[], options).await.map_err(|e| e.to_string())?;
+    println!("{plan}");
+    let report = session.apply(&plan).await.map_err(|e| e.to_string())?;
+    for step in report.changes() {
+        println!("  {:<28} {}  {:?}", step.action.to_string(), step.fqn, step.result);
+    }
+    Ok((plan, report))
+}
+
+/// Names of queues under `prefix` in the account.
+async fn queues(api: &Api, prefix: &str) -> Vec<String> {
+    let listed = api.list(&Request::get("/queues")).await.unwrap_or_default();
+    listed
+        .iter()
+        .filter_map(|q| q["queue_name"].as_str())
+        .filter(|n| n.starts_with(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// R2 buckets under `prefix` that are still in the account.
+async fn bucket_leftovers(api: &Api, prefix: &str) -> Vec<String> {
+    let request = Request::get("/r2/buckets").query("name_contains", prefix);
+    let body = api.send(&request).await.unwrap();
+    let buckets = body.pointer("/result/buckets").and_then(Json::as_array).cloned();
+    buckets
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .filter(|n| n.starts_with(prefix))
+        .map(|n| format!("/r2/buckets: {n}"))
+        .collect()
+}
+
+async fn ops_checks(
+    api: &Api,
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    prefix: &str,
+) -> Result<(), String> {
+    // A bucket made outside crucible, under the name the program fixes.
+    let taken = format!("{prefix}taken");
+    api.call(&Request::post("/r2/buckets", json!({ "name": taken })))
+        .await
+        .map_err(|e| format!("could not make the outside bucket: {e}"))?;
+    let program = ops_program(prefix, true);
+    match deploy_with(engine, stage, &program, PlanOptions::default()).await {
+        Err(e) if e.contains("\"taken\"") && e.contains("--adopt") => println!("refused: {e}"),
+        Err(e) => return Err(format!("unexpected failure: {e}")),
+        Ok((plan, _)) => return Err(format!("the outside bucket was not refused:\n{plan}")),
+    }
+    let adopt = PlanOptions { adopt: true, ..PlanOptions::default() };
+    let (plan, report) = deploy_with(engine, stage, &program, adopt).await?;
+    if !report.succeeded() || plan.summary().adopt != 1 {
+        return Err(format!("the adopting deploy should adopt 1 and succeed: {report:#?}"));
+    }
+
+    // Destroy forgets the retained queue and deletes the rest, the adopted bucket included.
+    let (plan, report) = deploy(engine, stage, None).await;
+    let kept_action = plan.steps().iter().find(|s| s.fqn == "kept").map(|s| s.action);
+    if !report.succeeded() || kept_action != Some(Action::Forget) {
+        return Err(format!("destroy should forget kept and succeed: {report:#?}"));
+    }
+    let forgotten = queues(api, &format!("{prefix}kept-")).await;
+    if forgotten.len() != 1 {
+        return Err(format!("the retained queue should stay in the account: {forgotten:?}"));
+    }
+    println!("forgotten, and still in the account: {}", forgotten[0]);
+    if !bucket_leftovers(api, prefix).await.is_empty() {
+        return Err("destroy left the adopted bucket".into());
+    }
+
+    // Deploy again, drop the state, and nuke from the cloud alone.
+    let (_, report) = deploy(engine, stage, Some(&ops_program(prefix, false))).await;
+    if !report.succeeded() {
+        return Err(format!("the second deploy failed: {report:#?}"));
+    }
+    let empty = MemoryStore::new();
+    let lost = Engine::new(&empty, providers(api));
+    let session = lost.open(stage).await.map_err(|e| e.to_string())?;
+    let nuke = session.plan_nuke(NukeOptions::default()).await.map_err(|e| e.to_string())?;
+    println!("{nuke}");
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in nuke.entries() {
+        if let Some(why) = &entry.keep {
+            return Err(format!("nuke kept {} ({why})", entry.name));
+        }
+        *found.entry(entry.resource_type.clone()).or_default() += 1;
+    }
+    let wanted: BTreeMap<String, usize> = [
+        ("Cloudflare.D1Database", 1),
+        ("Cloudflare.Queue", 3),
+        ("Cloudflare.QueueConsumer", 1),
+        ("Cloudflare.WorkerScript", 1),
+    ]
+    .into_iter()
+    .map(|(t, n)| (t.to_owned(), n))
+    .collect();
+    if found != wanted {
+        return Err(format!("nuke should find exactly what the stage made: {found:?}"));
+    }
+    if !nuke.entries().iter().any(|e| e.name == forgotten[0]) {
+        return Err(format!("nuke did not find the forgotten queue {}", forgotten[0]));
+    }
+    let started = Instant::now();
+    let report = session.nuke(&nuke).await.map_err(|e| e.to_string())?;
+    println!("{report}  ({:.1}s)", started.elapsed().as_secs_f64());
+    if !report.succeeded() {
+        return Err(format!("nuke failed: {report}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "deploys to a real Cloudflare account"]
+async fn operations_adopt_retain_and_nuke_on_cloudflare() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let stage = StageId::new(STACK, format!("o{now}")).unwrap();
+    let prefix = format!("{STACK}-o{now}-");
+    println!("stage {stage} (resource names start with {prefix})");
+
+    let api = Api::from_env();
+    let store = MemoryStore::new();
+    let engine = Engine::new(&store, providers(&api));
+
+    let outcome = ops_checks(&api, &engine, &stage, &prefix).await;
+
+    // Whatever happened: nuke the stage from no state, then the outside bucket by name.
+    let empty = MemoryStore::new();
+    let sweeper = Engine::new(&empty, providers(&api));
+    let session = sweeper.open(&stage).await.unwrap();
+    let sweep = session.plan_nuke(NukeOptions { empty_buckets: true }).await.unwrap();
+    let swept = session.nuke(&sweep).await.unwrap();
+    drop(session);
+    let _ = api.call(&Request::delete(format!("/r2/buckets/{prefix}taken"))).await;
+    let mut left = leftovers(&api, &prefix).await;
+    left.extend(bucket_leftovers(&api, &prefix).await);
+    outcome.unwrap();
+    assert!(swept.succeeded(), "the sweep failed: {swept}");
     assert!(left.is_empty(), "left behind: {left:#?}");
 }

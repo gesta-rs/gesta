@@ -63,14 +63,27 @@ runs apply them too ([Local dev](/infrastructure/local-dev/)).
 |---|---|---|---|
 | `id` | `String` | yes | the database's UUID, which Worker bindings name |
 | `name` | `String` | yes | the database's name |
+| `jurisdiction` | `String` | no | `default`, `eu` or `fedramp` |
+| `migrations` | `Vec<String>` | no | the names `d1_migrations` records, in the order they were applied |
 
-Both are stable, so a plan resolves a binding to an existing database before the apply.
+`id` and `name` are stable, so a plan resolves a binding to an existing database before the apply.
+The location hint is set at create and never reported back, so it stays a prop only.
+
+## Read and ownership
+
+The provider reads the database by the id recorded in state, then by name, and its migrations from
+`d1_migrations` (none if the table does not exist). A derived name for a new instance id is not
+looked up.
+
+A database carries no marker. It is the stage's (`Ours`) when found by its recorded id or under a
+derived name, which carries the instance id. Found under a fixed name with no row, it is
+`Unmarked`, so taking it over needs [`--adopt`](/infrastructure/adopting/).
 
 ## Reconcile
 
-The provider looks for the database by the id recorded in state, then by name. It creates it only
-when neither finds one. If the create fails, it looks by name again: an earlier attempt whose
-answer was lost may have created it.
+The provider reads the database first and claims what it finds. It creates it only when the read
+finds none. If the create fails, it looks by name again: an earlier attempt whose answer was lost
+may have created it.
 
 Then it migrates. It creates `d1_migrations` if missing, reads the names recorded there, and runs
 each migration not yet recorded. If a migration's query fails, it reads the record again before
@@ -84,6 +97,12 @@ gone is success. Its rows go with it.
 A delete runs after the deletes of everything that referenced the database: a Worker bound to it
 goes first.
 
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) finds the stage's databases by name: the stage's prefix, a readable
+part, `-` and an 8-character suffix. They rank 3, deleted after the Workers that bind them.
+Without state, a `D1Database::named` database is not found.
+
 ## Eventual consistency
 
 A Worker that binds a just-created database may not see it at once. That retry lives in
@@ -96,10 +115,11 @@ All paths are under `/accounts/{account_id}`.
 
 | call | when |
 |---|---|
-| `GET /d1/database/{id}` | find by recorded id |
-| `GET /d1/database?name={name}` | find by name |
+| `GET /d1/database/{id}` | read by recorded id |
+| `GET /d1/database?name={name}` | read by name |
+| `GET /d1/database` (every page) | nuke |
 | `POST /d1/database` | create |
-| `POST /d1/database/{id}/query` | create `d1_migrations`, read it, apply each migration |
+| `POST /d1/database/{id}/query` | read `d1_migrations`; create it and apply each migration |
 | `DELETE /d1/database/{id}` | delete |
 
 Rustdoc: [`D1Database`](/api/crucible_iac_cloudflare/struct.D1Database.html),

@@ -98,7 +98,7 @@ fn a_sealed_stage_whose_keyring_was_removed_is_not_sealed_again_with_forged_rows
     let stage_dir = store.stage_dir(&stage());
     std::fs::remove_file(stage_dir.join(".keyring.json")).unwrap();
     for mut row in rows {
-        row.protected = false;
+        row.removal = crucible_iac::Removal::Destroy;
         let file = stage_dir.join(format!("{}.json", row.fqn.replace('/', ".")));
         std::fs::write(file, serde_json::to_vec_pretty(&row).unwrap()).unwrap();
     }

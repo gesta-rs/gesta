@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::secrets::{Command, DotEnv, Env, SecretSource};
-use crucible_iac::{Cli, GeneratedSecret, Stack, StageId, StateStore};
+use crucible_iac::{Cli, GeneratedSecret, Removal, Stack, StageId, StateStore};
 use pollster::FutureExt as _;
 use support::*;
 
@@ -379,7 +379,8 @@ fn a_protected_resource_is_never_deleted_or_replaced_until_unprotected() {
     let world = World::default();
     let (code, out) = cli_with(&world, &protected, "deploy --stage test -y", "");
     assert_eq!(code, 0, "{out}");
-    assert!(world.row("photos").protected && !world.row("logs").protected);
+    assert_eq!(world.row("photos").removal, Removal::Protect);
+    assert_eq!(world.row("logs").removal, Removal::Destroy);
 
     // Destroy refuses, naming it, and deletes nothing (not even what is unprotected).
     let (code, out) = cli_with(&world, &protected, "destroy --stage test -y", "");
@@ -413,12 +414,12 @@ fn a_protected_resource_is_never_deleted_or_replaced_until_unprotected() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("  unprotect") && out.contains("photos"), "{out}");
     assert!(world.take_log().is_empty());
-    assert!(!world.row("photos").protected);
+    assert_eq!(world.row("photos").removal, Removal::Destroy);
     assert!(cli_with(&world, &unprotected, "plan --stage test", "").1.contains("No changes"));
 
     // Protected again; then `unprotect` lifts it in state, and destroy goes ahead.
     cli_with(&world, &protected, "deploy --stage test -y", "");
-    assert!(world.row("photos").protected);
+    assert_eq!(world.row("photos").removal, Removal::Protect);
     let (code, out) = cli_with(&world, &protected, "unprotect logs --stage test -y", "");
     assert_eq!(
         (code, out.as_str()),
@@ -431,6 +432,62 @@ fn a_protected_resource_is_never_deleted_or_replaced_until_unprotected() {
     assert_eq!(code, 0, "{out}");
     assert!(world.cloud.shape().is_empty());
     assert_eq!(cli_with(&world, &protected, "unprotect --stage test", "").0, 2);
+}
+
+fn retained(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.retain(&photos);
+    stack.add("logs", Bucket::new("us"));
+}
+
+#[test]
+fn destroy_forgets_a_retained_resource_and_asks_only_about_deletes() {
+    let world = World::default();
+    let (code, out) = cli_with(&world, &retained, "deploy --stage test -y", "");
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = cli_with(&world, &retained, "destroy --stage test", "y\n");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("  - forget                     photos  Fake.Bucket\n"), "{out}");
+    assert!(out.contains("  - delete                     logs    Fake.Bucket\n"), "{out}");
+    assert!(
+        out.contains(
+            "0 to create, 0 to update, 0 to replace, 1 to delete, 1 to forget, 0 unchanged.\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Destroy app/test? This deletes 1 resource(s). [y/N]"), "{out}");
+    assert!(out.contains("  - forget                     photos  done\n"), "{out}");
+    assert_eq!(world.cloud.shape(), ["bucket eu []"]);
+}
+
+#[test]
+fn state_forget_removes_one_row_and_leaves_the_cloud_alone() {
+    let world = World::default();
+    cli_with(&world, &protected, "deploy --stage test -y", "");
+    world.take_log();
+
+    let (code, out) = cli_with(&world, &protected, "state forget logs --stage test", "n\n");
+    assert_eq!((code, out.contains("Cancelled; nothing changed.")), (1, true), "{out}");
+    let (code, out) = cli_with(&world, &protected, "state forget logs --stage test", "y\n");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "Forget logs in app/test? Its resources stay in the cloud, out of crucible's reach. \
+         [y/N] Forgot logs in app/test. Its resources are still in the cloud.\n"
+    );
+    assert_eq!(
+        cli_with(&world, &protected, "state forget logs --stage test -y", ""),
+        (1, "logs is not a resource of app/test; nothing changed.\n".to_owned())
+    );
+    let (code, out) = cli_with(&world, &protected, "state forget photos --stage test -y", "");
+    assert_eq!(
+        (code, out.as_str()),
+        (1, "photos is protected; unprotect it before forgetting it. Nothing changed.\n")
+    );
+    assert_eq!(cli_with(&world, &protected, "state forget --stage test", "").0, 2);
+    assert!(world.take_log().is_empty());
+    assert_eq!(world.rows().len(), 1);
+    assert_eq!(world.cloud.shape().len(), 2);
 }
 
 // ---- sealed state -------------------------------------------------------------------------
@@ -806,9 +863,9 @@ fn state_history_lists_the_log_and_state_restore_asks_then_says_how_to_undo() {
     assert_eq!(lines.len(), 3, "{out}");
     assert!(lines[0].starts_with("The version log of app/test, newest first:"), "{out}");
     // The outputs record is written after every step; thumbs is the last row: it waits for
-    // photos.
+    // photos. Instance ids are minted when planning, in declaration order.
     assert!(lines[1].contains("     7  ") && lines[1].contains("outputs  .outputs"), "{out}");
-    assert!(lines[2].contains("put      thumbs  created i0003"), "{out}");
+    assert!(lines[2].contains("put      thumbs  created i0000002"), "{out}");
     assert!(lines[2].contains(" UTC  ") && lines[2].contains("by process "), "{out}");
     let (code, out) = cli(&world, "state history photos", "");
     assert_eq!(code, 0, "{out}");
@@ -847,4 +904,125 @@ fn state_history_lists_the_log_and_state_restore_asks_then_says_how_to_undo() {
     assert_eq!(code, 2, "{out}");
     let (code, out) = cli(&world, "plan --to 3", "");
     assert_eq!(code, 2, "{out}");
+}
+
+// ---- drift, --refresh and --adopt ---------------------------------------------------------
+
+/// The id `fqn`'s row recorded.
+fn recorded_id(world: &World, fqn: &str) -> String {
+    world.row(fqn).attrs.unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn drift_reads_without_the_program_and_exits_with_its_verdict() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    let (code, out) = cli(&world, "drift --stage test", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.ends_with("3 in sync.\n"), "{out}");
+
+    let photos = recorded_id(&world, "photos");
+    world.cloud.buckets.borrow_mut().get_mut(&photos).unwrap().tags = vec!["x".into()];
+    let (code, out) = cli(&world, "drift --stage test", "");
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("  drifted  photos  Fake.Bucket    tags: [] → [\"x\"]\n"), "{out}");
+    assert!(out.ends_with("1 drifted, 2 in sync. Repair with deploy --refresh.\n"), "{out}");
+    assert_eq!(world.cloud.buckets.borrow()[&photos].tags, ["x"], "drift changes nothing");
+}
+
+#[test]
+fn refresh_shows_drift_in_the_plan_and_deploy_refresh_repairs_it() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    let photos = recorded_id(&world, "photos");
+    world.cloud.buckets.borrow_mut().get_mut(&photos).unwrap().tags = vec!["x".into()];
+
+    let (code, out) = cli(&world, "plan --stage test", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("No changes"), "without --refresh nothing is read: {out}");
+
+    let (code, out) = cli(&world, "plan --stage test --refresh", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Refreshed 3 resources: 1 drifted.") && out.contains("(drifted: tags)"));
+
+    let (code, out) = cli(&world, "deploy --stage test --refresh -y", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(world.cloud.buckets.borrow()[&photos].tags.is_empty());
+    assert_eq!(cli(&world, "drift --stage test", "").0, 0);
+}
+
+fn fixed_name(stack: &mut Stack) {
+    stack.add("photos", Bucket { name: Some("shared".into()), ..Bucket::new("eu") });
+    stack.add("logs", Bucket::new("us"));
+}
+
+#[test]
+fn adopt_is_needed_to_take_over_what_is_not_ours_and_the_question_counts_it() {
+    let world = World::default();
+    world.cloud.buckets.borrow_mut().insert(
+        "ext-1".into(),
+        CloudBucket { name: "shared".into(), region: "eu".into(), tags: Vec::new(), owner: None },
+    );
+    let (code, out) = cli_with(&world, &fixed_name, "deploy --stage test", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("deploy with --adopt to take it over"), "{out}");
+
+    let (code, out) = cli_with(&world, &fixed_name, "deploy --stage test --adopt", "n\n");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Deploy app/test? This takes over 1 resource(s). [y/N]"), "{out}");
+    assert!(world.rows().is_empty());
+
+    let (code, out) = cli_with(&world, &fixed_name, "deploy --stage test --adopt", "y\n");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(recorded_id(&world, "photos"), "ext-1");
+}
+
+#[test]
+fn refresh_and_adopt_belong_to_plan_and_deploy() {
+    let world = World::default();
+    for args in ["drift --refresh", "destroy --adopt", "outputs --refresh"] {
+        let (code, out) = cli(&world, args, "");
+        assert_eq!(code, 2, "{args}: {out}");
+        assert!(out.contains("are for plan and deploy"), "{args}: {out}");
+    }
+}
+
+#[test]
+fn nuke_lists_without_the_program_and_deletes_only_with_yes() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    world.take_log();
+    let (code, out) = cli(&world, "nuke --stage test", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("Nuke for app/test (state: 3 rows):\n"), "{out}");
+    assert!(out.ends_with("Run again with --yes to delete 3 resources.\n"), "{out}");
+    assert!(world.take_log().is_empty(), "a dry run deletes nothing");
+    assert_eq!(world.rows().len(), 3);
+
+    let (code, out) = cli(&world, "nuke --stage test --yes", "");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.ends_with("Deleted 3 resources and removed 3 rows.\n"), "{out}");
+    assert!(world.rows().is_empty() && world.cloud.shape().is_empty());
+}
+
+#[test]
+fn a_nuke_that_fails_a_delete_exits_1() {
+    let world = World::default();
+    cli(&world, "deploy --stage test -y", "");
+    world.cloud.fail(Op::Delete, "logs", When::Before);
+    let (code, out) = cli(&world, "nuke --stage test -y", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Could not delete app-test-logs-i0000003: injected"), "{out}");
+    assert_eq!(cli(&world, "nuke --stage test -y", "").0, 0);
+}
+
+#[test]
+fn empty_buckets_belongs_to_nuke() {
+    let world = World::default();
+    for args in ["destroy --empty-buckets", "plan --empty-buckets"] {
+        let (code, out) = cli(&world, args, "");
+        assert_eq!(code, 2, "{args}: {out}");
+        assert!(out.contains("--empty-buckets is for nuke"), "{args}: {out}");
+    }
+    assert_eq!(cli(&world, "nuke --empty-buckets", "").0, 0);
 }

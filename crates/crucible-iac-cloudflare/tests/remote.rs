@@ -71,6 +71,39 @@ fn init_deploys_the_named_state_worker_and_a_second_init_upgrades_it_in_place() 
 }
 
 #[test]
+fn init_takes_over_a_state_worker_deployed_before_fqn_tags_and_refuses_one_crucible_did_not_make() {
+    let world = World::default();
+    let token = Secret::new(STATE_TOKEN, "s3cret-token");
+    let init = |name| {
+        let script = state_worker(bundle(&["StateStage", "StateIndex"]), Some(name), &token, 30);
+        deploy_state_worker(&world.api(), script.unwrap()).block_on()
+    };
+
+    // Before M11, uploads carried three tags and no fqn: still this stage's Worker.
+    let mut old = Script::outside(&["crucible", "crucible:stack:crucible", "crucible:stage:state"]);
+    old.classes = ["StateIndex".to_owned(), "StateStage".to_owned()].into();
+    world.cloud.scripts.borrow_mut().insert("crucible-state-team".into(), old);
+    init("team").unwrap();
+    let tags = world.cloud.scripts.borrow()["crucible-state-team"].tags.clone();
+    assert_eq!(
+        &tags[..4],
+        ["crucible", "crucible:stack:crucible", "crucible:stage:state", "crucible:fqn:worker"]
+    );
+    assert!(tags[4].starts_with("crucible:instance:"), "{tags:?}");
+
+    // A script under the name with no markers is someone else's: init leaves it alone.
+    world.cloud.scripts.borrow_mut().insert("crucible-state-theirs".into(), Script::outside(&[]));
+    let error = init("theirs").unwrap_err();
+    assert_eq!(
+        error,
+        "the Worker crucible-state-theirs was not deployed by state init (it has no crucible \
+         markers); leave it alone and name another store: --state cloudflare:NAME"
+    );
+    let script = &world.cloud.scripts.borrow()["crucible-state-theirs"];
+    assert_eq!(script.etag, "etag-outside");
+}
+
+#[test]
 fn a_named_store_is_its_script_on_the_accounts_subdomain() {
     let world = World::default();
     let api = world.api();

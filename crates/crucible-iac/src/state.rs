@@ -15,7 +15,55 @@ use crate::names::StageId;
 use crate::seal::{SealError, Sealer};
 
 /// The row format this version writes. Rows from a newer format are refused, not misread.
-pub const STATE_FORMAT: u32 = 1;
+///
+/// Format 2 (M11) replaced `protected: bool` with [`Removal`], so that a binary that cannot read
+/// `retain` refuses the row instead of dropping it. Format-1 rows still read: `protected: true`
+/// is [`Removal::Protect`].
+pub const STATE_FORMAT: u32 = 2;
+
+/// What a plan does with a resource that is no longer declared, or destroyed: its removal
+/// policy, set with [`Stack::retain`](crate::Stack::retain) and
+/// [`Stack::protect`](crate::Stack::protect).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Removal {
+    /// Delete it, and its old copies after a replace.
+    #[default]
+    Destroy,
+    /// Forget it: remove its row and leave it in the cloud. A replace that creates the new copy
+    /// first forgets the old one; one that deletes first is refused.
+    Retain,
+    /// Refuse every plan that would delete or replace it.
+    Protect,
+}
+
+impl Removal {
+    pub fn is_destroy(&self) -> bool {
+        *self == Self::Destroy
+    }
+}
+
+/// Reads `removal`, or format 1's `protected: bool` in its place.
+impl<'de> Deserialize<'de> for Removal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Protected(bool),
+            Policy(String),
+        }
+        match Stored::deserialize(deserializer)? {
+            Stored::Protected(true) => Ok(Self::Protect),
+            Stored::Protected(false) => Ok(Self::Destroy),
+            Stored::Policy(policy) => match policy.as_str() {
+                "destroy" => Ok(Self::Destroy),
+                "retain" => Ok(Self::Retain),
+                "protect" => Ok(Self::Protect),
+                other => Err(serde::de::Error::custom(format!("unknown removal policy {other:?}"))),
+            },
+        }
+    }
+}
 
 /// Where a resource is in its lifecycle. The `-ing` statuses are written *before* the provider
 /// call they describe, so a row left in one after a crash says exactly what may be half done.
@@ -53,6 +101,9 @@ pub struct Generation {
     pub attrs: Option<Json>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstream: Vec<String>,
+    /// The copy was retained when it was replaced: it is forgotten, never deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained: bool,
 }
 
 /// The engine's record of one resource.
@@ -81,9 +132,9 @@ pub struct ResourceState {
     /// While [`Status::Replacing`]: delete the old copies before creating the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delete_first: bool,
-    /// No plan may delete or replace it ([`Stack::protect`](crate::Stack::protect)).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub protected: bool,
+    /// What happens to it once it is no longer declared. Format 1 stored `protected: bool`.
+    #[serde(default, alias = "protected", skip_serializing_if = "Removal::is_destroy")]
+    pub removal: Removal,
 }
 
 impl ResourceState {
@@ -540,6 +591,15 @@ impl Codec {
         let corrupt = |e: serde_json::Error| StoreError::Corrupt {
             at: self.at(&row.fqn),
             message: e.to_string(),
+        };
+        // Every row is written in the current format, whatever format it was read in: an older
+        // binary must refuse a row it cannot fully read.
+        let current;
+        let row = if row.format == STATE_FORMAT {
+            row
+        } else {
+            current = ResourceState { format: STATE_FORMAT, ..row.clone() };
+            &current
         };
         match &self.sealer {
             // Plain rows stay readable in an editor.

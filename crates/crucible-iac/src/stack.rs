@@ -15,7 +15,7 @@ use crate::resource::Resource;
 use crate::seal::KeyWrapper;
 use crate::secret::{SECRET_KEY, Secret, SecretError};
 use crate::secrets::Secrets;
-use crate::state::{ResourceState, StateStore};
+use crate::state::{Removal, ResourceState, StateStore};
 
 /// A resource as declared: its props as JSON, references included (as [`Input::Ref`] sentinels).
 #[derive(Clone, Debug, PartialEq)]
@@ -25,8 +25,8 @@ pub struct Declared {
     pub props: Json,
     /// The resources its props reference, sorted.
     pub upstream: Vec<String>,
-    /// See [`Stack::protect`].
-    pub protected: bool,
+    /// See [`Stack::retain`] and [`Stack::protect`].
+    pub removal: Removal,
 }
 
 /// The desired infrastructure of one stage, built by your program and handed to
@@ -151,7 +151,7 @@ impl Stack {
             resource_type: R::TYPE,
             props,
             upstream,
-            protected: false,
+            removal: Removal::Destroy,
         });
         handle
     }
@@ -161,11 +161,28 @@ impl Stack {
     /// does not delete it either. To lift it, deploy without this call (with the resource still
     /// declared), or run the CLI's `unprotect` command.
     pub fn protect<R: Resource>(&mut self, handle: &Handle<R>) {
-        match self.resources.iter_mut().find(|r| r.fqn == handle.fqn) {
-            Some(resource) => resource.protected = true,
-            None => {
-                self.errors.push(format!("cannot protect {:?}: it is not declared", handle.fqn))
+        self.set_removal(&handle.fqn, Removal::Protect);
+    }
+
+    /// Retain a resource: a plan that no longer declares it, or `destroy`, forgets it instead of
+    /// deleting it. Its row is removed and the resource stays in the cloud, out of crucible's
+    /// reach. A replace that creates the new copy first forgets the old one; a replace that
+    /// deletes first is refused. The policy is kept in its state, like
+    /// [`protect`](Stack::protect)'s; deploying without this call lifts it.
+    pub fn retain<R: Resource>(&mut self, handle: &Handle<R>) {
+        self.set_removal(&handle.fqn, Removal::Retain);
+    }
+
+    fn set_removal(&mut self, fqn: &str, removal: Removal) {
+        let verb = if removal == Removal::Protect { "protect" } else { "retain" };
+        match self.resources.iter_mut().find(|r| r.fqn == fqn) {
+            Some(resource) if resource.removal.is_destroy() || resource.removal == removal => {
+                resource.removal = removal
             }
+            Some(_) => {
+                self.errors.push(format!("{fqn:?} cannot be both protected and retained"));
+            }
+            None => self.errors.push(format!("cannot {verb} {fqn:?}: it is not declared")),
         }
     }
 

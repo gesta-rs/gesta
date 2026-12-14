@@ -42,6 +42,21 @@ impl Holders {
 }
 
 impl Provider<Holder> for Holders {
+    async fn read(
+        &self,
+        _cx: &Cx,
+        _props: &Holder,
+        attrs: Option<&HolderAttrs>,
+    ) -> Result<crucible_iac::Observed<HolderAttrs>, ProviderError> {
+        Ok(match attrs {
+            Some(attrs) => crucible_iac::Observed::Found {
+                attrs: attrs.clone(),
+                owner: crucible_iac::Owner::Ours,
+            },
+            None => crucible_iac::Observed::Gone,
+        })
+    }
+
     async fn reconcile(
         &self,
         cx: &Cx,

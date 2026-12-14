@@ -102,7 +102,7 @@ fn a_replace_creates_first_moves_dependents_then_deletes_the_old_copy() {
             ("photos", Action::Replace { delete_first: false }, StepResult::Done),
             ("thumbs", Action::Update, StepResult::Done),
             ("logs", Action::Noop, StepResult::Done),
-            ("photos", Action::Cleanup { copies: 1 }, StepResult::Done),
+            ("photos", Action::Cleanup { delete: 1, forget: 0 }, StepResult::Done),
         ]
     );
     let after = world.row("photos");
@@ -536,7 +536,7 @@ fn an_update_that_turns_out_to_be_a_replace_is_refused_until_planned() {
                 Action::Update,
                 StepResult::ExceedsPlan { needs: Action::Replace { delete_first: false } }
             ),
-            ("photos", Action::Cleanup { copies: 1 }, StepResult::Deferred),
+            ("photos", Action::Cleanup { delete: 1, forget: 0 }, StepResult::Deferred),
         ]
     );
     // The trigger was not touched, and the old bucket it still uses is kept.
@@ -554,7 +554,7 @@ fn an_update_that_turns_out_to_be_a_replace_is_refused_until_planned() {
         [
             ("photos", Action::Noop),
             ("on_upload", Action::Replace { delete_first: false }),
-            ("photos", Action::Cleanup { copies: 1 }),
+            ("photos", Action::Cleanup { delete: 1, forget: 0 }),
         ]
     );
     assert!(plan.steps()[1].unknown.is_empty());

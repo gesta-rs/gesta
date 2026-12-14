@@ -57,19 +57,50 @@ The `.d1`, `.queue` and `.r2` builders accept the model's typed constants (`Bind
 | attribute | type | stable | value |
 |---|---|---|---|
 | `name` | `String` | yes | the script's name |
-| `etag` | `Option<String>` | no | the upload's etag |
-| `durable_object_classes` | `Vec<String>` | no | the classes uploaded, sorted |
-| `secrets` | `Vec<String>` | no | the names of the secrets uploaded |
+| `etag` | `Option<String>` | no | changes with every upload of its code, crucible's or anyone's |
+| `durable_object_classes` | `Vec<String>` | no | the classes uploaded, sorted; not observed |
+| `secrets` | `Vec<String>` | no | the names of its secret bindings, sorted |
 | `url` | `Option<String>` | no | the workers.dev URL, when `workers_dev` is on |
+| `compatibility_date` | `String` | no | as the script reports it |
+| `compatibility_flags` | `Vec<String>` | no | sorted |
+| `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class, database id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
+| `tags` | `Vec<String>` | no | sorted: crucible's markers and any others |
+| `observability` | `bool` | no | whether Workers Logs is on |
+| `workers_dev` | `bool` | no | whether the workers.dev route is on |
 
 Other resources reference the script by `output("name")`. A
 [`QueueConsumer`](/reference/providers/queue-consumer/) does.
 
+## Read and ownership
+
+The provider reads the script under its recorded name, else its fixed name, else its derived
+name. A derived name for a new instance id is not looked up. The script's settings give its
+bindings, compatibility settings, tags and observability; a `404` or code 10007 means `Gone`. Its
+subdomain route says whether workers.dev is on, and the account's script list gives its `etag`.
+Secrets are compared by name: Cloudflare never returns a value.
+
+Cloudflare does not report a script's Durable Object classes, so a read keeps the recorded ones
+(`UNOBSERVED`). [`drift`](/infrastructure/drift/) lists them as unchecked.
+
+Every upload tags the script with five markers: `crucible`, `crucible:stack:{stack}`,
+`crucible:stage:{stage}`, `crucible:fqn:{id}` and `crucible:instance:{instance}`. The tags decide
+whose it is:
+
+| tags | owner |
+|---|---|
+| stack and stage name this stage, and the fqn tag names this resource or is absent | `Ours` |
+| any crucible tag names something else | `Other`, such as `web/prod api` |
+| no crucible tags | `Unmarked` |
+
+A script made before the fqn tag existed has only the stack and stage tags, and still counts as
+the stage's.
+
 ## Reconcile
 
-Each apply uploads the whole script with one multipart `PUT`. The metadata part carries the main
-module, compatibility date and flags, bindings, observability and three tags: `crucible`,
-`crucible:stack:{stack}` and `crucible:stage:{stage}`. When the script defines Durable Object
+Each apply first reads the script under its name and claims it: a script that is not the stage's
+is never uploaded over, unless the deploy [adopts](/infrastructure/adopting/) it. It then uploads
+the whole script with one multipart `PUT`. The metadata part carries the main module,
+compatibility date and flags, bindings, observability and the five tags. When the script defines Durable Object
 classes, it also carries an `exports` map that declares each one with
 `{"type": "durable-object", "storage": "sqlite"}`. Each module is one more part.
 
@@ -81,7 +112,8 @@ If the file was rebuilt after the plan, the apply refuses it:
 `module {path} changed since it was planned (was it rebuilt?); plan again`.
 
 Cloudflare keeps a secret that an upload leaves out. After the upload, the provider deletes each
-secret recorded in the last apply that is no longer declared.
+secret the script's settings reported before the upload that is no longer declared. A script taken
+over loses the secrets the program does not declare.
 
 Then it sets the workers.dev route on or off, and with it on, reads the account's workers.dev
 subdomain to build the `url`. An account without a workers.dev subdomain fails here; choose one in
@@ -103,6 +135,13 @@ declared, or destroy the script. To keep a script's objects through any change, 
 [`Stack::protect`](/api/crucible_iac/struct.Stack.html#method.protect); see
 [Protecting resources](/infrastructure/protecting-resources/).
 
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) lists the account's scripts and finds the stage's by their
+`crucible:stack:` and `crucible:stage:` tags. Scripts rank 1: after their queue consumers, before
+what they bind. Each line notes the Durable Object namespaces the delete takes with it, such as
+`with Durable Object namespace BankDomain (its data)`.
+
 ## Eventual consistency
 
 - A database, queue or bucket created moments before may not be visible to the upload yet. When
@@ -119,11 +158,15 @@ All paths are under `/accounts/{account_id}`.
 
 | call | when |
 |---|---|
+| `GET /workers/scripts/{name}/settings` | read, and before every upload |
+| `GET /workers/scripts/{name}/subdomain` | read |
+| `GET /workers/scripts` | read (the etag); nuke |
 | `PUT /workers/scripts/{name}` (multipart) | every apply |
 | `DELETE /workers/scripts/{name}/secrets/{secret}` | a secret was dropped |
 | `POST /workers/scripts/{name}/subdomain` | every apply |
 | `GET /workers/subdomain` | `workers_dev` is on; cached after the first call |
 | `DELETE /workers/scripts/{name}?force=true` | delete |
+| `GET /workers/durable_objects/namespaces` | nuke: the namespaces a delete takes with it |
 
 Rustdoc: [`WorkerScript`](/api/crucible_iac_cloudflare/struct.WorkerScript.html),
 [`WorkerScripts`](/api/crucible_iac_cloudflare/struct.WorkerScripts.html),

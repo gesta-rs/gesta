@@ -47,12 +47,14 @@
 
 mod apply;
 mod cli;
+mod drift;
 mod engine;
 mod generated;
 mod history;
 mod input;
 mod migrate;
 mod names;
+mod nuke;
 mod outputs;
 mod plan;
 mod resource;
@@ -66,7 +68,8 @@ pub mod style;
 
 pub use apply::{Report, StepReport, StepResult};
 pub use cli::{Cli, PromptFn, Runner, STATE_DIR, run};
-pub use engine::{DEFAULT_CONCURRENCY, Engine, Error, Session};
+pub use drift::{Difference, Drift, RowDrift, Verdict};
+pub use engine::{DEFAULT_CONCURRENCY, Engine, Error, Forgot, PlanOptions, Session};
 pub use generated::{
     GeneratedSecret, GeneratedSecretAttrs, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES,
 };
@@ -74,16 +77,20 @@ pub use history::{Change, OutputsChange, Restore, RowAt};
 pub use input::{Input, REF_KEY, Reference, Unresolved};
 pub use migrate::{Migrated, migrate};
 pub use names::{InvalidName, MAX_NAME_LEN, StageId};
+pub use nuke::{Entry as NukeEntry, Nuke, NukeOptions, NukeReport};
 pub use outputs::{Read, StackRef};
-pub use plan::{Action, Plan, Step, Summary};
-pub use resource::{Cx, Diff, Prior, Provider, ProviderError, Providers, Resource};
+pub use plan::{Action, Finding, Plan, Step, Summary};
+pub use resource::{
+    Cx, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError, Providers,
+    Resource, Scope,
+};
 pub use seal::Sealing;
 pub use secret::{SECRET_KEY, Secret, SecretError};
 pub use select::{BoxFuture, DynStore, STATE_CHOICE, SelectedStore, StoreChoice, StoreOpener};
 pub use stack::{Declared, Handle, Stack};
 pub use state::{
     Applied, Close, Entry, Generation, History, KEYRING_NAME, KeyringSummary, LocalFileStore, Lock,
-    MOVED_NAME, MemoryStore, OUTPUTS_NAME, Op, ResourceState, STATE_FORMAT, StateStore, Status,
-    StoreError,
+    MOVED_NAME, MemoryStore, OUTPUTS_NAME, Op, Removal, ResourceState, STATE_FORMAT, StateStore,
+    Status, StoreError,
 };
 pub use style::{ColorChoice, Role, Styles};

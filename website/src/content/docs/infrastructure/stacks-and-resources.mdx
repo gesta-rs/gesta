@@ -102,10 +102,18 @@ cloud reports once it exists:
 ```
 
 `diff` compares the declared props with the last deployed ones and answers `Noop`, `Update` or
-`Replace { delete_first }`. `reconcile` handles create, update and resume in one flow: observe what
-exists, ensure it exists, then bring it in line with the props. `delete` treats a resource that is
-already gone as success. `STABLE_ATTRS` lists the attrs an update never changes, so a plan can
-resolve references to them early.
+`Replace { delete_first }`. `read` finds the resource without changing anything: its attrs as the
+cloud reports them, or `Gone`, and whose it is (`Ours`, `Unmarked`, or `Other` when its markers
+name someone else). `reconcile` handles create, update and resume in one flow: observe what exists
+with `read`, claim it, ensure it exists, then bring it in line with the props. The claim refuses a
+resource that is not the stage's unless the deploy [adopts](/infrastructure/adopting/) it.
+`delete` treats a resource that is already gone as success. `STABLE_ATTRS` lists the attrs an
+update never changes, so a plan can resolve references to them early.
+
+A read right after a deploy must equal the attrs `reconcile` returned: that is what lets
+[drift](/infrastructure/drift/) compare them. Two more methods serve [nuke](/infrastructure/nuke/)
+and have defaults: `list` finds a stage's resources without state (none by default), and `nuking`
+decides what a delete takes with it.
 
 A program registers its providers, one per type:
 

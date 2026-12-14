@@ -1,0 +1,132 @@
+---
+title: Nuke
+description: nuke finds everything one stage made, by its markers, its name shapes and its state, and deletes it without the program; a dry run unless --yes.
+sidebar:
+  order: 12
+---
+
+`destroy` deletes what a stage's state records, through the program's stack. `nuke` deletes what a
+stage made even when that is not enough: the program is gone, state was lost, or a resource was
+left behind. It does not run the program, and it touches only the one stage.
+
+The examples use the small storage provider from
+[Plan and apply](/infrastructure/plan-and-apply/). The Cloudflare listings are described below.
+
+## A dry run
+
+The stage was deployed with a protected bucket and a retained one:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#nuke-program"
+```
+
+`nuke` lists what it found and stops:
+
+```bash
+cargo run -p bank-infra -- nuke --stage alice
+```
+
+```text
+Nuke for shop/dev (state: 4 rows):
+  - delete  shop-dev-logs-i0004    Example.Bucket  state
+  - delete  site                   Example.Site    state
+    keep    shop-archive           Example.Bucket  state: retained
+    keep    shop-dev-photos-i0001  Example.Bucket  state: protected
+Dry run: nothing was deleted. Run again with --yes to delete 2 resources.
+```
+
+Each line names the resource, its type, and the evidence that it is the stage's:
+
+| evidence | found by |
+|---|---|
+| `tags` | its markers name the stage (a Worker's tags, a Secrets Store secret's comment) |
+| `name` | its name has the exact shape of a name derived for the stage |
+| `state` | a row in the stage's state records it |
+
+A resource found more than one way shows every way, such as `tags, state`. Nothing that does not
+match is printed, so the dry run never lists another stage's resources or the account's own.
+
+## Deleting
+
+```bash
+cargo run -p bank-infra -- nuke --yes --stage alice
+```
+
+```text
+Nuke for shop/dev (state: 4 rows):
+  - delete  shop-dev-logs-i0004    Example.Bucket  state
+  - delete  site                   Example.Site    state
+    keep    shop-archive           Example.Bucket  state: retained
+    keep    shop-dev-photos-i0001  Example.Bucket  state: protected
+Deleted 2 resources and removed 2 rows.
+```
+
+`--yes` lists, then deletes without asking. Each delete goes through the resource's provider, which
+treats a resource already gone as success. After the deletes, nuke removes each row whose resources
+are all gone. If anything is to be deleted, it removes the stage's outputs record first, so
+[stack references](/infrastructure/stack-references/) see the stage as empty.
+
+A failed delete is reported with the others, `Could not delete {name}: {error}`, and the command
+exits with 1. Its row is kept. A second run finds what is left and converges.
+
+## What it keeps
+
+| reason | when |
+|---|---|
+| `state: protected` | the row is [protected](/infrastructure/protecting-resources/) |
+| `state: retained` | the row is [retained](/infrastructure/protecting-resources/#retain), or the resource is a retained resource's old copy |
+| `not this stage's: …` | state recorded it, but its markers now name someone else |
+| `not empty; --empty-buckets deletes its objects` | an R2 bucket that holds objects |
+| `nuke never deletes a Cloudflare.SecretsStore` | the account's one Secrets Store, which every stage shares |
+
+A kept resource keeps its row, and a rerun keeps it again. The one exception is a type nuke never
+deletes: its row is forgotten, and the resource stays in the account.
+
+`--empty-buckets` deletes a non-empty bucket's objects, then the bucket. A bucket whose last deploy
+set `force_destroy` is emptied without it.
+
+## Order
+
+Deletes run one at a time, by rank, then by name, so what uses a resource goes before it:
+
+| rank | Cloudflare resources |
+|---|---|
+| 0 | `QueueConsumer` |
+| 1 | `WorkerScript` |
+| 2 | `StoreSecret` |
+| 3 | `D1Database`, `Queue`, `R2Bucket` |
+
+A Worker's line notes the Durable Object namespaces deleted with it, such as
+`with Durable Object namespace BankDomain (its data)`.
+
+:::caution
+Deleting a Worker deletes every Durable Object its classes host, with their data. A protected or
+retained Worker is kept, but only state says so. Without state, nuke deletes every Worker whose
+tags name the stage.
+:::
+
+## How Cloudflare resources are found
+
+| resource | found by |
+|---|---|
+| `WorkerScript` | its `crucible:stack:` and `crucible:stage:` tags name the stage |
+| `StoreSecret` | its comment starts with `crucible {stack}/{stage} `, in every store |
+| `D1Database`, `Queue`, `R2Bucket` | a name of the derived shape: the stage's prefix, a readable part, `-` and an 8-character suffix, at most 63 characters |
+| `QueueConsumer` | on a listed queue: its script is tagged for the stage, or its queue has a derived name |
+| `SecretsStore` | never |
+
+The stage's prefix is `{stack}-{stage}-`, cleaned as [physical names](/infrastructure/stacks-and-resources/#physical-names)
+are. R2 buckets are listed in the default jurisdiction, the only one crucible creates them in.
+
+## Without state
+
+When the stage has no rows, the header says `(no state)`, and only markers and name shapes find
+resources. Two things follow:
+
+- Fixed names cannot be found. A `D1Database::named`, `Queue::named` or `R2Bucket::named` resource
+  has no marker, so it is left. A fixed-name Worker or store secret is still found by its markers.
+- Names can collide. Stack `a-b`, stage `c` and stack `a`, stage `b-c` share the prefix `a-b-c-`,
+  so one's nuke lists the other's databases, queues and buckets. The `name` evidence on each line
+  says so; read the dry run before `--yes`. Workers are matched by tags and are never confused.
+
+When the stage has rows, nuke opens them under the stage's lock. A sealed stage needs its key:
+without it, nuke cannot tell what is protected, so it refuses to run.

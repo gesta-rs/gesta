@@ -15,8 +15,9 @@ use std::task::{Context, Poll};
 
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::{
-    Cx, Diff, Engine, Error, Input, Lock, MemoryStore, Plan, Prior, Provider, ProviderError,
-    Providers, Report, Resource, ResourceState, Stack, StageId, StateStore, Status, StoreError,
+    Cx, Diff, Engine, Error, Evidence, Input, Listed, Lock, MemoryStore, Nuking, Observed, Owner,
+    Plan, Prior, Provider, ProviderError, Providers, Report, Resource, ResourceState, Scope, Stack,
+    StageId, StateStore, Status, StoreError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,11 @@ pub struct BucketAttrs {
     pub id: String,
     pub name: String,
     pub url: String,
+    // Added after `id`, `name` and `url`, so they decode when an older row lacks them.
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl Resource for Bucket {
@@ -62,6 +68,8 @@ pub struct FunctionAttrs {
     pub id: String,
     pub name: String,
     pub bucket: String,
+    #[serde(default)]
+    pub memory: u32,
 }
 
 impl Resource for Function {
@@ -81,6 +89,8 @@ pub struct Trigger {
 pub struct TriggerAttrs {
     pub id: String,
     pub bucket: String,
+    #[serde(default)]
+    pub event: String,
 }
 
 impl Resource for Trigger {
@@ -95,6 +105,8 @@ pub struct CloudBucket {
     pub name: String,
     pub region: String,
     pub tags: Vec<String>,
+    /// Who made it, as `{stack}/{stage} {fqn}`; `None` for a bucket made outside crucible.
+    pub owner: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,6 +125,7 @@ pub struct CloudTrigger {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
+    Read,
     Reconcile,
     Delete,
 }
@@ -212,10 +225,102 @@ impl Future for YieldNow {
 
 const MAX_NAME: usize = 40;
 
+/// The marker a resource made by `cx`'s stage and resource carries.
+pub fn marker(cx: &Cx) -> String {
+    format!("{}/{} {}", cx.stack(), cx.stage(), cx.fqn())
+}
+
+/// Whose a found resource is: by its marker, else ours when found by its recorded id or by a
+/// name derived from its instance id.
+fn owner(cx: &Cx, marker: Option<&String>, by_record: bool) -> Owner {
+    match marker {
+        Some(m) if *m == self::marker(cx) => Owner::Ours,
+        Some(m) => Owner::Other(m.clone()),
+        None if by_record => Owner::Ours,
+        None => Owner::Unmarked,
+    }
+}
+
 pub struct Buckets(pub Rc<Cloud>);
+
+impl Buckets {
+    /// Find the bucket by its recorded id, else by name. Makes no call of its own.
+    fn observe(
+        &self,
+        cx: &Cx,
+        props: &Bucket,
+        attrs: Option<&BucketAttrs>,
+    ) -> Observed<BucketAttrs> {
+        if cx.fresh() && props.name.is_none() {
+            return Observed::Gone;
+        }
+        let name = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_NAME));
+        let buckets = self.0.buckets.borrow();
+        let by_id = attrs.and_then(|a| buckets.get_key_value(&a.id));
+        let found = by_id.or_else(|| buckets.iter().find(|(_, b)| b.name == name));
+        match found {
+            None => Observed::Gone,
+            Some((id, bucket)) => Observed::Found {
+                attrs: bucket_attrs(id, bucket),
+                owner: owner(cx, bucket.owner.as_ref(), by_id.is_some() || props.name.is_none()),
+            },
+        }
+    }
+}
+
+fn bucket_attrs(id: &str, bucket: &CloudBucket) -> BucketAttrs {
+    BucketAttrs {
+        id: id.to_owned(),
+        name: bucket.name.clone(),
+        url: format!("https://{}.example", bucket.name),
+        region: bucket.region.clone(),
+        tags: bucket.tags.clone(),
+    }
+}
 
 impl Provider<Bucket> for Buckets {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name", "url"];
+
+    /// Buckets whose marker names the stage, and unmarked ones under a name of its shape. A
+    /// marker naming another stage wins over the name.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Bucket>>, ProviderError> {
+        let ours = format!("{}/{} ", scope.stack, scope.stage);
+        let buckets = self.0.buckets.borrow();
+        Ok(buckets
+            .iter()
+            .filter_map(|(id, b)| {
+                let evidence = match &b.owner {
+                    Some(marker) if marker.starts_with(&ours) => Evidence::Tags,
+                    Some(_) => return None,
+                    None if scope.derived(&b.name) => Evidence::Name,
+                    None => return None,
+                };
+                let props = Bucket {
+                    region: b.region.clone(),
+                    name: Some(b.name.clone()),
+                    tags: b.tags.clone(),
+                };
+                Some(Listed::new(props, bucket_attrs(id, b), evidence))
+            })
+            .collect())
+    }
+
+    /// A bucket tagged `full` stands for one that holds objects: kept unless `empty_buckets`.
+    async fn nuking(
+        &self,
+        scope: &Scope<'_>,
+        props: Bucket,
+        attrs: &BucketAttrs,
+    ) -> Result<Nuking<Bucket>, ProviderError> {
+        let full = self.0.buckets.borrow().get(&attrs.id).is_some_and(|b| b.tags == ["full"]);
+        Ok(match (full, scope.empty_buckets) {
+            (false, _) => Nuking::delete(props),
+            (true, true) => Nuking::delete(props).note("with its objects"),
+            (true, false) => {
+                Nuking::delete(props).keep("not empty; empty_buckets deletes its objects")
+            }
+        })
+    }
 
     fn diff(&self, news: &Bucket, olds: &Bucket, _attrs: Option<&BucketAttrs>) -> Diff {
         if news.name != olds.name {
@@ -225,6 +330,23 @@ impl Provider<Bucket> for Buckets {
         } else {
             Diff::of(news, olds)
         }
+    }
+
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &Bucket,
+        attrs: Option<&BucketAttrs>,
+    ) -> Result<Observed<BucketAttrs>, ProviderError> {
+        if cx.fresh() && props.name.is_none() {
+            return Ok(Observed::Gone);
+        }
+        let cloud = &self.0;
+        cloud.call(Op::Read, cx.fqn()).await;
+        cloud.fault(Op::Read, cx.fqn(), When::Before)?;
+        let seen = self.observe(cx, props, attrs);
+        cloud.fault(Op::Read, cx.fqn(), When::After)?;
+        Ok(seen)
     }
 
     async fn reconcile(
@@ -237,41 +359,42 @@ impl Provider<Bucket> for Buckets {
         cloud.call(Op::Reconcile, cx.fqn()).await;
         cloud.fault(Op::Reconcile, cx.fqn(), When::Before)?;
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_NAME));
-        let id = {
-            let mut buckets = cloud.buckets.borrow_mut();
-            let found = prior
-                .map(|p| p.attrs.id.clone())
-                .filter(|id| buckets.contains_key(id))
-                .or_else(|| buckets.iter().find(|(_, b)| b.name == name).map(|(id, _)| id.clone()));
-            match found.and_then(|id| buckets.get_mut(&id).map(|b| (id, b))) {
-                Some((id, bucket)) => {
-                    if bucket.region != news.region {
-                        return Err(ProviderError::new(format!(
-                            "bucket {name} is in {}, and buckets cannot move",
-                            bucket.region
-                        )));
-                    }
-                    bucket.tags = news.tags.clone();
-                    cloud.record(format!("update bucket {}", cx.fqn()));
-                    id
+        let id = match self.observe(cx, news, prior.map(|p| p.attrs)) {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&format!("bucket {name}"), &owner)?;
+                let mut buckets = cloud.buckets.borrow_mut();
+                let Some(bucket) = buckets.get_mut(&attrs.id) else {
+                    return Err(ProviderError::new(format!("bucket {name} vanished")));
+                };
+                if bucket.region != news.region {
+                    return Err(ProviderError::new(format!(
+                        "bucket {name} is in {}, and buckets cannot move",
+                        bucket.region
+                    )));
                 }
-                None => {
-                    let id = cloud.id("b");
-                    buckets.insert(
-                        id.clone(),
-                        CloudBucket {
-                            name: name.clone(),
-                            region: news.region.clone(),
-                            tags: news.tags.clone(),
-                        },
-                    );
-                    cloud.record(format!("create bucket {}", cx.fqn()));
-                    id
-                }
+                bucket.tags = news.tags.clone();
+                bucket.owner = Some(marker(cx));
+                cloud.record(format!("update bucket {}", cx.fqn()));
+                attrs.id
+            }
+            Observed::Gone => {
+                let id = cloud.id("b");
+                cloud.buckets.borrow_mut().insert(
+                    id.clone(),
+                    CloudBucket {
+                        name: name.clone(),
+                        region: news.region.clone(),
+                        tags: news.tags.clone(),
+                        owner: Some(marker(cx)),
+                    },
+                );
+                cloud.record(format!("create bucket {}", cx.fqn()));
+                id
             }
         };
         cloud.fault(Op::Reconcile, cx.fqn(), When::After)?;
-        Ok(BucketAttrs { id, url: format!("https://{name}.example"), name })
+        let buckets = cloud.buckets.borrow();
+        Ok(bucket_attrs(&id, &buckets[&id]))
     }
 
     async fn delete(
@@ -313,8 +436,66 @@ impl Provider<Bucket> for Buckets {
 
 pub struct Functions(pub Rc<Cloud>);
 
+impl Functions {
+    /// Find the function by its recorded id, else by its derived name. Makes no call of its own.
+    fn observe(&self, cx: &Cx, attrs: Option<&FunctionAttrs>) -> Observed<FunctionAttrs> {
+        if cx.fresh() {
+            return Observed::Gone;
+        }
+        let name = cx.physical_name(MAX_NAME);
+        let functions = self.0.functions.borrow();
+        let found = attrs
+            .and_then(|a| functions.get_key_value(&a.id))
+            .or_else(|| functions.iter().find(|(_, f)| f.name == name));
+        match found {
+            None => Observed::Gone,
+            Some((id, f)) => Observed::Found { attrs: function_attrs(id, f), owner: Owner::Ours },
+        }
+    }
+}
+
+fn function_attrs(id: &str, function: &CloudFunction) -> FunctionAttrs {
+    FunctionAttrs {
+        id: id.to_owned(),
+        name: function.name.clone(),
+        bucket: function.bucket.clone(),
+        memory: function.memory,
+    }
+}
+
 impl Provider<Function> for Functions {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
+    const NUKE_RANK: Option<u8> = Some(1);
+
+    /// Functions under a name of the stage's shape: they carry no marker.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Function>>, ProviderError> {
+        let functions = self.0.functions.borrow();
+        Ok(functions
+            .iter()
+            .filter(|(_, f)| scope.derived(&f.name))
+            .map(|(id, f)| {
+                let props = Function { bucket: Input::Value(f.bucket.clone()), memory: f.memory };
+                Listed::new(props, function_attrs(id, f), Evidence::Name)
+            })
+            .collect())
+    }
+
+    async fn read(
+        &self,
+        cx: &Cx,
+        _props: &Function,
+        attrs: Option<&FunctionAttrs>,
+    ) -> Result<Observed<FunctionAttrs>, ProviderError> {
+        if cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        let cloud = &self.0;
+        cloud.call(Op::Read, cx.fqn()).await;
+        cloud.fault(Op::Read, cx.fqn(), When::Before)?;
+        let seen = self.observe(cx, attrs);
+        cloud.fault(Op::Read, cx.fqn(), When::After)?;
+        Ok(seen)
+    }
 
     async fn reconcile(
         &self,
@@ -330,36 +511,35 @@ impl Provider<Function> for Functions {
             return Err(ProviderError::new(format!("no such bucket {bucket}")));
         }
         let name = cx.physical_name(MAX_NAME);
-        let id = {
-            let mut functions = cloud.functions.borrow_mut();
-            let found =
-                prior.map(|p| p.attrs.id.clone()).filter(|id| functions.contains_key(id)).or_else(
-                    || functions.iter().find(|(_, f)| f.name == name).map(|(id, _)| id.clone()),
+        let id = match self.observe(cx, prior.map(|p| p.attrs)) {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&format!("function {name}"), &owner)?;
+                let mut functions = cloud.functions.borrow_mut();
+                let Some(function) = functions.get_mut(&attrs.id) else {
+                    return Err(ProviderError::new(format!("function {name} vanished")));
+                };
+                function.bucket = bucket.clone();
+                function.memory = news.memory;
+                cloud.record(format!("update function {}", cx.fqn()));
+                attrs.id
+            }
+            Observed::Gone => {
+                let id = cloud.id("f");
+                cloud.functions.borrow_mut().insert(
+                    id.clone(),
+                    CloudFunction {
+                        name: name.clone(),
+                        bucket: bucket.clone(),
+                        memory: news.memory,
+                    },
                 );
-            match found.and_then(|id| functions.get_mut(&id).map(|f| (id, f))) {
-                Some((id, function)) => {
-                    function.bucket = bucket.clone();
-                    function.memory = news.memory;
-                    cloud.record(format!("update function {}", cx.fqn()));
-                    id
-                }
-                None => {
-                    let id = cloud.id("f");
-                    functions.insert(
-                        id.clone(),
-                        CloudFunction {
-                            name: name.clone(),
-                            bucket: bucket.clone(),
-                            memory: news.memory,
-                        },
-                    );
-                    cloud.record(format!("create function {}", cx.fqn()));
-                    id
-                }
+                cloud.record(format!("create function {}", cx.fqn()));
+                id
             }
         };
         cloud.fault(Op::Reconcile, cx.fqn(), When::After)?;
-        Ok(FunctionAttrs { id, name, bucket })
+        let functions = cloud.functions.borrow();
+        Ok(function_attrs(&id, &functions[&id]))
     }
 
     async fn delete(
@@ -402,8 +582,53 @@ pub struct Triggers {
     pub unknowns: Unknowns,
 }
 
+impl Triggers {
+    /// Find the trigger by its recorded id, else by its derived name. Makes no call of its own.
+    fn observe(&self, cx: &Cx, attrs: Option<&TriggerAttrs>) -> Observed<TriggerAttrs> {
+        if cx.fresh() {
+            return Observed::Gone;
+        }
+        let name = cx.physical_name(MAX_NAME);
+        let triggers = self.cloud.triggers.borrow();
+        let found = attrs
+            .and_then(|a| triggers.get_key_value(&a.id))
+            .or_else(|| triggers.iter().find(|(_, t)| t.name == name));
+        match found {
+            None => Observed::Gone,
+            Some((id, t)) => Observed::Found {
+                attrs: TriggerAttrs {
+                    id: id.clone(),
+                    bucket: t.bucket.clone(),
+                    event: t.event.clone(),
+                },
+                owner: Owner::Ours,
+            },
+        }
+    }
+}
+
 impl Provider<Trigger> for Triggers {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "bucket"];
+    const NUKE_RANK: Option<u8> = Some(0);
+
+    /// Triggers under a name of the stage's shape: they carry no marker.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Trigger>>, ProviderError> {
+        let triggers = self.cloud.triggers.borrow();
+        Ok(triggers
+            .iter()
+            .filter(|(_, t)| scope.derived(&t.name))
+            .map(|(id, t)| {
+                let props =
+                    Trigger { bucket: Input::Value(t.bucket.clone()), event: t.event.clone() };
+                let attrs = TriggerAttrs {
+                    id: id.clone(),
+                    bucket: t.bucket.clone(),
+                    event: t.event.clone(),
+                };
+                Listed::new(props, attrs, Evidence::Name)
+            })
+            .collect())
+    }
 
     fn diff(&self, news: &Trigger, olds: &Trigger, _attrs: Option<&TriggerAttrs>) -> Diff {
         match (&news.bucket, self.unknowns) {
@@ -412,6 +637,23 @@ impl Provider<Trigger> for Triggers {
             (bucket, _) if *bucket != olds.bucket => Diff::Replace { delete_first: false },
             _ => Diff::of(news, olds),
         }
+    }
+
+    async fn read(
+        &self,
+        cx: &Cx,
+        _props: &Trigger,
+        attrs: Option<&TriggerAttrs>,
+    ) -> Result<Observed<TriggerAttrs>, ProviderError> {
+        if cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        let cloud = &self.cloud;
+        cloud.call(Op::Read, cx.fqn()).await;
+        cloud.fault(Op::Read, cx.fqn(), When::Before)?;
+        let seen = self.observe(cx, attrs);
+        cloud.fault(Op::Read, cx.fqn(), When::After)?;
+        Ok(seen)
     }
 
     async fn reconcile(
@@ -428,41 +670,39 @@ impl Provider<Trigger> for Triggers {
             return Err(ProviderError::new(format!("no such bucket {bucket}")));
         }
         let name = cx.physical_name(MAX_NAME);
-        let id = {
-            let mut triggers = cloud.triggers.borrow_mut();
-            let found =
-                prior.map(|p| p.attrs.id.clone()).filter(|id| triggers.contains_key(id)).or_else(
-                    || triggers.iter().find(|(_, t)| t.name == name).map(|(id, _)| id.clone()),
+        let id = match self.observe(cx, prior.map(|p| p.attrs)) {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&format!("trigger {name}"), &owner)?;
+                let mut triggers = cloud.triggers.borrow_mut();
+                let Some(trigger) = triggers.get_mut(&attrs.id) else {
+                    return Err(ProviderError::new(format!("trigger {name} vanished")));
+                };
+                if trigger.bucket != bucket {
+                    return Err(ProviderError::new(format!(
+                        "trigger {name} is on bucket {}, and triggers cannot move",
+                        trigger.bucket
+                    )));
+                }
+                trigger.event = news.event.clone();
+                cloud.record(format!("update trigger {}", cx.fqn()));
+                attrs.id
+            }
+            Observed::Gone => {
+                let id = cloud.id("t");
+                cloud.triggers.borrow_mut().insert(
+                    id.clone(),
+                    CloudTrigger {
+                        name: name.clone(),
+                        bucket: bucket.clone(),
+                        event: news.event.clone(),
+                    },
                 );
-            match found.and_then(|id| triggers.get_mut(&id).map(|t| (id, t))) {
-                Some((id, trigger)) => {
-                    if trigger.bucket != bucket {
-                        return Err(ProviderError::new(format!(
-                            "trigger {name} is on bucket {}, and triggers cannot move",
-                            trigger.bucket
-                        )));
-                    }
-                    trigger.event = news.event.clone();
-                    cloud.record(format!("update trigger {}", cx.fqn()));
-                    id
-                }
-                None => {
-                    let id = cloud.id("t");
-                    triggers.insert(
-                        id.clone(),
-                        CloudTrigger {
-                            name: name.clone(),
-                            bucket: bucket.clone(),
-                            event: news.event.clone(),
-                        },
-                    );
-                    cloud.record(format!("create trigger {}", cx.fqn()));
-                    id
-                }
+                cloud.record(format!("create trigger {}", cx.fqn()));
+                id
             }
         };
         cloud.fault(Op::Reconcile, cx.fqn(), When::After)?;
-        Ok(TriggerAttrs { id, bucket })
+        Ok(TriggerAttrs { id, bucket, event: news.event.clone() })
     }
 
     async fn delete(
@@ -678,7 +918,7 @@ impl<S> World<S> {
         let ids = self.ids.clone();
         let engine = Engine::new(store, self.providers()).with_instance_ids(move |_| {
             ids.set(ids.get() + 1);
-            format!("i{:04}", ids.get())
+            format!("i{:07}", ids.get())
         });
         match &self.key {
             Some(key) => engine.with_state_key(StateKey::new(key.clone())),

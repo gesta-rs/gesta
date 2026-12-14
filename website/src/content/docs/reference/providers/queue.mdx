@@ -42,17 +42,29 @@ A replaced queue is a new, empty queue. Messages still waiting in the old one ar
 |---|---|---|---|
 | `id` | `String` | yes | the queue's id, which a `QueueConsumer` names |
 | `name` | `String` | yes | the queue's name, which Worker bindings and dead-letter queues name |
+| `settings` | `QueueSettings` | no | `delivery_delay` and `message_retention_period` as the queue reports them, the ones the props leave `None` included |
+
+## Read and ownership
+
+The provider reads the queue by the id recorded in state, then by name, reading every page of the
+account's queues. A derived name for a new instance id is not looked up.
+
+A queue carries no marker. It is the stage's (`Ours`) when found by its recorded id or under a
+derived name. Found under a fixed name with no row, it is `Unmarked`, so taking it over needs
+[`--adopt`](/infrastructure/adopting/).
 
 ## Reconcile
 
-The provider looks for the queue by the id recorded in state, then by name, reading every page of
-the account's queues. It creates the queue only when neither finds one. If the create fails, it
-looks by name again: an earlier attempt whose answer was lost may have created it.
+The provider reads the queue first and claims what it finds. It creates the queue only when the
+read finds none. If the create fails, it looks by name again: an earlier attempt whose answer was
+lost may have created it.
 
 Every answer that finds or creates the queue reports its settings. The provider compares the
 settings the props set with the ones the queue reports, and sends any that differ in one `PATCH`.
 It does this however the queue was found, so a run that stopped between the create and the
-`PATCH` sends the settings when it resumes. Settings left `None` are neither compared nor sent.
+`PATCH` sends the settings when it resumes. A setting the props leave `None` is put back to the
+value recorded at the last deploy, so `deploy --refresh` repairs it too. With nothing recorded, it
+is neither compared nor sent.
 
 ## Delete
 
@@ -61,6 +73,12 @@ The queue is deleted by the id recorded in state, or found by name. A queue that
 
 A delete runs after the deletes of everything that referenced the queue: its consumer and the
 Workers bound to it go first.
+
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) finds the stage's queues by name: the stage's prefix, a readable
+part, `-` and an 8-character suffix. Their consumers go first (rank 0). They rank 3, deleted after the Workers that bind them.
+Without state, a `Queue::named` queue is not found.
 
 ## Eventual consistency
 
@@ -76,8 +94,8 @@ All paths are under `/accounts/{account_id}`.
 
 | call | when |
 |---|---|
-| `GET /queues/{id}` | find by recorded id |
-| `GET /queues` (every page) | find by name |
+| `GET /queues/{id}` | read by recorded id |
+| `GET /queues` (every page) | read by name; nuke |
 | `POST /queues` | create |
 | `PATCH /queues/{id}` | settings, when the queue reports others |
 | `DELETE /queues/{id}` | delete |

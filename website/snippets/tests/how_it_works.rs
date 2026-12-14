@@ -11,7 +11,8 @@ use crucible_host::{
     CommandRequest, CommandResponse, HostError, MAX_TOKEN_LEN, Mark, Receipt, Token,
 };
 use crucible_iac::{
-    Cx, Engine, MemoryStore, Prior, Provider, ProviderError, Providers, Resource, StageId, Status,
+    Cx, Engine, MemoryStore, Observed, Owner, Prior, Provider, ProviderError, Providers, Resource,
+    StageId, Status,
 };
 use crucible_memory::{Crash, Faults, JournalEntry, Limits, Memory};
 use serde::{Deserialize, Serialize};
@@ -383,6 +384,19 @@ struct Notes {
 }
 
 impl Provider<Note> for Notes {
+    async fn read(
+        &self,
+        cx: &Cx,
+        _: &Note,
+        _: Option<&NoteAttrs>,
+    ) -> Result<Observed<NoteAttrs>, ProviderError> {
+        let name = cx.physical_name(63);
+        Ok(match self.cloud.borrow().contains_key(&name) {
+            true => Observed::Found { attrs: NoteAttrs { name }, owner: Owner::Ours },
+            false => Observed::Gone,
+        })
+    }
+
     async fn reconcile(
         &self,
         cx: &Cx,

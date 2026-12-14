@@ -17,11 +17,12 @@ use serde_json::Value as Json;
 
 use crate::input::{pick, resolve};
 use crate::names::StageId;
-use crate::plan::{Action, Decision, Plan, decide};
-use crate::resource::{Cx, Erased, Providers};
+use crate::plan::{Action, Decision, Finding, Plan, action_of, decide};
+use crate::resource::{Adopt, Cx, Erased, ProviderError, Providers};
 use crate::stack::Declared;
 use crate::state::{
-    Applied, Codec, Generation, ResourceState, STATE_FORMAT, StateStore, Status, StoreError,
+    Applied, Codec, Generation, Removal, ResourceState, STATE_FORMAT, StateStore, Status,
+    StoreError,
 };
 use crate::style::{Role, Styles};
 
@@ -198,18 +199,28 @@ struct Run<'a, S> {
     externals: &'a crate::outputs::Externals,
     /// What the plan said for each declared resource: the most the apply may do to it.
     planned: BTreeMap<&'a str, Action>,
+    /// What reading the cloud found, by declared resource.
+    findings: BTreeMap<&'a str, &'a Finding>,
+    /// Attributes `--refresh` read, by fqn.
+    observed: &'a BTreeMap<String, Json>,
+    /// The instance ids the plan minted for its creates.
+    minted: &'a BTreeMap<String, String>,
     rows: RefCell<BTreeMap<String, ResourceState>>,
     /// Attributes of resources phase 1 has finished with, for resolving references.
     attrs: RefCell<BTreeMap<String, Json>>,
 }
 
 impl<S: StateStore> Run<'_, S> {
-    fn cx(&self, fqn: &str, instance_id: &str) -> Cx {
+    /// The context of a call about `fqn`'s copy `instance_id`: whether the id is `fresh`, and
+    /// how far the call may take over what it finds under the resource's name.
+    fn cx(&self, fqn: &str, instance_id: &str, fresh: bool, adopt: Adopt) -> Cx {
         Cx {
             stack: self.stage.stack().to_owned(),
             stage: self.stage.stage().to_owned(),
             fqn: fqn.to_owned(),
             instance_id: instance_id.to_owned(),
+            fresh,
+            adopt,
         }
     }
 
@@ -225,23 +236,40 @@ impl<S: StateStore> Run<'_, S> {
         Ok(())
     }
 
+    /// What phase 2 does with `row`: delete or forget it if it is no longer declared, or clean
+    /// up its old copies.
+    fn phase_two(&self, row: &ResourceState) -> Action {
+        if self.declared.contains_key(row.fqn.as_str()) {
+            crate::plan::cleanup(row)
+        } else if row.removal == Removal::Retain {
+            Action::Forget
+        } else {
+            Action::Delete
+        }
+    }
+
     fn provider(&self, resource_type: &str) -> Result<&dyn Erased, String> {
         self.providers
             .get(resource_type)
             .ok_or_else(|| format!("no provider is registered for {resource_type}"))
     }
 
-    /// Delete `row`'s old copies, oldest first, recording each as it goes. Removing the last
-    /// copy of a `replaced` row settles it to `created` in the same write: two writes would leave
-    /// a window where a crash strands the row as `replaced` with nothing left to clean.
+    /// Delete `row`'s old copies, oldest first, recording each as it goes. A copy retained when
+    /// it was replaced, or every copy with `forget_all`, is forgotten: its record goes, and no
+    /// provider is called. Removing the last copy of a `replaced` row settles it to `created` in
+    /// the same write: two writes would leave a window where a crash strands the row as
+    /// `replaced` with nothing left to clean.
     async fn delete_old(
         &self,
         provider: &dyn Erased,
         row: &mut ResourceState,
+        forget_all: bool,
     ) -> Result<Result<(), String>, StoreError> {
         while let Some(old) = row.old.first().cloned() {
-            let cx = self.cx(&row.fqn, &old.instance_id);
-            if let Err(e) = provider.delete(&cx, &old.props, old.attrs.as_ref()).await {
+            let cx = self.cx(&row.fqn, &old.instance_id, false, Adopt::No);
+            if !(old.retained || forget_all)
+                && let Err(e) = provider.delete(&cx, &old.props, old.attrs.as_ref()).await
+            {
                 return Ok(Err(format!("deleting old copy {} failed: {e}", old.instance_id)));
             }
             row.old.remove(0);
@@ -284,17 +312,23 @@ impl<S: StateStore> Run<'_, S> {
             }
         };
         let row = self.rows.borrow().get(fqn).cloned();
-        let decision = match decide(provider, row.as_ref(), &news) {
+        let finding = self.findings.get(fqn).copied();
+        let decision = match decide(provider, row.as_ref(), &news, finding, self.observed.get(fqn))
+        {
             Ok(decision) => decision,
             Err(e) => return Ok(Finished::Failed(planned, e)),
         };
-        let action = decision.action();
+        let action = action_of(decision, finding);
+        // A planned adoption takes over whatever it finds; a resumed create may take over the
+        // unmarked resource the interrupted attempt may have made.
+        let adopting = if planned == Action::Adopt { Adopt::Any } else { Adopt::No };
         // The plan is a ceiling: with every value now known, doing less than planned is fine,
         // doing more is not. Refuse before writing anything.
         if action.severity() > planned.severity() {
             return Ok(Finished::Exceeded { planned, needs: action });
         }
         let failed = |e: String| Ok(Finished::Failed(action, e));
+        let refused = |e: ProviderError, fresh| Ok(Finished::Failed(action, failure(e, fresh)));
         let template = |status, instance_id: String, old| ResourceState {
             format: STATE_FORMAT,
             fqn: fqn.to_owned(),
@@ -307,29 +341,36 @@ impl<S: StateStore> Run<'_, S> {
             prior: None,
             old,
             delete_first: false,
-            protected: resource.protected,
+            removal: resource.removal,
         };
 
         let row = match (decision, row) {
             (Decision::Noop, Some(mut row)) => {
-                if row.protected != resource.protected {
-                    row.protected = resource.protected;
+                if row.removal != resource.removal {
+                    row.removal = resource.removal;
                     self.put(&row).await?;
                 }
                 row
             }
             (Decision::Create { reuse }, row) => {
-                let instance_id = match (&row, reuse) {
-                    (Some(row), true) => row.instance_id.clone(),
-                    _ => (self.new_id)(fqn),
+                let (instance_id, fresh, adopt) = match (&row, reuse) {
+                    (Some(row), true) => {
+                        let resuming = matches!(row.status, Status::Creating | Status::Deleting);
+                        let adopt = if resuming { Adopt::Unmarked } else { Adopt::No };
+                        (row.instance_id.clone(), false, adopt.max(adopting))
+                    }
+                    _ => {
+                        let minted = self.minted.get(fqn).cloned();
+                        (minted.unwrap_or_else(|| (self.new_id)(fqn)), true, adopting)
+                    }
                 };
                 let old = row.map(|r| r.old).unwrap_or_default();
                 let mut next = template(Status::Creating, instance_id, old);
                 self.put(&next).await?;
-                let cx = self.cx(fqn, &next.instance_id);
+                let cx = self.cx(fqn, &next.instance_id, fresh, adopt);
                 match provider.reconcile(&cx, &news, None).await {
                     Ok(attrs) => next.attrs = Some(attrs),
-                    Err(e) => return failed(e),
+                    Err(e) => return refused(e, cx.fresh()),
                 }
                 next.status = Status::Created;
                 self.put(&next).await?;
@@ -347,12 +388,12 @@ impl<S: StateStore> Run<'_, S> {
                 next.attrs = Some(prior.attrs.clone());
                 next.prior = Some(prior);
                 self.put(&next).await?;
-                let cx = self.cx(fqn, &next.instance_id);
+                let cx = self.cx(fqn, &next.instance_id, false, adopting);
                 let prior = next.prior.take();
                 let applied = prior.as_ref().map(|p| (&p.props, &p.attrs));
                 match provider.reconcile(&cx, &news, applied).await {
                     Ok(attrs) => next.attrs = Some(attrs),
-                    Err(e) => return failed(e),
+                    Err(e) => return refused(e, cx.fresh()),
                 }
                 next.status = Status::Updated;
                 self.put(&next).await?;
@@ -371,19 +412,24 @@ impl<S: StateStore> Run<'_, S> {
                             _ => row.attrs.clone(),
                         },
                         upstream: row.upstream.clone(),
+                        // Retained in state or as declared: the plan said it is forgotten.
+                        retained: row.removal == Removal::Retain
+                            || resource.removal == Removal::Retain,
                     });
                     ((self.new_id)(fqn), old)
                 };
                 let mut next = template(Status::Replacing, instance_id, old);
                 next.delete_first = delete_first;
                 self.put(&next).await?;
-                if delete_first && let Err(e) = self.delete_old(provider, &mut next).await? {
+                if delete_first && let Err(e) = self.delete_old(provider, &mut next, false).await? {
                     return failed(e);
                 }
-                let cx = self.cx(fqn, &next.instance_id);
+                // A resumed replace may already have made its new copy.
+                let adopt = if resume { Adopt::Unmarked } else { Adopt::No };
+                let cx = self.cx(fqn, &next.instance_id, !resume, adopt);
                 match provider.reconcile(&cx, &news, None).await {
                     Ok(attrs) => next.attrs = Some(attrs),
-                    Err(e) => return failed(e),
+                    Err(e) => return refused(e, cx.fresh()),
                 }
                 next.delete_first = false;
                 next.status = if next.old.is_empty() { Status::Created } else { Status::Replaced };
@@ -401,33 +447,52 @@ impl<S: StateStore> Run<'_, S> {
         }
     }
 
-    /// Phase 2: delete a row that is no longer declared, or its old copies.
+    /// Phase 2: delete (or forget) a row that is no longer declared, or its old copies.
     async fn collect(&self, fqn: &str) -> Result<Finished, StoreError> {
         let Some(mut row) = self.rows.borrow().get(fqn).cloned() else {
             return Ok(Finished::Done(Action::Delete));
         };
-        let orphan = !self.declared.contains_key(fqn);
-        let action =
-            if orphan { Action::Delete } else { Action::Cleanup { copies: row.old.len() } };
+        let action = self.phase_two(&row);
         let provider = match self.provider(&row.resource_type) {
             Ok(provider) => provider,
             Err(e) => return Ok(Finished::Failed(action, e)),
         };
+        if action == Action::Forget {
+            // Each write leaves a row that forgets the same way, so a crash anywhere converges.
+            if let Err(e) = self.delete_old(provider, &mut row, true).await? {
+                return Ok(Finished::Failed(action, e));
+            }
+            self.remove(fqn).await?;
+            return Ok(Finished::Done(action));
+        }
+        let orphan = action == Action::Delete;
         if orphan && row.status != Status::Deleting {
             row.status = Status::Deleting;
             self.put(&row).await?;
         }
-        if let Err(e) = self.delete_old(provider, &mut row).await? {
+        if let Err(e) = self.delete_old(provider, &mut row, false).await? {
             return Ok(Finished::Failed(action, e));
         }
         if orphan {
-            let cx = self.cx(fqn, &row.instance_id);
+            let cx = self.cx(fqn, &row.instance_id, false, Adopt::No);
             if let Err(e) = provider.delete(&cx, &row.props, row.attrs.as_ref()).await {
                 return Ok(Finished::Failed(action, e));
             }
             self.remove(fqn).await?;
         }
         Ok(Finished::Done(action))
+    }
+}
+
+/// A provider's error as the step's failure. A resource found under the name that is not this
+/// stage's says how to take it over: one found by a new copy appeared after the plan looked.
+fn failure(e: ProviderError, fresh: bool) -> String {
+    match e.owner() {
+        Some(_) if fresh => format!(
+            "{e}; it appeared after the plan: plan again, and deploy with --adopt to take it over"
+        ),
+        Some(_) => format!("{e}; deploy with --refresh --adopt to take it back"),
+        None => e.to_string(),
     }
 }
 
@@ -449,9 +514,18 @@ pub(crate) async fn apply<S: StateStore>(
         planned: plan
             .steps
             .iter()
-            .filter(|s| !matches!(s.action, Action::Delete | Action::Cleanup { .. }))
+            .filter(|s| {
+                !matches!(s.action, Action::Delete | Action::Forget | Action::Cleanup { .. })
+            })
             .map(|s| (s.fqn.as_str(), s.action))
             .collect(),
+        findings: plan
+            .steps
+            .iter()
+            .filter_map(|s| s.finding.as_ref().map(|f| (s.fqn.as_str(), f)))
+            .collect(),
+        observed: &plan.observed,
+        minted: &plan.minted,
         rows: RefCell::new(plan.rows.iter().map(|r| (r.fqn.clone(), r.clone())).collect()),
         attrs: RefCell::new(BTreeMap::new()),
     };
@@ -501,11 +575,7 @@ pub(crate) async fn apply<S: StateStore>(
         }
     }
     for fqn in &candidates {
-        let planned = if run.declared.contains_key(fqn.as_str()) {
-            Action::Cleanup { copies: run.rows.borrow().get(fqn).map_or(0, |r| r.old.len()) }
-        } else {
-            Action::Delete
-        };
+        let planned = run.rows.borrow().get(fqn).map_or(Action::Delete, |r| run.phase_two(r));
         steps.push(match collected.get(fqn) {
             Some(finished) => report(fqn, finished, planned),
             None => StepReport { fqn: fqn.clone(), action: planned, result: StepResult::Deferred },

@@ -7,8 +7,9 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use crate::apply::Report;
-use crate::engine::{Engine, Error};
+use crate::engine::{Engine, Error, Forgot, PlanOptions};
 use crate::names::StageId;
+use crate::nuke::NukeOptions;
 use crate::plan::{Action, Plan};
 use crate::resource::Providers;
 use crate::seal::{
@@ -32,9 +33,21 @@ commands:
   plan           show what a deploy would change
   deploy         apply the program's resources (asks first unless --yes)
   destroy        delete everything this stage deployed (asks first unless --yes)
+  drift          read every resource in the stage's state and compare it with that state, without
+                 the program; exits 0 in sync, 2 drifted, missing or not ours, 1 a read failed,
+                 3 unsettled
   outputs        print the stack's outputs from the current state (--reveal: secret ones too)
+  nuke           list every resource the stage made, found by its markers, by names of its shape
+                 and in its state, without the program; --yes deletes them, keeping protected and
+                 retained ones, and removes the rows it emptied. --empty-buckets deletes what a
+                 non-empty bucket holds so it can go too
   unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
   unlock         remove the stage's lock after a run that died
+
+  plan and deploy take --refresh: read each resource in state first, so the plan creates what is
+  missing (under its instance id) and updates what drifted. They take --adopt: take over a
+  resource found under a declared resource's name that is not this stage's. One whose crucible
+  markers name this stage is taken over without it.
 
   state keygen [--write FILE]    print a new state key, or append it to a dotenv file
   state seal                     seal the stage's state now
@@ -48,6 +61,8 @@ commands:
                                  unless --yes); restoring to the seq it prints undoes it
   state migrate --to STORE       move the stage's state to another store, byte for byte (asks
                                  first unless --yes); runs against the old store are refused
+  state forget ID                remove a resource's row and leave the resource in the cloud
+                                 (asks first unless --yes; never a protected one)
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
 
@@ -252,6 +267,10 @@ struct Args {
     color: ColorChoice,
     /// `outputs --reveal`: print secret outputs' values.
     reveal: bool,
+    /// `plan` and `deploy`: `--refresh` and `--adopt`.
+    options: PlanOptions,
+    /// `nuke`: `--empty-buckets`.
+    nuke: NukeOptions,
 }
 
 enum StateCommand {
@@ -262,6 +281,7 @@ enum StateCommand {
     History { fqn: Option<String>, limit: usize },
     Restore { to: u64 },
     Migrate { to: String },
+    Forget(String),
 }
 
 /// Entries `state history` lists unless `--limit` says otherwise.
@@ -274,14 +294,16 @@ enum Rekey {
     Rotate,
 }
 
-const COMMANDS: [&str; 7] =
-    ["plan", "deploy", "destroy", "outputs", "unprotect", "unlock", "state"];
+const COMMANDS: [&str; 9] =
+    ["plan", "deploy", "destroy", "drift", "nuke", "outputs", "unprotect", "unlock", "state"];
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut stage, mut yes, mut color, mut reveal) = (None, false, ColorChoice::Auto, false);
     let (mut write, mut add, mut remove, mut rotate) = (None, false, None, false);
     let (mut limit, mut to): (Option<usize>, Option<String>) = (None, None);
     let mut store = None;
+    let mut options = PlanOptions::default();
+    let mut nuke = NukeOptions::default();
     let mut positional = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -313,6 +335,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--to" => to = Some(iter.next().ok_or("--to needs a value")?.clone()),
             "--reveal" => reveal = true,
+            "--refresh" => options.refresh = true,
+            "--adopt" => options.adopt = true,
+            "--empty-buckets" => nuke.empty_buckets = true,
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
             other => positional.push(other.to_owned()),
         }
@@ -321,6 +346,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let command = positional.next().ok_or("no command given")?;
     if !COMMANDS.contains(&command.as_str()) {
         return Err(format!("unknown command {command}"));
+    }
+    if options != PlanOptions::default() && !matches!(command.as_str(), "plan" | "deploy") {
+        return Err("--refresh and --adopt are for plan and deploy".into());
+    }
+    if nuke != NukeOptions::default() && command != "nuke" {
+        return Err("--empty-buckets is for nuke".into());
     }
     let mut target = None;
     let mut state = None;
@@ -359,6 +390,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "migrate" => {
                 StateCommand::Migrate { to: to.take().ok_or("state migrate needs --to STORE")? }
             }
+            "forget" => StateCommand::Forget(
+                positional.next().ok_or("state forget needs the id of a resource")?,
+            ),
             other => return Err(format!("unknown state command {other}")),
         });
         (add, rotate) = (false, false);
@@ -381,7 +415,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if to.is_some() {
         return Err("--to is an option of state restore and state migrate".into());
     }
-    Ok(Args { command, target, state, stage, store, yes, color, reveal })
+    Ok(Args { command, target, state, stage, store, yes, color, reveal, options, nuke })
 }
 
 fn print_report(out: &mut dyn Write, report: &Report, styles: Styles) {
@@ -626,6 +660,11 @@ impl<S: StateStore> Cli<'_, S> {
                 _ => {}
             }
         }
+        if args.command == "drift" {
+            let drift = self.engine.drift(stage, &keys.refs()).await?;
+            let _ = write!(out, "{}", drift.render(styles));
+            return Ok(drift.exit_code());
+        }
         let mut session = if sealing {
             self.engine.seal_with(stage, &keys.refs()).await?
         } else {
@@ -684,10 +723,23 @@ impl<S: StateStore> Cli<'_, S> {
             );
             return Ok(if done { 0 } else { 1 });
         }
+        if args.command == "nuke" {
+            let nuke = session.plan_nuke(args.nuke).await?;
+            if !args.yes || nuke.deletes() == 0 {
+                let _ = write!(out, "{}", nuke.render(styles));
+                return Ok(0);
+            }
+            let _ = write!(out, "{}", nuke.render_list(styles));
+            let report = session.nuke(&nuke).await?;
+            let _ = write!(out, "{}", report.render(styles));
+            return Ok(if report.succeeded() { 0 } else { 1 });
+        }
         let mut stack = session.stack().await.with_secrets(secrets);
         (self.program)(&mut stack);
         let plan: Plan = match args.command.as_str() {
-            "plan" | "deploy" => session.plan_with(&stack, &keys.refs()).await?,
+            "plan" | "deploy" => {
+                session.plan_with_options(&stack, &keys.refs(), args.options).await?
+            }
             "destroy" => session.plan_destroy().await?,
             "outputs" => {
                 let outputs = session.outputs_with(&stack, &keys.refs()).await?;
@@ -704,11 +756,14 @@ impl<S: StateStore> Cli<'_, S> {
             return Ok(0);
         }
         let verb = if plan.is_destroy() { "Destroy" } else { "Deploy" };
-        let deletes = plan.steps().iter().filter(|s| s.action == Action::Delete).count();
-        let question = if deletes > 0 {
-            format!("{verb} {stage}? This deletes {deletes} resource(s).")
-        } else {
-            format!("{verb} {stage}?")
+        let count = |action| plan.steps().iter().filter(|s| s.action == action).count();
+        let question = match (count(Action::Delete), count(Action::Adopt)) {
+            (0, 0) => format!("{verb} {stage}?"),
+            (deletes, 0) => format!("{verb} {stage}? This deletes {deletes} resource(s)."),
+            (0, adopts) => format!("{verb} {stage}? This takes over {adopts} resource(s)."),
+            (deletes, adopts) => format!(
+                "{verb} {stage}? This deletes {deletes} resource(s) and takes over {adopts}."
+            ),
         };
         if !args.yes && !confirm(input, out, &question) {
             let _ = writeln!(out, "Cancelled; nothing changed.");
@@ -819,6 +874,33 @@ impl<S: StateStore> Cli<'_, S> {
                     );
                 }
                 Ok(0)
+            }
+            StateCommand::Forget(fqn) => {
+                let question = format!(
+                    "Forget {fqn} in {stage}? Its resources stay in the cloud, out of crucible's \
+                     reach."
+                );
+                if !yes && !confirm(input, out, &question) {
+                    let _ = writeln!(out, "Cancelled; nothing changed.");
+                    return Ok(1);
+                }
+                let (code, text) = match session.forget(fqn).await? {
+                    Forgot::Forgotten => (
+                        0,
+                        format!("Forgot {fqn} in {stage}. Its resources are still in the cloud."),
+                    ),
+                    Forgot::Missing => {
+                        (1, format!("{fqn} is not a resource of {stage}; nothing changed."))
+                    }
+                    Forgot::Protected => (
+                        1,
+                        format!(
+                            "{fqn} is protected; unprotect it before forgetting it. Nothing changed."
+                        ),
+                    ),
+                };
+                let _ = writeln!(out, "{text}");
+                Ok(code)
             }
             StateCommand::Show(id) => {
                 let mut rows = session.rows().await?;

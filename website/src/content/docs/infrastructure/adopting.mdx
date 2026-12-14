@@ -1,0 +1,86 @@
+---
+title: Adopting resources
+description: A deploy never takes over a resource that is not its stage's; --adopt does, on purpose, and crucible's markers recover lost state without it.
+sidebar:
+  order: 11
+---
+
+A resource with a fixed name can already exist before its first deploy: made by hand, by another
+tool, or by another stage. A deploy refuses to take it over unless you say so with `--adopt`.
+
+## Refused without `--adopt`
+
+A program declares a bucket under a fixed name:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#fixed-name"
+```
+
+The account already holds a bucket called `shop-archive`. Before planning a create, the plan reads
+under the name the create would use, and finds it:
+
+```text
+error: the stack is invalid:
+  - "archive": a Example.Bucket already exists under its name and is not this stage's: it has no crucible markers; deploy with --adopt to take it over
+```
+
+Every such resource is reported at once, and nothing is applied.
+
+A name derived from a new instance id cannot be taken yet, so its read costs no request. Only fixed
+names, and resources such as a queue consumer whose name comes from something that already exists,
+are looked up.
+
+## Taking it over
+
+```bash
+cargo run -p bank-infra -- deploy --adopt --stage alice
+```
+
+```text
+Plan for shop/dev:
+  ~ adopt                      archive  Example.Bucket  (--adopt: it has no crucible markers)
+0 to create, 0 to update, 0 to replace, 0 to delete, 1 to adopt, 0 unchanged.
+  ~ adopt                      archive  done
+1 done, 0 failed, 0 blocked, 0 deferred.
+```
+
+The adoption writes the row first, then runs the provider's `reconcile` on what it found. Nothing
+new is made: the row records the bucket that was there, and from then on the stage owns it. Its
+props are applied as for any update, so a setting that differs from the program's is changed.
+
+`--adopt` applies to the whole run. Without `--yes`, `deploy` counts what it takes over in its
+question: `Deploy shop/dev? This takes over 1 resource(s).`
+
+## Markers recover lost state
+
+Some resources carry markers that name the stage that made them. A resource whose markers name
+this stage and resource is adopted without the flag: state was lost, and the deploy takes back what
+the stage made.
+
+| resource | marker |
+|---|---|
+| `WorkerScript` | the tags `crucible:stack:{stack}`, `crucible:stage:{stage}`, `crucible:fqn:{id}` and `crucible:instance:{instance}` |
+| `StoreSecret` | the comment `crucible {stack}/{stage} {id}` |
+| `D1Database`, `Queue`, `R2Bucket` | none; a derived name carries the instance id, so only a fixed name needs `--adopt` |
+| `QueueConsumer` | none; it is the stage's when its queue and script are |
+
+A Worker made before these tags existed carries only the stack and stage tags. It still counts as
+the stage's.
+
+A Worker whose tags name another stage is refused like an unmarked one, and the error names whose
+it is: `its markers name web/prod api`.
+
+## Something that appears after the plan
+
+`reconcile` begins by reading the resource, and claims what it finds. A create that finds something
+under its name that is not the stage's fails its step instead of overwriting it:
+
+```text
+… it appeared after the plan: plan again, and deploy with --adopt to take it over
+```
+
+Its dependents are blocked, and the next plan refuses it, or adopts it with `--adopt`. A create that
+finds its own resource, left by a lost answer or a crash, takes it and carries on.
+
+A resource the stage already owns can also stop being its own, for example a Worker re-uploaded by
+another stack. `drift` reports it as `not ours`, and a refreshed plan refuses it until
+`--refresh --adopt` takes it back. See [Drift](/infrastructure/drift/).

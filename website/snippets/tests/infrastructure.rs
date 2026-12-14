@@ -15,9 +15,9 @@ use crucible_core::bindings::{Binding, D1, Queue as QueueOf, R2};
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::secrets::{Command, DotEnv, SecretSource};
 use crucible_iac::{
-    Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Prior,
-    Provider, ProviderError, Providers, Resource, ResourceState, Secret, Stack, StageId,
-    StateStore, Status, StoreError,
+    Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Observed,
+    Owner, Prior, Provider, ProviderError, Providers, Removal, Resource, ResourceState, Secret,
+    Stack, StageId, StateStore, Status, StoreError,
 };
 use crucible_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
@@ -332,6 +332,29 @@ impl Provider<Bucket> for Buckets {
         Diff::Replace { delete_first: news.name.is_some() && news.name == olds.name }
     }
 
+    /// Find the bucket without changing anything: by its recorded id, else by its name.
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &Bucket,
+        attrs: Option<&BucketAttrs>,
+    ) -> Result<Observed<BucketAttrs>, ProviderError> {
+        // A name derived from a new instance id cannot be taken yet: no need to ask.
+        if attrs.is_none() && props.name.is_none() && cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        self.0.check(cx)?;
+        let name = props.name.clone().unwrap_or_else(|| cx.physical_name(63));
+        let Some(id) = self.0.find(attrs.map(|a| a.id.as_str()), &name) else {
+            return Ok(Observed::Gone);
+        };
+        // The recorded bucket, or a derived name, is this stage's. A bucket found under a fixed
+        // name carries no marker of whose it is.
+        let ours = attrs.is_some_and(|a| a.id == id) || props.name.is_none();
+        let owner = if ours { Owner::Ours } else { Owner::Unmarked };
+        Ok(Observed::Found { attrs: BucketAttrs { id, name }, owner })
+    }
+
     async fn reconcile(
         &self,
         cx: &Cx,
@@ -339,13 +362,16 @@ impl Provider<Bucket> for Buckets {
         prior: Option<Prior<'_, Bucket>>,
     ) -> Result<BucketAttrs, ProviderError> {
         self.0.check(cx)?;
-        // Observe: the recorded bucket, else one an interrupted run made under this name.
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(63));
-        let found = self.0.find(prior.map(|p| p.attrs.id.as_str()), &name);
-        // Ensure it exists.
-        let id = match found {
-            Some(id) => id,
-            None => {
+        // Observe: the recorded bucket, else one under this name, which must be this stage's
+        // (an interrupted run's) unless the deploy adopts.
+        let id = match self.read(cx, news, prior.map(|p| p.attrs)).await? {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&format!("bucket {name}"), &owner)?;
+                attrs.id
+            }
+            // Ensure it exists.
+            Observed::Gone => {
                 let bucket = Thing {
                     kind: "bucket",
                     name: name.clone(),
@@ -384,6 +410,7 @@ struct Site {
 struct SiteAttrs {
     id: String,
     url: String,
+    title: String,
 }
 
 impl Resource for Site {
@@ -395,6 +422,23 @@ struct Sites(Rc<Cloud>);
 
 impl Provider<Site> for Sites {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "url"];
+
+    async fn read(
+        &self,
+        cx: &Cx,
+        _props: &Site,
+        attrs: Option<&SiteAttrs>,
+    ) -> Result<Observed<SiteAttrs>, ProviderError> {
+        let name = cx.physical_name(63);
+        Ok(match self.0.find(attrs.map(|a| a.id.as_str()), &name) {
+            Some(id) if attrs.is_some() || !cx.fresh() => {
+                let url = format!("https://{name}.example");
+                let title = self.0.thing(&id).map(|t| t.setting).unwrap_or_default();
+                Observed::Found { attrs: SiteAttrs { id, url, title }, owner: Owner::Ours }
+            }
+            _ => Observed::Gone,
+        })
+    }
 
     async fn reconcile(
         &self,
@@ -420,7 +464,7 @@ impl Provider<Site> for Sites {
                 self.0.create(cx, site)?
             }
         };
-        Ok(SiteAttrs { id, url: format!("https://{name}.example") })
+        Ok(SiteAttrs { id, url: format!("https://{name}.example"), title: news.title.clone() })
     }
 
     async fn delete(
@@ -454,6 +498,21 @@ impl Resource for Trigger {
 struct Triggers(Rc<Cloud>);
 
 impl Provider<Trigger> for Triggers {
+    async fn read(
+        &self,
+        cx: &Cx,
+        _props: &Trigger,
+        attrs: Option<&TriggerAttrs>,
+    ) -> Result<Observed<TriggerAttrs>, ProviderError> {
+        let name = cx.physical_name(63);
+        Ok(match self.0.find(attrs.map(|a| a.id.as_str()), &name) {
+            Some(id) if attrs.is_some() || !cx.fresh() => {
+                Observed::Found { attrs: TriggerAttrs { id }, owner: Owner::Ours }
+            }
+            _ => Observed::Gone,
+        })
+    }
+
     fn diff(&self, news: &Trigger, olds: &Trigger, _attrs: Option<&TriggerAttrs>) -> Diff {
         match &news.bucket {
             // Not known yet: this provider leaves the decision to the apply.
@@ -767,7 +826,7 @@ async fn state_is_one_file_per_resource() {
     assert_eq!(
         std::fs::read_to_string(stage_dir.join("web.site.json")).unwrap(),
         r#"{
-  "format": 1,
+  "format": 2,
   "fqn": "web/site",
   "resource_type": "Example.Site",
   "instance_id": "i0002",
@@ -778,6 +837,7 @@ async fn state_is_one_file_per_resource() {
   },
   "attrs": {
     "id": "s2",
+    "title": "Shop",
     "url": "https://shop-dev-web-site-i0002.example"
   },
   "upstream": [
@@ -1081,7 +1141,7 @@ Plan for shop/dev:
     );
     let (code, _) = world.cli(&protected, "deploy --yes").await;
     assert_eq!(code, 0);
-    assert!(world.row("photos").protected);
+    assert_eq!(world.row("photos").removal, Removal::Protect);
 
     // Destroy refuses, and deletes nothing at all.
     let (code, out) = world.cli(&protected, "destroy --yes").await;
@@ -1181,7 +1241,7 @@ fn production_history_is_protected_and_never_force_destroyed() {
         let mut stack = Stack::new(StageId::new("shop", stage).unwrap());
         history(&mut stack);
         let archive = &stack.resources()[0];
-        assert!(archive.protected);
+        assert_eq!(archive.removal, Removal::Protect);
         let props: R2Bucket = serde_json::from_value(archive.props.clone()).unwrap();
         assert_eq!(props.force_destroy, force_destroy, "{stage}");
     }
@@ -1299,4 +1359,192 @@ fn dev_writes_its_files_under_crucible_dev() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&vars).unwrap().permissions().mode() & 0o777, 0o600);
     }
+}
+
+// ---- drift, adoption, retain and nuke ------------------------------------------------------
+
+impl Cloud {
+    /// The thing of `kind` whose name contains `text`.
+    fn named(&self, kind: &str, text: &str) -> Option<String> {
+        let things = self.things.borrow();
+        things
+            .iter()
+            .find(|(_, t)| t.kind == kind && t.name.contains(text))
+            .map(|(id, _)| id.clone())
+    }
+}
+
+#[tokio::test]
+async fn drift_finds_what_changed_and_a_refreshed_deploy_repairs_it() {
+    let world = World::default();
+    world.cli(&v1, "deploy --yes").await;
+    // Outside crucible, someone renames the site and deletes the logs bucket.
+    let site = world.cloud.named("site", "site").unwrap();
+    world.cloud.things.borrow_mut().get_mut(&site).unwrap().setting = "Old shop".into();
+    let logs = world.cloud.named("bucket", "logs").unwrap();
+    world.cloud.things.borrow_mut().remove(&logs);
+
+    let (code, out) = world.cli(&v1, "drift").await;
+    assert_eq!(code, 2);
+    assert_eq!(
+        out,
+        "\
+Drift for shop/dev:
+  in sync  archive  Example.Bucket
+  in sync  assets   Example.Bucket
+  missing  logs     Example.Bucket
+  in sync  photos   Example.Bucket
+  drifted  site     Example.Site    title: \"Shop\" → \"Old shop\"
+1 drifted, 1 missing, 3 in sync. Repair with deploy --refresh.
+"
+    );
+
+    // A plan trusts state; a refreshed plan reads first.
+    let (_, out) = world.cli(&v1, "plan").await;
+    assert_eq!(out, "Plan for shop/dev:\n  No changes (5 unchanged).\n");
+    let (code, out) = world.cli(&v1, "deploy --refresh --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  Refreshed 5 resources: 1 drifted, 1 missing.
+  ~ update                     site     Example.Site  (drifted: title)
+  + create                     logs     Example.Bucket  (missing)
+1 to create, 1 to update, 0 to replace, 0 to delete, 3 unchanged.
+  ~ update                     site     done
+  + create                     logs     done
+2 done, 0 failed, 0 blocked, 0 deferred.
+"
+    );
+    // The bucket is made again under the name it had: its instance id is kept.
+    assert!(world.cloud.named("bucket", "shop-dev-logs-i0003").is_some());
+    let (code, out) = world.cli(&v1, "drift").await;
+    assert_eq!((code, out.ends_with("\n5 in sync.\n")), (0, true), "{out}");
+}
+
+// ANCHOR: fixed-name
+fn archive(stack: &mut Stack) {
+    stack.add("archive", Bucket { name: Some("shop-archive".into()), ..Bucket::new("eu") });
+}
+// ANCHOR_END: fixed-name
+
+#[tokio::test]
+async fn a_resource_under_a_fixed_name_is_taken_over_only_with_adopt() {
+    let world = World::default();
+    // A bucket made outside crucible, under the name the program declares.
+    world.cloud.things.borrow_mut().insert(
+        "b-outside".into(),
+        Thing { kind: "bucket", name: "shop-archive".into(), bucket: None, setting: "eu".into() },
+    );
+    let (code, out) = world.cli(&archive, "deploy --yes").await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        "error: the stack is invalid:\n  - \"archive\": a Example.Bucket already exists under its \
+         name and is not this stage's: it has no crucible markers; deploy with --adopt to take it \
+         over\n"
+    );
+    let (code, out) = world.cli(&archive, "deploy --adopt --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "\
+Plan for shop/dev:
+  ~ adopt                      archive  Example.Bucket  (--adopt: it has no crucible markers)
+0 to create, 0 to update, 0 to replace, 0 to delete, 1 to adopt, 0 unchanged.
+  ~ adopt                      archive  done
+1 done, 0 failed, 0 blocked, 0 deferred.
+"
+    );
+    // The row records the bucket that was there; nothing new was made.
+    assert_eq!(world.row("archive").attrs.unwrap()["id"], "b-outside");
+    assert_eq!(world.cloud.things.borrow().len(), 1);
+}
+
+// ANCHOR: retain
+fn retained(stack: &mut Stack) {
+    let archive =
+        stack.add("archive", Bucket { name: Some("shop-archive".into()), ..Bucket::new("eu") });
+    stack.retain(&archive);
+    stack.add("logs", Bucket::new("eu"));
+}
+// ANCHOR_END: retain
+
+#[tokio::test]
+async fn a_retained_resource_is_forgotten_never_deleted() {
+    let world = World::default();
+    world.cli(&retained, "deploy --yes").await;
+    assert_eq!(world.row("archive").removal, Removal::Retain);
+    let (code, out) = world.cli(&retained, "destroy --yes").await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "\
+Destroy for shop/dev:
+  - forget                     archive  Example.Bucket
+  - delete                     logs     Example.Bucket
+0 to create, 0 to update, 0 to replace, 1 to delete, 1 to forget, 0 unchanged.
+  - forget                     archive  done
+  - delete                     logs     done
+2 done, 0 failed, 0 blocked, 0 deferred.
+"
+    );
+    let left: Vec<String> = world.cloud.things.borrow().values().map(|t| t.name.clone()).collect();
+    assert_eq!(left, ["shop-archive"]);
+}
+
+#[tokio::test]
+async fn state_forget_removes_one_row_and_leaves_the_resource() {
+    let world = World::default();
+    world.cli(&v1, "deploy --yes").await;
+    world.cloud.take_log();
+    let (code, out) = world.cli(&v1, "state forget assets --yes").await;
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "Forgot assets in shop/dev. Its resources are still in the cloud.\n")
+    );
+    assert!(world.cloud.take_log().is_empty());
+    assert!(world.cloud.named("bucket", "assets").is_some());
+}
+
+// ANCHOR: nuke-program
+fn guarded(stack: &mut Stack) {
+    let photos = stack.add("photos", Bucket::new("eu"));
+    stack.protect(&photos);
+    stack.add("site", Site { bucket: photos.output("id"), title: "Shop".into() });
+    let archive =
+        stack.add("archive", Bucket { name: Some("shop-archive".into()), ..Bucket::new("eu") });
+    stack.retain(&archive);
+    stack.add("logs", Bucket::new("eu"));
+}
+// ANCHOR_END: nuke-program
+
+#[tokio::test]
+async fn nuke_lists_what_the_stage_made_and_deletes_it_with_yes() {
+    let world = World::default();
+    world.cli(&guarded, "deploy --yes").await;
+    let listing = "\
+Nuke for shop/dev (state: 4 rows):
+  - delete  shop-dev-logs-i0004    Example.Bucket  state
+  - delete  site                   Example.Site    state
+    keep    shop-archive           Example.Bucket  state: retained
+    keep    shop-dev-photos-i0001  Example.Bucket  state: protected
+";
+    let (code, out) = world.cli(&guarded, "nuke").await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        format!(
+            "{listing}Dry run: nothing was deleted. Run again with --yes to delete 2 resources.\n"
+        )
+    );
+    let (code, out) = world.cli(&guarded, "nuke --yes").await;
+    assert_eq!(code, 0);
+    assert_eq!(out, format!("{listing}Deleted 2 resources and removed 2 rows.\n"));
+    let left: Vec<String> = world.cloud.things.borrow().values().map(|t| t.name.clone()).collect();
+    assert_eq!(left, ["shop-dev-photos-i0001", "shop-archive"]);
+    // What it kept, it keeps: a rerun finds it and deletes nothing.
+    let (_, out) = world.cli(&guarded, "nuke").await;
+    assert!(out.ends_with("Nothing to delete.\n"), "{out}");
 }

@@ -144,6 +144,9 @@ pub struct ApiError {
     /// The HTTP status, or 0 if no response was received.
     pub status: u16,
     pub errors: Vec<Message>,
+    /// An earlier attempt of this request got no answer, so it may have taken effect: a create
+    /// refused because the name is taken may have been refused because of that attempt.
+    pub unanswered: bool,
 }
 
 impl fmt::Display for ApiError {
@@ -167,6 +170,12 @@ impl fmt::Display for ApiError {
 }
 
 impl ApiError {
+    /// Whether the request may have taken effect although it failed: no attempt was answered, or
+    /// an earlier one was not.
+    pub fn may_have_taken_effect(&self) -> bool {
+        self.status == 0 || self.unanswered
+    }
+
     pub fn has_code(&self, code: u32) -> bool {
         self.errors.iter().any(|e| e.code == code)
     }
@@ -302,6 +311,7 @@ impl Api {
     pub async fn send(&self, request: &Request) -> Result<Json, ApiError> {
         let retry = self.inner.retry;
         let mut attempt = 0;
+        let mut unanswered = false;
         loop {
             let response = self.inner.transport.send(request).await;
             let ok = response.as_ref().ok();
@@ -312,6 +322,7 @@ impl Api {
                 return Ok(r.body.clone());
             }
             if attempt < retry.retries && retryable(ok) {
+                unanswered |= response.is_err();
                 let delay = retry.delay(attempt, ok.and_then(|r| r.retry_after));
                 self.inner.transport.sleep(delay).await;
                 attempt += 1;
@@ -323,12 +334,14 @@ impl Api {
                     path: request.path.clone(),
                     status: r.status,
                     errors: errors_of(&r.body),
+                    unanswered,
                 },
                 Err(message) => ApiError {
                     method: request.method,
                     path: request.path.clone(),
                     status: 0,
                     errors: vec![Message { code: 0, message }],
+                    unanswered,
                 },
             });
         }
@@ -394,6 +407,7 @@ impl Api {
                               Cloudflare dashboard (Workers & Pages), then deploy again"
                         .into(),
                 }],
+                unanswered: false,
             });
         };
         *self.inner.subdomain.borrow_mut() = Some(subdomain.clone());

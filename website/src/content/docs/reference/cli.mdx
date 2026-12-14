@@ -21,9 +21,21 @@ commands:
   plan           show what a deploy would change
   deploy         apply the program's resources (asks first unless --yes)
   destroy        delete everything this stage deployed (asks first unless --yes)
+  drift          read every resource in the stage's state and compare it with that state, without
+                 the program; exits 0 in sync, 2 drifted, missing or not ours, 1 a read failed,
+                 3 unsettled
   outputs        print the stack's outputs from the current state (--reveal: secret ones too)
+  nuke           list every resource the stage made, found by its markers, by names of its shape
+                 and in its state, without the program; --yes deletes them, keeping protected and
+                 retained ones, and removes the rows it emptied. --empty-buckets deletes what a
+                 non-empty bucket holds so it can go too
   unprotect ID   let plans delete or replace a protected resource (asks first unless --yes)
   unlock         remove the stage's lock after a run that died
+
+  plan and deploy take --refresh: read each resource in state first, so the plan creates what is
+  missing (under its instance id) and updates what drifted. They take --adopt: take over a
+  resource found under a declared resource's name that is not this stage's. One whose crucible
+  markers name this stage is taken over without it.
 
   state keygen [--write FILE]    print a new state key, or append it to a dotenv file
   state seal                     seal the stage's state now
@@ -37,6 +49,8 @@ commands:
                                  unless --yes); restoring to the seq it prints undoes it
   state migrate --to STORE       move the stage's state to another store, byte for byte (asks
                                  first unless --yes); runs against the old store are refused
+  state forget ID                remove a resource's row and leave the resource in the cloud
+                                 (asks first unless --yes; never a protected one)
 
 The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
 

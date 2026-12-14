@@ -1,19 +1,25 @@
 //! The provider reference pages' code (`reference/providers/`): each resource declared in a stack
 //! and planned against an empty state, and the diffs each page's props table states.
 //!
-//! Nothing here reaches Cloudflare: planning and diffing send no requests.
+//! Nothing here reaches Cloudflare. Diffing sends no requests, and a plan reads the account only
+//! to find what a create would take over: here, an empty account.
 
 use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
 use crucible_iac::{
     Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
 };
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
 use crucible_iac_cloudflare::{
     Api, Binding, Bundle, COMPATIBILITY_DATE, ConsumerSettings, D1Database, D1Databases,
-    DomainWorker, Http, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues,
-    R2Bucket, R2Buckets, SecretsStore, StoreSecret, StoreSecrets, WorkerScript, WorkerScripts,
-    providers,
+    DomainWorker, Method, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues,
+    R2Bucket, R2Buckets, Request, Response, SecretsStore, StoreSecret, StoreSecrets, Transport,
+    WorkerScript, WorkerScripts, providers,
 };
 use pollster::FutureExt as _;
+use serde_json::json;
 
 /// A hand-written Worker: one Durable Object class, a fetch handler and a queue handler.
 const WORKER_JS: &str = r#"import { DurableObject } from "cloudflare:workers";
@@ -32,9 +38,26 @@ fn stage() -> StageId {
     StageId::new("bank", "dev").unwrap()
 }
 
-/// An API with no credentials: any request would fail, and none is sent.
+/// An account that holds nothing: every listing is empty. It answers reads only.
+struct EmptyAccount;
+
+impl Transport for EmptyAccount {
+    fn send<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Response, String>> + 'a>> {
+        assert_eq!(request.method, Method::Get, "{}", request.path);
+        let body = json!({ "success": true, "errors": [], "messages": [], "result": [] });
+        Box::pin(async move { Ok(Response { status: 200, body, retry_after: None }) })
+    }
+
+    fn sleep(&self, _: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+        Box::pin(async {})
+    }
+}
+
 fn api() -> Api {
-    Api::new(Http::new(None, None))
+    Api::new(EmptyAccount)
 }
 
 /// Declare `program` on a stack for `bank/dev`.
@@ -291,7 +314,7 @@ fn a_protected_archive_bucket() {
     );
     let archive: R2Bucket = props(&stack, "archive");
     assert!(archive.force_destroy, "the stage is dev");
-    assert!(stack.resources()[0].protected);
+    assert_eq!(stack.resources()[0].removal, crucible_iac::Removal::Protect);
 }
 
 #[test]

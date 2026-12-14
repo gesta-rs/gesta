@@ -3,21 +3,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
+use futures_util::stream;
 use serde_json::Value as Json;
 
 use crate::apply::{Report, apply};
+use crate::drift::{self, Drift};
 use crate::history::{Change, OutputsChange, PAGE, Restore, RowAt, is_outputs, rebuild};
 use crate::input::{pick, resolve};
 use crate::names::{StageId, new_instance_id};
+use crate::nuke::{self, Nuke, NukeOptions, NukeReport};
 use crate::outputs::{self, Externals, Record};
-use crate::plan::{Plan, plan};
-use crate::resource::Providers;
+use crate::plan::{Observations, Plan, Probe, plan, settle_probes};
+use crate::resource::{Adopt, Cx, Observed, Providers};
 use crate::seal::{
     KeyWrapper, Keyring, OpenKeyring, SealError, Sealing, finish_stage, open_stage, read_stage,
 };
 use crate::stack::Stack;
 use crate::state::{
-    Codec, Entry, History, Lock, OUTPUTS_NAME, Op, ResourceState, StateStore, StoreError,
+    Codec, Entry, History, Lock, OUTPUTS_NAME, Op, Removal, ResourceState, StateStore, StoreError,
 };
 
 /// Concurrent provider calls by default.
@@ -155,6 +159,37 @@ impl<S: StateStore> Engine<S> {
     pub async fn read(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
         read_stage(&self.store, stage, &self.wrappers(&[])).await
     }
+
+    /// Read every settled row's resource from the cloud and compare it with what state recorded,
+    /// without running a program, taking the lock, or changing anything. `keys` open a sealed
+    /// stage, as for [`Session::plan_with`].
+    pub async fn drift(&self, stage: &StageId, keys: &[&dyn KeyWrapper]) -> Result<Drift, Error> {
+        let rows = read_stage(&self.store, stage, &self.wrappers(keys)).await?;
+        Ok(drift::drift(&self.providers, stage, rows, self.concurrency).await)
+    }
+}
+
+/// How [`Session::plan_with_options`] plans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanOptions {
+    /// Read each declared resource with a settled row before diffing (`--refresh`). A resource
+    /// gone from the cloud is created again under its instance id, and one whose attributes
+    /// drifted is updated. The plan still writes nothing.
+    pub refresh: bool,
+    /// Take over a resource found under a declared resource's name that is not this stage's
+    /// (`--adopt`), instead of refusing to plan.
+    pub adopt: bool,
+}
+
+/// What [`Session::forget`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgot {
+    /// The row is gone; its resources are still in the cloud.
+    Forgotten,
+    /// The stage has no row with that id.
+    Missing,
+    /// The row is protected: nothing changed.
+    Protected,
 }
 
 /// A locked stage: plan, apply and inspect it. Dropping the session releases the lock.
@@ -398,26 +433,119 @@ impl<S: StateStore> Session<'_, S> {
     /// [`Session::plan`], opening other stages' outputs with `keys` as well as the engine's own
     /// (the keys this session was opened with, say).
     pub async fn plan_with(&self, stack: &Stack, keys: &[&dyn KeyWrapper]) -> Result<Plan, Error> {
+        self.plan_with_options(stack, keys, PlanOptions::default()).await
+    }
+
+    /// [`plan_with`](Self::plan_with), reading the cloud as `options` say.
+    pub async fn plan_with_options(
+        &self,
+        stack: &Stack,
+        keys: &[&dyn KeyWrapper],
+        options: PlanOptions,
+    ) -> Result<Plan, Error> {
         self.check_stage(stack.stage())?;
         let json = stack.resources().iter().map(|d| &d.props).chain(stack.outputs().values());
         let wrappers = self.engine.wrappers(keys);
-        let (externals, read_errors) = outputs::read(&self.engine.store, json, &wrappers).await;
-        let providers = &self.engine.providers;
-        match plan(providers, &self.stage, Some(stack), self.rows().await?, externals) {
-            Ok(plan) if read_errors.is_empty() => Ok(plan),
-            Ok(_) => Err(Error::Invalid(read_errors)),
+        let (externals, mut read_errors) = outputs::read(&self.engine.store, json, &wrappers).await;
+        let rows = self.rows().await?;
+        let observations = self.observe(stack, &rows, options, &mut read_errors).await;
+        let (providers, new_id) = (&self.engine.providers, &*self.engine.new_id);
+        let mut plan = match plan(
+            providers,
+            &self.stage,
+            Some(stack),
+            rows,
+            externals,
+            observations,
+            new_id,
+        ) {
+            Ok(plan) => plan,
             Err(mut errors) => {
                 errors.extend(read_errors);
-                Err(Error::Invalid(errors))
+                return Err(Error::Invalid(errors));
             }
+        };
+        let found = self.probe(std::mem::take(&mut plan.probes)).await;
+        if let Err(errors) = settle_probes(&mut plan, found, options.adopt) {
+            read_errors.extend(errors);
         }
+        if read_errors.is_empty() { Ok(plan) } else { Err(Error::Invalid(read_errors)) }
+    }
+
+    /// Look under each probe's name, `concurrency` at a time.
+    async fn probe(&self, probes: Vec<Probe>) -> Vec<(Probe, Result<Observed<Json>, String>)> {
+        let providers = &self.engine.providers;
+        stream::iter(probes)
+            .map(|probe| async move {
+                let Some(provider) = providers.get(&probe.resource_type) else {
+                    let e = format!("no provider is registered for {}", probe.resource_type);
+                    return (probe, Err(e));
+                };
+                let cx = Cx {
+                    stack: self.stage.stack().to_owned(),
+                    stage: self.stage.stage().to_owned(),
+                    fqn: probe.fqn.clone(),
+                    instance_id: probe.instance_id.clone(),
+                    fresh: probe.fresh,
+                    adopt: Adopt::No,
+                };
+                let seen = provider.read(&cx, &probe.props, None).await;
+                (probe, seen)
+            })
+            .buffered(self.engine.concurrency.max(1))
+            .collect()
+            .await
     }
 
     /// Plan deleting everything in the stage's state, using only the state and the providers.
     pub async fn plan_destroy(&self) -> Result<Plan, Error> {
         let rows = self.rows().await?;
-        plan(&self.engine.providers, &self.stage, None, rows, Externals::default())
+        let (externals, observations) = (Externals::default(), Observations::default());
+        let (providers, new_id) = (&self.engine.providers, &*self.engine.new_id);
+        plan(providers, &self.stage, None, rows, externals, observations, new_id)
             .map_err(Error::Invalid)
+    }
+
+    /// What `options` ask to read from the cloud before planning `stack`. A read that fails is
+    /// a plan error: a plan cannot stand on what it could not see.
+    async fn observe(
+        &self,
+        stack: &Stack,
+        rows: &[ResourceState],
+        options: PlanOptions,
+        errors: &mut Vec<String>,
+    ) -> Observations {
+        let mut observations = Observations { adopt: options.adopt, ..Default::default() };
+        if options.refresh {
+            let declared: BTreeSet<&str> =
+                stack.resources().iter().map(|d| d.fqn.as_str()).collect();
+            let settled: Vec<&ResourceState> = rows
+                .iter()
+                .filter(|r| declared.contains(r.fqn.as_str()) && drift::settled(r))
+                .collect();
+            observations.refreshed = Some(settled.len());
+            let providers = &self.engine.providers;
+            let read: Vec<_> = stream::iter(settled)
+                .map(|row| async move {
+                    // A type with no provider is a plan error of its own.
+                    let provider = providers.get(&row.resource_type)?;
+                    let cx = drift::read_cx(&self.stage, row);
+                    let seen = provider.read(&cx, &row.props, row.attrs.as_ref()).await;
+                    Some((row.fqn.clone(), seen))
+                })
+                .buffered(self.engine.concurrency.max(1))
+                .collect()
+                .await;
+            for (fqn, result) in read.into_iter().flatten() {
+                match result {
+                    Ok(seen) => {
+                        observations.rows.insert(fqn, seen);
+                    }
+                    Err(e) => errors.push(format!("cannot read {fqn:?}: {e}")),
+                }
+            }
+        }
+        observations
     }
 
     /// Carry out `plan`. Step failures are in the [`Report`]; an `Err` means the run could not
@@ -466,13 +594,62 @@ impl<S: StateStore> Session<'_, S> {
     /// replace it. A deploy whose program still protects it protects it again. Returns whether it
     /// was protected.
     pub async fn unprotect(&self, fqn: &str) -> Result<bool, Error> {
-        let Some(mut row) = self.rows().await?.into_iter().find(|r| r.fqn == fqn && r.protected)
+        let Some(mut row) =
+            self.rows().await?.into_iter().find(|r| r.fqn == fqn && r.removal == Removal::Protect)
         else {
             return Ok(false);
         };
-        row.protected = false;
+        row.removal = Removal::Destroy;
         self.engine.store.put(&self.stage, &row.fqn, &self.codec.encode(&row)?).await?;
         Ok(true)
+    }
+
+    /// Forget a resource: remove its row, its old copies' records included, and call no
+    /// provider. Its resources stay in the cloud, out of crucible's reach. A protected row is
+    /// refused. A store that keeps a version log records the delete.
+    pub async fn forget(&self, fqn: &str) -> Result<Forgot, Error> {
+        let Some(row) = self.rows().await?.into_iter().find(|r| r.fqn == fqn) else {
+            return Ok(Forgot::Missing);
+        };
+        if row.removal == Removal::Protect {
+            return Ok(Forgot::Protected);
+        }
+        self.engine.store.delete(&self.stage, fqn).await?;
+        Ok(Forgot::Forgotten)
+    }
+
+    /// Find every resource this stage made, without the program and without changing anything:
+    /// each provider's [`list`](crate::Provider::list), plus a read of every copy the stage's
+    /// state holds. Protected and retained ones are kept, as is what a type's provider never
+    /// lets nuke delete. A failed list or read is reported, with every other, as
+    /// [`Error::Invalid`].
+    pub async fn plan_nuke(&self, options: NukeOptions) -> Result<Nuke, Error> {
+        let rows = self.rows().await?;
+        let concurrency = self.engine.concurrency;
+        nuke::plan(&self.engine.providers, &self.stage, &rows, options, concurrency)
+            .await
+            .map_err(Error::Invalid)
+    }
+
+    /// Delete what `nuke` found, in its order, each through its provider's idempotent `delete`.
+    /// The outputs record goes first, so references never read a stage being nuked; then each
+    /// row whose resources are all gone. A failed delete keeps its row and is reported; a rerun
+    /// converges.
+    pub async fn nuke(&self, nuke: &Nuke) -> Result<NukeReport, Error> {
+        self.check_stage(&nuke.stage)?;
+        let store = &self.engine.store;
+        let mut report = NukeReport::default();
+        if nuke.deletes() > 0 && store.outputs(&self.stage).await?.is_some() {
+            store.delete_outputs(&self.stage).await?;
+        }
+        let deleted = nuke::delete(&self.engine.providers, nuke, &mut report).await;
+        for (fqn, waits) in &nuke.removable {
+            if waits.iter().all(|i| deleted.contains(i)) {
+                store.delete(&self.stage, fqn).await?;
+                report.removed.push(fqn.clone());
+            }
+        }
+        Ok(report)
     }
 
     /// The stack's outputs as of the current state. An output that cannot be resolved is left

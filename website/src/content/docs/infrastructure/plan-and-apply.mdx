@@ -44,6 +44,11 @@ Plan for shop/dev:
 | `± replace (delete first)` | as above, but the old copy is deleted before the new one is created |
 | `- delete` | in state, no longer declared |
 | `- delete 1 old copy` | an old copy left by a replace is still to be deleted |
+| `~ adopt` | not in state, but found in the cloud: it is taken over; see [Adopting resources](/infrastructure/adopting/) |
+| `- forget` | [retained](/infrastructure/protecting-resources/#retain) and no longer declared: its row is removed, the resource stays |
+
+The count names adopts and forgets only when there are some. With `--refresh`, a plan reads every
+declared resource first and repairs what changed outside crucible; see [Drift](/infrastructure/drift/).
 
 Unchanged resources are only counted. When nothing changed, the plan says so and `deploy` does not
 ask:

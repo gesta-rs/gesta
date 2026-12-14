@@ -2,9 +2,12 @@
 
 use std::time::Duration;
 
-use crucible_iac::{Cx, Diff, Prior, Provider, ProviderError, Resource};
+use crucible_iac::{
+    Cx, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError, Resource,
+    Scope,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 use crate::api::{Api, ApiError, Request, set};
 
@@ -56,10 +59,20 @@ impl R2Bucket {
     }
 }
 
+/// An R2 bucket as the account reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct R2BucketAttrs {
     /// What Worker bindings name.
     pub name: String,
+    /// Where R2 placed it (`wnam`, `weur`, ...), lowercased.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// `default`, `eu` or `fedramp`.
+    #[serde(default)]
+    pub jurisdiction: String,
+    /// `Standard` or `InfrequentAccess`.
+    #[serde(default)]
+    pub storage_class: String,
 }
 
 impl Resource for R2Bucket {
@@ -84,10 +97,64 @@ fn missing(e: &ApiError) -> bool {
     e.is_not_found() || e.has_code(NO_SUCH_BUCKET)
 }
 
+/// The bucket `name` as a `GET` describes it. Absent fields take R2's defaults, so an answer
+/// that leaves one out describes the bucket as one that states it.
+fn bucket_attrs(name: &str, found: &Json) -> R2BucketAttrs {
+    let text = |key: &str| found.get(key).and_then(Json::as_str);
+    R2BucketAttrs {
+        name: name.to_owned(),
+        location: text("location").map(str::to_ascii_lowercase),
+        jurisdiction: text("jurisdiction").unwrap_or("default").to_owned(),
+        storage_class: text("storage_class").unwrap_or("Standard").to_owned(),
+    }
+}
+
+/// The bucket's name: recorded, fixed, or derived from the instance id.
+fn bucket_name(cx: &Cx, props: &R2Bucket, attrs: Option<&R2BucketAttrs>) -> String {
+    attrs
+        .map(|a| a.name.clone())
+        .or_else(|| props.name.clone())
+        .unwrap_or_else(|| cx.physical_name(MAX_BUCKET_NAME))
+}
+
 impl R2Buckets {
-    async fn exists(&self, name: &str) -> Result<bool, ApiError> {
+    async fn get(&self, name: &str) -> Result<Option<R2BucketAttrs>, ApiError> {
         match self.api.call(&Request::get(format!("/r2/buckets/{name}"))).await {
-            Ok(_) => Ok(true),
+            Ok(found) => Ok(Some(bucket_attrs(name, &found))),
+            Err(e) if missing(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The account's buckets (in the default jurisdiction) whose names contain `text`, a page
+    /// of up to 1,000 at a time.
+    async fn named_like(&self, text: &str) -> Result<Vec<Json>, ApiError> {
+        let mut buckets = Vec::new();
+        let mut cursor: Option<String> = None;
+        // A bound, in case the API keeps answering with a cursor.
+        for _ in 0..200 {
+            let mut request =
+                Request::get("/r2/buckets").query("name_contains", text).query("per_page", 1000);
+            if let Some(cursor) = &cursor {
+                request = request.query("cursor", cursor);
+            }
+            let body = self.api.send(&request).await?;
+            let page = body.pointer("/result/buckets").and_then(Json::as_array);
+            buckets.extend(page.into_iter().flatten().cloned());
+            let next = body.pointer("/result_info/cursor").and_then(Json::as_str);
+            match next.filter(|c| !c.is_empty()) {
+                Some(next) if cursor.as_deref() != Some(next) => cursor = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+        Ok(buckets)
+    }
+
+    /// Whether the bucket holds an object.
+    async fn holds_objects(&self, name: &str) -> Result<bool, ApiError> {
+        let listing = Request::get(format!("/r2/buckets/{name}/objects")).query("per_page", 1);
+        match self.api.call(&listing).await {
+            Ok(page) => Ok(page.as_array().is_some_and(|objects| !objects.is_empty())),
             Err(e) if missing(&e) => Ok(false),
             Err(e) => Err(e),
         }
@@ -124,6 +191,39 @@ impl R2Buckets {
 impl Provider<R2Bucket> for R2Buckets {
     const STABLE_ATTRS: &'static [&'static str] = &["name"];
 
+    /// Buckets under a name of the stage's shape: R2 keeps no marker. Only the default
+    /// jurisdiction: an [`R2Bucket`] cannot be placed in another.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<R2Bucket>>, ProviderError> {
+        let found = self.named_like(&scope.prefix()).await?;
+        Ok(found
+            .iter()
+            .filter_map(|b| {
+                let name = b.get("name")?.as_str()?;
+                scope.derived(name).then(|| {
+                    Listed::new(R2Bucket::named(name), bucket_attrs(name, b), Evidence::Name)
+                })
+            })
+            .collect())
+    }
+
+    /// R2 keeps a bucket that holds objects. One whose props do not empty it already is kept
+    /// unless `--empty-buckets`, which empties it first.
+    async fn nuking(
+        &self,
+        scope: &Scope<'_>,
+        mut props: R2Bucket,
+        attrs: &R2BucketAttrs,
+    ) -> Result<Nuking<R2Bucket>, ProviderError> {
+        if !self.holds_objects(&attrs.name).await? {
+            return Ok(Nuking::delete(props));
+        }
+        if !props.force_destroy && !scope.empty_buckets {
+            return Ok(Nuking::delete(props).keep("not empty; --empty-buckets deletes its objects"));
+        }
+        props.force_destroy = true;
+        Ok(Nuking::delete(props).note("with its objects"))
+    }
+
     fn diff(&self, news: &R2Bucket, olds: &R2Bucket, _attrs: Option<&R2BucketAttrs>) -> Diff {
         if news.name != olds.name || news.location_hint != olds.location_hint {
             // A fixed name kept across the change cannot be held by two buckets at once.
@@ -134,30 +234,65 @@ impl Provider<R2Bucket> for R2Buckets {
         }
     }
 
+    /// Found by its recorded name or by one derived from its instance id, the bucket is this
+    /// stage's. A bucket under a fixed name carries no marker, so without a record it is
+    /// [`Owner::Unmarked`].
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &R2Bucket,
+        attrs: Option<&R2BucketAttrs>,
+    ) -> Result<Observed<R2BucketAttrs>, ProviderError> {
+        let derived = props.name.is_none();
+        if attrs.is_none() && derived && cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        let owner = if attrs.is_some() || derived { Owner::Ours } else { Owner::Unmarked };
+        Ok(match self.get(&bucket_name(cx, props, attrs)).await? {
+            Some(attrs) => Observed::Found { attrs, owner },
+            None => Observed::Gone,
+        })
+    }
+
     async fn reconcile(
         &self,
         cx: &Cx,
         news: &R2Bucket,
-        _prior: Option<Prior<'_, R2Bucket>>,
+        prior: Option<Prior<'_, R2Bucket>>,
     ) -> Result<R2BucketAttrs, ProviderError> {
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_BUCKET_NAME));
-        if !self.exists(&name).await? {
-            let mut body = json!({ "name": name });
-            if let Some(hint) = &news.location_hint {
-                set(&mut body, "locationHint", json!(hint));
-            }
-            match self.api.call(&Request::post("/r2/buckets", body)).await {
-                Ok(_) => {}
-                Err(e) if e.has_code(ALREADY_YOURS) => {}
-                // An earlier attempt (or this one, its answer lost) may have created it after all.
-                Err(e) => {
-                    if !self.exists(&name).await? {
-                        return Err(e.into());
-                    }
-                }
-            }
+        let what = format!("R2 bucket {name}");
+        if let Observed::Found { attrs, owner } =
+            self.read(cx, news, prior.map(|p| p.attrs)).await?
+        {
+            cx.claim(&what, &owner)?;
+            return Ok(attrs);
         }
-        Ok(R2BucketAttrs { name })
+        let mut body = json!({ "name": name });
+        if let Some(hint) = &news.location_hint {
+            set(&mut body, "locationHint", json!(hint));
+        }
+        let created = self.api.call(&Request::post("/r2/buckets", body)).await;
+        // Whose is the bucket there now: this create's, unless the name was already taken.
+        let owner = match &created {
+            Ok(_) => Owner::Ours,
+            // This attempt or an earlier one may have made it, its answer lost.
+            Err(e) if e.may_have_taken_effect() => Owner::Ours,
+            Err(e) if e.has_code(ALREADY_YOURS) && news.name.is_none() => Owner::Ours,
+            Err(e) if e.has_code(ALREADY_YOURS) => Owner::Unmarked,
+            Err(e) => return Err(e.clone().into()),
+        };
+        // Observe it again: the create's answer may not say where R2 placed it.
+        match self.get(&name).await? {
+            Some(attrs) => {
+                cx.claim(&what, &owner)?;
+                Ok(attrs)
+            }
+            None => Err(match created {
+                Err(e) => e.into(),
+                Ok(_) => ProviderError::new(format!("{what} was created but cannot be found")),
+            }),
+        }
     }
 
     async fn delete(

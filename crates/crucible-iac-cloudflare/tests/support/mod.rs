@@ -7,7 +7,10 @@
 //!   sends;
 //! - an upload must bind D1 databases and queues that exist, and declare (in `exports`) every
 //!   Durable Object class the script already has, plus any its bindings name;
-//! - secrets an upload leaves out are kept until deleted;
+//! - secrets an upload leaves out are kept until deleted; a script's settings report its bindings
+//!   (secrets by name only, D1 databases by `id`, Durable Object namespaces with their
+//!   `namespace_id`), compatibility date and flags, tags and observability, and the script list
+//!   its etag, which every upload changes;
 //! - a script with a queue consumer cannot be deleted (10064), nor can a queue or database
 //!   something still uses;
 //! - a database's `/query` runs migrations: it records each in `d1_migrations` and refuses to
@@ -15,7 +18,10 @@
 //! - an account has at most one Secrets Store, deleted only when it holds no secrets; secret names
 //!   are unique in a store, at most 100 secrets per account; values are written and never read
 //!   back; a created or edited secret is `pending` until it has been read once, and an upload
-//!   binding a secret that is not `active` is refused.
+//!   binding a secret that is not `active` is refused;
+//! - a database's `d1_migrations` cannot be read before something creates it.
+//!
+//! Tests change it out-of-band through its fields, as someone with the dashboard would.
 //!
 //! Faults can be injected at any request: before it takes effect, or after (the answer is lost).
 #![allow(dead_code)]
@@ -26,10 +32,16 @@ use std::time::Duration;
 
 use crucible_iac::seal::{Key, StateKey};
 use crucible_iac::{
-    Engine, Error, Lock, MemoryStore, Plan, Report, Stack, StageId, StateStore, StoreError,
+    Drift, Engine, Error, Lock, MemoryStore, Plan, PlanOptions, Report, Stack, StageId, StateStore,
+    StoreError,
 };
+
+pub mod script;
+// Not every suite uses the shared script.
 use crucible_iac_cloudflare::{Api, Body, Method, Request, Response, Retry, Transport, providers};
 use futures_util::future::LocalBoxFuture;
+#[allow(unused_imports)]
+pub use script::*;
 use serde_json::{Value as Json, json};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +52,30 @@ pub struct Script {
     pub classes: BTreeSet<String>,
     pub secrets: BTreeSet<String>,
     pub workers_dev: bool,
+    pub tags: Vec<String>,
+    pub compatibility_date: String,
+    pub compatibility_flags: Vec<String>,
+    pub observability: bool,
+    pub etag: String,
+}
+
+impl Script {
+    /// A script uploaded outside crucible: one module, no bindings, tagged with `tags`.
+    pub fn outside(tags: &[&str]) -> Self {
+        Self {
+            main: "index.js".into(),
+            modules: BTreeMap::from([("index.js".into(), "export default {}".into())]),
+            bindings: Vec::new(),
+            classes: BTreeSet::new(),
+            secrets: BTreeSet::new(),
+            workers_dev: false,
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            compatibility_date: "2025-01-01".into(),
+            compatibility_flags: Vec::new(),
+            observability: false,
+            etag: "etag-outside".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +99,7 @@ pub struct StoreSecret {
     pub value: String,
     pub scopes: Vec<String>,
     pub status: &'static str,
+    pub comment: String,
 }
 
 /// The real account's limit while Secrets Store is in beta.
@@ -86,6 +123,10 @@ pub struct Cloudflare {
     /// R2 bucket name → its object keys. A new bucket holds three objects, as if a Worker had
     /// written to it, so deleting it takes `force_destroy`.
     pub buckets: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// R2 bucket name → the location it was placed in (`WNAM` unless its create hinted another).
+    pub bucket_locations: RefCell<BTreeMap<String, String>>,
+    /// Databases whose `d1_migrations` table exists.
+    pub migration_tables: RefCell<BTreeSet<String>>,
     /// Bucket deletes that find an object a late writer just put there (an archiving alarm
     /// outliving its Worker), counting down.
     pub late_writes: Cell<u32>,
@@ -139,6 +180,83 @@ impl Cloudflare {
         format!("{prefix}-{}", self.next_id.get())
     }
 
+    /// The full name of the script whose name without its instance suffix is `base`.
+    pub fn script_named(&self, base_name: &str) -> String {
+        self.scripts.borrow().keys().find(|n| base(n) == base_name).cloned().unwrap()
+    }
+
+    /// The id of the database whose name without its instance suffix is `base`.
+    pub fn database_named(&self, base_name: &str) -> String {
+        let databases = self.databases.borrow();
+        databases.iter().find(|(_, (n, _))| base(n) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// The id of the queue whose name without its instance suffix is `base`.
+    pub fn queue_named(&self, base_name: &str) -> String {
+        let queues = self.queues.borrow();
+        queues.iter().find(|(_, q)| base(&q.name) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// The full name of the bucket whose name without its instance suffix is `base`.
+    pub fn bucket_named(&self, base_name: &str) -> String {
+        self.buckets.borrow().keys().find(|n| base(n) == base_name).cloned().unwrap()
+    }
+
+    /// The id of the store secret whose name without its instance suffix is `base`.
+    pub fn secret_named(&self, base_name: &str) -> String {
+        let secrets = self.store_secrets.borrow();
+        secrets.iter().find(|(_, s)| base(&s.name) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// A bucket made outside crucible, holding no objects.
+    pub fn add_bucket(&self, name: &str) {
+        self.buckets.borrow_mut().insert(name.into(), BTreeSet::new());
+        self.bucket_locations.borrow_mut().insert(name.into(), "ENAM".into());
+    }
+
+    /// A database made outside crucible. Its id.
+    pub fn add_database(&self, name: &str) -> String {
+        let id = self.id("d1");
+        self.databases.borrow_mut().insert(id.clone(), (name.into(), None));
+        id
+    }
+
+    /// A queue made outside crucible, with Cloudflare's default settings. Its id.
+    pub fn add_queue(&self, name: &str) -> String {
+        let id = self.id("q");
+        let settings = json!({
+            "delivery_delay": 0,
+            "delivery_paused": false,
+            "message_retention_period": 345_600,
+        });
+        self.queues.borrow_mut().insert(id.clone(), Queue { name: name.into(), settings });
+        id
+    }
+
+    /// The account's Secrets Store, made outside crucible. Its id.
+    pub fn add_store(&self, name: &str) -> String {
+        let id = self.id("store");
+        self.stores.borrow_mut().insert(id.clone(), name.into());
+        id
+    }
+
+    /// An active secret in `store`, made outside crucible with `comment`. Its id.
+    pub fn add_secret(&self, store: &str, name: &str, comment: &str) -> String {
+        let id = self.id("secret");
+        self.store_secrets.borrow_mut().insert(
+            id.clone(),
+            StoreSecret {
+                store: store.into(),
+                name: name.into(),
+                value: "theirs".into(),
+                scopes: vec!["workers".into()],
+                status: "active",
+                comment: comment.into(),
+            },
+        );
+        id
+    }
+
     /// The account's contents with ids and instance suffixes left out: equal for two runs that
     /// built the same infrastructure.
     pub fn shape(&self) -> Vec<String> {
@@ -182,8 +300,16 @@ impl Cloudflare {
                 })
                 .collect();
             let main = script.modules.get(&script.main).map_or(0, String::len);
+            // Instance ids depend on how many plans a run took, so the instance tag is left out.
+            let tags: Vec<&str> = script
+                .tags
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !t.starts_with("crucible:instance:"))
+                .collect();
             shape.push(format!(
-                "script {} main={main}b classes={:?} bindings={bindings:?} secrets={:?} workers_dev={}",
+                "script {} main={main}b classes={:?} bindings={bindings:?} secrets={:?} workers_dev={} \
+                 tags={tags:?}",
                 base(name),
                 script.classes,
                 script.secrets,
@@ -208,10 +334,11 @@ impl Cloudflare {
         for secret in self.store_secrets.borrow().values() {
             let store = stores.get(&secret.store).map_or("?".into(), |name| base(name));
             shape.push(format!(
-                "store-secret {} in {store} scopes={:?} value={}",
+                "store-secret {} in {store} scopes={:?} value={} comment={:?}",
                 base(&secret.name),
                 secret.scopes,
-                secret.value
+                secret.value,
+                secret.comment
             ));
         }
         for consumer in self.consumers.borrow().values() {
@@ -234,6 +361,42 @@ impl Cloudflare {
         };
         match (request.method, segments.as_slice()) {
             (Method::Get, ["workers", "subdomain"]) => Ok(json!({ "subdomain": "acme" })),
+            (Method::Get, ["workers", "scripts"]) => Ok(Json::Array(
+                self.scripts
+                    .borrow()
+                    .iter()
+                    .map(|(name, s)| {
+                        json!({ "id": name, "etag": s.etag, "tag": format!("tag-{name}"), "tags": s.tags })
+                    })
+                    .collect(),
+            )),
+            // Every class a script declares is a namespace of that script.
+            (Method::Get, ["workers", "durable_objects", "namespaces"]) => Ok(Json::Array(
+                self.scripts
+                    .borrow()
+                    .iter()
+                    .flat_map(|(name, s)| {
+                        s.classes.iter().map(move |class| {
+                            json!({ "id": format!("ns-{name}-{class}"), "name": format!("{name}_{class}"),
+                                    "script": name, "class": class, "use_sqlite": true })
+                        })
+                    })
+                    .collect(),
+            )),
+            (Method::Get, ["workers", "scripts", name, "settings"]) => {
+                match self.scripts.borrow().get(*name) {
+                    Some(script) => Ok(settings_json(script)),
+                    None => not_found(10007, "script"),
+                }
+            }
+            (Method::Get, ["workers", "scripts", name, "subdomain"]) => {
+                match self.scripts.borrow().get(*name) {
+                    Some(script) => {
+                        Ok(json!({ "enabled": script.workers_dev, "previews_enabled": false }))
+                    }
+                    None => not_found(10007, "script"),
+                }
+            }
             (Method::Put, ["workers", "scripts", name]) => self.upload(name, request),
             (Method::Delete, ["workers", "scripts", name]) => {
                 if !self.scripts.borrow().contains_key(*name) {
@@ -288,7 +451,9 @@ impl Cloudflare {
                 Ok(json!({ "uuid": id, "name": name }))
             }
             (Method::Get, ["d1", "database", id]) => match self.databases.borrow().get(*id) {
-                Some((name, _)) => Ok(json!({ "uuid": id, "name": name })),
+                Some((name, _)) => {
+                    Ok(json!({ "uuid": id, "name": name, "jurisdiction": "default", "num_tables": 2 }))
+                }
                 None => not_found(7404, "database"),
             },
             (Method::Delete, ["d1", "database", id]) => {
@@ -300,6 +465,7 @@ impl Cloudflare {
                 }
                 self.databases.borrow_mut().remove(*id);
                 self.migrations.borrow_mut().remove(*id);
+                self.migration_tables.borrow_mut().remove(*id);
                 Ok(Json::Null)
             }
             (Method::Post, ["d1", "database", id, "query"]) => {
@@ -310,9 +476,13 @@ impl Cloudflare {
                 let mut migrations = self.migrations.borrow_mut();
                 let applied = migrations.entry((*id).to_owned()).or_default();
                 const RECORD: &str = "INSERT INTO d1_migrations (name) values ('";
+                let table = self.migration_tables.borrow().contains(*id);
                 let results: Vec<Json> =
                     if sql.starts_with("CREATE TABLE IF NOT EXISTS d1_migrations") {
+                        self.migration_tables.borrow_mut().insert((*id).to_owned());
                         Vec::new()
+                    } else if !table {
+                        return bad(7500, "no such table: d1_migrations: SQLITE_ERROR");
                     } else if sql.starts_with("SELECT name FROM d1_migrations") {
                         applied.iter().map(|name| json!({ "name": name })).collect()
                     } else if let Some(at) = sql.find(RECORD) {
@@ -331,9 +501,23 @@ impl Cloudflare {
                     };
                 Ok(json!([{ "results": results, "success": true, "meta": {} }]))
             }
+            // The list carries each queue's consumers, as Cloudflare's does.
             (Method::Get, ["queues"]) => {
-                let all: Vec<Json> =
-                    self.queues.borrow().iter().map(|(id, q)| queue_json(id, q)).collect();
+                let consumers = self.consumers.borrow();
+                let all: Vec<Json> = self
+                    .queues
+                    .borrow()
+                    .iter()
+                    .map(|(id, q)| {
+                        let mut queue = queue_json(id, q);
+                        queue["consumers"] = consumers
+                            .iter()
+                            .filter(|(_, c)| c.queue == *id)
+                            .map(|(cid, c)| consumer_json(cid, c))
+                            .collect();
+                        queue
+                    })
+                    .collect();
                 Ok(Json::Array(all))
             }
             (Method::Post, ["queues"]) => {
@@ -430,8 +614,37 @@ impl Cloudflare {
                     None => not_found(11010, "consumer"),
                 }
             }
+            // Two buckets a page, by name, after the cursor (the last name of the page before).
+            (Method::Get, ["r2", "buckets"]) => {
+                let query = |key: &str| request.query.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                let contains = query("name_contains").cloned().unwrap_or_default();
+                let after = query("cursor").cloned().unwrap_or_default();
+                let names: Vec<String> = self
+                    .buckets
+                    .borrow()
+                    .keys()
+                    .filter(|n| n.contains(contains.as_str()) && n.as_str() > after.as_str())
+                    .cloned()
+                    .collect();
+                let page: Vec<Json> = names
+                    .iter()
+                    .take(2)
+                    .map(|name| {
+                        let location = self.bucket_locations.borrow().get(name).cloned().unwrap_or_default();
+                        json!({ "name": name, "creation_date": "2026-12-13T00:00:00Z",
+                                "location": location, "storage_class": "Standard" })
+                    })
+                    .collect();
+                let cursor = if names.len() > 2 { names.get(1).cloned().unwrap_or_default() } else { String::new() };
+                Ok(json!({ "$cursor": cursor, "$result": { "buckets": page } }))
+            }
             (Method::Get, ["r2", "buckets", name]) => match self.buckets.borrow().get(*name) {
-                Some(_) => Ok(json!({ "name": name, "location": "WNAM" })),
+                Some(_) => Ok(json!({
+                    "name": name,
+                    "creation_date": "2026-12-13T00:00:00Z",
+                    "location": self.bucket_locations.borrow().get(*name).cloned().unwrap_or_default(),
+                    "storage_class": "Standard",
+                })),
                 None => not_found(10006, "bucket"),
             },
             (Method::Post, ["r2", "buckets"]) => {
@@ -442,6 +655,8 @@ impl Cloudflare {
                 }
                 let objects = (1..=3).map(|i| format!("seed/{i}.jsonl")).collect();
                 buckets.insert(name.clone(), objects);
+                let location = body["locationHint"].as_str().unwrap_or("wnam").to_uppercase();
+                self.bucket_locations.borrow_mut().insert(name.clone(), location);
                 Ok(json!({ "name": name }))
             }
             (Method::Delete, ["r2", "buckets", name]) => {
@@ -540,6 +755,7 @@ impl Cloudflare {
                         value: secret["value"].as_str().unwrap_or_default().to_owned(),
                         scopes: scopes_of(&secret["scopes"]),
                         status: "pending",
+                        comment: secret["comment"].as_str().unwrap_or_default().to_owned(),
                     };
                     created.push(secret_json(&id, &secret));
                     secrets.insert(id, secret);
@@ -568,6 +784,9 @@ impl Cloudflare {
                 }
                 if body["scopes"].is_array() {
                     secret.scopes = scopes_of(&body["scopes"]);
+                }
+                if let Some(comment) = body["comment"].as_str() {
+                    secret.comment = comment.to_owned();
                 }
                 secret.status = "pending";
                 Ok(secret_json(id, secret))
@@ -669,12 +888,67 @@ impl Cloudflare {
         // Secrets the upload leaves out are kept.
         secrets.extend(existing.map(|s| s.secrets.clone()).unwrap_or_default());
         let workers_dev = existing.is_some_and(|s| s.workers_dev);
+        let strings = |field: &str| -> Vec<String> {
+            metadata[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let etag = format!("etag-{}", self.request_count());
         scripts.insert(
             name.to_owned(),
-            Script { main, modules, bindings: bindings.clone(), classes, secrets, workers_dev },
+            Script {
+                main,
+                modules,
+                bindings: bindings.clone(),
+                classes,
+                secrets,
+                workers_dev,
+                tags: strings("tags"),
+                compatibility_date: metadata["compatibility_date"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                compatibility_flags: strings("compatibility_flags"),
+                observability: metadata["observability"]["enabled"].as_bool().unwrap_or(false),
+                etag: etag.clone(),
+            },
         );
-        Ok(json!({ "id": name, "etag": format!("etag-{}", self.request_count()) }))
+        Ok(json!({ "id": name, "etag": etag }))
     }
+}
+
+/// A script's settings as the API reports them: secrets by name only, D1 databases by `id`, and
+/// Durable Object namespaces with their `namespace_id`.
+fn settings_json(script: &Script) -> Json {
+    let mut bindings: Vec<Json> = script
+        .bindings
+        .iter()
+        .filter(|b| b["type"] != "secret_text")
+        .map(|b| match b["type"].as_str().unwrap_or_default() {
+            "d1" => json!({ "type": "d1", "name": b["name"], "id": b["database_id"] }),
+            "durable_object_namespace" => json!({
+                "type": "durable_object_namespace",
+                "name": b["name"],
+                "class_name": b["class_name"],
+                "namespace_id": format!("ns-{}", b["class_name"].as_str().unwrap_or_default()),
+            }),
+            _ => b.clone(),
+        })
+        .collect();
+    bindings.extend(script.secrets.iter().map(|s| json!({ "type": "secret_text", "name": s })));
+    json!({
+        "bindings": bindings,
+        "compatibility_date": script.compatibility_date,
+        "compatibility_flags": script.compatibility_flags,
+        "tags": script.tags,
+        "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
+        "usage_model": "standard",
+        "logpush": false,
+    })
 }
 
 fn store_json(id: &str, name: &str) -> Json {
@@ -684,7 +958,7 @@ fn store_json(id: &str, name: &str) -> Json {
 /// A secret as the API describes it: never with its value.
 fn secret_json(id: &str, secret: &StoreSecret) -> Json {
     json!({ "id": id, "name": secret.name, "store_id": secret.store, "scopes": secret.scopes,
-            "status": secret.status, "comment": "", "created": "", "modified": "" })
+            "status": secret.status, "comment": secret.comment, "created": "", "modified": "" })
 }
 
 fn scopes_of(scopes: &Json) -> Vec<String> {
@@ -748,6 +1022,12 @@ impl Transport for Fake {
                     Ok(Json::Array(items)) => {
                         Response { status: 200, body: paged(request, items), retry_after: None }
                     }
+                    Ok(Json::Object(mut all)) if all.contains_key("$cursor") => Response {
+                        status: 200,
+                        body: json!({ "success": true, "errors": [], "result": all.remove("$result"),
+                                      "result_info": { "cursor": all.remove("$cursor"), "per_page": 2 } }),
+                        retry_after: None,
+                    },
                     Ok(Json::Object(mut all)) if all.contains_key("$all") => Response {
                         status: 200,
                         body: json!({ "success": true, "errors": [], "result": all.remove("$all") }),
@@ -865,6 +1145,11 @@ pub struct World {
 }
 
 impl World {
+    /// A world with no state on `cloud`, as if another world's state were lost.
+    pub fn on(cloud: std::rc::Rc<Cloudflare>) -> Self {
+        Self { cloud, ..Self::default() }
+    }
+
     /// A world whose state is sealed with a random key.
     pub fn sealed() -> Self {
         Self { key: Some(Key::generate().unwrap()), ..Self::default() }
@@ -891,6 +1176,11 @@ impl World {
     pub fn engine(&self) -> Engine<&MemoryStore> {
         self.engine_on(&self.store, &self.api())
     }
+
+    /// What `drift` reports for the stage.
+    pub fn drift(&self) -> Drift {
+        pollster::block_on(self.engine().drift(&stage(), &[])).unwrap()
+    }
 }
 
 /// Plan and apply `program` (or a destroy) on `engine`.
@@ -898,13 +1188,22 @@ pub fn run<S: StateStore>(
     engine: &Engine<S>,
     program: Option<&dyn Fn(&mut Stack)>,
 ) -> Result<(Plan, Report), Error> {
+    run_with(engine, program, PlanOptions::default())
+}
+
+/// [`run`], planning with `options` (`--refresh`, `--adopt`).
+pub fn run_with<S: StateStore>(
+    engine: &Engine<S>,
+    program: Option<&dyn Fn(&mut Stack)>,
+    options: PlanOptions,
+) -> Result<(Plan, Report), Error> {
     pollster::block_on(async {
         let session = engine.open(&stage()).await?;
         let plan = match program {
             Some(program) => {
                 let mut stack = session.stack().await;
                 program(&mut stack);
-                session.plan(&stack).await?
+                session.plan_with_options(&stack, &[], options).await?
             }
             None => session.plan_destroy().await?,
         };

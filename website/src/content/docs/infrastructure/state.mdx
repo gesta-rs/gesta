@@ -27,7 +27,7 @@ every time, or it will not find its state and will plan to create everything aga
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "fqn": "web/site",
   "resource_type": "Example.Site",
   "instance_id": "i0002",
@@ -38,6 +38,7 @@ every time, or it will not find its state and will plan to create everything aga
   },
   "attrs": {
     "id": "s2",
+    "title": "Shop",
     "url": "https://shop-dev-web-site-i0002.example"
   },
   "upstream": [
@@ -52,18 +53,20 @@ characters; this example uses short fixed ones.
 
 | field | holds |
 |---|---|
-| `format` | the row format, `1`; a row with a newer format is refused rather than misread |
+| `format` | the row format, `2`; a row with a newer format is refused rather than misread |
 | `fqn`, `resource_type` | the resource's id and type |
 | `instance_id` | the current copy's [instance id](/infrastructure/stacks-and-resources/#physical-names) |
 | `status` | where the resource is in its lifecycle (below) |
 | `props`, `attrs` | what was applied, and what the cloud reported |
 | `upstream` | the resources these props referred to |
 | `prior` | while updating: what was applied before the update began |
-| `old` | copies left by a replace, still to be deleted |
+| `old` | copies left by a replace, still to be deleted (or forgotten, if `retained`) |
 | `delete_first` | while replacing: delete the old copies before creating the new one |
-| `protected` | no plan may delete or replace it |
+| `removal` | `retain` (forgotten instead of deleted) or `protect` (never deleted or replaced); `destroy` is left out |
 
-Empty and false fields are left out.
+Empty and false fields are left out. Format-1 rows, written by older versions, hold
+`protected: true` in place of `removal`. They still read, and are written as format 2 the next time
+they change. An older version refuses a format-2 row rather than drop a policy it cannot read.
 
 A deploy whose every step succeeded also writes `.outputs.json`, the stage's **outputs record**:
 its outputs as that deploy resolved them, for other stages'

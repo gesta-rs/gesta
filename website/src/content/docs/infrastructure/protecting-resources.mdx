@@ -1,12 +1,15 @@
 ---
 title: Protecting resources
-description: Stack::protect keeps a resource from ever being deleted or replaced by a plan, until you lift it on purpose.
+description: Stack::protect keeps a resource from ever being deleted or replaced by a plan; Stack::retain lets the stage forget a resource without deleting it.
 sidebar:
   order: 4
 ---
 
 Some resources hold data that a deploy must never lose: an app's history in its R2 archive, a
-database of record. Protect them.
+database of record. Protect them. Others must outlive the stage that made them: retain them.
+
+Each resource has one removal policy, kept in its state row: `destroy` (the default), `protect` or
+`retain`.
 
 ## Protect a resource
 
@@ -79,6 +82,66 @@ Unprotected archive in bank/alice. A deploy that protects it again will.
 The next deploy of a program that still protects the resource marks it protected again. An id that
 is not a protected resource of the stage prints `… is not a protected resource of …; nothing
 changed.` and exits with 1.
+
+## Retain
+
+```rust snippet="website/snippets/tests/infrastructure.rs#retain"
+```
+
+`Stack::retain(&handle)` keeps a resource in the cloud when the stage lets go of it. A plan that
+no longer declares it, or a `destroy`, **forgets** it instead of deleting it:
+
+```text
+Destroy for shop/dev:
+  - forget                     archive  Example.Bucket
+  - delete                     logs     Example.Bucket
+0 to create, 0 to update, 0 to replace, 1 to delete, 1 to forget, 0 unchanged.
+  - forget                     archive  done
+  - delete                     logs     done
+2 done, 0 failed, 0 blocked, 0 deferred.
+```
+
+A forget removes the row and calls no provider. The bucket stays in the account, out of crucible's
+reach. Use it for a resource handed on to something else, such as a bucket another system goes on
+reading.
+
+A replace that creates the new copy first forgets the old copy instead of deleting it. A replace
+that deletes first is refused, because it would delete the only copy:
+
+```text
+error: the stack is invalid:
+  - "archive" is retained, and its change needs a delete-first replace, which deletes its only copy
+```
+
+Deploying without `stack.retain(..)` lifts the policy. The plan shows `unretain`, and no provider is
+called. A resource cannot be both protected and retained: the plan reports
+`"archive" cannot be both protected and retained`.
+
+## Forgetting one row
+
+`state forget ID` removes one resource's row and leaves the resource in the cloud, with any old
+copies its row recorded. It asks first unless `--yes`:
+
+```bash
+cargo run -p bank-infra -- state forget assets --stage alice
+```
+
+```text
+Forget assets in shop/dev? Its resources stay in the cloud, out of crucible's reach. [y/N] y
+Forgot assets in shop/dev. Its resources are still in the cloud.
+```
+
+A protected row is refused: `… is protected; unprotect it before forgetting it. Nothing changed.`
+If the program still declares the resource, the next plan creates a new copy under a new instance
+id. Under a fixed name, it finds the old one and needs `--adopt` to take it back; see
+[Adopting resources](/infrastructure/adopting/).
+
+## Row format 2
+
+The removal policy needs state format 2. Rows written by a crucible older than `retain` carry
+`protected: true` or `false`, and still read: `true` is `protect`, `false` is `destroy`. Every row
+written now is format 2, so an older crucible refuses it (`written in state format 2, but this
+version reads up to 1`) rather than read past a `retain` it does not know.
 
 ## Protection and `force_destroy`
 

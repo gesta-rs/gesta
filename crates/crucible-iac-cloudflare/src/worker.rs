@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crucible_core::bindings::{D1, R2, StoreSecret as StoreSecretKind};
-use crucible_iac::{Cx, Diff, Handle, Input, Prior, Provider, ProviderError, Resource, Secret};
+use crucible_iac::{
+    Cx, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
+    ProviderError, Resource, Scope, Secret,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -225,20 +228,80 @@ impl Resource for WorkerScript {
     type Attrs = WorkerScriptAttrs;
 }
 
+/// A Worker script as the account reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerScriptAttrs {
     pub name: String,
+    /// Changes with every upload of its code, crucible's or anyone's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// The classes its uploads declared. Cloudflare does not report them, so a read keeps the
+    /// recorded ones ([`WorkerScripts`]' `UNOBSERVED`).
     #[serde(default)]
     pub durable_object_classes: Vec<String>,
-    /// Names of the secrets uploaded: Cloudflare keeps a secret an upload leaves out, so the
-    /// next upload deletes the ones no longer declared.
+    /// Names of its secrets, sorted. Cloudflare keeps a secret an upload leaves out, so the next
+    /// upload deletes the ones no longer declared.
     #[serde(default)]
     pub secrets: Vec<String>,
     /// The workers.dev URL, if enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default)]
+    pub compatibility_date: String,
+    /// Sorted.
+    #[serde(default)]
+    pub compatibility_flags: Vec<String>,
+    /// By name.
+    #[serde(default)]
+    pub bindings: Vec<BindingAttrs>,
+    /// Sorted: crucible's markers (`crucible`, `crucible:stack:…`, `crucible:stage:…`,
+    /// `crucible:fqn:…`, `crucible:instance:…`) and any others.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub observability: bool,
+    #[serde(default)]
+    pub workers_dev: bool,
+}
+
+/// A binding as the account reports it: what it points at, but never a secret's value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingAttrs {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The class, database id, queue or bucket name, var text, or `store_id/secret_name`; none
+    /// for a secret, or a kind of binding crucible does not make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl BindingAttrs {
+    /// The binding an upload's metadata or a script's settings describe. Settings name a D1
+    /// database by `id` where uploads say `database_id`.
+    fn of(json: &Json) -> Option<Self> {
+        let field = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_owned);
+        let kind = field("type")?;
+        let target = match kind.as_str() {
+            "durable_object_namespace" => field("class_name"),
+            "d1" => field("id").or_else(|| field("database_id")),
+            "queue" => field("queue_name"),
+            "r2_bucket" => field("bucket_name"),
+            "plain_text" => field("text"),
+            "secrets_store_secret" => {
+                field("store_id").zip(field("secret_name")).map(|(s, n)| format!("{s}/{n}"))
+            }
+            _ => None,
+        };
+        Some(Self { name: field("name")?, kind, target })
+    }
+
+    /// The bindings `json` lists, by name.
+    fn all(json: &[Json]) -> Vec<Self> {
+        let mut bindings: Vec<Self> = json.iter().filter_map(Self::of).collect();
+        bindings.sort_by(|a, b| a.name.cmp(&b.name));
+        bindings
+    }
 }
 
 impl WorkerScript {
@@ -357,6 +420,12 @@ impl WorkerScript {
     }
 }
 
+fn sorted(items: &[String]) -> Vec<String> {
+    let mut items = items.to_vec();
+    items.sort();
+    items
+}
+
 fn sorted_unique(classes: &[String]) -> Vec<String> {
     let mut classes = classes.to_vec();
     classes.sort();
@@ -418,6 +487,58 @@ impl WorkerScripts {
         }
     }
 
+    /// The script's settings: none if there is no script `name`.
+    async fn settings(&self, name: &str) -> Result<Option<Json>, ApiError> {
+        match self.api.call(&Request::get(format!("/workers/scripts/{name}/settings"))).await {
+            Ok(settings) => Ok(Some(settings)),
+            Err(e) if e.is_not_found() || e.has_code(10007) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The script under the name `props` (or `attrs`) gives it, as its settings report it, and
+    /// whose its tags say it is.
+    async fn observe(
+        &self,
+        cx: &Cx,
+        props: &WorkerScript,
+        attrs: Option<&WorkerScriptAttrs>,
+    ) -> Result<Option<(String, Json, Owner)>, ApiError> {
+        let derived = props.name.is_none();
+        if attrs.is_none() && derived && cx.fresh() {
+            return Ok(None);
+        }
+        let name = attrs
+            .map(|a| a.name.clone())
+            .or_else(|| props.name.clone())
+            .unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
+        let Some(settings) = self.settings(&name).await? else { return Ok(None) };
+        let owner = owner_of(cx, &strings(&settings, "tags"));
+        Ok(Some((name, settings, owner)))
+    }
+
+    /// The script's etag, from the account's script list.
+    async fn etag(&self, name: &str) -> Result<Option<String>, ApiError> {
+        let scripts = self.api.list(&Request::get("/workers/scripts")).await?;
+        Ok(scripts
+            .iter()
+            .find(|s| s.get("id").and_then(Json::as_str) == Some(name))
+            .and_then(|s| s.get("etag")?.as_str())
+            .map(str::to_owned))
+    }
+
+    /// Whether the script is served on workers.dev.
+    async fn on_workers_dev(&self, name: &str) -> Result<bool, ApiError> {
+        let request = Request::get(format!("/workers/scripts/{name}/subdomain"));
+        let subdomain = self.api.call(&request).await?;
+        Ok(subdomain.get("enabled").and_then(Json::as_bool).unwrap_or(false))
+    }
+
+    async fn url(&self, name: &str) -> Result<String, ApiError> {
+        let subdomain = self.api.workers_subdomain().await?;
+        Ok(format!("https://{name}.{subdomain}.workers.dev"))
+    }
+
     /// Set the script's workers.dev route to `enabled`, returning its URL if enabled.
     async fn workers_dev(&self, name: &str, enabled: bool) -> Result<Option<String>, ApiError> {
         let request = Request::post(
@@ -439,21 +560,172 @@ impl WorkerScripts {
         if !enabled {
             return Ok(None);
         }
-        let subdomain = self.api.workers_subdomain().await?;
-        Ok(Some(format!("https://{name}.{subdomain}.workers.dev")))
+        Ok(Some(self.url(name).await?))
     }
 }
 
-fn tags(cx: &Cx) -> Json {
-    json!([
-        "crucible",
+/// The strings in `json[field]`.
+fn strings(json: &Json, field: &str) -> Vec<String> {
+    let items = json.get(field).and_then(Json::as_array).into_iter().flatten();
+    items.filter_map(Json::as_str).map(str::to_owned).collect()
+}
+
+/// The tags every upload sends: they mark the script as this stack, stage, resource and copy's.
+/// Tags cannot hold `,` or `&`, and stack, stage and fqn segments cannot either.
+fn tags(cx: &Cx) -> Vec<String> {
+    vec![
+        "crucible".to_owned(),
         format!("crucible:stack:{}", cx.stack()),
         format!("crucible:stage:{}", cx.stage()),
-    ])
+        format!("crucible:fqn:{}", cx.fqn()),
+        format!("crucible:instance:{}", cx.instance_id()),
+    ]
+}
+
+/// The account's scripts whose `crucible:stack:` and `crucible:stage:` tags name `scope`, as
+/// the script list describes them.
+pub(crate) async fn tagged_scripts(api: &Api, scope: &Scope<'_>) -> Result<Vec<Json>, ApiError> {
+    let stack = format!("crucible:stack:{}", scope.stack);
+    let stage = format!("crucible:stage:{}", scope.stage);
+    let scripts = api.list(&Request::get("/workers/scripts")).await?;
+    Ok(scripts
+        .into_iter()
+        .filter(|s| {
+            let tags = strings(s, "tags");
+            tags.contains(&stack) && tags.contains(&stage)
+        })
+        .collect())
+}
+
+/// Whose a script is, by its tags: this resource's when they name its stack and stage, and its
+/// fqn or none (scripts deployed before fqn tags); someone else's when they name another.
+fn owner_of(cx: &Cx, tags: &[String]) -> Owner {
+    let tag = |prefix: &str| tags.iter().find_map(|t| t.strip_prefix(prefix));
+    let (stack, stage, fqn) =
+        (tag("crucible:stack:"), tag("crucible:stage:"), tag("crucible:fqn:"));
+    if stack.is_none() && stage.is_none() && fqn.is_none() {
+        return Owner::Unmarked;
+    }
+    if stack == Some(cx.stack()) && stage == Some(cx.stage()) && fqn.is_none_or(|f| f == cx.fqn()) {
+        return Owner::Ours;
+    }
+    let stage = format!("{}/{}", stack.unwrap_or("?"), stage.unwrap_or("?"));
+    Owner::Other(match fqn {
+        Some(fqn) => format!("{stage} {fqn}"),
+        None => stage,
+    })
 }
 
 impl Provider<WorkerScript> for WorkerScripts {
     const STABLE_ATTRS: &'static [&'static str] = &["name"];
+    const UNOBSERVED: &'static [&'static str] = &["durable_object_classes"];
+    /// After the consumers that run it, before what it binds.
+    const NUKE_RANK: Option<u8> = Some(1);
+
+    /// Scripts whose tags name the stage: every upload since crucible's first tags them.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<WorkerScript>>, ProviderError> {
+        let scripts = tagged_scripts(&self.api, scope).await?;
+        Ok(scripts
+            .iter()
+            .filter_map(|s| {
+                let name = s.get("id")?.as_str()?.to_owned();
+                let props = WorkerScript {
+                    name: Some(name.clone()),
+                    main_module: String::new(),
+                    modules: Vec::new(),
+                    compatibility_date: String::new(),
+                    compatibility_flags: Vec::new(),
+                    bindings: Vec::new(),
+                    durable_object_classes: Vec::new(),
+                    workers_dev: false,
+                    observability: false,
+                };
+                let attrs = WorkerScriptAttrs {
+                    etag: s.get("etag").and_then(Json::as_str).map(str::to_owned),
+                    durable_object_classes: Vec::new(),
+                    secrets: Vec::new(),
+                    url: None,
+                    compatibility_date: String::new(),
+                    compatibility_flags: Vec::new(),
+                    bindings: Vec::new(),
+                    tags: sorted(&strings(s, "tags")),
+                    observability: false,
+                    workers_dev: false,
+                    name,
+                };
+                Some(Listed::new(props, attrs, Evidence::Tags))
+            })
+            .collect())
+    }
+
+    /// Deleting a script deletes its Durable Object namespaces and their data: the note names
+    /// them.
+    async fn nuking(
+        &self,
+        _scope: &Scope<'_>,
+        props: WorkerScript,
+        attrs: &WorkerScriptAttrs,
+    ) -> Result<Nuking<WorkerScript>, ProviderError> {
+        let namespaces =
+            self.api.list(&Request::get("/workers/durable_objects/namespaces")).await?;
+        let mut classes: Vec<&str> = namespaces
+            .iter()
+            .filter(|n| n.get("script").and_then(Json::as_str) == Some(attrs.name.as_str()))
+            .filter_map(|n| n.get("class")?.as_str())
+            .collect();
+        classes.sort_unstable();
+        Ok(match classes.as_slice() {
+            [] => Nuking::delete(props),
+            [class] => Nuking::delete(props)
+                .note(format!("with Durable Object namespace {class} (its data)")),
+            many => Nuking::delete(props)
+                .note(format!("with Durable Object namespaces {} (their data)", many.join(", "))),
+        })
+    }
+
+    /// The script by its recorded or declared name: its settings, workers.dev route and etag.
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &WorkerScript,
+        attrs: Option<&WorkerScriptAttrs>,
+    ) -> Result<Observed<WorkerScriptAttrs>, ProviderError> {
+        let Some((name, settings, owner)) = self.observe(cx, props, attrs).await? else {
+            return Ok(Observed::Gone);
+        };
+        let bindings =
+            settings.get("bindings").and_then(Json::as_array).cloned().unwrap_or_default();
+        let secrets = bindings
+            .iter()
+            .filter(|b| b.get("type").and_then(Json::as_str) == Some("secret_text"))
+            .filter_map(|b| b.get("name")?.as_str())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let workers_dev = self.on_workers_dev(&name).await?;
+        let attrs = WorkerScriptAttrs {
+            etag: self.etag(&name).await?,
+            durable_object_classes: attrs
+                .map(|a| a.durable_object_classes.clone())
+                .unwrap_or_default(),
+            secrets: sorted(&secrets),
+            url: if workers_dev { Some(self.url(&name).await?) } else { None },
+            compatibility_date: settings
+                .get("compatibility_date")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            compatibility_flags: sorted(&strings(&settings, "compatibility_flags")),
+            bindings: BindingAttrs::all(&bindings),
+            tags: sorted(&strings(&settings, "tags")),
+            observability: settings
+                .pointer("/observability/enabled")
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
+            workers_dev,
+            name,
+        };
+        Ok(Observed::Found { attrs, owner })
+    }
 
     fn diff(
         &self,
@@ -481,6 +753,20 @@ impl Provider<WorkerScript> for WorkerScripts {
         if let Some(prior) = &prior {
             check_classes(&name, &prior.attrs.durable_object_classes, &classes)
                 .map_err(ProviderError::new)?;
+        }
+
+        // Observe what is under the name, and whose it is, before uploading over it.
+        let mut kept = Vec::new();
+        if let Some((_, settings, owner)) =
+            self.observe(cx, news, prior.as_ref().map(|p| p.attrs)).await?
+        {
+            cx.claim(&format!("Worker {name}"), &owner)?;
+            let bindings = settings.get("bindings").and_then(Json::as_array).into_iter().flatten();
+            kept = bindings
+                .filter(|b| b.get("type").and_then(Json::as_str) == Some("secret_text"))
+                .filter_map(|b| b.get("name")?.as_str())
+                .map(str::to_owned)
+                .collect();
         }
 
         let mut bindings = Vec::new();
@@ -529,14 +815,13 @@ impl Provider<WorkerScript> for WorkerScripts {
             .upload(&Request::multipart(Method::Put, base.clone(), parts), binds_resources)
             .await?;
 
-        // Secrets dropped since the last upload are still there until deleted.
-        if let Some(prior) = &prior {
-            for old in prior.attrs.secrets.iter().filter(|s| !secrets.contains(s)) {
-                match self.api.call(&Request::delete(format!("{base}/secrets/{old}"))).await {
-                    Ok(_) => {}
-                    Err(e) if e.is_not_found() => {}
-                    Err(e) => return Err(e.into()),
-                }
+        // Secrets the upload leaves out are kept until deleted: those dropped since the last
+        // upload, and any a script taken over had.
+        for old in kept.iter().filter(|s| !secrets.contains(s)) {
+            match self.api.call(&Request::delete(format!("{base}/secrets/{old}"))).await {
+                Ok(_) => {}
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into()),
             }
         }
 
@@ -544,8 +829,14 @@ impl Provider<WorkerScript> for WorkerScripts {
         Ok(WorkerScriptAttrs {
             etag: uploaded.get("etag").and_then(Json::as_str).map(str::to_owned),
             durable_object_classes: classes,
-            secrets,
+            secrets: sorted(&secrets),
             url,
+            compatibility_date: news.compatibility_date.clone(),
+            compatibility_flags: sorted(&news.compatibility_flags),
+            bindings: BindingAttrs::all(&bindings),
+            tags: sorted(&tags(cx)),
+            observability: news.observability,
+            workers_dev: news.workers_dev,
             name,
         })
     }

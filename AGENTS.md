@@ -70,7 +70,19 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Secret source**: where `stack.secret(key)` looks (env, dotenv, a command, Infisical); a run asks
   its sources in order, and the first that holds the key wins.
 - **Write-ahead state**: each resource's row is written before every provider call, so an
-  interrupted run resumes. **Protect**: a protected resource is never deleted or replaced.
+  interrupted run resumes.
+- **Removal policy**: each row's `destroy`, `protect` or `retain`. A protected resource is never
+  deleted or replaced; a retained one is **forgotten** (its row removed, the resource left in the
+  cloud) where it would be deleted.
+- **Read**: a provider's look at a resource without changing it: its attrs as the cloud reports
+  them, or `Gone`, and an **owner** (`Ours`, `Unmarked`, `Other`) from its **markers** (a Worker's
+  `crucible:*` tags, a store secret's comment). A read right after a deploy equals the stored attrs.
+- **Drift**: what a read reports that differs from the stored attrs. `drift` reports it; `deploy
+  --refresh` repairs it through an ordinary plan.
+- **Adopt**: take over a resource found under a declared resource's name. Markers that name the
+  stage adopt without a flag; anything else needs `--adopt`.
+- **Nuke**: delete what one stage made without the program, found by markers, by names of its
+  derived shape and by state (the line's **evidence**); a dry run unless `--yes`.
 - **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
   The **keyring** (`.keyring.json`) holds the data key wrapped by each **key-encryption key**: a
   state key or a passphrase.
@@ -159,15 +171,21 @@ stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a run
 Follow Alchemy's reconciler doctrine:
 
 - `reconcile` is **one observe → ensure → sync flow** for create, update and resume alike. Never
-  branch the body into "create" and "update". Observed cloud state is authoritative; stored attrs are
-  a cache of stable identifiers.
+  branch the body into "create" and "update". The observe step is `read`, so the two never disagree.
+  Observed cloud state is authoritative; stored attrs record what the cloud last reported.
+- **Claim before any write**: `reconcile` passes what its read found to `Cx::claim`, which refuses a
+  resource that is not the stage's unless the step adopts it. Never upload or write over something
+  unclaimed.
+- `read` returns attrs in exactly the shape `reconcile` stores. Paths it cannot observe go in
+  `UNOBSERVED`. New attr fields are `#[serde(default)]`, so rows written before them still decode.
 - `delete` is **idempotent**: a resource that is already gone is success.
 - **Eventual consistency is retried with bounded backoff**, and a lost answer to a create is recovered
   by finding the resource by its physical name.
 - `diff` returns `Noop`, `Update` or `Replace { delete_first }`. Declare `STABLE_ATTRS`. The apply
   re-diffs with every value known and refuses a step more destructive than planned.
 - **Changes that destroy data are refused or explicit**: removing a Durable Object class is refused;
-  deleting a non-empty bucket needs `force_destroy`; `Stack::protect` blocks deletes and replaces.
+  deleting a non-empty bucket needs `force_destroy`; `Stack::protect` blocks deletes and replaces;
+  `nuke` keeps protected and retained resources and non-empty buckets.
 - **Physical names are derived** from stack, stage, id and instance id. Never from time or randomness.
 - Every provider runs against the fake account in `crates/crucible-iac-cloudflare/tests/providers.rs`
   (which enforces the real API's rules, with fault and crash suites) and in the live test.
@@ -227,7 +245,8 @@ Footguns:
 
 - **Touch only what crucible created**: resources whose names start with the stack's
   `{stack}-{stage}-` prefix, and the state Worker `crucible-state[-NAME]` a run deployed. The account holds unrelated Workers, buckets and databases: never modify
-  them, and never print their names.
+  them, and never print their names. `nuke` is scoped to one stage, but without state a colliding
+  prefix can list another stage's resources: read its dry run before `--yes`.
 - **Never print secrets or identifiers**: not `CLOUDFLARE_API_TOKEN`, not `CLOUDFLARE_ACCOUNT_ID`, not
   the account's workers.dev subdomain (write `<subdomain>`), not access keys, not
   `CRUCIBLE_STATE_TOKEN`, not a state Worker's URL. Pass a token to `curl`

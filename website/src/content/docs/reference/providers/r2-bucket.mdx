@@ -40,12 +40,25 @@ first. Either way, the old bucket's objects are not copied: the new bucket start
 | attribute | type | stable | value |
 |---|---|---|---|
 | `name` | `String` | yes | the bucket's name, which Worker bindings name |
+| `location` | `Option<String>` | no | where R2 placed it (`wnam`, `weur`, …), lowercased |
+| `jurisdiction` | `String` | no | `default`, `eu` or `fedramp` |
+| `storage_class` | `String` | no | `Standard` or `InfrequentAccess` |
+
+## Read and ownership
+
+The provider reads the bucket by name. A derived name for a new instance id is not looked up.
+
+A bucket carries no marker. It is the stage's (`Ours`) when state recorded it or its name is
+derived. Found under a fixed name with no row, it is `Unmarked`, so taking it over needs
+[`--adopt`](/infrastructure/adopting/).
 
 ## Reconcile
 
-The provider checks whether the bucket exists by name and creates it if not. R2's "already exists,
-and you own it" (code 10004) counts as created. Any other create error is followed by a second
-check: an earlier attempt whose answer was lost may have created it.
+The provider reads the bucket first and claims what it finds, then creates it if the read found
+none. R2's "already exists, and you own it" (code 10004) counts as created for a derived name, and
+as `Unmarked` for a fixed one. Any other create error is followed by a second check: an earlier
+attempt whose answer was lost may have created it. After a create the bucket is read again, since
+the create's answer may not carry its location.
 
 ## Delete
 
@@ -68,6 +81,17 @@ non-empty bucket, deploy with `force_destroy(true)` first, then destroy or remov
 
 A protected bucket is never deleted or replaced, whatever `force_destroy` says. See
 [Protecting resources](/infrastructure/protecting-resources/).
+
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) lists buckets whose names contain the stage's prefix, following
+every page, and keeps names of the stage's derived shape. It lists the default jurisdiction only:
+`R2Bucket` creates buckets nowhere else. Buckets rank 3, deleted after the Workers that bind them.
+Without state, an `R2Bucket::named` bucket is not found.
+
+A bucket that holds objects is kept, `not empty; --empty-buckets deletes its objects`, unless its
+last deploy set `force_destroy` or the run passes `--empty-buckets`. Then it is emptied and deleted,
+and its line says `with its objects`.
 
 ## Eventual consistency
 

@@ -492,12 +492,13 @@ Choices made with the user:
 | M8 Interleaving explorer, directory, catch-up, backfill with an ordered merge ✅ | runtime | M6 (history reader, upcasters, HLC) |
 | M9 Remote state on a Durable Object, a version log, stack references ✅ | IaC | M7 (encryption, secret sources) |
 | M10 Durable timers, sagas, causal parking, the async `Domain` client ✅ | runtime | M6 (HLC), M8 (explorer) |
-| M11 Drift, adopt, nuke, protect/retain, class renames | IaC | M9 |
+| M11 Drift, adoption, retain and nuke ✅ | IaC | M9 |
 | M12 Crypto-shredding | runtime | M6 (archive rewrite), M7 (Secrets Store binding for the root key) |
 | M13 Multi-aggregate decisions (2PC) with atomic visibility | runtime | M8 (explorer, merge), M10 (marks, holds) |
 | M14 Live views over hibernatable WebSockets | runtime | — |
 | M15 External projections: Postgres exactly once, any store at least once | runtime + IaC | M7 (secret sources), M8 (stream path, explorer), M12 (sealed values) |
 | M16 Backfill on the real account | runtime | M8, and some of M9–M15; a plan that allows the writes, or a smaller run |
+| M17 Durable Object class lifecycle: renames, deletes, transfers | IaC | M11 (read, attrs) |
 
 Crypto-shredding comes before 2PC and live views: the more plaintext history and archives exist, the harder
 encryption is to retrofit. External projections could start once M8 is done, but come after M12 for the same
@@ -1371,28 +1372,185 @@ Findings:
 - **SQLite's allocation statistics serialized parallel searches** on a global mutex: the transfer search took
   138.6 s beside four others, against 9.3 s after `crucible-memory` turned `SQLITE_CONFIG_MEMSTATUS` off.
 
-**M11: Operations: drift, adopt, nuke, protect/retain, class renames** — planned.
-- **Drift.** `read` for every provider.
-  - `crucible drift [--repair]` compares live resources with stored attrs and props. With `--repair` it reconciles
-    to the last-deployed props, and a resource that is missing is recreated with its instance id.
-  - `plan --refresh`.
+**M11: Operations: drift, adoption, retain and nuke** — ✅ done 2026-12-13.
+Design: `docs/superpowers/specs/2026-12-13-m11-operations-design.md` (approved 2026-12-13).
 
-  Follows Alchemy's `Drift.ts`.
-- **Adopt.** An existing resource that crucible does not own (no matching tags or state) is refused with
-  `OwnedBySomeoneElse` unless `--adopt` is given.
-- **Nuke.** `crucible nuke --stack S --stage T` deletes what crucible created for a stage, without state: Workers by
-  tag, D1, queues and R2 by name prefix.
-  - Dry-run by default, and protected resources are skipped.
-  - Deliberately scoped, because the account holds unrelated scripts. Alchemy's nuke is account-wide.
-- **Policies.** `retain` (forget instead of delete) completes M6's `protect`.
-- **Durable Object classes** are renamed and transferred through the `exports` states.
-  - Removing a class stays refused unless `delete_class` explicitly accepts the data loss.
-  - Moving a class between Workers takes the two-deploy `expecting-transfer` → `transferred` sequence.
-- Verification:
-  - Drift is introduced out-of-band through the API, then detected and repaired.
-  - Adoption is refused, then accepted.
-  - Nuke after deleting the state files removes exactly the stage's resources.
-  - A renamed class keeps its objects' data, on the real account.
+*Why.* The engine trusted state. A change made outside crucible stayed invisible until something failed. A
+deploy uploaded a Worker over whatever held its name. A stage could not let go of a resource without deleting
+it. And a stage whose program or state was gone could only be cleaned up by hand, in an account that holds
+unrelated resources.
+
+What shipped:
+- **`Provider::read`.** It returns `Observed::Gone` or `Found { attrs, owner }`, with `Owner::{Ours, Unmarked,
+  Other(who)}`. A read right after a deploy equals the stored attrs, for every provider. `UNOBSERVED` lists the
+  paths a provider copies forward instead of reading. `reconcile` starts with `read` and passes the owner to
+  `Cx::claim`, which refuses what is not the stage's unless the step adopts it (`ProviderError::not_ours`).
+- **Attrs became a record of what the cloud reported.**
+  - Worker: etag, compatibility date and flags, bindings (name, type, target), tags, observability, workers.dev.
+  - D1: jurisdiction and applied migrations. Queue: settings. Consumer: settings and dead-letter queue.
+  - R2: location, jurisdiction and storage class. Store secret: scopes.
+  - New fields are `#[serde(default)]`, so rows written before them decode. Drift reports their paths as
+    unchecked until a deploy writes the row again.
+- **Markers.** Every Worker upload sends five tags: `crucible`, `crucible:stack:`, `crucible:stage:`,
+  `crucible:fqn:` and `crucible:instance:`. Every store secret create and update sends the comment
+  `crucible {stack}/{stage} {fqn}`. D1, queues, consumers and R2 are the stage's by recorded id or derived name.
+- **`drift`.** Reads every settled row without the program and without the lock, `concurrency` (8) at a time.
+  Verdicts: in sync, drifted (path, stored → observed), missing, not ours, unsettled and failed, with unchecked
+  paths listed. Exit codes: 0 in sync, 1 a read failed, 2 drifted, missing or not ours, 3 unsettled.
+- **`plan --refresh` and `deploy --refresh`.** Every declared, settled row is read before diffing. Missing plans
+  `+ create (missing)` under the row's instance id. Drifted plans `~ update (drifted: path)`, even with unchanged
+  props. Not ours is a plan error unless `--adopt`. The plan opens with `Refreshed N resources: …`.
+- **Adoption.** A declared resource with no row, or with a row left `creating`, is probed at plan time. A name
+  derived from a new instance id is answered without a request, so only fixed names cost one. `Ours` plans
+  `~ adopt (it is this stage's)` without a flag. `Unmarked` and `Other` are plan errors, all reported together,
+  unless `--adopt`. An adopt step writes its row first, then reconciles with no prior. A create that meets
+  someone else's resource at apply fails: "it appeared after the plan".
+- **Retain.** `Stack::retain`. Rows carry `removal: destroy | protect | retain` in row format 2, and format-1
+  `protected` still reads. A retained row no longer declared, or destroyed, plans `- forget`: the row is removed
+  and no provider is called. A create-first replace forgets the old copy; a delete-first replace is refused. A
+  policy change alone shows as `retain` or `unretain`. `state forget ID [--yes]` forgets one row, and refuses a
+  protected one.
+- **Nuke.** `nuke [--yes] [--empty-buckets]`, a command of `crucible-iac`'s CLI.
+  - Providers gain `NUKE_RANK` (`None` never deletes), `list` (nothing by default) and `nuking` (the props to
+    delete with, a note, or a reason to keep).
+  - Cloudflare's listings: Workers by their stack and stage tags (rank 1, with a note naming their Durable
+    Object namespaces); store secrets by comment, in every store (2); D1, queues and R2 by the derived name's
+    shape (3); consumers from the queue list, when their script is tagged or their queue derived (0). The
+    Secrets Store is never deleted.
+  - When the stage's state opens, nuke adds every copy it records and keeps what is protected, retained or
+    someone else's. R2 keeps a non-empty bucket unless `force_destroy` or `--empty-buckets`.
+  - Deletes run one at a time, by rank, then by name. The outputs record goes first. Each row goes once every
+    resource it records is deleted. A dry run exits 0; `--yes` exits 1 on any failed delete.
+- **Docs.** New pages: infrastructure/drift, infrastructure/adopting and infrastructure/nuke. Updated: protecting
+  resources (retain, `state forget`, row format 2), plan and apply, stacks and resources, state, the IaC engine,
+  every provider page (attributes, read and ownership, nuke, API calls), the CLI reference (regenerated) and
+  AGENTS.md (terms, the claim rule, nuke's dry run).
+
+Results:
+- **Offline.** `cargo fmt --check` and clippy (native, and wasm for the five wasm crates) are clean.
+  `cargo test --workspace`: 658 passed, 44 ignored. The site builds: 77 pages, every internal link valid.
+  - New suites in `crucible-iac`: adopt (8), drift (11), nuke (8) and retain (10); the CLI suite grew to 38.
+    In `crucible-iac-cloudflare`: drift (8) and nuke (5).
+  - Fault suites, each request failed before and after it takes effect, every run converging:
+
+    | Suite | Requests | Runs |
+    |---|---|---|
+    | the providers' v1 → v2 → v3 → destroy script (13 runs recover within the run) | 71 | 142 |
+    | a refreshed deploy repairing every out-of-band change | 29 | 58 |
+    | `nuke --yes --empty-buckets` | 40 | 80 |
+    | the engine's refreshed deploy (3 reads, 3 reconciles) | 6 | 12 |
+    | the engine's adoption (a probe, 2 reconciles) | 3 | 6 |
+
+  - Crash suites: the providers' 57 points (58 sealed); every state write of a nuke (4); every write while
+    forgetting.
+  - Mutation checks, every file restored (checked with `cmp`):
+
+    | Mutation | Caught by |
+    |---|---|
+    | forgotten rows deleted | 3 retain tests |
+    | a replaced retained copy not marked retained | `a_create_first_replace_of_a_retained_resource_forgets_its_old_copy` |
+    | rows written in the format they were read in | 2 tests |
+    | drift comparing props, not attrs | 3 drift tests |
+    | `--refresh` minting a new instance id for a missing resource | `deploy_refresh_repairs_drift_and_recreates_what_is_missing_under_its_instance_id` |
+    | unsettled rows read | `unsettled_rows_are_listed_and_not_read` |
+    | `UNOBSERVED` paths compared | `unobserved_paths_are_unchecked_whatever_they_hold` |
+    | a drifted `Noop` not forced to `Update` | 2 drift tests |
+    | anything found adopted without `--adopt` | 2 adopt tests |
+    | no probe | 5 adopt tests |
+    | every apply step allowed to adopt | `something_that_appears_between_plan_and_apply_fails_its_step_until_adopted` |
+    | a resumed create taking someone else's resource | the same test |
+    | `Unmarked` always claimable | the claim's unit test |
+    | the Worker's reconcile skipping its claim | `a_worker_that_appears_between_plan_and_apply_is_not_overwritten` |
+    | the store secret's PATCH without the comment | `what_an_account_holds_under_fixed_names_is_refused_then_adopted_with_adopt` |
+    | `ApiError.unanswered` ignored | `a_create_whose_answer_was_lost_and_retried_takes_what_it_made` |
+    | a store secret's scopes taken from the record, not the cloud | `every_change_made_outside_crucible_is_found_and_repaired_by_a_refreshed_deploy` |
+    | probes requiring resolved props | 3 drift tests; a first attempt mutated a shadowed binding and survived as a no-op |
+    | a Worker without an fqn tag counted as someone else's | `init_takes_over_a_state_worker_deployed_before_fqn_tags…` |
+    | a queue setting the props leave out not restored | the repair test |
+    | the Worker's `UNOBSERVED` dropped | `a_read_after_each_deploy_equals_the_stored_attributes` |
+    | Workers listed by the stack tag alone | 4 nuke tests |
+    | D1 listed whatever its name's shape | 4 nuke tests |
+    | consumers listed only through their queues | 2 nuke tests |
+    | R2's listing cursor not followed | `a_stage_whose_names_extend_the_prefix…`, once it held two pages: it first survived |
+    | the store secret's comment matched without its trailing space | 4 nuke tests |
+    | R2's emptiness not checked | 5 nuke tests |
+    | the Secrets Store given a rank | 3 nuke tests |
+    | consumers ranked with Workers | 4 nuke tests (the fake refuses deleting a consumed script) |
+    | nuke deleting a protected resource | `protected_and_retained_resources_are_kept_with_their_rows` |
+- **Under `wrangler dev`.** M11 changes no runtime code. HTTP conformance passes 4/4 in 24.4 s. Under
+  `bank-infra dev`, base e2e passes 7/7 in 2.8 s and payments 6/6 in 24.6 s.
+- **Real account** (stage `m11`, sealed under a new state key; the bank generated its access key):
+  1. `deploy`: 6 creates in 15.9 s, build included. `drift`: 6 in sync, the Worker's Durable Object classes
+     unchecked.
+  2. Through the REST API: the queue's `delivery_delay` set from 0 to 30, the Worker's workers.dev route turned
+     off, and the ledger's D1 database deleted. `drift` exits 2: the queue drifted (`settings.delivery_delay:
+     0 → 30`), the Worker drifted (`url` → null, `workers_dev: true → false`), and the ledger is missing.
+  3. `deploy --refresh --yes`: "Refreshed 6 resources: 2 drifted, 1 missing." It planned a create of the
+     ledger (missing), an update of the queue, and an update of the Worker, whose binding took the new
+     database's id (known after apply). 3 done in 15.4 s, build included. The ledger came back under its name,
+     with its instance id and 3 migrations. `drift`: 6 in sync.
+  4. The providers' live tests, 3/3 in 49.7 s. In the new operations test, a bucket made outside crucible was
+     refused and then adopted with `--adopt`. `destroy` forgot the retained queue and left it in the account.
+     The program was deployed again, and with no state nuke listed exactly 6: the consumer and the Worker by
+     tags; the database and three queues by name (`jobs`, the new `kept`, and the `kept` the destroy had
+     forgotten). It deleted all 6.
+  5. `unprotect archive`, then `destroy`: 6 deletes in 15.3 s. Nothing with the `bank-m11-` or `smoke-` prefix
+     remains in scripts, D1 databases, queues or R2 buckets.
+
+Decisions and deviations:
+- **Chosen with the user:** Durable Object class lifecycle moved to M17; repair is `deploy --refresh`, with no
+  `drift --repair` (state holds a Worker's module hashes, not its code); markers are a Worker's tags and a store
+  secret's comment, and D1, queues and R2 are owned by recorded id or derived name; nuke uses state when it
+  opens; `read` returns attrs, as Alchemy's does.
+- **Probes cover rows left `creating`.** Without them, a resource that appeared between plan and apply could
+  never be adopted: its row exists, so no probe ran. `Other` there is a plan error; `Ours` or `Unmarked` is
+  taken by the resumed create.
+- **Probes cover unresolved creates.** A fixed-name Worker binding a bucket made in the same run was never
+  probed, and failed at apply with "appeared after the plan". A provider that needs an unresolved value to find
+  the resource answers `Gone`.
+- **Instance ids are minted at plan time** (`Plan.minted`), so a probe and its apply agree on the name.
+- **`ApiError.unanswered`.** A retried create whose earlier attempt got no answer may have made the resource.
+  A create that then finds its fixed name taken counts what it finds as the stage's own.
+- **The plan error names the resource, not its physical name**: `Observed` carries no name.
+- **Labels and types.** A retain-to-destroy change shows `unretain`, matching `unprotect`. `Generation.retained`
+  fixes an old copy's fate when it is replaced. `Cleanup { delete, forget }` replaces `Cleanup { copies }`.
+  Drift's change type is `Difference`: `history` already exports `Change`.
+- **Provider attrs.**
+  - A Worker's `durable_object_classes` is unobserved: Cloudflare does not report classes.
+  - `StoreSecret` has no `status` (transient). A Worker's `secrets` come from its settings' `secret_text`
+    bindings.
+  - R2 reads the bucket after creating it, since the create's answer may lack the location.
+  - D1's jurisdiction defaults to `default`; migrations are read from `d1_migrations` (no table, none applied).
+  - A `StoreSecret` whose store is unresolved is looked for in the account's one store.
+  - A queue setting the props leave out is restored to the recorded value on repair; otherwise drift in
+    `delivery_delay` could never be repaired.
+- **`state init` refuses a script it did not deploy** with its own advice (`--state cloudflare:NAME`), not
+  `--adopt`, which `init` lacks.
+- **`Provider::nuking`** was added. R2's emptiness check in `list` would miss fixed-name buckets known only to
+  state, and state's props (`force_destroy` false) would override `--empty-buckets`. `Listed` carries no note.
+- **R2 is listed in the default jurisdiction only.** `R2Bucket` has no jurisdiction prop, and a delete
+  elsewhere needs the `cf-r2-jurisdiction` header crucible never sends.
+- **Nuke deletes the outputs record first**, as destroy does (M9). **Rows of resources nuke never deletes**
+  (the Secrets Store) are forgotten, so a nuked stage holds only the rows of what it keeps. **A state entry
+  with no `name` attr** is shown by its row id, not its cloud id.
+- **The real account's Worker drift turned workers.dev off**, not a var as the spec had it. Setting a var
+  through the REST API sends every binding, the access key's included.
+
+Findings:
+- **Rows written before an attr existed failed to decode** ("missing field `region`"). Every new attr field is
+  `#[serde(default)]`, documented on `Resource::Attrs`.
+- **The refreshed deploy's fault suite first failed out of bounds**: it counted the reference's `drift` reads
+  as the deploy's requests. Counted before the check, the deploy makes 29.
+- **The real account showed a misleading reason.** The Secrets Store test planned `~ adopt store (its markers
+  name this stage)`, and the store has no markers: it is the stage's because every stage shares it. `Ours` now
+  reads "it is this stage's", which is true for markers, recorded ids, derived names and the shared store.
+
+Known limits:
+- Without state, nuke finds D1, queues and R2 only under derived names. A stage whose name extends another's
+  (`test-b` beside `test`) matches the shorter one's name shape; Workers and secrets do not, since their
+  markers name the stage. The dry run shows what would go.
+- A Worker's Durable Object classes and a store secret's value are unobserved, so drift cannot see them change.
+- Cloudflare's Resource Tagging (beta) could mark D1, queues and R2; it is deferred.
 
 **M12: Crypto-shredding** — planned.
 - **`Sealed<T>`** (Alchemy `Vault.ts`). A value is plain text until a command carries it in.
@@ -1547,12 +1705,34 @@ covers what they change on the write path too (M10's marks and holds, M12's seal
   - Rows written per command and per backfilled event, recorded in the done section.
   - Nothing with the stage's prefix remains.
 
-**Still deferred after M16:**
+**M17: Durable Object class lifecycle** — planned.
+Split out of M11 (decided 2026-12-13).
+- **Renames, deletes and transfers through the `exports` map** (Cloudflare, since 2026-06-30).
+  - A rename takes three deploys: alias the class in code, add the `renamed` tombstone with the new live entry,
+    remove the alias.
+  - A transfer between Workers takes four: the source declares the class, the target declares
+    `expecting-transfer` without a binding, the source commits with `transferred`, the target binds it.
+  - Deleting a class (`state: "deleted"`) is irreversible. It stays refused unless `delete_class` accepts the data
+    loss, and protect blocks it.
+- **Crucible records the history.** Cloudflare never returns `renamed_to` or `transferred_to`, so the Worker's
+  attrs keep each tombstone until the upload reports it removable.
+- **Cross-Worker bindings.** A Durable Object binding gains `script_name`, so a Worker can bind a class another
+  Worker hosts; transfers need it.
+- **In the plan.** Class changes and deletions show in the plan, before anything is sent; today a removed class is
+  refused only at apply.
+- Verification:
+  - The fake account enforces the `exports` rules and reports `exports_reconciliation`.
+  - A renamed class keeps its objects' data, and so does a transferred one, on the real account.
+  - Crashes between the deploys of a rename or transfer converge.
+
+**Still deferred after M17:**
 - compaction rollups;
 - symbolic (input) exploration;
 - saved plans (sealed by M7);
 - KV, routes and custom domains;
 - cycles and precreate;
+- the new Workers API for `WorkerScript` (the scripts API it uses is marked deprecated, with no end date);
+- Cloudflare's Resource Tagging (beta) as an ownership marker for D1, queues and R2;
 - OIDC machine identities for Infisical;
 - native Vault and AWS Secrets Manager clients (the command runner covers them);
 - KMS key wrappers for sealed state (AWS KMS, GCP KMS, Azure Key Vault, Vault Transit), behind M7's `KeyWrapper`;
@@ -1586,7 +1766,7 @@ covers what they change on the write path too (M10's marks and holds, M12's seal
    - hot view keys fan in (partition them; the M8 merge warns);
    - the 8 MB DO SQLite row limit and an object's 10 GB: guarded since M6 (`TooLarge`, the storage budget, the
      archive), but each object's throughput still bounds a hot key;
-   - names are forever (rename = orphaned objects; class renames in M11).
+   - names are forever (rename = orphaned objects; class renames in M17).
 5. rusqlite vs DO SQLite parity (no `BEGIN`, limited `PRAGMA`) — vanilla SQL, conformance on both.
 6. Ordering machinery (M6, M8, M10, M13):
    - Held deliveries add latency whenever a cause is late.

@@ -26,6 +26,29 @@ dependency graph. A handle exists only once `Stack::add` returns it, so a refere
 at a resource declared earlier. Declaration order is a topological order, and a cycle cannot be
 written.
 
+## Reading the cloud
+
+Every provider implements `read`: given the props and, when state has a row, its attributes, it
+finds the resource without changing anything. It answers `Gone`, or `Found` with the attributes as
+the cloud reports them and an ownership verdict:
+
+| owner | meaning |
+|---|---|
+| `Ours` | its markers name this stage and resource, or it was found by an id state recorded |
+| `Unmarked` | it carries no crucible markers |
+| `Other` | its markers name someone else, such as `web/prod api` |
+
+The contract is that a read right after a deploy equals the attributes the deploy stored. `reconcile`
+returns its attributes in the shape `read` builds, and every provider is tested for it. So
+attributes are a record of what the cloud reported, compared whole by
+[drift](/infrastructure/drift/), not a cache of ids. Paths a provider cannot observe, such as a
+secret's write-only value, are listed in its `UNOBSERVED` and copied forward from the stored
+attributes.
+
+`reconcile` begins with `read`. Before any write, it calls `Cx::claim` with the owner it found. A
+claim of a resource that is not the stage's fails with `NotOurs`, unless the step adopts it. A
+reconcile therefore never overwrites something it did not make or was not told to take.
+
 ## Planning
 
 For each declared resource, the plan resolves the props and asks the resource's provider to diff
@@ -33,7 +56,7 @@ them against the state row:
 
 | State row | Diff | Action |
 |---|---|---|
-| none | — | create |
+| none | — | create, or adopt (see the probe below) |
 | `created`, `updated` or `replaced` | `Noop` / `Update` | nothing / update |
 | any but `deleting` | `Replace { delete_first }` | replace, create-first or delete-first |
 | left in an `-ing` status | — | resume that step (see below) |
@@ -44,6 +67,32 @@ replace become cleanups.
 The plan collects every problem before it answers: a missing provider, a resource whose type
 changed, a reference to an attribute that does not exist, a replace or delete of a protected
 resource. All of them are reported at once, and nothing is applied.
+
+### The adoption probe
+
+A declared resource with no row would be created. Before planning the create, the plan calls
+`read` with the instance id the create would use and no attributes. A name derived from a new
+instance id cannot be taken yet, so the provider answers `Gone` without a request. Fixed names
+cost one.
+
+| read | plan |
+|---|---|
+| `Gone` | `+ create` |
+| `Found`, `Ours` | `~ adopt (it is this stage's)`: its markers or name show it, so lost state is recovered |
+| `Found`, `Unmarked` or `Other` | a plan error, or `~ adopt` with `--adopt` |
+
+The same probe runs for a row left `creating`, so a resource that appeared between a plan and its
+apply can be adopted on the next run. An adopt step writes the row first, then calls `reconcile`
+with no prior, allowed to claim what it finds. See [Adopting resources](/infrastructure/adopting/).
+
+### Refresh
+
+With `--refresh`, the plan reads every settled row the program declares, up to 8 at once, before
+diffing. The read attributes replace the stored ones for the diff and for resolving stable
+attributes. A resource that is `Gone` plans a create that keeps the row's instance id. One whose
+attributes differ plans an update even when its props are unchanged; the provider's diff decides
+as usual when they changed too. One that is no longer the stage's is a plan error unless
+`--adopt`. The plan writes nothing, and the apply diffs again under the ceiling.
 
 ### Values not known yet
 
@@ -60,7 +109,7 @@ The apply diffs every resource again, with every value known. It may then do les
 never more. Actions are ranked:
 
 ```text
-nothing  <  create, update  <  replace (create first)  <  replace (delete first)  <  delete
+nothing, forget  <  create, update, adopt  <  replace (create first)  <  replace (delete first)  <  delete
 ```
 
 A step that now needs a higher rank than its plan showed is refused with `ExceedsPlan` before
@@ -113,9 +162,10 @@ in the row as it happens.
 (`DEFAULT_CONCURRENCY`). A resource starts when everything it references has succeeded. If an
 upstream fails, the resource is reported as blocked, and not attempted.
 
-**Phase 2** deletes the resources no longer declared and the old copies that replaces left. It
-runs only if every phase-1 step succeeded; otherwise its steps are deferred to the next run. Each
-row is deleted after the rows being deleted that reference it.
+**Phase 2** deletes the resources no longer declared and the old copies that replaces left, and
+forgets the retained ones. It runs only if every phase-1 step succeeded; otherwise its steps are
+deferred to the next run. Each row is deleted after the rows being deleted that reference it. A
+forget removes the row in one write and calls no provider.
 
 A failed state store write stops the run at once, as a crash would. The next run resumes from the
 rows.
@@ -140,8 +190,30 @@ rows. See [State](/infrastructure/state/).
 The remote store's lock is a lease with a fencing token, renewed from a thread of its own while the
 session lasts, and released by `Session::close`. See [The state store](/how-it-works/state-store/).
 
-## Protect
+## Removal policies
 
-`Stack::protect(&handle)` is stored in the resource's row. A plan that would replace, delete or
-destroy a protected resource is refused. Deploying without `protect` lifts it, and so does
-`unprotect ID`. See [Protecting resources](/infrastructure/protecting-resources/).
+Each row holds one removal policy: `destroy`, `protect` or `retain`. A plan that would replace,
+delete or destroy a protected resource is refused. A retained resource that is no longer declared,
+or destroyed, is forgotten. Its replaced copy's fate is fixed when it is replaced: a copy replaced
+while retained is forgotten, even if a later deploy lifts the policy. Deploying without the call
+lifts either policy, and `unprotect ID` lifts protection. See
+[Protecting resources](/infrastructure/protecting-resources/).
+
+The policy needs row format 2. A format-1 row's `protected: true` reads as `protect`. A row is
+always written in the current format, so an older binary refuses a format-2 row instead of
+dropping its `retain`.
+
+## Nuke
+
+`nuke` plans from the cloud and from state, not from the program. Each provider's `list` returns
+what it finds for the stage, with the evidence: `tags` (its markers) or `name` (a name of the
+stage's derived shape). The engine then reads every copy the stage's state records, and merges the
+two by identity: the type and its stable attributes. State decides what is kept (protected,
+retained, someone else's), and its props replace the listed ones. Last, each provider's `nuking`
+decides what a delete takes with it, or keeps the resource: R2 keeps a bucket that holds objects
+unless `--empty-buckets`.
+
+Deletes run one at a time by the type's `NUKE_RANK`, then by name: consumers, then Workers, then
+store secrets, then databases, queues and buckets. A type whose rank is `None`, the account's
+Secrets Store, is never deleted. Rows are removed only once every resource they record is gone,
+so a failed delete keeps its row, and the next run converges. See [Nuke](/infrastructure/nuke/).

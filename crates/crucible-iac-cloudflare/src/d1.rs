@@ -1,9 +1,9 @@
 //! D1 databases, and the migrations that shape them.
 
-use std::collections::BTreeSet;
-
 use crucible_core::{MIGRATIONS_TABLE, Migration, check_migration_name, migration_sql};
-use crucible_iac::{Cx, Diff, Prior, Provider, ProviderError, Resource};
+use crucible_iac::{
+    Cx, Diff, Evidence, Listed, Observed, Owner, Prior, Provider, ProviderError, Resource, Scope,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -60,11 +60,18 @@ impl D1Database {
     }
 }
 
+/// A D1 database as the account reports it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct D1DatabaseAttrs {
     /// The database's UUID (what Worker bindings name).
     pub id: String,
     pub name: String,
+    /// `default`, `eu` or `fedramp`.
+    #[serde(default)]
+    pub jurisdiction: String,
+    /// The migrations its `d1_migrations` table records, in the order they were applied.
+    #[serde(default)]
+    pub migrations: Vec<String>,
 }
 
 impl Resource for D1Database {
@@ -79,10 +86,15 @@ pub struct D1Databases {
     pub api: Api,
 }
 
+/// The database a get, list or create answer describes, with no migrations yet. A jurisdiction
+/// the answer leaves out is D1's default.
 fn attrs_of(json: &Json) -> Option<D1DatabaseAttrs> {
+    let text = |key: &str| json.get(key).and_then(Json::as_str);
     Some(D1DatabaseAttrs {
-        id: json.get("uuid").and_then(Json::as_str)?.to_owned(),
-        name: json.get("name").and_then(Json::as_str)?.to_owned(),
+        id: text("uuid")?.to_owned(),
+        name: text("name")?.to_owned(),
+        jurisdiction: text("jurisdiction").unwrap_or("default").to_owned(),
+        migrations: Vec::new(),
     })
 }
 
@@ -108,26 +120,52 @@ impl D1Databases {
         Ok(rows.cloned().unwrap_or_default())
     }
 
-    async fn applied(&self, id: &str) -> Result<BTreeSet<String>, ApiError> {
-        self.query(id, MIGRATIONS_TABLE).await?;
-        let rows = self.query(id, "SELECT name FROM d1_migrations ORDER BY id").await?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| r.get("name").and_then(Json::as_str))
-            .map(str::to_owned)
-            .collect())
+    /// The migrations `d1_migrations` records, in order: none if nothing created the table yet.
+    /// Reads only.
+    async fn recorded(&self, id: &str) -> Result<Vec<String>, ApiError> {
+        match self.query(id, "SELECT name FROM d1_migrations ORDER BY id").await {
+            Ok(rows) => Ok(rows
+                .iter()
+                .filter_map(|r| r.get("name").and_then(Json::as_str))
+                .map(str::to_owned)
+                .collect()),
+            Err(e) if e.mentions("no such table") => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The database by its recorded id, else by its name: whose it is, and its migrations.
+    async fn observe(
+        &self,
+        cx: &Cx,
+        props: &D1Database,
+        attrs: Option<&D1DatabaseAttrs>,
+    ) -> Result<Observed<D1DatabaseAttrs>, ApiError> {
+        let derived = props.name.is_none();
+        if attrs.is_none() && derived && cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        let mut found = None;
+        if let Some(attrs) = attrs {
+            found = self.by_id(&attrs.id).await?.map(|d| (d, Owner::Ours));
+        }
+        if found.is_none() {
+            let name = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_DATABASE_NAME));
+            let owner = if derived { Owner::Ours } else { Owner::Unmarked };
+            found = self.by_name(&name).await?.map(|d| (d, owner));
+        }
+        let Some((mut attrs, owner)) = found else { return Ok(Observed::Gone) };
+        attrs.migrations = self.recorded(&attrs.id).await?;
+        Ok(Observed::Found { attrs, owner })
     }
 
     /// Apply the migrations `news` lists that database `id` has not recorded.
     async fn migrate(
         &self,
-        id: &str,
+        db: &mut D1DatabaseAttrs,
         news: &D1Database,
         prior: Option<&D1Database>,
     ) -> Result<(), ProviderError> {
-        if news.migrations.is_empty() {
-            return Ok(());
-        }
         for file in &news.migrations {
             check_migration_name(&file.name).map_err(ProviderError::new)?;
         }
@@ -141,16 +179,24 @@ impl D1Databases {
                 }
             }
         }
-        let applied = self.applied(id).await?;
-        for file in news.migrations.iter().filter(|f| !applied.contains(&f.name)) {
+        let pending: Vec<&MigrationFile> =
+            news.migrations.iter().filter(|f| !db.migrations.contains(&f.name)).collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        self.query(&db.id, MIGRATIONS_TABLE).await?;
+        for file in pending {
             let sql = migration_sql(&file.name, &file.sql).map_err(ProviderError::new)?;
-            if let Err(error) = self.query(id, &sql).await {
+            if let Err(error) = self.query(&db.id, &sql).await {
                 // An earlier attempt may have applied it after all (its answer was lost).
-                if self.applied(id).await?.contains(&file.name) {
-                    continue;
+                let recorded = self.recorded(&db.id).await?;
+                if !recorded.contains(&file.name) {
+                    return Err(ProviderError::new(format!("migration {}: {error}", file.name)));
                 }
-                return Err(ProviderError::new(format!("migration {}: {error}", file.name)));
+                db.migrations = recorded;
+                continue;
             }
+            db.migrations.push(file.name.clone());
         }
         Ok(())
     }
@@ -158,6 +204,17 @@ impl D1Databases {
 
 impl Provider<D1Database> for D1Databases {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
+
+    /// Databases under a name of the stage's shape: D1 keeps no marker.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<D1Database>>, ProviderError> {
+        let found = self.api.list(&Request::get("/d1/database")).await?;
+        Ok(found
+            .iter()
+            .filter_map(attrs_of)
+            .filter(|d| scope.derived(&d.name))
+            .map(|d| Listed::new(D1Database::named(&d.name), d, Evidence::Name))
+            .collect())
+    }
 
     fn diff(&self, news: &D1Database, olds: &D1Database, _attrs: Option<&D1DatabaseAttrs>) -> Diff {
         if news == olds {
@@ -171,15 +228,35 @@ impl Provider<D1Database> for D1Databases {
         Diff::Replace { delete_first: same_fixed_name }
     }
 
+    /// Found by its recorded id or by a name derived from its instance id, the database is this
+    /// stage's. One under a fixed name carries no marker, so without a record it is
+    /// [`Owner::Unmarked`].
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &D1Database,
+        attrs: Option<&D1DatabaseAttrs>,
+    ) -> Result<Observed<D1DatabaseAttrs>, ProviderError> {
+        Ok(self.observe(cx, props, attrs).await?)
+    }
+
     async fn reconcile(
         &self,
         cx: &Cx,
         news: &D1Database,
         prior: Option<Prior<'_, D1Database>>,
     ) -> Result<D1DatabaseAttrs, ProviderError> {
-        let attrs = self.ensure(cx, news, prior.as_ref()).await?;
-        self.migrate(&attrs.id, news, prior.map(|p| p.props)).await?;
-        Ok(attrs)
+        let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_DATABASE_NAME));
+        let what = format!("D1 database {name}");
+        let mut db = match self.observe(cx, news, prior.as_ref().map(|p| p.attrs)).await? {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&what, &owner)?;
+                attrs
+            }
+            Observed::Gone => self.create(cx, news, &name, &what).await?,
+        };
+        self.migrate(&mut db, news, prior.map(|p| p.props)).await?;
+        Ok(db)
     }
 
     async fn delete(
@@ -208,34 +285,33 @@ impl Provider<D1Database> for D1Databases {
 }
 
 impl D1Databases {
-    /// Find the database (by its recorded id, then by name), or create it.
-    async fn ensure(
+    /// Create the database `name`. A create that fails may have succeeded (its answer lost), or
+    /// met a database someone else just made: either way the listing says which is there.
+    async fn create(
         &self,
         cx: &Cx,
         news: &D1Database,
-        prior: Option<&Prior<'_, D1Database>>,
+        name: &str,
+        what: &str,
     ) -> Result<D1DatabaseAttrs, ProviderError> {
-        if let Some(prior) = prior
-            && let Some(found) = self.by_id(&prior.attrs.id).await?
-        {
-            return Ok(found);
-        }
-        let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_DATABASE_NAME));
-        if let Some(found) = self.by_name(&name).await? {
-            return Ok(found);
-        }
         let mut body = json!({ "name": name });
         if let Some(hint) = &news.location_hint {
             set(&mut body, "primary_location_hint", json!(hint));
         }
-        match self.api.call(&Request::post("/d1/database", body)).await {
-            Ok(created) => attrs_of(&created)
-                .ok_or_else(|| ProviderError::new(format!("creating D1 database {name}: no uuid"))),
-            // An earlier attempt may have created it after all.
-            Err(e) => match self.by_name(&name).await? {
-                Some(found) => Ok(found),
-                None => Err(e.into()),
-            },
-        }
+        let error = match self.api.call(&Request::post("/d1/database", body)).await {
+            Ok(created) => {
+                return attrs_of(&created)
+                    .ok_or_else(|| ProviderError::new(format!("creating {what}: no uuid")));
+            }
+            Err(error) => error,
+        };
+        let Some(found) = self.by_name(name).await? else { return Err(error.into()) };
+        let owner = if error.may_have_taken_effect() || news.name.is_none() {
+            Owner::Ours
+        } else {
+            Owner::Unmarked
+        };
+        cx.claim(what, &owner)?;
+        Ok(found)
     }
 }

@@ -6,7 +6,10 @@
 
 use std::time::Duration;
 
-use crucible_iac::{Cx, Diff, Handle, Input, Prior, Provider, ProviderError, Resource, Secret};
+use crucible_iac::{
+    Cx, Diff, Evidence, Handle, Input, Listed as Found, Observed, Owner, Prior, Provider,
+    ProviderError, Resource, Scope, Secret,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -70,6 +73,10 @@ struct Listed {
     name: String,
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    comment: Option<String>,
 }
 
 fn listed(items: Vec<Json>) -> Vec<Listed> {
@@ -101,6 +108,23 @@ impl SecretsStores {
 
 impl Provider<SecretsStore> for SecretsStores {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name", "adopted"];
+    /// The account's one store, which every stage shares: nuke forgets it, never deletes it.
+    const NUKE_RANK: Option<u8> = None;
+
+    /// The recorded store if it is still there, else the account's one store: this stage's
+    /// either way, since the account's store is adopted by design.
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &SecretsStore,
+        attrs: Option<&SecretsStoreAttrs>,
+    ) -> Result<Observed<SecretsStoreAttrs>, ProviderError> {
+        let ours = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_STORE_SECRET_NAME));
+        Ok(match Self::pick(self.stores().await?, &ours, attrs) {
+            Some(attrs) => Observed::Found { attrs, owner: Owner::Ours },
+            None => Observed::Gone,
+        })
+    }
 
     async fn reconcile(
         &self,
@@ -110,8 +134,8 @@ impl Provider<SecretsStore> for SecretsStores {
     ) -> Result<SecretsStoreAttrs, ProviderError> {
         let ours = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_STORE_SECRET_NAME));
         let prior = prior.map(|p| p.attrs);
-        if let Some(store) = Self::pick(self.stores().await?, &ours, prior) {
-            return Ok(store);
+        if let Observed::Found { attrs, .. } = self.read(cx, news, prior).await? {
+            return Ok(attrs);
         }
         let created = self.api.call(&Request::post(STORES, json!({ "name": ours }))).await;
         // Whatever the answer (lost, or the account gained a store meanwhile), the listing says
@@ -215,6 +239,8 @@ fn sorted(mut scopes: Vec<String>) -> Vec<String> {
     scopes
 }
 
+/// A secret as the store reports it. Its value is never read back, so its hash is the one this
+/// stage last sent ([`StoreSecrets`]'s `UNOBSERVED`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreSecretAttrs {
     pub id: String,
@@ -223,6 +249,25 @@ pub struct StoreSecretAttrs {
     pub store_id: String,
     /// The hash of the value last set ([`Secret::sha256`]).
     pub value_sha256: String,
+    /// The products that may read it, sorted.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// The comment that marks a secret as `cx`'s resource: `crucible {stack}/{stage} {fqn}`.
+fn marker(cx: &Cx) -> String {
+    format!("crucible {}/{} {}", cx.stack(), cx.stage(), cx.fqn())
+}
+
+/// Whose a secret is, by its comment.
+fn owner_of(cx: &Cx, comment: Option<&str>) -> Owner {
+    match comment.unwrap_or_default() {
+        comment if comment == marker(cx) => Owner::Ours,
+        comment => match comment.strip_prefix("crucible ") {
+            Some(who) => Owner::Other(who.to_owned()),
+            None => Owner::Unmarked,
+        },
+    }
 }
 
 impl Resource for StoreSecret {
@@ -237,12 +282,32 @@ pub struct StoreSecrets {
 }
 
 impl StoreSecrets {
-    /// The secret named `name` in `store`.
+    /// The secret named `name` in `store`: none if the store is gone.
     async fn find(&self, store: &str, name: &str) -> Result<Option<Listed>, ApiError> {
         let request = Request::get(format!("{STORES}/{store}/secrets"))
             .query("search", name)
             .query("order", "name");
-        Ok(listed(self.api.list(&request).await?).into_iter().find(|s| s.name == name))
+        match self.api.list(&request).await {
+            Ok(found) => Ok(listed(found).into_iter().find(|s| s.name == name)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The store `props` names; when it is not known yet (the store is being created or
+    /// adopted in this run), the account's one store, if it has one.
+    async fn store_of(
+        &self,
+        props: &StoreSecret,
+        attrs: Option<&StoreSecretAttrs>,
+    ) -> Result<Option<String>, ApiError> {
+        if let Some(attrs) = attrs {
+            return Ok(Some(attrs.store_id.clone()));
+        }
+        if let Ok(store) = props.store.get() {
+            return Ok(Some(store.clone()));
+        }
+        Ok(listed(self.api.list(&Request::get(STORES)).await?).into_iter().next().map(|s| s.id))
     }
 
     async fn get(&self, store: &str, id: &str) -> Result<Option<Listed>, ApiError> {
@@ -250,6 +315,38 @@ impl StoreSecrets {
             Ok(found) => Ok(serde_json::from_value(found).ok()),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Create the secret, returning its id and whether this request sent its value. A create
+    /// whose answer was lost, or that met a secret of the same name, finds it again by name: its
+    /// comment says whether it is this stage's.
+    async fn create(
+        &self,
+        cx: &Cx,
+        store: &str,
+        name: &str,
+        value: &str,
+        scopes: &[String],
+    ) -> Result<(String, Vec<String>, bool), ProviderError> {
+        let body =
+            json!([{ "name": name, "value": value, "scopes": scopes, "comment": marker(cx) }]);
+        let created =
+            self.api.call(&Request::post(format!("{STORES}/{store}/secrets"), body)).await;
+        if let Some(id) = created.as_ref().ok().and_then(|c| c.get(0)?.get("id")?.as_str()) {
+            return Ok((id.to_owned(), scopes.to_vec(), true));
+        }
+        match self.find(store, name).await? {
+            Some(found) => {
+                cx.claim(&format!("store secret {name}"), &owner_of(cx, found.comment.as_deref()))?;
+                Ok((found.id, sorted(found.scopes), false))
+            }
+            None => Err(match created {
+                Err(e) => e.into(),
+                Ok(_) => {
+                    ProviderError::new(format!("store secret {name} was created but not listed"))
+                }
+            }),
         }
     }
 
@@ -278,6 +375,80 @@ impl StoreSecrets {
 
 impl Provider<StoreSecret> for StoreSecrets {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name", "store_id"];
+    const UNOBSERVED: &'static [&'static str] = &["value_sha256"];
+    /// After the Workers that bind it.
+    const NUKE_RANK: Option<u8> = Some(2);
+
+    /// Secrets whose comment names the stage (`crucible {stack}/{stage} {fqn}`), in every store of
+    /// the account.
+    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Found<StoreSecret>>, ProviderError> {
+        let ours = format!("crucible {}/{} ", scope.stack, scope.stage);
+        let mut found = Vec::new();
+        for store in listed(self.api.list(&Request::get(STORES)).await?) {
+            let request = Request::get(format!("{STORES}/{}/secrets", store.id));
+            let secrets = match self.api.list(&request).await {
+                Ok(secrets) => listed(secrets),
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for secret in secrets {
+                if !secret.comment.as_deref().is_some_and(|c| c.starts_with(&ours)) {
+                    continue;
+                }
+                let scopes = sorted(secret.scopes);
+                let props = StoreSecret {
+                    store: Input::Value(store.id.clone()),
+                    name: Some(secret.name.clone()),
+                    // Never read back, and never needed to delete it.
+                    value: Secret::new(&secret.name, ""),
+                    scopes: scopes.clone(),
+                };
+                let attrs = StoreSecretAttrs {
+                    id: secret.id,
+                    name: secret.name,
+                    store_id: store.id.clone(),
+                    value_sha256: String::new(),
+                    scopes,
+                };
+                found.push(Found::new(props, attrs, Evidence::Tags));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The secret by its recorded id (this stage's), else by name in its store, whose comment
+    /// says whose it is.
+    async fn read(
+        &self,
+        cx: &Cx,
+        props: &StoreSecret,
+        attrs: Option<&StoreSecretAttrs>,
+    ) -> Result<Observed<StoreSecretAttrs>, ProviderError> {
+        if attrs.is_none() && props.name.is_none() && cx.fresh() {
+            return Ok(Observed::Gone);
+        }
+        let Some(store) = self.store_of(props, attrs).await? else { return Ok(Observed::Gone) };
+        let name = props.name.clone().unwrap_or_else(|| cx.physical_name(MAX_STORE_SECRET_NAME));
+        let mut found = None;
+        if let Some(attrs) = attrs {
+            found = self.get(&store, &attrs.id).await?.map(|s| (s, Owner::Ours));
+        }
+        if found.is_none() {
+            found = self.find(&store, &name).await?.map(|s| {
+                let owner = owner_of(cx, s.comment.as_deref());
+                (s, owner)
+            });
+        }
+        let Some((secret, owner)) = found else { return Ok(Observed::Gone) };
+        let attrs = StoreSecretAttrs {
+            id: secret.id,
+            name: secret.name,
+            store_id: store,
+            value_sha256: attrs.map(|a| a.value_sha256.clone()).unwrap_or_default(),
+            scopes: sorted(secret.scopes),
+        };
+        Ok(Observed::Found { attrs, owner })
+    }
 
     fn diff(
         &self,
@@ -311,57 +482,27 @@ impl Provider<StoreSecret> for StoreSecrets {
             )));
         }
         let scopes = sorted(news.scopes.clone());
-        let recorded = prior.as_ref().filter(|p| p.attrs.store_id == store && p.attrs.name == name);
+        let what = format!("store secret {name}");
+        let recorded = prior.map(|p| p.attrs).filter(|a| a.store_id == store && a.name == name);
 
         // Observe: by the recorded id, else by name.
-        let mut found = match recorded {
-            Some(p) => self.get(&store, &p.attrs.id).await?,
-            None => None,
-        };
-        if found.is_none() {
-            found = self.find(&store, &name).await?;
-        }
-
-        // Ensure: create it, or find it again if the create's answer was lost.
-        let base = format!("{STORES}/{store}/secrets");
-        let (id, sent) = match found {
-            Some(secret) => (secret.id, false),
-            None => {
-                let body = json!([{
-                    "name": name,
-                    "value": value,
-                    "scopes": scopes,
-                    "comment": format!("crucible {}/{} {}", cx.stack(), cx.stage(), cx.fqn()),
-                }]);
-                let created = self.api.call(&Request::post(base.clone(), body)).await;
-                let id = created.as_ref().ok().and_then(|c| c.get(0)?.get("id")?.as_str());
-                match id {
-                    Some(id) => (id.to_owned(), true),
-                    None => match self.find(&store, &name).await? {
-                        Some(secret) => (secret.id, false),
-                        None => {
-                            return Err(match created {
-                                Err(e) => e.into(),
-                                Ok(_) => ProviderError::new(format!(
-                                    "store secret {name} was created but not listed"
-                                )),
-                            });
-                        }
-                    },
-                }
+        let (id, observed, sent) = match self.read(cx, news, recorded).await? {
+            Observed::Found { attrs, owner } => {
+                cx.claim(&what, &owner)?;
+                (attrs.id, attrs.scopes, false)
             }
+            Observed::Gone => self.create(cx, &store, &name, &value, &scopes).await?,
         };
 
         // Sync: values cannot be read back, so send the value unless this run just did or the
-        // recorded hash says it is already there.
-        let current = recorded.is_some_and(|p| {
-            p.attrs.id == id
-                && p.attrs.value_sha256 == news.value.sha256()
-                && sorted(p.props.scopes.clone()) == scopes
-        });
+        // recorded hash says it is already there. The comment goes with it, so a secret taken
+        // over carries this stage's marker from then on.
+        let current = recorded.is_some_and(|r| r.id == id && r.value_sha256 == news.value.sha256())
+            && observed == scopes;
         if !sent && !current {
-            let patch = json!({ "value": value, "scopes": scopes });
-            self.api.call(&Request::patch(format!("{base}/{id}"), patch)).await?;
+            let patch = json!({ "value": value, "scopes": scopes, "comment": marker(cx) });
+            let path = format!("{STORES}/{store}/secrets/{id}");
+            self.api.call(&Request::patch(path, patch)).await?;
         }
         self.await_active(&store, &id, &name).await?;
         Ok(StoreSecretAttrs {
@@ -369,6 +510,7 @@ impl Provider<StoreSecret> for StoreSecrets {
             name,
             store_id: store,
             value_sha256: news.value.sha256().to_owned(),
+            scopes,
         })
     }
 

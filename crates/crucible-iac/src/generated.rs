@@ -7,7 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::resource::{Cx, Diff, Prior, Provider, ProviderError, Resource};
+use crate::resource::{Cx, Diff, Observed, Owner, Prior, Provider, ProviderError, Resource};
 use crate::secret::{Secret, remember};
 use crate::state::ResourceState;
 
@@ -127,6 +127,19 @@ impl Provider<GeneratedSecret> for Generator {
         }
     }
 
+    /// A generated secret lives only in state: what state holds is what there is.
+    async fn read(
+        &self,
+        _cx: &Cx,
+        _props: &GeneratedSecret,
+        attrs: Option<&GeneratedSecretAttrs>,
+    ) -> Result<Observed<GeneratedSecretAttrs>, ProviderError> {
+        Ok(match attrs {
+            Some(attrs) => Observed::Found { attrs: attrs.clone(), owner: Owner::Ours },
+            None => Observed::Gone,
+        })
+    }
+
     async fn reconcile(
         &self,
         cx: &Cx,
@@ -182,7 +195,7 @@ pub(crate) fn redact_row(row: &mut ResourceState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{Generation, STATE_FORMAT, Status};
+    use crate::state::{Generation, Removal, STATE_FORMAT, Status};
     use serde_json::json;
 
     #[test]
@@ -207,9 +220,10 @@ mod tests {
                 props: props("never-seen-old-value"),
                 attrs: None,
                 upstream: Vec::new(),
+                retained: false,
             }],
             delete_first: false,
-            protected: false,
+            removal: Removal::Destroy,
         };
         redact_row(&mut row);
         let text = serde_json::to_string(&row).unwrap();

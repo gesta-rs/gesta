@@ -118,6 +118,18 @@ pub(crate) fn new_instance_id(fqn: &str) -> String {
 /// `{stack}-{stage}-{fqn}-{suffix}`: lowercase ASCII letters, digits and single `-`, at most
 /// `max_len` characters. The suffix (up to 8 characters of the instance id) keeps two copies of a
 /// resource distinct during a replace; the readable prefix is shortened first when space is short.
+/// Lowercase ASCII letters and digits, every other run of characters one `-`, none at either end.
+pub(crate) fn clean(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' };
+        if !(c == '-' && (out.is_empty() || out.ends_with('-'))) {
+            out.push(c);
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
 pub(crate) fn physical_name(
     stack: &str,
     stage: &str,
@@ -125,16 +137,6 @@ pub(crate) fn physical_name(
     instance_id: &str,
     max_len: usize,
 ) -> String {
-    let clean = |raw: &str| {
-        let mut out = String::with_capacity(raw.len());
-        for c in raw.chars() {
-            let c = if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' };
-            if !(c == '-' && (out.is_empty() || out.ends_with('-'))) {
-                out.push(c);
-            }
-        }
-        out.trim_end_matches('-').to_owned()
-    };
     let suffix: String = clean(instance_id).chars().take(8).collect();
     let mut prefix = clean(&format!("{stack}-{stage}-{fqn}"));
     let room = max_len.saturating_sub(suffix.len() + 1);

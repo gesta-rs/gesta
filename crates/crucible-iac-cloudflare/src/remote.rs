@@ -137,19 +137,42 @@ pub fn state_worker(
 }
 
 /// Deploy `script` with an engine that keeps no state: the script's name is fixed, so any
-/// machine can init or upgrade the Worker, and nothing has to be kept between inits.
+/// machine can init or upgrade the Worker, and nothing has to be kept between inits. Its tags
+/// mark it as stage `crucible/state`'s, which is how a later init knows it may upload over it;
+/// a script under the name without them is refused.
 pub async fn deploy_state_worker(api: &Api, script: WorkerScript) -> Result<(), String> {
+    let name = script.name.clone().unwrap_or_default();
     let engine = Engine::new(MemoryStore::new(), providers(api));
     let stage = StageId::new("crucible", "state").map_err(|e| e.to_string())?;
     let session = engine.open(&stage).await.map_err(|e| e.to_string())?;
     let mut stack = session.stack().await;
     stack.add("worker", script);
-    let plan = session.plan(&stack).await.map_err(|e| e.to_string())?;
+    let plan = match session.plan(&stack).await {
+        Ok(plan) => plan,
+        Err(Error::Invalid(errors)) => return Err(not_a_state_worker(&name, errors)),
+        Err(e) => return Err(e.to_string()),
+    };
     let report = session.apply(&plan).await.map_err(|e| e.to_string())?;
     if !report.succeeded() {
         return Err(report.render(Styles::new(false)));
     }
     session.close().await.map_err(|e| e.to_string())
+}
+
+/// The plan's refusal to upload over a script it did not deploy, said for `state init`: it takes
+/// nothing over, so the way out is another name.
+fn not_a_state_worker(name: &str, errors: Vec<String>) -> String {
+    let whose = errors.iter().find_map(|e| {
+        let (_, rest) = e.split_once("is not this stage's: ")?;
+        Some(rest.split_once("; ").map_or(rest, |(whose, _)| whose))
+    });
+    match whose {
+        Some(whose) => format!(
+            "the Worker {name} was not deployed by state init ({whose}); leave it alone and name \
+             another store: --state cloudflare:NAME"
+        ),
+        None => Error::Invalid(errors).to_string(),
+    }
 }
 
 /// Every stage the store has seen, in name order, with what each holds.

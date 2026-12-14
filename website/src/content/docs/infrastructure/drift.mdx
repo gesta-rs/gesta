@@ -1,0 +1,120 @@
+---
+title: Drift
+description: drift reads every resource a stage deployed and compares it with state; deploy --refresh repairs what changed outside crucible.
+sidebar:
+  order: 10
+---
+
+A deployed resource can change outside crucible. Someone edits a queue's settings in the dashboard,
+deletes a database, or uploads a Worker with wrangler. State still records what the last deploy
+left. `drift` finds the difference, and `deploy --refresh` repairs it.
+
+The examples on this page use the small storage provider from
+[Plan and apply](/infrastructure/plan-and-apply/). The engine and the command line are the ones a
+Cloudflare deploy uses.
+
+## Find drift
+
+The stage was deployed with this program:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#v1"
+```
+
+Then, outside crucible, someone renamed the site and deleted the logs bucket. `drift` reports both:
+
+```text
+Drift for shop/dev:
+  in sync  archive  Example.Bucket
+  in sync  assets   Example.Bucket
+  missing  logs     Example.Bucket
+  in sync  photos   Example.Bucket
+  drifted  site     Example.Site    title: "Shop" → "Old shop"
+1 drifted, 1 missing, 3 in sync. Repair with deploy --refresh.
+```
+
+`drift` reads every resource in the stage's state through its provider's `read`, and compares the
+attributes the cloud reports with the ones state recorded. It does not run the program. It changes
+nothing and takes no lock, so it can run beside a deploy. A sealed stage needs its key, because
+attributes are sealed.
+
+## Verdicts
+
+| verdict | meaning |
+|---|---|
+| `in sync` | the cloud reports what state recorded |
+| `drifted` | it exists, and each path listed differs: `path: stored → observed` |
+| `missing` | nothing is where state says it is |
+| `not ours` | it is there, but its markers name another stage or resource |
+| `unsettled` | the row is in the middle of an operation, such as `left creating`; it is not read, and the next deploy resumes it |
+| `failed` | the read failed; the other rows are still read |
+
+Paths name nested values with `.` and list items with `[i]`, such as `settings.delivery_delay` or
+`bindings[2].target`. Values longer than 60 characters are cut with `…`.
+
+A row in sync can still list `unchecked:` paths. These are values its provider cannot observe, such
+as a Secrets Store secret's value, and values that a row written by an older crucible never
+recorded. A deploy that rewrites the row records them.
+
+`drift` exits with a code a script can act on:
+
+| code | when |
+|---|---|
+| 0 | every settled row is in sync |
+| 1 | a read failed, and nothing drifted |
+| 2 | something drifted, is missing or is not ours |
+| 3 | every row read is in sync, but some rows are unsettled |
+
+## Repair with `--refresh`
+
+A plain plan trusts state. It compares the program with the rows, so it cannot see drift:
+
+```text
+Plan for shop/dev:
+  No changes (5 unchanged).
+```
+
+`--refresh` reads every declared resource before diffing:
+
+```bash
+cargo run -p bank-infra -- deploy --refresh --stage alice
+```
+
+```text
+Plan for shop/dev:
+  Refreshed 5 resources: 1 drifted, 1 missing.
+  ~ update                     site     Example.Site  (drifted: title)
+  + create                     logs     Example.Bucket  (missing)
+1 to create, 1 to update, 0 to replace, 0 to delete, 3 unchanged.
+  ~ update                     site     done
+  + create                     logs     done
+2 done, 0 failed, 0 blocked, 0 deferred.
+```
+
+A drifted resource plans an update, even when its props did not change. A missing one plans a
+create under the instance id it had, so it comes back under the same name. The read attributes
+replace the stored ones for the diff, so a changed prop on a drifted resource still plans a
+replace when its provider says so.
+
+The repair is an ordinary deploy: it asks first unless `--yes`, and the
+[plan ceiling](/infrastructure/plan-and-apply/#the-plan-is-a-ceiling) holds. `plan --refresh`
+shows the same plan and applies nothing. A plan without `--refresh` makes no reads.
+
+Resources the program no longer declares are not read: they are deleted or forgotten anyway. A
+resource whose markers name someone else stops a refreshed plan with an error. `--adopt` takes it
+back; see [Adopting resources](/infrastructure/adopting/).
+
+:::note
+There is no repair without the program. State holds a Worker's module hashes, not its code, so
+only a deploy from the source can put back a Worker uploaded outside crucible.
+:::
+
+## What is compared
+
+A resource's attributes are a record of what the cloud reported after the last deploy, not only
+its ids. A read right after a deploy equals them exactly. A Cloudflare Worker's attributes include
+its bindings, compatibility settings, tags and etag, so code uploaded by anyone else shows as a
+changed `etag`. Each provider's page lists its attributes, and the ones it cannot observe, under
+[Providers](/reference/providers/worker-script/).
+
+Paths a provider cannot observe are declared in its `UNOBSERVED` list. They are never reported as
+drift, only as unchecked.
