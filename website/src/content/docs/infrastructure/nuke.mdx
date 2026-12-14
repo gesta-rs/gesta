@@ -74,12 +74,13 @@ exits with 1. Its row is kept. A second run finds what is left and converges.
 |---|---|
 | `state: protected` | the row is [protected](/infrastructure/protecting-resources/) |
 | `state: retained` | the row is [retained](/infrastructure/protecting-resources/#retain), or the resource is a retained resource's old copy |
-| `not this stage's: …` | state recorded it, but its markers now name someone else |
+| `not this stage's: …` | state recorded it, but what is there now is not the stage's: its markers name someone else, or it has none and was found by name, not by a recorded id |
 | `not empty; --empty-buckets deletes its objects` | an R2 bucket that holds objects |
 | `nuke never deletes a Cloudflare.SecretsStore` | the account's one Secrets Store, which every stage shares |
 
 A kept resource keeps its row, and a rerun keeps it again. The one exception is a type nuke never
-deletes: its row is forgotten, and the resource stays in the account.
+deletes: its row is forgotten, and the resource stays in the account. `state forget ID` drops the
+row of a resource that is not the stage's.
 
 `--empty-buckets` deletes a non-empty bucket's objects, then the bucket. A bucket whose last deploy
 set `force_destroy` is emptied without it.

@@ -1417,8 +1417,8 @@ What shipped:
     Object namespaces); store secrets by comment, in every store (2); D1, queues and R2 by the derived name's
     shape (3); consumers from the queue list, when their script is tagged or their queue derived (0). The
     Secrets Store is never deleted.
-  - When the stage's state opens, nuke adds every copy it records and keeps what is protected, retained or
-    someone else's. R2 keeps a non-empty bucket unless `force_destroy` or `--empty-buckets`.
+  - When the stage's state opens, nuke adds every copy it records and keeps what is protected, retained,
+    someone else's or unmarked (found by name, not by a recorded id). R2 keeps a non-empty bucket unless `force_destroy` or `--empty-buckets`.
   - Deletes run one at a time, by rank, then by name. The outputs record goes first. Each row goes once every
     resource it records is deleted. A dry run exits 0; `--yes` exits 1 on any failed delete.
 - **Docs.** New pages: infrastructure/drift, infrastructure/adopting and infrastructure/nuke. Updated: protecting
@@ -1428,8 +1428,8 @@ What shipped:
 
 Results:
 - **Offline.** `cargo fmt --check` and clippy (native, and wasm for the five wasm crates) are clean.
-  `cargo test --workspace`: 658 passed, 44 ignored. The site builds: 77 pages, every internal link valid.
-  - New suites in `crucible-iac`: adopt (8), drift (11), nuke (8) and retain (10); the CLI suite grew to 38.
+  `cargo test --workspace`: 659 passed, 44 ignored. The site builds: 77 pages, every internal link valid.
+  - New suites in `crucible-iac`: adopt (8), drift (11), nuke (9) and retain (10); the CLI suite grew to 38.
     In `crucible-iac-cloudflare`: drift (8) and nuke (5).
   - Fault suites, each request failed before and after it takes effect, every run converging:
 
@@ -1544,6 +1544,11 @@ Findings:
 - **The real account showed a misleading reason.** The Secrets Store test planned `~ adopt store (its markers
   name this stage)`, and the store has no markers: it is the stage's because every stage shares it. `Ours` now
   reads "it is this stage's", which is true for markers, recorded ids, derived names and the shared store.
+- **The commit's security review found nuke deleting an unmarked resource.** State recorded a bucket under a
+  fixed name; once that bucket was deleted outside crucible and another took its name, the read found the
+  new one by name, and nuke deleted it with `state` as its only evidence. Nuke now keeps an `Unmarked` copy
+  as it keeps `Other`, since a claim would refuse it. `an_unmarked_resource_under_a_name_state_records_is_kept`
+  fails without the fix.
 
 Known limits:
 - Without state, nuke finds D1, queues and R2 only under derived names. A stage whose name extends another's

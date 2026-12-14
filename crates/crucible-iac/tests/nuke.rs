@@ -169,6 +169,31 @@ fn protected_and_retained_resources_are_kept_with_their_rows() {
 }
 
 #[test]
+fn an_unmarked_resource_under_a_name_state_records_is_kept() {
+    let world = World::default();
+    deploy(&world, &|stack: &mut Stack| {
+        stack.add("photos", Bucket { name: Some("shared".into()), ..Bucket::new("eu") });
+    });
+    // The stage's bucket is deleted outside crucible, and someone else's takes its name.
+    let recorded = world.row("photos").attrs.unwrap()["id"].as_str().unwrap().to_owned();
+    world.cloud.buckets.borrow_mut().remove(&recorded);
+    outside(&world, "shared");
+    world.take_log();
+
+    let (nuke, report) = nuke(&world, true);
+    assert_eq!(
+        lines(&nuke),
+        ["    keep    shared  Fake.Bucket  not this stage's: it has no crucible markers"]
+    );
+    assert_eq!(nuke.deletes(), 0);
+    assert!(report.unwrap().succeeded());
+    assert!(!world.take_log().iter().any(|op| op.starts_with("delete")));
+    assert!(world.cloud.buckets.borrow().contains_key("x-shared"));
+    // Its row stays, as for a resource whose markers name someone else.
+    assert_eq!(world.rows().iter().map(|r| r.fqn.as_str()).collect::<Vec<_>>(), ["photos"]);
+}
+
+#[test]
 fn without_state_what_the_markers_and_name_shapes_show_is_deleted() {
     let world = World::default();
     deploy(&world, &v2);

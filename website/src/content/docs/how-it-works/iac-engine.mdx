@@ -209,7 +209,9 @@ dropping its `retain`.
 what it finds for the stage, with the evidence: `tags` (its markers) or `name` (a name of the
 stage's derived shape). The engine then reads every copy the stage's state records, and merges the
 two by identity: the type and its stable attributes. State decides what is kept (protected,
-retained, someone else's), and its props replace the listed ones. Last, each provider's `nuking`
+retained, someone else's or unmarked), and its props replace the listed ones. A read by the
+recorded id answers `Ours`, so a copy read as `Unmarked` was found by name, not by a recorded id:
+nuke keeps it, as a claim would refuse it. Last, each provider's `nuking`
 decides what a delete takes with it, or keeps the resource: R2 keeps a bucket that holds objects
 unless `--empty-buckets`.
 

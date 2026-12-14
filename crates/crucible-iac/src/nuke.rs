@@ -285,9 +285,11 @@ pub(crate) async fn plan(
         let provider = providers.get(&h.row.resource_type);
         let rank = provider.and_then(|p| p.nuke_rank());
         // What is kept for the row's sake keeps the row too. A type nuke never deletes is
-        // only forgotten: the stage stops claiming it.
+        // only forgotten: the stage stops claiming it. A read by a recorded id answers `Ours`,
+        // so `Unmarked` means something with no markers was found by name, not by a recorded
+        // id: like a claim, nuke does not take it as the stage's.
         let keep = match (&owner, h.row.removal, h.retained) {
-            (Owner::Other(_), ..) => Some(format!("not this stage's: {owner}")),
+            (Owner::Other(_) | Owner::Unmarked, ..) => Some(format!("not this stage's: {owner}")),
             (_, Removal::Protect, _) => Some("state: protected".to_owned()),
             (_, Removal::Retain, _) | (.., true) => Some("state: retained".to_owned()),
             _ => None,
