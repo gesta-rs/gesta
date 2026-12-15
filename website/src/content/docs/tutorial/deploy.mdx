@@ -92,7 +92,7 @@ Outputs:
 `deploy` builds the Worker with worker-build, plans, shows the plan and asks before applying it
 (`--yes` skips the question). It creates the resources in dependency order, concurrently where it
 can, and writes each one's state before every call to Cloudflare, so an interrupted deploy resumes
-where it stopped. State lives in `.crucible/state/bank/<stage>/`: keep it, and keep it out of
+where it stopped. State lives in `.gesta/state/bank/<stage>/`: keep it, and keep it out of
 version control. The Worker's name, `bank-<stage>-api-<instance>`, comes from the stack, the stage,
 the resource's id and an instance id.
 

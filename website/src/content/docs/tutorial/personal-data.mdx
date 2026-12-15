@@ -119,13 +119,13 @@ cargo run -p bank-infra -- dev --port 8788
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test sealing -- --ignored
 ```
 
-`dev` makes a local root in `.crucible/dev/<stage>/vault-root` and keeps it between runs. The suite
+`dev` makes a local root in `.gesta/dev/<stage>/vault-root` and keeps it between runs. The suite
 opens accounts, reveals holders, forgets an owner, pays with a memo and erases the payer. Every name
 and memo it sends starts with `plaintext-marker`, so a search of the local state shows that none was
 stored in the clear:
 
 ```bash
-grep -r -a -l plaintext-marker .crucible/dev/
+grep -r -a -l plaintext-marker .gesta/dev/
 ```
 
 ## What you have now

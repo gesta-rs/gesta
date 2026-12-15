@@ -20,7 +20,7 @@
 //! starts the runs unless `BANK_BACKFILL_TRAFFIC=false`, when the admin route does;
 //! `BANK_PATIENCE_SECS` (default 1,800) bounds the wait. The check compares every late
 //! consumer's keys with a replay of the history the bank stored, read back through
-//! `/_crucible/events`. Add `-- --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to
+//! `/_gesta/events`. Add `-- --var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to
 //! the second `dev` for chaos.
 
 use std::{
@@ -30,7 +30,7 @@ use std::{
 };
 
 use bank_domain::{Account, AccountEvent, AccountTotals, Line, Totals, owner_of};
-use crucible_core::{Envelope, StoredEvent, StreamId, ViewOf};
+use gesta_core::{Envelope, StoredEvent, StreamId, ViewOf};
 use serde_json::{Value, json};
 
 const LATE: [&str; 3] = ["view/OwnerActivity", "view/AccountTotals", "projection/Movements"];
@@ -108,7 +108,7 @@ impl Bank {
         let mut events: Vec<StoredEvent> = Vec::new();
         loop {
             let after = events.last().map_or(0, |event| event.seq);
-            let page = self.get(&format!("/_crucible/events/Account/{id}?after={after}"));
+            let page = self.get(&format!("/_gesta/events/Account/{id}?after={after}"));
             let page: Vec<StoredEvent> = serde_json::from_value(page).unwrap();
             if page.is_empty() {
                 return events;
@@ -253,7 +253,7 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
 /// hot keys it found.
 fn complete(bank: &Bank, target: &str, started: Instant, patience: Duration) -> String {
     let status = loop {
-        let status = bank.get(&format!("/_crucible/backfill/{target}"));
+        let status = bank.get(&format!("/_gesta/backfill/{target}"));
         if status["state"] == "complete" {
             break status;
         }
@@ -330,7 +330,7 @@ fn late_consumers_equal_a_replay_of_the_history() {
             bank.command(id, "Deposit", &format!("{id}-late"), json!({ "amount": 1 }));
         }
         for target in LATE {
-            while bank.get(&format!("/_crucible/backfill/{target}"))["state"] == "idle" {
+            while bank.get(&format!("/_gesta/backfill/{target}"))["state"] == "idle" {
                 assert!(started.elapsed() < patience, "traffic did not start {target}");
                 thread::sleep(Duration::from_millis(100));
             }
@@ -338,7 +338,7 @@ fn late_consumers_equal_a_replay_of_the_history() {
         println!("traffic started every run within {:?}", started.elapsed());
     } else {
         for target in LATE {
-            let path = format!("/_crucible/backfill/{target}");
+            let path = format!("/_gesta/backfill/{target}");
             let (status, body) = bank.call("POST", &path, None, Some(json!(null)));
             assert_eq!(status, 202, "start {target}: {body}");
         }

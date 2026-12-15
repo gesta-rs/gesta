@@ -1,0 +1,1213 @@
+//! A fake Cloudflare account behind the [`Transport`] seam, with the rules the providers rely on
+//! (seen on the real API, or documented by Alchemy's providers):
+//!
+//! - names are unique per account (D1, queues); a queue takes one Worker consumer;
+//! - a new queue has Cloudflare's default settings unless its create sets some; every answer that
+//!   describes a queue (get, list, create, edit) reports them, and an edit changes only those it
+//!   sends;
+//! - an upload must bind D1 databases and queues that exist, and declare (in `exports`) every
+//!   Durable Object class the script already has, plus any its bindings name;
+//! - secrets an upload leaves out are kept until deleted; a script's settings report its bindings
+//!   (secrets by name only, D1 databases by `id`, Durable Object namespaces with their
+//!   `namespace_id`), compatibility date and flags, tags and observability, and the script list
+//!   its etag, which every upload changes;
+//! - a script with a queue consumer cannot be deleted (10064), nor can a queue or database
+//!   something still uses;
+//! - a database's `/query` runs migrations: it records each in `d1_migrations` and refuses to
+//!   record one twice (the SQL itself is not run);
+//! - an account has at most one Secrets Store, deleted only when it holds no secrets; secret names
+//!   are unique in a store, at most 100 secrets per account; values are written and never read
+//!   back; a created or edited secret is `pending` until it has been read once, and an upload
+//!   binding a secret that is not `active` is refused;
+//! - a database's `d1_migrations` cannot be read before something creates it.
+//!
+//! Tests change it out-of-band through its fields, as someone with the dashboard would.
+//!
+//! Faults can be injected at any request: before it takes effect, or after (the answer is lost).
+#![allow(dead_code)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use gesta_iac::seal::{Key, StateKey};
+use gesta_iac::{
+    Drift, Engine, Error, Lock, MemoryStore, Plan, PlanOptions, Report, Stack, StageId, StateStore,
+    StoreError,
+};
+
+pub mod script;
+// Not every suite uses the shared script.
+use futures_util::future::LocalBoxFuture;
+use gesta_iac_cloudflare::{Api, Body, Method, Request, Response, Retry, Transport, providers};
+#[allow(unused_imports)]
+pub use script::*;
+use serde_json::{Value as Json, json};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Script {
+    pub main: String,
+    pub modules: BTreeMap<String, String>,
+    pub bindings: Vec<Json>,
+    pub classes: BTreeSet<String>,
+    pub secrets: BTreeSet<String>,
+    pub workers_dev: bool,
+    pub tags: Vec<String>,
+    pub compatibility_date: String,
+    pub compatibility_flags: Vec<String>,
+    pub observability: bool,
+    pub etag: String,
+}
+
+impl Script {
+    /// A script uploaded outside gesta: one module, no bindings, tagged with `tags`.
+    pub fn outside(tags: &[&str]) -> Self {
+        Self {
+            main: "index.js".into(),
+            modules: BTreeMap::from([("index.js".into(), "export default {}".into())]),
+            bindings: Vec::new(),
+            classes: BTreeSet::new(),
+            secrets: BTreeSet::new(),
+            workers_dev: false,
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            compatibility_date: "2025-01-01".into(),
+            compatibility_flags: Vec::new(),
+            observability: false,
+            etag: "etag-outside".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Queue {
+    pub name: String,
+    pub settings: Json,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Consumer {
+    pub queue: String,
+    pub script: String,
+    pub settings: Json,
+}
+
+/// A secret in the account's Secrets Store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreSecret {
+    pub store: String,
+    pub name: String,
+    pub value: String,
+    pub scopes: Vec<String>,
+    pub status: &'static str,
+    pub comment: String,
+}
+
+/// The real account's limit while Secrets Store is in beta.
+pub const MAX_STORE_SECRETS: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Before,
+    After,
+}
+
+#[derive(Debug, Default)]
+pub struct Cloudflare {
+    pub scripts: RefCell<BTreeMap<String, Script>>,
+    /// id → (name, location hint)
+    pub databases: RefCell<BTreeMap<String, (String, Option<String>)>>,
+    pub queues: RefCell<BTreeMap<String, Queue>>,
+    pub consumers: RefCell<BTreeMap<String, Consumer>>,
+    /// database id → names recorded in its `d1_migrations`, in order
+    pub migrations: RefCell<BTreeMap<String, Vec<String>>>,
+    /// R2 bucket name → its object keys. A new bucket holds three objects, as if a Worker had
+    /// written to it, so deleting it takes `force_destroy`.
+    pub buckets: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// R2 bucket name → the location it was placed in (`WNAM` unless its create hinted another).
+    pub bucket_locations: RefCell<BTreeMap<String, String>>,
+    /// Databases whose `d1_migrations` table exists.
+    pub migration_tables: RefCell<BTreeSet<String>>,
+    /// Bucket deletes that find an object a late writer just put there (an archiving alarm
+    /// outliving its Worker), counting down.
+    pub late_writes: Cell<u32>,
+    /// Secrets Store id → name (one per account).
+    pub stores: RefCell<BTreeMap<String, String>>,
+    /// Secret id → secret.
+    pub store_secrets: RefCell<BTreeMap<String, StoreSecret>>,
+    next_id: Cell<u32>,
+    /// Requests received, in order: `"PUT /workers/scripts/x"`.
+    pub requests: RefCell<Vec<String>>,
+    /// Fail the request with this index (0-based, counting every request).
+    fault: Cell<Option<(usize, When)>>,
+    /// Answer the next this-many requests with 429.
+    pub throttle: Cell<u32>,
+    pub slept: RefCell<Vec<Duration>>,
+}
+
+type Answer = Result<Json, (u16, u32, String)>;
+
+fn not_found(code: u32, what: &str) -> Answer {
+    Err((404, code, format!("{what} not found")))
+}
+
+fn bad(code: u32, message: impl Into<String>) -> Answer {
+    Err((400, code, message.into()))
+}
+
+/// A name without the 8-character instance suffix gesta adds.
+pub fn base(name: &str) -> String {
+    match name.rsplit_once('-') {
+        Some((head, suffix)) if suffix.len() == 8 => head.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+impl Cloudflare {
+    pub fn fail(&self, request: usize, when: When) {
+        self.fault.set(Some((request, when)));
+    }
+
+    pub fn calm(&self) {
+        self.fault.set(None);
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.requests.borrow().len()
+    }
+
+    fn id(&self, prefix: &str) -> String {
+        self.next_id.set(self.next_id.get() + 1);
+        format!("{prefix}-{}", self.next_id.get())
+    }
+
+    /// The full name of the script whose name without its instance suffix is `base`.
+    pub fn script_named(&self, base_name: &str) -> String {
+        self.scripts.borrow().keys().find(|n| base(n) == base_name).cloned().unwrap()
+    }
+
+    /// The id of the database whose name without its instance suffix is `base`.
+    pub fn database_named(&self, base_name: &str) -> String {
+        let databases = self.databases.borrow();
+        databases.iter().find(|(_, (n, _))| base(n) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// The id of the queue whose name without its instance suffix is `base`.
+    pub fn queue_named(&self, base_name: &str) -> String {
+        let queues = self.queues.borrow();
+        queues.iter().find(|(_, q)| base(&q.name) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// The full name of the bucket whose name without its instance suffix is `base`.
+    pub fn bucket_named(&self, base_name: &str) -> String {
+        self.buckets.borrow().keys().find(|n| base(n) == base_name).cloned().unwrap()
+    }
+
+    /// The id of the store secret whose name without its instance suffix is `base`.
+    pub fn secret_named(&self, base_name: &str) -> String {
+        let secrets = self.store_secrets.borrow();
+        secrets.iter().find(|(_, s)| base(&s.name) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// A bucket made outside gesta, holding no objects.
+    pub fn add_bucket(&self, name: &str) {
+        self.buckets.borrow_mut().insert(name.into(), BTreeSet::new());
+        self.bucket_locations.borrow_mut().insert(name.into(), "ENAM".into());
+    }
+
+    /// A database made outside gesta. Its id.
+    pub fn add_database(&self, name: &str) -> String {
+        let id = self.id("d1");
+        self.databases.borrow_mut().insert(id.clone(), (name.into(), None));
+        id
+    }
+
+    /// A queue made outside gesta, with Cloudflare's default settings. Its id.
+    pub fn add_queue(&self, name: &str) -> String {
+        let id = self.id("q");
+        let settings = json!({
+            "delivery_delay": 0,
+            "delivery_paused": false,
+            "message_retention_period": 345_600,
+        });
+        self.queues.borrow_mut().insert(id.clone(), Queue { name: name.into(), settings });
+        id
+    }
+
+    /// The account's Secrets Store, made outside gesta. Its id.
+    pub fn add_store(&self, name: &str) -> String {
+        let id = self.id("store");
+        self.stores.borrow_mut().insert(id.clone(), name.into());
+        id
+    }
+
+    /// An active secret in `store`, made outside gesta with `comment`. Its id.
+    pub fn add_secret(&self, store: &str, name: &str, comment: &str) -> String {
+        let id = self.id("secret");
+        self.store_secrets.borrow_mut().insert(
+            id.clone(),
+            StoreSecret {
+                store: store.into(),
+                name: name.into(),
+                value: "theirs".into(),
+                scopes: vec!["workers".into()],
+                status: "active",
+                comment: comment.into(),
+            },
+        );
+        id
+    }
+
+    /// The account's contents with ids and instance suffixes left out: equal for two runs that
+    /// built the same infrastructure.
+    pub fn shape(&self) -> Vec<String> {
+        let databases = self.databases.borrow();
+        let queues = self.queues.borrow();
+        let mut shape = Vec::new();
+        for (name, script) in self.scripts.borrow().iter() {
+            let bindings: Vec<String> = script
+                .bindings
+                .iter()
+                .map(|b| {
+                    let name = b["name"].as_str().unwrap_or_default();
+                    match b["type"].as_str().unwrap_or_default() {
+                        "d1" => {
+                            let id = b["database_id"].as_str().unwrap_or_default();
+                            format!(
+                                "{name}->d1 {}",
+                                databases.get(id).map_or("?".into(), |d| base(&d.0))
+                            )
+                        }
+                        "queue" => format!(
+                            "{name}->queue {}",
+                            base(b["queue_name"].as_str().unwrap_or_default())
+                        ),
+                        "r2_bucket" => format!(
+                            "{name}->r2 {}",
+                            base(b["bucket_name"].as_str().unwrap_or_default())
+                        ),
+                        "durable_object_namespace" => {
+                            format!("{name}->do {}", b["class_name"].as_str().unwrap_or_default())
+                        }
+                        "plain_text" => {
+                            format!("{name}={}", b["text"].as_str().unwrap_or_default())
+                        }
+                        "secrets_store_secret" => format!(
+                            "{name}->store-secret {}",
+                            base(b["secret_name"].as_str().unwrap_or_default())
+                        ),
+                        other => format!("{name}:{other}"),
+                    }
+                })
+                .collect();
+            let main = script.modules.get(&script.main).map_or(0, String::len);
+            // Instance ids depend on how many plans a run took, so the instance tag is left out.
+            let tags: Vec<&str> = script
+                .tags
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !t.starts_with("gesta:instance:"))
+                .collect();
+            shape.push(format!(
+                "script {} main={main}b classes={:?} bindings={bindings:?} secrets={:?} workers_dev={} \
+                 tags={tags:?}",
+                base(name),
+                script.classes,
+                script.secrets,
+                script.workers_dev
+            ));
+        }
+        let migrations = self.migrations.borrow();
+        for (id, (name, hint)) in databases.iter() {
+            let applied = migrations.get(id).cloned().unwrap_or_default();
+            shape.push(format!("d1 {} hint={hint:?} migrations={applied:?}", base(name)));
+        }
+        for queue in queues.values() {
+            shape.push(format!("queue {} {}", base(&queue.name), queue.settings));
+        }
+        for (name, objects) in self.buckets.borrow().iter() {
+            shape.push(format!("r2 {} objects={}", base(name), objects.len()));
+        }
+        let stores = self.stores.borrow();
+        for name in stores.values() {
+            shape.push(format!("store {}", base(name)));
+        }
+        for secret in self.store_secrets.borrow().values() {
+            let store = stores.get(&secret.store).map_or("?".into(), |name| base(name));
+            shape.push(format!(
+                "store-secret {} in {store} scopes={:?} value={} comment={:?}",
+                base(&secret.name),
+                secret.scopes,
+                secret.value,
+                secret.comment
+            ));
+        }
+        for consumer in self.consumers.borrow().values() {
+            let queue = queues.get(&consumer.queue).map_or("?".into(), |q| base(&q.name));
+            shape.push(format!(
+                "consumer {queue} <- {} {}",
+                base(&consumer.script),
+                consumer.settings
+            ));
+        }
+        shape.sort();
+        shape
+    }
+
+    fn handle(&self, request: &Request) -> Answer {
+        let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+        let body = match &request.body {
+            Body::Json(json) => json.clone(),
+            _ => Json::Null,
+        };
+        match (request.method, segments.as_slice()) {
+            (Method::Get, ["workers", "subdomain"]) => Ok(json!({ "subdomain": "acme" })),
+            (Method::Get, ["workers", "scripts"]) => Ok(Json::Array(
+                self.scripts
+                    .borrow()
+                    .iter()
+                    .map(|(name, s)| {
+                        json!({ "id": name, "etag": s.etag, "tag": format!("tag-{name}"), "tags": s.tags })
+                    })
+                    .collect(),
+            )),
+            // Every class a script declares is a namespace of that script.
+            (Method::Get, ["workers", "durable_objects", "namespaces"]) => Ok(Json::Array(
+                self.scripts
+                    .borrow()
+                    .iter()
+                    .flat_map(|(name, s)| {
+                        s.classes.iter().map(move |class| {
+                            json!({ "id": format!("ns-{name}-{class}"), "name": format!("{name}_{class}"),
+                                    "script": name, "class": class, "use_sqlite": true })
+                        })
+                    })
+                    .collect(),
+            )),
+            (Method::Get, ["workers", "scripts", name, "settings"]) => {
+                match self.scripts.borrow().get(*name) {
+                    Some(script) => Ok(settings_json(script)),
+                    None => not_found(10007, "script"),
+                }
+            }
+            (Method::Get, ["workers", "scripts", name, "subdomain"]) => {
+                match self.scripts.borrow().get(*name) {
+                    Some(script) => {
+                        Ok(json!({ "enabled": script.workers_dev, "previews_enabled": false }))
+                    }
+                    None => not_found(10007, "script"),
+                }
+            }
+            (Method::Put, ["workers", "scripts", name]) => self.upload(name, request),
+            (Method::Delete, ["workers", "scripts", name]) => {
+                if !self.scripts.borrow().contains_key(*name) {
+                    return not_found(10007, "script");
+                }
+                if self.consumers.borrow().values().any(|c| c.script == *name) {
+                    return bad(10064, "script is a queue consumer");
+                }
+                self.scripts.borrow_mut().remove(*name);
+                Ok(Json::Null)
+            }
+            (Method::Post, ["workers", "scripts", name, "subdomain"]) => {
+                let mut scripts = self.scripts.borrow_mut();
+                let Some(script) = scripts.get_mut(*name) else {
+                    return not_found(10007, "script");
+                };
+                script.workers_dev = body["enabled"].as_bool().unwrap_or(false);
+                Ok(json!({ "enabled": script.workers_dev }))
+            }
+            (Method::Delete, ["workers", "scripts", name, "secrets", secret]) => {
+                let mut scripts = self.scripts.borrow_mut();
+                let Some(script) = scripts.get_mut(*name) else {
+                    return not_found(10007, "script");
+                };
+                if !script.secrets.remove(*secret) {
+                    return not_found(10056, "secret");
+                }
+                Ok(Json::Null)
+            }
+            (Method::Get, ["d1", "database"]) => {
+                let filter =
+                    request.query.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone());
+                let all: Vec<Json> = self
+                    .databases
+                    .borrow()
+                    .iter()
+                    .filter(|(_, (name, _))| {
+                        filter.as_ref().is_none_or(|f| name.contains(f.as_str()))
+                    })
+                    .map(|(id, (name, _))| json!({ "uuid": id, "name": name }))
+                    .collect();
+                Ok(Json::Array(all))
+            }
+            (Method::Post, ["d1", "database"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                if self.databases.borrow().values().any(|(n, _)| *n == name) {
+                    return bad(7502, "a database with that name already exists");
+                }
+                let id = self.id("d1");
+                let hint = body["primary_location_hint"].as_str().map(str::to_owned);
+                self.databases.borrow_mut().insert(id.clone(), (name.clone(), hint));
+                Ok(json!({ "uuid": id, "name": name }))
+            }
+            (Method::Get, ["d1", "database", id]) => match self.databases.borrow().get(*id) {
+                Some((name, _)) => {
+                    Ok(json!({ "uuid": id, "name": name, "jurisdiction": "default", "num_tables": 2 }))
+                }
+                None => not_found(7404, "database"),
+            },
+            (Method::Delete, ["d1", "database", id]) => {
+                if !self.databases.borrow().contains_key(*id) {
+                    return not_found(7404, "database");
+                }
+                if self.bound(|b| b["type"] == "d1" && b["database_id"] == *id) {
+                    return bad(7500, "database is in use by a worker binding");
+                }
+                self.databases.borrow_mut().remove(*id);
+                self.migrations.borrow_mut().remove(*id);
+                self.migration_tables.borrow_mut().remove(*id);
+                Ok(Json::Null)
+            }
+            (Method::Post, ["d1", "database", id, "query"]) => {
+                if !self.databases.borrow().contains_key(*id) {
+                    return not_found(7404, "database");
+                }
+                let sql = body["sql"].as_str().unwrap_or_default();
+                let mut migrations = self.migrations.borrow_mut();
+                let applied = migrations.entry((*id).to_owned()).or_default();
+                const RECORD: &str = "INSERT INTO d1_migrations (name) values ('";
+                let table = self.migration_tables.borrow().contains(*id);
+                let results: Vec<Json> =
+                    if sql.starts_with("CREATE TABLE IF NOT EXISTS d1_migrations") {
+                        self.migration_tables.borrow_mut().insert((*id).to_owned());
+                        Vec::new()
+                    } else if !table {
+                        return bad(7500, "no such table: d1_migrations: SQLITE_ERROR");
+                    } else if sql.starts_with("SELECT name FROM d1_migrations") {
+                        applied.iter().map(|name| json!({ "name": name })).collect()
+                    } else if let Some(at) = sql.find(RECORD) {
+                        let rest = &sql[at + RECORD.len()..];
+                        let name = rest[..rest.find('\'').unwrap_or(rest.len())].to_owned();
+                        if applied.contains(&name) {
+                            return bad(
+                                7500,
+                                "UNIQUE constraint failed: d1_migrations.name: SQLITE_CONSTRAINT",
+                            );
+                        }
+                        applied.push(name);
+                        Vec::new()
+                    } else {
+                        return bad(7500, format!("the fake runs only migrations, not {sql:.40}"));
+                    };
+                Ok(json!([{ "results": results, "success": true, "meta": {} }]))
+            }
+            // The list carries each queue's consumers, as Cloudflare's does.
+            (Method::Get, ["queues"]) => {
+                let consumers = self.consumers.borrow();
+                let all: Vec<Json> = self
+                    .queues
+                    .borrow()
+                    .iter()
+                    .map(|(id, q)| {
+                        let mut queue = queue_json(id, q);
+                        queue["consumers"] = consumers
+                            .iter()
+                            .filter(|(_, c)| c.queue == *id)
+                            .map(|(cid, c)| consumer_json(cid, c))
+                            .collect();
+                        queue
+                    })
+                    .collect();
+                Ok(Json::Array(all))
+            }
+            (Method::Post, ["queues"]) => {
+                let name = body["queue_name"].as_str().unwrap_or_default().to_owned();
+                if self.queues.borrow().values().any(|q| q.name == name) {
+                    return bad(11009, "queue name already taken");
+                }
+                let id = self.id("q");
+                let mut settings = json!({
+                    "delivery_delay": 0,
+                    "delivery_paused": false,
+                    "message_retention_period": 345_600,
+                });
+                merge(&mut settings, &body["settings"]);
+                let queue = Queue { name, settings };
+                let answer = queue_json(&id, &queue);
+                self.queues.borrow_mut().insert(id, queue);
+                Ok(answer)
+            }
+            (Method::Get, ["queues", id]) => match self.queues.borrow().get(*id) {
+                Some(q) => Ok(queue_json(id, q)),
+                None => not_found(11000, "queue"),
+            },
+            (Method::Patch, ["queues", id]) => {
+                let mut queues = self.queues.borrow_mut();
+                let Some(queue) = queues.get_mut(*id) else { return not_found(11000, "queue") };
+                merge(&mut queue.settings, &body["settings"]);
+                Ok(queue_json(id, queue))
+            }
+            (Method::Delete, ["queues", id]) => {
+                let Some(name) = self.queues.borrow().get(*id).map(|q| q.name.clone()) else {
+                    return not_found(11000, "queue");
+                };
+                if self.bound(|b| b["type"] == "queue" && b["queue_name"] == name.as_str()) {
+                    return bad(11005, "queue is in use by a worker binding");
+                }
+                if self.consumers.borrow().values().any(|c| c.queue == *id) {
+                    return bad(11006, "queue is in use by a consumer");
+                }
+                self.queues.borrow_mut().remove(*id);
+                Ok(Json::Null)
+            }
+            (Method::Get, ["queues", queue, "consumers"]) => {
+                if !self.queues.borrow().contains_key(*queue) {
+                    return not_found(11000, "queue");
+                }
+                Ok(Json::Array(
+                    self.consumers
+                        .borrow()
+                        .iter()
+                        .filter(|(_, c)| c.queue == *queue)
+                        .map(|(id, c)| consumer_json(id, c))
+                        .collect(),
+                ))
+            }
+            (Method::Post, ["queues", queue, "consumers"]) => {
+                if !self.queues.borrow().contains_key(*queue) {
+                    return not_found(11000, "queue");
+                }
+                let script = body["script_name"].as_str().unwrap_or_default().to_owned();
+                if !self.scripts.borrow().contains_key(&script) {
+                    return bad(11001, "the script has no queue handler");
+                }
+                if self.consumers.borrow().values().any(|c| c.queue == *queue) {
+                    return bad(11004, "this queue already has a consumer");
+                }
+                let id = self.id("c");
+                let consumer = Consumer {
+                    queue: (*queue).to_owned(),
+                    script,
+                    settings: body["settings"].clone(),
+                };
+                let answer = consumer_json(&id, &consumer);
+                self.consumers.borrow_mut().insert(id, consumer);
+                Ok(answer)
+            }
+            (Method::Get, ["queues", _, "consumers", id]) => match self.consumers.borrow().get(*id)
+            {
+                Some(c) => Ok(consumer_json(id, c)),
+                None => not_found(11010, "consumer"),
+            },
+            (Method::Put, ["queues", _, "consumers", id]) => {
+                let mut consumers = self.consumers.borrow_mut();
+                let Some(consumer) = consumers.get_mut(*id) else {
+                    return not_found(11010, "consumer");
+                };
+                // Like the real API, a different script_name is ignored.
+                consumer.settings = body["settings"].clone();
+                Ok(consumer_json(id, consumer))
+            }
+            (Method::Delete, ["queues", _, "consumers", id]) => {
+                match self.consumers.borrow_mut().remove(*id) {
+                    Some(_) => Ok(Json::Null),
+                    None => not_found(11010, "consumer"),
+                }
+            }
+            // Two buckets a page, by name, after the cursor (the last name of the page before).
+            (Method::Get, ["r2", "buckets"]) => {
+                let query = |key: &str| request.query.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                let contains = query("name_contains").cloned().unwrap_or_default();
+                let after = query("cursor").cloned().unwrap_or_default();
+                let names: Vec<String> = self
+                    .buckets
+                    .borrow()
+                    .keys()
+                    .filter(|n| n.contains(contains.as_str()) && n.as_str() > after.as_str())
+                    .cloned()
+                    .collect();
+                let page: Vec<Json> = names
+                    .iter()
+                    .take(2)
+                    .map(|name| {
+                        let location = self.bucket_locations.borrow().get(name).cloned().unwrap_or_default();
+                        json!({ "name": name, "creation_date": "2026-12-13T00:00:00Z",
+                                "location": location, "storage_class": "Standard" })
+                    })
+                    .collect();
+                let cursor = if names.len() > 2 { names.get(1).cloned().unwrap_or_default() } else { String::new() };
+                Ok(json!({ "$cursor": cursor, "$result": { "buckets": page } }))
+            }
+            (Method::Get, ["r2", "buckets", name]) => match self.buckets.borrow().get(*name) {
+                Some(_) => Ok(json!({
+                    "name": name,
+                    "creation_date": "2026-12-13T00:00:00Z",
+                    "location": self.bucket_locations.borrow().get(*name).cloned().unwrap_or_default(),
+                    "storage_class": "Standard",
+                })),
+                None => not_found(10006, "bucket"),
+            },
+            (Method::Post, ["r2", "buckets"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                let mut buckets = self.buckets.borrow_mut();
+                if buckets.contains_key(&name) {
+                    return Err((409, 10004, "the bucket already exists, and you own it".into()));
+                }
+                let objects = (1..=3).map(|i| format!("seed/{i}.jsonl")).collect();
+                buckets.insert(name.clone(), objects);
+                let location = body["locationHint"].as_str().unwrap_or("wnam").to_uppercase();
+                self.bucket_locations.borrow_mut().insert(name.clone(), location);
+                Ok(json!({ "name": name }))
+            }
+            (Method::Delete, ["r2", "buckets", name]) => {
+                let mut buckets = self.buckets.borrow_mut();
+                if let Some(objects) = buckets.get_mut(*name)
+                    && self.late_writes.get() > 0
+                {
+                    self.late_writes.set(self.late_writes.get() - 1);
+                    objects.insert(format!("late/{}.jsonl", self.late_writes.get()));
+                }
+                match buckets.get(*name) {
+                    None => not_found(10006, "bucket"),
+                    Some(objects) if !objects.is_empty() => {
+                        Err((409, 10008, "the bucket you tried to delete is not empty".into()))
+                    }
+                    Some(_) => {
+                        buckets.remove(*name);
+                        Ok(Json::Null)
+                    }
+                }
+            }
+            // Two objects a listing, like every list here, so emptying takes several rounds.
+            (Method::Get, ["r2", "buckets", name, "objects"]) => {
+                match self.buckets.borrow().get(*name) {
+                    Some(objects) => Ok(Json::Array(
+                        objects.iter().take(2).map(|key| json!({ "key": key })).collect(),
+                    )),
+                    None => not_found(10006, "bucket"),
+                }
+            }
+            (Method::Delete, ["r2", "buckets", name, "objects"]) => {
+                let mut buckets = self.buckets.borrow_mut();
+                let Some(objects) = buckets.get_mut(*name) else {
+                    return not_found(10006, "bucket");
+                };
+                for key in body.as_array().into_iter().flatten().filter_map(Json::as_str) {
+                    objects.remove(key);
+                }
+                Ok(Json::Null)
+            }
+            (Method::Get, ["secrets_store", "stores"]) => Ok(Json::Array(
+                self.stores.borrow().iter().map(|(id, name)| store_json(id, name)).collect(),
+            )),
+            (Method::Post, ["secrets_store", "stores"]) => {
+                if !self.stores.borrow().is_empty() {
+                    return Err((409, 1001, "maximum number of stores exceeded".into()));
+                }
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                let id = self.id("store");
+                self.stores.borrow_mut().insert(id.clone(), name.clone());
+                Ok(store_json(&id, &name))
+            }
+            (Method::Delete, ["secrets_store", "stores", id]) => {
+                if !self.stores.borrow().contains_key(*id) {
+                    return not_found(1002, "store");
+                }
+                if self.store_secrets.borrow().values().any(|s| s.store == *id) {
+                    return Err((409, 1003, "store_not_empty".into()));
+                }
+                self.stores.borrow_mut().remove(*id);
+                Ok(Json::Null)
+            }
+            (Method::Get, ["secrets_store", "stores", store, "secrets"]) => {
+                if !self.stores.borrow().contains_key(*store) {
+                    return not_found(1002, "store");
+                }
+                let search = request.query.iter().find(|(k, _)| k == "search").map(|(_, v)| v);
+                Ok(Json::Array(
+                    self.store_secrets
+                        .borrow()
+                        .iter()
+                        .filter(|(_, s)| s.store == *store)
+                        .filter(|(_, s)| search.is_none_or(|text| s.name.contains(text.as_str())))
+                        .map(|(id, s)| secret_json(id, s))
+                        .collect(),
+                ))
+            }
+            (Method::Post, ["secrets_store", "stores", store, "secrets"]) => {
+                if !self.stores.borrow().contains_key(*store) {
+                    return not_found(1002, "store");
+                }
+                let mut created = Vec::new();
+                for secret in body.as_array().into_iter().flatten() {
+                    let name = secret["name"].as_str().unwrap_or_default().to_owned();
+                    let mut secrets = self.store_secrets.borrow_mut();
+                    if secrets.values().any(|s| s.store == *store && s.name == name) {
+                        return Err((409, 1004, "secret name already exists".into()));
+                    }
+                    if secrets.len() >= MAX_STORE_SECRETS {
+                        return bad(1005, "maximum number of secrets exceeded");
+                    }
+                    let id = self.id("secret");
+                    let secret = StoreSecret {
+                        store: (*store).to_owned(),
+                        name,
+                        value: secret["value"].as_str().unwrap_or_default().to_owned(),
+                        scopes: scopes_of(&secret["scopes"]),
+                        status: "pending",
+                        comment: secret["comment"].as_str().unwrap_or_default().to_owned(),
+                    };
+                    created.push(secret_json(&id, &secret));
+                    secrets.insert(id, secret);
+                }
+                // A list answer, unpaged.
+                Ok(json!({ "$all": created }))
+            }
+            (Method::Get, ["secrets_store", "stores", store, "secrets", id]) => {
+                let mut secrets = self.store_secrets.borrow_mut();
+                match secrets.get_mut(*id).filter(|s| s.store == *store) {
+                    Some(secret) => {
+                        let answer = secret_json(id, secret);
+                        secret.status = "active";
+                        Ok(answer)
+                    }
+                    None => not_found(1006, "secret"),
+                }
+            }
+            (Method::Patch, ["secrets_store", "stores", store, "secrets", id]) => {
+                let mut secrets = self.store_secrets.borrow_mut();
+                let Some(secret) = secrets.get_mut(*id).filter(|s| s.store == *store) else {
+                    return not_found(1006, "secret");
+                };
+                if let Some(value) = body["value"].as_str() {
+                    secret.value = value.to_owned();
+                }
+                if body["scopes"].is_array() {
+                    secret.scopes = scopes_of(&body["scopes"]);
+                }
+                if let Some(comment) = body["comment"].as_str() {
+                    secret.comment = comment.to_owned();
+                }
+                secret.status = "pending";
+                Ok(secret_json(id, secret))
+            }
+            (Method::Delete, ["secrets_store", "stores", store, "secrets", id]) => {
+                let mut secrets = self.store_secrets.borrow_mut();
+                if secrets.get(*id).is_none_or(|s| s.store != *store) {
+                    return not_found(1006, "secret");
+                }
+                secrets.remove(*id);
+                Ok(Json::Null)
+            }
+            _ => Err((404, 7000, format!("no route for {} {}", request.method, request.path))),
+        }
+    }
+
+    fn bound(&self, matches: impl Fn(&Json) -> bool) -> bool {
+        self.scripts.borrow().values().any(|s| s.bindings.iter().any(&matches))
+    }
+
+    fn upload(&self, name: &str, request: &Request) -> Answer {
+        let Body::Multipart(parts) = &request.body else { return bad(10021, "expected multipart") };
+        let Some(metadata) = parts.iter().find(|p| p.name == "metadata") else {
+            return bad(10021, "no metadata part");
+        };
+        let metadata: Json =
+            serde_json::from_slice(&metadata.bytes).map_err(|e| (400, 10021, e.to_string()))?;
+        let main = metadata["main_module"].as_str().unwrap_or_default().to_owned();
+        let modules: BTreeMap<String, String> = parts
+            .iter()
+            .filter(|p| p.name != "metadata")
+            .map(|p| (p.name.clone(), String::from_utf8_lossy(&p.bytes).into_owned()))
+            .collect();
+        if !modules.contains_key(&main) {
+            return bad(10021, format!("main module {main} is not among the parts"));
+        }
+        let classes: BTreeSet<String> = metadata["exports"]
+            .as_object()
+            .map(|e| e.keys().cloned().collect())
+            .unwrap_or_default();
+        let bindings = metadata["bindings"].as_array().cloned().unwrap_or_default();
+        let mut secrets = BTreeSet::new();
+        for binding in &bindings {
+            match binding["type"].as_str().unwrap_or_default() {
+                "d1" if !self
+                    .databases
+                    .borrow()
+                    .contains_key(binding["database_id"].as_str().unwrap_or_default()) =>
+                {
+                    return bad(10181, "D1 database binding: database not found");
+                }
+                "queue"
+                    if !self
+                        .queues
+                        .borrow()
+                        .values()
+                        .any(|q| binding["queue_name"] == q.name.as_str()) =>
+                {
+                    return bad(10181, "queue binding: queue not found");
+                }
+                "r2_bucket"
+                    if !self
+                        .buckets
+                        .borrow()
+                        .contains_key(binding["bucket_name"].as_str().unwrap_or_default()) =>
+                {
+                    return bad(10085, "R2 bucket binding: bucket not found");
+                }
+                "durable_object_namespace"
+                    if !classes.contains(binding["class_name"].as_str().unwrap_or_default()) =>
+                {
+                    return bad(10061, "Durable Object class is not exported");
+                }
+                "secret_text" => {
+                    secrets.insert(binding["name"].as_str().unwrap_or_default().to_owned());
+                }
+                "secrets_store_secret"
+                    if !self.store_secrets.borrow().values().any(|s| {
+                        binding["store_id"] == s.store.as_str()
+                            && binding["secret_name"] == s.name.as_str()
+                            && s.status == "active"
+                    }) =>
+                {
+                    return bad(10021, "Secrets Store binding: secret not found");
+                }
+                _ => {}
+            }
+        }
+        let mut scripts = self.scripts.borrow_mut();
+        let existing = scripts.get(name);
+        if let Some(existing) = existing
+            && let Some(missing) = existing.classes.iter().find(|c| !classes.contains(*c))
+        {
+            return bad(
+                10074,
+                format!("Durable Object class {missing} must be declared in exports"),
+            );
+        }
+        // Secrets the upload leaves out are kept.
+        secrets.extend(existing.map(|s| s.secrets.clone()).unwrap_or_default());
+        let workers_dev = existing.is_some_and(|s| s.workers_dev);
+        let strings = |field: &str| -> Vec<String> {
+            metadata[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let etag = format!("etag-{}", self.request_count());
+        scripts.insert(
+            name.to_owned(),
+            Script {
+                main,
+                modules,
+                bindings: bindings.clone(),
+                classes,
+                secrets,
+                workers_dev,
+                tags: strings("tags"),
+                compatibility_date: metadata["compatibility_date"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                compatibility_flags: strings("compatibility_flags"),
+                observability: metadata["observability"]["enabled"].as_bool().unwrap_or(false),
+                etag: etag.clone(),
+            },
+        );
+        Ok(json!({ "id": name, "etag": etag }))
+    }
+}
+
+/// A script's settings as the API reports them: secrets by name only, D1 databases by `id`, and
+/// Durable Object namespaces with their `namespace_id`.
+fn settings_json(script: &Script) -> Json {
+    let mut bindings: Vec<Json> = script
+        .bindings
+        .iter()
+        .filter(|b| b["type"] != "secret_text")
+        .map(|b| match b["type"].as_str().unwrap_or_default() {
+            "d1" => json!({ "type": "d1", "name": b["name"], "id": b["database_id"] }),
+            "durable_object_namespace" => json!({
+                "type": "durable_object_namespace",
+                "name": b["name"],
+                "class_name": b["class_name"],
+                "namespace_id": format!("ns-{}", b["class_name"].as_str().unwrap_or_default()),
+            }),
+            _ => b.clone(),
+        })
+        .collect();
+    bindings.extend(script.secrets.iter().map(|s| json!({ "type": "secret_text", "name": s })));
+    json!({
+        "bindings": bindings,
+        "compatibility_date": script.compatibility_date,
+        "compatibility_flags": script.compatibility_flags,
+        "tags": script.tags,
+        "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
+        "usage_model": "standard",
+        "logpush": false,
+    })
+}
+
+fn store_json(id: &str, name: &str) -> Json {
+    json!({ "id": id, "name": name, "account_id": "acct", "created": "", "modified": "" })
+}
+
+/// A secret as the API describes it: never with its value.
+fn secret_json(id: &str, secret: &StoreSecret) -> Json {
+    json!({ "id": id, "name": secret.name, "store_id": secret.store, "scopes": secret.scopes,
+            "status": secret.status, "comment": secret.comment, "created": "", "modified": "" })
+}
+
+fn scopes_of(scopes: &Json) -> Vec<String> {
+    scopes.as_array().into_iter().flatten().filter_map(Json::as_str).map(str::to_owned).collect()
+}
+
+fn queue_json(id: &str, queue: &Queue) -> Json {
+    json!({ "queue_id": id, "queue_name": queue.name, "settings": queue.settings })
+}
+
+/// Sets each field of `fields` (an object, or nothing) in `settings`.
+fn merge(settings: &mut Json, fields: &Json) {
+    for (field, value) in fields.as_object().into_iter().flatten() {
+        settings[field] = value.clone();
+    }
+}
+
+fn consumer_json(id: &str, consumer: &Consumer) -> Json {
+    json!({ "consumer_id": id, "script_name": consumer.script, "type": "worker", "settings": consumer.settings })
+}
+
+/// Pages list answers two items at a time, so every list walks pages.
+fn paged(request: &Request, items: Vec<Json>) -> Json {
+    let page: usize = request
+        .query
+        .iter()
+        .find(|(k, _)| k == "page")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(1);
+    let total_pages = items.len().div_ceil(2).max(1);
+    let slice: Vec<Json> = items.into_iter().skip((page - 1) * 2).take(2).collect();
+    json!({ "success": true, "errors": [], "result": slice,
+            "result_info": { "page": page, "per_page": 2, "total_pages": total_pages } })
+}
+
+/// The transport: a shared handle on the fake account.
+#[derive(Clone)]
+pub struct Fake(pub std::rc::Rc<Cloudflare>);
+
+impl Transport for Fake {
+    fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
+        let cloud = &self.0;
+        let index = cloud.request_count();
+        cloud.requests.borrow_mut().push(format!("{} {}", request.method, request.path));
+        let fault = cloud.fault.get().filter(|(at, _)| *at == index).map(|(_, when)| when);
+        let answer = if cloud.throttle.get() > 0 {
+            cloud.throttle.set(cloud.throttle.get() - 1);
+            Ok(Response {
+                status: 429,
+                body: Json::Null,
+                retry_after: Some(Duration::from_secs(1)),
+            })
+        } else if fault == Some(When::Before) {
+            Err("connection refused".to_owned())
+        } else {
+            let answer = cloud.handle(request);
+            if fault == Some(When::After) {
+                Err("connection reset (the request took effect)".to_owned())
+            } else {
+                Ok(match answer {
+                    Ok(Json::Array(items)) => {
+                        Response { status: 200, body: paged(request, items), retry_after: None }
+                    }
+                    Ok(Json::Object(mut all)) if all.contains_key("$cursor") => Response {
+                        status: 200,
+                        body: json!({ "success": true, "errors": [], "result": all.remove("$result"),
+                                      "result_info": { "cursor": all.remove("$cursor"), "per_page": 2 } }),
+                        retry_after: None,
+                    },
+                    Ok(Json::Object(mut all)) if all.contains_key("$all") => Response {
+                        status: 200,
+                        body: json!({ "success": true, "errors": [], "result": all.remove("$all") }),
+                        retry_after: None,
+                    },
+                    Ok(result) => Response {
+                        status: 200,
+                        body: json!({ "success": true, "errors": [], "result": result }),
+                        retry_after: None,
+                    },
+                    Err((status, code, message)) => Response {
+                        status,
+                        body: json!({ "success": false, "errors": [{ "code": code, "message": message }], "result": null }),
+                        retry_after: None,
+                    },
+                })
+            }
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()> {
+        self.0.slept.borrow_mut().push(duration);
+        Box::pin(async {})
+    }
+}
+
+/// A store that fails every write after the first `writes`, as if the process died.
+pub struct Crashing<'a> {
+    pub inner: &'a MemoryStore,
+    writes_left: Cell<usize>,
+}
+
+impl<'a> Crashing<'a> {
+    pub fn after(inner: &'a MemoryStore, writes: usize) -> Self {
+        Self { inner, writes_left: Cell::new(writes) }
+    }
+
+    pub fn writes_left(&self) -> usize {
+        self.writes_left.get()
+    }
+
+    fn write(&self) -> Result<(), StoreError> {
+        match self.writes_left.get() {
+            0 => Err(StoreError::Io { at: "memory".into(), message: "crashed".into() }),
+            n => {
+                self.writes_left.set(n - 1);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl StateStore for Crashing<'_> {
+    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+        self.inner.lock(stage, holder).await
+    }
+    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+        self.inner.list(stage).await
+    }
+    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put(stage, fqn, row).await
+    }
+    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.delete(stage, fqn).await
+    }
+    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.keyring(stage).await
+    }
+    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_keyring(stage, keyring).await
+    }
+    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.outputs(stage).await
+    }
+    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.put_outputs(stage, record).await
+    }
+    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.delete_outputs(stage).await
+    }
+    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.moved(stage).await
+    }
+    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.set_moved(stage, to).await
+    }
+    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+        self.write()?;
+        self.inner.migrated(stage, from).await
+    }
+    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+        self.inner.force_unlock(stage).await
+    }
+}
+
+pub fn stage() -> StageId {
+    StageId::new("app", "test").unwrap()
+}
+
+/// A fake account, a state store and deterministic instance ids.
+#[derive(Default)]
+pub struct World {
+    pub cloud: std::rc::Rc<Cloudflare>,
+    pub store: MemoryStore,
+    ids: std::rc::Rc<Cell<u64>>,
+    /// The state key every engine made here opens the stage with: a sealed world.
+    pub key: Option<Key>,
+}
+
+impl World {
+    /// A world with no state on `cloud`, as if another world's state were lost.
+    pub fn on(cloud: std::rc::Rc<Cloudflare>) -> Self {
+        Self { cloud, ..Self::default() }
+    }
+
+    /// A world whose state is sealed with a random key.
+    pub fn sealed() -> Self {
+        Self { key: Some(Key::generate().unwrap()), ..Self::default() }
+    }
+
+    /// The API, without retries: tests inject every failure themselves.
+    pub fn api(&self) -> Api {
+        Api::with_retry(Fake(self.cloud.clone()), Retry::none())
+    }
+
+    pub fn engine_on<S: StateStore>(&self, store: S, api: &Api) -> Engine<S> {
+        let ids = self.ids.clone();
+        let engine = Engine::new(store, providers(api)).with_instance_ids(move |_| {
+            ids.set(ids.get() + 1);
+            // Eight characters, like real suffixes, so `base` strips them.
+            format!("i{:07}", ids.get())
+        });
+        match &self.key {
+            Some(key) => engine.with_state_key(StateKey::new(key.clone())),
+            None => engine,
+        }
+    }
+
+    pub fn engine(&self) -> Engine<&MemoryStore> {
+        self.engine_on(&self.store, &self.api())
+    }
+
+    /// What `drift` reports for the stage.
+    pub fn drift(&self) -> Drift {
+        pollster::block_on(self.engine().drift(&stage(), &[])).unwrap()
+    }
+}
+
+/// Plan and apply `program` (or a destroy) on `engine`.
+pub fn run<S: StateStore>(
+    engine: &Engine<S>,
+    program: Option<&dyn Fn(&mut Stack)>,
+) -> Result<(Plan, Report), Error> {
+    run_with(engine, program, PlanOptions::default())
+}
+
+/// [`run`], planning with `options` (`--refresh`, `--adopt`).
+pub fn run_with<S: StateStore>(
+    engine: &Engine<S>,
+    program: Option<&dyn Fn(&mut Stack)>,
+    options: PlanOptions,
+) -> Result<(Plan, Report), Error> {
+    pollster::block_on(async {
+        let session = engine.open(&stage()).await?;
+        let plan = match program {
+            Some(program) => {
+                let mut stack = session.stack().await;
+                program(&mut stack);
+                session.plan_with_options(&stack, &[], options).await?
+            }
+            None => session.plan_destroy().await?,
+        };
+        let report = session.apply(&plan).await?;
+        Ok((plan, report))
+    })
+}

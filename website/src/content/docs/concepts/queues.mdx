@@ -48,7 +48,7 @@ A consumer decodes each message as a `Queued<M>`:
 | `body` | the message, an `M` |
 | `correlation_id` | the correlation id of the event the policy reacted to |
 
-In a Worker, `crucible_cloudflare::consume` hands each message of a batch to a handler. The bank's
+In a Worker, `gesta_cloudflare::consume` hands each message of a batch to a handler. The bank's
 Worker records each alert in its ledger:
 
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#queue-consumer"

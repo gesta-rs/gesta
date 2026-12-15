@@ -9,14 +9,14 @@ they differ, this spec wins and PLAN.md is updated to match.
 |---|---|
 | Where secret sources live | On a `Runner`, outside the stack program, as a function of the stage. They load before state is read. |
 | Encryption | Opt-in. Configuring a key seals a stage. A sealed stage never falls back to plaintext. |
-| The state key | `CRUCIBLE_STATE_KEY` (a random key) or `CRUCIBLE_STATE_PASSPHRASE` (Argon2id), from any source; a terminal prompt for a passphrase when no source has one. |
-| Who stores the state key | The user. `state keygen` prints one; `--write FILE` appends it to a dotenv file. Crucible never keeps it in state. |
+| The state key | `GESTA_STATE_KEY` (a random key) or `GESTA_STATE_PASSPHRASE` (Argon2id), from any source; a terminal prompt for a passphrase when no source has one. |
+| Who stores the state key | The user. `state keygen` prints one; `--write FILE` appends it to a dotenv file. Gesta never keeps it in state. |
 | KMS | Not in M7. The key-encryption key is a trait, and a keyring holds several wrappings, so a KMS can be added later without a format change. |
 | Live checks | Infisical and Secrets Store are built and tested against fakes. Their live tests are written, opt-in, and recorded as not run. |
 
 ## Part 1: colour
 
-One module, `crucible_iac::style`, with no new dependency.
+One module, `gesta_iac::style`, with no new dependency.
 
 - `Styles { enabled: bool }` with roles: create (green), update (yellow), replace (magenta), delete
   (red), heading (bold), dim (known after apply, unchanged), warning (yellow), error (red).
@@ -35,13 +35,13 @@ One module, `crucible_iac::style`, with no new dependency.
 ### Runner
 
 ```rust
-crucible_iac_cloudflare::Runner::new("bank")
+gesta_iac_cloudflare::Runner::new("bank")
     .secrets(|stage| vec![DotEnv::file(".env").into(), Infisical::new("bank", "dev").into()])
     .run(|stack| { /* … */ })
     .await
 ```
 
-`crucible_iac::Runner` takes providers; `crucible_iac_cloudflare::Runner` supplies them and adds `dev`.
+`gesta_iac::Runner` takes providers; `gesta_iac_cloudflare::Runner` supplies them and adds `dev`.
 The existing `run` functions stay as shorthands for a runner with no extra sources.
 
 A run, in order:
@@ -90,7 +90,7 @@ pub trait SecretSource {
 - A non-zero exit is an error naming the command and its status. Its stderr is shown with every
   value resolved so far in this run replaced by `[redacted]`.
 
-**Infisical.** A new crate, `crucible-infisical` (native, reqwest with rustls).
+**Infisical.** A new crate, `gesta-infisical` (native, reqwest with rustls).
 - `Infisical::new(project, environment)`, with `.path(p)` (default `/`), `.recursive()`,
   `.api_url(u)`. The project is an id or a slug (resolved to an id).
 - Credentials, looked up through `earlier`: `INFISICAL_TOKEN`; or `INFISICAL_CLIENT_ID` and
@@ -117,9 +117,9 @@ pub trait SecretSource {
   ```
 
   M7 implements two:
-  - **Key**: `CRUCIBLE_STATE_KEY`, 32 bytes in base64url. Id: `key:` and the first 16 hex digits of
-    `sha256("crucible-state-kek-v1\0" ‖ key)`.
-  - **Passphrase**: `CRUCIBLE_STATE_PASSPHRASE`, stretched with Argon2id (m = 64 MiB, t = 3, p = 1,
+  - **Key**: `GESTA_STATE_KEY`, 32 bytes in base64url. Id: `key:` and the first 16 hex digits of
+    `sha256("gesta-state-kek-v1\0" ‖ key)`.
+  - **Passphrase**: `GESTA_STATE_PASSPHRASE`, stretched with Argon2id (m = 64 MiB, t = 3, p = 1,
     a 16-byte random salt). Id: `passphrase:` and a fingerprint of the stretched key. The salt and
     parameters are stored with the wrapping.
 - Both names resolve through the sources. When a sealed stage's keyring holds a passphrase wrapping,
@@ -145,10 +145,10 @@ The lock file stays plaintext. Each stage of a sealed store has `_keyring.json` 
 ```
 
 - A wrapping is XChaCha20-Poly1305 under the key-encryption key, AAD
-  `crucible-keyring-v1\0{stack}\0{stage}\0{data key id}`.
+  `gesta-keyring-v1\0{stack}\0{stage}\0{data key id}`.
 - A row file becomes `{"sealed": 1, "dek": "d1", "nonce": "…", "ciphertext": "…"}`: the row's JSON
   sealed with XChaCha20-Poly1305 (RustCrypto `chacha20poly1305`), a random 24-byte nonce, AAD
-  `crucible-state-v1\0{stack}\0{stage}\0{fqn}`.
+  `gesta-state-v1\0{stack}\0{stage}\0{fqn}`.
 
 ### Where sealing sits
 
@@ -173,9 +173,9 @@ fault suite runs over a sealed store unchanged.
 
 | Command | Does |
 |---|---|
-| `state keygen [--write FILE]` | prints a new key; `--write` appends `CRUCIBLE_STATE_KEY=…` to a dotenv file (created `0600`), refusing if the name is already there |
+| `state keygen [--write FILE]` | prints a new key; `--write` appends `GESTA_STATE_KEY=…` to a dotenv file (created `0600`), refusing if the name is already there |
 | `state seal` | seals a plaintext stage now; with no key configured, asks for a passphrase twice |
-| `state rekey` | replaces the wrappings with one under `CRUCIBLE_NEW_STATE_KEY` or `CRUCIBLE_NEW_STATE_PASSPHRASE` (or a prompt): one keyring write |
+| `state rekey` | replaces the wrappings with one under `GESTA_NEW_STATE_KEY` or `GESTA_NEW_STATE_PASSPHRASE` (or a prompt): one keyring write |
 | `state rekey --add` | adds a wrapping under the new key, keeping the others |
 | `state rekey --remove ID` | removes one wrapping; refuses to remove the last |
 | `state rekey --rotate-data-key` | adds a new data key (wrapped like the active one) and makes it active, re-seals every row, then drops the old one; both open rows until it finishes |
@@ -186,7 +186,7 @@ Every write of `seal`, `rekey` and `--rotate-data-key` is a crash point that mus
 ## Part 4: generated secrets and secret outputs
 
 - `stack.generated_secret(id, bytes) -> Secret` declares a built-in resource,
-  `crucible:GeneratedSecret`, whose sealed row holds the value: `bytes` random bytes (default 32),
+  `gesta:GeneratedSecret`, whose sealed row holds the value: `bytes` random bytes (default 32),
   base64url.
   - `Session::stack()` hands the stack the values already in state, so a later run returns the same
     `Secret` and its users plan no change.
@@ -203,18 +203,18 @@ Every write of `seal`, `rekey` and `--rotate-data-key` is a crash point that mus
 - **`SecretsStore`** (props: `name: Option<String>`).
   - Reconcile lists the account's stores. One that exists is adopted (`attrs.adopted = true`);
     otherwise one is created with the derived name.
-  - Delete: an adopted store is never deleted. A store crucible created is deleted only when empty;
+  - Delete: an adopted store is never deleted. A store gesta created is deleted only when empty;
     otherwise the delete is refused.
 - **`StoreSecret`** (props: `store: Input<String>`, `name: Option<String>`, `value: Secret`,
   `scopes: Vec<String>`, default `["workers"]`).
-  - The name is derived from stack, stage and id. Crucible touches only secrets it named.
+  - The name is derived from stack, stage and id. Gesta touches only secrets it named.
   - Values cannot be read back. `attrs.value_sha256` records the value last set. Reconcile finds the
     secret by name, creates it if missing, and sets the value when `attrs` lacks a matching hash.
   - Delete is idempotent.
-- **Binding.** `Binding<StoreSecret>` in `crucible-core`; `.store_secret(BINDING, &handle)` on
+- **Binding.** `Binding<StoreSecret>` in `gesta-core`; `.store_secret(BINDING, &handle)` on
   `WorkerScript` and `DomainWorker`, uploaded as
   `{type: "secrets_store_secret", name, store_id, secret_name}`.
-- **Worker side.** `crucible_cloudflare::secret(&env, BINDING).await -> Result<String, Error>` calls
+- **Worker side.** `gesta_cloudflare::secret(&env, BINDING).await -> Result<String, Error>` calls
   the binding's `get()` through `js_sys` and never panics. It falls back to a text binding of the
   same name.
 - **`dev`.** Use `wrangler dev`'s local Secrets Store if it has one; otherwise write the value to

@@ -22,7 +22,7 @@ use worker::{
 /// Durable Object namespace binding name used by the spike worker.
 pub const BINDING: &str = "SPIKE";
 /// The worker tells each object its own name (DOs can't always read it from `state.id()`).
-pub const NAME_HEADER: &str = "x-crucible-name";
+pub const NAME_HEADER: &str = "x-gesta-name";
 
 const MAX_LANES: i64 = 6;
 const MAX_ROWS_PER_LANE: i64 = 128;

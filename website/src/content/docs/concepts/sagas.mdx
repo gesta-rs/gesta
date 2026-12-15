@@ -118,10 +118,10 @@ A saga's object answers a read with its state and whether it has finished:
 
 - in memory, `memory.read(&Address::new(ObjectKind::Saga, "Payment", key))` returns a `Snapshot`;
   its `finished` is true once the saga has finished;
-- from Rust, `domain.saga::<Payment>(key)` ([`DomainExt`](/api/crucible_host/trait.DomainExt.html))
+- from Rust, `domain.saga::<Payment>(key)` ([`DomainExt`](/api/gesta_host/trait.DomainExt.html))
   returns a `SagaState`, whose `state` is `None` until an event starts the saga, and again once it
   is pruned;
-- over HTTP, `GET /_crucible/read/saga/Payment/{key}`, one of the admin routes that
+- over HTTP, `GET /_gesta/read/saga/Payment/{key}`, one of the admin routes that
   `Router::admin` enables ([HTTP API](/reference/http-api/)).
 
 ## Finish, retention and prune

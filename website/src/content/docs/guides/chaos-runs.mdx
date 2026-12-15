@@ -7,7 +7,7 @@ sidebar:
 
 Messages between objects travel through outboxes, and every delivery can go wrong in two ways. It
 can fail before the receiver sees it. Or the receiver can apply it and the answer can be lost, so
-the sender delivers it again. Crucible is built so that neither changes the outcome. A chaos run
+the sender delivers it again. Gesta is built so that neither changes the outcome. A chaos run
 injects both, on purpose, and checks that.
 
 ## Seeded faults in memory
@@ -83,13 +83,13 @@ The Worker runtime has the same two faults, set by vars:
 
 | var | probability that |
 |---|---|
-| `CRUCIBLE_FAULT_DELIVER` | a delivery fails before it is sent |
-| `CRUCIBLE_FAULT_ACK` | a delivery's acknowledgement is lost after the target applied it |
+| `GESTA_FAULT_DELIVER` | a delivery fails before it is sent |
+| `GESTA_FAULT_ACK` | a delivery's acknowledgement is lost after the target applied it |
 
 Both default to 0. They apply to every lane: deliveries to objects, to queues and to D1. Unlike
 memory, they are not seeded: each run differs. They are for chaos testing only.
 
-`CRUCIBLE_FAULT_TARGETS` aims them: a comma-separated list of prefixes of target names, such as
+`GESTA_FAULT_TARGETS` aims them: a comma-separated list of prefixes of target names, such as
 `Bank.view:Payments/`. Only lanes whose target starts with one of them fail or lose
 acknowledgements; the rest deliver at once. Aimed at a view keyed across sources, faults make
 effects overtake their causes there, which is what [causal parking](/how-it-works/causal-parking/)
@@ -98,21 +98,21 @@ must absorb. In memory, `Memory::set_fault_targets` does the same.
 To run the conformance suite under faults, start its Worker with them in one terminal:
 
 ```bash
-(cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787 \
-  --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3)
+(cd crates/gesta-conformance/worker && npx wrangler@4 dev --port 8787 \
+  --var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3)
 ```
 
 and run the suite from another:
 
 ```bash
-cargo test -p crucible-conformance --test http -- --ignored
+cargo test -p gesta-conformance --test http -- --ignored
 ```
 
 For the bank, start it under `dev`, where wrangler's arguments go after `--`:
 
 ```bash
 cargo run -p bank-infra -- dev --port 8788 -- \
-  --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3
+  --var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3
 ```
 
 and run its end-to-end tests against it:
@@ -129,8 +129,8 @@ To race the bank's payments to their timelines, aim the faults there and run man
 
 ```bash
 cargo run -p bank-infra -- dev --port 8788 -- \
-  --var CRUCIBLE_FAULT_DELIVER:0.5 --var CRUCIBLE_FAULT_ACK:0.5 \
-  --var CRUCIBLE_FAULT_TARGETS:Bank.view:Payments/
+  --var GESTA_FAULT_DELIVER:0.5 --var GESTA_FAULT_ACK:0.5 \
+  --var GESTA_FAULT_TARGETS:Bank.view:Payments/
 ```
 
 ```bash

@@ -7,7 +7,7 @@ entry; where they differ, this spec wins and PLAN.md is updated to match.
 
 | Question | Decision |
 |---|---|
-| Where the protocol runs | In the primary: the involved instance whose object name sorts first. It holds the decision in its own storage, prepares the others, and commits locally. Recovery is its alarm. Alchemy's `TwoPhase.ts`, on crucible's write-ahead pattern. |
+| Where the protocol runs | In the primary: the involved instance whose object name sorts first. It holds the decision in its own storage, prepares the others, and commits locally. Recovery is its alarm. Alchemy's `TwoPhase.ts`, on gesta's write-ahead pattern. |
 | How a view key shows a decision | Each participant delivers its own part through its own lanes. A view key parks a part until every part routed to it has arrived, then applies them in one transaction. |
 | Who sends a decision | Clients (`DomainExt::decide`, `POST /decide/{Decision}`), policies (`Effects::decide`) and sagas (`Steps::decide`, which hear its reply or rejection once). |
 | What a held instance answers | 503 `Held`, `Retry-After: 1`, retryable, at once, on every platform. A lane defers without counting an attempt. |
@@ -31,7 +31,7 @@ Rejected:
   Symbolic exploration stays deferred; the explorer checks the bank's rule (an owner's balance holds)
   as an invariant.
 
-## Part 1: the API (`crucible-core`)
+## Part 1: the API (`gesta-core`)
 
 ### The trait
 
@@ -96,7 +96,7 @@ a decision deploys nothing.
 
 - **Clients.** `Domain::decide(decision, request)` (untyped) and `DomainExt::decide::<D>(command)`, a
   builder like `send` (`.correlation()`, `.context()`, `.after(&token)`, an explicit command id).
-  Implemented by `Memory`, the Worker's `Client` and `crucible-client`'s `Http`. The router serves
+  Implemented by `Memory`, the Worker's `Client` and `gesta-client`'s `Http`. The router serves
   `POST /decide/{Decision}`, with `Idempotency-Key` required, and answers 200, 422 or 409 as commands do.
 - **Policies.** `effects.decide::<D>(command)`, declared with `.decides::<D>()` on the policy's builder.
   Its command id is derived in the reserved `~` namespace, as a policy's sends are.
@@ -116,7 +116,7 @@ A decision's command seals under named subjects at the primary's ingress, after 
 and every part's events carry boxes only. `Sealed::own` is refused with 400 (`Sealed`): a decision has
 no one instance to own it. The backstop checks every part's events at the primary, before the hold.
 
-## Part 2: the protocol (`crucible-host`)
+## Part 2: the protocol (`gesta-host`)
 
 ### Names
 
@@ -124,19 +124,19 @@ no one instance to own it. The backstop checks every part's events at the primar
   same primary, because `involves` is pure.
 - **Participant**: every other involved instance.
 - **Attempt**: one try of a decision, named by `tx`: the primary's object name and a counter kept in its
-  `crucible_meta` (schema v7). An id is never reused, so a late message of an old attempt cannot be
+  `gesta_meta` (schema v7). An id is never reused, so a late message of an old attempt cannot be
   mistaken for a new one.
 
 ### Tables (schema v7)
 
-- `crucible_decisions (tx PRIMARY KEY, command_id, decision, plan, state, told, at)` at the primary.
+- `gesta_decisions (tx PRIMARY KEY, command_id, decision, plan, state, told, at)` at the primary.
   `state` is `held`, `committed` or `aborted`; `told` lists the participants that acknowledged the
   outcome. While a row is `held`, the primary is held.
-- `crucible_intents (tx PRIMARY KEY, primary, version, part, at)` at a participant, at most one row.
+- `gesta_intents (tx PRIMARY KEY, primary, version, part, at)` at a participant, at most one row.
   While it exists, the participant is held.
-- `crucible_events.decision`, nullable: `{tx, decision, parts: [(stream, first, last)]}` on every event
+- `gesta_events.decision`, nullable: `{tx, decision, parts: [(stream, first, last)]}` on every event
   a decision recorded (Part 3).
-- `crucible_meta.attempts`, the counter behind `tx`.
+- `gesta_meta.attempts`, the counter behind `tx`.
 
 Objects at v6 upgrade in place on first touch.
 
@@ -184,7 +184,7 @@ No clock decides an outcome. Timeouts only make someone ask.
   rows wait to be told. Its outcomes are delivered by the drain.
 - Outcome lanes (`~decide:{participant}`) are retried with the outbox's backoff and never dead-lettered:
   a participant without its outcome is held.
-- A participant whose intent is older than `hold_timeout` (10 s, `CRUCIBLE_HOLD_TIMEOUT_MS`) asks the
+- A participant whose intent is older than `hold_timeout` (10 s, `GESTA_HOLD_TIMEOUT_MS`) asks the
   primary (`/outcome {tx}`). The primary answers `Pending` while the row is `held`, `Committed` or
   `Aborted` once decided, and `Aborted` for a `tx` it no longer holds: it forgets a row only once every
   participant has its outcome, so whoever still asks holds a stray copy (a prepare that arrived after its
@@ -217,7 +217,7 @@ every instance is held. The outcome then carries only its verdict, and the commi
 
 `place` treats a group member like an event with marks:
 
-- It parks the member in `crucible_parked` (with its `tx`) until every member is present, parked or
+- It parks the member in `gesta_parked` (with its `tx`) until every member is present, parked or
   arriving, and every member's own causal marks are covered.
 - The member that completes the group releases them all in one transaction, in `(hlc, stream, seq)`
   order. What parked behind a member (later events of its source, M10) is released after it.
@@ -227,7 +227,7 @@ every instance is held. The outcome then carries only its verdict, and the commi
 
 ### History and the merge
 
-`crucible_events.decision` keeps every decision event's group in a route-free form: every part's stream
+`gesta_events.decision` keeps every decision event's group in a route-free form: every part's stream
 and sequence range. M8's merge reads it from history:
 
 - A decision's events at a merging key count as one entry, at the stamp of its last part.
@@ -252,7 +252,7 @@ Documented, and checked to behave as documented:
 
 ## Part 4: platforms
 
-### Cloudflare (`crucible-cloudflare`)
+### Cloudflare (`gesta-cloudflare`)
 
 - Object routes: `/decide` (a request that drives an attempt), `/decision/read`, `/prepare` and
   `/outcome`. Outcomes arrive through `/deliver` as `Message::Outcome`.
@@ -264,7 +264,7 @@ Documented, and checked to behave as documented:
   retry finds the receipt.
 - `Client::decide` finds the primary with `involves` and calls it.
 
-### Memory and the explorer (`crucible-memory`)
+### Memory and the explorer (`gesta-memory`)
 
 - In a story, `Memory::decide` runs every step inline.
 - In the explorer, the client's step runs read, decide and hold, and each later call (a prepare, the
@@ -295,7 +295,7 @@ The fixture gains a decision over two instances and these scenarios, in memory a
   `Transfer` and M10's `Pay` between them show the money in flight.
 - Stories: a move, each rejection, a move to an account never opened (refused, `NotOpen`), a resend,
   and an owner's balance across a move, a transfer and a payment.
-- E2e: a `moves` suite through `crucible-client`. Concurrent moves among one owner's accounts, with that
+- E2e: a `moves` suite through `gesta-client`. Concurrent moves among one owner's accounts, with that
   owner's balance read throughout: every read equals the total. The same with M10's `Pay` shows the
   money in flight at least once, as documented.
 
@@ -315,7 +315,7 @@ All three 503s are retryable.
 
 ### Offline
 
-- A `decisions` suite in `crucible-memory`:
+- A `decisions` suite in `gesta-memory`:
   - each step repeated is harmless (read, hold, prepare, commit, outcome, abort, ask);
   - a rejection writes nothing at any instance; a resend answers the receipt; a `Pending` resend;
   - conflicts and contention: an attempt retried after a version moved, 503 `Contended` after the last;

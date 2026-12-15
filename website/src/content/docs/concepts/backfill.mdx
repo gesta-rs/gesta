@@ -27,7 +27,7 @@ Each aggregate instance keeps a cursor per consumer it feeds, named by its targe
 
 A consumer that is new to an instance with history is `lagging`. The instance sends it no live
 deliveries. Instead, it reads its history in background steps of up to 1,000 rows
-(`CRUCIBLE_DISCOVER_ROWS`), routes each event with the consumer's `keys` or `project`, and queues
+(`GESTA_DISCOVER_ROWS`), routes each event with the consumer's `keys` or `project`, and queues
 what it routes. The step that reaches the instance's current version switches the cursor to `live`
 in the same transaction, so no event is delivered twice and none is skipped. Commands commit between
 steps, so a long history never blocks the instance.
@@ -48,7 +48,7 @@ accounts, and their histories must be interleaved:
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#owner-activity"
 ```
 
-Each instance pushes the key the first 100 events of its share (`CRUCIBLE_FEED_PAGE`). The key pulls
+Each instance pushes the key the first 100 events of its share (`GESTA_FEED_PAGE`). The key pulls
 the rest, a page at a time, and applies every feed's events in one order: by
 [causal stamp](/concepts/ordering/), then stream, then `seq`. A transfer between two of an owner's
 accounts lists the money leaving before it arrives, even when the accounts' clocks disagree. Live
@@ -62,7 +62,7 @@ the run passes its barrier (below), so a key never applies a new event before ol
 Each consumer has one backfill run. Two things start it:
 
 - **Traffic.** An instance that finds a consumer lagging starts the consumer's run.
-- **The admin route.** `POST /_crucible/backfill/{view|projection}/{name}` (one of the
+- **The admin route.** `POST /_gesta/backfill/{view|projection}/{name}` (one of the
   [admin routes](/reference/http-api/), which the router serves only when enabled) starts it for a consumer
   whose sources are quiet, and answers `202` with the run's status. Over a complete run it starts
   another pass, which changes nothing that is already in place.
@@ -70,7 +70,7 @@ Each consumer has one backfill run. Two things start it:
 Starting a run that is under way leaves it as it is, so both may race. Every aggregate instance lists
 itself in a **directory**, a tree of objects per aggregate type, at its first commit. A run walks it
 in **passes**: `discover`, in which every instance delivers or feeds its history, then `go` for a
-merge view, in which every key merges. `GET /_crucible/backfill/{view|projection}/{name}` reads the
+merge view, in which every key merges. `GET /_gesta/backfill/{view|projection}/{name}` reads the
 run's status (abridged here):
 
 ```json
@@ -109,7 +109,7 @@ cargo run -p bank-infra -- directory seed --stage staging
 ```
 
 It lists the Worker's Durable Objects through the Cloudflare API and posts their ids to
-`/_crucible/touch`, 100 at a time. An id with no object behind it is counted as missing, and
+`/_gesta/touch`, 100 at a time. An id with no object behind it is counted as missing, and
 nothing is written for it. Run it after the first deploy of a version with backfill, and before
 adding consumers that need history from instances that may stay quiet.
 
@@ -144,7 +144,7 @@ A revision bump (`REV`) rebuilds each key from its own inbox, not through backfi
   older runtime upgrades on first touch and marks every consumer of the build it runs as `live`:
   those consumers received its history live. A consumer added in a later deploy is backfilled.
 - **An instance lists itself at its first commit after the upgrade.** One that has not been touched
-  since is not in the directory yet. `POST /_crucible/touch` with `{"ids": [...]}` wakes objects by
+  since is not in the directory yet. `POST /_gesta/touch` with `{"ids": [...]}` wakes objects by
   Durable Object id, at most 100 per request. Each object that exists upgrades, and an aggregate
   instance lists itself. An id with no object behind it counts as `missing` and writes nothing.
 - **Objects move to a new build one at a time.** One still on the older build refuses a backfill

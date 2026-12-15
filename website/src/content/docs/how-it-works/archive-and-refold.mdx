@@ -22,7 +22,7 @@ A segment holds a contiguous range of one log, as JSON Lines: a header, then one
 with the row's columns exactly as stored.
 
 ```text
-{"crucible":"segment-v1","object":"Bank.agg:Account/a-1","log":"events","first":1,"last":10,"count":10}
+{"gesta":"segment-v1","object":"Bank.agg:Account/a-1","log":"events","first":1,"last":10,"count":10}
 [seq, kind, rev, payload, command_id, correlation_id, at, hlc]
 … one line per row
 ```
@@ -55,14 +55,14 @@ one row.
 tail larger than the budget would otherwise fill the object for good.
 
 On Cloudflare, archiving runs in the alarm, after the drain, for as long as the drain budget
-(`CRUCIBLE_DRAIN_BUDGET_MS`) lasts.
+(`GESTA_DRAIN_BUDGET_MS`) lasts.
 
 ## Three steps
 
 Writing to R2 is I/O, so it cannot happen inside a transaction. Archiving a segment takes three
 steps, and each one is safe to repeat:
 
-1. **Plan** (a transaction). Record the segment as pending in `crucible_segments`: its range, key,
+1. **Plan** (a transaction). Record the segment as pending in `gesta_segments`: its range, key,
    SHA-256 and size.
 2. **Write** (no transaction). Put the bytes at the key, with their SHA-256. R2 refuses bytes that
    do not match it.
@@ -96,7 +96,7 @@ Every fetched segment is checked before use:
 
 A segment that is missing or fails a check is an error that is retried (`HostError::Archive`, 503).
 It is never skipped, so a read either returns the history as committed or fails. The admin route
-`GET /_crucible/events/{aggregate}/{id}?after=&limit=` reads history this way, and so do refolds.
+`GET /_gesta/events/{aggregate}/{id}?after=&limit=` reads history this way, and so do refolds.
 
 ## Refolds
 
@@ -117,7 +117,7 @@ attempt.
 
 Each step of a background refold is one transaction:
 
-1. Load the staged state from `crucible_refold`, or start from the initial state at position 0 if
+1. Load the staged state from `gesta_refold`, or start from the initial state at position 0 if
    there is none, or if it was staged for another revision (a deploy during the refold).
 2. Read the next page: up to `segment_rows` local rows, or one archived segment. A segment is
    fetched between transactions and folded in the next step.

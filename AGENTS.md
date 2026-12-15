@@ -1,6 +1,6 @@
-# crucible
+# gesta
 
-Crucible is a Rust framework for domain-driven backends built with CQRS and event sourcing, running on
+Gesta is a Rust framework for domain-driven backends built with CQRS and event sourcing, running on
 Cloudflare. A model's aggregates, views and policies live in Durable Objects, one SQLite database each;
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. It is inspired by [Alchemy](https://alchemy.run) (TypeScript and Effect), whose
@@ -13,7 +13,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 
 # Concepts
 
-**Domain** (`crucible-core`, `crucible-host`):
+**Domain** (`gesta-core`, `gesta-host`):
 
 - **Model**: the domain's aggregates, views, policies and projections, and the bindings they use.
   Built with `Model::builder`, which reports every definition error at once.
@@ -58,15 +58,15 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   recording events on each; every event commits or none does. Clients (`DomainExt::decide`),
   policies (`Effects::decide`) and sagas (`Steps::decide`) send one. The **primary** is the
   involved instance whose name sorts first: it reads the others, decides, holds the attempt in
-  `crucible_decisions` and commits; its local commit is the commit point. Each other instance is a
-  **participant**: its prepare keeps an **intent** (`crucible_intents`) until the outcome reaches it
+  `gesta_decisions` and commits; its local commit is the commit point. Each other instance is a
+  **participant**: its prepare keeps an **intent** (`gesta_intents`) until the outcome reaches it
   in lane `decide:{participant}`. A held instance refuses commands and other decisions with 503
   `Held`.
 - **Group**: a decision's events that reach one ordered view key. The key parks the members
-  (`crucible_grouped`) until all have arrived, then applies them in one transaction, so a read never
+  (`gesta_grouped`) until all have arrived, then applies them in one transaction, so a read never
   shows part of a decision.
 - **Client**: code outside the objects reaches them through `Domain` (`Memory`, the Worker's
-  `Client`, `crucible-client`'s `Http`) and its typed calls, `DomainExt`.
+  `Client`, `gesta-client`'s `Http`) and its typed calls, `DomainExt`.
 - **Sealed value**: personal data in a `Sealed<T>` field. A client sends it `plain`; the aggregate's
   object seals it at **ingress**, before `decide`, into a **box**, and every copy afterwards is that
   box. Domain code sees only boxes, and a commit that would store a plain value fails (the
@@ -80,7 +80,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   under the subject again is refused with 410. **Reveal**: open boxes outside domain code, always
   asking the key's holder.
 
-**Infrastructure** (`crucible-iac`, `crucible-iac-cloudflare`):
+**Infrastructure** (`gesta-iac`, `gesta-iac-cloudflare`):
 
 - **Resource**: a type of thing deployed, with **props** (desired state) and **attrs** (what the cloud
   reports). **Provider**: implements `diff`, `reconcile` and `delete` for one resource type.
@@ -99,7 +99,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   cloud) where it would be deleted.
 - **Read**: a provider's look at a resource without changing it: its attrs as the cloud reports
   them, or `Gone`, and an **owner** (`Ours`, `Unmarked`, `Other`) from its **markers** (a Worker's
-  `crucible:*` tags, a store secret's comment). A read right after a deploy equals the stored attrs.
+  `gesta:*` tags, a store secret's comment). A read right after a deploy equals the stored attrs.
 - **Drift**: what a read reports that differs from the stored attrs. `drift` reports it; `deploy
   --refresh` repairs it through an ordinary plan.
 - **Adopt**: take over a resource found under a declared resource's name. Markers that name the
@@ -109,9 +109,9 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
   The **keyring** (`.keyring.json`) holds the data key wrapped by each **key-encryption key**: a
   state key or a passphrase.
-- **Store**: where a stage's state lives, chosen by `--state`, `CRUCIBLE_STATE` or
+- **Store**: where a stage's state lives, chosen by `--state`, `GESTA_STATE` or
   `Runner::state`: `local` (files), `cloudflare[:NAME]` (the account's **state Worker**,
-  `crucible-state[-NAME]`, one Durable Object per stage) or a state Worker's URL. `state migrate`
+  `gesta-state[-NAME]`, one Durable Object per stage) or a state Worker's URL. `state migrate`
   moves a stage and leaves a **moved marker** that refuses runs against the old store.
 - **Lease**: a remote stage's lock, 60 s, renewed by a heartbeat thread. Its **fencing token** is a
   per-stage counter; the store refuses a write carrying any other.
@@ -124,20 +124,20 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 
 | Path | Target | Job |
 |---|---|---|
-| `crates/crucible-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
-| `crates/crucible-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
-| `crates/crucible-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys. |
-| `crates/crucible-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
-| `crates/crucible-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker. |
-| `crates/crucible-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
-| `crates/crucible-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
-| `crates/crucible-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
-| `crates/crucible-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
-| `crates/crucible-infisical` | native | The Infisical secret source. |
-| `crates/crucible-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
-| `crates/crucible-state-worker` | wasm | The state Worker: `crucible-state` on Durable Object SQLite. `state init` deploys it. |
+| `crates/gesta-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
+| `crates/gesta-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
+| `crates/gesta-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys. |
+| `crates/gesta-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
+| `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker. |
+| `crates/gesta-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
+| `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
+| `crates/gesta-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
+| `crates/gesta-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
+| `crates/gesta-infisical` | native | The Infisical secret source. |
+| `crates/gesta-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
+| `crates/gesta-state-worker` | wasm | The state Worker: `gesta-state` on Durable Object SQLite. `state init` deploys it. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
-| `website` | Node + native | The docs site (Starlight); `website/snippets` is the `crucible-docs` crate. |
+| `website` | Node + native | The docs site (Starlight); `website/snippets` is the `gesta-docs` crate. |
 | `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
 
 Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`
@@ -167,7 +167,7 @@ stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a run
 - **Integers stored in Durable Object SQLite stay below 2^53**: they reach JavaScript as doubles.
 - **Everything a client sends is untrusted**: command ids (the `~` prefix is reserved for policies),
   tokens (capped at 16 KiB and 512 marks), stamps (refused beyond `max_drift`), sizes and counts.
-  Validate in shared code (`crucible-host`), never in one platform.
+  Validate in shared code (`gesta-host`), never in one platform.
 - **Stored history is never rewritten.** Shape changes go through revisions and upcasters; object
   schema changes bump `SCHEMA_VERSION` and upgrade in place on first touch, refusing newer schemas.
 - **Behaviour that could differ by platform belongs in the conformance suite**, which runs in memory
@@ -210,7 +210,7 @@ Follow Alchemy's reconciler doctrine:
   deleting a non-empty bucket needs `force_destroy`; `Stack::protect` blocks deletes and replaces;
   `nuke` keeps protected and retained resources and non-empty buckets.
 - **Physical names are derived** from stack, stage, id and instance id. Never from time or randomness.
-- Every provider runs against the fake account in `crates/crucible-iac-cloudflare/tests/providers.rs`
+- Every provider runs against the fake account in `crates/gesta-iac-cloudflare/tests/providers.rs`
   (which enforces the real API's rules, with fault and crash suites) and in the live test.
 
 # Verification ladder
@@ -222,8 +222,8 @@ Every milestone climbs all three rungs, and so does any change to runtime or pro
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p crucible-cloudflare -p bank-worker -p crucible-conformance-worker \
-  -p crucible-state -p crucible-state-worker \
+cargo clippy -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker \
+  -p gesta-state -p gesta-state-worker \
   --target wasm32-unknown-unknown --all-targets -- -D warnings
 cargo test --workspace
 ```
@@ -231,20 +231,20 @@ cargo test --workspace
 **2. Under `wrangler dev`** (local workerd, no credentials)
 
 ```bash
-(cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787)
-cargo test -p crucible-conformance --test http -- --ignored
+(cd crates/gesta-conformance/worker && npx wrangler@4 dev --port 8787)
+cargo test -p gesta-conformance --test http -- --ignored
 
 cargo run -p bank-infra -- dev --port 8788
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 
-(cd crates/crucible-state-worker && npx wrangler@4 dev --port 8797 \
-  --var CRUCIBLE_STATE_TOKEN:$CRUCIBLE_STATE_TOKEN)
-CRUCIBLE_STATE_URL=http://127.0.0.1:8797 cargo test -p crucible-iac-cloudflare --test store \
+(cd crates/gesta-state-worker && npx wrangler@4 dev --port 8797 \
+  --var GESTA_STATE_TOKEN:$GESTA_STATE_TOKEN)
+GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-iac-cloudflare --test store \
   -- --ignored --test-threads 1
 ```
 
-Chaos: add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `wrangler dev` (after
-`--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/crucible-conformance/tests/scale.rs`
+Chaos: add `--var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to `wrangler dev` (after
+`--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/gesta-conformance/tests/scale.rs`
 (its docs list the `SCALE_*` knobs).
 
 **3. The real account** (needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `BANK_ACCESS_KEY` for the bank)
@@ -253,7 +253,7 @@ Chaos: add `--var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3` to `w
 cargo run -p bank-infra -- deploy --stage <stage> --yes
 BANK_URL=<url> cargo test -p bank-e2e -- --ignored
 cargo run -p bank-infra -- destroy --stage <stage> --yes
-cargo test -p crucible-iac-cloudflare --test live -- --ignored
+cargo test -p gesta-iac-cloudflare --test live -- --ignored
 ```
 
 Footguns:
@@ -266,18 +266,18 @@ Footguns:
 
 # Cloudflare account safety
 
-- **Touch only what crucible created**: resources whose names start with the stack's
-  `{stack}-{stage}-` prefix, and the state Worker `crucible-state[-NAME]` a run deployed. The account holds unrelated Workers, buckets and databases: never modify
+- **Touch only what gesta created**: resources whose names start with the stack's
+  `{stack}-{stage}-` prefix, and the state Worker `gesta-state[-NAME]` a run deployed. The account holds unrelated Workers, buckets and databases: never modify
   them, and never print their names. `nuke` is scoped to one stage, but without state a colliding
   prefix can list another stage's resources: read its dry run before `--yes`.
 - **Never print secrets or identifiers**: not `CLOUDFLARE_API_TOKEN`, not `CLOUDFLARE_ACCOUNT_ID`, not
   the account's workers.dev subdomain (write `<subdomain>`), not access keys, not
-  `CRUCIBLE_STATE_TOKEN`, not a state Worker's URL. Pass a token to `curl`
+  `GESTA_STATE_TOKEN`, not a state Worker's URL. Pass a token to `curl`
   on stdin (`curl -K -`), never on the command line.
 - **Leave nothing behind**: destroy every stage a run deployed, then list scripts, D1 databases,
   queues and R2 buckets through the REST API and confirm none with the prefix remains.
 - Run against the real account only as part of an agreed milestone step.
-- Never commit `.env`, `.dev.vars`, access keys or `.crucible/` state.
+- Never commit `.env`, `.dev.vars`, access keys or `.gesta/` state.
 
 # Keeping docs current
 
@@ -286,8 +286,8 @@ Footguns:
 | What | Where | Notes |
 |---|---|---|
 | API (types, functions, their contracts) | rustdoc in the crates | Published on the site under `/api/` |
-| Using crucible: tutorial, concepts, guides, reference, how it works | `website/src/content/docs/` | Starlight pages, `.mdx` |
-| Configuration vars, HTTP routes and headers, CLI usage | the code's own docs (`Config`, `Router`, `USAGE`) | Rendered into the reference pages by `crucible-docs` |
+| Using gesta: tutorial, concepts, guides, reference, how it works | `website/src/content/docs/` | Starlight pages, `.mdx` |
+| Configuration vars, HTTP routes and headers, CLI usage | the code's own docs (`Config`, `Router`, `USAGE`) | Rendered into the reference pages by `gesta-docs` |
 | Roadmap, decisions, milestone results | `docs/PLAN.md` | Rendered into the site at build time |
 | Phase 0 findings | `spikes/FINDINGS.md` | Rendered into the site at build time |
 | The front door: pitch, status, quick commands | `README.md` | Links into the site; holds no depth of its own |
@@ -300,7 +300,7 @@ Never keep a second copy of anything in this table. Link to it, include it, or g
 |---|---|
 | A public type, function or behaviour | its rustdoc; the concept or guide page that explains it |
 | A guarantee (ordering, exactly-once, crash safety, limits) | the "How it works" page that states it, and the concept page |
-| A `CRUCIBLE_*` var | `Config`'s table in `config.rs`, then `UPDATE_DOCS=1 cargo test -p crucible-docs` |
+| A `GESTA_*` var | `Config`'s table in `config.rs`, then `UPDATE_DOCS=1 cargo test -p gesta-docs` |
 | An HTTP route, header or status | `Router`'s docs (or the header constant's), regenerate, and `reference/status-codes.mdx` |
 | A CLI command or flag | the `USAGE` text, regenerate, and the infrastructure page it belongs to |
 | A provider (new, or new props) | its page under `reference/providers/`, and the infrastructure pages it affects |

@@ -1,4 +1,4 @@
-# Crucible
+# Gesta
 
 A Rust framework for domain-driven backends built with CQRS and event sourcing, running on Cloudflare.
 Each aggregate instance, view key and policy key is a Durable Object with its own SQLite database;
@@ -12,7 +12,7 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 > Cloudflare Secrets Store), backfill (the interleaving explorer, catch-up cursors, the directory, an
 > ordered merge), remote state (a state Worker with leases, fencing tokens and a version log, and
 > stack references), processes (durable timers, sagas, causal parking, the `Domain` client and
-> `crucible-client`), operations (drift, adoption, retain and nuke), crypto-shredding (sealed
+> `gesta-client`), operations (drift, adoption, retain and nuke), crypto-shredding (sealed
 > values, forget and reveal), and multi-aggregate decisions (two-phase commit, with views that show a
 > decision whole). M1–M7 and M11–M13 are verified on a real Cloudflare account, and so is M10's
 > payment suite, which M12's and M13's runs included. M8–M10 are verified in memory and under
@@ -29,7 +29,7 @@ preview it locally (Node.js 22 or later):
 cd website && npm install && npm run dev   # http://localhost:4321
 ```
 
-Its sources are `website/src/content/docs/`. Start with `start/what-is-crucible.mdx`.
+Its sources are `website/src/content/docs/`. Start with `start/what-is-gesta.mdx`.
 
 ## Quick commands
 
@@ -46,7 +46,7 @@ site's Install page (`website/src/content/docs/start/install.mdx`).
 
 | Path | What |
 |---|---|
-| `crates/` | The framework: `crucible-core`, `-macros`, `-host`, `-memory`, `-conformance`, `-cloudflare`, `-iac`, `-iac-cloudflare` |
+| `crates/` | The framework: `gesta-core`, `-macros`, `-host`, `-memory`, `-conformance`, `-cloudflare`, `-iac`, `-iac-cloudflare` |
 | `examples/bank` | The reference app: domain and stories, Worker, infra program, end-to-end tests |
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
 | `docs/PLAN.md` | The roadmap, and every milestone's decisions and results |

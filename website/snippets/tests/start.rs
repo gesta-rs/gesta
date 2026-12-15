@@ -1,7 +1,7 @@
 //! The "Start here" pages' code: a glimpse of the bank, specified with a story.
 
 use bank_domain::{Account, AccountEvent::*, Rejection, Withdraw, model};
-use crucible_memory::Story;
+use gesta_memory::Story;
 
 #[test]
 fn an_overdraft_is_rejected() {

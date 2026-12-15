@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-A crucible app is deployed by its **infra program**: a small Rust binary that declares what the app
+A gesta app is deployed by its **infra program**: a small Rust binary that declares what the app
 needs in Cloudflare. Running it plans and applies the changes. There is no configuration file and no
 separate tool to install.
 
@@ -14,10 +14,10 @@ separate tool to install.
 ```rust snippet="website/snippets/tests/infrastructure.rs#main"
 ```
 
-`crucible_iac_cloudflare::run` takes the stack's name and a function that declares it. It reads the
+`gesta_iac_cloudflare::run` takes the stack's name and a function that declares it. It reads the
 command line (`plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`, `dev`), registers the
 Cloudflare providers, and keeps state on disk. The commands are listed on the
-[command line](/reference/cli/) page. `crucible_iac_cloudflare::Runner` does the same and also takes
+[command line](/reference/cli/) page. `gesta_iac_cloudflare::Runner` does the same and also takes
 [secret sources](/infrastructure/secrets/).
 
 ## Declaring resources
@@ -50,7 +50,7 @@ let id: Input<String> = orders.output("id");
 ```
 
 A reference is an `Input::Ref`. In the stored props it is a JSON sentinel,
-`{"$crucible:ref": {"fqn": "orders", "path": ["id"]}}`, which the engine replaces with the real value
+`{"$gesta:ref": {"fqn": "orders", "path": ["id"]}}`, which the engine replaces with the real value
 just before it calls the Worker's provider.
 
 References are the stack's dependency graph. Each resource records the resources it refers to:
@@ -120,15 +120,15 @@ A program registers its providers, one per type:
 ```rust snippet="website/snippets/tests/infrastructure.rs#providers"
 ```
 
-`crucible_iac_cloudflare::run` registers the Cloudflare providers for you: `WorkerScript`,
+`gesta_iac_cloudflare::run` registers the Cloudflare providers for you: `WorkerScript`,
 `D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore` and `StoreSecret`. `DomainWorker` is not a resource type of its
-own: it builds a crucible Worker and declares a `WorkerScript`. Each has a page under
+own: it builds a gesta Worker and declares a `WorkerScript`. Each has a page under
 [Providers](/reference/providers/worker-script/). The engine's side of the contract is described in
 [The IaC engine](/how-it-works/iac-engine/).
 
 ## Physical names
 
-Crucible derives each resource's name in the account from the stack, the stage, the id and an
+Gesta derives each resource's name in the account from the stack, the stage, the id and an
 **instance id**:
 
 ```text
@@ -154,7 +154,7 @@ what it made by its name and carry on.
 ## Stages
 
 A **stage** is one deployed copy of the stack: `dev`, `prod`, or your user name. Every command
-takes `--stage NAME`. Without it the stage is `$CRUCIBLE_STAGE`, else `$USER`. A stage name follows
+takes `--stage NAME`. Without it the stage is `$GESTA_STAGE`, else `$USER`. A stage name follows
 the same rules as an id segment.
 
 Each stage has its own resources, its own state and its own lock. Deploying `alice` never touches

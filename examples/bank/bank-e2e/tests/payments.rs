@@ -1,8 +1,8 @@
-//! Payments end to end, through `crucible_client::Http`. Ignored by default; run as `bank.rs`
+//! Payments end to end, through `gesta_client::Http`. Ignored by default; run as `bank.rs`
 //! says. The refund test waits out `PAYMENT_TIMEOUT` (20 s).
 //!
-//! Faults aimed at the payment timelines alone (`--var CRUCIBLE_FAULT_TARGETS:Bank.view:Payments/`
-//! with `CRUCIBLE_FAULT_DELIVER` and `CRUCIBLE_FAULT_ACK`) are what
+//! Faults aimed at the payment timelines alone (`--var GESTA_FAULT_TARGETS:Bank.view:Payments/`
+//! with `GESTA_FAULT_DELIVER` and `GESTA_FAULT_ACK`) are what
 //! `many_payments_keep_every_timeline_in_causal_order` is for: the effects race their causes to
 //! each timeline, and must still be listed after them.
 
@@ -15,9 +15,9 @@ use bank_domain::{
     Account, Deposit, Open, PAYMENT_TIMEOUT, Pay, Payment, PaymentState, Payments, Phase,
     Rejection, WELCOME_BONUS,
 };
-use crucible_client::{DomainExt, Http, Sent};
-use crucible_core::Event;
 use futures_util::future::join_all;
+use gesta_client::{DomainExt, Http, Sent};
+use gesta_core::Event;
 
 // ANCHOR: http-client
 fn bank() -> Http {

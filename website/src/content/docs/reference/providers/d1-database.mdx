@@ -38,7 +38,7 @@ deletes first.
 :::caution
 A replaced database starts empty, and the old one is deleted with its rows. Projection statements
 already applied to the old database are not sent again. Protect a database whose rows matter with
-[`Stack::protect`](/api/crucible_iac/struct.Stack.html#method.protect).
+[`Stack::protect`](/api/gesta_iac/struct.Stack.html#method.protect).
 :::
 
 ## Migrations
@@ -122,6 +122,6 @@ All paths are under `/accounts/{account_id}`.
 | `POST /d1/database/{id}/query` | read `d1_migrations`; create it and apply each migration |
 | `DELETE /d1/database/{id}` | delete |
 
-Rustdoc: [`D1Database`](/api/crucible_iac_cloudflare/struct.D1Database.html),
-[`D1Databases`](/api/crucible_iac_cloudflare/struct.D1Databases.html),
-[`MigrationFile`](/api/crucible_iac_cloudflare/struct.MigrationFile.html).
+Rustdoc: [`D1Database`](/api/gesta_iac_cloudflare/struct.D1Database.html),
+[`D1Databases`](/api/gesta_iac_cloudflare/struct.D1Databases.html),
+[`MigrationFile`](/api/gesta_iac_cloudflare/struct.MigrationFile.html).

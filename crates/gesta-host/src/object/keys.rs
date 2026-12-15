@@ -1,0 +1,133 @@
+//! Key objects (`{Model}.key:s/{subject}`): a named subject's data key, wrapped by a root key,
+//! or its tombstone once the subject is forgotten. An aggregate keeps its own subject's key in a
+//! row of the same table.
+
+use std::rc::Rc;
+
+use gesta_core::{Millis, ObjectKind};
+
+use crate::reveal::{self, Answer};
+
+use super::{Applied, Cols, Object};
+use crate::vault::{DataKey, Unlocked, Wrapped};
+use crate::{HostError, KeyAnswer, SqlConn, SqlValue};
+
+impl Object {
+    /// The subject this key object holds, as sealed values name it: `s:{subject}`.
+    fn key_subject(&self) -> Result<String, HostError> {
+        if self.address.kind != ObjectKind::Key {
+            return Err(HostError::WrongMessage { object: self.name.clone(), message: "a key" });
+        }
+        Ok(format!("s:{}", self.address.key))
+    }
+
+    /// The subject's wrapped key, made now if it has none: what a platform fetches before a
+    /// command seals under the subject. A forgotten subject answers [`KeyAnswer::Forgotten`].
+    pub fn key_get(
+        &self,
+        conn: &dyn SqlConn,
+        _now: Millis,
+    ) -> Result<Applied<KeyAnswer>, HostError> {
+        let to = self.key_subject()?;
+        self.guard(|| {
+            self.prepare(conn)?;
+            if let Some(answer) = self.key_row(conn, &to)? {
+                return Ok(Applied::new(answer));
+            }
+            let vault = self.unlocked()?;
+            let key = DataKey::generate(self.model.name(), &to, vault.entropy())?;
+            let wrapped = vault.roots().wrap(&key, self.model.name(), &to, vault.entropy())?;
+            self.insert_key(conn, &to, &wrapped)?;
+            Ok(Applied::new(KeyAnswer::Key(wrapped)))
+        })
+    }
+
+    /// Open `boxes`, each sealed under the subject this object holds the key of: `s:{subject}`
+    /// for a key object, `o:{object}` for an aggregate ([`crate::reveal`]). Answers each value,
+    /// or that its subject was forgotten. Never makes a key, nor any storage.
+    pub fn reveal(&self, conn: &dyn SqlConn, boxes: &[String]) -> Result<Vec<Answer>, HostError> {
+        let to = match self.address.kind {
+            ObjectKind::Key => self.key_subject()?,
+            ObjectKind::Aggregate => format!("o:{}", self.name),
+            _ => {
+                let object = self.name.clone();
+                return Err(HostError::WrongMessage { object, message: "a reveal" });
+            }
+        };
+        self.guard(|| {
+            let answer = if self.exists(conn)? {
+                self.prepare(conn)?;
+                self.key_row(conn, &to)?.unwrap_or(KeyAnswer::Absent)
+            } else {
+                KeyAnswer::Absent
+            };
+            let vault = self.unlocked()?;
+            Ok(reveal::open(self.model.name(), &to, &answer, vault.roots(), boxes))
+        })
+    }
+
+    /// Forget the subject: delete its key and keep a tombstone, for good. Idempotent: a second
+    /// forget keeps the first one's time.
+    pub fn key_forget(&self, conn: &dyn SqlConn, now: Millis) -> Result<Applied<()>, HostError> {
+        let to = self.key_subject()?;
+        self.guard(|| {
+            self.prepare(conn)?;
+            self.tombstone(conn, &to, now)?;
+            Ok(Applied::new(()))
+        })
+    }
+
+    /// A key row as it is: the wrapped key, the tombstone, or `None`.
+    pub(super) fn key_row(
+        &self,
+        conn: &dyn SqlConn,
+        to: &str,
+    ) -> Result<Option<KeyAnswer>, HostError> {
+        let rows = conn.query(
+            "SELECT root, wrapped, forgotten_at FROM gesta_keys WHERE subject = ?1",
+            &[to.into()],
+        )?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let cols = Cols::new(row, "key");
+        if *cols.get(2)? != SqlValue::Null {
+            return Ok(Some(KeyAnswer::Forgotten));
+        }
+        let wrapped = Wrapped { root: cols.str(0)?.to_owned(), wrapped: cols.str(1)?.to_owned() };
+        Ok(Some(KeyAnswer::Key(wrapped)))
+    }
+
+    pub(super) fn insert_key(
+        &self,
+        conn: &dyn SqlConn,
+        to: &str,
+        wrapped: &Wrapped,
+    ) -> Result<(), HostError> {
+        conn.exec(
+            "INSERT INTO gesta_keys (subject, root, wrapped) VALUES (?1, ?2, ?3)",
+            &[to.into(), wrapped.root.as_str().into(), wrapped.wrapped.as_str().into()],
+        )?;
+        Ok(())
+    }
+
+    /// Delete `to`'s key and keep `subject` and `forgotten_at`, and nothing else.
+    pub(super) fn tombstone(
+        &self,
+        conn: &dyn SqlConn,
+        to: &str,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        conn.exec(
+            "INSERT INTO gesta_keys (subject, forgotten_at) VALUES (?1, ?2)
+             ON CONFLICT (subject) DO UPDATE SET root = NULL, wrapped = NULL,
+               forgotten_at = COALESCE(gesta_keys.forgotten_at, excluded.forgotten_at)",
+            &[to.into(), SqlValue::int(now)],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn unlocked(&self) -> Result<Rc<Unlocked>, HostError> {
+        self.vault.clone().ok_or_else(|| {
+            HostError::VaultUnavailable("the vault's root keys are not loaded".into())
+        })
+    }
+}

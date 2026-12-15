@@ -1,13 +1,13 @@
 ---
 title: Limits and defaults
-description: Every limit crucible enforces and every default it ships, with the number, where it is set, and the platform limit behind it.
+description: Every limit gesta enforces and every default it ships, with the number, where it is set, and the platform limit behind it.
 sidebar:
   order: 5
 ---
 
 Each table gives a limit's default, where it is set, and what happens at it. "Var" means a
-`CRUCIBLE_*` Worker var ([Configuration](/reference/configuration/#vars)). "`Limits`" means a field
-of [`crucible_host::Limits`](/api/crucible_host/struct.Limits.html) with no var: tests set it with
+`GESTA_*` Worker var ([Configuration](/reference/configuration/#vars)). "`Limits`" means a field
+of [`gesta_host::Limits`](/api/gesta_host/struct.Limits.html) with no var: tests set it with
 `Story::with_limits` or `Memory::set_limits`, and a deployed Worker keeps the default. "Fixed" means
 a constant in the code.
 
@@ -23,13 +23,13 @@ The platform gives each object one SQLite database:
 - **100 KB per SQL statement and 100 bound parameters.**
 - **Integers reach JavaScript as doubles**, so stored integers stay below 2⁵³.
 
-crucible refuses a write before the platform would:
+gesta refuses a write before the platform would:
 
 | limit | default | set by | at the limit |
 |---|---|---|---|
-| storage budget | 9,000,000,000 bytes | var `CRUCIBLE_STORAGE_BUDGET` | at or over it, commands and deliveries answer `507` with `Retry-After: 30`; reads, drains and archiving carry on |
+| storage budget | 9,000,000,000 bytes | var `GESTA_STORAGE_BUDGET` | at or over it, commands and deliveries answer `507` with `Retry-After: 30`; reads, drains and archiving carry on |
 | soft mark | 70% of the budget (6,300,000,000 bytes) | derived from the budget | over it, archiving runs at once and archives the kept tail too |
-| storage one commit may add | 500,000,000 bytes | var `CRUCIBLE_MAX_COMMIT_BYTES` | `413`, nothing written |
+| storage one commit may add | 500,000,000 bytes | var `GESTA_MAX_COMMIT_BYTES` | `413`, nothing written |
 | one stored value (a state, event or reply as JSON) | 4,000,000 bytes | `Limits::max_value_bytes` | `413`, nothing written |
 
 The budget is checked before each command and delivery, so a commit admitted below it can pass it
@@ -46,16 +46,16 @@ the outbox message and view inbox row that carry the same event.
 ### Archive and refold
 
 Archiving applies to models with an archive
-([`ModelBuilder::archive`](/api/crucible_core/struct.ModelBuilder.html#method.archive)). The page
+([`ModelBuilder::archive`](/api/gesta_core/struct.ModelBuilder.html#method.archive)). The page
 limits apply to every refold, archive or not. [History and storage](/concepts/history-and-storage/)
 explains both.
 
 | limit | default | set by | what it bounds |
 |---|---|---|---|
-| rows kept locally | 1,000 | var `CRUCIBLE_ARCHIVE_KEEP` | an object archives once it has `segment_rows` more than this |
-| rows per segment or history page | 10,000 | var `CRUCIBLE_SEGMENT_ROWS` | one archive segment, one refold step, one history read |
-| bytes per segment or page | 16,000,000 | var `CRUCIBLE_SEGMENT_BYTES` | the same, by size; always at least one row |
-| refold pages per alarm | 16 | var `CRUCIBLE_REFOLD_PAGES` | an alarm's work during a background refold |
+| rows kept locally | 1,000 | var `GESTA_ARCHIVE_KEEP` | an object archives once it has `segment_rows` more than this |
+| rows per segment or history page | 10,000 | var `GESTA_SEGMENT_ROWS` | one archive segment, one refold step, one history read |
+| bytes per segment or page | 16,000,000 | var `GESTA_SEGMENT_BYTES` | the same, by size; always at least one row |
+| refold pages per alarm | 16 | var `GESTA_REFOLD_PAGES` | an alarm's work during a background refold |
 | wait after a failed archive write or refold step | 30 s | fixed | when the alarm tries again |
 
 A revision bump refolds within the request only when the history has no archived segments and fits
@@ -70,18 +70,18 @@ and segments stay far below that size.
 | limit | default | set by | what it bounds |
 |---|---|---|---|
 | one outbox message (an event or command with its envelope) | 7,000,000 bytes | `Limits::max_message_bytes` | over it, the commit is refused with `413` |
-| lanes drained at once | 6 | var `CRUCIBLE_LANES` | targets one alarm delivers to concurrently |
-| messages per lane | 128 | var `CRUCIBLE_ROWS_PER_LANE` | what one alarm delivers to one target |
+| lanes drained at once | 6 | var `GESTA_LANES` | targets one alarm delivers to concurrently |
+| messages per lane | 128 | var `GESTA_ROWS_PER_LANE` | what one alarm delivers to one target |
 | bytes per lane | 8,000,000 | `Limits::lane_bytes` | the same, by size: one delivery request, and what a drain holds in memory; always at least one message |
-| attempts | 10 | var `CRUCIBLE_MAX_ATTEMPTS` | then the message is dead-lettered |
-| first retry delay | 1,000 ms | var `CRUCIBLE_BASE_BACKOFF_MS` | doubles per attempt |
-| longest retry delay | 300,000 ms | var `CRUCIBLE_MAX_BACKOFF_MS` | the cap on the doubling |
-| drain budget | 10,000 ms | var `CRUCIBLE_DRAIN_BUDGET_MS` | how long one alarm drains before handing over to the next |
+| attempts | 10 | var `GESTA_MAX_ATTEMPTS` | then the message is dead-lettered |
+| first retry delay | 1,000 ms | var `GESTA_BASE_BACKOFF_MS` | doubles per attempt |
+| longest retry delay | 300,000 ms | var `GESTA_MAX_BACKOFF_MS` | the cap on the doubling |
+| drain budget | 10,000 ms | var `GESTA_DRAIN_BUDGET_MS` | how long one alarm drains before handing over to the next |
 | wait after a failed drain | 5 s | fixed | when the alarm runs again |
-| call timeout | 10,000 ms | var `CRUCIBLE_CALL_TIMEOUT_MS` | each call from the front to an object, or from one object to another |
-| receipt retention | 2,592,000,000 ms (30 days) | var `CRUCIBLE_RECEIPT_RETENTION_MS` | how long a resent command returns its first receipt |
+| call timeout | 10,000 ms | var `GESTA_CALL_TIMEOUT_MS` | each call from the front to an object, or from one object to another |
+| receipt retention | 2,592,000,000 ms (30 days) | var `GESTA_RECEIPT_RETENTION_MS` | how long a resent command returns its first receipt |
 | receipts pruned per drain | 5,000 | fixed | the work one alarm spends on expired receipts |
-| marks per message | 512 | fixed ([`MAX_MARKS`](/api/crucible_core/constant.MAX_MARKS.html)) | a commit or saga step keeps the newest 512 and logs how many it dropped; each dropped mark weakens [causal order](/how-it-works/causal-parking/) for its target |
+| marks per message | 512 | fixed ([`MAX_MARKS`](/api/gesta_core/constant.MAX_MARKS.html)) | a commit or saga step keeps the newest 512 and logs how many it dropped; each dropped mark weakens [causal order](/how-it-works/causal-parking/) for its target |
 | how long a parked event waits for its cause | 900,000 ms (15 min) | `Limits::park_timeout` | then it is applied without its cause, and logged |
 | wait for a projection's cause | 1,000 ms | fixed | a D1 item whose cause is not applied yet is sent again after it, without counting an attempt |
 | how long a finished saga stays readable | 7 days, at least the retry window and an hour | `Saga::retention` | then its object is emptied, and reads as never written |
@@ -90,7 +90,7 @@ The delay before attempt `n + 1` is `base × 2^(n−1)`, capped at the longest d
 defaults, the nine retries wait 1, 2, 4, 8, 16, 32, 64, 128 and 256 s: a retry window of 511 s.
 
 Receipts are kept for at least the retry window plus one hour (4,111 s with the defaults), whatever
-`CRUCIBLE_RECEIPT_RETENTION_MS` says. A policy's command that is still being retried therefore always
+`GESTA_RECEIPT_RETENTION_MS` says. A policy's command that is still being retried therefore always
 finds its receipt.
 
 A deferred refusal (`507` or `503` refolding) does not count as an attempt.
@@ -102,12 +102,12 @@ A deferred refusal (`507` or `503` refolding) does not count as an attempt.
 
 | limit | default | set by | what it bounds |
 |---|---|---|---|
-| history rows per discovery step | 1,000 | var `CRUCIBLE_DISCOVER_ROWS` | one transaction of an instance reading its history for a new consumer; discovery also pauses while the consumer has this many messages pending from the instance |
-| events per feed page | 100 | var `CRUCIBLE_FEED_PAGE` | what an instance pushes to a merge key during discovery, and what one pull answers |
-| events merged per step | 200 | var `CRUCIBLE_MERGE_ROWS` | one transaction of a merge key applying its buffer |
+| history rows per discovery step | 1,000 | var `GESTA_DISCOVER_ROWS` | one transaction of an instance reading its history for a new consumer; discovery also pauses while the consumer has this many messages pending from the instance |
+| events per feed page | 100 | var `GESTA_FEED_PAGE` | what an instance pushes to a merge key during discovery, and what one pull answers |
+| events merged per step | 200 | var `GESTA_MERGE_ROWS` | one transaction of a merge key applying its buffer |
 | feeds before a key is hot | 1,000 | fixed | a merge key fed by more instances is listed under `hot` in its run's status (the first 20) |
 | directory fan-out | 16 children, instances at depth 2, a leaf splits past 256 | fixed | a walk visits 273 nodes per aggregate type |
-| object ids per touch | 100 | fixed (`MAX_TOUCH_IDS`) | one `POST /_crucible/touch` |
+| object ids per touch | 100 | fixed (`MAX_TOUCH_IDS`) | one `POST /_gesta/touch` |
 | retry after an object on an older build refuses a backfill message | 30 s | fixed | the sender retries without counting an attempt |
 
 A merge key buffers at most one feed page per instance that feeds it, plus the live events that
@@ -117,22 +117,22 @@ reach it while it merges. The buffer counts toward its storage budget.
 
 | limit | value | set by | at the limit |
 |---|---|---|---|
-| command id (`Idempotency-Key`) | 1 to 128 bytes of printable ASCII, no spaces | fixed ([`MAX_COMMAND_ID_LEN`](/api/crucible_core/constant.MAX_COMMAND_ID_LEN.html)) | `400` |
-| reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/crucible_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
-| consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/crucible_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
-| marks in one token | 512 | fixed ([`MAX_MARKS`](/api/crucible_host/constant.MAX_MARKS.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
-| timer key | 1 to 128 bytes | fixed ([`MAX_TIMER_KEY_LEN`](/api/crucible_core/constant.MAX_TIMER_KEY_LEN.html)) | the decision or saga step fails with `500` and writes nothing |
-| read wait after a token | 5,000 ms | var `CRUCIBLE_READ_WAIT_MS` | `202` with the state so far |
-| longest read wait | 30,000 ms | fixed | a larger `CRUCIBLE_READ_WAIT_MS` is cut to it |
-| clock drift | 60,000 ms | `Limits::max_drift` | a command whose `crucible-after` stamp is further ahead of the object's clock answers `400` |
-| object name (`{model}.{kind}:{name}/{key}`) | 1,024 bytes | fixed ([`MAX_OBJECT_NAME_LEN`](/api/crucible_core/constant.MAX_OBJECT_NAME_LEN.html)) | a command, record or read to that object answers `400`; a commit that would send a message to it answers `413`, nothing written |
+| command id (`Idempotency-Key`) | 1 to 128 bytes of printable ASCII, no spaces | fixed ([`MAX_COMMAND_ID_LEN`](/api/gesta_core/constant.MAX_COMMAND_ID_LEN.html)) | `400` |
+| reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/gesta_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
+| consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/gesta_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
+| marks in one token | 512 | fixed ([`MAX_MARKS`](/api/gesta_host/constant.MAX_MARKS.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
+| timer key | 1 to 128 bytes | fixed ([`MAX_TIMER_KEY_LEN`](/api/gesta_core/constant.MAX_TIMER_KEY_LEN.html)) | the decision or saga step fails with `500` and writes nothing |
+| read wait after a token | 5,000 ms | var `GESTA_READ_WAIT_MS` | `202` with the state so far |
+| longest read wait | 30,000 ms | fixed | a larger `GESTA_READ_WAIT_MS` is cut to it |
+| clock drift | 60,000 ms | `Limits::max_drift` | a command whose `gesta-after` stamp is further ahead of the object's clock answers `400` |
+| object name (`{model}.{kind}:{name}/{key}`) | 1,024 bytes | fixed ([`MAX_OBJECT_NAME_LEN`](/api/gesta_core/constant.MAX_OBJECT_NAME_LEN.html)) | a command, record or read to that object answers `400`; a commit that would send a message to it answers `413`, nothing written |
 
 Command ids are scoped to one aggregate instance: the same key may name different commands on two
 instances.
 
 An object's name is its identity ([The object protocol](/how-it-works/object-protocol/#every-object-has-one-name)).
 A Durable Object keeps the name it was reached by only up to 1,024 bytes of UTF-8: past that, the
-object cannot learn which address it is. crucible refuses longer names on every platform, before anything
+object cannot learn which address it is. gesta refuses longer names on every platform, before anything
 is written. The whole name counts, so a key may be up to 1,024 bytes minus the length of
 `{model}.{kind}:{name}/`: 1,007 bytes for an account of the bank (`Bank.agg:Account/`).
 
@@ -142,7 +142,7 @@ over the limit answers `413`. A policy's commit that would send a command to an 
 fails the same way, and the aggregate dead-letters that delivery at once.
 
 A stamp is milliseconds since the Unix epoch shifted left by 10 bits
-([`LOGICAL_BITS`](/api/crucible_core/hlc/constant.LOGICAL_BITS.html)), plus a counter. That gives
+([`LOGICAL_BITS`](/api/gesta_core/hlc/constant.LOGICAL_BITS.html)), plus a counter. That gives
 1,024 stamps per millisecond before the counter carries into the millisecond part, and keeps every
 stamp below 2⁵³ until the year 2248. [Causal stamps](/how-it-works/causal-stamps/) explains them.
 
@@ -150,10 +150,10 @@ stamp below 2⁵³ until the year 2248. [Causal stamps](/how-it-works/causal-sta
 
 | limit | value | set by | at the limit |
 |---|---|---|---|
-| named subject | 1 to 128 bytes of `[A-Za-z0-9._:-]` | fixed ([`MAX_SUBJECT_LEN`](/api/crucible_core/sealed/constant.MAX_SUBJECT_LEN.html)) | `400` |
+| named subject | 1 to 128 bytes of `[A-Za-z0-9._:-]` | fixed ([`MAX_SUBJECT_LEN`](/api/gesta_core/sealed/constant.MAX_SUBJECT_LEN.html)) | `400` |
 | named subjects in one command | 16 | `Limits::max_subjects` | `400` (`TooManySubjects`) |
-| a named subject's key, cached for sealing | 60,000 ms after it was fetched | var `CRUCIBLE_KEY_CACHE_MS` | fetched again from the subject's key object |
-| keys cached per isolate | 1,000 | fixed ([`KEY_CACHE_CAPACITY`](/api/crucible_host/vault/constant.KEY_CACHE_CAPACITY.html)) | the key fetched longest ago is dropped |
+| a named subject's key, cached for sealing | 60,000 ms after it was fetched | var `GESTA_KEY_CACHE_MS` | fetched again from the subject's key object |
+| keys cached per isolate | 1,000 | fixed ([`KEY_CACHE_CAPACITY`](/api/gesta_host/vault/constant.KEY_CACHE_CAPACITY.html)) | the key fetched longest ago is dropped |
 | root key | 32 bytes, as 43 characters of base64url | fixed | commands that seal, and reveals, answer `503` (`VaultUnavailable`) until the secret holds one; the Worker logs which binding, never its value |
 
 Each named subject in a command may create a key object, so the cap bounds what one command can
@@ -168,9 +168,9 @@ explains each limit.
 |---|---|---|---|
 | instances one decision involves | 16 | `Limits::max_participants` | `400` (`TooManyParticipants`) |
 | attempts one request makes | 8, pausing 10 ms doubling to 250 ms between them | `Limits::decide_attempts` | `503` (`Contended`): send it again |
-| how long a participant keeps its intent before asking the primary | 10,000 ms | var `CRUCIBLE_HOLD_TIMEOUT_MS` | it asks again every 10 s until the outcome arrives |
+| how long a participant keeps its intent before asking the primary | 10,000 ms | var `GESTA_HOLD_TIMEOUT_MS` | it asks again every 10 s until the outcome arrives |
 | how long after the hold the primary's `decide` job finishes an attempt its request left | 1,000 ms | `Limits::finish_after` | the job prepares and commits, or aborts |
-| how long a held instance asks a sender to wait | 1 s | fixed ([`HELD_RETRY`](/api/crucible_host/constant.HELD_RETRY.html)) | `503` (`Held` or `Pending`), `Retry-After: 1` |
+| how long a held instance asks a sender to wait | 1 s | fixed ([`HELD_RETRY`](/api/gesta_host/constant.HELD_RETRY.html)) | `503` (`Held` or `Pending`), `Retry-After: 1` |
 
 An instance is held from the hold, or its prepare, until its outcome. Nothing times a hold out:
 only the primary decides, and a participant whose outcome is late asks it.
@@ -185,13 +185,13 @@ Projection statements are checked when the commit computes them, against D1's li
 | SQL per statement | 100,000 bytes | the commit fails with `500`, nothing written |
 | bound parameters per statement | 100 | the same |
 | one text or blob parameter | 2,000,000 bytes | the same |
-| integer parameters | within ±(2⁵³ − 1) ([`MAX_SAFE_INTEGER`](/api/crucible_core/constant.MAX_SAFE_INTEGER.html)) | the same |
+| integer parameters | within ±(2⁵³ − 1) ([`MAX_SAFE_INTEGER`](/api/gesta_core/constant.MAX_SAFE_INTEGER.html)) | the same |
 | real parameters | finite | the same |
 
 The failure is `KitError::Projection` and is not retryable: the projection's code must change.
 
 Migration file names use ASCII letters, digits, `_`, `-` and `.`, end in `.sql` and do not start
-with `.` ([`check_migration_name`](/api/crucible_core/fn.check_migration_name.html)). Applied
+with `.` ([`check_migration_name`](/api/gesta_core/fn.check_migration_name.html)). Applied
 migrations are recorded in the `d1_migrations` table, as wrangler records them.
 
 ## Queues
@@ -201,7 +201,7 @@ id) and sent in batches:
 
 | limit | value | platform limit | at the limit |
 |---|---|---|---|
-| one message, as sent | 120 KiB (122,880 bytes) | 128 KB | the policy's commit fails with `413`, nothing written ([`MAX_QUEUE_MESSAGE_BYTES`](/api/crucible_host/constant.MAX_QUEUE_MESSAGE_BYTES.html)) |
+| one message, as sent | 120 KiB (122,880 bytes) | 128 KB | the policy's commit fails with `413`, nothing written ([`MAX_QUEUE_MESSAGE_BYTES`](/api/gesta_host/constant.MAX_QUEUE_MESSAGE_BYTES.html)) |
 | messages per batch | 100 | 100 | the next batch |
 | bytes per batch | 240 KiB | 256 KB | the next batch |
 
@@ -219,14 +219,14 @@ An existing queue keeps the value it has. See
 
 ## Secrets Store
 
-Cloudflare's limits while Secrets Store is in beta. Crucible checks a value's size before sending
+Cloudflare's limits while Secrets Store is in beta. Gesta checks a value's size before sending
 it; the other limits are Cloudflare's to enforce.
 
 | limit | value | set by | at the limit |
 |---|---|---|---|
 | stores per account | 1 | Cloudflare | none is created: [`SecretsStore`](/reference/providers/secrets-store/) adopts the account's store |
 | secrets per account | 100 | Cloudflare | the create is refused and the step fails |
-| value | 65,536 bytes | Cloudflare ([`MAX_STORE_SECRET_BYTES`](/api/crucible_iac_cloudflare/constant.MAX_STORE_SECRET_BYTES.html)) | the step fails before anything is sent |
+| value | 65,536 bytes | Cloudflare ([`MAX_STORE_SECRET_BYTES`](/api/gesta_iac_cloudflare/constant.MAX_STORE_SECRET_BYTES.html)) | the step fails before anything is sent |
 
 ## Names
 
@@ -243,7 +243,7 @@ Infrastructure names are checked when the stack is declared:
 
 | name | rule |
 |---|---|
-| stack, stage | 1 to 64 characters: ASCII letters, digits, `-` and `_` ([`MAX_NAME_LEN`](/api/crucible_iac/constant.MAX_NAME_LEN.html)) |
+| stack, stage | 1 to 64 characters: ASCII letters, digits, `-` and `_` ([`MAX_NAME_LEN`](/api/gesta_iac/constant.MAX_NAME_LEN.html)) |
 | resource id | segments of up to 64 such characters, joined by `/` for namespaces (`api/worker`) |
 | instance id | 16 base32 characters (80 bits), new for each copy of a resource |
 | physical name | `{stack}-{stage}-{id}-{suffix}`, lowercased, other characters turned into `-`; the suffix is the instance id's first 8 characters; at most 63 characters, cutting the `{stack}-{stage}-{id}` part short, never the suffix |
@@ -251,11 +251,11 @@ Infrastructure names are checked when the stack is declared:
 
 Worker scripts, D1 databases, queues, R2 buckets, Secrets Stores and store secrets share the
 63-character cap
-([`MAX_SCRIPT_NAME`](/api/crucible_iac_cloudflare/constant.MAX_SCRIPT_NAME.html),
-[`MAX_DATABASE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_DATABASE_NAME.html),
-[`MAX_QUEUE_NAME`](/api/crucible_iac_cloudflare/constant.MAX_QUEUE_NAME.html),
-[`MAX_BUCKET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_BUCKET_NAME.html),
-[`MAX_STORE_SECRET_NAME`](/api/crucible_iac_cloudflare/constant.MAX_STORE_SECRET_NAME.html)). A name you fix
+([`MAX_SCRIPT_NAME`](/api/gesta_iac_cloudflare/constant.MAX_SCRIPT_NAME.html),
+[`MAX_DATABASE_NAME`](/api/gesta_iac_cloudflare/constant.MAX_DATABASE_NAME.html),
+[`MAX_QUEUE_NAME`](/api/gesta_iac_cloudflare/constant.MAX_QUEUE_NAME.html),
+[`MAX_BUCKET_NAME`](/api/gesta_iac_cloudflare/constant.MAX_BUCKET_NAME.html),
+[`MAX_STORE_SECRET_NAME`](/api/gesta_iac_cloudflare/constant.MAX_STORE_SECRET_NAME.html)). A name you fix
 with `.name(..)` or `::named(..)` is used as given.
 
 ## Sealed state
@@ -264,12 +264,12 @@ with `.name(..)` or `::named(..)` is used as given.
 
 | limit | value | set by | at the limit |
 |---|---|---|---|
-| state key | 32 bytes, base64url (43 characters, padding allowed) | fixed | any other value is refused: `CRUCIBLE_STATE_KEY is not a key` |
-| new passphrase | at least 8 characters | fixed ([`MIN_PASSPHRASE_CHARS`](/api/crucible_iac/seal/constant.MIN_PASSPHRASE_CHARS.html)) | refused, nothing written |
+| state key | 32 bytes, base64url (43 characters, padding allowed) | fixed | any other value is refused: `GESTA_STATE_KEY is not a key` |
+| new passphrase | at least 8 characters | fixed ([`MIN_PASSPHRASE_CHARS`](/api/gesta_iac/seal/constant.MIN_PASSPHRASE_CHARS.html)) | refused, nothing written |
 | Argon2id cost of a new passphrase | 64 MiB, 3 passes, 1 lane, 16-byte salt | fixed | — |
 | Argon2id cost read from a keyring | at most 1 GiB, 16 passes, 16 lanes | fixed | the keyring is refused |
 | row and wrapping nonces | 24 random bytes each (XChaCha20-Poly1305) | fixed | — |
-| generated secret | 16 to 1024 random bytes, 32 by default | `GeneratedSecret::bytes(n)` ([`MIN_GENERATED_BYTES`](/api/crucible_iac/constant.MIN_GENERATED_BYTES.html), [`MAX_GENERATED_BYTES`](/api/crucible_iac/constant.MAX_GENERATED_BYTES.html)) | the plan is refused |
+| generated secret | 16 to 1024 random bytes, 32 by default | `GeneratedSecret::bytes(n)` ([`MIN_GENERATED_BYTES`](/api/gesta_iac/constant.MIN_GENERATED_BYTES.html), [`MAX_GENERATED_BYTES`](/api/gesta_iac/constant.MAX_GENERATED_BYTES.html)) | the plan is refused |
 
 A passphrase keeps the cost and salt of its first wrapping, so its id stays the same when it wraps a
 new data key.
@@ -280,25 +280,25 @@ The [state Worker](/infrastructure/remote-state/)'s limits, and its client's:
 
 | limit | value | set by | at the limit |
 |---|---|---|---|
-| lease | 60 s, renewed every 20 s | [`DEFAULT_TTL`](/api/crucible_iac_cloudflare/constant.DEFAULT_TTL.html), `DurableStateStore::with_ttl` | a run that stops renewing loses the lease when it expires; its next write is refused with `409` |
-| lease the store accepts | 1 s to 10 min | fixed ([`MIN_TTL_MS`](/api/crucible_state/stage/constant.MIN_TTL_MS.html), [`MAX_TTL_MS`](/api/crucible_state/stage/constant.MAX_TTL_MS.html)) | `400` |
-| version log | 30 days, plus each row's newest entry before them | `state init --history-days` (1 to 3,650), the Worker var `CRUCIBLE_STATE_HISTORY_DAYS` | older entries are pruned, 100 per write |
-| one value (a row, the keyring, the outputs record) | 4 MiB | fixed ([`MAX_VALUE_BYTES`](/api/crucible_state/constant.MAX_VALUE_BYTES.html)) | `413`, nothing written |
+| lease | 60 s, renewed every 20 s | [`DEFAULT_TTL`](/api/gesta_iac_cloudflare/constant.DEFAULT_TTL.html), `DurableStateStore::with_ttl` | a run that stops renewing loses the lease when it expires; its next write is refused with `409` |
+| lease the store accepts | 1 s to 10 min | fixed ([`MIN_TTL_MS`](/api/gesta_state/stage/constant.MIN_TTL_MS.html), [`MAX_TTL_MS`](/api/gesta_state/stage/constant.MAX_TTL_MS.html)) | `400` |
+| version log | 30 days, plus each row's newest entry before them | `state init --history-days` (1 to 3,650), the Worker var `GESTA_STATE_HISTORY_DAYS` | older entries are pruned, 100 per write |
+| one value (a row, the keyring, the outputs record) | 4 MiB | fixed ([`MAX_VALUE_BYTES`](/api/gesta_state/constant.MAX_VALUE_BYTES.html)) | `413`, nothing written |
 | stack, stage or id segment | 64 bytes | fixed | `400` |
 | fqn | 512 bytes | fixed | `400` |
 | holder, nonce, request id | 256, 128 and 128 bytes | fixed | `400` |
 | page of rows | 256 rows or 4 MiB | fixed | the next page |
 | page of the version log | 256 entries | fixed | the next page |
-| page of stages | 1,000 | fixed ([`PAGE_STAGES`](/api/crucible_state/index/constant.PAGE_STAGES.html)) | the next page |
+| page of stages | 1,000 | fixed ([`PAGE_STAGES`](/api/gesta_state/index/constant.PAGE_STAGES.html)) | the next page |
 | store requests | 6 attempts, 100 ms doubling to 2 s | fixed | the run fails, naming the request |
-| `cloudflare:NAME` | 1 to 48 lowercase letters, digits and `-`, neither first nor last | fixed | `CRUCIBLE_STATE` is refused |
+| `cloudflare:NAME` | 1 to 48 lowercase letters, digits and `-`, neither first nor last | fixed | `GESTA_STATE` is refused |
 
 ## Deploys
 
 | limit | value | set by |
 |---|---|---|
-| resources applied at once | 8 | fixed ([`DEFAULT_CONCURRENCY`](/api/crucible_iac/constant.DEFAULT_CONCURRENCY.html)) |
-| Cloudflare API retries | 6 after the first attempt | [`Retry`](/api/crucible_iac_cloudflare/struct.Retry.html) |
+| resources applied at once | 8 | fixed ([`DEFAULT_CONCURRENCY`](/api/gesta_iac/constant.DEFAULT_CONCURRENCY.html)) |
+| Cloudflare API retries | 6 after the first attempt | [`Retry`](/api/gesta_iac_cloudflare/struct.Retry.html) |
 | retry delay | 250 ms, doubling, capped at 5 s, plus up to 1/8 jitter | `Retry` |
 | longest `Retry-After` honoured | 60 s | `Retry` |
 | one API request | 120 s timeout | fixed |

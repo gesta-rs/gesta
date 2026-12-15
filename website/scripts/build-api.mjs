@@ -1,4 +1,4 @@
-// Build rustdoc for crucible's library crates into public/api/ (gitignored), so the site links to
+// Build rustdoc for gesta's library crates into public/api/ (gitignored), so the site links to
 // the API reference it was built with. Every crate builds natively, so one run gives one search index.
 // It uses its own target directory, emptied of docs first, so crates documented by other runs (the
 // bank, say) never leak into the site's search index.
@@ -9,17 +9,17 @@ import { join } from "node:path";
 import { ROOT } from "../plugins/snippets.mjs";
 
 export const CRATES = [
-  "crucible-core",
-  "crucible-macros",
-  "crucible-host",
-  "crucible-memory",
-  "crucible-client",
-  "crucible-conformance",
-  "crucible-cloudflare",
-  "crucible-iac",
-  "crucible-iac-cloudflare",
-  "crucible-infisical",
-  "crucible-state",
+  "gesta-core",
+  "gesta-macros",
+  "gesta-host",
+  "gesta-memory",
+  "gesta-client",
+  "gesta-conformance",
+  "gesta-cloudflare",
+  "gesta-iac",
+  "gesta-iac-cloudflare",
+  "gesta-infisical",
+  "gesta-state",
 ];
 
 const target = join(ROOT, "target/site-doc");

@@ -20,7 +20,7 @@
 //! [`definition_with_late_consumers`] is the bank with them; `bank-worker` deploys it when built
 //! with its `late-consumers` feature.
 
-use crucible_core::{
+use gesta_core::{
     Command, Cx, Decision, DecisionCx, DefinitionError, Effects, Envelope, Event, Involves, Keys,
     Migration, Millis, Model, ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued,
     Reads, Records, Sealed, Sql, SqlArg, Statement, Steps, Subject, Vault, View, ViewOf, When,
@@ -711,7 +711,7 @@ pub fn record_alert(alert: &Queued<Alert>) -> Statement {
 pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
 
 /// The ledger's schema, applied by the deployment (and by `wrangler d1 migrations apply`).
-pub const MIGRATIONS: &[Migration] = crucible_core::migrations!(
+pub const MIGRATIONS: &[Migration] = gesta_core::migrations!(
     "../migrations",
     "0001_accounts.sql",
     "0002_alerts.sql",

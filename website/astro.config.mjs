@@ -13,7 +13,7 @@ export default defineConfig({
   markdown: { remarkPlugins: [remarkRustSnippets] },
   integrations: [
     starlight({
-      title: "Crucible",
+      title: "Gesta",
       description:
         "A Rust framework for event-sourced backends on Cloudflare: Durable Objects host the domain, and native infrastructure as code deploys it.",
       sidebar: [

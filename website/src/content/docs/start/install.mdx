@@ -1,11 +1,11 @@
 ---
 title: Install
-description: The Rust toolchain, worker-build and wrangler that crucible needs.
+description: The Rust toolchain, worker-build and wrangler that gesta needs.
 sidebar:
   order: 2
 ---
 
-Crucible needs a Rust toolchain that builds for WebAssembly, `worker-build` to package Workers,
+Gesta needs a Rust toolchain that builds for WebAssembly, `worker-build` to package Workers,
 and Node.js for `wrangler` when you run locally.
 
 ## Rust
@@ -27,7 +27,7 @@ rustup target add wasm32-unknown-unknown
 
 ## worker-build
 
-Crucible builds Workers with `worker-build` 0.9, and checks the installed version before it builds:
+Gesta builds Workers with `worker-build` 0.9, and checks the installed version before it builds:
 
 ```bash
 cargo install worker-build@0.9 --locked
@@ -55,7 +55,7 @@ that wrangler runs:
 npx wrangler@4 --version
 ```
 
-Deploys do not use wrangler: crucible calls the Cloudflare REST API directly.
+Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
 ## A Cloudflare account
 

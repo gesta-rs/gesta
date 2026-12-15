@@ -1,5 +1,5 @@
 //! Spike S0.4: deploy the spike worker with one multipart PUT to the Cloudflare REST API — the call
-//! `crucible-iac-cloudflare`'s WorkerScript provider will make. Reads CLOUDFLARE_API_TOKEN and
+//! `gesta-iac-cloudflare`'s WorkerScript provider will make. Reads CLOUDFLARE_API_TOKEN and
 //! CLOUDFLARE_ACCOUNT_ID from the environment and never prints either.
 //!
 //! Usage (from spikes/):
@@ -67,7 +67,7 @@ async fn upload(cf: &Cf, name: &str, migration: &str) -> Result<()> {
         "bindings": [
             { "type": "durable_object_namespace", "name": "SPIKE", "class_name": "SpikeObject" }
         ],
-        "tags": ["crucible:spike"],
+        "tags": ["gesta:spike"],
         "observability": { "enabled": true },
     });
     if migration != "none" {
@@ -121,7 +121,7 @@ async fn enable_subdomain(cf: &Cf, name: &str) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let name = env::var("SPIKE_SCRIPT").unwrap_or_else(|_| "crucible-spike".into());
+    let name = env::var("SPIKE_SCRIPT").unwrap_or_else(|_| "gesta-spike".into());
     let cf = Cf::from_env()?;
     match args.first().map(String::as_str) {
         Some("upload") => upload(&cf, &name, args.get(1).map(String::as_str).unwrap_or("v1")).await,

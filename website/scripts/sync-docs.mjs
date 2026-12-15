@@ -55,7 +55,7 @@ writeFileSync(
   join(out, "plan.md"),
   frontmatter({
     title: "The plan",
-    description: "Crucible's design, decisions and milestones, as recorded in docs/PLAN.md.",
+    description: "Gesta's design, decisions and milestones, as recorded in docs/PLAN.md.",
     sidebar: { order: 2 },
     tableOfContents: { maxHeadingLevel: 3 },
   }) +
@@ -70,11 +70,11 @@ writeFileSync(
   join(out, "roadmap.md"),
   frontmatter({
     title: "Roadmap",
-    description: "Crucible's milestones and where each one stands.",
+    description: "Gesta's milestones and where each one stands.",
     sidebar: { order: 1 },
   }) +
     generated("docs/PLAN.md") +
-    "Crucible is built in milestones. Each ends with offline tests, a run under `wrangler dev` and, where\n" +
+    "Gesta is built in milestones. Each ends with offline tests, a run under `wrangler dev` and, where\n" +
     "Cloudflare is involved, a run on a real account; its results and every deviation from the plan are\n" +
     "recorded in [the plan](/project/plan/).\n\n" +
     "| Milestone | Scope | Status |\n|---|---|---|\n" +

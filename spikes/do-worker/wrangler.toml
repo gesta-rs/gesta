@@ -1,4 +1,4 @@
-name = "crucible-spike"
+name = "gesta-spike"
 main = "build/index.js"
 compatibility_date = "2026-11-01"
 

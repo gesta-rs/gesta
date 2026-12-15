@@ -6,11 +6,11 @@ sidebar:
 ---
 
 An object is one aggregate instance, one view key or one policy key. It owns a SQLite database
-that nothing else writes to. The object protocol, in `crucible-host`, is everything an object does
+that nothing else writes to. The object protocol, in `gesta-host`, is everything an object does
 with that database: commits, receipts, the outbox, deliveries, archiving, refolds and token checks.
 
 The protocol is synchronous and does no I/O of its own. A platform hands it a connection and runs
-each call in one transaction. Cloudflare runs it on Durable Object SQLite; `crucible-memory` runs it
+each call in one transaction. Cloudflare runs it on Durable Object SQLite; `gesta-memory` runs it
 on rusqlite. Both execute the same SQL, so a story in memory exercises the statements production
 runs.
 
@@ -29,12 +29,12 @@ The name is the object's identity. On Cloudflare the host addresses each Durable
 answers 400.
 
 A Durable Object keeps a name of at most 1,024 bytes, so every platform caps the whole name there
-([`MAX_OBJECT_NAME_LEN`](/api/crucible_core/constant.MAX_OBJECT_NAME_LEN.html)). An object whose
+([`MAX_OBJECT_NAME_LEN`](/api/gesta_core/constant.MAX_OBJECT_NAME_LEN.html)). An object whose
 name is longer is refused with `400` on every call. A commit that would send a message to one, such
 as an event to a view key from `keys`, is refused with `413` and writes nothing. The check is in
-`crucible-host`, so memory and Cloudflare refuse the same names.
+`gesta-host`, so memory and Cloudflare refuse the same names.
 
-The first write stores the model, kind, name and key in the object's `crucible_meta` row. Each time
+The first write stores the model, kind, name and key in the object's `gesta_meta` row. Each time
 the object is loaded, its first operation compares them with the name it was called by. A mismatch
 is a `HostError::Identity` (500), never a silent write into another object's history.
 
@@ -51,24 +51,24 @@ Every object creates the same tables on its first write; each kind uses the ones
 
 | Table | Used by | Holds |
 |---|---|---|
-| `crucible_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock, its count of decision attempts |
-| `crucible_events` | aggregates | The event log: `seq` from 1, `kind`, `rev`, payload, command and correlation ids, `at`, `hlc`, and the decision that recorded it |
-| `crucible_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc`, and a decision's parts |
-| `crucible_outbox` | aggregates, policies | Messages to deliver: target, body, attempts, `next_at`, last error |
-| `crucible_dead` | aggregates, policies | Messages that ran out of attempts or failed for good |
-| `crucible_checkpoints` | views, policies | The last `seq` applied from each source stream |
-| `crucible_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
-| `crucible_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask` |
-| `crucible_segments` | aggregates, views | Archived ranges of the log: key, checksum, size, pending or sealed |
-| `crucible_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
-| `crucible_parked` | views | Events waiting for their causes ([Causal parking](/how-it-works/causal-parking/)) |
-| `crucible_keys` | aggregates, key objects | Data keys of sealed values, wrapped, and tombstones ([Crypto-shredding](/how-it-works/crypto-shredding/)) |
-| `crucible_decisions` | aggregates | A decision's attempts at their primary: the plan, held, committed or aborted, and the outcomes still unacknowledged |
-| `crucible_intents` | aggregates | A participant's prepared part of an attempt, until its outcome arrives |
-| `crucible_grouped` | views | The group of each decision member a key holds ([Two-phase commit](/how-it-works/two-phase-commit/#groups)) |
+| `gesta_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock, its count of decision attempts |
+| `gesta_events` | aggregates | The event log: `seq` from 1, `kind`, `rev`, payload, command and correlation ids, `at`, `hlc`, and the decision that recorded it |
+| `gesta_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc`, and a decision's parts |
+| `gesta_outbox` | aggregates, policies | Messages to deliver: target, body, attempts, `next_at`, last error |
+| `gesta_dead` | aggregates, policies | Messages that ran out of attempts or failed for good |
+| `gesta_checkpoints` | views, policies | The last `seq` applied from each source stream |
+| `gesta_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
+| `gesta_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask` |
+| `gesta_segments` | aggregates, views | Archived ranges of the log: key, checksum, size, pending or sealed |
+| `gesta_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
+| `gesta_parked` | views | Events waiting for their causes ([Causal parking](/how-it-works/causal-parking/)) |
+| `gesta_keys` | aggregates, key objects | Data keys of sealed values, wrapped, and tombstones ([Crypto-shredding](/how-it-works/crypto-shredding/)) |
+| `gesta_decisions` | aggregates | A decision's attempts at their primary: the plan, held, committed or aborted, and the outcomes still unacknowledged |
+| `gesta_intents` | aggregates | A participant's prepared part of an attempt, until its outcome arrives |
+| `gesta_grouped` | views | The group of each decision member a key holds ([Two-phase commit](/how-it-works/two-phase-commit/#groups)) |
 
 Backfill keeps its cursors, directory listings, runs and merge buffers in tables of its own
-(`crucible_routed`, `crucible_dir`, `crucible_run`, `crucible_merge` and others), described on
+(`gesta_routed`, `gesta_dir`, `gesta_run`, `gesta_merge` and others), described on
 [Backfill](/how-it-works/backfill/).
 
 An aggregate's `version` is its stream position. A view's or policy's `version` counts the events it
@@ -80,7 +80,7 @@ Segments and staged refolds are covered in [The archive and refolds](/how-it-wor
 
 ## The SQL connection seam
 
-`crucible-host` reaches storage only through the `SqlConn` trait: `query` and `exec` with `?N`
+`gesta-host` reaches storage only through the `SqlConn` trait: `query` and `exec` with `?N`
 placeholders, and `database_size`. Each call is one statement, because Durable Objects bind
 parameters only to the last statement of a batch.
 
@@ -95,7 +95,7 @@ do is the platform's job:
   figure; memory computes `(page_count - freelist_count) × page_size`.
 
 Durable Object SQLite hands numbers to JavaScript as doubles. The integer readers accept a double
-when it is integral and at most 2^53 − 1, and every integer crucible stores stays below that bound.
+when it is integral and at most 2^53 − 1, and every integer gesta stores stays below that bound.
 [Causal stamps](/how-it-works/causal-stamps/) are sized to fit it.
 
 ## Reads never create storage
@@ -105,7 +105,7 @@ answers its initial state at version 0, and no tables are created.
 
 ## Schema upgrades in place
 
-The table layout has a version, `SCHEMA_VERSION`, now 7. It is stored in `crucible_meta.schema`.
+The table layout has a version, `SCHEMA_VERSION`, now 7. It is stored in `gesta_meta.schema`.
 An object checks it before the first operation that touches its tables:
 
 - **Same version:** nothing to do.
@@ -118,7 +118,7 @@ An object checks it before the first operation that touches its tables:
 | Version | Added |
 |---|---|
 | 2 | the receipt's token |
-| 3 | causal stamps in `crucible_meta`, `crucible_events` and `crucible_receipts`; events stored before keep 0, which reads as their commit time |
+| 3 | causal stamps in `gesta_meta`, `gesta_events` and `gesta_receipts`; events stored before keep 0, which reads as their commit time |
 | 4 | catch-up cursors; the upgrade marks every route of the running build live |
 | 5 | outbox lanes; every row staged before is a delivery, in the lane to its target |
 | 6 | keys of sealed values; a saga's cleanup job is renamed `retire` |

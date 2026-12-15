@@ -56,7 +56,7 @@ GET /view/SkuSummary/sku-1?after=ct2.…
 
 The read answers 200 with `{version, state}` once the key has applied the command. The wait happens
 inside the view key's Durable Object, and every delivery the key applies wakes it, so nothing polls.
-If the key has not caught up within `CRUCIBLE_READ_WAIT_MS` (5,000 ms by default, at most 30,000),
+If the key has not caught up within `GESTA_READ_WAIT_MS` (5,000 ms by default, at most 30,000),
 the read answers 202 with the state so far. A malformed token is refused with 400. A read after an
 overflowed token (`token_overflowed` in its receipt) answers 202 at once.
 
@@ -64,7 +64,7 @@ A delivery that is dead-lettered never arrives, so a read waiting for it answers
 runs out.
 
 From Rust, `domain.view_after::<V>(key, &token)` returns the typed state, with `caught_up` false
-when the wait ran out. It is one of the [`DomainExt`](/api/crucible_host/trait.DomainExt.html)
+when the wait ran out. It is one of the [`DomainExt`](/api/gesta_host/trait.DomainExt.html)
 calls, which a Worker's `Client`, the in-memory platform and the HTTP client `Http` all offer.
 
 ## Wait for several commands
@@ -92,22 +92,22 @@ and no marks.
 A token lists at most 512 marks and 16 KiB encoded. A command whose events reach more view keys
 than fit gets a token holding its stamp alone, and its receipt says `"token_overflowed": true`. With
 UUID keys the length cap binds first, at about 115 view keys. That token still orders the next
-command through `crucible-after`. A read after it cannot confirm anything, so it answers 202 at once
+command through `gesta-after`. A read after it cannot confirm anything, so it answers 202 at once
 with the state so far. A merge with an overflowed token is overflowed too.
 
-A token a client sends over either cap was not issued by crucible, and is refused with 400.
+A token a client sends over either cap was not issued by gesta, and is refused with 400.
 :::
 
-## Order the next command: `crucible-after`
+## Order the next command: `gesta-after`
 
 A token also carries the command's causal stamp. Send it with the next command in the
-`crucible-after` header, and that command's events are stamped after the earlier receipt's, on any
+`gesta-after` header, and that command's events are stamped after the earlier receipt's, on any
 aggregate, whatever its clock says:
 
 ```http
 POST /cmd/Item/sku-2/Receive
 idempotency-key: receive-2
-crucible-after: ct2.…
+gesta-after: ct2.…
 content-type: application/json
 
 {"quantity": 1}

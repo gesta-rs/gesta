@@ -1,11 +1,11 @@
 ---
 title: The IaC engine
-description: How crucible-iac builds a dependency graph from references, plans with values it cannot know yet, and applies the plan with state written ahead of every provider call.
+description: How gesta-iac builds a dependency graph from references, plans with values it cannot know yet, and applies the plan with state written ahead of every provider call.
 sidebar:
   order: 9
 ---
 
-`crucible-iac` compares the resources a program declares with what the stage last deployed, plans
+`gesta-iac` compares the resources a program declares with what the stage last deployed, plans
 the difference, and applies it through providers. It writes each resource's state before every
 provider call, so a run interrupted at any point resumes where it stopped. How to write a stack is
 on [Stacks and resources](/infrastructure/stacks-and-resources/); this page is how the engine
@@ -18,7 +18,7 @@ A resource's props can use another resource's attribute: `handle.output("id")` m
 one-entry object:
 
 ```text
-{"$crucible:ref": {"fqn": "db", "path": ["id"]}}
+{"$gesta:ref": {"fqn": "db", "path": ["id"]}}
 ```
 
 Walking a resource's props for these objects yields its upstream resources: those edges are the
@@ -35,7 +35,7 @@ the cloud reports them and an ownership verdict:
 | owner | meaning |
 |---|---|
 | `Ours` | its markers name this stage and resource, or it was found by an id state recorded |
-| `Unmarked` | it carries no crucible markers |
+| `Unmarked` | it carries no gesta markers |
 | `Other` | its markers name someone else, such as `web/prod api` |
 
 The contract is that a read right after a deploy equals the attributes the deploy stored. `reconcile`
@@ -181,7 +181,7 @@ reference it. A protected row is refused, as in any plan.
 
 Opening a session locks the stage. A second run on the same stage fails with `Locked`, naming the
 holder: the process id and when it took the lock. The local store keeps rows as
-`.crucible/state/{stack}/{stage}/{fqn}.json`, written through a temporary file, synced and renamed,
+`.gesta/state/{stack}/{stage}/{fqn}.json`, written through a temporary file, synced and renamed,
 readable only by the owner. Its lock is a `.lock` file created exclusively.
 
 A run that dies cannot release its lock. `unlock` removes it; the next run then resumes from the

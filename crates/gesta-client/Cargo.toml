@@ -1,0 +1,20 @@
+[package]
+name = "gesta-client"
+description = "A native client for a model a Worker serves: the Domain calls and the admin routes over HTTP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Native only. HTTP runs on the caller's tokio runtime.
+[dependencies]
+gesta-core = { workspace = true }
+gesta-host = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }

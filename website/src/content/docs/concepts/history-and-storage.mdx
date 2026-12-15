@@ -6,12 +6,12 @@ sidebar:
 ---
 
 An aggregate keeps every event it ever committed, and a view key every event it applied. A Durable
-Object holds at most 10 GB, so crucible guards each object's storage, and moves old history to R2.
+Object holds at most 10 GB, so gesta guards each object's storage, and moves old history to R2.
 
 ## The storage budget
 
 Each object may store `storage_budget` bytes: 9,000,000,000 by default
-(`CRUCIBLE_STORAGE_BUDGET`). At or above it, the object refuses commands and deliveries until it
+(`GESTA_STORAGE_BUDGET`). At or above it, the object refuses commands and deliveries until it
 has room:
 
 ```rust snippet="website/snippets/tests/concepts.rs#storage-full"
@@ -38,7 +38,7 @@ The object refuses with 413, and writes nothing, a commit with:
 
 - a stored value (a state, an event or a reply, as JSON) over 4,000,000 bytes;
 - an outbox message (an event or command, with its envelope) over 7,000,000 bytes;
-- more than `CRUCIBLE_MAX_COMMIT_BYTES` (500,000,000) of new storage, measured inside the
+- more than `GESTA_MAX_COMMIT_BYTES` (500,000,000) of new storage, measured inside the
   transaction.
 
 A commit admitted below the budget can pass it by at most the commit cap. The defaults sum to
@@ -55,7 +55,7 @@ inbox. Policies keep no history.
 ```rust snippet="website/snippets/tests/concepts.rs#archive"
 ```
 
-An object keeps the newest `archive_keep` rows itself (1,000 by default, `CRUCIBLE_ARCHIVE_KEEP`).
+An object keeps the newest `archive_keep` rows itself (1,000 by default, `GESTA_ARCHIVE_KEEP`).
 Once it holds a whole segment more, it seals the oldest rows into a segment of `segment_rows` rows
 (10,000 by default) and at most `segment_bytes` (16,000,000). Above 70% of its storage budget, it
 archives at once, kept rows included. With the test's limits, 57 events leave five segments in R2,
@@ -75,7 +75,7 @@ holds, so it cannot be read for another.
 The archive is part of the history, not a backup. An object reads its segments back whenever it
 needs its whole history: for a [refold](/concepts/revisions-and-upcasters/), and for history reads.
 
-`Memory::events` in tests, and the admin route `GET /_crucible/events/{aggregate}/{id}?after=&limit=`
+`Memory::events` in tests, and the admin route `GET /_gesta/events/{aggregate}/{id}?after=&limit=`
 on a Worker, return an aggregate's history in order: archived segments first, then the rows the
 object kept. The route returns at most `limit` events a page (1,000 by default), after position
 `after`. Events come back as stored, at the revision that wrote them; a reader outside the domain

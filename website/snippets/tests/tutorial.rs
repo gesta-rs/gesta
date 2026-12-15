@@ -3,9 +3,9 @@
 //! upcaster. Every example runs, against the bank's real model where it can.
 
 use bank_domain::{Account, AccountEvent::*, Deposit, LEDGER, MIGRATIONS, model};
-use crucible_core::{Address, Model, StreamId};
-use crucible_host::HostError;
-use crucible_memory::{Limits, Story};
+use gesta_core::{Address, Model, StreamId};
+use gesta_host::HostError;
+use gesta_memory::{Limits, Story};
 use serde_json::json;
 
 #[test]
@@ -136,7 +136,7 @@ fn a_failing_upcaster_is_an_error_not_a_panic() {
 /// change have none; they were all in euros.
 mod revised {
     use bank_domain::{ARCHIVE, Balance, Rejection};
-    use crucible_core::{Command, DefinitionError, Event, Json, Model, aggregate};
+    use gesta_core::{Command, DefinitionError, Event, Json, Model, aggregate};
     use serde::{Deserialize, Serialize};
 
     pub struct Account;

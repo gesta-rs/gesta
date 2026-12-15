@@ -52,8 +52,8 @@ fine.
 
 The faults fail deliveries and lose acknowledgements, so the same statements are sent more than
 once. The table still adds every quantity once. The checkpoints live in a table named
-`crucible_projections`, in the projection's own database, beside `crucible_guard` and
-`crucible_skipped`, which the causal guards use.
+`gesta_projections`, in the projection's own database, beside `gesta_guard` and
+`gesta_skipped`, which the causal guards use.
 
 A statement that fails is retried with backoff, and dead-lettered after `max_attempts` (10 by
 default). The stream's later events wait behind it, to keep its order.
@@ -100,7 +100,7 @@ another.
 `then_rows` runs a query against it and asserts the rows, as JSON objects keyed by column. History
 recorded with `given` is projected too.
 
-In a Worker, query the database with `crucible_cloudflare::query`, passing the database from
+In a Worker, query the database with `gesta_cloudflare::query`, passing the database from
 `env.d1_of(WAREHOUSE)`.
 
 A projection registered after history exists is filled from that history by

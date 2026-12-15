@@ -1,4 +1,4 @@
-//! Moves end to end, through `crucible_client::Http`. Ignored by default; run as `bank.rs` says.
+//! Moves end to end, through `gesta_client::Http`. Ignored by default; run as `bank.rs` says.
 //!
 //! A move records on both accounts in one decision (`Move`), so an owner's balance
 //! (`OwnerBalance`), read while moves among their accounts run, always equals what they hold. A
@@ -14,8 +14,8 @@ use std::{
 use bank_domain::{
     Account, Deposit, Move, MoveMoney, Moved, Open, OwnerBalance, Pay, Rejection, WELCOME_BONUS,
 };
-use crucible_client::{DomainError, DomainExt, Http, Sent};
 use futures_util::future::{join, join_all};
+use gesta_client::{DomainError, DomainExt, Http, Sent};
 
 fn bank() -> Http {
     let base = std::env::var("BANK_URL").unwrap_or_else(|_| "http://127.0.0.1:8788".into());

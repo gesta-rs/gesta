@@ -16,7 +16,7 @@ between machines, keep it in the account's state Worker instead: see
 [Remote state](/infrastructure/remote-state/). Local state is:
 
 ```text
-.crucible/state/{stack}/{stage}/
+.gesta/state/{stack}/{stage}/
 ```
 
 Each resource is one JSON file, named after its id with `/` written as `.`. A stack with `photos`
@@ -83,7 +83,7 @@ old row or the new one, never a torn one. On Unix the files are readable only by
 the directories are `0700`.
 
 :::caution
-`.crucible/` belongs in `.gitignore`. State holds the ids of everything a stage owns, unless it is
+`.gesta/` belongs in `.gitignore`. State holds the ids of everything a stage owns, unless it is
 [sealed](/infrastructure/encrypted-state/).
 :::
 
@@ -128,7 +128,7 @@ exist, holding who took it. It is removed when the run ends.
 A second run on the same stage fails at once. For the bank's `dev` stage:
 
 ```text
-error: bank/dev is locked by process 4242 (since unix time 1797050000) (at .crucible/state/bank/dev/.lock); if that run is no longer running, unlock it
+error: bank/dev is locked by process 4242 (since unix time 1797050000) (at .gesta/state/bank/dev/.lock); if that run is no longer running, unlock it
 ```
 
 A run that was killed leaves its lock behind. Once you are sure no run is still going, remove it:

@@ -12,7 +12,7 @@ where they differ, this spec wins and PLAN.md is updated to match.
 | Who can forget | Clients (`Domain::forget`) and domain code: `Cx::forget_self` in `decide`, `Effects::forget` in a policy or saga. |
 | Where values are revealed | The Worker's `Client`, native clients through an admin route, and view reads (`?reveal=1`) behind an authorization hook the app supplies. Domain code never reveals. |
 | Root keys | Every wrapped data key names its root key's id, and older roots still unwrap. Rewrapping every key so an old root can be retired is deferred. |
-| Where sealing runs | In the aggregate object, at ingress, in `crucible-host`: one implementation for memory and Cloudflare. Nonces are random, from a platform entropy hook. |
+| Where sealing runs | In the aggregate object, at ingress, in `gesta-host`: one implementation for memory and Cloudflare. Nonces are random, from a platform entropy hook. |
 
 Rejected:
 - Sealing at the edge, in each client, as Alchemy does. The Durable Object would never see plaintext, but
@@ -33,7 +33,7 @@ Rejected:
 
 ### The type
 
-`Sealed<T>` lives in `crucible-core`. A client builds one of two kinds:
+`Sealed<T>` lives in `gesta-core`. A client builds one of two kinds:
 
 - `Sealed::to(subject, value)` seals under a named subject.
 - `Sealed::own(value)` seals under the aggregate the command reaches.
@@ -44,12 +44,12 @@ commands and replies.
 
 ### The wire form
 
-A sealed value is a reserved sentinel, like the IaC's `$crucible:ref`:
+A sealed value is a reserved sentinel, like the IaC's `$gesta:ref`:
 
 ```json
-{"$crucible:sealed": {"to": "s:owner-17", "plain": "Ada Lovelace"}}
-{"$crucible:sealed": {"to": "s:owner-17", "box": "v1.<nonce>.<ciphertext>"}}
-{"$crucible:sealed": {"to": "s:owner-17", "forgotten": true}}
+{"$gesta:sealed": {"to": "s:owner-17", "plain": "Ada Lovelace"}}
+{"$gesta:sealed": {"to": "s:owner-17", "box": "v1.<nonce>.<ciphertext>"}}
+{"$gesta:sealed": {"to": "s:owner-17", "forgotten": true}}
 ```
 
 - The `plain` form travels only from a client to the object, and is sealed at ingress.
@@ -60,7 +60,7 @@ A sealed value is a reserved sentinel, like the IaC's `$crucible:ref`:
 
 ### Subjects
 
-- A named subject is 1 to 128 bytes of `[A-Za-z0-9._:-]`, checked in `crucible-host`. `to` is `s:{subject}`.
+- A named subject is 1 to 128 bytes of `[A-Za-z0-9._:-]`, checked in `gesta-host`. `to` is `s:{subject}`.
 - An own subject is `o:{object}`, written only by ingress. A client that sends `o:` is refused.
 - A subject is an opaque id, never personal data: it is stored in plain text beside every box. The docs
   say so.
@@ -69,8 +69,8 @@ A sealed value is a reserved sentinel, like the IaC's `$crucible:ref`:
 
 ### Crypto
 
-- The box is XChaCha20-Poly1305 with a random 24-byte nonce, as `crucible-iac`'s `seal.rs` uses.
-- Its associated data is `crucible-sealed-v1\0{model}\0{to}`. A box opens only under its model and
+- The box is XChaCha20-Poly1305 with a random 24-byte nonce, as `gesta-iac`'s `seal.rs` uses.
+- Its associated data is `gesta-sealed-v1\0{model}\0{to}`. A box opens only under its model and
   subject; moved to another subject, it fails as tampered.
 - Each data key is 32 random bytes. HMAC-SHA-256 with distinct labels derives two subkeys from it: one
   that seals, one that keys fingerprints.
@@ -80,7 +80,7 @@ A sealed value is a reserved sentinel, like the IaC's `$crucible:ref`:
 
 ### Where they live
 
-Schema v6 adds `crucible_keys(subject TEXT PRIMARY KEY, root TEXT, wrapped TEXT, forgotten_at INTEGER)`.
+Schema v6 adds `gesta_keys(subject TEXT PRIMARY KEY, root TEXT, wrapped TEXT, forgotten_at INTEGER)`.
 Objects at v5 upgrade in place on first touch.
 
 - **Own subject**: one row in the aggregate's own SQLite, created inside the commit that first seals under
@@ -97,12 +97,12 @@ A tombstone is permanent: the row keeps `subject` and `forgotten_at`, and nothin
 ### Root keys
 
 - The model declares `.vault(Vault::root(VAULT_ROOT).older([VAULT_ROOT_1]))`. Each name is a
-  `Binding<StoreSecret>`, read through `crucible_cloudflare::secret`, so a Worker secret or a Secrets
+  `Binding<StoreSecret>`, read through `gesta_cloudflare::secret`, so a Worker secret or a Secrets
   Store secret both work.
 - A root key is 32 bytes, base64url in the secret. Its id is the first 8 bytes of
-  SHA-256(`crucible-root-id\0` ‖ root), in hex.
+  SHA-256(`gesta-root-id\0` ‖ root), in hex.
 - A data key is wrapped by the active root, with XChaCha20-Poly1305 and associated data
-  `crucible-key-v1\0{model}\0{to}\0{root id}`. Its row records the root's id.
+  `gesta-key-v1\0{model}\0{to}\0{root id}`. Its row records the root's id.
 - Unwrapping uses the root its row names: the active root or an older one. A row naming a root the
   Worker does not have fails with `UnknownRoot(id)`.
 - The Worker loads each root once per isolate, before its first transaction. Secrets Store reads are
@@ -110,20 +110,20 @@ A tombstone is permanent: the row keeps `subject` and `forgotten_at`, and nothin
 
 ### Randomness
 
-- `crucible-host` gains a platform hook, `Entropy::fill(&mut [u8])`, used for data keys and nonces only.
-- Cloudflare: `crypto.getRandomValues`, confined to `crucible-cloudflare`.
+- `gesta-host` gains a platform hook, `Entropy::fill(&mut [u8])`, used for data keys and nonces only.
+- Cloudflare: `crypto.getRandomValues`, confined to `gesta-cloudflare`.
 - Memory: a seeded generator, so stories and the explorer replay exactly.
-- `crucible-core` stays deterministic.
+- `gesta-core` stays deterministic.
 
 ### The cache
 
-Unwrapped named-subject keys are cached per isolate for sealing only, for `CRUCIBLE_KEY_CACHE_MS`
+Unwrapped named-subject keys are cached per isolate for sealing only, for `GESTA_KEY_CACHE_MS`
 (`Limits::key_cache`, default 60 s), at most 1,000 entries. Reveals never use the cache. Own-subject keys
 are read in the transaction, uncached.
 
 ## Part 3: ingress
 
-Ingress applies to commands, to `record` imports and to stories' `given`. It runs in `crucible-host`.
+Ingress applies to commands, to `record` imports and to stories' `given`. It runs in `gesta-host`.
 
 ### Before the transaction
 
@@ -152,7 +152,7 @@ Ingress applies to commands, to `record` imports and to stories' `given`. It run
 
 Every value the commit stores or sends is checked for a `plain` sentinel: events, state, reply, outbox
 bodies, inbox, parked, merge and held rows, and refold staging. A cheap substring test for
-`$crucible:sealed` gates a walk. Finding one fails the commit with `HostError::Unsealed` → 500, and nothing
+`$gesta:sealed` gates a walk. Finding one fails the commit with `HostError::Unsealed` → 500, and nothing
 is written. This catches domain code that builds `Sealed::to(..)` itself: only commands carry plaintext.
 
 ### Where plaintext exists
@@ -164,8 +164,8 @@ Only in the ingress walker and in reveals. Decoding comes after sealing, so serd
 
 ### Three ways in
 
-- **`Domain::forget(subject)`** on `Memory`, the Worker's `Client` and `crucible-client`'s `Http` (through
-  `POST /_crucible/forget`, behind the admin routes). It calls the key object's `forget`. Named subjects only.
+- **`Domain::forget(subject)`** on `Memory`, the Worker's `Client` and `gesta-client`'s `Http` (through
+  `POST /_gesta/forget`, behind the admin routes). It calls the key object's `forget`. Named subjects only.
 - **`Effects::forget(subject)`** in a policy or saga. A `Message::Forget` goes through the outbox to lane
   `key:{subject}` and is delivered to the key object: at least once, retried, dead-lettered like any
   delivery. `forget` is idempotent, so a redelivery changes nothing.
@@ -202,11 +202,11 @@ pub enum Revealed<T> { Value(T), Forgotten }
 pub enum RevealError { Tampered, UnknownRoot(String), Unavailable(String) }
 ```
 
-- Implemented by `Memory`, the Worker's `Client` and `crucible-client`'s `Http` (through
-  `POST /_crucible/reveal`, behind the admin routes). `reveal` asks each distinct subject once.
+- Implemented by `Memory`, the Worker's `Client` and `gesta-client`'s `Http` (through
+  `POST /_gesta/reveal`, behind the admin routes). `reveal` asks each distinct subject once.
 - A reveal always asks the key's holder: the key object's `peek` for `s:`, the aggregate's `key` route for
   `o:`. It never uses the cache, so a forget takes effect at once.
-- `Absent` (a box whose key was never created) cannot occur for a box crucible sealed; it is reported as
+- `Absent` (a box whose key was never created) cannot occur for a box gesta sealed; it is reported as
   `Tampered`.
 - A box that fails under the right key, or names another subject, is `Tampered`.
 
@@ -248,8 +248,8 @@ Known limits, documented:
 - `DomainWorker` refuses a plan that changes the root's value (its `sha256` in state) unless the old value
   is bound as an older root. Changing the root alone would make every sealed value unreadable.
 - `dev` takes each root from the secret sources. Without one, it generates a root into
-  `.crucible/dev/{stage}/vault-root` (0600) once and reuses it, so local data survives restarts.
-- `Config`: `CRUCIBLE_KEY_CACHE_MS`. `Limits`: `key_cache`, `max_subjects`.
+  `.gesta/dev/{stage}/vault-root` (0600) once and reuses it, so local data survives restarts.
+- `Config`: `GESTA_KEY_CACHE_MS`. `Limits`: `key_cache`, `max_subjects`.
 
 ## Stories and the memory host
 
@@ -284,7 +284,7 @@ Known limits, documented:
 | `HostError::Unsealed` | 500 |
 | `?reveal=1` denied by the hook / without a hook | 403 / 400 |
 | a view value that fails to reveal | 502 |
-| `POST /_crucible/reveal`, `POST /_crucible/forget` | admin routes, as the others |
+| `POST /_gesta/reveal`, `POST /_gesta/forget` | admin routes, as the others |
 
 ## Verification
 
@@ -344,7 +344,7 @@ The free plan's 100,000 Durable Object rows a day apply: the run is sized to fit
 - Updated: commands (sealed fields), views and projections (boxes, no routing on sealed values), clients
   (`reveal`, `forget`), consistency and receipts (keyed fingerprints), limits (`max_subjects`, subject
   length), status codes (410, 400s, 403, 502), the HTTP reference (two admin routes, `?reveal=1`), the
-  configuration reference (`CRUCIBLE_KEY_CACHE_MS`), the DomainWorker page (vault bindings, the refused
+  configuration reference (`GESTA_KEY_CACHE_MS`), the DomainWorker page (vault bindings, the refused
   root change), the tutorial (a sealed holder), AGENTS.md (terms: sealed value, subject, data key, root
   key, tombstone, reveal).
 

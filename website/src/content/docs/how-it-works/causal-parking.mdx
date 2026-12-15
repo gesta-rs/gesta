@@ -38,7 +38,7 @@ Parking does not cover:
 
 A mark names a cause: `target` must have applied `source` through `seq` first. `target` is a view
 key, `view:{Name}/{key}`, or a projection, `projection:{Name}`. A mark also carries `hlc`, the
-stamp of the event it names. See [`Mark`](/api/crucible_core/struct.Mark.html).
+stamp of the event it names. See [`Mark`](/api/gesta_core/struct.Mark.html).
 
 ### Made at commit
 
@@ -92,7 +92,7 @@ batch for `Credited` waits until the database has applied `Debited`.
 A view key checks each delivery's marks against its checkpoints, one per source:
 
 - **Every cause applied.** The key applies the event.
-- **A cause not applied yet.** The key parks the event in `crucible_parked`, and answers
+- **A cause not applied yet.** The key parks the event in `gesta_parked`, and answers
   `Parked`. The delivery has succeeded, so the source's lane moves on.
 - **An earlier event of the same source parked.** The key parks this one behind it, so each source
   is still applied in order.
@@ -109,7 +109,7 @@ oldest stamp first, until none is. One transaction releases at most 200 (`merge_
 A [decision](/concepts/decisions/)'s events that reach one ordered key form a **group**, named by
 the decision's attempt. Each delivery of a member carries the key's group beside its marks
 ([Two-phase commit](/how-it-works/two-phase-commit/#groups)). The key parks every member, keeping
-its group in `crucible_grouped`, until every member has arrived and every member's causes are
+its group in `gesta_grouped`, until every member has arrived and every member's causes are
 applied. The member that completes the group releases them all in one transaction, in
 `(stamp, stream, seq)` order.
 
@@ -125,17 +125,17 @@ the projection starts with two guards per mark, run before its fence:
 
 ```sql
 -- The cause was dead-lettered: fail for good.
-INSERT INTO crucible_guard (waiting, dead) SELECT 0, NULL
-WHERE EXISTS (SELECT 1 FROM crucible_skipped WHERE projection = ?1 AND stream = ?2 AND seq = ?3)
+INSERT INTO gesta_guard (waiting, dead) SELECT 0, NULL
+WHERE EXISTS (SELECT 1 FROM gesta_skipped WHERE projection = ?1 AND stream = ?2 AND seq = ?3)
 
 -- The cause is not applied yet: wait.
-INSERT INTO crucible_guard (waiting, dead) SELECT NULL, 0
-WHERE COALESCE((SELECT seq FROM crucible_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3
+INSERT INTO gesta_guard (waiting, dead) SELECT NULL, 0
+WHERE COALESCE((SELECT seq FROM gesta_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3
 ```
 
 A guard that inserts a row puts NULL in a `NOT NULL` column, so the batch fails and rolls back. The
-drain tells the two apart by the error: `NOT NULL constraint failed: crucible_guard.waiting` or
-`crucible_guard.dead`.
+drain tells the two apart by the error: `NOT NULL constraint failed: gesta_guard.waiting` or
+`gesta_guard.dead`.
 
 - **Waiting.** The item is retried after 1 s without counting an attempt. The lane waits behind
   it, so the source's later items for that database wait too.
@@ -148,11 +148,11 @@ outbox row holding an event for a view key, or a projection's statements, is dea
 source puts `Skipped` in its place in the lane. `Skipped` names the source, the `seq` and the
 error, and it is delivered in order, as the event would have been.
 
-At a view key, `Skipped` records the cause in `crucible_skipped`. The key then dead-letters every
+At a view key, `Skipped` records the cause in `gesta_skipped`. The key then dead-letters every
 parked event whose marks name that cause. Each event it dead-letters is recorded as skipped too, so
 what waits on it is dead-lettered in turn. The key repeats this until a pass finds nothing more.
 
-At a projection, `Skipped` records the cause in the database's own `crucible_skipped` table. The
+At a projection, `Skipped` records the cause in the database's own `gesta_skipped` table. The
 waiting item's dead guard then fails it for good, and its source dead-letters it, and sends a
 `Skipped` for it in turn.
 
@@ -183,17 +183,17 @@ passes them on, but a client cannot make a database wait.
 A command may carry at most 512 marks. One with more is refused with `TooManyMarks` (400), before
 anything is written.
 
-A client passes marks with a consistency token. Over HTTP, the `crucible-after` header carries the
+A client passes marks with a consistency token. Over HTTP, the `gesta-after` header carries the
 token. From Rust, `domain.send::<A, C>(id, &command, command_id).after(&token).await` does the same.
 Each of the token's marks becomes a cause, carrying the token's stamp
 ([Consistency tokens](/how-it-works/consistency-tokens/#a-command-sent-after-a-token)).
 
 ## How it is tested
 
-The parking suite in `crates/crucible-memory/tests/parking.rs` runs chains through a policy, through
+The parking suite in `crates/gesta-memory/tests/parking.rs` runs chains through a policy, through
 a saga, into a projection, and racing a backfill merge, under every schedule the
 [explorer](/guides/exploring-schedules/) reaches within its bounds. The groups suite,
-`crates/crucible-memory/tests/groups.rs`, also reads every key after every step and checks that none
+`crates/gesta-memory/tests/groups.rs`, also reads every key after every step and checks that none
 shows part of a decision. A happens-before oracle,
 recorded from the transactions themselves, checks that no target applies an effect before its
 cause.

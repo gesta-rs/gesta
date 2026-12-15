@@ -6,7 +6,7 @@ sidebar:
 ---
 
 A [story](/guides/testing-with-stories/) checks one schedule: the order `settle` happens to deliver
-in. Bugs that depend on order live in the others. The explorer, `crucible_memory::Explorer`, runs a
+in. Bugs that depend on order live in the others. The explorer, `gesta_memory::Explorer`, runs a
 scenario under every schedule within bounds, with failed deliveries, lost acknowledgements and
 crashes, and checks each outcome.
 
@@ -119,7 +119,7 @@ call a background step, so a second decision sent next races the first's prepare
 
 `invariant` reads the owner's balance after every step of every schedule, so a read that showed a
 move half done fails the search with its trace. The searches in
-`crates/crucible-memory/tests/decisions.rs` add a crash, and check after every step that each intent
+`crates/gesta-memory/tests/decisions.rs` add a crash, and check after every step that each intent
 names an attempt that is held or whose outcome is on its way.
 
 ## Keep each schedule small
@@ -146,5 +146,5 @@ before it is reported.
 `world.rollout(model)` starts moving objects to another build, and each object's move is a step of
 its own, so old and new builds run side by side. `world.rolled_out()` waits for the last object.
 `world.backfill(target)` starts a [backfill](/concepts/backfill/) run. The runtime's own suites in
-`crates/crucible-memory/tests/` (`explore.rs`, `backfill.rs`, `merge.rs`) explore archiving, refolds
+`crates/gesta-memory/tests/` (`explore.rs`, `backfill.rs`, `merge.rs`) explore archiving, refolds
 under racing commands, rollouts and rollbacks, and backfill runs this way.

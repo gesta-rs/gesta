@@ -21,7 +21,7 @@ stamp = ms << 10 | counter
 The counter allows 1,024 stamps per millisecond. When an object needs more, the counter carries into
 the millisecond part, and the stamp runs slightly ahead of the wall clock.
 
-Hybrid logical clocks usually take 16 bits for the counter. Crucible takes 10 because Durable Object
+Hybrid logical clocks usually take 16 bits for the counter. Gesta takes 10 because Durable Object
 SQLite hands integers to JavaScript as doubles, which are exact only below 2^53. With 10 bits, stamps
 stay below 2^53 until the year 2248; with 16, they would have passed it in 1974.
 
@@ -30,7 +30,7 @@ stay below 2^53 until the year 2248; with 16, they would have passed it in 1974.
 ```rust snippet="website/snippets/tests/how_it_works.rs#hlc-next"
 ```
 
-Each object keeps its clock in `crucible_meta.hlc`: the largest stamp it has committed or applied. A
+Each object keeps its clock in `gesta_meta.hlc`: the largest stamp it has committed or applied. A
 commit takes its first stamp from `hlc::next(now, own, incoming)`:
 
 - `now`: the object's wall clock;
@@ -54,7 +54,7 @@ A stamp moves with everything that crosses between objects:
 - **Receipts and tokens.** A receipt carries the aggregate's clock after the commit, and so does
   its consistency token.
 - **Clients.** A client passes a token back to have its next command stamped after it: with the
-  router's `crucible-after: TOKEN` header, with `.after(&token)` on a `DomainExt::send`, or by
+  router's `gesta-after: TOKEN` header, with `.after(&token)` on a `DomainExt::send`, or by
   setting `SendMeta::hlc`. A malformed token is refused with 400.
 - **Marks.** Every [mark](/how-it-works/causal-parking/#marks) carries the stamp of the event it
   names, and a token's marks carry the token's stamp when a command is sent after it. When a
@@ -78,7 +78,7 @@ forward, and with it every stamp that object and its effects make from then on.
 So a command whose stamp is more than `max_drift` (60 s) ahead of the object's wall clock is refused
 with `ClockDrift` (400), before anything is written. The limit is not configurable. Stamps that
 arrive from other objects, in deliveries and policy commands, are not checked: they were made by
-crucible.
+gesta.
 
 ## What stamps promise
 

@@ -10,16 +10,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use crucible_core::Migration;
-use crucible_core::bindings::{Binding, D1, Queue as QueueOf, R2};
-use crucible_iac::seal::{Key, StateKey};
-use crucible_iac::secrets::{Command, DotEnv, SecretSource};
-use crucible_iac::{
+use gesta_core::Migration;
+use gesta_core::bindings::{Binding, D1, Queue as QueueOf, R2};
+use gesta_iac::seal::{Key, StateKey};
+use gesta_iac::secrets::{Command, DotEnv, SecretSource};
+use gesta_iac::{
     Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Observed,
     Owner, Prior, Provider, ProviderError, Providers, Removal, Resource, ResourceState, Secret,
     Stack, StageId, StateStore, Status, StoreError,
 };
-use crucible_iac_cloudflare::{
+use gesta_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
     write_dev,
 };
@@ -71,7 +71,7 @@ mod binary {
     // ANCHOR: main
     #[tokio::main(flavor = "current_thread")]
     async fn main() -> ExitCode {
-        crucible_iac_cloudflare::run("shop", shop).await
+        gesta_iac_cloudflare::run("shop", shop).await
     }
     // ANCHOR_END: main
 
@@ -87,7 +87,7 @@ mod binary_with_secrets {
     // ANCHOR: runner
     #[tokio::main(flavor = "current_thread")]
     async fn main() -> ExitCode {
-        crucible_iac_cloudflare::Runner::new("shop").secrets(sources).run(shop).await
+        gesta_iac_cloudflare::Runner::new("shop").secrets(sources).run(shop).await
     }
     // ANCHOR_END: runner
 
@@ -99,12 +99,12 @@ mod binary_with_secrets {
 
 mod binary_with_remote_state {
     use super::*;
-    use crucible_iac::StoreChoice;
+    use gesta_iac::StoreChoice;
 
     // ANCHOR: remote-runner
     #[tokio::main(flavor = "current_thread")]
     async fn main() -> ExitCode {
-        crucible_iac_cloudflare::Runner::new("shop")
+        gesta_iac_cloudflare::Runner::new("shop")
             .secrets(sources)
             .state(StoreChoice::Cloudflare(None))
             .run(shop)
@@ -152,7 +152,7 @@ fn a_program_declares_resources_and_the_references_between_them() {
     assert_eq!(
         api.props["bindings"][1],
         json!({ "type": "d1", "name": "DB",
-                "database_id": { "$crucible:ref": { "fqn": "orders", "path": ["id"] } } })
+                "database_id": { "$gesta:ref": { "fqn": "orders", "path": ["id"] } } })
     );
 }
 
@@ -792,7 +792,7 @@ impl TempDir {
     fn new(name: &str) -> Self {
         let nanos =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("crucible-docs-{name}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("gesta-docs-{name}-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -808,7 +808,7 @@ impl Drop for TempDir {
 async fn state_is_one_file_per_resource() {
     let dir = TempDir::new("state");
     let world = World::default();
-    let store = LocalFileStore::new(dir.0.join(".crucible/state"));
+    let store = LocalFileStore::new(dir.0.join(".gesta/state"));
     let nested = |stack: &mut Stack| {
         let photos = stack.add("photos", Bucket::new("eu"));
         stack.add("web/site", Site { bucket: photos.output("id"), title: "Shop".into() });
@@ -816,7 +816,7 @@ async fn state_is_one_file_per_resource() {
     let (code, out) = world.cli_on(&store, &nested, "deploy --yes").await;
     assert_eq!(code, 0, "{out}");
 
-    let stage_dir = dir.0.join(".crucible/state/shop/dev");
+    let stage_dir = dir.0.join(".gesta/state/shop/dev");
     let mut files: Vec<String> = std::fs::read_dir(&stage_dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -945,7 +945,7 @@ async fn an_interrupted_deploy_resumes_without_duplicating() {
 async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
     let dir = TempDir::new("lock");
     let world = World::default();
-    let store = LocalFileStore::new(dir.0.join(".crucible/state"));
+    let store = LocalFileStore::new(dir.0.join(".gesta/state"));
     // A run that died holding the lock.
     std::mem::forget(world.engine_on(&store).open(&dev()).block_on().unwrap());
 
@@ -954,7 +954,7 @@ async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
     assert!(out.starts_with("error: shop/dev is locked by process "), "{out}");
     assert!(
         out.ends_with(
-            "/.crucible/state/shop/dev/.lock); if that run is no longer running, unlock it\n"
+            "/.gesta/state/shop/dev/.lock); if that run is no longer running, unlock it\n"
         ),
         "{out}"
     );
@@ -993,7 +993,7 @@ fn sources(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
 // ANCHOR: infisical
 fn from_infisical(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
     let environment = if stage.stage() == "prod" { "prod" } else { "dev" };
-    vec![crucible_infisical::Infisical::new("shop", environment).path("/workers").into()]
+    vec![gesta_infisical::Infisical::new("shop", environment).path("/workers").into()]
 }
 // ANCHOR_END: infisical
 
@@ -1015,7 +1015,7 @@ fn sources_are_built_per_stage() {
 // ---- sealed state --------------------------------------------------------------------------
 
 /// An engine whose stages are sealed with `key`, as a library uses one without the command line.
-fn sealed_engine(key: &str) -> Result<Engine<MemoryStore>, crucible_iac::seal::SealError> {
+fn sealed_engine(key: &str) -> Result<Engine<MemoryStore>, gesta_iac::seal::SealError> {
     // ANCHOR: state-key
     let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()))
         .with_state_key(StateKey::new(Key::parse(key)?));
@@ -1028,7 +1028,7 @@ fn an_engine_with_a_state_key_seals_what_it_writes() {
     let key = Key::generate().unwrap().encode();
     let engine = sealed_engine(&key).unwrap();
     let session = engine.open(&dev()).block_on().unwrap();
-    assert_eq!(session.sealing(), crucible_iac::Sealing::SealedNow);
+    assert_eq!(session.sealing(), gesta_iac::Sealing::SealedNow);
     drop(session);
     assert!(engine.store().keyring(&dev()).block_on().unwrap().is_some());
     // Another key opens nothing.
@@ -1054,7 +1054,7 @@ fn with_api_key(stack: &mut Stack) {
 
 #[tokio::test]
 async fn a_secret_comes_from_the_first_source_that_holds_it() {
-    let dir = std::env::temp_dir().join(format!("crucible-docs-secrets-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("gesta-docs-secrets-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join(".env");
     std::fs::write(&file, "API_KEY=from-the-file-0123456789\n").unwrap();
@@ -1091,7 +1091,7 @@ fn with_generated_key(stack: &mut Stack) {
 async fn a_generated_secret_is_planned_without_its_value_and_needs_sealed_state() {
     async fn plan(engine: &Engine<MemoryStore>, key: Option<String>) -> (u8, String) {
         let cli = Cli::new("shop", engine, &with_generated_key);
-        let env = move |name: &str| key.clone().filter(|_| name == "CRUCIBLE_STATE_KEY");
+        let env = move |name: &str| key.clone().filter(|_| name == "GESTA_STATE_KEY");
         let mut out = Vec::new();
         let args = ["plan", "--stage", "dev"].map(str::to_owned);
         let code = cli.run(&args, env, &mut std::io::empty(), &mut out).await;
@@ -1101,10 +1101,7 @@ async fn a_generated_secret_is_planned_without_its_value_and_needs_sealed_state(
     let sealed = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
     let (code, out) = plan(&sealed, Some(Key::generate().unwrap().encode())).await;
     assert_eq!(code, 0, "{out}");
-    assert!(
-        out.contains("+ create                     api-key  Crucible.GeneratedSecret"),
-        "{out}"
-    );
+    assert!(out.contains("+ create                     api-key  Gesta.GeneratedSecret"), "{out}");
     assert!(out.contains("+ create                     api      Cloudflare.WorkerScript"), "{out}");
 
     let plain = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
@@ -1289,13 +1286,13 @@ fn secrets_with_a_value_go_to_dev_vars() {
 fn dev_renders_the_stack_as_wrangler_config() {
     let mut stack = Stack::for_dev(dev());
     shop(&mut stack);
-    let dir = std::path::Path::new("/work/shop/.crucible/dev/dev");
+    let dir = std::path::Path::new("/work/shop/.gesta/dev/dev");
     let rendered = render_dev(&stack, None, dir).unwrap();
     assert_eq!(
         rendered.config,
         json!({
             "name": "shop-dev-api",
-            "main": "/work/shop/.crucible/dev/dev/worker/index.js",
+            "main": "/work/shop/.gesta/dev/dev/worker/index.js",
             "compatibility_date": "2026-11-01",
             "durable_objects": { "bindings": [{ "name": "CARTS", "class_name": "Carts" }] },
             "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Carts"] }],
@@ -1303,7 +1300,7 @@ fn dev_renders_the_stack_as_wrangler_config() {
                 "binding": "DB",
                 "database_name": "shop-dev-orders",
                 "database_id": "shop-dev-orders",
-                "migrations_dir": "/work/shop/.crucible/dev/dev/migrations/orders",
+                "migrations_dir": "/work/shop/.gesta/dev/dev/migrations/orders",
             }],
             "queues": {
                 "producers": [{ "binding": "EMAILS", "queue": "shop-dev-emails" }],
@@ -1318,9 +1315,9 @@ fn dev_renders_the_stack_as_wrangler_config() {
 }
 
 #[test]
-fn dev_writes_its_files_under_crucible_dev() {
+fn dev_writes_its_files_under_gesta_dev() {
     let root = TempDir::new("dev");
-    let dir = root.0.join(".crucible/dev/dev");
+    let dir = root.0.join(".gesta/dev/dev");
     let mut stack = Stack::for_dev(dev());
     shop(&mut stack);
     let rendered = render_dev(&stack, None, &dir).unwrap();
@@ -1342,7 +1339,7 @@ fn dev_writes_its_files_under_crucible_dev() {
     assert_eq!(files, ["migrations/orders/0001_orders.sql", "worker/index.js", "wrangler.jsonc"]);
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.starts_with(
-        "// Generated by crucible from stack shop, stage dev. Changes are overwritten.\n{"
+        "// Generated by gesta from stack shop, stage dev. Changes are overwritten.\n{"
     ));
 
     // A secret with a value goes to `.dev.vars`, readable only by its owner.
@@ -1378,7 +1375,7 @@ impl Cloud {
 async fn drift_finds_what_changed_and_a_refreshed_deploy_repairs_it() {
     let world = World::default();
     world.cli(&v1, "deploy --yes").await;
-    // Outside crucible, someone renames the site and deletes the logs bucket.
+    // Outside gesta, someone renames the site and deletes the logs bucket.
     let site = world.cloud.named("site", "site").unwrap();
     world.cloud.things.borrow_mut().get_mut(&site).unwrap().setting = "Old shop".into();
     let logs = world.cloud.named("bucket", "logs").unwrap();
@@ -1432,7 +1429,7 @@ fn archive(stack: &mut Stack) {
 #[tokio::test]
 async fn a_resource_under_a_fixed_name_is_taken_over_only_with_adopt() {
     let world = World::default();
-    // A bucket made outside crucible, under the name the program declares.
+    // A bucket made outside gesta, under the name the program declares.
     world.cloud.things.borrow_mut().insert(
         "b-outside".into(),
         Thing { kind: "bucket", name: "shop-archive".into(), bucket: None, setting: "eu".into() },
@@ -1442,7 +1439,7 @@ async fn a_resource_under_a_fixed_name_is_taken_over_only_with_adopt() {
     assert_eq!(
         out,
         "error: the stack is invalid:\n  - \"archive\": a Example.Bucket already exists under its \
-         name and is not this stage's: it has no crucible markers; deploy with --adopt to take it \
+         name and is not this stage's: it has no gesta markers; deploy with --adopt to take it \
          over\n"
     );
     let (code, out) = world.cli(&archive, "deploy --adopt --yes").await;
@@ -1451,7 +1448,7 @@ async fn a_resource_under_a_fixed_name_is_taken_over_only_with_adopt() {
         out,
         "\
 Plan for shop/dev:
-  ~ adopt                      archive  Example.Bucket  (--adopt: it has no crucible markers)
+  ~ adopt                      archive  Example.Bucket  (--adopt: it has no gesta markers)
 0 to create, 0 to update, 0 to replace, 0 to delete, 1 to adopt, 0 unchanged.
   ~ adopt                      archive  done
 1 done, 0 failed, 0 blocked, 0 deferred.

@@ -1,11 +1,11 @@
 ---
 title: Configuration
-description: The Worker vars that tune crucible's runtime, and their defaults.
+description: The Worker vars that tune gesta's runtime, and their defaults.
 sidebar:
   order: 1
 ---
 
-Crucible's runtime reads its settings from the Worker's vars. Every var is optional: one that is
+Gesta's runtime reads its settings from the Worker's vars. Every var is optional: one that is
 missing, or does not parse, takes its default.
 
 A stack sets them on the Worker with `.var(name, value)`. The bank retries faster under `dev`, so its
@@ -19,42 +19,42 @@ through [`dev`](/reference/cli/)).
 
 ## Vars
 
-This table is generated from the docs of `crucible_cloudflare::Config`.
+This table is generated from the docs of `gesta_cloudflare::Config`.
 
 {/* generated:begin configuration */}
 
 | var | default | what it sets |
 |---|---|---|
-| `CRUCIBLE_CALL_TIMEOUT_MS` | 10000 | per call to an object (front → object, object → object) |
-| `CRUCIBLE_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
-| `CRUCIBLE_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |
-| `CRUCIBLE_BASE_BACKOFF_MS` / `CRUCIBLE_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
-| `CRUCIBLE_LANES` / `CRUCIBLE_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
-| `CRUCIBLE_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
-| `CRUCIBLE_STORAGE_BUDGET` | 9000000000 | bytes an object may store; at the budget it refuses commands and deliveries with 507 (retried later without counting attempts) until archiving makes room |
-| `CRUCIBLE_MAX_COMMIT_BYTES` | 500000000 | most storage one commit may add (its events, receipt and outbox messages, with their indexes); a larger one is refused with 413. With the budget, it must stay under the platform's 10 GB |
-| `CRUCIBLE_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
-| `CRUCIBLE_SEGMENT_ROWS` / `CRUCIBLE_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
-| `CRUCIBLE_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
-| `CRUCIBLE_DISCOVER_ROWS` | 1000 | history rows one backfill discovery step routes; discovery also pauses while a view key or projection it fills has this many messages pending |
-| `CRUCIBLE_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
-| `CRUCIBLE_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
-| `CRUCIBLE_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
-| `CRUCIBLE_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
-| `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
-| `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
-| `CRUCIBLE_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
+| `GESTA_CALL_TIMEOUT_MS` | 10000 | per call to an object (front → object, object → object) |
+| `GESTA_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
+| `GESTA_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |
+| `GESTA_BASE_BACKOFF_MS` / `GESTA_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
+| `GESTA_LANES` / `GESTA_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
+| `GESTA_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
+| `GESTA_STORAGE_BUDGET` | 9000000000 | bytes an object may store; at the budget it refuses commands and deliveries with 507 (retried later without counting attempts) until archiving makes room |
+| `GESTA_MAX_COMMIT_BYTES` | 500000000 | most storage one commit may add (its events, receipt and outbox messages, with their indexes); a larger one is refused with 413. With the budget, it must stay under the platform's 10 GB |
+| `GESTA_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
+| `GESTA_SEGMENT_ROWS` / `GESTA_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
+| `GESTA_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
+| `GESTA_DISCOVER_ROWS` | 1000 | history rows one backfill discovery step routes; discovery also pauses while a view key or projection it fills has this many messages pending |
+| `GESTA_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
+| `GESTA_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
+| `GESTA_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
+| `GESTA_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
+| `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
+| `GESTA_FAULT_DELIVER` / `GESTA_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
+| `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
 
 {/* generated:end configuration */}
 
 ## How they fit together
 
-- **Storage.** The soft mark is 70% of `CRUCIBLE_STORAGE_BUDGET`. Above it, an object archives at
-  once, including the rows `CRUCIBLE_ARCHIVE_KEEP` would otherwise keep. A commit admitted below the
-  budget can cross it by at most `CRUCIBLE_MAX_COMMIT_BYTES`, so keep the two together under the
+- **Storage.** The soft mark is 70% of `GESTA_STORAGE_BUDGET`. Above it, an object archives at
+  once, including the rows `GESTA_ARCHIVE_KEEP` would otherwise keep. A commit admitted below the
+  budget can cross it by at most `GESTA_MAX_COMMIT_BYTES`, so keep the two together under the
   platform's 10 GB per object. See [History, storage and the archive](/concepts/history-and-storage/).
-- **Receipts.** `CRUCIBLE_RECEIPT_RETENTION_MS` never drops below the outbox's retry window plus an
+- **Receipts.** `GESTA_RECEIPT_RETENTION_MS` never drops below the outbox's retry window plus an
   hour, so a command its sender is still retrying always finds its receipt.
-- **Reads.** `CRUCIBLE_READ_WAIT_MS` is capped at 30 seconds, whatever it is set to.
-- **Faults.** `CRUCIBLE_FAULT_DELIVER` and `CRUCIBLE_FAULT_ACK` exist for [chaos runs](/guides/chaos-runs/).
+- **Reads.** `GESTA_READ_WAIT_MS` is capped at 30 seconds, whatever it is set to.
+- **Faults.** `GESTA_FAULT_DELIVER` and `GESTA_FAULT_ACK` exist for [chaos runs](/guides/chaos-runs/).
   Leave them at 0 anywhere else.

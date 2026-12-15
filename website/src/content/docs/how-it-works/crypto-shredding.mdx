@@ -12,10 +12,10 @@ be opened.
 
 ## The path of a command
 
-Sealing happens in the aggregate's object, in `crucible-host`, so memory and Cloudflare run the same
+Sealing happens in the aggregate's object, in `gesta-host`, so memory and Cloudflare run the same
 code. A command goes through these steps:
 
-1. **Plan, before the transaction.** The object walks the command's JSON for `$crucible:sealed`
+1. **Plan, before the transaction.** The object walks the command's JSON for `$gesta:sealed`
    sentinels. It refuses, with `400`, a malformed sentinel, a bad subject, a form only the object
    writes (`box`, `o:`, `forgotten`), more than 16 named subjects, and any sealed value at all when
    the model has no vault. No error quotes a value.
@@ -39,14 +39,14 @@ error, a panic message, a dead letter's error or a log line cannot echo a value.
 
 A commit checks every value it would store or send for a `plain` sentinel: events, state, reply,
 outbox messages, inbox rows, parked and merge rows, and refold staging. A substring test for
-`$crucible:sealed` gates the walk, so values without sentinels cost one scan. A plain value fails
+`$gesta:sealed` gates the walk, so values without sentinels cost one scan. A plain value fails
 the commit with `Unsealed` (`500`), and nothing is written. Domain code that builds `Sealed::to`
 itself is caught here.
 
 ## Boxes
 
 A box is `v1.{nonce}.{ciphertext}`, base64url, sealed with XChaCha20-Poly1305 and a random 24-byte
-nonce. Its associated data is `crucible-sealed-v1`, the model's name and the box's `to`, separated
+nonce. Its associated data is `gesta-sealed-v1`, the model's name and the box's `to`, separated
 by NUL bytes. A box opens only under its own model and subject: copied under another subject, it
 fails as tampered.
 
@@ -59,9 +59,9 @@ explorer can compare them.
 ## Data keys
 
 A data key is 32 random bytes. HMAC-SHA-256 derives two subkeys from it, one under the label
-`crucible-seal-v1` that seals and one under `crucible-fingerprint-v1` that keys fingerprints.
+`gesta-seal-v1` that seals and one under `gesta-fingerprint-v1` that keys fingerprints.
 
-Keys live in a `crucible_keys` table (`subject`, `root`, `wrapped`, `forgotten_at`), added by object
+Keys live in a `gesta_keys` table (`subject`, `root`, `wrapped`, `forgotten_at`), added by object
 schema v6:
 
 - **A named subject's key** is the one row of its key object, `{Model}.key:s/{subject}`: one
@@ -81,10 +81,10 @@ subject and the time, for good.
 
 The model declares its vault's root as a `Binding<StoreSecret>`: a Worker secret or a Secrets Store
 secret. A root is 32 bytes as base64url. Its id is the first 8 bytes, in hex, of SHA-256 of
-`crucible-root-id`, a NUL byte and the root.
+`gesta-root-id`, a NUL byte and the root.
 
 The active root wraps each new data key with XChaCha20-Poly1305. The associated data binds
-`crucible-key-v1`, the model, the subject and the root's id, and the key's row records that id.
+`gesta-key-v1`, the model, the subject and the root's id, and the key's row records that id.
 Unwrapping uses the root the row names, the active one or an older one (`Vault::older`). A row that
 names a root the Worker does not hold fails with `UnknownRoot(id)`.
 
@@ -99,7 +99,7 @@ deploy that binds a new root value unless the old value stays bound as an older 
 ## The key cache
 
 An object keeps each named subject's unwrapped key for sealing, per isolate, for
-`CRUCIBLE_KEY_CACHE_MS` (60 s) after it fetched it, at most 1,000 keys. A command whose subject was
+`GESTA_KEY_CACHE_MS` (60 s) after it fetched it, at most 1,000 keys. A command whose subject was
 forgotten while its key sat in the cache is accepted, and its box never opens: the key it sealed
 with no longer exists anywhere. Reveals never use the cache. An aggregate's own key is read in the
 transaction, never cached.
@@ -138,10 +138,10 @@ is not built yet.
 
 ## How it is tested
 
-- **Unit tests** in `crucible-host`: a box round-trips; the associated data binds the model and the
+- **Unit tests** in `gesta-host`: a box round-trips; the associated data binds the model and the
   subject; a tampered box and a box moved to another subject fail as tampered; an unknown root is
   reported by id; an older root unwraps.
-- **Memory suites** (`crucible-memory/tests/sealing.rs`, `shredding.rs`): `decide` sees only boxes;
+- **Memory suites** (`gesta-memory/tests/sealing.rs`, `shredding.rs`): `decide` sees only boxes;
   a resend returns its receipt and a different value gets `409`; every `400` and `410` above, with no
   value in any message; the backstop; the three ways to forget, under failed deliveries and lost
   acks; reveals of a value, a forgotten one, a tampered one and an unreachable holder.

@@ -1,6 +1,6 @@
 [package]
 name = "bank-domain"
-description = "Crucible's running example: bank accounts, a summary view and a welcome-bonus policy."
+description = "Gesta's running example: bank accounts, a summary view and a welcome-bonus policy."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,13 +9,13 @@ publish.workspace = true
 
 # Platform-neutral: linked by the Worker (wasm32) and by native tests and infra.
 [dependencies]
-crucible-core = { workspace = true }
+gesta-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-crucible-host = { workspace = true }
-crucible-memory = { workspace = true }
+gesta-host = { workspace = true }
+gesta-memory = { workspace = true }
 serde_json = { workspace = true }
 
 [features]

@@ -1,11 +1,11 @@
 ---
 title: Drift
-description: drift reads every resource a stage deployed and compares it with state; deploy --refresh repairs what changed outside crucible.
+description: drift reads every resource a stage deployed and compares it with state; deploy --refresh repairs what changed outside gesta.
 sidebar:
   order: 10
 ---
 
-A deployed resource can change outside crucible. Someone edits a queue's settings in the dashboard,
+A deployed resource can change outside gesta. Someone edits a queue's settings in the dashboard,
 deletes a database, or uploads a Worker with wrangler. State still records what the last deploy
 left. `drift` finds the difference, and `deploy --refresh` repairs it.
 
@@ -20,7 +20,7 @@ The stage was deployed with this program:
 ```rust snippet="website/snippets/tests/infrastructure.rs#v1"
 ```
 
-Then, outside crucible, someone renamed the site and deleted the logs bucket. `drift` reports both:
+Then, outside gesta, someone renamed the site and deleted the logs bucket. `drift` reports both:
 
 ```text
 Drift for shop/dev:
@@ -52,7 +52,7 @@ Paths name nested values with `.` and list items with `[i]`, such as `settings.d
 `bindings[2].target`. Values longer than 60 characters are cut with `…`.
 
 A row in sync can still list `unchecked:` paths. These are values its provider cannot observe, such
-as a Secrets Store secret's value, and values that a row written by an older crucible never
+as a Secrets Store secret's value, and values that a row written by an older gesta never
 recorded. A deploy that rewrites the row records them.
 
 `drift` exits with a code a script can act on:
@@ -105,7 +105,7 @@ back; see [Adopting resources](/infrastructure/adopting/).
 
 :::note
 There is no repair without the program. State holds a Worker's module hashes, not its code, so
-only a deploy from the source can put back a Worker uploaded outside crucible.
+only a deploy from the source can put back a Worker uploaded outside gesta.
 :::
 
 ## What is compared

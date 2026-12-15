@@ -1,0 +1,21 @@
+[package]
+name = "gesta-conformance-worker"
+description = "The conformance fixture model as a Worker, for running the suite over HTTP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gesta-cloudflare = { workspace = true }
+gesta-conformance = { workspace = true }
+gesta-core = { workspace = true }
+serde_json = { workspace = true }
+worker = { workspace = true }
+
+[features]
+rev2 = ["gesta-conformance/rev2"]

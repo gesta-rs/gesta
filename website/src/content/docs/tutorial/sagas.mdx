@@ -130,7 +130,7 @@ cargo run -p bank-infra -- dev --port 8788
 cargo test -p bank-e2e --test payments -- --ignored
 ```
 
-The payments suite pays through `crucible_client::Http`, the bank's [client](/guides/clients/). It
+The payments suite pays through `gesta_client::Http`, the bank's [client](/guides/clients/). It
 waits for each saga to finish and for each timeline to list its events, up to `BANK_PATIENCE_SECS`
 (20 by default). The refund test waits out the 20 s deadline.
 `many_payments_keep_every_timeline_in_causal_order` sends `BANK_PAYMENTS` payments at once (12 by

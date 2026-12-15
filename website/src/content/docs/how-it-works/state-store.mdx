@@ -7,7 +7,7 @@ sidebar:
 
 The [remote state](/infrastructure/remote-state/) store has one job: keep a stage's bytes safe
 from two runs writing at once, over a network that loses answers. Its protocol is written once, in
-`crucible-state`, over a synchronous SQL trait. The state Worker runs it on Durable Object SQLite,
+`gesta-state`, over a synchronous SQL trait. The state Worker runs it on Durable Object SQLite,
 and the tests run the same SQL on rusqlite.
 
 ## One object per stage
@@ -52,7 +52,7 @@ twice. Each kind of request is made idempotent:
 
 - A take carries a random nonce. A second take with the holder's nonce gets the same lease back,
   not `lease_held`.
-- A write carries a request id in `crucible-request`. The store records each id it applied, and
+- A write carries a request id in `gesta-request`. The store records each id it applied, and
   answers a repeat without applying it again or logging it twice. The ids are kept until the next
   lease is taken.
 - A break carries a request id too, so a repeated break reports the holder it broke the first
@@ -86,7 +86,7 @@ nothing older than it, because the rows before it are in the other store's log.
 
 ## The protocol version
 
-Every request but `GET /v1/version` carries `crucible-state-protocol`. A store refuses another
+Every request but `GET /v1/version` carries `gesta-state-protocol`. A store refuses another
 version with `426` and its own; a client refuses a store whose `/v1/version` differs. An old client
 and a new Worker therefore fail with a message naming both versions, never by misreading each
 other's bytes.

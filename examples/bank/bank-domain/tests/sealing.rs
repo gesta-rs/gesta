@@ -5,9 +5,9 @@ use bank_domain::{
     Account, AccountEvent::*, AccountState, Deposit, Erase, LEDGER, MIGRATIONS, Open, Pay, Paying,
     Rejection, WELCOME_BONUS, model,
 };
-use crucible_core::{Address, Sealed, SendMeta, derive_id};
-use crucible_host::CommandRequest;
-use crucible_memory::Story;
+use gesta_core::{Address, Sealed, SendMeta, derive_id};
+use gesta_host::CommandRequest;
+use gesta_memory::Story;
 
 fn bank() -> Story {
     Story::new(model()).with_database(LEDGER, MIGRATIONS)
@@ -150,10 +150,10 @@ fn erasing_an_account_forgets_its_memos_in_the_commit_that_records_it() {
     let then = then.then_events::<Account>("bob.1", []);
     let state = then.memory().read(&Address::aggregate("Account", "ann.1")).unwrap();
     assert_eq!(state.state["erased"], true);
-    let credited = then.memory().events(&crucible_core::StreamId::new("Account", "bob.1")).unwrap();
+    let credited = then.memory().events(&gesta_core::StreamId::new("Account", "bob.1")).unwrap();
     let boxed = credited.iter().find_map(|e| e.payload.get("memo").cloned()).unwrap();
     let answers = then.memory().reveal(&[boxed]).unwrap();
-    assert_eq!(answers, [Ok(crucible_host::Revealed::Forgotten)], "payment {payment}");
+    assert_eq!(answers, [Ok(gesta_host::Revealed::Forgotten)], "payment {payment}");
     // An erased account refuses what needs it open.
     let refused = then
         .memory()

@@ -80,9 +80,9 @@ dependencies = [
 name = "bank-domain"
 version = "0.0.0"
 dependencies = [
- "crucible-core",
- "crucible-host",
- "crucible-memory",
+ "gesta-core",
+ "gesta-host",
+ "gesta-memory",
  "serde",
  "serde_json",
 ]
@@ -92,9 +92,9 @@ name = "bank-e2e"
 version = "0.0.0"
 dependencies = [
  "bank-domain",
- "crucible-client",
- "crucible-core",
  "futures-util",
+ "gesta-client",
+ "gesta-core",
  "serde_json",
  "tokio",
  "ureq",
@@ -105,8 +105,8 @@ name = "bank-infra"
 version = "0.0.0"
 dependencies = [
  "bank-domain",
- "crucible-iac",
- "crucible-iac-cloudflare",
+ "gesta-iac",
+ "gesta-iac-cloudflare",
  "tokio",
 ]
 
@@ -114,8 +114,8 @@ dependencies = [
 name = "bank-ops"
 version = "0.0.0"
 dependencies = [
- "crucible-iac",
- "crucible-iac-cloudflare",
+ "gesta-iac",
+ "gesta-iac-cloudflare",
  "tokio",
 ]
 
@@ -124,8 +124,8 @@ name = "bank-worker"
 version = "0.0.0"
 dependencies = [
  "bank-domain",
- "crucible-cloudflare",
- "crucible-core",
+ "gesta-cloudflare",
+ "gesta-core",
  "serde_json",
  "worker",
 ]
@@ -349,194 +349,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crucible-client"
-version = "0.0.0"
-dependencies = [
- "crucible-core",
- "crucible-host",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "crucible-cloudflare"
-version = "0.0.0"
-dependencies = [
- "crucible-core",
- "crucible-host",
- "futures-util",
- "serde",
- "serde_json",
- "thiserror",
- "worker",
-]
-
-[[package]]
-name = "crucible-conformance"
-version = "0.0.0"
-dependencies = [
- "crucible-client",
- "crucible-core",
- "crucible-host",
- "crucible-memory",
- "futures-util",
- "pollster",
- "serde",
- "serde_json",
- "tokio",
- "ureq",
-]
-
-[[package]]
-name = "crucible-conformance-worker"
-version = "0.0.0"
-dependencies = [
- "crucible-cloudflare",
- "crucible-conformance",
- "crucible-core",
- "serde_json",
- "worker",
-]
-
-[[package]]
-name = "crucible-core"
-version = "0.0.0"
-dependencies = [
- "crucible-macros",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "crucible-docs"
-version = "0.0.0"
-dependencies = [
- "bank-domain",
- "crucible-core",
- "crucible-host",
- "crucible-iac",
- "crucible-iac-cloudflare",
- "crucible-infisical",
- "crucible-memory",
- "pollster",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "crucible-host"
-version = "0.0.0"
-dependencies = [
- "chacha20poly1305",
- "crucible-core",
- "hmac",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
-name = "crucible-iac"
-version = "0.0.0"
-dependencies = [
- "argon2",
- "base64",
- "chacha20poly1305",
- "futures-util",
- "getrandom 0.4.4",
- "pollster",
- "rpassword",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
-name = "crucible-iac-cloudflare"
-version = "0.0.0"
-dependencies = [
- "base64",
- "crucible-core",
- "crucible-iac",
- "crucible-state",
- "futures-util",
- "getrandom 0.4.4",
- "pollster",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "ureq",
-]
-
-[[package]]
-name = "crucible-infisical"
-version = "0.0.0"
-dependencies = [
- "crucible-iac",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "crucible-macros"
-version = "0.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "crucible-memory"
-version = "0.0.0"
-dependencies = [
- "crucible-core",
- "crucible-host",
- "pollster",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "crucible-state"
-version = "0.0.0"
-dependencies = [
- "base64",
- "crucible-state",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "crucible-state-worker"
-version = "0.0.0"
-dependencies = [
- "crucible-state",
- "worker",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -732,6 +544,194 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gesta-client"
+version = "0.0.0"
+dependencies = [
+ "gesta-core",
+ "gesta-host",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-cloudflare"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "gesta-core",
+ "gesta-host",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "worker",
+]
+
+[[package]]
+name = "gesta-conformance"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "gesta-client",
+ "gesta-core",
+ "gesta-host",
+ "gesta-memory",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
+name = "gesta-conformance-worker"
+version = "0.0.0"
+dependencies = [
+ "gesta-cloudflare",
+ "gesta-conformance",
+ "gesta-core",
+ "serde_json",
+ "worker",
+]
+
+[[package]]
+name = "gesta-core"
+version = "0.0.0"
+dependencies = [
+ "gesta-macros",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "gesta-docs"
+version = "0.0.0"
+dependencies = [
+ "bank-domain",
+ "gesta-core",
+ "gesta-host",
+ "gesta-iac",
+ "gesta-iac-cloudflare",
+ "gesta-infisical",
+ "gesta-memory",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-host"
+version = "0.0.0"
+dependencies = [
+ "chacha20poly1305",
+ "gesta-core",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "gesta-iac"
+version = "0.0.0"
+dependencies = [
+ "argon2",
+ "base64",
+ "chacha20poly1305",
+ "futures-util",
+ "getrandom 0.4.4",
+ "pollster",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "gesta-iac-cloudflare"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "gesta-core",
+ "gesta-iac",
+ "gesta-state",
+ "getrandom 0.4.4",
+ "pollster",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
+name = "gesta-infisical"
+version = "0.0.0"
+dependencies = [
+ "gesta-iac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-macros"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gesta-memory"
+version = "0.0.0"
+dependencies = [
+ "gesta-core",
+ "gesta-host",
+ "pollster",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "gesta-state"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "gesta-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "gesta-state-worker"
+version = "0.0.0"
+dependencies = [
+ "gesta-state",
+ "worker",
 ]
 
 [[package]]

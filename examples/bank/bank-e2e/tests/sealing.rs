@@ -2,7 +2,7 @@
 //! and erasing. Ignored by default; run as `bank.rs` says.
 //!
 //! Every name and memo starts with [`MARKER`], so a scan of the Worker's local state after a run
-//! (`grep -r plaintext-marker .crucible/dev/`) finds none of them stored in the clear.
+//! (`grep -r plaintext-marker .gesta/dev/`) finds none of them stored in the clear.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -10,8 +10,8 @@ use std::{
 };
 
 use bank_domain::{Account, Deposit, Erase, Open, Pay, Payments, Rejection};
-use crucible_client::{Domain, DomainError, DomainExt, Http, Sent};
-use crucible_core::{Address, Sealed};
+use gesta_client::{Domain, DomainError, DomainExt, Http, Sent};
+use gesta_core::{Address, Sealed};
 use serde_json::Value;
 
 /// What every sealed value in this suite starts with.
@@ -92,7 +92,7 @@ async fn pay(bank: &Http, from: &str, to: &str, memo: &str) -> String {
 
 /// The payment's timeline, revealed, once it lists `lines` events.
 async fn revealed_timeline(bank: &Http, payment: &str, lines: usize) -> Value {
-    let address = Address::view(<Payments as crucible_core::View>::NAME, payment);
+    let address = Address::view(<Payments as gesta_core::View>::NAME, payment);
     let deadline = Instant::now() + patience();
     loop {
         let snapshot = bank.read_revealed(&address).await.unwrap();
@@ -168,7 +168,7 @@ async fn a_memo_reaches_the_payee_sealed_and_reads_revealed_in_the_timeline() {
     let timeline = revealed_timeline(&bank, &payment, 3).await;
     assert_eq!(memos(&timeline), [Value::from(memo.as_str()), Value::from(memo.as_str())]);
     // Without `reveal`, the view holds boxes.
-    let address = Address::view(<Payments as crucible_core::View>::NAME, &payment);
+    let address = Address::view(<Payments as gesta_core::View>::NAME, &payment);
     let stored = bank.read(&address).await.unwrap().state.to_string();
     assert!(stored.contains(r#""box":"v1."#) && !stored.contains(MARKER), "{stored}");
 }
@@ -189,7 +189,7 @@ async fn erasing_an_account_forgets_its_memos_and_closes_it() {
     let timeline = revealed_timeline(&bank, &payment, 3).await;
     let forgotten = memos(&timeline);
     assert_eq!(forgotten.len(), 2, "{timeline}");
-    assert!(forgotten.iter().all(|m| m["$crucible:sealed"]["forgotten"] == true), "{timeline}");
+    assert!(forgotten.iter().all(|m| m["$gesta:sealed"]["forgotten"] == true), "{timeline}");
     let refused = bank.send::<Account, Deposit>(&payer, &Deposit { amount: 1 }, fresh("dep")).await;
     assert!(
         matches!(refused, Ok(Sent::Rejected(ref rejection)) if *rejection == Rejection::Erased),

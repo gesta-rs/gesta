@@ -1,0 +1,35 @@
+# Local-only Worker for the conformance suite over HTTP (admin routes on: never deploy publicly).
+#   worker-build --release && npx wrangler@4 dev --port 8787
+#   GESTA_URL=http://127.0.0.1:8787 cargo test -p gesta-conformance --test http -- --ignored
+# Chaos: add `--var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to `wrangler dev`.
+name = "gesta-conformance"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+# panic=unwind (nightly + rust-src): a panic in decide becomes a rollback and a 500, not a trapped
+# instance. See crates/gesta-cloudflare's docs.
+command = "worker-build --release --panic-unwind"
+
+[[durable_objects.bindings]]
+name = "DOMAIN"
+class_name = "ConformanceDomain"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConformanceDomain"]
+
+[vars]
+# Fail fast in tests: a hung object costs 5 s, and retries are quick and plentiful.
+GESTA_CALL_TIMEOUT_MS = "5000"
+GESTA_MAX_ATTEMPTS = "50"
+GESTA_BASE_BACKOFF_MS = "20"
+GESTA_MAX_BACKOFF_MS = "500"
+# The vault's root, a test value (base64url of sha256("gesta-conformance-test-root")): this
+# Worker seals nothing worth keeping. A real Worker binds its root as a secret.
+VAULT_ROOT = "O4mAnMpOtLJBbxTKY3EEBsGxCUb-9W9zkQw0H24oYRI"
+
+# The model archives old history here (local R2 under `wrangler dev`).
+[[r2_buckets]]
+binding = "ARCHIVE"
+bucket_name = "gesta-conformance-archive"

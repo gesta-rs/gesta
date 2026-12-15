@@ -6,7 +6,7 @@ sidebar:
 ---
 
 A **story** is a test of a model's behaviour: some history, one command, and everything that
-command caused. Stories run in memory on `crucible-memory`, which hosts each object on its own
+command caused. Stories run in memory on `gesta-memory`, which hosts each object on its own
 SQLite database through the same object protocol and SQL as production. They need no Worker and no
 account, and run in milliseconds.
 
@@ -141,7 +141,7 @@ A rejection is an answer, not a failure: it is not retried and not dead-lettered
 
 ## Time
 
-Stories run on a virtual clock that starts at `crucible_memory::EPOCH`, 2026-01-01 00:00 UTC.
+Stories run on a virtual clock that starts at `gesta_memory::EPOCH`, 2026-01-01 00:00 UTC.
 `at(ms)` sets it, and `memory().advance(ms)` moves it on:
 
 ```rust snippet="website/snippets/tests/guides.rs#clock"

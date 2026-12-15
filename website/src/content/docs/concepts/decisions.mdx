@@ -61,7 +61,7 @@ HTTP the route is `POST /decide/{decision}`, such as `POST /decide/Move`, with t
 A policy sends one with `effects.decide::<D>(command)`, and declares it with `.decides::<D>()` on
 its builder:
 
-```rust snippet="crates/crucible-conformance/src/fixture/settle.rs#settler"
+```rust snippet="crates/gesta-conformance/src/fixture/settle.rs#settler"
 ```
 
 Its command id is derived from the event, as a policy's commands are, so a redelivered event
@@ -69,7 +69,7 @@ decides once.
 
 A saga sends one with `steps.decide::<D>(command)`, and hears its reply or its rejection once:
 
-```rust snippet="crates/crucible-conformance/src/fixture/settle.rs#escrow"
+```rust snippet="crates/gesta-conformance/src/fixture/settle.rs#escrow"
 ```
 
 `#[reply(decision = Settle)]` and `#[rejected(decision = Settle)]` name the decision where a
@@ -138,6 +138,6 @@ command id, for resends.
 - A decision's command may seal values under named subjects, as a command does.
   `Sealed::own` is refused with 400: a decision has no one instance to own a value.
 - A participant whose outcome has not arrived asks the primary every 10 s
-  (`CRUCIBLE_HOLD_TIMEOUT_MS`).
+  (`GESTA_HOLD_TIMEOUT_MS`).
 
 [Two-phase commit](/how-it-works/two-phase-commit/) explains how the instances agree.

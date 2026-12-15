@@ -2,19 +2,19 @@
 resolver = "3"
 # Members are listed explicitly; an unmatched glob such as "crates/*" is treated as a literal path.
 members = [
-    "crates/crucible-core",
-    "crates/crucible-macros",
-    "crates/crucible-host",
-    "crates/crucible-memory",
-    "crates/crucible-conformance",
-    "crates/crucible-conformance/worker",
-    "crates/crucible-cloudflare",
-    "crates/crucible-client",
-    "crates/crucible-iac",
-    "crates/crucible-iac-cloudflare",
-    "crates/crucible-infisical",
-    "crates/crucible-state",
-    "crates/crucible-state-worker",
+    "crates/gesta-core",
+    "crates/gesta-macros",
+    "crates/gesta-host",
+    "crates/gesta-memory",
+    "crates/gesta-conformance",
+    "crates/gesta-conformance/worker",
+    "crates/gesta-cloudflare",
+    "crates/gesta-client",
+    "crates/gesta-iac",
+    "crates/gesta-iac-cloudflare",
+    "crates/gesta-infisical",
+    "crates/gesta-state",
+    "crates/gesta-state-worker",
     "examples/bank/bank-domain",
     "examples/bank/bank-worker",
     "examples/bank/bank-e2e",
@@ -31,21 +31,21 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/TODO/crucible"
+repository = "https://github.com/TODO/gesta"
 publish = false
 
 [workspace.dependencies]
-crucible-core = { path = "crates/crucible-core" }
-crucible-macros = { path = "crates/crucible-macros" }
-crucible-host = { path = "crates/crucible-host" }
-crucible-memory = { path = "crates/crucible-memory" }
-crucible-conformance = { path = "crates/crucible-conformance" }
-crucible-cloudflare = { path = "crates/crucible-cloudflare" }
-crucible-client = { path = "crates/crucible-client" }
-crucible-iac = { path = "crates/crucible-iac" }
-crucible-iac-cloudflare = { path = "crates/crucible-iac-cloudflare" }
-crucible-infisical = { path = "crates/crucible-infisical" }
-crucible-state = { path = "crates/crucible-state" }
+gesta-core = { path = "crates/gesta-core" }
+gesta-macros = { path = "crates/gesta-macros" }
+gesta-host = { path = "crates/gesta-host" }
+gesta-memory = { path = "crates/gesta-memory" }
+gesta-conformance = { path = "crates/gesta-conformance" }
+gesta-cloudflare = { path = "crates/gesta-cloudflare" }
+gesta-client = { path = "crates/gesta-client" }
+gesta-iac = { path = "crates/gesta-iac" }
+gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare" }
+gesta-infisical = { path = "crates/gesta-infisical" }
+gesta-state = { path = "crates/gesta-state" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
 worker = { version = "0.9.0", features = ["d1", "queue"] }
@@ -58,10 +58,10 @@ pollster = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Cloudflare REST client for the IaC providers (rustls; multipart for Worker uploads).
 reqwest = { version = "0.13", features = ["multipart", "query"] }
-# Sealed IaC state (crucible-iac only: native).
+# Sealed IaC state (gesta-iac only: native).
 argon2 = "0.6"
 base64 = "0.23"
-# Without default features, which pull in getrandom: crucible-host builds for wasm32.
+# Without default features, which pull in getrandom: gesta-host builds for wasm32.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
 hmac = "0.13"

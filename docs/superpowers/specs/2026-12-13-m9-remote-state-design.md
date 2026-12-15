@@ -8,8 +8,8 @@ where they differ, this spec wins and PLAN.md is updated to match.
 | Question | Decision |
 |---|---|
 | What the state Worker is | Rust. Its logic is a pure protocol crate over a small sync SQL trait, run on rusqlite in tests and on Durable Object SQLite in the Worker. |
-| How the store is deployed | `state init` runs crucible's own `WorkerScript` provider against an in-memory state, with a fixed script name. Any machine can init or upgrade; there is no bootstrap state. |
-| How a run finds the store | `CRUCIBLE_STATE=cloudflare[:NAME]` finds the Worker through the Cloudflare API; an explicit URL also works. The token is `CRUCIBLE_STATE_TOKEN` from any secret source. |
+| How the store is deployed | `state init` runs gesta's own `WorkerScript` provider against an in-memory state, with a fixed script name. Any machine can init or upgrade; there is no bootstrap state. |
+| How a run finds the store | `GESTA_STATE=cloudflare[:NAME]` finds the Worker through the Cloudflare API; an explicit URL also works. The token is `GESTA_STATE_TOKEN` from any secret source. |
 | Concurrency | A lease per stage with a fencing token. Every write carries the token; any other token is refused. No per-row revision. |
 | History | A version log of every write, in the same transaction, kept for `history_days` (30). `state history` and `state restore --to SEQ`. |
 | Stack references | OpenTofu's model: outputs are sealed under the referenced stage's data key, and the reader needs a key in that stage's keyring. Resolved at plan time. |
@@ -20,7 +20,7 @@ Rejected:
   match the source.
 - Local bootstrap state (PLAN.md's plan): every machine that upgrades the store needs that directory.
 - A self-hosted store, holding its own state: a broken upgrade could leave it unable to read itself.
-- Alchemy's login flow (the token in Secrets Store, fetched by a preview Worker, cached under `~/.crucible`).
+- Alchemy's login flow (the token in Secrets Store, fetched by a preview Worker, cached under `~/.gesta`).
 - Pulumi's model for references (plain outputs readable by anyone with the token): the store would hold
   plaintext.
 - History as a snapshot per deploy: misses the states between the writes of a failed deploy.
@@ -37,25 +37,25 @@ How others do it, for the record (2026-12-13):
 
 ### Crates
 
-- **`crucible-state`** (new; wasm and native; no I/O). The store's protocol: request and response types, the
+- **`gesta-state`** (new; wasm and native; no I/O). The store's protocol: request and response types, the
   SQL schema, and two objects, `Stage` and `Index`, over a sync SQL trait (`exec`, `query`, `transaction`).
   Time is passed in (`now_ms`), so tests control expiry. Depends on serde, serde_json, sha2 and thiserror.
   Native tests run it on rusqlite (a dev-dependency).
-- **`crucible-state-worker`** (new; wasm; workers-rs). Bearer auth, routing, and two Durable Object classes
+- **`gesta-state-worker`** (new; wasm; workers-rs). Bearer auth, routing, and two Durable Object classes
   that adapt Durable Object SQLite to the trait: `StateStage`, one per stack and stage, named
   `{stack}/{stage}`, and `StateIndex`, one object named `index`. Built on stable by worker-build, without
   `--panic-unwind`. Clippy denies `unwrap`, `expect`, `panic!` and indexing, as in the runtime crates.
-  - Each write and its log entry run in one `transactionSync`, called through `js_sys` as `crucible-cloudflare`
+  - Each write and its log entry run in one `transactionSync`, called through `js_sys` as `gesta-cloudflare`
     does. The few lines are copied, not shared: the IaC crates never depend on the runtime crates.
-- **`crucible-iac`**:
+- **`gesta-iac`**:
   - `StateStore` becomes async (`async fn` in the trait, no `Send`). `Engine::open`, `Engine::read` and
     `Session::{rows, stack, plan, plan_destroy, apply, unprotect, outputs}` become async.
   - `Session::close()` (new, async) releases the lock or lease.
   - New store calls: the outputs record, the moved marker, and history (optional per store).
   - Stack references, `state migrate`, `state list`, `state history`, `state restore`.
-  - Store selection: `--state`, `CRUCIBLE_STATE`, and `Runner::state(..)` with a hook that builds a store from a
-    selector, so `crucible-iac` needs no HTTP.
-- **`crucible-iac-cloudflare`**:
+  - Store selection: `--state`, `GESTA_STATE`, and `Runner::state(..)` with a hook that builds a store from a
+    selector, so `gesta-iac` needs no HTTP.
+- **`gesta-iac-cloudflare`**:
   - `DurableStateStore`, the client, over the existing `Transport` seam, so the fault machinery is reused.
   - Finding the store's URL from its script name.
   - `state init` and `state destroy`, handled in its `Runner` beside `dev`, `directory` and `backfill`.
@@ -101,7 +101,7 @@ pub trait StateStore {
 ### The HTTP API, v1
 
 Every route but `GET /v1/version` needs `Authorization: Bearer {token}`. Every request sends
-`crucible-state-protocol: 1`.
+`gesta-state-protocol: 1`.
 
 | Route | Does |
 |---|---|
@@ -120,13 +120,13 @@ Every route but `GET /v1/version` needs `Authorization: Bearer {token}`. Every r
 | `GET /v1/stages` | The index, with each stage's row count and lease holder |
 
 - The fqn is one path segment, percent-encoded.
-- Writes carry `crucible-lease: {token}` and `crucible-request: {id}`.
+- Writes carry `gesta-lease: {token}` and `gesta-request: {id}`.
 - Bodies are the bytes the engine produces: sealed envelopes on a sealed stage. Sent as raw bytes; listings and
   history are JSON with base64 bodies.
 - Auth compares the SHA-256 of the presented token with the SHA-256 of the secret, in constant time, so a
   token's length does not leak. A failure is 401 with no detail.
 - A Worker refuses a different protocol with 426. A client that meets an older Worker says to run
-  `state init`; one that meets a newer Worker says to upgrade crucible.
+  `state init`; one that meets a newer Worker says to upgrade gesta.
 
 ## Part 2: leases and fencing
 
@@ -196,37 +196,37 @@ Every route but `GET /v1/version` needs `Authorization: Bearer {token}`. Every r
 
 ### Choosing
 
-The first that is set wins: `--state VALUE`; `CRUCIBLE_STATE` from the environment or any secret source;
+The first that is set wins: `--state VALUE`; `GESTA_STATE` from the environment or any secret source;
 `Runner::state(..)`; `local`.
 
 | Value | Store |
 |---|---|
-| `local` | `LocalFileStore` at `.crucible/state` |
-| `cloudflare` | the Worker `crucible-state` |
-| `cloudflare:NAME` | the Worker `crucible-state-NAME` |
+| `local` | `LocalFileStore` at `.gesta/state` |
+| `cloudflare` | the Worker `gesta-state` |
+| `cloudflare:NAME` | the Worker `gesta-state-NAME` |
 | `https://…`, or `http://` on a loopback address | that URL |
 
 - The `cloudflare` values find the URL from the account's workers.dev subdomain (`GET /workers/subdomain`),
   with the deploy's Cloudflare credentials.
 - The URL is never printed. Errors replace its host, as the M8 admin commands do.
-- The token is `CRUCIBLE_STATE_TOKEN`, from the secret sources.
+- The token is `GESTA_STATE_TOKEN`, from the secret sources.
 
 ### `state init [--write FILE] [--history-days N]`
 
 Cloudflare runner only, with a `cloudflare` value.
-1. Build `crucible-state-worker` with worker-build (release, stable). The crate is found beside
-   `crucible-iac-cloudflare` in the workspace; finding it in a published crate is deferred.
+1. Build `gesta-state-worker` with worker-build (release, stable). The crate is found beside
+   `gesta-iac-cloudflare` in the workspace; finding it in a published crate is deferred.
 2. The token: from the secret sources, or 32 random bytes appended to `FILE` with `--write`, as `state keygen`
    does. Without either, init refuses. It never prints the token.
-3. Run crucible's engine on a `MemoryStore` with one `WorkerScript`: the fixed name; the classes `StateStage` and
-   `StateIndex`, both SQLite; the token as a Worker secret; vars `CRUCIBLE_STATE_PROTOCOL` and
-   `CRUCIBLE_STATE_HISTORY_DAYS`; workers.dev on; tags for stack `crucible-state` and stage `NAME`. Reconcile
+3. Run gesta's engine on a `MemoryStore` with one `WorkerScript`: the fixed name; the classes `StateStage` and
+   `StateIndex`, both SQLite; the token as a Worker secret; vars `GESTA_STATE_PROTOCOL` and
+   `GESTA_STATE_HISTORY_DAYS`; workers.dev on; tags for stack `gesta-state` and stage `NAME`. Reconcile
    finds an existing script by name and updates it.
 4. Wait until `GET /v1/version` answers the protocol (a new workers.dev route can answer 404 for seconds), then
    make one authenticated call.
 
 Rerunning init upgrades the Worker in place; the Durable Objects keep their data. A new
-`CRUCIBLE_STATE_TOKEN` rotates the token; the old one stops working at once.
+`GESTA_STATE_TOKEN` rotates the token; the old one stops working at once.
 
 ### The index, `state list`, `state destroy`
 
@@ -248,7 +248,7 @@ Moves one stage. Every step can be repeated; a crash anywhere converges when it 
 
 - The AAD names stack, stage and fqn, not the store, so sealed bytes open anywhere: migrate needs no keys.
 - A run against a moved stage is refused: "bank/prod moved to cloudflare:NAME; set
-  CRUCIBLE_STATE=cloudflare:NAME". An explicit URL is named "a remote store".
+  GESTA_STATE=cloudflare:NAME". An explicit URL is named "a remote store".
 - Migrating back into a moved stage clears its marker.
 
 ## Part 5: stack references
@@ -302,7 +302,7 @@ worker.var("BANK_URL", url).secret("BANK_ACCESS_KEY", key);
 
 ## The bank
 
-- `bank-infra` is unchanged but for `Runner::state` documentation: the store comes from `CRUCIBLE_STATE`.
+- `bank-infra` is unchanged but for `Runner::state` documentation: the store comes from `GESTA_STATE`.
 - **`bank-ops`** (new, `examples/bank/bank-ops`): a stack with one inline JavaScript Worker. Its `BANK_URL` var
   and `BANK_ACCESS_KEY` secret are references to the bank's `url` and `access_key` outputs. `GET /check`
   calls the bank's `/accounts` with the key and reports the status.
@@ -312,7 +312,7 @@ worker.var("BANK_URL", url).secret("BANK_ACCESS_KEY", key);
 
 **Offline**
 - A store conformance suite, run against `MemoryStore`, `LocalFileStore`, and `DurableStateStore` over an
-  in-process transport that runs `crucible-state` on rusqlite:
+  in-process transport that runs `gesta-state` on rusqlite:
   - rows, paging, the keyring, the outputs record, the moved marker;
   - with leases: a stale token refused; expiry and takeover; renewal after expiry while current; `unlock`
     breaking a live holder; an idempotent take; a repeated write applied and logged once;
@@ -350,7 +350,7 @@ over HTTP against it, with TTLs of 1 to 3 s.
 6. `state migrate` ops to `local` and back.
 7. Destroy both stacks, `state list`, `state destroy`.
 8. List scripts, D1 databases, queues, R2 buckets and Durable Object namespaces through the REST API: nothing with
-   the `bank-m9-`, `bank-ops-m9-` or `crucible-state-m9` prefixes remains.
+   the `bank-m9-`, `bank-ops-m9-` or `gesta-state-m9` prefixes remains.
 
 About 1,500 Durable Object rows in all, most of them the bank's own e2e. The free plan allows 100,000 a day
 across the account, shared with the M10 session.
@@ -369,12 +369,12 @@ across the account, shared with the M10 session.
 ## Build order
 
 1. The async `StateStore`, a mechanical change with every test green.
-2. `crucible-state` on rusqlite, and the store conformance suite over memory, local and the in-process durable
+2. `gesta-state` on rusqlite, and the store conformance suite over memory, local and the in-process durable
    store.
 3. Leases, fencing and request ids; `DurableStateStore` over `Transport`; the heartbeat thread.
 4. The version log, `state history`, `state restore`, rotation re-sealing the log.
 5. The outputs record and stack references.
-6. `crucible-state-worker`, and the `wrangler dev` rung.
+6. `gesta-state-worker`, and the `wrangler dev` rung.
 7. Store selection, `state init`, `state list`, `state destroy`, `state migrate`.
 8. `bank-ops`, the docs, the real account, the done section.
 

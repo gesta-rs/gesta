@@ -1,0 +1,18 @@
+[package]
+name = "gesta-infisical"
+description = "An Infisical secret source for gesta-iac: one environment's secrets, downloaded when a run starts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Native only. HTTP runs on the caller's tokio runtime.
+[dependencies]
+gesta-iac = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

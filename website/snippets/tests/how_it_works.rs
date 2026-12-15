@@ -6,15 +6,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use bank_domain::{LEDGER, MIGRATIONS, model};
-use crucible_core::{Address, SendMeta, StoredEvent, StreamId, hlc};
-use crucible_host::{
-    CommandRequest, CommandResponse, HostError, MAX_TOKEN_LEN, Mark, Receipt, Token,
-};
-use crucible_iac::{
+use gesta_core::{Address, SendMeta, StoredEvent, StreamId, hlc};
+use gesta_host::{CommandRequest, CommandResponse, HostError, MAX_TOKEN_LEN, Mark, Receipt, Token};
+use gesta_iac::{
     Cx, Engine, MemoryStore, Observed, Owner, Prior, Provider, ProviderError, Providers, Resource,
     StageId, Status,
 };
-use crucible_memory::{Crash, Faults, JournalEntry, Limits, Memory};
+use gesta_memory::{Crash, Faults, JournalEntry, Limits, Memory};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 

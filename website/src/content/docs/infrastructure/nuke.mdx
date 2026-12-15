@@ -109,14 +109,14 @@ tags name the stage.
 
 | resource | found by |
 |---|---|
-| `WorkerScript` | its `crucible:stack:` and `crucible:stage:` tags name the stage |
-| `StoreSecret` | its comment starts with `crucible {stack}/{stage} `, in every store |
+| `WorkerScript` | its `gesta:stack:` and `gesta:stage:` tags name the stage |
+| `StoreSecret` | its comment starts with `gesta {stack}/{stage} `, in every store |
 | `D1Database`, `Queue`, `R2Bucket` | a name of the derived shape: the stage's prefix, a readable part, `-` and an 8-character suffix, at most 63 characters |
 | `QueueConsumer` | on a listed queue: its script is tagged for the stage, or its queue has a derived name |
 | `SecretsStore` | never |
 
 The stage's prefix is `{stack}-{stage}-`, cleaned as [physical names](/infrastructure/stacks-and-resources/#physical-names)
-are. R2 buckets are listed in the default jurisdiction, the only one crucible creates them in.
+are. R2 buckets are listed in the default jurisdiction, the only one gesta creates them in.
 
 ## Without state
 

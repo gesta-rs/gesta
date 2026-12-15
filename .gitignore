@@ -5,7 +5,7 @@
 # wrangler local state
 **/.wrangler/
 **/node_modules/
-# crucible IaC local state (may contain resource ids; secrets are hashed, never stored)
-.crucible/
+# gesta IaC local state (may contain resource ids; secrets are hashed, never stored)
+.gesta/
 .dev.vars
 .env

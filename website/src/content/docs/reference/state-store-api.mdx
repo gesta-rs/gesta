@@ -5,10 +5,10 @@ sidebar:
   order: 6
 ---
 
-The state Worker (`crucible-state-worker`) keeps each stage's state in a Durable Object of its own,
+The state Worker (`gesta-state-worker`) keeps each stage's state in a Durable Object of its own,
 and lists the stages in an index object. `DurableStateStore` is its client; nothing else needs to
 call it. Names are URL path segments, and a row's fqn is one segment with `/` written as `%2F`.
-The tables on this page are generated from the protocol crate's docs (`crucible_state::front::route`).
+The tables on this page are generated from the protocol crate's docs (`gesta_state::front::route`).
 How the store keeps two runs apart is on [How the state store works](/how-it-works/state-store/).
 
 ## Routes
@@ -45,9 +45,9 @@ wrapped. Every write appends an entry to the stage's version log in the same tra
 
 | header | meaning |
 |---|---|
-| `crucible-state-protocol` | Sent with every request but `GET /v1/version`: the protocol version the client speaks. |
-| `crucible-lease` | Sent with every write: the lease's fencing token. |
-| `crucible-request` | Sent with every write: an id that makes a repeat of the request harmless. |
+| `gesta-state-protocol` | Sent with every request but `GET /v1/version`: the protocol version the client speaks. |
+| `gesta-lease` | Sent with every write: the lease's fencing token. |
+| `gesta-request` | Sent with every write: an id that makes a repeat of the request harmless. |
 
 {/* generated:end state-headers */}
 

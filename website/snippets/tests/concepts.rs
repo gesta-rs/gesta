@@ -4,15 +4,15 @@
 //! policy; a view summarises each SKU from both aggregates; a projection keeps a stock table in
 //! D1; a policy asks for a restock on a queue; old history is archived to R2.
 
-use crucible_core::{
+use gesta_core::{
     Address, Command, CommandIdError, Cx, DefinitionError, Effects, Envelope, Event, Handles, Json,
     Keys, Migration, Millis, Model, Policy, PolicyOf, Projection, ProjectionOf, Queued, SendMeta,
     Sql, Statement, StreamId, View, ViewOf, aggregate,
     bindings::{Binding, D1, Queue, R2},
     check_command_id, derive_id, hlc,
 };
-use crucible_host::{CommandRequest, CommandResponse, HostError, Limits, Receipt, Token};
-use crucible_memory::{Faults, Memory, Story};
+use gesta_host::{CommandRequest, CommandResponse, HostError, Limits, Receipt, Token};
+use gesta_memory::{Faults, Memory, Story};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -819,8 +819,8 @@ fn one_name_binds_one_kind_of_resource() {
 }
 
 mod infra {
-    use crucible_iac::{Stack, StageId};
-    use crucible_iac_cloudflare::{Bundle, D1Database, DomainWorker, Module, Queue, R2Bucket};
+    use gesta_iac::{Stack, StageId};
+    use gesta_iac_cloudflare::{Bundle, D1Database, DomainWorker, Module, Queue, R2Bucket};
 
     use super::{ARCHIVE, MIGRATIONS, RESTOCK, WAREHOUSE, model};
 
@@ -939,7 +939,7 @@ fn a_token_covers_the_commands_own_events_only() {
 
 #[test]
 fn a_token_over_512_marks_is_issued_overflowed() {
-    use crucible_host::{MAX_MARKS, Mark};
+    use gesta_host::{MAX_MARKS, Mark};
     let mut token = Token::new().with_hlc(42);
     for n in 0..=MAX_MARKS {
         let source = StreamId::new("Item", format!("sku-{n}"));
@@ -1225,7 +1225,7 @@ fn a_client_orders_its_next_command_after_a_receipt() {
     // ANCHOR: after-receipt
     let place = Place { sku: "sku-1".into(), quantity: 2 };
     let placed = send::<Order, _>(&memory, "o-1", "place-o-1", place);
-    // The next command carries the receipt's stamp (over HTTP, the `crucible-after` header).
+    // The next command carries the receipt's stamp (over HTTP, the `gesta-after` header).
     let mut receive = request("receive-1", Receive { quantity: 1 });
     receive.meta.hlc = placed.hlc;
     let sku_2 = Address::aggregate("Item", "sku-2");

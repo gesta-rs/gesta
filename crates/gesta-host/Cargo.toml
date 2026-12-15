@@ -1,0 +1,19 @@
+[package]
+name = "gesta-host"
+description = "Gesta's object protocol: commit, receipts, outbox, delivery and drain over a sync SQL connection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sync and platform-neutral: implemented by rusqlite (gesta-memory) and DO SQLite (gesta-cloudflare).
+[dependencies]
+chacha20poly1305 = { workspace = true }
+gesta-core = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }

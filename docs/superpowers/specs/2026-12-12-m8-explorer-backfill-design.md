@@ -19,7 +19,7 @@ This spec refines that entry; where they differ, this spec wins and PLAN.md is u
 | The directory's shape | Fixed: 16 children per level, instances list at depth 2, a leaf splits past 256. No link messages. |
 | Consumers that exist at the upgrade | The schema v4 upgrade marks every target of the running build live, and existing view keys `done`. Deploy M8 before adding a consumer that needs history. |
 | New instances and merge targets | A new instance holds its deliveries to a merge target until its leaf (or the run) says the barrier has passed, so a key never applies new events before older history. Found in spec review. |
-| Where a holding source holds | In its own storage (`crucible_held`), not at the key. Decided while building part 4: holding at the key cost every new instance a `Held` delivery, a `Go`, a merge alarm and a `Merged` per key, forever, and made hot keys buffer for thousands of new instances. Held at the source, the deliveries leave as plain ones once the barrier has passed. |
+| Where a holding source holds | In its own storage (`gesta_held`), not at the key. Decided while building part 4: holding at the key cost every new instance a `Held` delivery, a `Go`, a merge alarm and a `Merged` per key, forever, and made hot keys buffer for thousands of new instances. Held at the source, the deliveries leave as plain ones once the barrier has passed. |
 | The CLI | Runtime first. `directory seed` and `backfill start\|status` land after M7 merges into `main` and this branch takes `main`. M8's close waits for M7. |
 
 ## Part 1: targets and catch-up cursors
@@ -38,10 +38,10 @@ for a generation suffix (`view:{Name}#2`) later. Each target takes one path:
 
 ### Cursors
 
-Each aggregate instance keeps one row per target in `crucible_routed`:
+Each aggregate instance keeps one row per target in `gesta_routed`:
 
 ```sql
-CREATE TABLE crucible_routed (
+CREATE TABLE gesta_routed (
     target TEXT PRIMARY KEY,
     state TEXT NOT NULL,       -- 'lagging' | 'holding' | 'live'
     seq INTEGER NOT NULL,      -- holding or live: the version routed through
@@ -50,7 +50,7 @@ CREATE TABLE crucible_routed (
 ```
 
 `holding` is live for a merge target before the source knows its run's barrier has passed: its live deliveries
-wait in `crucible_held` (part 4). A stream target is never holding: it goes from `lagging` straight to `live`.
+wait in `gesta_held` (part 4). A stream target is never holding: it goes from `lagging` straight to `live`.
 
 ### At commit
 
@@ -60,7 +60,7 @@ wait in `crucible_held` (part 4). A stream target is never holding: it goes from
 - **No row, `before` = 0, a merge target:** insert it holding. The instance has no history, but a key it reaches
   may still be waiting for other sources' history (part 4, "New instances during a run").
 - **No row, `before` > 0:** insert it lagging from 0.
-- **Holding or live, `seq` = `before`:** route as today (into `crucible_held` when holding), then set `seq` to the
+- **Holding or live, `seq` = `before`:** route as today (into `gesta_held` when holding), then set `seq` to the
   new version (one small `UPDATE` per target per commit).
 - **Holding or live, `seq` ≠ `before`:** commits ran on a build that did not route this target (a rollback, or a
   consumer removed and added back). It turns lagging from `seq`; a holding one drops what it held, which was never
@@ -175,9 +175,9 @@ A run moves in **passes**, sent down the tree and reported back up:
 | Pass | Down the tree | A source reports when |
 |---|---|---|
 | `discover` (every target) | each node forwards `Pass` to its children and its listed instances | the target is live or holding, and everything it queued for the target is delivered |
-| `go` (merge targets) | each node records that the barrier has passed; each source sends `Go` to every key in `crucible_fed` and stops holding (the target turns live) | each of those keys has answered `Merged` |
+| `go` (merge targets) | each node records that the barrier has passed; each source sends `Go` to every key in `gesta_fed` and stops holding (the target turns live) | each of those keys has answered `Merged` |
 
-- A node records the pass (`crucible_pass`) and what it waits for, then reports up through its outbox once
+- A node records the pass (`gesta_pass`) and what it waits for, then reports up through its outbox once
   every child and instance has reported. Reports carry counts: sources, events, keys, late sources.
 - The root of each aggregate type the target reads reports to the run. The run finishes a pass when every root
   has reported, then starts the next or completes.
@@ -212,14 +212,14 @@ For views not declared `keyed_by_source()`: a key may be fed by several sources.
 During discovery the source routes each event with `keys`.
 
 - For each key, it pushes the first `feed_page` (100) events of the key's share in `Feed` messages through its
-  outbox, and records the key in `crucible_fed (target, key, pushed, last_pushed, more)`.
+  outbox, and records the key in `gesta_fed (target, key, pushed, last_pushed, more)`.
 - Past `feed_page`, it stops pushing for that key and sets `more`.
 - The step that switches the target sends every fed key `FeedEnd { until, more_after }`: `until` is the switch
   point, `more_after` the last pushed `seq` when more remain.
 
 ### Held live deliveries
 
-While a source is holding (part 1), its live deliveries to the target wait in its own `crucible_held`, checked at
+While a source is holding (part 1), its live deliveries to the target wait in its own `gesta_held`, checked at
 commit as outbox rows are. When the `go` pass reaches it, or its leaf answers `Settled`, it moves them to the
 outbox in order, sends `Go` to the keys it fed, and turns live. A key never sees a held delivery until then.
 
@@ -265,8 +265,8 @@ instances' events; keys that existed at the upgrade are `done` and apply them at
 ### The merge
 
 Background steps in the key's alarm, up to `merge_rows` (200) applications per transaction. The key keeps
-`crucible_feeds (source, until, cursor, more)` and the buffer
-`crucible_merge (source, seq, hlc, event)`, keyed by `(source, seq)` and indexed by `(hlc, source, seq)`.
+`gesta_feeds (source, until, cursor, more)` and the buffer
+`gesta_merge (source, seq, hlc, event)`, keyed by `(source, seq)` and indexed by `(hlc, source, seq)`.
 
 - **Order** is `(hlc, stream, seq)`. Stamps rise with `seq` within a source, so each feed is sorted; a k-way
   merge over the feeds' heads is one total order. Events stored before M6 order by `from_millis(at)`, which
@@ -303,11 +303,11 @@ A synchronous, read-only call to the source (`/pull`), made between transactions
 ### Reads during the merge
 
 A read returns the applied prefix. A read after a token waits as always: an event counts once it is applied, after
-its source stops holding it and the key's merge reaches it. Reads of a key that is `waiting` or `merging` carry `crucible-backfill: merging`.
+its source stops holding it and the key's merge reaches it. Reads of a key that is `waiting` or `merging` carry `gesta-backfill: merging`.
 
 ## Part 5: the explorer
 
-In `crucible-memory`, module `explore`.
+In `gesta-memory`, module `explore`.
 
 ### Steps
 
@@ -397,14 +397,14 @@ safe to repeat.
 
 | Route | Answers |
 |---|---|
-| `POST /_crucible/backfill/{view\|projection}/{name}` | `202` the run's status (`Begin`). `409` `changed` if the run's plan differs. `404` for an unknown consumer. |
-| `GET /_crucible/backfill/{view\|projection}/{name}` | `200` the run's status: `idle`, `discovering`, `merging` or `complete`; each pass's counts and times; late sources; up to 20 hot keys |
-| `POST /_crucible/touch` | body `{ "ids": [...] }`, at most 100. Wakes each object by its id. `200` `{ touched, missing }` |
+| `POST /_gesta/backfill/{view\|projection}/{name}` | `202` the run's status (`Begin`). `409` `changed` if the run's plan differs. `404` for an unknown consumer. |
+| `GET /_gesta/backfill/{view\|projection}/{name}` | `200` the run's status: `idle`, `discovering`, `merging` or `complete`; each pass's counts and times; late sources; up to 20 hot keys |
+| `POST /_gesta/touch` | body `{ "ids": [...] }`, at most 100. Wakes each object by its id. `200` `{ touched, missing }` |
 
 ### Objects reached by id
 
 `Host::object()` takes the name from `state.id().name()`, which is empty for an object reached by id. The host
-then reads the name from `crucible_meta`, where every object has recorded it since M2. It reads `crucible_meta`
+then reads the name from `gesta_meta`, where every object has recorded it since M2. It reads `gesta_meta`
 before `prepare` or any write: an id with no stored name counts as `missing` and writes nothing, so a stray id
 never creates an object. A touched object runs `prepare`; an aggregate on schema v3 upgrades, lists itself and
 starts discovery for any lagging target.
@@ -412,7 +412,7 @@ starts discovery for any lagging target.
 ### Seeding (the CLI, after M7)
 
 - `directory seed --stage <s>` pages through the namespace's object ids with Cloudflare's REST listing of a
-  Durable Object namespace, and posts them to `/_crucible/touch` 100 at a time.
+  Durable Object namespace, and posts them to `/_gesta/touch` 100 at a time.
 - `backfill start|status <view|projection>/<name> --stage <s>` wrap the two backfill routes.
 - Seeding is needed only for objects that predate M8 and are never touched again.
 
@@ -424,14 +424,14 @@ One upgrade, applied in place on first touch.
 
 | Table | Object | Holds |
 |---|---|---|
-| `crucible_routed` | aggregate | per-target cursors (part 1) |
-| `crucible_fed` | aggregate | the keys it fed, per target (part 4) |
-| `crucible_held` | aggregate | deliveries a holding target keeps until the barrier has passed (part 4) |
-| `crucible_feeds` | view key | its state (`new`, `waiting`, `merging`, `done`) and its feeds: `until`, cursor, `more`, `Go` senders |
-| `crucible_merge` | view key | the merge buffer |
-| `crucible_dir` | directory node | listed instances; the split flag; the targets whose barrier it has seen pass |
-| `crucible_pass` | node, run | passes served and what each waits for |
-| `crucible_run` | run | the plan, state, pass, counts, late and hot keys |
+| `gesta_routed` | aggregate | per-target cursors (part 1) |
+| `gesta_fed` | aggregate | the keys it fed, per target (part 4) |
+| `gesta_held` | aggregate | deliveries a holding target keeps until the barrier has passed (part 4) |
+| `gesta_feeds` | view key | its state (`new`, `waiting`, `merging`, `done`) and its feeds: `until`, cursor, `more`, `Go` senders |
+| `gesta_merge` | view key | the merge buffer |
+| `gesta_dir` | directory node | listed instances; the split flag; the targets whose barrier it has seen pass |
+| `gesta_pass` | node, run | passes served and what each waits for |
+| `gesta_run` | run | the plan, state, pass, counts, late and hot keys |
 
 The upgrade marks every target of the running build live at the object's version, marks an existing view key
 `done`, and queues `List` for an aggregate instance with history.
@@ -448,9 +448,9 @@ In `Config`'s table, regenerated into the reference:
 
 | Var | Default | What |
 |---|---|---|
-| `CRUCIBLE_DISCOVER_ROWS` | 1000 | history rows per discovery step or pull |
-| `CRUCIBLE_FEED_PAGE` | 100 | events pushed per (source, key), and per pull answer |
-| `CRUCIBLE_MERGE_ROWS` | 200 | events a merge applies per transaction |
+| `GESTA_DISCOVER_ROWS` | 1000 | history rows per discovery step or pull |
+| `GESTA_FEED_PAGE` | 100 | events pushed per (source, key), and per pull answer |
+| `GESTA_MERGE_ROWS` | 200 | events a merge applies per transaction |
 
 ## The bank
 
@@ -495,10 +495,10 @@ Ports 8797 (conformance Worker) and 8798 (`bank-infra dev --port 8798`), each wi
 M8's own.
 
 - The conformance suite over HTTP, including `touch` by id (the conformance Worker exposes a name's id).
-- The bank in two builds: the base build with ~10k accounts, transfers, and a small `CRUCIBLE_ARCHIVE_KEEP` so
+- The bank in two builds: the base build with ~10k accounts, transfers, and a small `GESTA_ARCHIVE_KEEP` so
   history archives; then a restart with `late-consumers`. Traffic starts backfill by itself; the admin route
   starts it for quiet consumers. The result equals memory's replay of the same history, also with
-  `CRUCIBLE_FAULT_DELIVER:0.3` and `CRUCIBLE_FAULT_ACK:0.3`.
+  `GESTA_FAULT_DELIVER:0.3` and `GESTA_FAULT_ACK:0.3`.
 - Measured: one discovery step's time (which confirms or changes `discover_rows`), run durations, peak merge
   buffer, the hot-key report.
 
@@ -555,7 +555,7 @@ Each part passes the offline rung before the next starts.
 
 ## To verify while building
 
-- That `bank-infra` built from `main` deploys `main`'s Worker, so one state directory (`.crucible/state` in the
+- That `bank-infra` built from `main` deploys `main`'s Worker, so one state directory (`.gesta/state` in the
   working directory) can drive both builds on the real account.
 - Cloudflare's REST listing of a namespace's objects: its paging, and that it lists objects with stored data.
 - That reaching a Durable Object by an unknown id, and writing nothing, leaves nothing behind.

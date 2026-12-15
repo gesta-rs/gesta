@@ -73,7 +73,7 @@ behind a timer.
 
 A failed delivery counts an attempt and waits before the next: 1 s after the first failure,
 doubling each time, capped at 5 minutes. After `max_attempts` (10) attempts, the message moves to
-`crucible_dead` with its last error. With the defaults, the last attempt comes 511 s after the
+`gesta_dead` with its last error. With the defaults, the last attempt comes 511 s after the
 first.
 
 Some failures are final at once: a message that does not decode, a delivery whose handler
@@ -86,7 +86,7 @@ statements. So the source puts `Skipped` in the lane in its place, and delivers 
 target then dead-letters what waits on it, rather than wait forever
 ([Causal parking](/how-it-works/causal-parking/#a-cause-that-is-dead-lettered)).
 
-Calls between objects have a timeout (`CRUCIBLE_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
+Calls between objects have a timeout (`GESTA_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
 retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's
 deduplication decides.
 
@@ -155,12 +155,12 @@ A drain sends a queue lane in batches of up to 100 messages and 240 KiB.
 
 A D1 lane is applied as one D1 batch, which is one transaction: for each event, a fence, then the
 event's statements. The fence advances a checkpoint row for `(projection, stream)` in
-`crucible_projections`:
+`gesta_projections`:
 
 ```text
-INSERT INTO crucible_projections (projection, stream, seq) VALUES (?1, ?2, ?3)
+INSERT INTO gesta_projections (projection, stream, seq) VALUES (?1, ?2, ?3)
 ON CONFLICT (projection, stream) DO UPDATE
-SET seq = CASE WHEN excluded.seq > crucible_projections.seq THEN excluded.seq END
+SET seq = CASE WHEN excluded.seq > gesta_projections.seq THEN excluded.seq END
 ```
 
 If the checkpoint is already at or past the event, the `CASE` yields NULL, the `NOT NULL`
@@ -179,7 +179,7 @@ Only the aggregate that owns a stream sends that stream's projection lanes, so e
 The alarm drains, then runs the object's due local steps, then its background work: a pending
 refold, backfill discovery, a view key's merge, then archiving. A drain repeats while it makes
 progress: messages remain, the last lap delivered some and retried none,
-and less than `CRUCIBLE_DRAIN_BUDGET_MS` (10 s) has passed. Otherwise it re-arms the alarm for the
+and less than `GESTA_DRAIN_BUDGET_MS` (10 s) has passed. Otherwise it re-arms the alarm for the
 next due message and returns.
 
 Each object runs one drain at a time, under an in-memory lease. An alarm that fires during a drain

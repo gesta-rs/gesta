@@ -6,7 +6,7 @@ sidebar:
 ---
 
 Stored events never change, but the code that reads them does. When the state's shape or the code
-that folds it changes, its revision goes up and crucible refolds the state from history. When an
+that folds it changes, its revision goes up and gesta refolds the state from history. When an
 event's shape changes, an upcaster reads the old events in the new shape. This page does both.
 
 ## The bank's revision
@@ -53,9 +53,9 @@ retry-after: 5
 ```
 
 An object whose history fits in one page and is all still local refolds within the request that
-finds it stale, and nobody notices. A page is at most `CRUCIBLE_SEGMENT_ROWS` rows (10,000) and
-`CRUCIBLE_SEGMENT_BYTES` (16 MB). A longer or archived history refolds in the background, up to
-`CRUCIBLE_REFOLD_PAGES` pages (16) per alarm. Until it is done, commands, deliveries and reads of
+finds it stale, and nobody notices. A page is at most `GESTA_SEGMENT_ROWS` rows (10,000) and
+`GESTA_SEGMENT_BYTES` (16 MB). A longer or archived history refolds in the background, up to
+`GESTA_REFOLD_PAGES` pages (16) per alarm. Until it is done, commands, deliveries and reads of
 that object answer 503 with `Retry-After: 5`, and the error says how far it got: here, 0 of the 62
 events an account of the long-history test holds. Messages between objects are retried without
 counting an attempt, so none is dead-lettered.
@@ -65,7 +65,7 @@ counting an attempt, so none is dead-lettered.
 ```rust snippet="examples/bank/bank-e2e/tests/bank.rs#refold-wait"
 ```
 
-The long-history test reads the account through the admin route `/_crucible/read/agg/Account/{id}`
+The long-history test reads the account through the admin route `/_gesta/read/agg/Account/{id}`
 and waits through the 503s. A client does the same: it waits as long as `Retry-After` says, then
 sends the same request again. A command resent with the same idempotency key is safe. The
 [Long history](/tutorial/history/) page runs this test across a `rev2` deploy.

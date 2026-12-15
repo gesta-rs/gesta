@@ -7,7 +7,7 @@ sidebar:
 
 Events are stored forever and never rewritten. What changes is the code that reads them: how an
 aggregate folds its state, how a view builds its own, and the shape of the events themselves.
-Crucible handles each with a revision.
+Gesta handles each with a revision.
 
 ## When to bump a revision
 
@@ -63,7 +63,7 @@ short when none of it is archived and it fits in one page: at most `segment_rows
 default) and `segment_bytes` bytes (16 MB).
 
 A longer or archived history is refolded in the background, a few pages per alarm
-(`CRUCIBLE_REFOLD_PAGES`, 16 by default). Until it is done, the object refuses commands, reads and
+(`GESTA_REFOLD_PAGES`, 16 by default). Until it is done, the object refuses commands, reads and
 deliveries with "not yet":
 
 ```rust snippet="website/snippets/tests/guides.rs#background-refold"

@@ -9,7 +9,7 @@
 //! ```text
 //! cargo run -p bank-infra -- plan|deploy|destroy|outputs|unlock [--stage NAME] [--yes]
 //! cargo run -p bank-infra -- unprotect archive [--stage NAME] [--yes]
-//! cargo run -p bank-infra -- dev [--port 8787] [-- --var CRUCIBLE_FAULT_DELIVER:0.3]
+//! cargo run -p bank-infra -- dev [--port 8787] [-- --var GESTA_FAULT_DELIVER:0.3]
 //! cargo run -p bank-infra -- directory seed [--stage NAME]
 //! cargo run -p bank-infra -- backfill start|status view/NAME [--stage NAME] [--wait]
 //! ```
@@ -20,7 +20,7 @@
 //! stage without one makes its own on the first deploy and keeps it in its state:
 //! `outputs --reveal` prints it. `BANK_SECRETS_STORE=1` binds the key from the account's Secrets
 //! Store instead of as a Worker secret. Building uses worker-build's `--panic-unwind`, which needs
-//! a nightly toolchain with `rust-src`. State is written to `.crucible/state/bank/{stage}/` under
+//! a nightly toolchain with `rust-src`. State is written to `.gesta/state/bank/{stage}/` under
 //! the current directory.
 //!
 //! The vault's root key, which wraps every data key that seals personal data, is
@@ -28,13 +28,13 @@
 //! makes its own on the first deploy and keeps it in its state; an unsealed stage needs one.
 //! Losing it loses every sealed value, so a stage keeps one root for life (rotation is deferred).
 //!
-//! `dev` runs the same stack under `wrangler dev` (config rendered to `.crucible/dev/{stage}/`):
+//! `dev` runs the same stack under `wrangler dev` (config rendered to `.gesta/dev/{stage}/`):
 //! no credentials, the access key only if `BANK_ACCESS_KEY` is set, a local vault root kept in
-//! `.crucible/dev/{stage}/vault-root`, and fast retries.
+//! `.gesta/dev/{stage}/vault-root`, and fast retries.
 //!
 //! For testing history at scale on a deployment: `BANK_ARCHIVE_KEEP` and `BANK_SEGMENT_ROWS`
-//! archive sooner than the defaults (the Worker's `CRUCIBLE_ARCHIVE_KEEP` and
-//! `CRUCIBLE_SEGMENT_ROWS`), and `BANK_FEATURES=rev2` builds the Worker with `bank-domain`'s
+//! archive sooner than the defaults (the Worker's `GESTA_ARCHIVE_KEEP` and
+//! `GESTA_SEGMENT_ROWS`), and `BANK_FEATURES=rev2` builds the Worker with `bank-domain`'s
 //! revisions bumped, so it refolds every account and summary from its (archived) history.
 //! `BANK_FEATURES=late-consumers` adds consumers that backfill fills from the accounts' history
 //! (`bank_domain::late_consumers`); `backfill status` follows their runs.
@@ -42,9 +42,9 @@
 use std::process::ExitCode;
 
 use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
-use crucible_iac::secrets::DotEnv;
-use crucible_iac::{GeneratedSecret, Secret, Stack};
-use crucible_iac_cloudflare::{
+use gesta_iac::secrets::DotEnv;
+use gesta_iac::{GeneratedSecret, Secret, Stack};
+use gesta_iac_cloudflare::{
     BuildOptions, ConsumerSettings, D1Database, DomainWorker, Queue, QueueConsumer, R2Bucket,
     Runner, SecretsStore, StoreSecret,
 };
@@ -82,7 +82,7 @@ fn bank(stack: &mut Stack) {
         .queue(ALERTS, &alerts)
         .r2(ARCHIVE, &archive)
         // The admin routes (event streams, dead letters) are behind the access key too.
-        .var("CRUCIBLE_ADMIN", "1")
+        .var("GESTA_ADMIN", "1")
         .workers_dev(true);
     // ANCHOR_END: worker
     // ANCHOR: access-key
@@ -102,10 +102,9 @@ fn bank(stack: &mut Stack) {
     }
     // ANCHOR_END: vault-root
     // ANCHOR: archive-knobs
-    for (knob, var) in [
-        ("BANK_ARCHIVE_KEEP", "CRUCIBLE_ARCHIVE_KEEP"),
-        ("BANK_SEGMENT_ROWS", "CRUCIBLE_SEGMENT_ROWS"),
-    ] {
+    for (knob, var) in
+        [("BANK_ARCHIVE_KEEP", "GESTA_ARCHIVE_KEEP"), ("BANK_SEGMENT_ROWS", "GESTA_SEGMENT_ROWS")]
+    {
         if let Ok(value) = std::env::var(knob) {
             worker = worker.var(var, value);
         }
@@ -115,10 +114,10 @@ fn bank(stack: &mut Stack) {
     if stack.is_dev() {
         // Retry fast, so tests under injected faults converge in seconds.
         for (name, value) in [
-            ("CRUCIBLE_CALL_TIMEOUT_MS", "5000"),
-            ("CRUCIBLE_MAX_ATTEMPTS", "50"),
-            ("CRUCIBLE_BASE_BACKOFF_MS", "20"),
-            ("CRUCIBLE_MAX_BACKOFF_MS", "500"),
+            ("GESTA_CALL_TIMEOUT_MS", "5000"),
+            ("GESTA_MAX_ATTEMPTS", "50"),
+            ("GESTA_BASE_BACKOFF_MS", "20"),
+            ("GESTA_MAX_BACKOFF_MS", "500"),
         ] {
             worker = worker.var(name, value);
         }

@@ -5,7 +5,7 @@ use bank_domain::{
     LEDGER, MIGRATIONS, Open, Rejection, Summary, Transfer, WELCOME_BONUS, Withdraw,
     definition_with_late_consumers, model, record_alert,
 };
-use crucible_memory::{Faults, Limits, Story, Then};
+use gesta_memory::{Faults, Limits, Story, Then};
 use serde_json::json;
 
 fn opened(owner: &str) -> bank_domain::AccountEvent {
@@ -29,10 +29,10 @@ fn the_model_is_valid() {
     assert_eq!(
         bindings,
         [
-            ("ALERTS", crucible_core::BindingKind::Queue),
-            ("ARCHIVE", crucible_core::BindingKind::R2),
-            ("BANK_VAULT_ROOT", crucible_core::BindingKind::StoreSecret),
-            ("LEDGER", crucible_core::BindingKind::D1)
+            ("ALERTS", gesta_core::BindingKind::Queue),
+            ("ARCHIVE", gesta_core::BindingKind::R2),
+            ("BANK_VAULT_ROOT", gesta_core::BindingKind::StoreSecret),
+            ("LEDGER", gesta_core::BindingKind::D1)
         ]
     );
     // The vault's root is declared, so a deployment that leaves it unbound fails at plan time.
@@ -319,7 +319,7 @@ fn history_reaches_projections() {
         );
 }
 
-fn deposit<C: crucible_core::Command>(then: Then<C>, amount: u64, balance: u64) -> Then<Deposit> {
+fn deposit<C: gesta_core::Command>(then: Then<C>, amount: u64, balance: u64) -> Then<Deposit> {
     then.when::<Account, Deposit>("a-1", Deposit { amount })
         .then_reply(Balance { balance })
         .then_events::<Account>("a-1", [Deposited { amount }])

@@ -5,14 +5,14 @@
 //! to find what a create would take over: here, an empty account.
 
 use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
-use crucible_iac::{
+use gesta_iac::{
     Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
 };
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crucible_iac_cloudflare::{
+use gesta_iac_cloudflare::{
     Api, Binding, Bundle, COMPATIBILITY_DATE, ConsumerSettings, D1Database, D1Databases,
     DomainWorker, Method, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues,
     R2Bucket, R2Buckets, Request, Response, SecretsStore, StoreSecret, StoreSecrets, Transport,
@@ -314,7 +314,7 @@ fn a_protected_archive_bucket() {
     );
     let archive: R2Bucket = props(&stack, "archive");
     assert!(archive.force_destroy, "the stage is dev");
-    assert_eq!(stack.resources()[0].removal, crucible_iac::Removal::Protect);
+    assert_eq!(stack.resources()[0].removal, gesta_iac::Removal::Protect);
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn the_banks_worker_from_its_manifest() {
             .queue(ALERTS, &alerts)
             .r2(ARCHIVE, &archive)
             .secret(VAULT_ROOT.name(), root)
-            .var("CRUCIBLE_READ_WAIT_MS", "2000")
+            .var("GESTA_READ_WAIT_MS", "2000")
             .workers_dev(true)
             .add(stack, "api");
         stack.add("alert-consumer", QueueConsumer::new(&alerts, &api));
@@ -440,7 +440,7 @@ fn the_banks_worker_from_its_manifest() {
     let names: Vec<&str> = api.bindings.iter().map(Binding::name).collect();
     assert_eq!(
         names,
-        ["DOMAIN", "LEDGER", "ALERTS", "ARCHIVE", "BANK_VAULT_ROOT", "CRUCIBLE_READ_WAIT_MS"]
+        ["DOMAIN", "LEDGER", "ALERTS", "ARCHIVE", "BANK_VAULT_ROOT", "GESTA_READ_WAIT_MS"]
     );
     // The vault is recorded, so a later deploy can refuse a changed root.
     assert_eq!(api.vault.as_ref().map(|v| v.root.as_str()), Some("BANK_VAULT_ROOT"));

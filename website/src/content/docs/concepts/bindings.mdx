@@ -5,7 +5,7 @@ sidebar:
   order: 7
 ---
 
-A binding is how a Worker reaches a resource: a name in its `env`. Crucible types each name by the
+A binding is how a Worker reaches a resource: a name in its `env`. Gesta types each name by the
 kind of resource it names, and the domain, the Worker and the infrastructure share one constant.
 
 ```rust snippet="website/snippets/tests/concepts.rs#bindings"
@@ -25,9 +25,9 @@ A binding name is a JavaScript identifier: an ASCII letter or `_`, then ASCII le
 The domain uses the constants in its definitions: `StockTable` writes to `WAREHOUSE`, `LowStock`
 enqueues to `RESTOCK`, and the model archives to `ARCHIVE`.
 
-The Worker opens resources by the same constants, with the `crucible_cloudflare::Bindings` trait on
+The Worker opens resources by the same constants, with the `gesta_cloudflare::Bindings` trait on
 `Env`: `env.d1_of(WAREHOUSE)` and `env.queue_of(RESTOCK)`. The archive bucket is opened by the
-runtime itself. A store secret is read with `crucible_cloudflare::secret(&env, ACCESS_KEY).await`.
+runtime itself. A store secret is read with `gesta_cloudflare::secret(&env, ACCESS_KEY).await`.
 
 The infrastructure binds resources under them:
 

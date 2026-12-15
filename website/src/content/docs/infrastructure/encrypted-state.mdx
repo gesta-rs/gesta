@@ -19,8 +19,8 @@ cargo run -p bank-infra -- state keygen --write .env.prod
 Wrote a new state key (key:3f9a1c2d4e5f6a7b) to .env.prod. Keep a copy: without it, a stage sealed with it cannot be read.
 ```
 
-`state keygen` makes a random key and appends `CRUCIBLE_STATE_KEY=…` to the file, creating it
-readable only by you. It refuses a file that already sets `CRUCIBLE_STATE_KEY`. Without `--write`, it
+`state keygen` makes a random key and appends `GESTA_STATE_KEY=…` to the file, creating it
+readable only by you. It refuses a file that already sets `GESTA_STATE_KEY`. Without `--write`, it
 prints the key. It needs no stage and no key.
 
 The key is looked up like any secret: in the environment, then in the runner's
@@ -52,7 +52,7 @@ Once sealed, every command needs the key, except `unlock` and `state keygen`. Wi
 stops before the program runs:
 
 ```text
-error: the state of bank/prod is sealed, and no key was given: set CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE (its keyring holds key:3f9a1c2d4e5f6a7b)
+error: the state of bank/prod is sealed, and no key was given: set GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE (its keyring holds key:3f9a1c2d4e5f6a7b)
 ```
 
 `state seal` on a sealed stage says so and changes nothing.
@@ -61,9 +61,9 @@ error: the state of bank/prod is sealed, and no key was given: set CRUCIBLE_STAT
 
 | variable | holds |
 |---|---|
-| `CRUCIBLE_STATE_KEY` | a key: 32 random bytes in base64url (43 characters), as `state keygen` makes |
-| `CRUCIBLE_STATE_PASSPHRASE` | a passphrase of at least 8 characters, stretched with Argon2id |
-| `CRUCIBLE_NEW_STATE_KEY`, `CRUCIBLE_NEW_STATE_PASSPHRASE` | what `state rekey` adds or replaces the keys with |
+| `GESTA_STATE_KEY` | a key: 32 random bytes in base64url (43 characters), as `state keygen` makes |
+| `GESTA_STATE_PASSPHRASE` | a passphrase of at least 8 characters, stretched with Argon2id |
+| `GESTA_NEW_STATE_KEY`, `GESTA_NEW_STATE_PASSPHRASE` | what `state rekey` adds or replaces the keys with |
 
 A key suits CI and a secrets manager. A passphrase suits a person at a terminal. A stage can be
 opened by several of each: a team passphrase and a CI key, say.
@@ -145,8 +145,8 @@ an older copy plans the changes made since. Read the plan before you deploy.
 | `state rekey --remove ID` | removes the key or passphrase with that id; refused for the last one |
 | `state rekey` | replaces every key and passphrase with the new one |
 
-Each takes the current key to open the stage, and the new one from `CRUCIBLE_NEW_STATE_KEY` or
-`CRUCIBLE_NEW_STATE_PASSPHRASE` (or asks for a new passphrase at a terminal). `--remove` and the
+Each takes the current key to open the stage, and the new one from `GESTA_NEW_STATE_KEY` or
+`GESTA_NEW_STATE_PASSPHRASE` (or asks for a new passphrase at a terminal). `--remove` and the
 replacing `state rekey` ask first, unless `--yes` is given. Each writes the keyring once, so a crash
 leaves the old keys or the new ones. Each prints what opens the stage now:
 
@@ -203,7 +203,7 @@ A program that drives the engine without the command line gives it the key direc
 ```rust snippet="website/snippets/tests/infrastructure.rs#state-key"
 ```
 
-`Engine::with_state_key` takes any [`KeyWrapper`](/api/crucible_iac/seal/trait.KeyWrapper.html):
+`Engine::with_state_key` takes any [`KeyWrapper`](/api/gesta_iac/seal/trait.KeyWrapper.html):
 a `StateKey` or a `Passphrase`. `Engine::open` seals an empty stage and refuses a plaintext one with
 rows; `Engine::seal` seals it. A sealed stage opens with any key its keyring holds. `Session::rekey`, `add_keys`, `remove_key` and
 `rotate_data_key` are what the `state rekey` commands call.
@@ -213,8 +213,8 @@ rows; `Engine::seal` seals it. A sealed stage opens with any key its keyring hol
 | part | how |
 |---|---|
 | data key | 32 random bytes per stage, from the operating system |
-| rows | XChaCha20-Poly1305 with a random 24-byte nonce, and `crucible-state-v1\0{stack}\0{stage}\0{fqn}` as associated data |
-| wrappings | XChaCha20-Poly1305, with `crucible-keyring-v1\0{stack}\0{stage}\0{data key id}` |
+| rows | XChaCha20-Poly1305 with a random 24-byte nonce, and `gesta-state-v1\0{stack}\0{stage}\0{fqn}` as associated data |
+| wrappings | XChaCha20-Poly1305, with `gesta-keyring-v1\0{stack}\0{stage}\0{data key id}` |
 | keyring `mac` | XChaCha20-Poly1305 under the active data key, over an empty message, with the keyring's fields as associated data |
 | key id | `key:` and the first 16 hex digits of SHA-256 over a fixed prefix and the key |
 | passphrase | Argon2id, 64 MiB, 3 passes, 1 lane, a random 16-byte salt kept in the wrapping |

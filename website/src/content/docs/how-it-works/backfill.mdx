@@ -17,11 +17,11 @@ Backfill makes three promises about a view or projection added after its aggrega
   history, and every merge key has applied it.
 
 Each holds because of one mechanism below. All of them run in the object protocol
-(`crucible-host`), the same on Durable Objects and in memory.
+(`gesta-host`), the same on Durable Objects and in memory.
 
 ## Cursors and the switch to live
 
-Each aggregate instance keeps one cursor per target in `crucible_routed`: its state (`lagging`,
+Each aggregate instance keeps one cursor per target in `gesta_routed`: its state (`lagging`,
 `holding` or `live`), the version it has routed through, and, while lagging, how far discovery has
 read. Every commit looks at the cursors of the targets the running build routes to:
 
@@ -29,7 +29,7 @@ read. Every commit looks at the cursors of the targets the running build routes 
 |---|---|
 | none, and the instance has no history | inserted `live` (or `holding` for a merge view); delivered as usual |
 | none, and the instance has history | inserted `lagging` from 0; dropped, and discovery scheduled |
-| `live` or `holding`, at the version before the commit | delivered (`holding`: kept back in `crucible_held`), and the cursor moves on |
+| `live` or `holding`, at the version before the commit | delivered (`holding`: kept back in `gesta_held`), and the cursor moves on |
 | `live` or `holding`, behind that version | turned `lagging` from where it stopped: a build that did not route the target committed in between |
 | `lagging` | dropped: discovery will read those events from history |
 
@@ -72,8 +72,8 @@ a walk never waits for a node to link itself in: a walk visits 273 nodes per agg
 empty node answers at once without writing anything.
 
 An instance lists itself at its first commit. One written before the directory existed lists itself
-when it upgrades, on first touch. `POST /_crucible/touch` reaches the rest by Durable Object id: an
-object reached by id reads its name from its own `crucible_meta`, and an id with no object behind it
+when it upgrades, on first touch. `POST /_gesta/touch` reaches the rest by Durable Object id: an
+object reached by id reads its name from its own `gesta_meta`, and an id with no object behind it
 writes nothing.
 [`directory seed`](/concepts/backfill/#seed-the-directory) feeds it every id the Cloudflare API
 lists for the Worker's classes, skipping objects that never stored anything.
@@ -138,7 +138,7 @@ through an outbox: retried, and applied once. A crash between two steps leaves a
 alarm resumes from. The same machinery as the rest of the runtime proves it
 ([Crash safety](/how-it-works/crash-safety/)), and the
 [interleaving explorer](/guides/exploring-schedules/) runs the backfill scenarios in
-`crucible-memory/tests/backfill.rs` and `merge.rs` under every schedule within bounds, with failed
+`gesta-memory/tests/backfill.rs` and `merge.rs` under every schedule within bounds, with failed
 deliveries, lost acknowledgements and crashes before and after any step. Each schedule must converge
 to the same state as the default schedule, apply every source's events once and in order, and never
 report a run complete before it is.

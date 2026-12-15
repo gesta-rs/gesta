@@ -11,7 +11,7 @@ cd do-worker && worker-build --release && npx wrangler@4 dev --port 8787        
 scripts/s02_atomicity.sh            # S0.1 + S0.2, default target http://127.0.0.1:8787
 scripts/s03_transport.sh            # S0.3
 cargo run -p spike-upload -- upload v1 && cargo run -p spike-upload -- enable-subdomain   # S0.4 (prod)
-scripts/s02_atomicity.sh https://crucible-spike.<subdomain>.workers.dev
+scripts/s02_atomicity.sh https://gesta-spike.<subdomain>.workers.dev
 ```
 
 ## S0.1: exporting a Durable Object class from a dependency's `macro_rules!` ✅

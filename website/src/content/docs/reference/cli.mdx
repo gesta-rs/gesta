@@ -1,12 +1,12 @@
 ---
 title: Command line
-description: The commands every crucible infra program understands.
+description: The commands every gesta infra program understands.
 sidebar:
   order: 3
 ---
 
-An infra program's `main` runs a `crucible_iac_cloudflare::Runner` (or its shorthand,
-`crucible_iac_cloudflare::run`), and gets this command line. `crucible_iac::Runner` gives the same
+An infra program's `main` runs a `gesta_iac_cloudflare::Runner` (or its shorthand,
+`gesta_iac_cloudflare::run`), and gets this command line. `gesta_iac::Runner` gives the same
 commands without `dev`, `directory` and `backfill`. The usage text below is generated from the
 code.
 
@@ -34,7 +34,7 @@ commands:
 
   plan and deploy take --refresh: read each resource in state first, so the plan creates what is
   missing (under its instance id) and updates what drifted. They take --adopt: take over a
-  resource found under a declared resource's name that is not this stage's. One whose crucible
+  resource found under a declared resource's name that is not this stage's. One whose gesta
   markers name this stage is taken over without it.
 
   state keygen [--write FILE]    print a new state key, or append it to a dotenv file
@@ -52,20 +52,20 @@ commands:
   state forget ID                remove a resource's row and leave the resource in the cloud
                                  (asks first unless --yes; never a protected one)
 
-The stage is --stage, else $CRUCIBLE_STAGE, else $USER.
+The stage is --stage, else $GESTA_STAGE, else $USER.
 
-The store is --state, else CRUCIBLE_STATE from the environment or any secret source, else the
-program's default, else local. A store is local (files under .crucible/state), cloudflare or
-cloudflare:NAME (the state Worker crucible-state[-NAME] on the account), or the https URL of a
-state Worker. A remote store needs CRUCIBLE_STATE_TOKEN from the environment or a secret source.
+The store is --state, else GESTA_STATE from the environment or any secret source, else the
+program's default, else local. A store is local (files under .gesta/state), cloudflare or
+cloudflare:NAME (the state Worker gesta-state[-NAME] on the account), or the https URL of a
+state Worker. A remote store needs GESTA_STATE_TOKEN from the environment or a secret source.
 unlock reads the secret sources only to find the store: --state local skips them.
 
-State is sealed (encrypted) with CRUCIBLE_STATE_KEY or CRUCIBLE_STATE_PASSPHRASE, from the
+State is sealed (encrypted) with GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE, from the
 environment or any secret source. With one set, a stage with no state is sealed by its first run,
 and a stage with state only by state seal: other commands refuse it until then. Once sealed, every
 run needs one of them. At a terminal, a sealed stage asks for its passphrase, and state seal asks
-for a new one when neither is set. state rekey takes the new key from CRUCIBLE_NEW_STATE_KEY or
-CRUCIBLE_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
+for a new one when neither is set. state rekey takes the new key from GESTA_NEW_STATE_KEY or
+GESTA_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
 
 --color is auto (the default), always or never. Under auto, output is coloured when it goes to a
 terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
@@ -78,14 +78,14 @@ FORCE_COLOR (non-empty, not 0) turns it on.
 Worker for each of them; `unprotect`, `unlock` and the `state` commands work on state alone.
 `deploy` and `destroy` show the plan and ask before applying it, unless `--yes` is given;
 `unprotect`, `state rekey` and `state rekey --remove` ask too. State lives in
-`.crucible/state/{stack}/{stage}/`; see [State](/infrastructure/state/) and
+`.gesta/state/{stack}/{stage}/`; see [State](/infrastructure/state/) and
 [Encrypted state](/infrastructure/encrypted-state/).
 
 The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad usage.
 
 ## Running locally
 
-`crucible_iac_cloudflare::run` adds `dev`:
+`gesta_iac_cloudflare::run` adds `dev`:
 
 {/* generated:begin dev */}
 
@@ -95,8 +95,8 @@ usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
 buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
-.crucible/dev/STAGE/ and touches nothing in the account. A stack that references other stages
-reads their outputs from the store --state or CRUCIBLE_STATE names, as deploy does.
+.gesta/dev/STAGE/ and touches nothing in the account. A stack that references other stages
+reads their outputs from the store --state or GESTA_STATE names, as deploy does.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.
 ```
 
@@ -106,7 +106,7 @@ reads their outputs from the store --state or CRUCIBLE_STATE names, as deploy do
 
 ## Backfill
 
-`crucible_iac_cloudflare::Runner` also adds two commands that reach a deployed model's admin
+`gesta_iac_cloudflare::Runner` also adds two commands that reach a deployed model's admin
 routes:
 
 {/* generated:begin admin */}
@@ -117,7 +117,7 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
                  [--url URL] [--state STORE] [--wait] [--color WHEN]
 
 directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
-Worker's classes through the Cloudflare API and posts their ids to /_crucible/touch, 100 at a
+Worker's classes through the Cloudflare API and posts their ids to /_gesta/touch, 100 at a
 time: an aggregate written before the directory existed lists itself and catches up the
 consumers it feeds. Run it after deploying the first version with backfill. Cloudflare's listing
 trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
@@ -128,9 +128,9 @@ way or complete is left as it is. backfill status prints where the run stands. -
 the run is complete, printing each change of state.
 
 The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
-from the store --state or CRUCIBLE_STATE names, as deploy does; --worker picks one of several by
+from the store --state or GESTA_STATE names, as deploy does; --worker picks one of several by
 its id. --url reaches another, such as one under wrangler dev.
-The Worker's admin routes must be on (CRUCIBLE_ADMIN). If the program names an admin key
+The Worker's admin routes must be on (GESTA_ADMIN). If the program names an admin key
 (Runner::admin_key) and the secret sources hold it, it is sent as Authorization: Bearer.
 ```
 
@@ -142,8 +142,8 @@ Objects; `backfill` needs only the Worker. Neither prints the Worker's URL. See
 
 ## The state Worker
 
-`crucible_iac_cloudflare::Runner` adds three commands for the account's state Worker, the remote
-store `CRUCIBLE_STATE=cloudflare` names:
+`gesta_iac_cloudflare::Runner` adds three commands for the account's state Worker, the remote
+store `GESTA_STATE=cloudflare` names:
 
 {/* generated:begin state-worker */}
 
@@ -154,9 +154,9 @@ usage: <program> state init [--state STORE] [--write FILE] [--history-days N] [-
        (each also takes --stage STAGE, whose secret sources it reads, and --color WHEN)
 
 state init deploys the state Worker for STORE, cloudflare or cloudflare:NAME (--state, else
-CRUCIBLE_STATE, else the program's default): the script crucible-state[-NAME] on the account
+GESTA_STATE, else the program's default): the script gesta-state[-NAME] on the account
 CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). It builds
-crucible-state-worker with worker-build. The Worker's token is CRUCIBLE_STATE_TOKEN from the
+gesta-state-worker with worker-build. The Worker's token is GESTA_STATE_TOKEN from the
 environment or a secret source; --write FILE makes a new one and appends it to that dotenv file.
 Running init again upgrades the Worker in place; every stage's state stays.
 
@@ -169,5 +169,5 @@ stage holds rows: destroy those stages' resources, or migrate them, first.
 {/* generated:end state-worker */}
 
 `init` and `destroy` need `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; `list` needs them to
-find a `cloudflare[:NAME]` store's URL, and only `CRUCIBLE_STATE_TOKEN` for a URL. None prints the
+find a `cloudflare[:NAME]` store's URL, and only `GESTA_STATE_TOKEN` for a URL. None prints the
 store's URL. See [State](/infrastructure/state/).

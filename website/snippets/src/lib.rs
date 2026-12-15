@@ -1,27 +1,27 @@
-//! The Rust side of crucible's docs site (`website/`).
+//! The Rust side of gesta's docs site (`website/`).
 //!
 //! - **Snippets.** Pages include code from compiled files by anchor: the lines between
 //!   `// ANCHOR: name` and `// ANCHOR_END: name`. Code the bank example does not show lives in this
 //!   crate's tests, one file per site section, so `cargo test --workspace` compiles and runs it.
 //! - **Generated reference.** Facts with one source in the code are rendered here from that source
 //!   and kept in their pages between `{/* generated:begin NAME */}` and
-//!   `{/* generated:end NAME */}`: the configuration vars (`crucible-cloudflare`'s `Config`), the
-//!   HTTP routes and headers (its `Router`), and the command-line usage (`crucible-iac` and
-//!   `crucible-iac-cloudflare`). `tests/reference.rs` fails when a page is stale, and
-//!   `UPDATE_DOCS=1 cargo test -p crucible-docs` rewrites it.
+//!   `{/* generated:end NAME */}`: the configuration vars (`gesta-cloudflare`'s `Config`), the
+//!   HTTP routes and headers (its `Router`), and the command-line usage (`gesta-iac` and
+//!   `gesta-iac-cloudflare`). `tests/reference.rs` fails when a page is stale, and
+//!   `UPDATE_DOCS=1 cargo test -p gesta-docs` rewrites it.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-const CONFIG_RS: &str = include_str!("../../../crates/crucible-cloudflare/src/config.rs");
-const ROUTER_RS: &str = include_str!("../../../crates/crucible-cloudflare/src/router.rs");
-const CLI_RS: &str = include_str!("../../../crates/crucible-iac/src/cli.rs");
-const DEV_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/dev.rs");
-const ADMIN_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/admin.rs");
-const REMOTE_RS: &str = include_str!("../../../crates/crucible-iac-cloudflare/src/remote.rs");
-const STATE_FRONT_RS: &str = include_str!("../../../crates/crucible-state/src/front.rs");
-const STATE_HTTP_RS: &str = include_str!("../../../crates/crucible-state/src/http.rs");
+const CONFIG_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/config.rs");
+const ROUTER_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/router.rs");
+const CLI_RS: &str = include_str!("../../../crates/gesta-iac/src/cli.rs");
+const DEV_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/dev.rs");
+const ADMIN_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/admin.rs");
+const REMOTE_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/remote.rs");
+const STATE_FRONT_RS: &str = include_str!("../../../crates/gesta-state/src/front.rs");
+const STATE_HTTP_RS: &str = include_str!("../../../crates/gesta-state/src/http.rs");
 
 /// One generated part of a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub fn regions() -> Result<Vec<Region>, String> {
     let state = tables(&doc_before(STATE_FRONT_RS, "pub fn route(")?);
     let [state_routes, state_errors] = state.as_slice() else {
         return Err(format!(
-            "crucible_state::front::route's docs hold {} tables, not 2 (routes, errors)",
+            "gesta_state::front::route's docs hold {} tables, not 2 (routes, errors)",
             state.len()
         ));
     };
@@ -79,7 +79,7 @@ pub fn replace_region(page: &str, name: &str, text: &str) -> Result<String, Stri
     Ok(format!("{head}\n\n{}\n\n{tail}", text.trim()))
 }
 
-/// The `CRUCIBLE_*` vars table from `Config`'s docs. Every var the code reads must be in it.
+/// The `GESTA_*` vars table from `Config`'s docs. Every var the code reads must be in it.
 fn configuration() -> Result<String, String> {
     let table = tables(&doc_before(CONFIG_RS, "pub struct Config")?)
         .into_iter()
@@ -164,12 +164,12 @@ fn tables(doc: &[String]) -> Vec<String> {
     found.into_iter().map(|table| table.join("\n")).collect()
 }
 
-/// Every `"CRUCIBLE_…"` string literal in `source`.
+/// Every `"GESTA_…"` string literal in `source`.
 fn quoted_vars(source: &str) -> Vec<String> {
     let mut vars: Vec<String> = source
-        .split("\"CRUCIBLE_")
+        .split("\"GESTA_")
         .skip(1)
-        .filter_map(|rest| rest.split_once('"').map(|(name, _)| format!("CRUCIBLE_{name}")))
+        .filter_map(|rest| rest.split_once('"').map(|(name, _)| format!("GESTA_{name}")))
         .filter(|var| var.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()))
         .collect();
     vars.sort();
@@ -220,14 +220,14 @@ mod tests {
         let regions = regions().unwrap();
         assert_eq!(regions.len(), 11);
         let config = &regions[0].text;
-        assert!(config.contains("`CRUCIBLE_STORAGE_BUDGET`"), "{config}");
+        assert!(config.contains("`GESTA_STORAGE_BUDGET`"), "{config}");
         assert!(regions[1].text.contains("POST /cmd/{aggregate}/{id}/{command}"));
-        assert!(regions[3].text.contains("`crucible-after`"), "{}", regions[3].text);
+        assert!(regions[3].text.contains("`gesta-after`"), "{}", regions[3].text);
         assert!(regions[4].text.contains("unprotect ID"), "{}", regions[4].text);
         assert!(regions[6].text.contains("directory seed"), "{}", regions[6].text);
         assert!(regions[7].text.contains("state destroy"), "{}", regions[7].text);
         assert!(regions[8].text.contains("`POST …/lease`"), "{}", regions[8].text);
-        assert!(regions[9].text.contains("`crucible-lease`"), "{}", regions[9].text);
+        assert!(regions[9].text.contains("`gesta-lease`"), "{}", regions[9].text);
         assert!(regions[10].text.contains("`lease_lost`"), "{}", regions[10].text);
     }
 }

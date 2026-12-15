@@ -4,7 +4,7 @@ Date: 2026-12-11. Status: approved in conversation, awaiting review of this writ
 
 ## Goal
 
-Give crucible a documentation site that stays true as the code changes, and an `AGENTS.md` that tells every agent
+Give gesta a documentation site that stays true as the code changes, and an `AGENTS.md` that tells every agent
 (and person) how the project works and how to keep its docs current. Today the only docs are the README, rustdoc,
 `docs/PLAN.md` and `spikes/FINDINGS.md`, and the README has already drifted: it still says M6 is planned.
 
@@ -23,7 +23,7 @@ Give crucible a documentation site that stays true as the code changes, and an `
 
 | Group | Pages |
 |---|---|
-| Start here | What crucible is; install the toolchain; quick start (a model and a story) |
+| Start here | What gesta is; install the toolchain; quick start (a model and a story) |
 | Tutorial: the bank | 1 the model; 2 stories; 3 a view and a policy; 4 a projection and a queue; 5 run under `dev`; 6 deploy; 7 bump a revision, with an upcaster; 8 long history and the archive. One concept per step. |
 | Concepts | Models and objects; aggregates (commands, `decide`, `evolve`); views; policies; D1 projections; queues; bindings; consistency tokens; revisions and upcasters; history, storage and the archive; ordering (causal stamps) |
 | Infrastructure | Stacks and resources; plan and apply (the plan ceiling); state; protecting resources; local `dev` |
@@ -36,7 +36,7 @@ Single sources:
 
 - `docs/PLAN.md` stays the roadmap and decision log. The site renders it; it is never copied.
 - "How it works" explains the guarantees as they stand. PLAN.md records why and when they changed.
-- The README becomes the front door: what crucible is, its status, a short taste of code, the commands to build and
+- The README becomes the front door: what gesta is, its status, a short taste of code, the commands to build and
   test, and links into the site. Depth lives on the site only.
 
 ## Build pipeline
@@ -55,23 +55,23 @@ and `// ANCHOR_END: withdraw` in that file (path relative to the repository root
 lines removed. A missing file or anchor fails the build. The marker convention is mdBook's.
 
 Snippets come from the bank first (the tutorial is the bank). What the bank does not show lives in a new workspace
-crate, `crucible-docs` (`website/snippets/`, `publish = false`), as tests, so `cargo test --workspace` compiles and
+crate, `gesta-docs` (`website/snippets/`, `publish = false`), as tests, so `cargo test --workspace` compiles and
 runs them. Worker-only (wasm) code comes from `bank-worker` or the conformance Worker, which wasm clippy already
 checks. Inline Rust in a page is allowed only for what cannot compile on its own, such as a `diff` of one change.
 
 ### Generated reference
 
-`crucible-docs` has a golden test that renders reference tables from their single source:
+`gesta-docs` has a golden test that renders reference tables from their single source:
 
-- configuration: the `CRUCIBLE_*` table in `crucible-cloudflare/src/config.rs`'s docs;
+- configuration: the `GESTA_*` table in `gesta-cloudflare/src/config.rs`'s docs;
 - HTTP API: the route table in `Router`'s docs and the header constants (`Idempotency-Key`, `x-correlation-id`,
-  `crucible-after`) in `crucible-cloudflare/src/router.rs` (`protocol.rs` holds the internal Worker-to-object
+  `gesta-after`) in `gesta-cloudflare/src/router.rs` (`protocol.rs` holds the internal Worker-to-object
   paths, which are not public);
-- CLI: the usage text in `crucible-iac` (`plan`, `deploy`, `destroy`, `outputs`, `unlock`, `unprotect`) and
-  `crucible-iac-cloudflare` (`dev`).
+- CLI: the usage text in `gesta-iac` (`plan`, `deploy`, `destroy`, `outputs`, `unlock`, `unprotect`) and
+  `gesta-iac-cloudflare` (`dev`).
 
 Each table is written into the page between `{/* generated:begin NAME */}` and `{/* generated:end NAME */}`. The
-test fails when a page's region differs from what it renders; `UPDATE_DOCS=1 cargo test -p crucible-docs` rewrites
+test fails when a page's region differs from what it renders; `UPDATE_DOCS=1 cargo test -p gesta-docs` rewrites
 the regions. Pages around the regions stay hand-written.
 
 ### Imported documents
@@ -84,7 +84,7 @@ pages are gitignored; the source files are unchanged.
 ### API docs
 
 `npm run api` runs `cargo doc --no-deps` for the library crates, with warnings denied, and copies the output to
-`website/public/api/` (gitignored). Every library crate, `crucible-cloudflare` included, documents natively.
+`website/public/api/` (gitignored). Every library crate, `gesta-cloudflare` included, documents natively.
 
 ### Commands and checks
 
@@ -102,7 +102,7 @@ Starlight's built-in Pagefind. `website/dist/`, `website/node_modules/` and `web
 
 `AGENTS.md` at the root; `CLAUDE.md` contains only `@AGENTS.md`. Sections:
 
-1. What crucible is, and a glossary of concepts (domain and IaC).
+1. What gesta is, and a glossary of concepts (domain and IaC).
 2. Repository map: each crate's job, wasm or native, the dependency direction, where tests live.
 3. Engineering doctrine: pure sync domain functions; nothing async in the commit section; no panics on the write path;
    SQL portable across rusqlite and Durable Object SQLite; client numbers untrusted; integers below 2^53; multi-step
@@ -110,7 +110,7 @@ Starlight's built-in Pagefind. `website/dist/`, `website/node_modules/` and `web
    doctrine (observe, ensure, sync; idempotent delete; bounded retries of eventual consistency; the plan ceiling;
    `STABLE_ATTRS`).
 4. Verification ladder: offline, `wrangler dev`, the real account, with commands and known footguns.
-5. Cloudflare account safety: only resources crucible created; no tokens, account ids or subdomains in output;
+5. Cloudflare account safety: only resources gesta created; no tokens, account ids or subdomains in output;
    cleanup verified through the REST API.
 6. Keeping docs current: sources of truth; a change table (kind of change → what to update) applied in the same
    commit; milestone completion (PLAN.md done section, README status, roadmap page); never hand-edit generated
@@ -127,7 +127,7 @@ resource factory, PR and release-note conventions (no remote or releases yet; ad
 - `cargo test --workspace` passes, including the snippets crate and the generated-reference test;
   `cargo clippy --workspace --all-targets -- -D warnings` is clean.
 - `npm run build` passes with link validation on, and emits `llms.txt` and `/api/`.
-- Mutation checks: renaming an anchor fails the site build; editing a `CRUCIBLE_*` row in `config.rs` without
+- Mutation checks: renaming an anchor fails the site build; editing a `GESTA_*` row in `config.rs` without
   `UPDATE_DOCS=1` fails the golden test; a link to a missing page or anchor fails the build.
 - A local preview of the landing page, a tutorial step, a generated reference page and the rendered PLAN.md.
 

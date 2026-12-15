@@ -9,7 +9,7 @@ sidebar:
 Object classes it defines and whether it is served on workers.dev. It registers as
 `Cloudflare.WorkerScript`.
 
-For a crucible model's Worker, declare a [`DomainWorker`](/reference/providers/domain-worker/)
+For a gesta model's Worker, declare a [`DomainWorker`](/reference/providers/domain-worker/)
 instead: it builds the Worker and fills these props from the model's manifest.
 
 ## Declaring one
@@ -20,7 +20,7 @@ instead: it builds the Worker and fills these props from the model's manifest.
 `WorkerScript::new` takes the main module and the compatibility date. The `.d1`, `.queue` and `.r2`
 bindings take another resource's handle, so the script is applied after the database, queue and
 bucket exist. `.var` binds plain text; `.secret` binds a
-[`Secret`](/api/crucible_iac/struct.Secret.html), which state and plans record only as its name and
+[`Secret`](/api/gesta_iac/struct.Secret.html), which state and plans record only as its name and
 a hash.
 
 `.durable_object(binding, class)` declares a Durable Object class the script defines, stored in
@@ -58,14 +58,14 @@ The `.d1`, `.queue` and `.r2` builders accept the model's typed constants (`Bind
 | attribute | type | stable | value |
 |---|---|---|---|
 | `name` | `String` | yes | the script's name |
-| `etag` | `Option<String>` | no | changes with every upload of its code, crucible's or anyone's |
+| `etag` | `Option<String>` | no | changes with every upload of its code, gesta's or anyone's |
 | `durable_object_classes` | `Vec<String>` | no | the classes uploaded, sorted; not observed |
 | `secrets` | `Vec<String>` | no | the names of its secret bindings, sorted |
 | `url` | `Option<String>` | no | the workers.dev URL, when `workers_dev` is on |
 | `compatibility_date` | `String` | no | as the script reports it |
 | `compatibility_flags` | `Vec<String>` | no | sorted |
 | `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class, database id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
-| `tags` | `Vec<String>` | no | sorted: crucible's markers and any others |
+| `tags` | `Vec<String>` | no | sorted: gesta's markers and any others |
 | `observability` | `bool` | no | whether Workers Logs is on |
 | `workers_dev` | `bool` | no | whether the workers.dev route is on |
 
@@ -83,15 +83,15 @@ Secrets are compared by name: Cloudflare never returns a value.
 Cloudflare does not report a script's Durable Object classes, so a read keeps the recorded ones
 (`UNOBSERVED`). [`drift`](/infrastructure/drift/) lists them as unchecked.
 
-Every upload tags the script with five markers: `crucible`, `crucible:stack:{stack}`,
-`crucible:stage:{stage}`, `crucible:fqn:{id}` and `crucible:instance:{instance}`. The tags decide
+Every upload tags the script with five markers: `gesta`, `gesta:stack:{stack}`,
+`gesta:stage:{stage}`, `gesta:fqn:{id}` and `gesta:instance:{instance}`. The tags decide
 whose it is:
 
 | tags | owner |
 |---|---|
 | stack and stage name this stage, and the fqn tag names this resource or is absent | `Ours` |
-| any crucible tag names something else | `Other`, such as `web/prod api` |
-| no crucible tags | `Unmarked` |
+| any gesta tag names something else | `Other`, such as `web/prod api` |
+| no gesta tags | `Unmarked` |
 
 A script made before the fqn tag existed has only the stack and stage tags, and still counts as
 the stage's.
@@ -133,13 +133,13 @@ Removing a Durable Object class from a deployed script would delete that class's
 apply refuses it before sending anything:
 `removing Durable Object classes [..] from script {script} would delete their data`. Keep the class
 declared, or destroy the script. To keep a script's objects through any change, protect it with
-[`Stack::protect`](/api/crucible_iac/struct.Stack.html#method.protect); see
+[`Stack::protect`](/api/gesta_iac/struct.Stack.html#method.protect); see
 [Protecting resources](/infrastructure/protecting-resources/).
 
 ## Nuke
 
 [`nuke`](/infrastructure/nuke/) lists the account's scripts and finds the stage's by their
-`crucible:stack:` and `crucible:stage:` tags. Scripts rank 1: after their queue consumers, before
+`gesta:stack:` and `gesta:stage:` tags. Scripts rank 1: after their queue consumers, before
 what they bind. Each line notes the Durable Object namespaces the delete takes with it, such as
 `with Durable Object namespace BankDomain (its data)`.
 
@@ -169,7 +169,7 @@ All paths are under `/accounts/{account_id}`.
 | `DELETE /workers/scripts/{name}?force=true` | delete |
 | `GET /workers/durable_objects/namespaces` | nuke: the namespaces a delete takes with it |
 
-Rustdoc: [`WorkerScript`](/api/crucible_iac_cloudflare/struct.WorkerScript.html),
-[`WorkerScripts`](/api/crucible_iac_cloudflare/struct.WorkerScripts.html),
-[`Module`](/api/crucible_iac_cloudflare/struct.Module.html),
-[`Binding`](/api/crucible_iac_cloudflare/enum.Binding.html).
+Rustdoc: [`WorkerScript`](/api/gesta_iac_cloudflare/struct.WorkerScript.html),
+[`WorkerScripts`](/api/gesta_iac_cloudflare/struct.WorkerScripts.html),
+[`Module`](/api/gesta_iac_cloudflare/struct.Module.html),
+[`Binding`](/api/gesta_iac_cloudflare/enum.Binding.html).

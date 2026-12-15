@@ -63,7 +63,7 @@ GET /view/SkuSummary/sku-1
 ```
 
 From Rust, `domain.view::<SkuSummary>("sku-1")` returns the same, typed. It is one of the
-[`DomainExt`](/api/crucible_host/trait.DomainExt.html) calls, which a Worker's `Client`, the
+[`DomainExt`](/api/gesta_host/trait.DomainExt.html) calls, which a Worker's `Client`, the
 in-memory platform and the HTTP client `Http` all offer.
 
 A view is updated after the command commits, by a delivery from the aggregate's outbox, so a read

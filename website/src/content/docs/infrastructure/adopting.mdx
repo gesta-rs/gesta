@@ -1,6 +1,6 @@
 ---
 title: Adopting resources
-description: A deploy never takes over a resource that is not its stage's; --adopt does, on purpose, and crucible's markers recover lost state without it.
+description: A deploy never takes over a resource that is not its stage's; --adopt does, on purpose, and gesta's markers recover lost state without it.
 sidebar:
   order: 11
 ---
@@ -20,7 +20,7 @@ under the name the create would use, and finds it:
 
 ```text
 error: the stack is invalid:
-  - "archive": a Example.Bucket already exists under its name and is not this stage's: it has no crucible markers; deploy with --adopt to take it over
+  - "archive": a Example.Bucket already exists under its name and is not this stage's: it has no gesta markers; deploy with --adopt to take it over
 ```
 
 Every such resource is reported at once, and nothing is applied.
@@ -37,7 +37,7 @@ cargo run -p bank-infra -- deploy --adopt --stage alice
 
 ```text
 Plan for shop/dev:
-  ~ adopt                      archive  Example.Bucket  (--adopt: it has no crucible markers)
+  ~ adopt                      archive  Example.Bucket  (--adopt: it has no gesta markers)
 0 to create, 0 to update, 0 to replace, 0 to delete, 1 to adopt, 0 unchanged.
   ~ adopt                      archive  done
 1 done, 0 failed, 0 blocked, 0 deferred.
@@ -58,8 +58,8 @@ the stage made.
 
 | resource | marker |
 |---|---|
-| `WorkerScript` | the tags `crucible:stack:{stack}`, `crucible:stage:{stage}`, `crucible:fqn:{id}` and `crucible:instance:{instance}` |
-| `StoreSecret` | the comment `crucible {stack}/{stage} {id}` |
+| `WorkerScript` | the tags `gesta:stack:{stack}`, `gesta:stage:{stage}`, `gesta:fqn:{id}` and `gesta:instance:{instance}` |
+| `StoreSecret` | the comment `gesta {stack}/{stage} {id}` |
 | `D1Database`, `Queue`, `R2Bucket` | none; a derived name carries the instance id, so only a fixed name needs `--adopt` |
 | `QueueConsumer` | none; it is the stage's when its queue and script are |
 

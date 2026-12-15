@@ -37,12 +37,12 @@ A named subject is 1 to 128 bytes of `[A-Za-z0-9._:-]`. It is stored in plain te
 so it is an opaque id, never personal data itself. The bank names each owner's subject
 `owner:{owner}`.
 
-On the wire a sealed value is a `$crucible:sealed` sentinel:
+On the wire a sealed value is a `$gesta:sealed` sentinel:
 
 ```json
-{"$crucible:sealed": {"to": "s:owner:ann", "plain": "Ann Smith"}}
-{"$crucible:sealed": {"to": "s:owner:ann", "box": "v1.<nonce>.<ciphertext>"}}
-{"$crucible:sealed": {"to": "s:owner:ann", "forgotten": true}}
+{"$gesta:sealed": {"to": "s:owner:ann", "plain": "Ann Smith"}}
+{"$gesta:sealed": {"to": "s:owner:ann", "box": "v1.<nonce>.<ciphertext>"}}
+{"$gesta:sealed": {"to": "s:owner:ann", "forgotten": true}}
 ```
 
 A client sends only `plain`. The object seals it once, before `decide`, and every copy after that is
@@ -80,12 +80,12 @@ tombstone, for good. From then on:
 - a command that seals under the subject is refused with `410`;
 - forgetting it again changes nothing.
 
-`Memory`, the Worker's `Client` and `crucible-client`'s `Http` all implement it. `Http` sends it
-through `POST /_crucible/forget`, one of the admin routes.
+`Memory`, the Worker's `Client` and `gesta-client`'s `Http` all implement it. `Http` sends it
+through `POST /_gesta/forget`, one of the admin routes.
 
 ## Forget from a policy
 
-```rust snippet="crates/crucible-conformance/src/fixture/profile.rs#shredder"
+```rust snippet="crates/gesta-conformance/src/fixture/profile.rs#shredder"
 ```
 
 `Effects::forget(subject)` in a policy, and `Steps::forget(subject)` in a saga, forget a named
@@ -126,7 +126,7 @@ native client. For each value it answers `Revealed::Value`, `Revealed::Forgotten
 
 | `RevealError` | cause |
 |---|---|
-| `Tampered` | the box does not open under its subject's key: altered, moved from another subject, or not one crucible sealed |
+| `Tampered` | the box does not open under its subject's key: altered, moved from another subject, or not one gesta sealed |
 | `UnknownRoot(id)` | the key is wrapped by a root key the vault does not hold |
 | `Unavailable` | the key's holder could not be asked |
 
@@ -142,7 +142,7 @@ A reveal always asks the key's holder, never a cache, so a forget is seen at onc
 plaintext or its `forgotten` form. Only a router with `reveal_views` serves it, and the hook decides
 who may see what: `403` when it refuses, `400` without a hook, and `502` naming the subject when a
 value cannot be revealed. Each distinct subject in the state costs one call to its key's holder.
-`crucible-client` reads it with `Http::read_revealed`.
+`gesta-client` reads it with `Http::read_revealed`.
 
 ## The vault
 

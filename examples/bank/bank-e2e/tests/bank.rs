@@ -92,7 +92,7 @@ impl Bank {
 
     /// Event kinds in account `id`'s stream (admin route).
     fn kinds(&self, id: &str) -> Vec<String> {
-        let (status, body) = self.get(&format!("/_crucible/events/Account/{id}"));
+        let (status, body) = self.get(&format!("/_gesta/events/Account/{id}"));
         assert_eq!(status, 200, "events {id}: {body}");
         body.as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap().to_string()).collect()
     }
@@ -276,7 +276,7 @@ fn a_long_history_reads_back_whole_and_in_order() {
     let bank = bank();
     let deposits = history_deposits();
     let id = std::env::var("BANK_HISTORY_ACCOUNT").unwrap_or_else(|_| fresh("history"));
-    let account = format!("/_crucible/read/agg/Account/{id}");
+    let account = format!("/_gesta/read/agg/Account/{id}");
     if bank.get(&account).1["version"] == json!(0) {
         bank.open(&id, "historian");
         for n in 0..deposits {
@@ -306,7 +306,7 @@ fn a_long_history_reads_back_whole_and_in_order() {
     let mut seqs = Vec::new();
     loop {
         let after = seqs.last().copied().unwrap_or(0);
-        let (status, page) = bank.get(&format!("/_crucible/events/Account/{id}?after={after}"));
+        let (status, page) = bank.get(&format!("/_gesta/events/Account/{id}?after={after}"));
         assert_eq!(status, 200, "events after {after}: {page}");
         let page = page.as_array().unwrap().clone();
         if page.is_empty() {

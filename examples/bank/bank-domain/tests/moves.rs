@@ -7,9 +7,9 @@ use bank_domain::{
     OwnerBalance, OwnerTotal, Pay, Paying, Rejection, Transfer, WELCOME_BONUS,
     definition_with_late_consumers, model,
 };
-use crucible_core::{Address, Command, Decision, SendMeta, View, derive_id};
-use crucible_host::{CommandRequest, CommandResponse, DecideRequest};
-use crucible_memory::{Memory, Story};
+use gesta_core::{Address, Command, Decision, SendMeta, View, derive_id};
+use gesta_host::{CommandRequest, CommandResponse, DecideRequest};
+use gesta_memory::{Memory, Story};
 use serde_json::{Value, json};
 
 fn bank() -> Story {

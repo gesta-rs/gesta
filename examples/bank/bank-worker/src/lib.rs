@@ -1,5 +1,5 @@
 //! The bank on Cloudflare: [`bank_domain`]'s objects in one Durable Object class, behind
-//! Crucible's generic HTTP routes (`POST /cmd/Account/{id}/{command}` with an `Idempotency-Key`,
+//! Gesta's generic HTTP routes (`POST /cmd/Account/{id}/{command}` with an `Idempotency-Key`,
 //! for `Open`, `Deposit`, `Withdraw` and `Transfer`, and
 //! `GET /view/AccountSummary/{id}[?after=<token>]`), plus routes reading the ledger database:
 //! - `GET /accounts[?id={id}]`: the [`bank_domain::Accounts`] projection, the last 100 accounts
@@ -18,10 +18,10 @@
 //! /view/Payments/{payment}?reveal=1` reveals a payment's memos to anyone who holds it.
 
 use bank_domain::{ACCESS_KEY, Alert, LEDGER, record_alert};
-use crucible_cloudflare::{
+use gesta_cloudflare::{
     Bindings, Client, Domain, ModelFn, Revealed, Router, SecretError, consume, query, secret,
 };
-use crucible_core::{Json, Queued, Statement, View};
+use gesta_core::{Json, Queued, Statement, View};
 use serde_json::json;
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
@@ -33,7 +33,7 @@ const MODEL: ModelFn = bank_domain::definition;
 const MODEL: ModelFn = bank_domain::definition_with_late_consumers;
 
 // ANCHOR: export-model
-crucible_cloudflare::export_model!(class = BankDomain, model = MODEL);
+gesta_cloudflare::export_model!(class = BankDomain, model = MODEL);
 // ANCHOR_END: export-model
 
 #[event(fetch)]
@@ -97,7 +97,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Err(error) => return Response::error(error.to_string(), 500),
     };
     // Admin routes (every object's state, dead letters) only when the deployment opts in.
-    let admin = env.var("CRUCIBLE_ADMIN").is_ok_and(|v| v.to_string() == "1");
+    let admin = env.var("GESTA_ADMIN").is_ok_and(|v| v.to_string() == "1");
     Router::new(&client)
         .admin(admin)
         // ANCHOR: reveal-views

@@ -28,8 +28,8 @@ instead, which adds consumers that [backfill](/concepts/backfill/) fills from th
 
 `Client` reaches the model's objects through the Durable Object binding. `Router` serves them over
 HTTP: `POST /cmd/{aggregate}/{id}/{command}` sends a command and `GET /view/{view}/{key}` reads a
-view. `.admin(…)` adds the `/_crucible/*` routes, which expose every object's state; the bank turns
-them on when its `CRUCIBLE_ADMIN` var is `1`. `.reveal_views(…)` comes with
+view. `.admin(…)` adds the `/_gesta/*` routes, which expose every object's state; the bank turns
+them on when its `GESTA_ADMIN` var is `1`. `.reveal_views(…)` comes with
 [Personal data](/tutorial/personal-data/). Before the router, the bank's `fetch` answers
 `GET /accounts`, `GET /alerts` and `GET /movements` from the ledger. Every route is on the
 [HTTP API](/reference/http-api/) page.
@@ -83,7 +83,7 @@ Worker's url, which is known once it is deployed.
 
 `stack.is_dev()` is true when the stack runs under `dev`. The bank then sets vars for short call
 timeouts and fast retries, so that tests under injected faults converge in seconds. Every
-`CRUCIBLE_*` var is on the [Configuration](/reference/configuration/) page.
+`GESTA_*` var is on the [Configuration](/reference/configuration/) page.
 
 ## Run it
 
@@ -91,13 +91,13 @@ timeouts and fast retries, so that tests under injected faults converge in secon
 cargo run -p bank-infra -- dev --port 8788
 ```
 
-`dev` runs the stack program and renders `.crucible/dev/<stage>/wrangler.jsonc` from what it
+`dev` runs the stack program and renders `.gesta/dev/<stage>/wrangler.jsonc` from what it
 declares: the Durable Object class, the ledger and its migrations, the queue and its consumer, the
 archive bucket and the vars. It applies the migrations to the local database, then runs
-`wrangler dev` on port 8788. The stage is `--stage`, else `$CRUCIBLE_STAGE`, else `$USER`. `dev`
+`wrangler dev` on port 8788. The stage is `--stage`, else `$GESTA_STAGE`, else `$USER`. `dev`
 needs no Cloudflare credentials and touches nothing in your account. Without `BANK_ACCESS_KEY`
 set, the local bank asks for no key. Without `BANK_VAULT_ROOT`, `dev` makes a local root and keeps
-it in `.crucible/dev/<stage>/vault-root`
+it in `.gesta/dev/<stage>/vault-root`
 ([A local vault root](/infrastructure/local-dev/#a-local-vault-root)).
 
 ## Open an account
@@ -162,7 +162,7 @@ Arguments after `--` go to `wrangler dev`. These make 30% of deliveries fail and
 acknowledgements; every end-to-end test must still pass:
 
 ```bash
-cargo run -p bank-infra -- dev --port 8788 -- --var CRUCIBLE_FAULT_DELIVER:0.3 --var CRUCIBLE_FAULT_ACK:0.3
+cargo run -p bank-infra -- dev --port 8788 -- --var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3
 ```
 
 See [Chaos runs](/guides/chaos-runs/).

@@ -7,7 +7,7 @@ sidebar:
 
 `QueueConsumer` makes a Worker script the consumer of a queue. It registers as
 `Cloudflare.QueueConsumer`. A queue takes one Worker consumer, and the script must have a `queue`
-handler; in a crucible Worker, that handler calls `crucible_cloudflare::consume`.
+handler; in a gesta Worker, that handler calls `gesta_cloudflare::consume`.
 
 ## Declaring one
 
@@ -118,6 +118,6 @@ All paths are under `/accounts/{account_id}`.
 | `DELETE /queues/{queue_id}/consumers/{id}` | delete |
 | `GET /queues/{queue_id}/consumers/{id}` | wait until deleted |
 
-Rustdoc: [`QueueConsumer`](/api/crucible_iac_cloudflare/struct.QueueConsumer.html),
-[`ConsumerSettings`](/api/crucible_iac_cloudflare/struct.ConsumerSettings.html),
-[`QueueConsumers`](/api/crucible_iac_cloudflare/struct.QueueConsumers.html).
+Rustdoc: [`QueueConsumer`](/api/gesta_iac_cloudflare/struct.QueueConsumer.html),
+[`ConsumerSettings`](/api/gesta_iac_cloudflare/struct.ConsumerSettings.html),
+[`QueueConsumers`](/api/gesta_iac_cloudflare/struct.QueueConsumers.html).

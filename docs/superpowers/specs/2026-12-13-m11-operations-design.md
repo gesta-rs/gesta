@@ -10,7 +10,7 @@ where they differ, this spec wins and PLAN.md is updated to match.
 | Scope | Drift, adoption, retain and nuke. Durable Object class renames, deletes and transfers move to a milestone of their own (M17). |
 | How a provider reads the cloud | `read` returns the resource's attrs as the cloud reports them, or `Gone`, with an ownership verdict. Drift compares them with the stored attrs, as Alchemy does. |
 | How drift is repaired | `plan --refresh` and `deploy --refresh`: the program runs, every resource is read, and drift becomes an ordinary update through the normal plan, confirmation and plan ceiling. `drift` itself only reads and reports. |
-| What marks a resource as crucible's | Native markers only. Worker tags (stack, stage, fqn, instance) and the store secret's comment. D1, queues, consumers and R2 are owned through state: their recorded id, or a name that carries the row's instance suffix. |
+| What marks a resource as gesta's | Native markers only. Worker tags (stack, stage, fqn, instance) and the store secret's comment. D1, queues, consumers and R2 are owned through state: their recorded id, or a name that carries the row's instance suffix. |
 | Nuke and state | Nuke uses the stage's state when it opens: protected and retained resources are kept, and the rows of what it deleted are removed. Without state, it lists every resource whose markers or name shape match. It is a dry run unless `--yes`. |
 
 Rejected:
@@ -79,25 +79,25 @@ pub trait Provider<R: Resource>: 'static {
 
 - Workers are read through the legacy endpoints the provider already uploads with. Cloudflare has marked
   them deprecated with no end date; moving the provider to the new Workers API is a follow-up.
-- The Worker's `etag` catches code uploaded outside crucible. Its secrets are compared by name only.
+- The Worker's `etag` catches code uploaded outside gesta. Its secrets are compared by name only.
 - A D1 database's location hint is set at create and never reported back, so it stays a prop only.
 
 ### Ownership
 
 | Provider | `Ours` when | `Other` when | Otherwise |
 |---|---|---|---|
-| `WorkerScript` | its `crucible:stack:` and `crucible:stage:` tags name this stage, and its `crucible:fqn:` tag names this fqn or is absent (a Worker made before M11) | crucible tags name another stage or fqn | `Unmarked` |
-| `StoreSecret` | its comment is `crucible {stack}/{stage} {fqn}` for this row | the comment names another | `Unmarked` |
+| `WorkerScript` | its `gesta:stack:` and `gesta:stage:` tags name this stage, and its `gesta:fqn:` tag names this fqn or is absent (a Worker made before M11) | gesta tags name another stage or fqn | `Unmarked` |
+| `StoreSecret` | its comment is `gesta {stack}/{stage} {fqn}` for this row | the comment names another | `Unmarked` |
 | `D1Database`, `Queue`, `R2Bucket` | it was found by the row's recorded id, or its name carries the row's instance suffix | never | `Unmarked` |
 | `QueueConsumer` | it was found by the row's recorded id, or it joins the queue and script its props name (both this stage's) | never | `Unmarked` |
 | `SecretsStore` | always: the account's one store is adopted by design and never deleted | never | |
 | `GeneratedSecret` | always | never | |
 
-- **Worker tags.** Every upload sends `crucible`, `crucible:stack:{stack}`, `crucible:stage:{stage}`,
-  `crucible:fqn:{fqn}` and `crucible:instance:{instance}`: five tags. Tags may not contain `,` or `&`;
+- **Worker tags.** Every upload sends `gesta`, `gesta:stack:{stack}`, `gesta:stage:{stage}`,
+  `gesta:fqn:{fqn}` and `gesta:instance:{instance}`: five tags. Tags may not contain `,` or `&`;
   stack, stage and fqn segments cannot, by `names.rs`.
 - **The store secret's comment** is sent on every update too, not only on create.
-- **The state Worker** deploys as stack `crucible`, stage `state`, fqn `worker`, on a throwaway
+- **The state Worker** deploys as stack `gesta`, stage `state`, fqn `worker`, on a throwaway
   `MemoryStore`. Every `state init` is therefore a create that finds its own script: `Ours` by its tags,
   adopted without a flag. A state Worker made before M11 has no fqn tag and still counts as ours.
 
@@ -170,7 +170,7 @@ pub trait Provider<R: Resource>: 'static {
 - The plan error reports every such resource at once: "api: a Cloudflare.WorkerScript named shop-api
   already exists and is not this stage's (tags name web/prod api); deploy with --adopt to take it over".
 - A fixed-name D1 database, queue or bucket found without a row is always `Unmarked`, so it always needs
-  `--adopt`, even if crucible made it before state was lost.
+  `--adopt`, even if gesta made it before state was lost.
 - A probe whose props hold a reference not yet known cannot name the resource. Its check moves to apply.
 - **`--adopt` applies to the whole run** (plan and deploy). The plan names each adoption; the deploy
   question counts them: "Deploy bank/m11? This deletes 1 resource and takes over 1."
@@ -192,7 +192,7 @@ pub trait Provider<R: Resource>: 'static {
 - A row's `protected: bool` becomes `removal: Removal`, one of `destroy` (the default), `retain` or
   `protect`.
 - **Row format 2.** Rows written by M11 carry `format: 2`, so an older binary refuses them ("written by a
-  newer crucible") instead of silently dropping `retain`. Format-1 rows still read: `protected: true` maps
+  newer gesta") instead of silently dropping `retain`. Format-1 rows still read: `protected: true` maps
   to `protect`, `false` to `destroy`.
 - A policy change alone is a no-op step that rewrites the row, shown as "(and retain)", "(and protect)" or
   "(and destroy)" as protect is today.
@@ -213,7 +213,7 @@ pub trait Provider<R: Resource>: 'static {
 
 ### `nuke [--stage S] [--state VALUE] [--yes] [--empty-buckets]`
 
-- A command of `crucible-iac`'s CLI, generic over providers. It does not run the program; the stack name
+- A command of `gesta-iac`'s CLI, generic over providers. It does not run the program; the stack name
   is the program's.
 - Without `--yes` it lists and stops. With `--yes` it lists, then deletes.
 
@@ -236,7 +236,7 @@ const NUKE_RANK: u8;       // lower deletes first
 | Provider | Candidates | Rank |
 |---|---|---|
 | `QueueConsumer` | consumers of candidate queues, and consumers whose script is a candidate Worker | 0 |
-| `WorkerScript` | scripts whose `crucible:stack:` and `crucible:stage:` tags name the scope; the note names the script's Durable Object namespaces, whose data goes with it | 1 |
+| `WorkerScript` | scripts whose `gesta:stack:` and `gesta:stage:` tags name the scope; the note names the script's Durable Object namespaces, whose data goes with it | 1 |
 | `StoreSecret` | secrets whose comment names the scope | 2 |
 | `Queue`, `D1Database`, `R2Bucket` | names of the exact shape: the cleaned `{stack}-{stage}-` prefix, then any characters, then `-` and 8 lowercase base32 characters, at most 63 long. R2 is listed in every jurisdiction. | 3 |
 | `SecretsStore`, `GeneratedSecret` | none, ever | — |
@@ -277,11 +277,11 @@ Dry run: nothing was deleted. Run again with --yes to delete 2 resources.
 
 | Command or flag | Where | What |
 |---|---|---|
-| `drift` | `crucible-iac` | Part 2 |
+| `drift` | `gesta-iac` | Part 2 |
 | `--refresh` | `plan`, `deploy` | Part 2 |
 | `--adopt` | `plan`, `deploy` | Part 3 |
-| `state forget ID [--yes]` | `crucible-iac` | Part 4 |
-| `nuke [--yes] [--empty-buckets]` | `crucible-iac` | Part 5 |
+| `state forget ID [--yes]` | `gesta-iac` | Part 4 |
+| `nuke [--yes] [--empty-buckets]` | `gesta-iac` | Part 5 |
 
 The `USAGE` text, the generated CLI reference and the infrastructure pages change with them.
 
@@ -293,7 +293,7 @@ adoption, retain and nuke, and the bank for drift and refresh.
 ## Verification
 
 Offline:
-- **The fake account** (`crucible-iac-cloudflare/tests/support`) stores tags, compatibility settings,
+- **The fake account** (`gesta-iac-cloudflare/tests/support`) stores tags, compatibility settings,
   observability, etags and comments. It gains routes for script settings, the script list, script secrets,
   the subdomain, the R2 bucket list and location, and Durable Object namespaces, plus helpers that change
   it out-of-band.

@@ -1,0 +1,112 @@
+//! D1: where an object's drain applies projections' statements, and typed binding lookups.
+
+use std::{pin::pin, time::Duration};
+
+use futures_util::future::{Either, select};
+use gesta_core::{
+    Json, SqlArg, Statement,
+    bindings::{Binding, D1, Queue},
+};
+use gesta_host::{
+    Lane, LaneReport,
+    projections::{self, Database},
+};
+use worker::{D1Database, Delay, Env, wasm_bindgen::JsValue};
+
+/// Typed lookups of the bindings a model declares (`env.d1_of(LEDGER)`), so a binding's name
+/// and kind come from the same const the model and the deployment use.
+pub trait Bindings {
+    fn d1_of(&self, binding: Binding<D1>) -> worker::Result<D1Database>;
+    fn queue_of<M>(&self, binding: Binding<Queue<M>>) -> worker::Result<worker::Queue>;
+}
+
+impl Bindings for Env {
+    fn d1_of(&self, binding: Binding<D1>) -> worker::Result<D1Database> {
+        self.d1(binding.name())
+    }
+
+    fn queue_of<M>(&self, binding: Binding<Queue<M>>) -> worker::Result<worker::Queue> {
+        self.queue(binding.name())
+    }
+}
+
+/// A D1 error's message and cause, as text (`worker::Error`'s `Display` prints a debug dump).
+pub fn error_text(error: worker::Error) -> String {
+    match error {
+        worker::Error::D1(error) => {
+            let message: String = AsRef::<worker::js_sys::Error>::as_ref(&error).message().into();
+            match error.cause() {
+                cause if cause == "unknown error" || message.contains(&cause) => message,
+                cause => format!("{message}: {cause}"),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn arg(value: &SqlArg) -> JsValue {
+    match value {
+        SqlArg::Null => JsValue::NULL,
+        // Sql::exec refuses integers a JavaScript number cannot hold.
+        #[allow(clippy::cast_precision_loss)]
+        SqlArg::Integer(n) => JsValue::from_f64(*n as f64),
+        SqlArg::Real(x) => JsValue::from_f64(*x),
+        SqlArg::Text(text) => JsValue::from_str(text),
+    }
+}
+
+struct Db {
+    db: D1Database,
+    timeout: Duration,
+}
+
+impl Database for Db {
+    async fn batch(&self, statements: Vec<Statement>) -> Result<Vec<Vec<Json>>, String> {
+        let mut prepared = Vec::with_capacity(statements.len());
+        for statement in &statements {
+            let params: Vec<JsValue> = statement.params.iter().map(arg).collect();
+            let bound = self.db.prepare(&statement.sql).bind(&params).map_err(error_text)?;
+            prepared.push(bound);
+        }
+        let batch = self.db.batch(prepared);
+        let results = match select(pin!(batch), pin!(Delay::from(self.timeout))).await {
+            Either::Left((results, _)) => results.map_err(error_text)?,
+            Either::Right(((), _)) => {
+                return Err(format!("no answer in {} ms", self.timeout.as_millis()));
+            }
+        };
+        let mut rows = Vec::with_capacity(results.len());
+        for result in &results {
+            if let Some(error) = result.error() {
+                return Err(error);
+            }
+            rows.push(result.results::<Json>().map_err(error_text)?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Apply a `d1:` lane to the database bound as `name` (see `gesta_host::projections`).
+pub(crate) async fn apply_lane(
+    env: &Env,
+    name: &str,
+    lane: &Lane,
+    timeout: Duration,
+) -> LaneReport {
+    match env.d1(name) {
+        Ok(db) => projections::apply_lane(&Db { db, timeout }, lane).await,
+        // A missing binding is a deployment mistake; retry, so fixing the binding recovers.
+        Err(error) => LaneReport::failed(lane, format!("D1 binding {name}: {error}"), true),
+    }
+}
+
+/// Run one statement on `db` and return its rows as JSON objects.
+pub async fn query(db: &D1Database, statement: &Statement) -> Result<Vec<Json>, String> {
+    let params: Vec<JsValue> = statement.params.iter().map(arg).collect();
+    let bound = db.prepare(&statement.sql).bind(&params).map_err(error_text)?;
+    let result = bound.all().await.map_err(error_text)?;
+    if let Some(error) = result.error() {
+        return Err(error);
+    }
+    result.results::<Json>().map_err(error_text)
+}

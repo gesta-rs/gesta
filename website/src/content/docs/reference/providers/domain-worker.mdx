@@ -1,12 +1,12 @@
 ---
 title: DomainWorker
-description: A crucible model's Worker, built with worker-build and declared from the model's manifest.
+description: A gesta model's Worker, built with worker-build and declared from the model's manifest.
 sidebar:
   order: 6
 ---
 
-`DomainWorker` declares the Worker that hosts a crucible model: a crate that calls
-`crucible_cloudflare::export_model!`. It builds the crate with worker-build, then adds a
+`DomainWorker` declares the Worker that hosts a gesta model: a crate that calls
+`gesta_cloudflare::export_model!`. It builds the crate with worker-build, then adds a
 [`WorkerScript`](/reference/providers/worker-script/) whose Durable Object class and binding come
 from the model's manifest, so the deployment and the model cannot drift apart.
 
@@ -35,14 +35,14 @@ The manifest names the model's Durable Object class (`BankDomain`) and its names
 (`DOMAIN`). The script defines that class, stored in SQLite, and binds it. `.d1`, `.queue` and `.r2`
 bind the resources the model uses, under the model's typed binding names. `.secret` binds the
 vault's root key ([The vault](#the-vault)). `.var` sets a
-[`CRUCIBLE_*` var](/reference/configuration/#vars) or any other plain-text var.
+[`GESTA_*` var](/reference/configuration/#vars) or any other plain-text var.
 
 ## Options
 
 | method | default | sets |
 |---|---|---|
 | `.build_options(BuildOptions)` | release, `--panic-unwind`, no features | how worker-build runs; `build` only |
-| `.compatibility_date(date)` | `"2026-11-01"` ([`COMPATIBILITY_DATE`](/api/crucible_iac_cloudflare/constant.COMPATIBILITY_DATE.html)) | the script's compatibility date |
+| `.compatibility_date(date)` | `"2026-11-01"` ([`COMPATIBILITY_DATE`](/api/gesta_iac_cloudflare/constant.COMPATIBILITY_DATE.html)) | the script's compatibility date |
 | `.d1(binding, &database)` | none | a D1 binding, by the database's id |
 | `.queue(binding, &queue)` | none | a queue producer binding, by the queue's name |
 | `.r2(binding, &bucket)` | none | an R2 binding, by the bucket's name |
@@ -51,7 +51,7 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 | `.workers_dev(bool)` | `false` | serve the script on workers.dev |
 
 The script's name is always derived from the stack, stage and id, and observability is on. The
-compatibility date is the one crucible's runtime is tested with; change it only to test another.
+compatibility date is the one gesta's runtime is tested with; change it only to test another.
 
 Each option becomes a [`WorkerScript` prop](/reference/providers/worker-script/#props), and
 changes follow its rules. A rebuilt Worker is a change to `modules`, which uploads the script again.
@@ -110,7 +110,7 @@ an imported module. Each file is hashed when it is read. The apply refuses to up
 changed after the plan.
 
 worker-build must be 0.9.x (`cargo install worker-build@0.9 --locked`), the version
-`crucible-cloudflare`'s `worker` dependency is built against. Another version fails the build.
+`gesta-cloudflare`'s `worker` dependency is built against. Another version fails the build.
 
 | `BuildOptions` field | default | flag |
 |---|---|---|
@@ -129,6 +129,6 @@ toolchain with `rust-src`; see [Install](/start/install/).
 Those of [`WorkerScript`](/reference/providers/worker-script/#attributes). `url` is set when
 `workers_dev` is on.
 
-Rustdoc: [`DomainWorker`](/api/crucible_iac_cloudflare/struct.DomainWorker.html),
-[`Bundle`](/api/crucible_iac_cloudflare/struct.Bundle.html),
-[`BuildOptions`](/api/crucible_iac_cloudflare/struct.BuildOptions.html).
+Rustdoc: [`DomainWorker`](/api/gesta_iac_cloudflare/struct.DomainWorker.html),
+[`Bundle`](/api/gesta_iac_cloudflare/struct.Bundle.html),
+[`BuildOptions`](/api/gesta_iac_cloudflare/struct.BuildOptions.html).

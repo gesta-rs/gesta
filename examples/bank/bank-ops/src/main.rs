@@ -8,7 +8,7 @@
 //! ```
 //!
 //! The bank's stage is `BANK_STAGE`, else the same name as ops' stage. Both stages must be in one
-//! state store (`CRUCIBLE_STATE`), and ops' state key must open the bank's stage: the bank's
+//! state store (`GESTA_STATE`), and ops' state key must open the bank's stage: the bank's
 //! access key is a secret output, sealed under its data key. Deploying needs
 //! `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 //!
@@ -17,9 +17,9 @@
 
 use std::process::ExitCode;
 
-use crucible_iac::secrets::DotEnv;
-use crucible_iac::{Secret, Stack};
-use crucible_iac_cloudflare::{COMPATIBILITY_DATE, Module, Runner, WorkerScript};
+use gesta_iac::secrets::DotEnv;
+use gesta_iac::{Secret, Stack};
+use gesta_iac_cloudflare::{COMPATIBILITY_DATE, Module, Runner, WorkerScript};
 
 /// The ops Worker: two fetches to the bank, and the statuses they got.
 const OPS_JS: &str = r#"

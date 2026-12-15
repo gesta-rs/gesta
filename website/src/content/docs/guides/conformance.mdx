@@ -5,8 +5,8 @@ sidebar:
   order: 3
 ---
 
-Crucible runs the same object protocol on two platforms: Durable Objects in production, and
-`crucible-memory` in tests. The **conformance suite**, `crucible-conformance`, is how they are kept
+Gesta runs the same object protocol on two platforms: Durable Objects in production, and
+`gesta-memory` in tests. The **conformance suite**, `gesta-conformance`, is how they are kept
 the same. It is a list of scenarios, each a check of behaviour a client can see, run against both.
 
 Behaviour that could differ by platform belongs in this suite: if a story passes in memory, the
@@ -14,7 +14,7 @@ suite is what says the Worker does the same.
 
 ## The scenarios
 
-The scenarios run over a small fixture model, `crucible_conformance::fixture`: ledgers that credit
+The scenarios run over a small fixture model, `gesta_conformance::fixture`: ledgers that credit
 and debit, three views, a policy that mirrors credits into a second ledger, and a `Move` saga that
 moves money between two ledgers within a deadline. A `Profile` aggregate keeps
 [sealed values](/concepts/sealed-values/): a name under its own subject, notes under named
@@ -81,9 +81,9 @@ scenario (`ok` or `FAIL` with the reason). The harness's futures need not be `Se
 
 ## In memory
 
-The suite's own test drives `crucible-memory`:
+The suite's own test drives `gesta-memory`:
 
-```rust snippet="crates/crucible-conformance/tests/memory.rs"
+```rust snippet="crates/gesta-conformance/tests/memory.rs"
 ```
 
 It runs twice: calm, and under four seeds of injected faults, where 35% of deliveries fail and 35%
@@ -92,19 +92,19 @@ clock a settle moves through retries stays inside the sagas' deadlines. After ea
 must have drained.
 
 ```bash
-cargo test -p crucible-conformance --test memory
+cargo test -p gesta-conformance --test memory
 ```
 
 ## Over HTTP
 
-The conformance Worker in `crates/crucible-conformance/worker` exports the fixture model behind
+The conformance Worker in `crates/gesta-conformance/worker` exports the fixture model behind
 the standard router, with the admin routes on. It is for local runs only: never deploy it where
 others can reach it.
 
 Start it under `wrangler dev`:
 
 ```bash
-(cd crates/crucible-conformance/worker && npx wrangler@4 dev --port 8787)
+(cd crates/gesta-conformance/worker && npx wrangler@4 dev --port 8787)
 ```
 
 Its `wrangler.toml` builds it with `worker-build --release --panic-unwind` and sets short timeouts
@@ -114,18 +114,18 @@ start builds the Worker, which takes a minute.
 Then run the HTTP suite against it:
 
 ```bash
-cargo test -p crucible-conformance --test http -- --ignored
+cargo test -p gesta-conformance --test http -- --ignored
 ```
 
 | variable | default | sets |
 |---|---|---|
-| `CRUCIBLE_URL` | `http://127.0.0.1:8787` | where the Worker is |
-| `CRUCIBLE_PATIENCE` | `100` | rounds of 100 ms an eventual check gets |
+| `GESTA_URL` | `http://127.0.0.1:8787` | where the Worker is |
+| `GESTA_PATIENCE` | `100` | rounds of 100 ms an eventual check gets |
 
-The HTTP harness wraps [`crucible_client::Http`](/guides/clients/): commands go to
-`POST /cmd/...`, objects are read through the admin route `GET /_crucible/read/...`, and reads
+The HTTP harness wraps [`gesta_client::Http`](/guides/clients/): commands go to
+`POST /cmd/...`, objects are read through the admin route `GET /_gesta/read/...`, and reads
 after a token through `GET /view/{view}/{key}?after=`. It finds dead letters through
-`GET /_crucible/dead/...`, asking each ledger and saga that sent messages in the run. `wait` sleeps.
+`GET /_gesta/dead/...`, asking each ledger and saga that sent messages in the run. `wait` sleeps.
 After the scenarios, it waits for every outbox the run touched to drain.
 
 The same file has three more checks of the Worker. One shows that a panic in `decide` costs one
@@ -137,7 +137,7 @@ To run the suite under injected faults, see [Chaos runs](/guides/chaos-runs/).
 
 ## Adding a scenario
 
-A scenario is an async function in `crates/crucible-conformance/src/scenarios.rs`:
+A scenario is an async function in `crates/gesta-conformance/src/scenarios.rs`:
 
 ```rust
 pub(crate) async fn my_scenario<H: Harness>(harness: &H) -> Outcome

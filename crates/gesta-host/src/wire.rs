@@ -1,0 +1,458 @@
+//! Types that cross object boundaries (Worker → object, object → object), serialised as JSON.
+
+use std::ops::RangeInclusive;
+
+use gesta_core::{
+    Control, Counts, Json, Message, Millis, Outcome, Plan, SendMeta, StoredEvent, StreamId,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::HostError;
+
+/// A command addressed to one aggregate instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandRequest {
+    pub command: String,
+    pub payload: Json,
+    pub meta: SendMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CommandResponse {
+    /// Committed now, or earlier with the same id (`receipt.duplicate`).
+    Accepted { receipt: Receipt },
+    /// `decide` refused. Nothing was written; sending it again decides again.
+    Rejected { rejection: Json },
+    /// The id was already used for a different command (different name or payload).
+    CommandIdReused { command_id: String },
+}
+
+/// Proof that a command was accepted. Resending the command returns the same receipt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub stream: StreamId,
+    pub command_id: String,
+    /// Stream version after the command.
+    pub version: u64,
+    /// How many events the command appended (ending at `version`).
+    pub events: u64,
+    pub reply: Json,
+    pub at: Millis,
+    /// True when this receipt is returned for a resend.
+    #[serde(default)]
+    pub duplicate: bool,
+    /// Consistency token ([`crate::Token`], encoded): read a view "after" it to see this
+    /// command's effect on it. It carries the commit's stamp, and a mark for each view key the
+    /// command's events reached (none, when they reached no view).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// True when the command's events reached more view keys than a token can list
+    /// ([`crate::MAX_MARKS`], [`crate::MAX_TOKEN_LEN`]): the token carries the stamp alone
+    /// ([`crate::Token::overflowed`]). It still orders the next command, but a read after it
+    /// answers at once, not caught up. Absent (false) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_overflowed: bool,
+    /// The object's causal stamp after the command ([`gesta_core::hlc`]): its last event's,
+    /// or for a command that recorded nothing, the latest before it. The token carries it too.
+    #[serde(default)]
+    pub hlc: u64,
+    /// A decision's parts, one per instance it involved, the primary's first; empty for a
+    /// command. `stream`, `version` and `events` above are the primary's part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// What a decision recorded on one instance ([`Receipt::parts`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub stream: StreamId,
+    /// The instance's version after the part: its events are the last `events` before it.
+    pub version: u64,
+    pub events: u64,
+}
+
+impl Receipt {
+    /// Sequence numbers of the events this command appended (empty if it appended none).
+    pub fn seqs(&self) -> RangeInclusive<u64> {
+        (self.version + 1 - self.events)..=self.version
+    }
+}
+
+/// An object's current state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Aggregates: stream version. Consumers: number of events applied.
+    pub version: u64,
+    pub state: Json,
+    /// A view key still merging history from a backfill: `state` is the prefix applied so far.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub merging: bool,
+    /// A saga that has finished: `state` is its last, kept until it is pruned.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub finished: bool,
+}
+
+impl Snapshot {
+    /// A snapshot of `state` at `version`, neither merging nor finished.
+    pub fn new(version: u64, state: Json) -> Self {
+        Self { version, state, merging: false, finished: false }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A read of a view key after a consistency token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadAfter {
+    #[serde(flatten)]
+    pub snapshot: Snapshot,
+    /// False if the wait ran out first: `snapshot` is the key's state then, without some of the
+    /// token's events.
+    pub caught_up: bool,
+}
+
+/// Where a consumer's backfill run stands ([`crate::Object::run_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// No run has started.
+    Idle,
+    /// A pass is walking the directory, or sources that joined have not reported.
+    Discovering,
+    /// A merge target's go pass: its barrier has passed, and keys merge what was fed to them.
+    Merging,
+    /// Every source has caught up.
+    Complete,
+}
+
+/// One pass of a run: when it began and finished, and what the directory reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassStatus {
+    pub pass: u64,
+    /// A merge target's second pass: its barrier has passed, and sources send `Go`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub go: bool,
+    pub began: Millis,
+    pub finished: Option<Millis>,
+    pub counts: Counts,
+}
+
+/// A consumer's backfill run, as `GET /_gesta/backfill/…` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStatus {
+    pub target: String,
+    pub state: RunState,
+    pub plan: Option<Plan>,
+    pub began: Option<Millis>,
+    pub finished: Option<Millis>,
+    pub passes: Vec<PassStatus>,
+    /// Sources that joined the run (they found the target lagging) and have not reported.
+    pub late: u64,
+    /// What the sources that joined directly reported.
+    pub joined: Counts,
+    /// Keys with more feeds than the hot-key threshold, the first 20 reported. Partition such a
+    /// key (by day, region or hash) and sum the parts on read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot: Vec<HotKey>,
+}
+
+/// What waking many objects found ([`crate::Object::touch`] on each): how many exist and were
+/// woken, and how many had no object behind them (nothing was created for those).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Touched {
+    pub touched: u64,
+    pub missing: u64,
+}
+
+/// A merge key fed by many sources ([`RunStatus::hot`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotKey {
+    pub key: String,
+    pub feeds: u64,
+}
+
+/// A merge key's request for a source's history (`/pull`): the target's events for `key` after
+/// `after` and through `until`, at most `limit` of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub target: String,
+    /// The key's object name.
+    pub key: String,
+    pub source: StreamId,
+    pub after: u64,
+    pub until: u64,
+    pub limit: usize,
+}
+
+/// A source's answer to a [`PullRequest`]: the events it found for the key, how far it read,
+/// and whether that reached `until`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullAnswer {
+    pub source: StreamId,
+    /// The request's `after`: the key stores the answer only if this is still its cursor.
+    pub after: u64,
+    pub events: Vec<StoredEvent>,
+    pub reached: u64,
+    pub done: bool,
+}
+
+/// One outbox row on the wire. `id` is only meaningful to the sender.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliverItem {
+    pub id: i64,
+    pub message: Message,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliverRequest {
+    /// Sender's object name, for diagnostics.
+    pub from: String,
+    pub items: Vec<DeliverItem>,
+}
+
+/// Outcomes for a prefix of the request's items: processing stops at the first failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeliverResponse {
+    pub outcomes: Vec<ItemOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ItemOutcome {
+    Delivered {
+        note: Note,
+    },
+    Failed {
+        error: String,
+        retryable: bool,
+        /// "Not yet" ([`HostError::defer`]): retry after this many ms, without counting an
+        /// attempt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        defer: Option<Millis>,
+    },
+}
+
+impl ItemOutcome {
+    pub fn failed(error: impl Into<String>, retryable: bool) -> Self {
+        ItemOutcome::Failed { error: error.into(), retryable, defer: None }
+    }
+
+    pub fn from_error(error: &HostError) -> Self {
+        ItemOutcome::Failed {
+            error: error.to_string(),
+            retryable: error.retryable(),
+            defer: error.defer(),
+        }
+    }
+}
+
+/// What a delivered message did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Note {
+    /// An aggregate accepted the command (`receipt.duplicate` if it already had).
+    Accepted { receipt: Receipt },
+    /// An aggregate rejected the command. Delivered all the same: rejections are domain outcomes.
+    Rejected { command: String, rejection: Json },
+    /// A consumer applied the event.
+    Applied,
+    /// A consumer had already applied the event.
+    Duplicate,
+    /// A view key parked the event until it has applied the event's causes: the sender's lane
+    /// moves on.
+    Parked,
+    /// A binding (a queue) accepted the message.
+    Sent,
+    /// Backfill messages for the sender, applied as it completes the delivery, once: a node or
+    /// instance that answers a pass at once (`Report`), a leaf that knows a listed instance's
+    /// barrier has passed (`Settled`).
+    Answered { answers: Vec<Control> },
+}
+
+impl DeliverResponse {
+    /// Process `items` in order with `each`, stopping at the first failure.
+    pub fn collect(
+        items: &[DeliverItem],
+        mut each: impl FnMut(&Message) -> Result<Note, HostError>,
+    ) -> Self {
+        let mut outcomes = Vec::with_capacity(items.len());
+        for item in items {
+            match each(&item.message) {
+                Ok(note) => outcomes.push(ItemOutcome::Delivered { note }),
+                Err(error) => {
+                    outcomes.push(ItemOutcome::from_error(&error));
+                    break;
+                }
+            }
+        }
+        Self { outcomes }
+    }
+}
+
+/// Messages bound for one target, oldest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lane {
+    /// Target object name.
+    pub target: String,
+    pub items: Vec<DeliverItem>,
+}
+
+/// What an alarm should deliver now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DrainPlan {
+    pub lanes: Vec<Lane>,
+}
+
+impl DrainPlan {
+    pub fn is_empty(&self) -> bool {
+        self.lanes.is_empty()
+    }
+}
+
+/// How one lane went: a delivered prefix, then at most one failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaneReport {
+    pub target: String,
+    pub delivered: Vec<i64>,
+    pub failure: Option<LaneFailure>,
+    /// What delivered messages were answered with ([`Note::Answered`]), by message id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<(i64, Control)>,
+    /// How delivered commands were answered, by message id: what a saga hears back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<(i64, Outcome)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaneFailure {
+    pub id: i64,
+    pub error: String,
+    pub retryable: bool,
+    /// Retry after this many ms without counting an attempt ([`ItemOutcome::Failed::defer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer: Option<Millis>,
+}
+
+impl LaneReport {
+    /// Pair a lane with the receiver's outcomes. Items past the outcomes stay queued.
+    pub fn from_outcomes(lane: &Lane, outcomes: &[ItemOutcome]) -> Self {
+        let mut report = Self {
+            target: lane.target.clone(),
+            delivered: Vec::new(),
+            failure: None,
+            answers: Vec::new(),
+            outcomes: Vec::new(),
+        };
+        for (item, outcome) in lane.items.iter().zip(outcomes) {
+            match outcome {
+                ItemOutcome::Delivered { note } => {
+                    report.delivered.push(item.id);
+                    match note {
+                        Note::Answered { answers } => {
+                            report.answers.extend(answers.iter().map(|a| (item.id, a.clone())));
+                        }
+                        Note::Accepted { receipt } => report.outcomes.push((
+                            item.id,
+                            Outcome::Accepted {
+                                reply: receipt.reply.clone(),
+                                hlc: receipt.hlc,
+                                marks: crate::Token::decode(&receipt.token)
+                                    .map(|token| token.causes())
+                                    .unwrap_or_default(),
+                            },
+                        )),
+                        Note::Rejected { rejection, .. } => report
+                            .outcomes
+                            .push((item.id, Outcome::Rejected { rejection: rejection.clone() })),
+                        Note::Applied | Note::Duplicate | Note::Parked | Note::Sent => {}
+                    }
+                }
+                ItemOutcome::Failed { error, retryable, defer } => {
+                    report.failure = Some(LaneFailure {
+                        id: item.id,
+                        error: error.clone(),
+                        retryable: *retryable,
+                        defer: *defer,
+                    });
+                    break;
+                }
+            }
+        }
+        report
+    }
+
+    /// The whole lane failed before the receiver answered (transport error, timeout).
+    pub fn failed(lane: &Lane, error: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            target: lane.target.clone(),
+            delivered: Vec::new(),
+            answers: Vec::new(),
+            outcomes: Vec::new(),
+            failure: lane.items.first().map(|item| LaneFailure {
+                id: item.id,
+                error: error.into(),
+                retryable,
+                defer: None,
+            }),
+        }
+    }
+
+    /// The whole lane was refused for now (the receiver answered "not yet" for all of it).
+    pub fn deferred(lane: &Lane, error: impl Into<String>, defer: Millis) -> Self {
+        let mut report = Self::failed(lane, error, true);
+        if let Some(failure) = &mut report.failure {
+            failure.defer = Some(defer);
+        }
+        report
+    }
+}
+
+/// A message given up on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeadLetter {
+    pub target: String,
+    pub message: Json,
+    pub attempts: u32,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DrainSummary {
+    pub delivered: usize,
+    pub retrying: usize,
+    /// Failures that were "not yet" ([`LaneFailure::defer`]): retried later, no attempt counted.
+    pub deferred: usize,
+    pub dead: Vec<DeadLetter>,
+    /// Rows still queued after this drain.
+    pub remaining: u64,
+    /// Receipts deleted because they outlived the retention window.
+    pub pruned: u64,
+}
+
+/// A key's state: what a key object answers ([`crate::Object::key_get`]), and what a reveal
+/// finds in the key's row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KeyAnswer {
+    /// The subject's data key, wrapped by the root key it names.
+    Key(crate::vault::Wrapped),
+    /// No key was ever made: nothing was sealed under the subject.
+    Absent,
+    /// The subject was forgotten: its key is gone for good.
+    Forgotten,
+}
+
+/// `POST /_gesta/reveal`: sealed values, each in its wire form ([`crate::Domain::reveal`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevealRequest {
+    pub sealed: Vec<Json>,
+}
+
+/// What each value of a [`RevealRequest`] holds, in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevealResponse {
+    pub revealed: Vec<crate::reveal::Answer>,
+}

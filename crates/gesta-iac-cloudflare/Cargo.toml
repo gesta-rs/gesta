@@ -1,0 +1,32 @@
+[package]
+name = "gesta-iac-cloudflare"
+description = "Cloudflare resources for gesta-iac: Worker scripts (with Durable Objects and workers.dev), D1 databases, Queues and their consumers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Native only. Talks to the Cloudflare REST API directly (no wrangler); HTTP runs on the caller's
+# tokio runtime.
+[dependencies]
+gesta-core = { workspace = true }
+gesta-iac = { workspace = true }
+gesta-state = { workspace = true }
+futures-util = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# `rt`: each remote-state lease's heartbeat thread runs its own current-thread runtime.
+tokio = { workspace = true, features = ["time", "rt"] }
+
+[dev-dependencies]
+gesta-state = { workspace = true, features = ["rusqlite"] }
+pollster = { workspace = true }
+# rt-multi-thread: the HTTP store tests block on futures while reqwest runs on its threads.
+tokio = { workspace = true, features = ["time", "rt", "rt-multi-thread", "macros"] }
+ureq = { workspace = true }

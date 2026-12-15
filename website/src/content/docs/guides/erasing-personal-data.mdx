@@ -118,10 +118,10 @@ the application, and after 30 days everywhere.
 
 Send values that carry a marker, such as `plaintext-marker`, then search everything stored for it.
 In stories, dump the memory runtime's objects, archive and database. Under `dev`, every Durable
-Object, D1 database and R2 bucket is a file under `.crucible/dev/{stage}/`:
+Object, D1 database and R2 bucket is a file under `.gesta/dev/{stage}/`:
 
 ```bash
-grep -r -a -l plaintext-marker .crucible/dev/m12/
+grep -r -a -l plaintext-marker .gesta/dev/m12/
 ```
 
 No file should match. Search the same files for a value stored in plain text, such as an account id,

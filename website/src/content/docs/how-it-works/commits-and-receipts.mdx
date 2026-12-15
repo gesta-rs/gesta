@@ -28,17 +28,17 @@ Then the SQL, all in one transaction:
    canonical JSON (keys sorted), and the request's context. Each sealed value in the payload counts
    as an HMAC of it under its subject's key, so a receipt holds nothing a guess could be checked
    against once the subject is forgotten.
-2. **Receipt check.** If `crucible_receipts` holds the command id with the same fingerprint, the
+2. **Receipt check.** If `gesta_receipts` holds the command id with the same fingerprint, the
    stored receipt is returned with `duplicate: true`, and nothing else runs. With a different
    fingerprint, the answer is `CommandIdReused` (409).
 3. **Storage check.** An object at or above its storage budget refuses the command with 507 and
    `Retry-After: 30`.
-4. **Load.** The state snapshot is read from `crucible_meta`. If the aggregate's `STATE_REV` changed
+4. **Load.** The state snapshot is read from `gesta_meta`. If the aggregate's `STATE_REV` changed
    since it was written, the state is refolded first (see
    [The archive and refolds](/how-it-works/archive-and-refold/)).
 5. **Seal and decide.** Each sealed value is sealed into a box. `decide` runs on the state, and sees
    only boxes. A rejection returns at once (422) and writes nothing.
-6. **Version fence.** `crucible_meta` takes the new version and state, but only if its version is
+6. **Version fence.** `gesta_meta` takes the new version and state, but only if its version is
    still the one loaded.
 7. **Events.** Each event is inserted at the next `seq`, with consecutive causal stamps.
 8. **Receipt.** The receipt row records the fingerprint, version, event count, reply, consistency
@@ -83,7 +83,7 @@ the outbox, fetching an archived segment and writing one are all such steps.
 ## The version fence
 
 ```text
-UPDATE crucible_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?4)
+UPDATE gesta_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?4)
  WHERE id = 1 AND version = ?3 RETURNING hlc
 ```
 

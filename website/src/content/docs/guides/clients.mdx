@@ -1,19 +1,19 @@
 ---
 title: Clients
-description: Reach a model's objects from outside them through the Domain trait, in memory or over HTTP with crucible-client, with typed commands, reads, sagas and errors.
+description: Reach a model's objects from outside them through the Domain trait, in memory or over HTTP with gesta-client, with typed commands, reads, sagas and errors.
 sidebar:
   order: 8
 ---
 
-Code outside a model's objects reaches them through one trait, `crucible_host::Domain`. It has
+Code outside a model's objects reaches them through one trait, `gesta_host::Domain`. It has
 three calls: send a command, read an object, and read a view key after a token. Each platform
 implements it:
 
 | implementation | crate | reaches |
 |---|---|---|
-| `Memory` | `crucible-memory` | objects in the same process |
-| `Client` | `crucible-cloudflare` | Durable Objects, from inside a Worker |
-| `Http` | `crucible-client` | a Worker's `Router`, from native code |
+| `Memory` | `gesta-memory` | objects in the same process |
+| `Client` | `gesta-cloudflare` | Durable Objects, from inside a Worker |
+| `Http` | `gesta-client` | a Worker's `Router`, from native code |
 
 `DomainExt` builds the typed calls on top of those three. Code written against `Domain` runs in a
 test and against a deployment alike.
@@ -45,7 +45,7 @@ on a `Memory` value names the trait: `DomainExt::send`. Inside a function generi
 
 `Http::new` takes the Worker's base URL. `bearer` sends `Authorization: Bearer {key}` with every
 call, for a Worker behind an access key. A call gives up after 60 s by default; a read after a
-token waits inside the Worker for up to `CRUCIBLE_READ_WAIT_MS` (5,000 ms by default), so keep
+token waits inside the Worker for up to `GESTA_READ_WAIT_MS` (5,000 ms by default), so keep
 `timeout` longer than that. `Http` runs on the caller's tokio runtime.
 
 ## Send a command
@@ -74,7 +74,7 @@ decision is not decided yet answers 503 `Pending`, and one that met held instanc
 
 `.after(&token)` on a send orders the command after the commands whose receipts carried the token.
 Its events are stamped later, and its deliveries to the view keys the token lists wait there until
-the token's events are applied. `Http` sends the token as the `crucible-after` header. Repeat
+the token's events are applied. `Http` sends the token as the `gesta-after` header. Repeat
 `.after` to send after several tokens. See
 [Consistency tokens](/how-it-works/consistency-tokens/#a-command-sent-after-a-token).
 
@@ -90,8 +90,8 @@ routes.
 
 `reveal(&[sealed])` opens sealed values: each answers `Revealed::Value`, `Revealed::Forgotten`, or
 a `RevealError`. `reveal_one(&sealed)` opens one typed value. `forget(subject)` forgets a named
-subject for good. `Http` sends both through the admin routes (`POST /_crucible/reveal`,
-`POST /_crucible/forget`). `read_revealed(&address)` reads a view key with its values revealed,
+subject for good. `Http` sends both through the admin routes (`POST /_gesta/reveal`,
+`POST /_gesta/forget`). `read_revealed(&address)` reads a view key with its values revealed,
 through `GET /view/{view}/{key}?reveal=1`, which the Worker serves only behind its
 `Router::reveal_views` hook. See [Sealed values](/concepts/sealed-values/#reveal).
 
@@ -100,12 +100,12 @@ through `GET /view/{view}/{key}?reveal=1`, which the Worker serves only behind i
 Every implementation's error is a `DomainError`. `status()` is the HTTP status the error answers
 with, on every platform, or 0 when no answer came. `retryable()` says whether sending the same call
 again could succeed. `defer()` is a "not yet": retry after that many milliseconds. `Http`'s errors
-are listed on [Status codes](/reference/status-codes/#from-a-native-client-crucible_clienterror).
+are listed on [Status codes](/reference/status-codes/#from-a-native-client-gesta_clienterror).
 
 ## The admin routes
 
-`Http` also calls a Worker's `/_crucible/*` routes, which a Worker exposes with `Router::admin`; the
-bank sets `CRUCIBLE_ADMIN`. `manifest`, `dead_letters`, `pending`, `storage` and `events` read an
+`Http` also calls a Worker's `/_gesta/*` routes, which a Worker exposes with `Router::admin`; the
+bank sets `GESTA_ADMIN`. `manifest`, `dead_letters`, `pending`, `storage` and `events` read an
 object's internals. `backfill` and `backfill_status` start and follow a
 [backfill](/concepts/backfill/) run. `touch` wakes objects by their Durable Object ids. The
 [HTTP API](/reference/http-api/) lists every route.

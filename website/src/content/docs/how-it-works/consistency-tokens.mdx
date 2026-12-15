@@ -78,7 +78,7 @@ a waiting read checks its marks again after every delivery the key applies.
 `Token::encode` never produces what `decode` refuses. A commit that routes events to more view
 keys than fit (over 512 marks, or past 16 KiB encoded) gets an overflowed token: its stamp, and no
 marks. Its receipt says `"token_overflowed": true`. The stamp still orders the next command
-through `crucible-after`.
+through `gesta-after`.
 
 ## A read after a token
 
@@ -93,7 +93,7 @@ the read answers 202 with the state at once. Otherwise:
 3. **Otherwise** the read waits. Each delivery the object applies wakes it to check again.
 
 When the wait runs out first, the read answers 202 with the state so far. The wait is
-`CRUCIBLE_READ_WAIT_MS` (5 s by default, at most 30 s); HTTP callers cannot choose it.
+`GESTA_READ_WAIT_MS` (5 s by default, at most 30 s); HTTP callers cannot choose it.
 
 The wait does not hold the object. Durable Objects interleave requests at awaits that are not
 storage operations, so deliveries keep arriving while a read waits. Each waiting read holds one
@@ -104,10 +104,10 @@ runs out, never a false 200.
 
 ## A command sent after a token
 
-A token orders a command as well as a read. The router turns a `crucible-after` header into the
+A token orders a command as well as a read. The router turns a `gesta-after` header into the
 command's stamp and its causes. `Token::causes` makes one cause per mark, addressed to the mark's
 view key, carrying the token's stamp. From Rust, `.after(&token)` on `DomainExt::send` does the
-same, and the HTTP client `Http` sends it as `crucible-after`.
+same, and the HTTP client `Http` sends it as `gesta-after`.
 
 The command's deliveries to those view keys carry the causes addressed to them. A key that has not
 applied the token's events parks the command's events until it has

@@ -101,7 +101,7 @@ Destroy for shop/dev:
 2 done, 0 failed, 0 blocked, 0 deferred.
 ```
 
-A forget removes the row and calls no provider. The bucket stays in the account, out of crucible's
+A forget removes the row and calls no provider. The bucket stays in the account, out of gesta's
 reach. Use it for a resource handed on to something else, such as a bucket another system goes on
 reading.
 
@@ -127,7 +127,7 @@ cargo run -p bank-infra -- state forget assets --stage alice
 ```
 
 ```text
-Forget assets in shop/dev? Its resources stay in the cloud, out of crucible's reach. [y/N] y
+Forget assets in shop/dev? Its resources stay in the cloud, out of gesta's reach. [y/N] y
 Forgot assets in shop/dev. Its resources are still in the cloud.
 ```
 
@@ -138,9 +138,9 @@ id. Under a fixed name, it finds the old one and needs `--adopt` to take it back
 
 ## Row format 2
 
-The removal policy needs state format 2. Rows written by a crucible older than `retain` carry
+The removal policy needs state format 2. Rows written by a gesta older than `retain` carry
 `protected: true` or `false`, and still read: `true` is `protect`, `false` is `destroy`. Every row
-written now is format 2, so an older crucible refuses it (`written in state format 2, but this
+written now is format 2, so an older gesta refuses it (`written in state format 2, but this
 version reads up to 1`) rather than read past a `retain` it does not know.
 
 ## Protection and `force_destroy`

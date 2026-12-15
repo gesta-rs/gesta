@@ -5,15 +5,15 @@ use bank_domain::{
     ALERTS, Account, AccountEvent, AccountEvent::*, AccountState, AccountSummary, Alert, Balance,
     Deposit, LEDGER, MIGRATIONS, Open, Rejection, Summary, WELCOME_BONUS, Withdraw, model,
 };
-use crucible_core::bindings::{Binding, R2};
-use crucible_core::{
+use gesta_core::bindings::{Binding, R2};
+use gesta_core::{
     Address, Effects, Envelope, Json, Model, Policy, PolicyOf, SendMeta, StoredEvent, StreamId,
 };
-use crucible_host::{
+use gesta_host::{
     CodecError, CommandRequest, CommandResponse, Domain, DomainExt, HostError, REFOLDING_RETRY,
     STORAGE_FULL_RETRY, Sent, Token,
 };
-use crucible_memory::{Crash, EPOCH, Faults, JournalEntry, Limits, Memory, Origin, Story};
+use gesta_memory::{Crash, EPOCH, Faults, JournalEntry, Limits, Memory, Origin, Story};
 use serde_json::json;
 
 const DAY: u64 = 24 * 60 * 60 * 1_000;
@@ -331,7 +331,7 @@ fn a_queue_may_receive_a_message_more_than_once() {
 // ---- upgrading state -----------------------------------------------------------------------
 
 mod game {
-    use crucible_core::{Command, Event, Json};
+    use gesta_core::{Command, Event, Json};
     use serde::{Deserialize, Serialize};
 
     // ANCHOR: upcaster
@@ -361,7 +361,7 @@ use game::{PlayerEvent, Score};
 
 mod v1 {
     use super::game::{PlayerEvent, Score};
-    use crucible_core::aggregate;
+    use gesta_core::aggregate;
 
     // ANCHOR: player-v1
     pub struct Player;
@@ -387,7 +387,7 @@ mod v1 {
 
 mod v2 {
     use super::game::{PlayerEvent, Score};
-    use crucible_core::aggregate;
+    use gesta_core::aggregate;
     use serde::{Deserialize, Serialize};
 
     // ANCHOR: player-v2

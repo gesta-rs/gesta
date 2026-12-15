@@ -4,9 +4,9 @@ use bank_domain::{
     Account, AccountEvent::*, Credit, Debit, LEDGER, MIGRATIONS, Open, PAYMENT_RETRY,
     PAYMENT_TIMEOUT, Pay, Paying, PaymentState, Payments, Phase, Rejection, WELCOME_BONUS, model,
 };
-use crucible_core::{Address, ObjectKind, SendMeta, derive_id};
-use crucible_host::{CommandRequest, CommandResponse};
-use crucible_memory::{Faults, Limits, Memory, Story};
+use gesta_core::{Address, ObjectKind, SendMeta, derive_id};
+use gesta_host::{CommandRequest, CommandResponse};
+use gesta_memory::{Faults, Limits, Memory, Story};
 
 fn bank() -> Story {
     Story::new(model()).with_database(LEDGER, MIGRATIONS)
@@ -27,13 +27,13 @@ fn saga(memory: &Memory, payment: &str) -> (PaymentState, bool) {
 /// The kinds of the events on the payment's timeline, in order.
 fn timeline(memory: &Memory, payment: &str) -> Vec<String> {
     let snapshot = memory.read(&Address::view("Payments", payment)).unwrap();
-    let lines: <Payments as crucible_core::View>::State =
+    let lines: <Payments as gesta_core::View>::State =
         serde_json::from_value(snapshot.state).unwrap();
     lines.iter().map(|line| format!("{}@{}", kind(&line.event), line.account)).collect()
 }
 
 fn kind(event: &bank_domain::AccountEvent) -> &'static str {
-    use crucible_core::Event;
+    use gesta_core::Event;
     event.kind()
 }
 
@@ -246,7 +246,7 @@ fn a_credit_in_flight_at_the_deadline_is_refunded_when_it_is_refused() {
     assert_eq!(balance, Some(WELCOME_BONUS), "the money came back");
 }
 
-fn send<C: crucible_core::Command>(memory: &Memory, target: &Address, id: &str, command: &C) {
+fn send<C: gesta_core::Command>(memory: &Memory, target: &Address, id: &str, command: &C) {
     let meta = SendMeta { command_id: id.into(), ..SendMeta::default() };
     let payload = serde_json::to_value(command).unwrap();
     let request = CommandRequest { command: C::NAME.into(), payload, meta };

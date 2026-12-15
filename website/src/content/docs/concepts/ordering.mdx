@@ -1,11 +1,11 @@
 ---
 title: Ordering
-description: The order crucible guarantees (per source, causes before effects along chains, causal stamps, and a decision applied whole), and what it does not guarantee.
+description: The order gesta guarantees (per source, causes before effects along chains, causal stamps, and a decision applied whole), and what it does not guarantee.
 sidebar:
   order: 11
 ---
 
-Crucible guarantees four things about order. Each source's events arrive in order. An effect
+Gesta guarantees four things about order. Each source's events arrive in order. An effect
 reaches a view key or projection after its causes, along chains of messages. Every event carries a
 causal stamp that puts causes before effects. An ordered view key applies a decision's events
 together. It does not order events from unrelated sources.
@@ -80,7 +80,7 @@ A command carries its cause's stamp when:
 - a saga sends it: the command carries the saga's clock, past every event and accepted answer it
   heard;
 - an aggregate's timer fires it: the command carries the stamp of the commit that set the timer;
-- a client sends it with an earlier receipt's token, in the `crucible-after` header.
+- a client sends it with an earlier receipt's token, in the `gesta-after` header.
 
 ## Order your own commands
 
@@ -88,7 +88,7 @@ A command carries its cause's stamp when:
 ```
 
 A client orders its next command after an earlier one by passing the earlier receipt's stamp. Over
-HTTP, that is the receipt's token in the `crucible-after` header
+HTTP, that is the receipt's token in the `gesta-after` header
 ([Consistency tokens](/concepts/consistency-tokens/)). The new command's events are stamped after
 the receipt's, on any aggregate.
 

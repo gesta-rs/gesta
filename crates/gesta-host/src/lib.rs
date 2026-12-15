@@ -1,0 +1,65 @@
+//! # gesta-host
+//!
+//! The object protocol, written once and run by every platform. Each [`Object`] is one
+//! single-writer address (an aggregate instance, a view key or a policy key) with its own SQLite
+//! database, reached through the tiny synchronous [`SqlConn`] trait:
+//!
+//! - **Commands** ([`Object::handle`]): receipt check (resend → original receipt, reused id →
+//!   refused), `STATE_REV` refold, decide, then events + state (behind a version fence) + receipt +
+//!   outbox rows + the drain job, all in one transaction.
+//! - **Deliveries** ([`Object::receive`]): consumers skip `seq <= checkpoint[source]`, views fold
+//!   and keep an inbox (for refolds), policies stage the commands they send in their own outbox.
+//! - **Reads after a write** ([`Object::caught_up`]): a receipt's [`Token`] lists the view keys
+//!   its events were sent to; a view key has caught up once its checkpoints reach them.
+//! - **Drain** ([`Object::plan_drain`] → transport → [`Object::complete_drain`]): up to N lanes,
+//!   one per target, each delivered in order and stopped at its first failure; failures back off and
+//!   dead-letter after `max_attempts`.
+//!
+//! **Transactions are the platform's job.** Every `Object` method must run inside one storage
+//! transaction (rusqlite `BEGIN`/`COMMIT`, Durable Object `transactionSync`); an `Err` must roll it
+//! back. When a method returns [`Applied::alarm`], the platform arms the object's alarm in the same
+//! transaction.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
+
+pub mod archive;
+pub mod decision;
+mod domain;
+mod error;
+pub mod ingress;
+mod object;
+pub mod projections;
+pub mod reveal;
+mod schema;
+mod sql;
+mod token;
+pub mod vault;
+pub mod wire;
+
+pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
+pub use decision::{
+    Attempt, DecideRequest, DecisionCalls, DecisionJobs, DecisionPlan, Finished, Hold,
+    InstanceRead, PlannedPart, Prepare, PrepareAnswer, ReadAnswer, Sender, Verdict,
+};
+pub use domain::{
+    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
+    Versioned,
+};
+pub use error::{BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
+pub use ingress::{SealKeys, SealPlan};
+pub use object::{
+    Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,
+    MergeStep, Object, PullStep, RefoldStep, SegmentPlan, Warnings, Work,
+};
+pub use reveal::{RevealError, Revealed};
+pub use schema::SCHEMA_VERSION;
+pub use sql::{Row, SqlConn, SqlError, SqlValue};
+pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
+pub use wire::{
+    CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
+    DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneFailure, LaneReport, Note,
+    Part, PassStatus, PullAnswer, PullRequest, ReadAfter, Receipt, RevealRequest, RevealResponse,
+    RunState, RunStatus, Snapshot, Touched,
+};

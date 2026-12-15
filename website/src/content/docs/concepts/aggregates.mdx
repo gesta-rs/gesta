@@ -118,7 +118,7 @@ aggregate, command name, payload and context. Command ids are scoped to one aggr
 A rejection writes nothing, not even a receipt. A rejected command sent again is decided again,
 against the state at that moment.
 
-Receipts are kept for 30 days (`CRUCIBLE_RECEIPT_RETENTION_MS`), and never less than the outbox's
+Receipts are kept for 30 days (`GESTA_RECEIPT_RETENTION_MS`), and never less than the outbox's
 retry window plus an hour. A command resent after its receipt is pruned is decided again.
 
 ### Sending commands directly
@@ -131,7 +131,7 @@ helpers:
 
 A command travels as a `CommandRequest`: its name, its JSON payload, and its `SendMeta`, which holds
 the command id, the correlation id, the context and a causal stamp. Over HTTP, the router fills them
-in from the `idempotency-key`, `x-correlation-id` and `crucible-after` headers and its own context.
+in from the `idempotency-key`, `x-correlation-id` and `gesta-after` headers and its own context.
 The answer is a `CommandResponse`: `Accepted` with a receipt, `Rejected` with the rejection, or
 `CommandIdReused`.
 

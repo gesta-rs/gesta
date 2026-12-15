@@ -7,9 +7,9 @@ use bank_domain::{
     AccountEvent, AccountTotals, Line, MIGRATIONS, OwnerActivity, Totals, definition,
     definition_with_late_consumers, owner_of,
 };
-use crucible_core::{Address, Model, SendMeta, StreamId, View, ViewOf};
-use crucible_host::{CommandRequest, CommandResponse, RunState};
-use crucible_memory::{Limits, Memory};
+use gesta_core::{Address, Model, SendMeta, StreamId, View, ViewOf};
+use gesta_host::{CommandRequest, CommandResponse, RunState};
+use gesta_memory::{Limits, Memory};
 use serde_json::{Value, json};
 
 const LATE: [&str; 3] = ["view:OwnerActivity", "view:AccountTotals", "projection:Movements"];
@@ -144,7 +144,7 @@ fn late_consumers_over_archived_history_equal_a_replay_of_it() {
     for id in accounts() {
         let mut expected = Totals::default();
         for line in history.iter().filter(|line| line.account == id) {
-            let envelope = crucible_core::Envelope {
+            let envelope = gesta_core::Envelope {
                 stream: StreamId::new("Account", &id),
                 seq: line.seq,
                 at: 0,
@@ -278,10 +278,10 @@ fn two_rebuilds_one_under_a_renamed_view_give_identical_state() {
         }
     }
     impl ViewOf<bank_domain::Account> for Renamed {
-        fn keys(e: &crucible_core::Envelope<AccountEvent>) -> crucible_core::Keys {
+        fn keys(e: &gesta_core::Envelope<AccountEvent>) -> gesta_core::Keys {
             <OwnerActivity as ViewOf<bank_domain::Account>>::keys(e)
         }
-        fn evolve(lines: &mut Vec<Line>, e: &crucible_core::Envelope<AccountEvent>) {
+        fn evolve(lines: &mut Vec<Line>, e: &gesta_core::Envelope<AccountEvent>) {
             <OwnerActivity as ViewOf<bank_domain::Account>>::evolve(lines, e)
         }
     }

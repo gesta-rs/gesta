@@ -1,4 +1,4 @@
-# Plan: Crucible — a Rust DDD / CQRS / Event-Sourcing framework for Cloudflare (Alchemy-inspired)
+# Plan: Gesta — a Rust DDD / CQRS / Event-Sourcing framework for Cloudflare (Alchemy-inspired)
 
 ## Context
 Build a Rust framework, inspired by Alchemy v2 (TS/Effect, cloned read-only at `/Users/nickfisher/dev/opensource/alchemy`),
@@ -7,7 +7,10 @@ aggregates/actors, plus an Alchemy-equivalent Infrastructure-as-Code layer. Work
 `/Users/nickfisher/dev/opensource/cqrs-es-workers` is empty and not yet a git repo.
 
 ### Decisions made with the user
-- **Name:** `crucible` (crate prefix `crucible-`; check crates.io availability before publishing).
+- **Name:** `gesta`, Latin for "deeds, things done" (crate prefix `gesta-`). The framework was called
+  `crucible` until 2026-12-15, after M13, and was renamed because an API framework holds that name on
+  crates.io. `gesta`, `gesta-core`, `gesta-host` and `gesta-iac` were free that day. The results of
+  M1–M13 use the new names; what those runs deployed was named `crucible-*`.
 - **Portability:** platform-agnostic core + in-memory runtime for tests + Cloudflare adapter crate.
 - **IaC:** native Rust Resource/Provider engine (state, diff, apply) calling the Cloudflare REST API directly; wrangler
   used only for local `dev`. Phased: Worker script (+ DO class), D1, Queue first.
@@ -41,23 +44,23 @@ Alchemy's pure-kernel + platform "Kit/Store" split is the blueprint.
 ### Workspace layout (edition 2024, resolver 3; `default-members` = native crates)
 ```
 crates/
-  crucible-core          [wasm+native] domain traits, Envelope, Model builder + validation, type-erased JSON
-                                       Kits, fan-out, canonical-JSON fingerprint, Manifest. No async, no I/O.
-  crucible-bindings      [wasm+native] Binding<K> phantom-typed binding names (D1, Queue<M>, Kv, Secret). Zero deps.
-  crucible-host          [wasm+native] the object protocol over a sync `SqlConn` trait: schema, commit, receive,
-                                       drain planning, jobs, wire types; async Domain client trait (?Send).
-  crucible-memory        [native]      rusqlite `:memory:` SqlConn, deterministic single-threaded scheduler, Story DSL.
-  crucible-conformance   [native]      scenario suite run against memory AND over HTTP (wrangler dev / deployed).
-  crucible-cloudflare    [wasm]        SqlConn over worker::SqlStorage, transactionSync shim, Host (DO),
-                                       fetch transport, alarm drain, typed Client, export_model! macro.
-  crucible-iac           [native]      Resource/Provider, Input/Output, graph, plan/apply, StateStore, CLI `run()`.
-  crucible-iac-cloudflare[native]      reqwest CF client; WorkerScript (+ workers.dev), D1Database, Queue, QueueConsumer;
-                                       DomainWorker composite (worker-build + Manifest).
-  crucible-macros        [M5]          derive(Event), #[command], #[aggregate] over the stable traits.
+  gesta-core           [wasm+native] domain traits, Envelope, Model builder + validation, type-erased JSON
+                                     Kits, fan-out, canonical-JSON fingerprint, Manifest. No async, no I/O.
+  gesta-bindings       [wasm+native] Binding<K> phantom-typed binding names (D1, Queue<M>, Kv, Secret). Zero deps.
+  gesta-host           [wasm+native] the object protocol over a sync `SqlConn` trait: schema, commit, receive,
+                                     drain planning, jobs, wire types; async Domain client trait (?Send).
+  gesta-memory         [native]      rusqlite `:memory:` SqlConn, deterministic single-threaded scheduler, Story DSL.
+  gesta-conformance    [native]      scenario suite run against memory AND over HTTP (wrangler dev / deployed).
+  gesta-cloudflare     [wasm]        SqlConn over worker::SqlStorage, transactionSync shim, Host (DO),
+                                     fetch transport, alarm drain, typed Client, export_model! macro.
+  gesta-iac            [native]      Resource/Provider, Input/Output, graph, plan/apply, StateStore, CLI `run()`.
+  gesta-iac-cloudflare [native]      reqwest CF client; WorkerScript (+ workers.dev), D1Database, Queue, QueueConsumer;
+                                     DomainWorker composite (worker-build + Manifest).
+  gesta-macros         [M5]          derive(Event), #[command], #[aggregate] over the stable traits.
 examples/bank/
   bank-domain  (lib, wasm+native)  model(), binding consts, stories as #[test]
   bank-worker  (cdylib, wasm)      export_model!, HTTP routes
-  bank-infra   (bin, native)       stack program calling crucible_iac::run
+  bank-infra   (bin, native)       stack program calling gesta_iac::run
   bank-e2e     (native tests)      HTTP conformance against $BANK_URL (#[ignore] by default)
 spikes/        (excluded from workspace)
 ```
@@ -65,11 +68,11 @@ Dependency direction: `core ← host ← {memory, cloudflare}`; `bindings ← {c
 `iac ← iac-cloudflare → core` (Manifest only). IaC crates never depend on host/cloudflare. `worker` sits under
 `[target.'cfg(target_arch = "wasm32")'.dependencies]`.
 
-**Key refinement over Alchemy:** commit/deliver/drain logic is written once in `crucible-host` against a tiny sync
+**Key refinement over Alchemy:** commit/deliver/drain logic is written once in `gesta-host` against a tiny sync
 `SqlConn` trait, implemented by rusqlite (tests) and DO SQLite (prod), so stories and conformance tests run the exact
 SQL production runs. (Alchemy keeps separate InMemory and DurableObjects implementations of its Platform.)
 
-### Core API sketch (`crucible-core`)
+### Core API sketch (`gesta-core`)
 All domain functions are sync associated fns — pure, no services, never cross an `.await`.
 ```rust
 pub trait Event: Serialize + DeserializeOwned + Clone + Debug + 'static {
@@ -109,19 +112,19 @@ consumers is computed at commit (mirrors `alchemy/packages/domain/src/Platform.t
 `model.manifest()` → `{model, class_name, do_binding, required_bindings, wire_rev}` for the IaC layer.
 Fingerprint = sha256 of an explicitly key-sorted canonical JSON (don't rely on `serde_json::Map` order).
 
-### Cloudflare runtime (`crucible-cloudflare`)
+### Cloudflare runtime (`gesta-cloudflare`)
 - **Export:** `#[durable_object]` can't wrap a generic, so a `macro_rules!` expands in the user crate:
-  `crucible_cloudflare::export_model!(class = BankDomain, model = bank_domain::model);` → a struct holding a
+  `gesta_cloudflare::export_model!(class = BankDomain, model = bank_domain::model);` → a struct holding a
   non-generic `Host` (model cached in a `thread_local!` `OnceCell`) delegating `fetch`/`alarm`. User crate depends on
   `worker` directly (macro paths).
 - **One multiplexed DO class per model** (Alchemy's approach). Object names `Bank.agg:Account/a-1`,
   `Bank.view:AccountSummary/a-1`, `Bank.policy:WelcomeBonus/a-1`; identity read from `state.id().name()` (works
   for `get_by_name` ids, S0.1), recorded on first touch and asserted.
-- **Per-object SQLite tables:** `crucible_meta` (kind, name, key, version, state, state_rev, schema),
-  `crucible_events` (seq PK, kind, rev, payload, meta, command_id, at), `crucible_receipts` (command_id PK,
-  fingerprint, first/last seq, reply, token), `crucible_outbox` (id, target, body, attempts, next_at; index on
-  target,id), `crucible_checkpoints` (source PK, seq), `crucible_inbox` (views; enables local rebuild),
-  `crucible_jobs` (alarm multiplex), `crucible_dead` (dead letters).
+- **Per-object SQLite tables:** `gesta_meta` (kind, name, key, version, state, state_rev, schema),
+  `gesta_events` (seq PK, kind, rev, payload, meta, command_id, at), `gesta_receipts` (command_id PK,
+  fingerprint, first/last seq, reply, token), `gesta_outbox` (id, target, body, attempts, next_at; index on
+  target,id), `gesta_checkpoints` (source PK, seq), `gesta_inbox` (views; enables local rebuild),
+  `gesta_jobs` (alarm multiplex), `gesta_dead` (dead letters).
 - **Atomic commit (one sync section, no `.await`):** receipt check (same fingerprint → stored receipt; different →
   `CommandIdReused`) → load meta (refold if `state_rev` changed) → `kit.handle` (rejection ⇒ return, nothing
   written) → insert events → `UPDATE meta … WHERE version = ?old` (fence) → receipt + outbox rows → upsert drain
@@ -130,7 +133,7 @@ Fingerprint = sha256 of an explicitly key-sorted canonical JSON (don't rely on `
   a fallback: it persists partial writes on `Err`/panic.
 - **Panics (S0.2):** a panic is a wasm trap that kills wasm-bindgen-futures' queue, so the request never responds
   (>150 s in prod); the shim re-initialises the instance on the next call. So: the Worker front races every DO call
-  against a timeout (→ 503); crucible crates deny `unwrap`/`expect`/`panic`/indexing via clippy; a logging panic
+  against a timeout (→ 503); gesta crates deny `unwrap`/`expect`/`panic`/indexing via clippy; a logging panic
   hook; documented "decide/evolve must not panic"; `worker-build --panic-unwind` (nightly), adopted in M2.
 - **Delivery:** alarm drains ≤6 lanes (one per target) × ≤128 rows in order via `stub.fetch(POST /deliver)` (or
   `queue.send_batch` for Queue targets); delete-after-2xx; backoff via `next_at`; dead-letter after N attempts;
@@ -154,7 +157,7 @@ Fingerprint = sha256 of an explicitly key-sorted canonical JSON (don't rely on `
   content types, hashes them into props, and declares the DO classes in every upload's `exports` map (M4: migration
   tags cannot be read back, so tag-based migrations cannot recover from a crash; see below). Removing a class is refused.
 
-### IaC engine (`crucible-iac`, native, tokio)
+### IaC engine (`gesta-iac`, native, tokio)
 ```rust
 pub trait Resource: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {   // = Props
     const TYPE: &'static str;  type Attrs: Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
@@ -166,17 +169,17 @@ pub trait Resource: Serialize + DeserializeOwned + Clone + Send + Sync + 'static
     async fn read(&self, cx: &ApplyCx, props: &R, attrs: &R::Attrs) -> Result<Option<R::Attrs>>; // drift (later)
 }
 ```
-- `Input<T> = Value(T) | Ref(Expr)`; refs serialise as `{"$crucible:ref":{fqn,path}}` sentinels; a JSON walk
+- `Input<T> = Value(T) | Ref(Expr)`; refs serialise as `{"$gesta:ref":{fqn,path}}` sentinels; a JSON walk
   yields DAG edges; `Handle<R>` exposes typed outputs (e.g. `db.id() -> Output<String>`).
 - Plan: run stack closure → lock + load state → diff (values from a changing upstream reach the diff as unknown
   refs; the apply re-diffs and may do less than planned, never more) → orphan rows become Deletes. Provider registry keyed by `TYPE`, so `destroy` works from state alone.
 - Apply: one task per node waiting on upstream; write-ahead statuses `Creating/Updating/Replacing/Deleting` with
   `old` snapshot → provider call → `Created`; replace = create-before-delete with a GC node after downstream updates.
 - State: `trait StateStore { lock, list, put, delete }`; `LocalFileStore` at
-  `.crucible/state/{stack}/{stage}/{fqn}.json` (tmp+rename) with an O_EXCL lock file (Alchemy has no local lock).
+  `.gesta/state/{stack}/{stage}/{fqn}.json` (tmp+rename) with an O_EXCL lock file (Alchemy has no local lock).
   `Secret<String>` stores only a hash in state; value read from env and uploaded as `secret_text`.
 - Physical names `{stack}-{stage}-{id}-{base32(instance_id)[..8]}` (≤63 chars); Workers tagged
-  `crucible:stack/stage/fqn`. CLI is a library: `crucible_iac::run(|stack| …)` →
+  `gesta:stack/stage/fqn`. CLI is a library: `gesta_iac::run(|stack| …)` →
   `bank-infra plan|deploy|destroy|dev|outputs --stage S [--yes]`.
 - Hand-written reqwest (rustls) Cloudflare client unwrapping `{success, errors, result}` with 429/5xx retry.
   Endpoints: multipart `PUT /accounts/{a}/workers/scripts/{name}`, `/scripts/{name}/subdomain`,
@@ -201,8 +204,8 @@ spikes passed locally and in production; see `spikes/FINDINGS.md`.
   account; re-upload; record the `build/` file list and content types.
 - S0.5 size/cold start: core + serde_json + Bank with `opt-level="z"` + LTO; record wasm size and cold-start p50.
 
-**M1: core + host + memory + stories (native)** — ✅ done 2026-12-09. `crucible-core`, `crucible-host`,
-`crucible-memory`, `crucible-conformance`, `examples/bank/bank-domain`; 35 tests, clippy `-D warnings` clean, core/host/
+**M1: core + host + memory + stories (native)** — ✅ done 2026-12-09. `gesta-core`, `gesta-host`,
+`gesta-memory`, `gesta-conformance`, `examples/bank/bank-domain`; 35 tests, clippy `-D warnings` clean, core/host/
 bank/conformance build for wasm32 with no tokio/mio/getrandom. Covered: resend (same receipt), `CommandIdReused`,
 `STATE_REV` refold (and the loud failure without a bump), view `REV` refold from the inbox, panic in `decide` rolls back
 and the object recovers, poison delivery dead-lettered without blocking, per-source order and exactly-once effects
@@ -222,10 +225,10 @@ Decisions and deviations from the sketch above:
   fence) and upserts; whether two alarm invocations can overlap on one object (if so, add a drain lease).
   All confirmed or handled in M2.
 
-**M2: Cloudflare runtime, local** — ✅ done 2026-12-10. `crucible-cloudflare`
+**M2: Cloudflare runtime, local** — ✅ done 2026-12-10. `gesta-cloudflare`
 (`export_model!`, DO SQLite `SqlConn`, `transactionSync` shim arming alarms in the same transaction, object host with
 an alarm-driven drain, typed `Client`, generic HTTP `Router`, `Config` from Worker vars), the conformance fixture as a
-Worker (`crates/crucible-conformance/worker`) with an HTTP `Driver`, `bank-worker` and `bank-e2e`.
+Worker (`crates/gesta-conformance/worker`) with an HTTP `Driver`, `bank-worker` and `bank-e2e`.
 Results under `wrangler dev`: conformance 9/9 over HTTP (~1.4 s); bank e2e 4/4; chaos (30% failed deliveries + 30%
 lost acks) conformance 5/5 runs and bank 3/3 runs, no dead letters or drain failures logged; the M1 dedupe mutation
 (checkpoint off-by-one) is caught over HTTP under chaos. DO SQLite confirmed: `sqlite_master` reads, the `RETURNING`
@@ -240,7 +243,7 @@ Decisions and deviations:
 - Hosts load a `fn() -> Result<Model, Vec<DefinitionError>>` (cached per isolate); `bank_domain::definition()` is
   that form, `model()` stays for stories.
 - `Router`: `POST /cmd/{aggregate}/{id}/{command}` requires `Idempotency-Key` and answers 200/422/409 with the
-  outcome; `GET /view/{view}/{key}`; `/_crucible/*` admin routes are opt-in (tests, operators).
+  outcome; `GET /view/{view}/{key}`; `/_gesta/*` admin routes are opt-in (tests, operators).
 - Durable Objects cannot be listed, so the HTTP driver finds dead letters via `fixture::senders(id)`.
 - The async `Domain` trait is deferred again (to M5, alongside macros): `Client` is concrete and conformance has
   its own `Driver`.
@@ -256,7 +259,7 @@ Decisions and deviations:
   Costs: wasm grows 1.02 → 1.48 MB; worker-build uses the floating `nightly` toolchain (not pinnable through it), so
   a nightly regression can break Worker builds; the workspace stays on stable. Abort builds still work as before.
 
-**M3: IaC engine with a fake in-memory provider** — ✅ done 2026-12-10. `crucible-iac`: `Resource`/`Provider`,
+**M3: IaC engine with a fake in-memory provider** — ✅ done 2026-12-10. `gesta-iac`: `Resource`/`Provider`,
 `Input<T>` references (JSON sentinels; walking props yields the graph), `Stack`/`Handle`, plan, two-phase write-ahead
 apply, destroy from state alone, `MemoryStore` and `LocalFileStore` (locked), and the shared CLI (`run()`, `Cli`).
 33 tests against a fake cloud that enforces real orderings (a function or trigger needs its bucket; a bucket in use
@@ -305,11 +308,11 @@ Decisions and deviations:
 - Deferred: provider `read`/drift, adoption, retain and protect policies, cycles, secrets (M4, with `Secret<String>`),
   remote state.
 
-**M4: Cloudflare providers + real deploy** — ✅ done 2026-12-10. `crucible-iac-cloudflare`: an `Api` over a `Transport`
+**M4: Cloudflare providers + real deploy** — ✅ done 2026-12-10. `gesta-iac-cloudflare`: an `Api` over a `Transport`
 seam (envelope unwrapping, pagination, retries of 429/5xx/no answer with jittered backoff and `Retry-After`; paths are
 account-relative so the account id never reaches an error), providers for `WorkerScript`, `D1Database`, `Queue` and
 `QueueConsumer`, `Bundle` (reads worker-build 0.9 output) and `DomainWorker` (a model's Worker from its manifest).
-`crucible-iac` gained `Secret` and `Stack::error`. `bank-infra` deploys the bank.
+`gesta-iac` gained `Secret` and `Stack::error`. `bank-infra` deploys the bank.
 Results on the real account:
 - Providers' live test (`tests/live.rs`, a throwaway stack: D1, a queue, a JS Worker with a Durable Object class, D1
   and queue bindings, a var, two secrets and workers.dev, and a queue consumer): 4 creates in 3.1 s; an unchanged
@@ -337,7 +340,7 @@ Decisions and deviations:
   classes, which is idempotent and is what the script list reports back (Alchemy's main path does the same). Removing
   a recorded class is refused before any request (it deletes the class's data); renames and transfers are deferred.
 - `WorkersDev` is a `workers_dev` prop of `WorkerScript`, not a resource: it is one per-script toggle with no identity.
-- Typed binding consts (`Binding<K>`, `crucible-bindings`) are deferred to M5; bindings are strings for now.
+- Typed binding consts (`Binding<K>`, `gesta-bindings`) are deferred to M5; bindings are strings for now.
 - `Secret` serialises as `{name, sha256}` (domain-separated hash), so state and plans never hold the value but a new
   value is an update. Values live in a process-local registry; `Secret::env` reads one. Cloudflare keeps secret
   bindings an upload leaves out, so the provider deletes dropped ones itself.
@@ -351,10 +354,10 @@ Decisions and deviations:
   so the deployment (admin routes on) is not open; `wrangler dev` stays open. `bank-e2e` sends the key when set.
 - Known limits: a first deploy's workers.dev url can answer 404 for a few seconds before the route propagates (the
   deploy does not wait for it); the deploy uses the floating nightly via worker-build; no `nuke` by tag yet (Workers
-  are tagged `crucible:stack:{s}` and `crucible:stage:{st}` for it).
+  are tagged `gesta:stack:{s}` and `gesta:stage:{st}` for it).
 
 **M5: macros, projections, queues, tokens, retention, `dev`** — ✅ done 2026-12-11.
-- `crucible-macros`: `#[derive(Event)]` (`#[event(rev = N)]`, per-variant `#[event(kind = "…")]`), `#[derive(Command)]`
+- `gesta-macros`: `#[derive(Event)]` (`#[event(rev = N)]`, per-variant `#[event(kind = "…")]`), `#[derive(Command)]`
   (`#[command(reply = T, rejection = R, name = "…")]`, both defaulting to `()`), and `#[aggregate(state = S, event = E)]`
   on an inherent impl: `evolve` is required, `initial` optional (`Default`), and each `#[handles]` /
   `#[handles(reply = f)]` fn becomes a `Handles<C>` impl; `Account::handles_all` registers them all. The bank uses them.
@@ -365,25 +368,25 @@ Decisions and deviations:
 - Queues: a policy calls `effects.enqueue(ALERTS, &alert)`; the message id derives from (policy, key, source, seq,
   index), so a redelivered event enqueues the same id. Outbox lane `queue:ALERTS` drains with `send_batch` (≤100
   messages and ≤240 KB per batch; a message over 120 KB fails without retry). Consumers receive
-  `Queued<M>{id, body, correlation_id}`; `crucible_cloudflare::consume` acks each message on `Ok`, retries it on
+  `Queued<M>{id, body, correlation_id}`; `gesta_cloudflare::consume` acks each message on `Ok`, retries it on
   `Err`, and logs and acks one that does not decode. Queues deliver at least once, so consumers dedupe by `id`.
 - D1 projections: `ProjectionOf<A>::project(&Envelope, &mut Sql)` computes statements at commit (pure, like
-  `decide`); they travel through the outbox to lane `d1:LEDGER`. `crucible_host::projections::apply_lane` sends one D1
-  batch: create `crucible_projections` if needed, then per event a fence and its statements. The fence upserts
+  `decide`); they travel through the outbox to lane `d1:LEDGER`. `gesta_host::projections::apply_lane` sends one D1
+  batch: create `gesta_projections` if needed, then per event a fence and its statements. The fence upserts
   `(projection, stream) → seq = CASE WHEN excluded.seq > seq THEN excluded.seq END` into a `NOT NULL` column, so an
   event already applied makes the whole batch fail and roll back; the lane then reads the checkpoints, drops the
   duplicates and applies the rest one at a time. Projection SQL need not be idempotent. The same code runs on rusqlite
   in stories and on D1.
-- Migrations: `Migration{name, sql}`, embedded with `crucible_core::migrations!(dir, files…)`.
+- Migrations: `Migration{name, sql}`, embedded with `gesta_core::migrations!(dir, files…)`.
   `D1Database::migrations` applies the new ones in order through the query API, each in one request with its
   `INSERT INTO d1_migrations`, which is wrangler's table, so `wrangler d1 migrations apply` agrees about what ran.
 - Consistency tokens: a receipt carries a `ct1.` token listing the view marks `(view, key, source, seq)` its commit
-  reached. `GET /view/V/k?after=TOKEN` waits up to `CRUCIBLE_READ_WAIT_MS` and answers 200 once the view has caught
+  reached. `GET /view/V/k?after=TOKEN` waits up to `GESTA_READ_WAIT_MS` and answers 200 once the view has caught
   up, 202 with the current state if not, and 400 for a malformed token; `Client` reads take the token too.
-- Receipt retention: `Limits.receipt_retention` (default 30 days, `CRUCIBLE_RECEIPT_RETENTION_MS`). A `prune` job in
-  `crucible_jobs` deletes up to 5,000 expired receipts per drain and reschedules itself for when the oldest expires.
-- `dev`: `crucible_iac_cloudflare::run` adds a `dev` command to `crucible_iac::run`. It runs the stack program on a
-  stack that says `is_dev()` and renders `.crucible/dev/{stage}/wrangler.jsonc` from what it declares: main module,
+- Receipt retention: `Limits.receipt_retention` (default 30 days, `GESTA_RECEIPT_RETENTION_MS`). A `prune` job in
+  `gesta_jobs` deletes up to 5,000 expired receipts per drain and reschedules itself for when the oldest expires.
+- `dev`: `gesta_iac_cloudflare::run` adds a `dev` command to `gesta_iac::run`. It runs the stack program on a
+  stack that says `is_dev()` and renders `.gesta/dev/{stage}/wrangler.jsonc` from what it declares: main module,
   DO class, D1 databases with their migrations written to a `migrations_dir`, queue producers, the Worker's consumers,
   vars, and secrets that have a value into `.dev.vars` (0600). It then runs `wrangler d1 migrations apply --local` and
   `wrangler dev` (extra args after `--`). It needs no credentials. `bank-worker/wrangler.toml` is gone.
@@ -406,23 +409,23 @@ Results:
   - bank e2e passes 6/6 in ~2.4 s; with 30% failed deliveries and 30% lost acks, 3/3 runs pass with no dead letters;
   - the HTTP conformance suite passes, including a read after a token (200 in ~0.4 s, and 202 after the wait for a
     mark the view never reaches);
-  - on local D1, a stale fence fails with `NOT NULL constraint failed: crucible_projections.seq`, the error
+  - on local D1, a stale fence fails with `NOT NULL constraint failed: gesta_projections.seq`, the error
     `apply_lane` looks for.
 - Real account:
   - `deploy` makes 4 creates (D1 with both migrations, queue, Worker, consumer) in ~11 s, build included.
   - Bank e2e passes 6/6 in ~5 s. It covers the ledger listing accounts, a large withdrawal's alert recorded once
     through the real queue and consumer, and a read after the receipt's token. A request without the key gets 401.
-  - Queried directly, the remote D1 shows `d1_migrations` holding both files, `crucible_projections` covering all 14
+  - Queried directly, the remote D1 shows `d1_migrations` holding both files, `gesta_projections` covering all 14
     account streams (35 events), and one alert row.
   - A redeploy plans "No changes (4 unchanged)".
   - `destroy` makes 4 deletes in ~9 s, leaving no scripts, databases or queues with the stack's prefix.
 
 Decisions and deviations:
-- **Bindings live in `crucible-core`**, not a `crucible-bindings` crate: the model names them (its manifest lists the
+- **Bindings live in `gesta-core`**, not a `gesta-bindings` crate: the model names them (its manifest lists the
   bindings it needs), so core needs them anyway.
 - Object schema v2 adds the receipt's token column. Objects at v1 upgrade in place on first touch; a newer schema is
   refused.
-- View reads report `Versioned.caught_up`. The read wait defaults to 5 s (`CRUCIBLE_READ_WAIT_MS`) and is capped at
+- View reads report `Versioned.caught_up`. The read wait defaults to 5 s (`GESTA_READ_WAIT_MS`) and is capped at
   30 s; callers cannot choose it. A waiting read holds one waker, removed when the wait ends however it ends, and
   tokens are refused over 16 KiB or 512 marks (a commit's security review found that timed-out waits left their
   wakers behind until the next delivery, and that a forged token's size was bounded only by the URL).
@@ -433,13 +436,13 @@ Decisions and deviations:
   for bindings the model declares.
 - **Projection SQL is computed at commit, not at delivery,** and exactly-once comes from the fence rather than from
   the "idempotent upsert by `stream:seq`" planned. Projections stay pure and testable, and delivery runs no user code.
-  Projections have no read API: the app queries its database (`crucible_cloudflare::query`).
+  Projections have no read API: the app queries its database (`gesta_cloudflare::query`).
 - Migrations are props of `D1Database`, so plans and state show them and a new one is an update. The table is
   wrangler's, so the two tools interoperate.
-- Macros are re-exported from core under its default `macros` feature (`extern crate self as crucible_core` lets the
+- Macros are re-exported from core under its default `macros` feature (`extern crate self as gesta_core` lets the
   expansions work inside core too).
 - `dev` renders one Worker per run (`--worker` picks among several). Local resource names are
-  `{stack}-{stage}-{fqn}`; local state lives in `.crucible/dev/{stage}/state`. `Stack::for_dev` / `is_dev()` lets a
+  `{stack}-{stage}-{fqn}`; local state lives in `.gesta/dev/{stage}/state`. `Stack::for_dev` / `is_dev()` lets a
   program drop deploy-only requirements (the bank's access key) and use fast retries.
 - `Manifest.projections` was added (`serde(default)`). The async `Domain` client trait is deferred again (now M10).
 - Known limits:
@@ -481,7 +484,7 @@ Choices made with the user:
 
   Live delivery still promises no order between unrelated sources. Alchemy promises per-source order live, and
   only approximately causal order (by wall clock) when rebuilding.
-- **External projections** (decided 2026-12-12) write to stores outside crucible, in two tiers: exactly once for
+- **External projections** (decided 2026-12-12) write to stores outside gesta, in two tiers: exactly once for
   transactional SQL (Postgres through Hyperdrive, with the D1 fence), and at least once, in order per stream, for
   any other store through an async handler. They are M15, after crypto-shredding.
 
@@ -524,7 +527,7 @@ the earlier ones did:
   One alarm per object, never concurrent. workers-rs's `alarm()` cannot see `retryCount`.
 - **Listing objects:** the REST endpoint `GET …/durable_objects/namespaces/{id}/objects` returns
   `{id, hasStoredData}`, paginated (`limit` ≤ 10,000 plus a cursor). Ids cannot be turned back into names, but each
-  object records its own name in `crucible_meta`.
+  object records its own name in `gesta_meta`.
 - **R2 from workers-rs:**
   - `Bucket` supports get (with ranges), put (with a sha256 checksum and `only_if` on ETags), list, delete and
     multipart.
@@ -561,14 +564,14 @@ What shipped:
   (`Limits`):
   - each stored value (state, event, reply): `max_value_bytes`, 4 MB;
   - each outbox message: `max_message_bytes`, 7 MB;
-  - the storage one commit adds: `max_commit_bytes`, 500 MB (`CRUCIBLE_MAX_COMMIT_BYTES`). It is measured with
+  - the storage one commit adds: `max_commit_bytes`, 500 MB (`GESTA_MAX_COMMIT_BYTES`). It is measured with
     `databaseSize` before and after, inside the transaction, so it counts what the platform counts, indexes
     included;
   - D1 projection statements: D1's 100 KB per statement and 2 MB per value (`D1_MAX_SQL_BYTES`,
     `D1_MAX_VALUE_BYTES`).
 
   Lanes are cut by bytes as well as rows (`lane_bytes`, 8 MB).
-- **Storage watermarks.** The budget is `storage_budget`: 9 × 10⁹ bytes, `CRUCIBLE_STORAGE_BUDGET`.
+- **Storage watermarks.** The budget is `storage_budget`: 9 × 10⁹ bytes, `GESTA_STORAGE_BUDGET`.
   - It is checked before each command and delivery. At or above it, `StorageFull` → 507 + `Retry-After: 30`, and
     senders retry without counting an attempt. Reads, drains and archiving carry on.
   - The soft mark is 70% of the budget. Above it, archiving runs at once, and the kept tail goes too.
@@ -584,7 +587,7 @@ What shipped:
   - Stories gain `given_stored(kind, rev, json)`.
 - **Bounded refold.** A `STATE_REV` or view `REV` bump refolds inline only when the log fits in one page and
   nothing of it is archived, as before. Otherwise:
-  - a staged row (`crucible_refold`: rev, through, state) is advanced by the alarm, up to `refold_pages` (16) pages
+  - a staged row (`gesta_refold`: rev, through, state) is advanced by the alarm, up to `refold_pages` (16) pages
     per alarm;
   - a page is up to `segment_rows` local rows or one archived segment. The segment is fetched outside the
     transaction (`RefoldStep::{Idle, More, Fetch, Done}`);
@@ -597,7 +600,7 @@ What shipped:
   - Segment format: JSON Lines, a `segment-v1` header (object, log, range), then rows exactly as stored.
   - Key: `{model}/{sha256(object)[..32]}/{log}-{first:020}-{last:020}.jsonl`.
   - Three steps, each a transaction or one call:
-    1. `plan_archive` writes a pending `crucible_segments` row (range, key, sha256, bytes, count);
+    1. `plan_archive` writes a pending `gesta_segments` row (range, key, sha256, bytes, count);
     2. the platform PUTs the bytes with their sha256, which R2 checks;
     3. `seal_segment` marks the row sealed and deletes the rows.
 
@@ -610,17 +613,17 @@ What shipped:
 
   It reads segments, then the local tail, a page at a time. Each segment's checksum, header and range are
   verified. A missing or corrupt segment is an error that is retried, never skipped. Refold uses it, and so does
-  the admin `events` route (`GET /_crucible/events/{aggregate}/{id}?after=SEQ`, paged). Nothing async enters the
+  the admin `events` route (`GET /_gesta/events/{aggregate}/{id}?after=SEQ`, paged). Nothing async enters the
   commit section.
 - **Hybrid logical clocks.**
   - Encoding: `ms << 10 | counter`. 1,024 stamps per millisecond; the counter carries into the milliseconds part.
-  - Each object keeps its clock in `crucible_meta`. A commit stamps its events consecutively, from
+  - Each object keeps its clock in `gesta_meta`. A commit stamps its events consecutively, from
     `hlc::next(now, own, incoming)`.
   - Stamps travel with what is sent:
     - deliveries carry their event's stamp, and consumers advance their clocks on every delivery;
     - policy commands carry their trigger's stamp;
     - receipts and consistency tokens (now `ct2.`) carry the commit's.
-  - A client sends a token back (`SendMeta::hlc`, or the router's `crucible-after: TOKEN` header) to be stamped
+  - A client sends a token back (`SendMeta::hlc`, or the router's `gesta-after: TOKEN` header) to be stamped
     after it. A stamp more than `max_drift` (60 s) ahead of the object's clock is refused.
   - Exposed as `Envelope::hlc`. Object schema v3 adds the column. Events stored earlier read as
     `hlc::from_millis(at)`.
@@ -681,7 +684,7 @@ Decisions and deviations:
   exact only below 2^53. Ten bits keep stamps exact until 2248.
 - **Upcasters live on the event type**, not in a builder registry. History reads return stored events: they are
   for replay and audit, and decoding upcasts anyway.
-- **Tokens changed.** They carry a stamp, so tokens became `ct2.`. Commands take one through the `crucible-after`
+- **Tokens changed.** They carry a stamp, so tokens became `ct2.`. Commands take one through the `gesta-after`
   header.
 - **No compression yet.** Segments are plain JSONL. Bank wasm grew from 1.48 MB to 2.04 MB (sha2, archive, HLC,
   upcasting).
@@ -719,7 +722,7 @@ Design: `docs/superpowers/specs/2026-12-12-m7-secrets-and-state-design.md` (appr
 could live in state. Output had no colour.
 
 What shipped:
-- **Colour.** `crucible_iac::style` decides each stream separately:
+- **Colour.** `gesta_iac::style` decides each stream separately:
   1. `--color auto|always|never`;
   2. a non-empty `NO_COLOR` means never;
   3. a non-empty `CLICOLOR_FORCE` or `FORCE_COLOR` other than `0` means always;
@@ -736,34 +739,34 @@ What shipped:
   - `DotEnv`: quotes, escapes, `export` and comments. Errors name the line, never the value.
   - `Command`: `{key}` in the command line, run once per key, with a 30 s timeout. Its stderr and its command line
     are redacted. `Command::keys` limits which keys it is asked for.
-  - `Infisical`, in a new crate `crucible-infisical`:
+  - `Infisical`, in a new crate `gesta-infisical`:
     - `INFISICAL_TOKEN`, or universal auth, which logs in again once on a 401;
     - the project by id or slug, an environment, a path (optionally recursive), and imports under direct secrets;
     - `INFISICAL_API_URL` for self-hosted instances;
     - one fetch per run, from `/api/v4/secrets`.
 - **Sealed state.**
   - Each stage has a random data key, wrapped by each key-encryption key in `.keyring.json`. A key-encryption key
-    is a state key (`CRUCIBLE_STATE_KEY`, made by `state keygen`) or a passphrase (Argon2id, m = 64 MiB, t = 3,
+    is a state key (`GESTA_STATE_KEY`, made by `state keygen`) or a passphrase (Argon2id, m = 64 MiB, t = 3,
     p = 1).
-  - Rows are sealed whole with XChaCha20-Poly1305 under AAD `crucible-state-v1\0{stack}\0{stage}\0{fqn}`.
+  - Rows are sealed whole with XChaCha20-Poly1305 under AAD `gesta-state-v1\0{stack}\0{stage}\0{fqn}`.
     `StateStore` became a byte store, so every store (local now, remote in M9) holds only ciphertext.
   - The CLI gains `state keygen [--write FILE]`, `state seal`, `state rekey` (`--add`, `--remove ID`,
     `--rotate-data-key`) and `state show`. At a terminal, a sealed stage asks for its passphrase.
 - **Generated secrets and secret outputs.**
-  - `stack.generated_secret(id, GeneratedSecret::bytes(n))` declares a `Crucible.GeneratedSecret`: n random bytes
+  - `stack.generated_secret(id, GeneratedSecret::bytes(n))` declares a `Gesta.GeneratedSecret`: n random bytes
     (16 to 1,024; 32 by default), made once and kept in sealed state. A new size or `.rotation(n)` replaces it,
     and whatever uses it updates.
   - `stack.output_secret(name, &secret)` publishes a secret output, printed as `(secret)` except by
     `outputs --reveal`.
   - Both are stack errors on an unsealed stage.
 - **Cloudflare Secrets Store.**
-  - `SecretsStore` adopts the account's one store, or creates one. An adopted store is never deleted; one crucible
+  - `SecretsStore` adopts the account's one store, or creates one. An adopted store is never deleted; one gesta
     made is deleted only when it is empty.
   - `StoreSecret` keeps a `Secret` in it. Values cannot be read back, so `value_sha256` records the last one sent.
     A new value is an update, and since `name` and `store_id` are stable attrs, the Worker that binds it is left
     alone. A new secret is waited on until it is no longer `pending`.
   - `Binding<StoreSecret>` is bound with `.store_secret(..)`. The Worker reads it with
-    `crucible_cloudflare::secret`, which never panics and also reads a text binding of the same name.
+    `gesta_cloudflare::secret`, which never panics and also reads a text binding of the same name.
   - `dev` puts each value in wrangler's local store.
 - **The bank** takes `BANK_ACCESS_KEY` from any source (the environment, or `.env`). On a sealed stage without
   one, it generates a key and publishes it as the `access_key` secret output. `BANK_SECRETS_STORE=1` binds the key
@@ -837,10 +840,10 @@ Decisions and deviations:
 - **A stage with rows is sealed only by `state seal`.** A run with a key seals an empty stage. The commit's
   security review found that sealing on open would also seal forged plaintext rows, put in place of sealed ones
   after the keyring was deleted.
-- **`Command::keys`.** Every run asks the sources for `CRUCIBLE_STATE_KEY` and `CRUCIBLE_STATE_PASSPHRASE`, and a
+- **`Command::keys`.** Every run asks the sources for `GESTA_STATE_KEY` and `GESTA_STATE_PASSPHRASE`, and a
   command such as `op read` fails on a name it does not hold.
 - **`generated_secret` takes a `GeneratedSecret`**, so `.rotation(n)` has a home. Its type is
-  `Crucible.GeneratedSecret`, matching `Cloudflare.X`.
+  `Gesta.GeneratedSecret`, matching `Cloudflare.X`.
 - **The Worker reads Secrets Store through `js_sys`.** workers-rs's `SecretStore` checks the wrong JavaScript type.
   Under workerd the binding is an RPC stub, so `get` is invoked with `Reflect.apply`: `Function.prototype.call`
   would ask the stub for a remote method named `call`. Nothing offline ever called `get`; `wrangler dev` found it.
@@ -867,7 +870,7 @@ one from history in order needs a source for every instance, a cursor that switc
 order across sources. Proving that needs every interleaving, not a few hand-written ones.
 
 What shipped:
-- **The explorer.** `crucible_memory::explore::Explorer` runs a scenario under every schedule within `Bounds`
+- **The explorer.** `gesta_memory::explore::Explorer` runs a scenario under every schedule within `Bounds`
   (deviations from the default order, faults, crashes, depth), and `.walks(n, bounds)` adds seeded random walks.
   - A step is one lane delivery, one background transaction or fetch, one pull, one scripted client action, or
     one object moving to another build. A rollout and a rollback gap are therefore schedules.
@@ -876,7 +879,7 @@ What shipped:
     `Explorer::replay` re-runs it exactly. Walks shrink a failing trace.
   - Sleep sets skip reorderings of steps on unrelated objects. Each object's due work is cached on SQLite's
     `total_changes()`.
-- **Catch-up cursors.** `crucible_routed` keeps one row per (instance, target): lagging, holding or live. A target
+- **Catch-up cursors.** `gesta_routed` keeps one row per (instance, target): lagging, holding or live. A target
   new to an instance with history is lagging. Its live deliveries are dropped, and token marks are computed before
   the drop, so a read after a token waits for backfill.
 - **Discovery.** A background job per lagging target reads history in steps of `discover_rows` (1,000) through
@@ -889,7 +892,7 @@ What shipped:
   256: a walk visits 273 nodes per aggregate type. An instance lists itself at its first commit or on the v4
   upgrade.
 - **Runs.** `{Model}.run:{kind}/{Name}`, one per consumer, started by traffic or by
-  `POST /_crucible/backfill/{view|projection}/{name}` (`202` with the status). `Begin` inserts the run only if
+  `POST /_gesta/backfill/{view|projection}/{name}` (`202` with the status). `Begin` inserts the run only if
   absent; a different plan under the same name is refused with `409` (`PlanChanged`). A run moves in passes,
   `discover` then `go` for a merge view. Nodes relay passes down and reports up, and a listing that arrives after
   its pass gets a late poke. `GET` on the same route reads the status: state (`idle`, `discovering`, `merging`,
@@ -897,17 +900,17 @@ What shipped:
 - **The merge.** Discovery pushes each key the first `feed_page` (100) events of each feed; the key pulls the
   rest through `/pull`, a read-only call. After the barrier (`go`), a key applies the smallest
   `(hlc, stream, seq)` among its feeds' heads, `merge_rows` (200) per transaction, and never passes a feed that
-  has history left and nothing buffered. A new instance holds its live events at the source (`crucible_held`)
+  has history left and nothing buffered. A new instance holds its live events at the source (`gesta_held`)
   until its leaf says the barrier passed. A key fed by more than `hot_feeds` (1,000) feeds is reported hot.
-- **Objects reached by id.** `POST /_crucible/touch` wakes up to 100 objects by Durable Object id. Such an object
-  reads its name from `crucible_meta`; an id with no stored name counts as missing and writes nothing (`400` for
+- **Objects reached by id.** `POST /_gesta/touch` wakes up to 100 objects by Durable Object id. Such an object
+  reads its name from `gesta_meta`; an id with no stored name counts as missing and writes nothing (`400` for
   an id that does not parse).
-- **The CLI** (`crucible-iac-cloudflare`, beside `dev`): `directory seed` lists the Worker's Durable Objects
+- **The CLI** (`gesta-iac-cloudflare`, beside `dev`): `directory seed` lists the Worker's Durable Objects
   through the Cloudflare API and touches every one that stored data, 100 per request, 8 requests at once.
   `backfill start|status view/NAME|projection/NAME [--wait]` wraps the two routes. The Worker comes from the
   stage's state, or `--url`; `Runner::admin_key` names the secret sent as the bearer key. Nothing prints the
   Worker's URL, and errors have its host replaced.
-- **Config.** `CRUCIBLE_DISCOVER_ROWS` (1,000), `CRUCIBLE_FEED_PAGE` (100) and `CRUCIBLE_MERGE_ROWS` (200).
+- **Config.** `GESTA_DISCOVER_ROWS` (1,000), `GESTA_FEED_PAGE` (100) and `GESTA_MERGE_ROWS` (200).
   `hot_feeds` (1,000) is a `Limits` field only.
 - **The bank** gains transfers (`Transfer`, `ReceiveTransfer`, the `Transfers` policy) in its base model, and
   three late consumers in `definition_with_late_consumers`, behind bank-worker's `late-consumers` feature:
@@ -1005,7 +1008,7 @@ Decisions and deviations:
 - **The real account deployed `main`'s bank first**, so the v4 upgrade and the seed met objects written before M8.
 - **About 2,000 accounts under `wrangler dev`, not 10,000.** Local workerd keeps about 0.5 MB per object and the
   bank has about 6 objects per account: 10,000 accounts needed about 30 GB, and the disk had 29 GB free.
-- **No `crucible-backfill: merging` read header.** A read of a merging key answers its state so far; the run's
+- **No `gesta-backfill: merging` read header.** A read of a merging key answers its state so far; the run's
   status says when it is complete.
 - **A discovery step cannot be timed in a Worker.** Workers advance `Date.now()` only across I/O, and a step is
   synchronous SQL. Pass times stand in for it.
@@ -1042,16 +1045,16 @@ What shipped:
   calls with it. `Session::close` releases the lock, and reports a failure to release it. The trait gained the
   outputs record, the moved marker, `migrated`, history and `reseal_entry`; `force_unlock` returns the holder it
   removed.
-- **The protocol, `crucible-state`.** Written once over a sync `Sql` trait: `front::route` (the protocol header, the
+- **The protocol, `gesta-state`.** Written once over a sync `Sql` trait: `front::route` (the protocol header, the
   bearer token compared as digests, which object answers), `stage::handle` (one stage) and `index::handle` (every
   stage that took a lease). Each call is one transaction, rolled back when it returns `Err`. `server::Server`
   runs it on rusqlite (feature `rusqlite`). It builds for wasm32 with no tokio, mio, getrandom or rusqlite.
   - **Leases with fencing tokens.** `POST …/lease {holder, nonce, ttl_ms}` returns `{token, expires_at}`. The
     token is a per-stage counter that grows with every lease taken or broken. A write carries it in
-    `crucible-lease`, and the stage refuses any other with `409 lease_lost`. A write after expiry is accepted
+    `gesta-lease`, and the stage refuses any other with `409 lease_lost`. A write after expiry is accepted
     while no one else took the lease. `DELETE …/lease` breaks it (`unlock`) and advances the token.
   - **Idempotent requests.** A take repeated with its nonce returns the same lease. A write carries an id in
-    `crucible-request`, and a repeat is answered without being applied or logged again; ids are kept until the
+    `gesta-request`, and a repeat is answered without being applied or logged again; ids are kept until the
     next lease. A break carries an id too, so a repeated break still names the holder it broke.
   - **The version log.** Every write appends `(seq, at, holder, token, request, op, fqn, bytes)` in its own
     transaction. Entries older than `history_days` (30, 1 to 3,650) are pruned, at most 100 per write, except each
@@ -1060,7 +1063,7 @@ What shipped:
     holds only the active data key's id and its wrappers' ids.
   - Caps: values 4 MiB (`413`), names 64 bytes, fqns 512, holders 256, ids 128, leases 1 s to 10 min; pages of
     256 rows or 4 MiB, 256 log entries, 1,000 stages (`GET /v1/stages?after=&limit=`).
-- **The state Worker, `crucible-state-worker`.** A fetch front plus two SQLite Durable Object classes,
+- **The state Worker, `gesta-state-worker`.** A fetch front plus two SQLite Durable Object classes,
   `StateStage` (one per `{stack}/{stage}`) and `StateIndex`, running each request in `transactionSync`. It
   registers a stage in the index before forwarding its first take. 632,578 bytes of wasm, built on stable without
   `--panic-unwind` (the protocol does not panic).
@@ -1081,14 +1084,14 @@ What shipped:
 - **Moving a stage.** `state migrate --to STORE` locks both stores, marks the target "moved to SOURCE", marks the
   source "moved to TARGET", copies what differs, logs `migrated` in the target, reads the bytes back, clears the
   target's marker and deletes the source's rows and outputs record. A run against the source is refused after it
-  locks: `bank/m9 moved to cloudflare; set CRUCIBLE_STATE=cloudflare`. Migrating back clears the marker.
-- **Choosing a store.** `--state`, then `CRUCIBLE_STATE` from the environment or any secret source, then
+  locks: `bank/m9 moved to cloudflare; set GESTA_STATE=cloudflare`. Migrating back clears the marker.
+- **Choosing a store.** `--state`, then `GESTA_STATE` from the environment or any secret source, then
   `Runner::state`, then `local`. Values: `local`, `cloudflare`, `cloudflare:NAME` (1 to 48 of `[a-z0-9-]`), an
-  `https://` URL, or `http://` to a loopback address. `cloudflare[:NAME]` is `crucible-state[-NAME]` on the
+  `https://` URL, or `http://` to a loopback address. `cloudflare[:NAME]` is `gesta-state[-NAME]` on the
   account's workers.dev subdomain. Opening probes `/v1/version`: a missing Worker says to run `state init`. No
   message prints a store's URL. `dev`, `directory seed` and `backfill` read state through the chosen store too.
 - **The state Worker's commands** (the Cloudflare `Runner`). `state init [--write FILE] [--history-days N]` builds
-  the Worker and deploys it with crucible's `WorkerScript` provider against an empty `MemoryStore`, under its fixed
+  the Worker and deploys it with gesta's `WorkerScript` provider against an empty `MemoryStore`, under its fixed
   name, so any machine can init or upgrade. `--write` makes a 32-byte token and saves it before the deploy.
   `state list` prints each stage's rows, holder and marker; `state destroy` is refused while a stage holds rows.
 - **`bank-ops`**, a stack with one JavaScript Worker whose `BANK_URL` and `BANK_ACCESS_KEY` are references to the
@@ -1101,7 +1104,7 @@ What shipped:
 
 Results:
 - **Offline.** `cargo test --workspace` passes 516 tests (36 ignored). Clippy is clean native and wasm (with
-  `crucible-state` and `crucible-state-worker`), and the site builds: 69 pages, every link and anchor valid.
+  `gesta-state` and `gesta-state-worker`), and the site builds: 69 pages, every link and anchor valid.
   - The store suite runs on `MemoryStore`, `LocalFileStore` and the durable store in process: rows, paging, the
     keyring, the outputs record, the moved marker, a stale token, expiry and takeover, renewal after expiry,
     `unlock` on a live holder, an idempotent take, a repeated write applied and logged once.
@@ -1141,7 +1144,7 @@ Results:
     | migrate deleting the source before its marker | the migrate crash test (a partial source opens) |
     | the `migrated` floor ignored in `MemoryStore` | `a_migrate_moves_the_stage_and_the_source_refuses_runs` |
     | the protocol not setting the floor | `a_migrated_entry_is_the_floor_of_what_can_be_restored` |
-    | `CRUCIBLE_STATE` read before `--state` | `the_store_is_the_flag_then_crucible_state_then_the_programs_then_local` |
+    | `GESTA_STATE` read before `--state` | `the_store_is_the_flag_then_gesta_state_then_the_programs_then_local` |
     | `unlock` always reading the secret sources | `a_source_that_fails_to_load_stops_the_run_before_the_program` |
     | `state destroy`'s guard loosened | `list_reads_every_stage_and_destroy_is_refused_while_one_holds_rows` |
 - **Under `wrangler dev`** (the state Worker on port 8797, 1 s leases):
@@ -1149,16 +1152,16 @@ Results:
     token (`401`), the engine's crash suite (27, 28 sealed), restore, rotation re-sealing the log, and a log equal
     to the in-process store's: 4/4 in about 15 s. `state list`'s calls (probe, paged index, summaries, `401`):
     1/1.
-  - With `CRUCIBLE_STATE_FAULT_ROLLBACK` and `_LOST` at 0.05 each: 3/3 runs pass, 1,660 injected `500`s in
+  - With `GESTA_STATE_FAULT_ROLLBACK` and `_LOST` at 0.05 each: 3/3 runs pass, 1,660 injected `500`s in
     16,260 requests, about 77 s a run.
   - Rollback on Durable Object SQLite: a write forced to fail left no row and no log entry, and the lease
     survived. With the `transactionSync` shim never throwing, the same write persisted its row and its log entry.
   - Every route answers as documented to curl: `/v1/version` without a token, `426` without the protocol header
     or with protocol 2, `401` without a token, `404` for a bad stage name.
-- **Real account: not run.** `state init --state cloudflare:m9 --write` built and deployed `crucible-state-m9` in
+- **Real account: not run.** `state init --state cloudflare:m9 --write` built and deployed `gesta-state-m9` in
   6 s, and `/v1/version` answered. The first Durable Object call got `500` "Exceeded allowed rows written in
   Durable Objects free tier": the account's 100,000 rows for the day were spent. The script was deleted through
-  the REST API; its two Durable Object namespaces went with it, and nothing with the `crucible-state-m9`,
+  the REST API; its two Durable Object namespaces went with it, and nothing with the `gesta-state-m9`,
   `bank-m9-` or `bank-ops-m9-` prefixes remains. Still to run on the real account, on a day with Durable Object
   quota to spare (about 1,500 rows): the bank with remote state and its e2e; a concurrent plan refused; `bank-ops`
   and its e2e (including `global_fetch_strictly_public` between two workers.dev Workers); history, a restore and
@@ -1178,7 +1181,7 @@ Decisions and deviations:
   broken. It does not ask before breaking a live lease, as the spec had it: it never asked for local state either.
 - **`GET /v1/stages` lists names only**, in pages; `state list` asks each stage's `/summary`. The front fans out
   nowhere.
-- **No `CRUCIBLE_STATE_PROTOCOL` var**: the protocol is compiled into the Worker and answered by `/v1/version`.
+- **No `GESTA_STATE_PROTOCOL` var**: the protocol is compiled into the Worker and answered by `/v1/version`.
 - **`unlock` carries a request id.** Designing the chaos run showed a lost answer to a break, retried, reported
   "not locked". The stage records the last break's id and holder.
 - **The log's order of concurrent steps follows network timing**, so the HTTP comparison with the in-process log
@@ -1186,7 +1189,7 @@ Decisions and deviations:
 - **`bank-ops` sets `global_fetch_strictly_public`.** Cloudflare's docs say a Worker's `fetch` to another Worker
   on the same zone fails with 1042 otherwise. Unverified until the real-account run.
 - **The keygen dotenv writer** is shared with `state init --write` (`secrets::append_to_dotenv`).
-- Deferred: a version log for `LocalFileStore`; finding the state Worker's crate when crucible is used from
+- Deferred: a version log for `LocalFileStore`; finding the state Worker's crate when gesta is used from
   crates.io; the real-account run above.
 
 **M10: Durable timers, sagas, causal parking, and the async `Domain` client** — ✅ done 2026-12-13.
@@ -1197,7 +1200,7 @@ several steps (pay, wait, retry, refund) had nowhere to live. Nothing could wake
 (source, target) pair is its own lane, so a view fed by two aggregates could show an effect before its cause.
 
 What shipped:
-- **Lanes and local steps.** Schema v5 adds `crucible_outbox.lane`. A delivery's lane is its target. A timer's
+- **Lanes and local steps.** Schema v5 adds `gesta_outbox.lane`. A delivery's lane is its target. A timer's
   is `~timer:{key}`, one lane per timer, and a saga's outcome step's is `~local`. The drain never plans a local
   lane; the alarm runs them, one transaction each, after the drain and before background jobs, retried and
   dead-lettered like a delivery.
@@ -1209,7 +1212,7 @@ What shipped:
   `Memory::advance`, `Story::wait` and `Then::wait` move the clock.
 - **Sagas.** `{Model}.saga:{Name}/{key}`, declared with `#[saga(state = S)]` (`#[keys(A)]`, `#[start(A)]`,
   `#[on(A)]`, `#[reply(A)]`, `#[rejected(A)]`, `#[timeout]`) and registered with `.saga::<S>(S::wire)`.
-  - Typed state in a `SagaRecord` envelope in `crucible_meta.state`, with checkpoints as a view keeps them.
+  - Typed state in a `SagaRecord` envelope in `gesta_meta.state`, with checkpoints as a view keeps them.
   - The drain keeps each command's outcome (`Note::Accepted { receipt }`, `Note::Rejected`) and stages it as a
     `~local` row in the same transaction that deletes the delivered row, so each outcome is heard once.
   - Command ids are numbered from the saga's key, never from the clock.
@@ -1220,44 +1223,44 @@ What shipped:
   - A commit's routes to ordered view keys and projections are marks. Deliveries to policies and sagas carry
     the command's inherited marks and the commit's routes; their commands carry them on. Deliveries to a view
     key or projection carry only the marks addressed to it. Deliveries to `unordered()` targets carry none.
-  - A view key **parks** an event whose causes it has not applied (`crucible_parked`) and acks it, so the
+  - A view key **parks** an event whose causes it has not applied (`gesta_parked`) and acks it, so the
     source's lane moves on. It releases parked events in `(hlc, source, seq)` order, `merge_rows` per
     transaction (the `release` job).
-  - A projection's batch starts with two guards per mark (`crucible_guard`): an uncovered cause fails the batch
+  - A projection's batch starts with two guards per mark (`gesta_guard`): an uncovered cause fails the batch
     with "waiting", retried every 1 s without counting an attempt.
   - Stuck causes: a dead-lettered delivery is replaced in its lane by `Skipped`. The key dead-letters what is
-    parked on it; D1 records the skip in `crucible_skipped`, which fails the waiting guard for good. Skips are
+    parked on it; D1 records the skip in `gesta_skipped`, which fails the waiting guard for good. Skips are
     exact `(source, seq)`.
   - Client marks are untrusted: more than 512 is `TooManyMarks` (400), and an event parked past
     `Limits::park_timeout` (15 min) is applied and warned of (`ParkedTooLong`). A caller's marks that name a
     projection are dropped: a batch has no timeout.
   - Receipt tokens (`ct2.`) also list the projections a command reached (`p`), so a saga that hears the
     command was accepted passes them on. A read never waits for them.
-- **`Domain`.** `crucible_host::{Domain, DomainExt}`: `command`, `read`, `read_after`, and the typed `send`
+- **`Domain`.** `gesta_host::{Domain, DomainExt}`: `command`, `read`, `read_after`, and the typed `send`
   (a builder: `.correlation()`, `.context()`, `.after(&token)`), `view`, `view_after`, `state` and `saga`.
   Implemented by `Memory`, the Worker's `Client` (its typed methods moved to the trait) and the new native crate
-  `crucible-client` (`Http`, on reqwest, with the admin routes). `crucible-after` sets a command's stamp and
+  `gesta-client` (`Http`, on reqwest, with the admin routes). `gesta-after` sets a command's stamp and
   causes.
 - **Conformance.** `Driver` became `Harness: Domain`, which adds only test hooks. The fixture gains a `Causal`
-  view, a `Move` saga and a poison command; 5 new scenarios, 20 in all. `CRUCIBLE_FAULT_TARGETS` (and
+  view, a `Move` saga and a poison command; 5 new scenarios, 20 in all. `GESTA_FAULT_TARGETS` (and
   `Memory::set_fault_targets`) aims the chaos faults at lanes whose target starts with a prefix.
 - **The explorer** fires timers early (`Step::Fire`), runs local steps, and checks every schedule against a
   happens-before oracle (`Memory::causes`, `inbox_violations`): each ordered view key applies an event after its
   causes, and nothing is left parked.
 - **The bank** gains payments: `Pay` (reply `Paying`), `Debit`, `Credit`, `Refund`; the `Payment` saga (retry
   every 6 s, deadline 20 s); and the `Payments` view, a payment's events from both accounts in causal order.
-  Stories (7), explorer searches (4), and an e2e suite through `crucible-client` (5).
+  Stories (7), explorer searches (4), and an e2e suite through `gesta-client` (5).
 - **Docs.** New pages: concepts/sagas, concepts/timers, how-it-works/causal-parking, guides/clients,
   tutorial/sagas. Updated: policies, views, projections, ordering, consistency tokens (concept and how it
   works), causal stamps, outbox and delivery, crash safety, conformance, chaos runs, exploring schedules,
-  testing with stories, limits, status codes, the API page (`crucible_client` joins the rustdoc build), and the
+  testing with stories, limits, status codes, the API page (`gesta_client` joins the rustdoc build), and the
   generated configuration and HTTP references.
 
 Results:
-- **Offline.** `cargo fmt --check` and clippy (native, and wasm for `crucible-cloudflare`, `bank-worker`, with and
+- **Offline.** `cargo fmt --check` and clippy (native, and wasm for `gesta-cloudflare`, `bank-worker`, with and
   without `late-consumers`, and the conformance Worker) are clean. `cargo test --workspace`: 492 passed, 37 ignored (the HTTP suites), in 8 min 37 s. The site
   builds (70 pages, every link valid; rustdoc for 10 crates).
-  New suites in `crucible-memory`: timers (14 tests), sagas (11), parking (18). The timer and saga suites crash
+  New suites in `gesta-memory`: timers (14 tests), sagas (11), parking (18). The timer and saga suites crash
   around every background step, `Crash::Before` and `Crash::After`, and converge to the uncrashed result.
 - **Explorer.** The bank's searches, in a debug build, five at a time (default bounds: one deviation, one
   delivery fault, no crash):
@@ -1307,7 +1310,7 @@ Results:
   - Calm: base e2e 7/7 in 2.3 s; payments 6/6 in 22.0 s. 12 payments in a ring are paid and listed in causal
     order in 1.2 s; 40 payments to payees that never open are all refunded in 20.8 s.
   - Chaos (30% failed deliveries, 30% lost acks): base 7/7 in 2.4 s; payments 6/6 in 25.4 s.
-  - Faults aimed at the timelines (`CRUCIBLE_FAULT_TARGETS=Bank.view:Payments/`, 50% and 50%): 40 payments
+  - Faults aimed at the timelines (`GESTA_FAULT_TARGETS=Bank.view:Payments/`, 50% and 50%): 40 payments
     paid and listed in causal order in 6.6 s; payments 6/6.
   - M8's backfill (210 accounts, archive_keep 4, segment_rows 5): complete at 6.5 s, and at 12.9 s under chaos;
     every late consumer equals a replay of the stored history.
@@ -1324,7 +1327,7 @@ Decisions and deviations:
   20 s deadline, so a retry never falls due at the deadline's instant), and refunding at a deadline.
 - **Park at the key, not hold at the source** (chosen with the user). The plan's "holds" became parking: a view
   key stores and acks an early event, so the source's lane moves on.
-- **The trait in `crucible-host`, the HTTP client in a new crate** (chosen with the user). `Driver` became
+- **The trait in `gesta-host`, the HTTP client in a new crate** (chosen with the user). `Driver` became
   `Harness: Domain`.
 - **Timers and outcomes are local steps** (chosen with the user): lanes of the object's own outbox, not a new
   table or a second alarm.
@@ -1341,13 +1344,13 @@ Decisions and deviations:
   mark could stall it forever. Signing tokens would let both trust them: a follow-up.
 - **Skips are exact `(source, seq)`**, on both sides. The first version kept the highest skipped seq per source;
   a skipped cause then counted as covered once a later event of its source applied.
-- **`SagaRecord` lives in `crucible_meta.state`**, and a merge buffer's marks in `crucible_merge_marks`: no new
-  saga table, and no `ALTER` of `crucible_merge`.
+- **`SagaRecord` lives in `gesta_meta.state`**, and a merge buffer's marks in `gesta_merge_marks`: no new
+  saga table, and no `ALTER` of `gesta_merge`.
 - **Handlers name the aggregate** (`#[reply(Wallet)]`), and a command sent without its reply and rejection
   handlers does not compile. `schedule_self` of a command `decide` does not handle answers 500
   (`KitError::UnhandledSelfCommand`).
 - **`Faults` stays `Copy`**: `Memory::set_fault_targets` aims faults. The conformance scale suite and the bank's
-  existing e2e suites keep `ureq`, as they test the raw HTTP surface; the payment suite uses `crucible-client`.
+  existing e2e suites keep `ureq`, as they test the raw HTTP surface; the payment suite uses `gesta-client`.
 - **No saga field in the IaC `Manifest`.** A saga is an object of the model's one Durable Object class, so
   nothing new is deployed, and the field would break M9's struct literal in `providers.rs`.
 - **`schedule_self` is not a conformance scenario.** The memory suites cover it; on Cloudflare it runs the same
@@ -1371,12 +1374,12 @@ Findings:
   re-armed with the clock already past never lost one.
 - **Payment searches prune little.** Firing a timer early depends on every step, so sleep sets rarely apply.
 - **SQLite's allocation statistics serialized parallel searches** on a global mutex: the transfer search took
-  138.6 s beside four others, against 9.3 s after `crucible-memory` turned `SQLITE_CONFIG_MEMSTATUS` off.
+  138.6 s beside four others, against 9.3 s after `gesta-memory` turned `SQLITE_CONFIG_MEMSTATUS` off.
 
 **M11: Operations: drift, adoption, retain and nuke** — ✅ done 2026-12-13.
 Design: `docs/superpowers/specs/2026-12-13-m11-operations-design.md` (approved 2026-12-13).
 
-*Why.* The engine trusted state. A change made outside crucible stayed invisible until something failed. A
+*Why.* The engine trusted state. A change made outside gesta stayed invisible until something failed. A
 deploy uploaded a Worker over whatever held its name. A stage could not let go of a resource without deleting
 it. And a stage whose program or state was gone could only be cleaned up by hand, in an account that holds
 unrelated resources.
@@ -1392,9 +1395,9 @@ What shipped:
   - R2: location, jurisdiction and storage class. Store secret: scopes.
   - New fields are `#[serde(default)]`, so rows written before them decode. Drift reports their paths as
     unchecked until a deploy writes the row again.
-- **Markers.** Every Worker upload sends five tags: `crucible`, `crucible:stack:`, `crucible:stage:`,
-  `crucible:fqn:` and `crucible:instance:`. Every store secret create and update sends the comment
-  `crucible {stack}/{stage} {fqn}`. D1, queues, consumers and R2 are the stage's by recorded id or derived name.
+- **Markers.** Every Worker upload sends five tags: `gesta`, `gesta:stack:`, `gesta:stage:`,
+  `gesta:fqn:` and `gesta:instance:`. Every store secret create and update sends the comment
+  `gesta {stack}/{stage} {fqn}`. D1, queues, consumers and R2 are the stage's by recorded id or derived name.
 - **`drift`.** Reads every settled row without the program and without the lock, `concurrency` (8) at a time.
   Verdicts: in sync, drifted (path, stored → observed), missing, not ours, unsettled and failed, with unchecked
   paths listed. Exit codes: 0 in sync, 1 a read failed, 2 drifted, missing or not ours, 3 unsettled.
@@ -1411,7 +1414,7 @@ What shipped:
   and no provider is called. A create-first replace forgets the old copy; a delete-first replace is refused. A
   policy change alone shows as `retain` or `unretain`. `state forget ID [--yes]` forgets one row, and refuses a
   protected one.
-- **Nuke.** `nuke [--yes] [--empty-buckets]`, a command of `crucible-iac`'s CLI.
+- **Nuke.** `nuke [--yes] [--empty-buckets]`, a command of `gesta-iac`'s CLI.
   - Providers gain `NUKE_RANK` (`None` never deletes), `list` (nothing by default) and `nuking` (the props to
     delete with, a note, or a reason to keep).
   - Cloudflare's listings: Workers by their stack and stage tags (rank 1, with a note naming their Durable
@@ -1430,8 +1433,8 @@ What shipped:
 Results:
 - **Offline.** `cargo fmt --check` and clippy (native, and wasm for the five wasm crates) are clean.
   `cargo test --workspace`: 659 passed, 44 ignored. The site builds: 77 pages, every internal link valid.
-  - New suites in `crucible-iac`: adopt (8), drift (11), nuke (9) and retain (10); the CLI suite grew to 38.
-    In `crucible-iac-cloudflare`: drift (8) and nuke (5).
+  - New suites in `gesta-iac`: adopt (8), drift (11), nuke (9) and retain (10); the CLI suite grew to 38.
+    In `gesta-iac-cloudflare`: drift (8) and nuke (5).
   - Fault suites, each request failed before and after it takes effect, every run converging:
 
     | Suite | Requests | Runs |
@@ -1464,7 +1467,7 @@ Results:
     | the Worker's reconcile skipping its claim | `a_worker_that_appears_between_plan_and_apply_is_not_overwritten` |
     | the store secret's PATCH without the comment | `what_an_account_holds_under_fixed_names_is_refused_then_adopted_with_adopt` |
     | `ApiError.unanswered` ignored | `a_create_whose_answer_was_lost_and_retried_takes_what_it_made` |
-    | a store secret's scopes taken from the record, not the cloud | `every_change_made_outside_crucible_is_found_and_repaired_by_a_refreshed_deploy` |
+    | a store secret's scopes taken from the record, not the cloud | `every_change_made_outside_gesta_is_found_and_repaired_by_a_refreshed_deploy` |
     | probes requiring resolved props | 3 drift tests; a first attempt mutated a shadowed binding and survived as a no-op |
     | a Worker without an fqn tag counted as someone else's | `init_takes_over_a_state_worker_deployed_before_fqn_tags…` |
     | a queue setting the props leave out not restored | the repair test |
@@ -1490,7 +1493,7 @@ Results:
      ledger (missing), an update of the queue, and an update of the Worker, whose binding took the new
      database's id (known after apply). 3 done in 15.4 s, build included. The ledger came back under its name,
      with its instance id and 3 migrations. `drift`: 6 in sync.
-  4. The providers' live tests, 3/3 in 49.7 s. In the new operations test, a bucket made outside crucible was
+  4. The providers' live tests, 3/3 in 49.7 s. In the new operations test, a bucket made outside gesta was
      refused and then adopted with `--adopt`. `destroy` forgot the retained queue and left it in the account.
      The program was deployed again, and with no state nuke listed exactly 6: the consumer and the Worker by
      tags; the database and three queues by name (`jobs`, the new `kept`, and the `kept` the destroy had
@@ -1530,7 +1533,7 @@ Decisions and deviations:
 - **`Provider::nuking`** was added. R2's emptiness check in `list` would miss fixed-name buckets known only to
   state, and state's props (`force_destroy` false) would override `--empty-buckets`. `Listed` carries no note.
 - **R2 is listed in the default jurisdiction only.** `R2Bucket` has no jurisdiction prop, and a delete
-  elsewhere needs the `cf-r2-jurisdiction` header crucible never sends.
+  elsewhere needs the `cf-r2-jurisdiction` header gesta never sends.
 - **Nuke deletes the outputs record first**, as destroy does (M9). **Rows of resources nuke never deletes**
   (the Secrets Store) are forgotten, so a nuked stage holds only the rows of what it keeps. **A state entry
   with no `name` attr** is shown by its row id, not its cloud id.
@@ -1546,7 +1549,7 @@ Findings:
   name this stage)`, and the store has no markers: it is the stage's because every stage shares it. `Ours` now
   reads "it is this stage's", which is true for markers, recorded ids, derived names and the shared store.
 - **The commit's security review found nuke deleting an unmarked resource.** State recorded a bucket under a
-  fixed name; once that bucket was deleted outside crucible and another took its name, the read found the
+  fixed name; once that bucket was deleted outside gesta and another took its name, the read found the
   new one by name, and nuke deleted it with `state` as its only evidence. Nuke now keeps an `Unmarked` copy
   as it keeps `Other`, since a claim would refuse it. `an_unmarked_resource_under_a_name_state_records_is_kept`
   fails without the fix.
@@ -1566,8 +1569,8 @@ queue bodies. Erasing a person's data meant finding and rewriting every copy. Se
 its owner's, the data is erased by deleting one key.
 
 What shipped:
-- **`Sealed<T>`** (`crucible_core::sealed`). A client sends `Sealed::to(subject, value)` or
-  `Sealed::own(value)`, on the wire a `$crucible:sealed` sentinel with `to` and `plain`. The
+- **`Sealed<T>`** (`gesta_core::sealed`). A client sends `Sealed::to(subject, value)` or
+  `Sealed::own(value)`, on the wire a `$gesta:sealed` sentinel with `to` and `plain`. The
   aggregate's object seals it at ingress:
   1. Before the transaction, `ingress::plan` reads the payload's sentinels into a `SealPlan`. It
      refuses with 400 a malformed sentinel, a bad subject, a form only the object writes (`box`,
@@ -1580,20 +1583,20 @@ What shipped:
   errors never show a value.
 - **The backstop.** `ingress::check_stored` refuses a plain value in anything a commit stores or
   sends, JSON inside strings included (projection parameters): `Unsealed`, 500, nothing written.
-- **Crypto** (`crucible_host::vault`).
+- **Crypto** (`gesta_host::vault`).
   - Boxes are `v1.{nonce}.{ciphertext}`, XChaCha20-Poly1305 under associated data
-    `crucible-sealed-v1\0{model}\0{to}`.
+    `gesta-sealed-v1\0{model}\0{to}`.
   - A data key is 32 bytes. HMAC-SHA-256 derives its sealing and fingerprint subkeys.
   - A root is 32 bytes as base64url. Its id is 8 bytes of SHA-256. A wrap binds the model, the
     subject and the root's id, and older roots still unwrap.
   - Random bytes come from `Entropy::fill(label, out)`: `crypto.getRandomValues` in a Worker, and
     derived from the label in memory, so every explorer schedule seals the same bytes.
-- **Keys.** Schema v6 adds `crucible_keys (subject, root, wrapped, forgotten_at)`.
+- **Keys.** Schema v6 adds `gesta_keys (subject, root, wrapped, forgotten_at)`.
   - A named subject's key lives in its key object, `{Model}.key:s/{subject}`, answering `/key` (the
     wrapped key, made on first use), `/forget` and `/reveal`.
   - An own subject's key lives in the aggregate's SQLite. It is made in the commit that first seals
     under it.
-  - `KeyCache` keeps fetched keys for sealing only: `CRUCIBLE_KEY_CACHE_MS` (60 s), at most 1,000,
+  - `KeyCache` keeps fetched keys for sealing only: `GESTA_KEY_CACHE_MS` (60 s), at most 1,000,
     dropping the key fetched longest ago.
 - **Keyed fingerprints.** `ingress::fingerprint_view` replaces each plain value with an HMAC under
   its subject's fingerprint key before the command is hashed. A resend still finds its receipt, and
@@ -1608,8 +1611,8 @@ What shipped:
   - `Domain::reveal(&[Json])` answers, for each sealed value, `Revealed::{Value, Forgotten}` or
     `RevealError::{Tampered, UnknownRoot(id), Unavailable}`. `DomainExt::reveal_one` opens one typed
     value.
-  - It works in memory, in the Worker's `Client`, and in `Http` (`POST /_crucible/reveal`,
-    `POST /_crucible/forget`). It always asks the key's holder, never the cache.
+  - It works in memory, in the Worker's `Client`, and in `Http` (`POST /_gesta/reveal`,
+    `POST /_gesta/forget`). It always asks the key's holder, never the cache.
   - `Router::reveal_views(hook)` serves `GET /view/V/k?reveal=1`: 400 with no hook, 403 when the
     hook refuses, 502 when a value fails to reveal. `Memory::read_revealed` and
     `Http::read_revealed` read it.
@@ -1625,7 +1628,7 @@ What shipped:
     bindings, and `DomainWorker` accepts a Worker secret or a store secret for each.
   - `WorkerScript.vault` records the names. `Provider::refuse` lets a plan refuse a new root value
     unless an older root holds the old one.
-  - `dev` makes a local root at `.crucible/dev/{stage}/vault-root` (0600) when none is bound.
+  - `dev` makes a local root at `.gesta/dev/{stage}/vault-root` (0600) when none is bound.
 - **Conformance.** A `Profile` fixture: a name under the profile's own subject, notes under named
   subjects, `Erase` with `forget_self`, a `Shredder` policy, a `Profiles` view. It adds 6 scenarios,
   26 in all.
@@ -1655,7 +1658,7 @@ Results:
 - **Offline.** `cargo fmt --check` and clippy (native, and wasm for the five wasm crates,
   bank-worker with and without `late-consumers`) are clean. `cargo test --workspace`: 732 passed,
   48 ignored, in 16 min 3 s. The site builds: 81 pages, every internal link valid.
-  - New suites: `crucible-memory`'s sealing (25 tests) and shredding (11); the bank's sealing
+  - New suites: `gesta-memory`'s sealing (25 tests) and shredding (11); the bank's sealing
     stories (5) and e2e suite (4, over HTTP); unit tests in `sealed`, `vault`, `ingress` and
     `reveal`; the vault's plan checks and `dev`'s local root in the IaC suites.
   - The plaintext scan: `Memory::find` searches every table of every object, the archive, D1 and
@@ -1781,8 +1784,8 @@ Decisions and deviations:
 - **`holder` and `memo` are `Option`s** (the spec had `holder: Sealed<String>`), so accounts opened
   and payments asked for before M12 still decode.
 - **`Sealed<T>` implements `Eq`** when `T` does, for the bank's state.
-- **`crucible-cloudflare` re-exports `Revealed` and `RevealError`**, so a Worker can match a reveal
-  without depending on `crucible-host`.
+- **`gesta-cloudflare` re-exports `Revealed` and `RevealError`**, so a Worker can match a reveal
+  without depending on `gesta-host`.
 - **A root change is refused at plan time** by a new `Provider::refuse`, which sees the stored row
   and the new props. Under `dev`, an older root left unbound stays a plan error: `dev` makes up
   only the active root.
@@ -1823,7 +1826,7 @@ nowhere to live. An aggregate decides alone, and a policy or a saga commits each
 a view fed by both sides showed the money in flight between them.
 
 What shipped:
-- **`Decision`** (`crucible_core::decision`): `NAME`, `type Command`, `involves(&command, &mut
+- **`Decision`** (`gesta_core::decision`): `NAME`, `type Command`, `involves(&command, &mut
   Involves)`, `decide(&Reads, &command, &DecisionCx) -> Result<Records, Rejection>` and
   `reply(&Reads, &command)`.
   - `involves` names instances of any hosted aggregate type; naming one twice names it once.
@@ -1832,9 +1835,9 @@ What shipped:
   - Registered with `.decision::<D>(|d| d.reads::<A>())`. The builder refuses a decision that
     reads nothing, one that reads a type the model does not host, and two decisions with one name.
   - A decision records events and nothing else: no state, timers or forgets.
-- **The protocol** (`crucible_host::decision`), primary-driven. Schema v7 adds
-  `crucible_decisions` (the primary's attempts), `crucible_intents` (a participant's prepared
-  part) and `crucible_grouped`, plus an attempt counter, a receipt's `parts` and each event's
+- **The protocol** (`gesta_host::decision`), primary-driven. Schema v7 adds
+  `gesta_decisions` (the primary's attempts), `gesta_intents` (a participant's prepared
+  part) and `gesta_grouped`, plus an attempt counter, a receipt's `parts` and each event's
   `decision`.
   - The primary is the involved instance whose name sorts first. An attempt `tx` is its name and
     a counter, never reused.
@@ -1848,7 +1851,7 @@ What shipped:
     hold answers `Pending`.
   - No clock decides. The primary's `decide` job finishes an attempt `finish_after` (1 s) after
     its hold. A participant whose intent is older than `hold_timeout` (10 s,
-    `CRUCIBLE_HOLD_TIMEOUT_MS`) asks the primary from its `ask` job. Outcome lanes are never
+    `GESTA_HOLD_TIMEOUT_MS`) asks the primary from its `ask` job. Outcome lanes are never
     dead-lettered.
   - Every event is stamped at the hold, after every clock the reads returned, and carries the
     hold's `at`. `EventMeta::stamp` gives each event of a decision the decision's last stamp, so
@@ -1874,13 +1877,13 @@ What shipped:
     which journal every part (`Origin::Decision`).
   - Cloudflare: the object routes `/decide`, `/decision/read`, `/prepare` and `/outcome`; the
     alarm runs the `decide` and `ask` jobs; the router serves `POST /decide/{decision}`.
-    `crucible-client`'s `Http` and the Worker's `Client` send decisions.
+    `gesta-client`'s `Http` and the Worker's `Client` send decisions.
 - **Conformance.** `fixture::settle`: a `Settle` decision, a `Settler` policy and an `Escrow` saga.
   4 new scenarios, 30 in all.
 - **The bank.** `MoveMoney`, decided by `Move` (reply `Moved`, rejection `SameAccount`), beside
   M8's `Transfers` policy and M10's `Payment` saga. `TransferredOut.moved` marks a move's half, and
   `Transfers` skips it. `OwnerBalance` sums an owner's accounts. Stories (8), a search, and an e2e
-  suite through `crucible-client` (4).
+  suite through `gesta-client` (4).
 - **Docs.** New pages: concepts/decisions, how-it-works/two-phase-commit,
   guides/choosing-a-process and tutorial/decisions. Updated: views, policies, sagas and ordering;
   causal parking, crash safety, consistency tokens and the object protocol (now schema v7); the
@@ -1893,8 +1896,8 @@ Results:
   bank-worker with and without `late-consumers`) are clean. `cargo test --workspace`: 796 passed,
   53 ignored, in 25 min 29 s. The site builds: 85 pages, every internal link valid, rustdoc for 11
   crates.
-  - New suites: `crucible-memory`'s decisions (24 tests), groups (10) and senders (5); the bank's
-    move stories (8); 14 unit tests in `crucible_core::decision`.
+  - New suites: `gesta-memory`'s decisions (24 tests), groups (10) and senders (5); the bank's
+    move stories (8); 14 unit tests in `gesta_core::decision`.
   - Crashing before and after every step of a decision over two instances, and over three,
     converges to the uncrashed result.
   - The explorer (debug):
@@ -1964,10 +1967,10 @@ Decisions and deviations:
   primary-driven protocol; a view key waits for the group.
 - **The outcome is `Message::Decided { tx, committed }`** in lane `decide:{participant}`, not
   `~decide:`: `~` lanes are local, and the drain never plans them.
-- **`crucible_decisions.waiting` counts** the unacknowledged outcomes, instead of listing them:
+- **`gesta_decisions.waiting` counts** the unacknowledged outcomes, instead of listing them:
   outcomes are never dead-lettered, so each is delivered once.
-- **Groups live in `crucible_grouped`**, not in a column of `crucible_parked`: the v4 upgrade
-  creates `crucible_parked`, so an `ALTER` of it at v7 would fail on objects older than v4.
+- **Groups live in `gesta_grouped`**, not in a column of `gesta_parked`: the v4 upgrade
+  creates `gesta_parked`, so an `ALTER` of it at v7 would fail on objects older than v4.
 - **`Group` carries no stamp.** `EventMeta::stamp` gives every event of a decision its last stamp.
   Without it, a policy reacting to a member was stamped before the decision's last part, and a
   participant's next event could sort before its own member in a merge.
@@ -1987,11 +1990,11 @@ Decisions and deviations:
 - **`TransferredOut.moved`.** A move records a transfer's events, so the `Transfers` policy would
   credit the payee twice. The flag is left out when `false`, so stored transfers read the same.
 - **Searches stay small by default.** The bank's search runs without a fault (11.6 s);
-  `EXPLORE_FAULTS=1` adds one (337.3 s). The decision searches in `crucible-memory` fault the same
+  `EXPLORE_FAULTS=1` adds one (337.3 s). The decision searches in `gesta-memory` fault the same
   steps. The live-groups and senders searches use a one-node directory and no crash.
 
 Findings:
-- **Two bugs in `release_parked`** (`crucible-host/src/object/park.rs`), found by the racing
+- **Two bugs in `release_parked`** (`gesta-host/src/object/park.rs`), found by the racing
   conformance scenario in memory:
   1. A pass read the parked heads once. Releasing a group unparked its other members, which stayed
      in the pass's list, and one reached later was applied again. The inbox's `UNIQUE(source, seq)`
@@ -2043,12 +2046,12 @@ Known limits:
   - Sockets survive hibernation under `wrangler dev`.
 
 **M15: External projections** — planned.
-Alchemy's projections write to any store through a handler (`Projection.ts`). Crucible's write SQL to D1 only. Added
+Alchemy's projections write to any store through a handler (`Projection.ts`). Gesta's write SQL to D1 only. Added
 2026-12-12.
 - **Two tiers.** A projection names its sources and its target, and the target decides the guarantee.
   - **Exactly once, for transactional SQL.** M5's pure `project` gains Postgres through Hyperdrive
     (`Binding<Postgres>`). SQL is computed at commit, as for D1. The lane `pg:NAME` applies a batch in one Postgres
-    transaction, with the same fence (`crucible_projections`), so the SQL need not be idempotent.
+    transaction, with the same fence (`gesta_projections`), so the SQL need not be idempotent.
   - **At least once, for any other store**: a search index, a warehouse, an HTTP API. The model declares the
     projection (sources, events, batch size). The Worker implements its handler,
     `async fn write(&self, batch, env) -> Result<(), SinkError>`, so core stays free of I/O.
@@ -2075,7 +2078,7 @@ Alchemy's projections write to any store through a handler (`Projection.ts`). Cr
   - A `Hyperdrive` provider: origin host, port, database and user, with the password a `Secret` from M7's sources,
     so it never reaches state. `.hyperdrive(BINDING, &config)` on `WorkerScript` and `DomainWorker`.
   - `dev` renders Hyperdrive's `localConnectionString` from a secret source.
-  - The Postgres schema is the app's. Crucible creates only its fence table, on first use, as for D1.
+  - The Postgres schema is the app's. Gesta creates only its fence table, on first use, as for D1.
 - **Testing.**
   - In memory, handlers run against fakes that fail, lose answers and apply part of a batch. Stories assert what
     each store was sent (Alchemy's `ExternalSystem` and `CallRecorder`).
@@ -2131,7 +2134,7 @@ Split out of M11 (decided 2026-12-13).
     `expecting-transfer` without a binding, the source commits with `transferred`, the target binds it.
   - Deleting a class (`state: "deleted"`) is irreversible. It stays refused unless `delete_class` accepts the data
     loss, and protect blocks it.
-- **Crucible records the history.** Cloudflare never returns `renamed_to` or `transferred_to`, so the Worker's
+- **Gesta records the history.** Cloudflare never returns `renamed_to` or `transferred_to`, so the Worker's
   attrs keep each tombstone until the upload reports it removable.
 - **Cross-Worker bindings.** A Durable Object binding gains `script_name`, so a Worker can bind a class another
   Worker hosts; transfers need it.
@@ -2148,7 +2151,7 @@ Split out of M12 (decided 2026-12-14).
   events, or drop events, to retrofit sealing onto history written before M12 or to erase what was stored
   unsealed by mistake.
 - **Archives.** Archived segments are rewritten too: a new segment generation is written and swapped into
-  `crucible_segments`, then the old generation is deleted.
+  `gesta_segments`, then the old generation is deleted.
 - **Copies.** Every view inbox that holds a rewritten event takes the new version and refolds. A projection a
   rewrite can reach declares a rewrite handler, or the model does not build.
 - Write-ahead and idempotent, as archiving is: each page a transaction, each segment write a step.
@@ -2172,16 +2175,16 @@ Split out of M12 (decided 2026-12-14).
 - handler projections keyed by something other than their source (they need M8's merge path and an object per
   key);
 - more built-in targets: MySQL through Hyperdrive, search indexes, warehouses, Pipelines and R2 Data Catalog;
-- Postgres schema migrations run by crucible.
+- Postgres schema migrations run by gesta.
 
 ## Verification
 - Phase 0: the curl/assert scripts per spike, run under `npx wrangler@4 dev` and (S0.2, S0.4) on the real account;
   findings recorded in `spikes/FINDINGS.md`, plan adjusted before M1.
-- M1: `cargo test -p crucible-core -p crucible-host -p crucible-memory -p crucible-conformance -p bank-domain`;
+- M1: `cargo test -p gesta-core -p gesta-host -p gesta-memory -p gesta-conformance -p bank-domain`;
   `cargo build -p bank-domain --target wasm32-unknown-unknown`;
-  `cargo tree -p crucible-core -e normal --target wasm32-unknown-unknown | grep -E 'tokio|mio|getrandom'` is empty.
+  `cargo tree -p gesta-core -e normal --target wasm32-unknown-unknown | grep -E 'tokio|mio|getrandom'` is empty.
 - M2: `npx wrangler@4 dev` then `BANK_URL=http://localhost:8787 cargo test -p bank-e2e -- --ignored`.
-- M3: `cargo test -p crucible-iac`.
+- M3: `cargo test -p gesta-iac`.
 - M4: `cargo run -p bank-infra -- deploy --stage $USER` prints URL →
   `BANK_URL=<url> cargo test -p bank-e2e -- --ignored` → redeploy shows `0 to change` → a code change shows exactly
   one Worker update → `destroy --yes` → API lists no scripts/D1/queues with the stack prefix.
@@ -2189,7 +2192,7 @@ Split out of M12 (decided 2026-12-14).
 ## Top risks
 1. ~~`transactionSync` rollback semantics on wasm trap~~ — retired by S0.2 (rolls back; instance recovers).
 2. Panics: handled by building Workers with `--panic-unwind` (500 + rollback). Residual risks: a floating nightly
-   (worker-build hardcodes `nightly`), and abort builds still trap (documented in `crucible-cloudflare`).
+   (worker-build hardcodes `nightly`), and abort builds still trap (documented in `gesta-cloudflare`).
 3. ~~`#[durable_object]` path hygiene~~ retired by S0.1; `worker-build` output drift remains (pin 0.9.x).
 4. Semantic gaps in v1:
    - consumers added after history see nothing until backfill (M8);

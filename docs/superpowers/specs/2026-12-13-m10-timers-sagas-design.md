@@ -8,8 +8,8 @@ Status: approved 2026-12-13 (section by section, then the written spec). Roadmap
 | Question | Decision |
 |---|---|
 | The bank's saga and M8's transfers | A new **`Payment`** saga beside them. M8's `Transfer`, `ReceiveTransfer` and `Transfers` stay as they are, with their tests. `Pay` records a request; the saga debits, credits, retries, refunds. |
-| What M10's key-side hold is called | **Parking.** A view key *parks* a delivery whose causes it has not applied (`crucible_parked`, `Note::Parked`). M8's kind stays *held at the source* (`crucible_held`). The roadmap's "causal holds" becomes "causal parking". |
-| Where `Domain` and the HTTP client live | The trait in **`crucible-host`**, beside the wire types it returns. A new native crate **`crucible-client`** implements it over HTTP. The IaC crates do not use it. |
+| What M10's key-side hold is called | **Parking.** A view key *parks* a delivery whose causes it has not applied (`gesta_parked`, `Note::Parked`). M8's kind stays *held at the source* (`gesta_held`). The roadmap's "causal holds" becomes "causal parking". |
+| Where `Domain` and the HTTP client live | The trait in **`gesta-host`**, beside the wire types it returns. A new native crate **`gesta-client`** implements it over HTTP. The IaC crates do not use it. |
 | How saga outcomes and timers run | **Local steps**: rows in the object's own outbox addressed to itself, run by its alarm one transaction each, retried and dead-lettered like any delivery. |
 | Where timers live | All timers are local rows on the object that scheduled them, so cancelling is exact. A policy's timer, when it fires, moves its command into the target's lane. |
 | How a saga keeps state | A typed snapshot with checkpoints, as a view keeps one. No event log, no refold, no `REV`. |
@@ -21,7 +21,7 @@ Status: approved 2026-12-13 (section by section, then the written spec). Roadmap
 
 ### Lanes
 
-Schema v5 adds a `lane` column to `crucible_outbox`. The upgrade fills it from `target` and indexes `(lane, id)`.
+Schema v5 adds a `lane` column to `gesta_outbox`. The upgrade fills it from `target` and indexes `(lane, id)`.
 A lane is still due when its head is due, and still delivered in order.
 
 | Row | `target` | `lane` |
@@ -150,9 +150,9 @@ JSON, which stages the rows.
 | A timer | its `~timer:{key}` row |
 
 - **Command ids** are `reserved_id(["saga", Name, key, n])`, where `n` is the saga's send counter in
-  `crucible_saga`. Steps run once each, in order, so the same step always sends with the same `n`, and a resend is
+  `gesta_saga`. Steps run once each, in order, so the same step always sends with the same `n`, and a resend is
   deduped by the target's receipt.
-- **Correlation id:** the start event's, kept in `crucible_saga`.
+- **Correlation id:** the start event's, kept in `gesta_saga`.
 
 ### Outcomes
 
@@ -172,7 +172,7 @@ replaying such a dead letter after a compensation needs care.
 
 ### Finishing and pruning
 
-- `finish()` cancels the saga's timers and records `finished` in `crucible_saga`.
+- `finish()` cancels the saga's timers and records `finished` in `gesta_saga`.
 - Later events and outcomes for it are checkpointed or deleted, and ignored. Its state stays readable
   (`Snapshot.finished`).
 - A `prune` job falls due at `finished + retention()`. Retention is at least the retry window plus an hour, so no
@@ -187,7 +187,7 @@ Sagas are never backfilled (they act on new events, as policies do), never park,
 
 ### Reads
 
-`Domain::saga::<S>(key)`; over HTTP, the admin route `GET /_crucible/read/saga/{Name}/{key}`.
+`Domain::saga::<S>(key)`; over HTTP, the admin route `GET /_gesta/read/saga/{Name}/{key}`.
 
 ## Part 3: causal parking at the key
 
@@ -196,7 +196,7 @@ Sagas are never backfilled (they act on new events, as policies do), never park,
 A mark says that a target must have applied `source` through `seq`:
 
 ```rust
-// crucible-core (wire)
+// gesta-core (wire)
 pub struct Mark { pub target: String, pub source: StreamId, pub seq: u64, pub hlc: u64 }
 ```
 
@@ -219,12 +219,12 @@ pub struct Mark { pub target: String, pub source: StreamId, pub seq: u64, pub hl
    - A delivery to a policy or saga carries the inherited marks plus the routes of this event and the earlier
      events of the same commit.
 3. **Policies** pass a delivery's marks on to the commands they send and schedule.
-4. **Sagas** keep a running set in `crucible_saga`. It merges the marks of every event delivered, of every reply's
+4. **Sagas** keep a running set in `gesta_saga`. It merges the marks of every event delivered, of every reply's
    receipt token, and of every command sent. Every command a saga sends carries the whole set; a timer's command
    takes the set at scheduling. A saga's steps causally follow all its earlier steps, so the set never shrinks
    (beyond the cap).
 5. **An aggregate's `schedule_self`** carries the commit's inherited marks plus its events' routes.
-6. **Clients** opt in: `send(…).after(&token)`, or the `crucible-after` header, sets the stamp (as since M6) and
+6. **Clients** opt in: `send(…).after(&token)`, or the `gesta-after` header, sets the stamp (as since M6) and
    now the marks too.
 
 Receipt tokens are unchanged: they list the command's own routes. A client chaining several commands merges
@@ -235,13 +235,13 @@ tokens (`Token::merge`), as it can today.
 A view key receiving `Event { source, event, marks }`:
 
 1. **Duplicate** if its checkpoint for `source` reaches `seq`, or it has that event parked.
-2. **Merge keys** (M8's `waiting` and `merging`) buffer the delivery as before. `crucible_merge` now stores its
+2. **Merge keys** (M8's `waiting` and `merging`) buffer the delivery as before. `gesta_merge` now stores its
    marks, and the merge applies through step 3.
 3. **Applying** (`apply_events`, the one choke point for live and merged events) parks an event if:
    - the key has parked events from the same source (it stays behind them); or
    - one of its marks is uncovered: the key's checkpoint for the mark's source is below the mark's `seq`.
 
-   A parked event goes into `crucible_parked (source, seq, hlc, event, marks)` and is answered `Note::Parked`. The
+   A parked event goes into `gesta_parked (source, seq, hlc, event, marks)` and is answered `Note::Parked`. The
    source's lane moves on.
 4. **Releasing.** After a transaction applies anything, the key releases parked heads (the lowest `seq` per
    source) whose marks are now covered.
@@ -262,17 +262,17 @@ placed before the item's fence in the D1 batch:
 
 ```sql
 -- the cause was dead-lettered: fail for good
-INSERT INTO crucible_guard (waiting, dead) SELECT 0, NULL
- WHERE COALESCE((SELECT seq FROM crucible_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3
-   AND COALESCE((SELECT seq FROM crucible_skipped WHERE projection = ?1 AND stream = ?2), 0) >= ?3;
+INSERT INTO gesta_guard (waiting, dead) SELECT 0, NULL
+ WHERE COALESCE((SELECT seq FROM gesta_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3
+   AND COALESCE((SELECT seq FROM gesta_skipped WHERE projection = ?1 AND stream = ?2), 0) >= ?3;
 -- the cause is not applied yet: wait
-INSERT INTO crucible_guard (waiting, dead) SELECT NULL, 0
- WHERE COALESCE((SELECT seq FROM crucible_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3;
+INSERT INTO gesta_guard (waiting, dead) SELECT NULL, 0
+ WHERE COALESCE((SELECT seq FROM gesta_projections WHERE projection = ?1 AND stream = ?2), 0) < ?3;
 ```
 
 - Both columns are `NOT NULL`, so a guard that inserts a row fails the whole batch, as the fence does.
-- `crucible_guard.waiting` is a deferral: the lane retries after `base_backoff`, no attempt counted.
-- `crucible_guard.dead` is a failure that is not retried: the item is dead-lettered at its source.
+- `gesta_guard.waiting` is a deferral: the lane retries after `base_backoff`, no attempt counted.
+- `gesta_guard.dead` is a failure that is not retried: the item is dead-lettered at its source.
 - The one-at-a-time fallback in `apply_lane` sorts errors the same way.
 
 ### Stuck causes
@@ -282,8 +282,8 @@ When a source dead-letters a delivery that other deliveries may wait on:
 - **To a view key** (`Message::Event`): in the same transaction, the source inserts
   `Message::Skipped { source, seq, error, projection: None }` at the dead row's `id`, so it is the lane's new head.
   The key:
-  - records `crucible_skipped (source, seq)`, the highest per source;
-  - dead-letters, into its own `crucible_dead`, every parked event that waits on that source at or below `seq`
+  - records `gesta_skipped (source, seq)`, the highest per source;
+  - dead-letters, into its own `gesta_dead`, every parked event that waits on that source at or below `seq`
     while its checkpoint is still below. The error reads `its cause {source}:{seq} was dead-lettered: {error}`.
     Events that arrive later and wait on such a cause are dead-lettered at once;
   - then releases what is now covered, since events parked only behind a dead-lettered one may be ready.
@@ -292,7 +292,7 @@ When a source dead-letters a delivery that other deliveries may wait on:
   a skip, so the dead letter can still be replayed.
 - **To a projection** (`Message::Project`): the source inserts
   `Message::Skipped { …, projection: Some(name) }` at the dead row's id. On the `d1:` lane it writes
-  `crucible_skipped (projection, stream, seq, error)` in D1, and waiting guards then fail for good (above).
+  `gesta_skipped (projection, stream, seq, error)` in D1, and waiting guards then fail for good (above).
 - A `Skipped` that is itself dead-lettered is not replaced again.
 
 Nothing is applied out of order silently: an effect is applied after its causes, or dead-lettered with the
@@ -309,7 +309,7 @@ the new build arrives. The docs note that parking starts once every object runs 
 ### The trait
 
 ```rust
-// crucible-host
+// gesta-host
 #[allow(async_fn_in_trait)]               // futures need not be Send (Workers' are not)
 pub trait Domain {
     type Error: DomainError;              // status(), retryable(), defer()
@@ -329,7 +329,7 @@ pub trait Domain {
 | `view::<V>(key)`, `view_after::<V>(key, &token)` | `Versioned<V::State>` |
 | `state::<A>(id)`, `saga::<S>(key)` | `Versioned<…>` |
 
-`Sent<C>` and `Versioned<T>` move from `crucible-cloudflare` to host; cloudflare re-exports them. The command id
+`Sent<C>` and `Versioned<T>` move from `gesta-cloudflare` to host; cloudflare re-exports them. The command id
 is the caller's idempotency key, so it is a required argument: host builds for wasm and has no randomness to invent
 one, and an invented one would make a resend a new command.
 
@@ -337,14 +337,14 @@ one, and an invented one would make a resend a new command.
 
 | Implementation | Crate | Notes |
 |---|---|---|
-| `Client` | `crucible-cloudflare` | its untyped methods become the trait; its typed ones are replaced by `DomainExt` |
-| `Memory` | `crucible-memory` | `read_after` runs deliveries until the key catches up or nothing is left to run |
-| `Http` | `crucible-client` (new, native: core + host + reqwest) | `Http::new(url).bearer(key)` |
+| `Client` | `gesta-cloudflare` | its untyped methods become the trait; its typed ones are replaced by `DomainExt` |
+| `Memory` | `gesta-memory` | `read_after` runs deliveries until the key catches up or nothing is left to run |
+| `Http` | `gesta-client` (new, native: core + host + reqwest) | `Http::new(url).bearer(key)` |
 
 `Http` uses:
-- `POST /cmd/{aggregate}/{id}/{command}`, with `Idempotency-Key` and `crucible-after`;
+- `POST /cmd/{aggregate}/{id}/{command}`, with `Idempotency-Key` and `gesta-after`;
 - `GET /view/{view}/{key}`, with `?after=` for a read after a token;
-- `GET /_crucible/read/{agg|saga}/…` for aggregates and sagas (the admin route, which gains `saga`).
+- `GET /_gesta/read/{agg|saga}/…` for aggregates and sagas (the admin route, which gains `saga`).
 
 The `Router` gets no new public route.
 
@@ -356,21 +356,21 @@ hooks a test needs:
 - `backfill`, `backfill_status`, `touch`;
 - `patience`, `run_id`.
 
-The memory harness wraps `Memory`; the HTTP harness wraps `crucible_client::Http`, and conformance drops ureq.
+The memory harness wraps `Memory`; the HTTP harness wraps `gesta_client::Http`, and conformance drops ureq.
 
 New scenarios: a timer fires once and a cancelled one never does; a saga's reply, rejection and timeout; parking
 releases in order; a stuck cause dead-letters its waiter.
 
 ### Clients elsewhere
 
-- bank-e2e moves to `crucible-client` (tokio tests).
+- bank-e2e moves to `gesta-client` (tokio tests).
 - The IaC CLI keeps its own admin calls (`directory seed`, `backfill`): the IaC crates never depend on the runtime
   crates.
 
 ### Targeted faults
 
-`CRUCIBLE_FAULT_TARGETS`: comma-separated prefixes of target names that `CRUCIBLE_FAULT_DELIVER` and
-`CRUCIBLE_FAULT_ACK` apply to (default: every target). Memory's `Faults` gains the same filter. It is how the e2e
+`GESTA_FAULT_TARGETS`: comma-separated prefixes of target names that `GESTA_FAULT_DELIVER` and
+`GESTA_FAULT_ACK` apply to (default: every target). Memory's `Faults` gains the same filter. It is how the e2e
 aims faults only at `Bank.view:Payments/`.
 
 ## Part 5: the explorer
@@ -395,13 +395,13 @@ aims faults only at `Bank.view:Payments/`.
 
 | Change | Object | Holds |
 |---|---|---|
-| `crucible_outbox.lane` + index `(lane, id)` | everyone | the lane (part 1) |
-| `crucible_parked` + index `(hlc, source, seq)` | view keys | parked events and their marks |
-| `crucible_skipped` | view keys | the highest dead-lettered cause per source |
-| `crucible_merge.marks` | view keys | marks of buffered events |
-| `crucible_saga` | sagas | started, finished, the send counter, the correlation id, the marks |
+| `gesta_outbox.lane` + index `(lane, id)` | everyone | the lane (part 1) |
+| `gesta_parked` + index `(hlc, source, seq)` | view keys | parked events and their marks |
+| `gesta_skipped` | view keys | the highest dead-lettered cause per source |
+| `gesta_merge.marks` | view keys | marks of buffered events |
+| `gesta_saga` | sagas | started, finished, the send counter, the correlation id, the marks |
 
-D1 gains `crucible_guard` and `crucible_skipped`, created by every delivery's setup, as `crucible_projections` is.
+D1 gains `gesta_guard` and `gesta_skipped`, created by every delivery's setup, as `gesta_projections` is.
 
 ### Wire
 
@@ -419,7 +419,7 @@ D1 gains `crucible_guard` and `crucible_skipped`, created by every delivery's se
 
 ### Config
 
-`CRUCIBLE_FAULT_TARGETS` (part 4), in `Config`'s table and the generated reference. Nothing else is configurable:
+`GESTA_FAULT_TARGETS` (part 4), in `Config`'s table and the generated reference. Nothing else is configurable:
 the caps are `MAX_MARKS` (512) and the timer key length (128 bytes).
 
 ## The bank
@@ -484,13 +484,13 @@ M8's transfers stay. The base model gains:
 Ports 8797 (the conformance Worker) and 8798 (`bank-infra dev --port 8798`), each with a `--persist-to`
 directory of M10's own.
 
-- Conformance over HTTP, calm and with `CRUCIBLE_FAULT_DELIVER:0.3` and `CRUCIBLE_FAULT_ACK:0.3`.
+- Conformance over HTTP, calm and with `GESTA_FAULT_DELIVER:0.3` and `GESTA_FAULT_ACK:0.3`.
 - Bank e2e, base and payments, calm and at 0.3/0.3:
   - a payment succeeds;
   - a debit is refused;
   - a payee opened late is paid;
   - a payee never opened is refunded at the deadline.
-- With faults aimed only at `Bank.view:Payments/` (`CRUCIBLE_FAULT_TARGETS`): many concurrent payments, and
+- With faults aimed only at `Bank.view:Payments/` (`GESTA_FAULT_TARGETS`): many concurrent payments, and
   every timeline in causal order.
 
 ### The real account
@@ -508,8 +508,8 @@ In the same commits as the code:
 
 | Kind | Pages |
 |---|---|
-| New | `concepts/sagas.mdx`; `concepts/timers.mdx`; `how-it-works/causal-parking.mdx` (the guarantee, marks, parking, stuck causes, the cap); `guides/clients.mdx` (the `Domain` trait, `crucible-client`) |
-| Updated | `concepts/policies.mdx` (timers, marks), `concepts/views.mdx` (parking, `unordered()`), `concepts/projections.mdx` (guards, `unordered()`), `concepts/ordering.mdx` (causal order live), `how-it-works/causal-stamps.mdx`, `concepts/consistency-tokens.mdx` and `how-it-works/consistency-tokens.mdx` (`after` carries marks), `how-it-works/outbox-and-delivery.mdx` (lanes, local steps), `how-it-works/crash-safety.mdx`, `guides/testing-with-stories.mdx` (`wait`), `guides/exploring-schedules.mdx` (early timers, the oracle), `guides/conformance.mdx` (`Harness`), `guides/chaos-runs.mdx` (`CRUCIBLE_FAULT_TARGETS`), a tutorial step for payments |
+| New | `concepts/sagas.mdx`; `concepts/timers.mdx`; `how-it-works/causal-parking.mdx` (the guarantee, marks, parking, stuck causes, the cap); `guides/clients.mdx` (the `Domain` trait, `gesta-client`) |
+| Updated | `concepts/policies.mdx` (timers, marks), `concepts/views.mdx` (parking, `unordered()`), `concepts/projections.mdx` (guards, `unordered()`), `concepts/ordering.mdx` (causal order live), `how-it-works/causal-stamps.mdx`, `concepts/consistency-tokens.mdx` and `how-it-works/consistency-tokens.mdx` (`after` carries marks), `how-it-works/outbox-and-delivery.mdx` (lanes, local steps), `how-it-works/crash-safety.mdx`, `guides/testing-with-stories.mdx` (`wait`), `guides/exploring-schedules.mdx` (early timers, the oracle), `guides/conformance.mdx` (`Harness`), `guides/chaos-runs.mdx` (`GESTA_FAULT_TARGETS`), a tutorial step for payments |
 | Reference | `reference/limits.mdx` (marks, timer keys); `reference/status-codes.mdx`; configuration and HTTP regenerated (the `saga` read route) |
 | Project | the README's status line; PLAN.md's done section; AGENTS.md's glossary (saga, timer, local step, mark, parking) |
 
@@ -521,7 +521,7 @@ Each part passes the offline rung before the next starts.
    explorer steps and early timers.
 2. Sagas: the kind, the traits and `#[saga]`, `Steps`, outcomes through `LaneReport`, finish and prune.
 3. Marks and parking: wire marks, propagation, parking and release, the D1 guard, `Skipped`, the oracle.
-4. `Domain`, `DomainExt`, `crucible-client`, `Harness`, targeted faults, conformance scenarios.
+4. `Domain`, `DomainExt`, `gesta-client`, `Harness`, targeted faults, conformance scenarios.
 5. The bank (Pay, the saga, `Payments`), Cloudflare (local steps in the alarm, the saga read route, logging dropped
    marks), the `wrangler dev` runs.
 6. The real account, docs, the done section.
@@ -543,7 +543,7 @@ Each part passes the offline rung before the next starts.
 - The bank's saga is `Payment`, not `Transfer`: M8's transfers stay as they are.
 - Conformance's `Driver` becomes `Harness: Domain` rather than disappearing: settling, dead letters and backfill
   remain test hooks.
-- A new crate, `crucible-client`, holds the native HTTP client.
+- A new crate, `gesta-client`, holds the native HTTP client.
 
 ## To verify while building
 

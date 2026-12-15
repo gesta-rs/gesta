@@ -1,0 +1,29 @@
+[package]
+name = "gesta-conformance"
+description = "Platform conformance suite for Gesta: a fixture model and scenarios any platform must pass."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The fixture model must also compile to wasm32 (M2 deploys it in a conformance Worker).
+[dependencies]
+gesta-core = { workspace = true }
+gesta-host = { workspace = true }
+# Scenarios race decisions concurrently.
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+gesta-client = { workspace = true }
+gesta-memory = { workspace = true }
+pollster = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+# The scale run (`tests/scale.rs`) drives the Worker's routes directly, with its own retries.
+ureq = { workspace = true }
+
+[features]
+# Bump the fixture's `Ledger::STATE_REV` and `Activity::REV` (a refold over existing history).
+rev2 = []

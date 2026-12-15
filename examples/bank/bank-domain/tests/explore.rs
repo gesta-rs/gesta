@@ -7,9 +7,9 @@ use bank_domain::{
     AccountEvent, LEDGER, Line, MIGRATIONS, PAYMENT_RETRY, PaymentState, Phase, WELCOME_BONUS,
     model,
 };
-use crucible_core::{Address, Event, ObjectKind, SendMeta, StreamId, derive_id, directory::Shape};
-use crucible_host::{CommandRequest, CommandResponse, DecideRequest, Limits};
-use crucible_memory::{Bounds, Explorer, Memory, World};
+use gesta_core::{Address, Event, ObjectKind, SendMeta, StreamId, derive_id, directory::Shape};
+use gesta_host::{CommandRequest, CommandResponse, DecideRequest, Limits};
+use gesta_memory::{Bounds, Explorer, Memory, World};
 use serde_json::{Value, json};
 
 // ANCHOR: one-directory-node
@@ -330,7 +330,7 @@ fn anns_balances(memory: &Memory) -> Result<Value, String> {
 /// Two moves among Ann's accounts, the second racing the first's prepare and outcome. At every
 /// step, Ann's balance reads what she holds: no read shows a move half done.
 ///
-/// No delivery faults by default: the decisions and groups searches in `crucible-memory` fault
+/// No delivery faults by default: the decisions and groups searches in `gesta-memory` fault
 /// the same steps. `EXPLORE_FAULTS=1` adds them, about six minutes in a debug build.
 #[test]
 fn moves_among_an_owners_accounts_never_show_in_their_balance_under_every_schedule() {

@@ -29,18 +29,18 @@ deploy fails with `this account has no workers.dev subdomain; choose one in the 
 (Workers & Pages), then deploy again`.
 
 :::caution
-Never commit the token, the account id, `.dev.vars` or `.crucible/`. Never paste the token on a
+Never commit the token, the account id, `.dev.vars` or `.gesta/`. Never paste the token on a
 command line, where other users of the machine can see it. Pass it on standard input, as the
 examples below do.
 :::
 
 ## Stages
 
-Every command takes `--stage NAME`, else `$CRUCIBLE_STAGE`, else `$USER`. Give each person their
+Every command takes `--stage NAME`, else `$GESTA_STAGE`, else `$USER`. Give each person their
 own stage, and keep `prod` for production. Each stage has its own resources, named
 `{stack}-{stage}-…`, its own state and its own lock.
 
-By default, state is kept in `.crucible/state/{stack}/{stage}/` on the machine that deployed. A
+By default, state is kept in `.gesta/state/{stack}/{stage}/` on the machine that deployed. A
 second machine with no state would plan to create everything again, and create a second copy under
 new instance ids. To deploy a stage from more than one machine, such as a laptop and CI, keep its
 state in the account's state Worker: see [Remote state](/infrastructure/remote-state/). An
@@ -111,7 +111,7 @@ their storage. Adding a Durable Object class is an ordinary update. Removing one
 it would delete the class's data:
 
 ```text
-removing Durable Object classes ["BankDomain"] from script bank-alice-api-<instance> would delete their data; crucible does not do that (yet). Keep them declared, or destroy the script
+removing Durable Object classes ["BankDomain"] from script bank-alice-api-<instance> would delete their data; gesta does not do that (yet). Keep them declared, or destroy the script
 ```
 
 A model change that alters an aggregate's state or a view's shape needs a revision bump: see

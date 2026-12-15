@@ -1,6 +1,6 @@
 [package]
 name = "bank-infra"
-description = "The bank's infrastructure on Cloudflare, declared with crucible-iac."
+description = "The bank's infrastructure on Cloudflare, declared with gesta-iac."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,6 @@ publish.workspace = true
 
 [dependencies]
 bank-domain = { workspace = true }
-crucible-iac = { workspace = true }
-crucible-iac-cloudflare = { workspace = true }
+gesta-iac = { workspace = true }
+gesta-iac-cloudflare = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
