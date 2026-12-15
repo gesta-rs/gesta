@@ -26,7 +26,8 @@ applied: the deployment refuses it. Add a new file instead.
 
 `LEDGER` is a typed binding name, a `Binding<D1>`. The domain, the Worker and the deployment share
 it, and only a D1 database can be bound to it. `migrations!` embeds the files at compile time, in
-the order listed. A story checks that the list matches the directory.
+the order listed. A story checks that the list matches the directory. Migration 0004 adds the
+`holder` column, which [Personal data](/tutorial/personal-data/) fills.
 
 ## A projection
 
@@ -36,7 +37,8 @@ the order listed. A story checks that the list matches the directory.
 `Accounts` is a projection into `LEDGER`. `project` turns an event into SQL statements with `?N`
 parameters. It runs when the account commits, and is pure, like `decide`. The statements travel
 through the account's outbox and are applied to D1 exactly once, in stream order, so they need not
-be idempotent: `balance = balance + ?2` is safe. The model registers it with
+be idempotent: `balance = balance + ?2` is safe. `boxed` writes the holder's sealed name as the
+JSON of its box, never the name. The model registers it with
 `.projection::<Accounts>(|p| p.of::<Account>())` (see
 [Register them](/tutorial/views-and-policies/#register-them)).
 

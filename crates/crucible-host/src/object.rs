@@ -1,4 +1,4 @@
-use std::{cell::Cell, sync::Arc};
+use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
 
 use crucible_core::{
     Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, MAX_OBJECT_NAME_LEN,
@@ -6,10 +6,14 @@ use crucible_core::{
     SendMeta, StoredEvent, StreamId, TimerOp, check_command_id, directory::Shape, fingerprint, hlc,
 };
 
+use crate::KeyAnswer;
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
+use crate::ingress::{self, SealKeys, SealPlan, Site};
+use crate::vault::{DataKey, Unlocked, Wrapped};
 
 mod control;
 mod discover;
+mod keys;
 mod merge;
 mod park;
 
@@ -26,7 +30,7 @@ const DRAIN_JOB: &str = "drain";
 /// Deletes receipts older than the retention window.
 const PRUNE_JOB: &str = "prune";
 /// A finished saga's: empty the object once its retention has passed.
-const FORGET_JOB: &str = "forget";
+const RETIRE_JOB: &str = "retire";
 /// The local lane of a saga's outcome steps.
 const LOCAL_LANE: &str = "~local";
 /// Receipts deleted per prune run (more are left for the next alarm).
@@ -127,6 +131,13 @@ pub struct Limits {
     /// The backfill directory's shape. Platforms keep the default: changing it once nodes exist
     /// would strand every listing. Tests shrink it.
     pub directory: Shape,
+    /// Named subjects one command may seal under. Each may create a key object, and commands
+    /// come from untrusted clients: more is refused with [`HostError::TooManySubjects`].
+    pub max_subjects: usize,
+    /// How long a platform keeps a named subject's unwrapped key for sealing
+    /// ([`crate::vault::KeyCache`]). Within it, a command may still seal under a key forgotten
+    /// since: its box never opens. Reveals never use the cache.
+    pub key_cache: Millis,
 }
 
 impl Default for Limits {
@@ -154,6 +165,8 @@ impl Default for Limits {
             hot_feeds: 1_000,
             park_timeout: 15 * 60 * 1_000,
             directory: Shape::default(),
+            max_subjects: 16,
+            key_cache: 60_000,
         }
     }
 }
@@ -289,6 +302,8 @@ pub struct Object {
     address: Address,
     name: String,
     limits: Limits,
+    /// The model's vault, its roots loaded: `None` until the platform supplies it.
+    vault: Option<Rc<Unlocked>>,
     ready: Cell<bool>,
     /// What to warn of since [`Object::take_warnings`] last asked.
     warnings: Cell<Warnings>,
@@ -327,6 +342,7 @@ impl Object {
             address,
             name,
             limits: Limits::default(),
+            vault: None,
             ready: Cell::new(false),
             warnings: Cell::new(Warnings::default()),
         })
@@ -362,6 +378,12 @@ impl Object {
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The model's vault, with its roots loaded: what this object seals and unwraps with.
+    pub fn with_vault(mut self, vault: Rc<Unlocked>) -> Self {
+        self.vault = Some(vault);
         self
     }
 
@@ -407,10 +429,36 @@ impl Object {
 
     /// Handle a command sent to this aggregate by a caller (not by a policy: those arrive through
     /// [`Object::receive`] with ids in the reserved namespace, which callers may not use).
+    ///
+    /// Plain sealed values under the aggregate's own subject are sealed here. A command that
+    /// seals under named subjects needs their keys first: see [`Object::handle_with_keys`].
     pub fn handle(
         &self,
         conn: &dyn SqlConn,
         request: &CommandRequest,
+        now: Millis,
+    ) -> Result<Applied<CommandResponse>, HostError> {
+        self.handle_with_keys(conn, request, &ingress::NO_KEYS, now)
+    }
+
+    /// Check a caller's sealed values before the transaction, and list what sealing them needs:
+    /// the named subjects whose keys the platform fetches for [`Object::handle_with_keys`].
+    /// Refused with 400 if one is malformed, if there are too many subjects, or if the model has
+    /// no vault.
+    pub fn plan(&self, value: &Json) -> Result<SealPlan, HostError> {
+        let plan = ingress::plan(value, self.limits.max_subjects)?;
+        if plan.seals() && self.model.vault().is_none() {
+            return Err(HostError::NoVault);
+        }
+        Ok(plan)
+    }
+
+    /// [`Object::handle`] with the keys of the named subjects [`Object::plan`] listed.
+    pub fn handle_with_keys(
+        &self,
+        conn: &dyn SqlConn,
+        request: &CommandRequest,
+        keys: &SealKeys,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
         check_command_id(&request.meta.command_id)?;
@@ -432,7 +480,9 @@ impl Object {
             viewed = SendMeta { marks: marks.cloned().collect(), ..request.meta.clone() };
             &viewed
         };
-        self.guard(|| self.handle_parts(conn, &request.command, &request.payload, meta, now))
+        let plan = self.plan(&request.payload)?;
+        let command = Ingressing { payload: &request.payload, plan: &plan, keys };
+        self.guard(|| self.handle_parts(conn, &request.command, command, meta, now))
     }
 
     /// Append already-decided events (imports, story `given`). Idempotent by `meta.command_id`.
@@ -456,31 +506,54 @@ impl Object {
         meta: &SendMeta,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
+        self.record_with_keys(conn, events, stored_as, meta, &ingress::NO_KEYS, now)
+    }
+
+    /// [`Object::record_stored`] with the keys of the named subjects the events seal under
+    /// ([`Object::plan`] of the events as one array). Recorded history is sealed as commands are.
+    pub fn record_with_keys(
+        &self,
+        conn: &dyn SqlConn,
+        events: &[Json],
+        stored_as: &[(String, u32)],
+        meta: &SendMeta,
+        keys: &SealKeys,
+        now: Millis,
+    ) -> Result<Applied<CommandResponse>, HostError> {
         check_command_id(&meta.command_id)?;
+        let all = Json::Array(events.to_vec());
+        let plan = self.plan(&all)?;
         self.guard(|| {
             let kit = self.aggregate_kit()?;
             self.prepare(conn)?;
+            let sealing = self.sealing(conn, &plan, keys)?;
             let batch = if stored_as.is_empty() {
-                Json::Array(events.to_vec())
+                all.clone()
             } else {
                 serde_json::json!({ "events": events, "stored_as": stored_as })
             };
-            let print = fingerprint(kit.name(), RECORD_COMMAND, &batch, &meta.context);
+            let view = sealing.view(&batch)?;
+            let print = fingerprint(kit.name(), RECORD_COMMAND, &view, &meta.context);
             if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
                 return Ok(Applied::new(response));
             }
             self.check_storage(conn)?;
+            let sealed = match sealing.seal(self, &all, &meta.command_id)? {
+                Cow::Owned(Json::Array(sealed)) => Cow::Owned(sealed),
+                _ => Cow::Borrowed(events),
+            };
             let current = self.load_aggregate(conn, kit)?;
             let commit = kit.record(RecordInput {
                 id: &self.address.key,
                 state: Some(&current.state),
                 version: current.version,
-                events,
+                events: &sealed,
                 stored_as,
                 meta,
                 now,
                 hlc: hlc::next(now, current.hlc, meta.hlc),
             })?;
+            sealing.store(self, conn)?;
             self.persist(conn, current.version, commit, &meta.command_id, &print, now)
         })
     }
@@ -489,37 +562,83 @@ impl Object {
         &self,
         conn: &dyn SqlConn,
         command: &str,
-        payload: &Json,
+        ingressing: Ingressing<'_>,
         meta: &SendMeta,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
         let kit = self.aggregate_kit()?;
         self.prepare(conn)?;
-        let print = fingerprint(kit.name(), command, payload, &meta.context);
+        let sealing = self.sealing(conn, ingressing.plan, ingressing.keys)?;
+        let view = sealing.view(ingressing.payload)?;
+        let print = fingerprint(kit.name(), command, &view, &meta.context);
         if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
             return Ok(Applied::new(response));
         }
         self.check_storage(conn)?;
+        // Sealed once, here: `decide` and everything after it see boxes only.
+        let payload = sealing.seal(self, ingressing.payload, &meta.command_id)?;
         let current = self.load_aggregate(conn, kit)?;
         let handled = kit.handle(HandleInput {
             id: &self.address.key,
             state: Some(&current.state),
             version: current.version,
             command,
-            payload,
+            payload: &payload,
             meta,
             now,
             hlc: hlc::next(now, current.hlc, meta.hlc),
         })?;
         match handled {
-            // Nothing written (a refold above may persist; it is idempotent).
+            // Nothing written, not even a new key (a refold above may persist; it is idempotent).
             Handled::Rejected { rejection } => {
                 Ok(Applied::new(CommandResponse::Rejected { rejection }))
             }
             Handled::Accepted(commit) => {
+                sealing.store(self, conn)?;
+                if commit.forget_self {
+                    // In the commit that records it: a key made above for this command goes too.
+                    if self.model.vault().is_none() {
+                        return Err(HostError::NoVault);
+                    }
+                    self.tombstone(conn, &format!("o:{}", self.name), now)?;
+                }
                 self.persist(conn, current.version, commit, &meta.command_id, &print, now)
             }
         }
+    }
+
+    /// What sealing a caller's values takes inside the transaction: the named subjects' keys,
+    /// and the aggregate's own key, read or made (refused with 410 if it was forgotten).
+    fn sealing<'a>(
+        &self,
+        conn: &dyn SqlConn,
+        plan: &'a SealPlan,
+        keys: &SealKeys,
+    ) -> Result<Sealing<'a>, HostError> {
+        if !plan.seals() {
+            return Ok(Sealing { plan, keys: SealKeys::default(), vault: None, made: None });
+        }
+        let vault = self.unlocked()?;
+        let mut keys = keys.clone();
+        let mut made = None;
+        if plan.own() {
+            let to = format!("o:{}", self.name);
+            let key = match self.key_row(conn, &to)? {
+                Some(KeyAnswer::Forgotten) => return Err(HostError::Forgotten { subject: to }),
+                Some(KeyAnswer::Key(wrapped)) => {
+                    vault.roots().unwrap(&wrapped, self.model.name(), &to)?
+                }
+                Some(KeyAnswer::Absent) | None => {
+                    let key = DataKey::generate(self.model.name(), &to, vault.entropy())?;
+                    let wrapped =
+                        vault.roots().wrap(&key, self.model.name(), &to, vault.entropy())?;
+                    made = Some((to, wrapped));
+                    key
+                }
+            };
+            keys.insert("own", key);
+        }
+        Ok(Sealing { plan, keys, vault: Some(vault), made })
     }
 
     fn check_receipt(
@@ -681,7 +800,8 @@ impl Object {
     ) -> Result<Applied<Note>, HostError> {
         self.guard(|| match (self.address.kind, message) {
             (ObjectKind::Aggregate, Message::Command { command, payload, meta }) => {
-                let applied = self.handle_parts(conn, command, payload, meta, now)?;
+                let applied =
+                    self.handle_parts(conn, command, Ingressing::internal(payload), meta, now)?;
                 let note = match applied.value {
                     CommandResponse::Accepted { receipt } => Note::Accepted { receipt },
                     CommandResponse::Rejected { rejection } => {
@@ -702,6 +822,14 @@ impl Object {
             (ObjectKind::View, Message::Skipped { source, seq, error, projection: None }) => {
                 self.skipped(conn, source, *seq, error, now)
             }
+            (ObjectKind::Key, Message::Forget { subject }) if *subject == self.address.key => {
+                let forgotten = self.key_forget(conn, now)?;
+                Ok(Applied { value: Note::Applied, alarm: forgotten.alarm })
+            }
+            (_, Message::Forget { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a forget for another subject",
+            }),
             (_, Message::Skipped { .. }) => Err(HostError::WrongMessage {
                 object: self.name.clone(),
                 message: "a skipped cause",
@@ -821,6 +949,10 @@ impl Object {
     fn outbox_row(&self, outgoing: &Outgoing) -> Result<(String, String), HostError> {
         // A view or policy key from `keys`, or an aggregate id a policy sends to.
         if let Some(address) = outgoing.target.object() {
+            // A forget names a key object, which only a model with a vault has.
+            if address.kind == ObjectKind::Key && !self.model.contains(address) {
+                return Err(HostError::NoVault);
+            }
             self.model.check_object_name(address).map_err(|error| HostError::TooLarge {
                 what: format!("the object name of {}", error.address),
                 bytes: error.bytes,
@@ -828,6 +960,11 @@ impl Object {
             })?;
         }
         let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
+        if body.contains(crucible_core::sealed::SEALED) {
+            let value: Json = serde_json::from_str(&body).map_err(HostError::corrupt)?;
+            let what = format!("a message to {}", outgoing.target);
+            ingress::check_stored(&self.name, &what, &body, &value)?;
+        }
         if body.len() > self.limits.max_message_bytes {
             return Err(HostError::TooLarge {
                 what: format!("a message to {}", outgoing.target),
@@ -1134,7 +1271,7 @@ impl Object {
             let jobs = conn.query(
                 "SELECT name, due_at FROM crucible_jobs WHERE name NOT IN (?1, ?2, ?3)
                  ORDER BY due_at",
-                &[DRAIN_JOB.into(), PRUNE_JOB.into(), FORGET_JOB.into()],
+                &[DRAIN_JOB.into(), PRUNE_JOB.into(), RETIRE_JOB.into()],
             )?;
             for job in &jobs {
                 let cols = Cols::new(job, "job");
@@ -1306,7 +1443,7 @@ impl Object {
         conn.exec(
             "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
              ON CONFLICT (name) DO UPDATE SET due_at = excluded.due_at",
-            &[FORGET_JOB.into(), SqlValue::int(now.saturating_add(retention))],
+            &[RETIRE_JOB.into(), SqlValue::int(now.saturating_add(retention))],
         )?;
         Ok(())
     }
@@ -1317,7 +1454,7 @@ impl Object {
     fn forget_if_due(&self, conn: &dyn SqlConn, now: Millis) -> Result<bool, HostError> {
         let due = conn.query(
             "SELECT 1 FROM crucible_jobs WHERE name = ?1 AND due_at <= ?2",
-            &[FORGET_JOB.into(), SqlValue::int(now)],
+            &[RETIRE_JOB.into(), SqlValue::int(now)],
         )?;
         if due.is_empty() {
             return Ok(false);
@@ -1325,7 +1462,7 @@ impl Object {
         if !conn.query("SELECT 1 FROM crucible_outbox LIMIT 1", &[])?.is_empty() {
             conn.exec(
                 "UPDATE crucible_jobs SET due_at = ?1 WHERE name = ?2",
-                &[SqlValue::int(now.saturating_add(self.limits.retry_window())), FORGET_JOB.into()],
+                &[SqlValue::int(now.saturating_add(self.limits.retry_window())), RETIRE_JOB.into()],
             )?;
             return Ok(false);
         }
@@ -1426,7 +1563,8 @@ impl Object {
                         LocalStep::Stepped
                     }
                     (ObjectKind::Aggregate, Message::Command { command, payload, meta }) => {
-                        let applied = self.handle_parts(conn, &command, &payload, &meta, now)?;
+                        let internal = Ingressing::internal(&payload);
+                        let applied = self.handle_parts(conn, &command, internal, &meta, now)?;
                         // Derived ids are never reused by a deterministic `decide`.
                         if let CommandResponse::CommandIdReused { command_id } = applied.value {
                             return Err(HostError::CommandIdReused { command_id });
@@ -1519,7 +1657,11 @@ impl Object {
         match self.address.kind {
             ObjectKind::Aggregate => Some(Log::Events),
             ObjectKind::View => Some(Log::Inbox),
-            ObjectKind::Policy | ObjectKind::Saga | ObjectKind::Directory | ObjectKind::Run => None,
+            ObjectKind::Policy
+            | ObjectKind::Saga
+            | ObjectKind::Directory
+            | ObjectKind::Run
+            | ObjectKind::Key => None,
         }
     }
 
@@ -1970,7 +2112,7 @@ impl Object {
                     }
                 }
                 // Sagas and framework objects keep no log, and never refold.
-                ObjectKind::Saga | ObjectKind::Directory | ObjectKind::Run => {}
+                ObjectKind::Saga | ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key => {}
             }
             conn.exec(
                 "INSERT INTO crucible_refold (id, rev, through, state) VALUES (1, ?1, ?2, ?3)
@@ -2013,7 +2155,7 @@ impl Object {
                 "SELECT EXISTS (SELECT 1 FROM crucible_outbox
                                 WHERE lane NOT LIKE '~timer:%' OR attempts > 0)
                      OR EXISTS (SELECT 1 FROM crucible_jobs WHERE name NOT IN (?1, ?2, ?3))",
-                &[PRUNE_JOB.into(), DRAIN_JOB.into(), FORGET_JOB.into()],
+                &[PRUNE_JOB.into(), DRAIN_JOB.into(), RETIRE_JOB.into()],
             )?;
             let row = rows.first().ok_or_else(|| HostError::corrupt("busy"))?;
             Ok(Cols::new(row, "busy").u64(0)? == 1)
@@ -2028,7 +2170,10 @@ impl Object {
     /// and is not created.
     pub fn read(&self, conn: &dyn SqlConn) -> Result<Snapshot, HostError> {
         self.guard(|| {
-            if matches!(self.address.kind, ObjectKind::Directory | ObjectKind::Run) {
+            if matches!(
+                self.address.kind,
+                ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key
+            ) {
                 return self.read_framework(conn);
             }
             if !self.exists(conn)? {
@@ -2194,7 +2339,7 @@ impl Object {
                 self.consumer_kit()?.initial(&self.address.key)?
             }
             ObjectKind::Directory => serde_json::json!({ "split": false }),
-            ObjectKind::Run => Json::Null,
+            ObjectKind::Run | ObjectKind::Key => Json::Null,
         })
     }
 
@@ -2202,12 +2347,13 @@ impl Object {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.state_rev(),
             ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga => self.consumer_kit()?.rev(),
-            ObjectKind::Directory | ObjectKind::Run => 0,
+            ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key => 0,
         })
     }
 
     fn encode(&self, what: &str, value: &Json) -> Result<String, HostError> {
         let text = serde_json::to_string(value).map_err(HostError::corrupt)?;
+        ingress::check_stored(&self.name, what, &text, value)?;
         if text.len() > self.limits.max_value_bytes {
             return Err(HostError::TooLarge {
                 what: format!("{} {what}", self.name),
@@ -2438,5 +2584,61 @@ impl<'a> Cols<'a> {
     ) -> Result<T, HostError> {
         serde_json::from_str(self.str(index)?)
             .map_err(|e| HostError::corrupt(format_args!("{}: column {index}: {e}", self.what)))
+    }
+}
+
+/// A caller's value on its way in, with what sealing it needs.
+#[derive(Clone, Copy)]
+struct Ingressing<'a> {
+    payload: &'a Json,
+    plan: &'a SealPlan,
+    keys: &'a SealKeys,
+}
+
+impl<'a> Ingressing<'a> {
+    /// A command from inside the model (a policy's, a saga's, a timer's): it carries boxes only,
+    /// and the backstop refuses its commit if it does not.
+    fn internal(payload: &'a Json) -> Self {
+        Self { payload, plan: &ingress::NO_PLAN, keys: &ingress::NO_KEYS }
+    }
+}
+
+/// Sealing within one transaction: the keys in hand, and an own key made for this commit.
+struct Sealing<'a> {
+    plan: &'a SealPlan,
+    keys: SealKeys,
+    vault: Option<Rc<Unlocked>>,
+    /// The aggregate's own key, made in this transaction: written only if the commit is.
+    made: Option<(String, Wrapped)>,
+}
+
+impl Sealing<'_> {
+    /// What a fingerprint covers: each plain value as a HMAC under its subject's key.
+    fn view<'v>(&self, value: &'v Json) -> Result<Cow<'v, Json>, HostError> {
+        if !self.plan.seals() {
+            return Ok(Cow::Borrowed(value));
+        }
+        ingress::fingerprint_view(value, &self.keys).map(Cow::Owned)
+    }
+
+    fn seal<'v>(
+        &self,
+        object: &Object,
+        value: &'v Json,
+        command_id: &str,
+    ) -> Result<Cow<'v, Json>, HostError> {
+        let Some(vault) = &self.vault else { return Ok(Cow::Borrowed(value)) };
+        let site = Site { model: object.model.name(), object: &object.name, command_id };
+        let mut sealed = value.clone();
+        ingress::seal(&mut sealed, &site, &self.keys, vault.entropy())?;
+        Ok(Cow::Owned(sealed))
+    }
+
+    /// Write the own key this commit made.
+    fn store(&self, object: &Object, conn: &dyn SqlConn) -> Result<(), HostError> {
+        match &self.made {
+            Some((subject, wrapped)) => object.insert_key(conn, subject, wrapped),
+            None => Ok(()),
+        }
     }
 }

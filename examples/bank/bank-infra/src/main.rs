@@ -23,8 +23,14 @@
 //! a nightly toolchain with `rust-src`. State is written to `.crucible/state/bank/{stage}/` under
 //! the current directory.
 //!
+//! The vault's root key, which wraps every data key that seals personal data, is
+//! `BANK_VAULT_ROOT` (32 bytes of base64url) from the same sources. A sealed stage without one
+//! makes its own on the first deploy and keeps it in its state; an unsealed stage needs one.
+//! Losing it loses every sealed value, so a stage keeps one root for life (rotation is deferred).
+//!
 //! `dev` runs the same stack under `wrangler dev` (config rendered to `.crucible/dev/{stage}/`):
-//! no credentials, the access key only if `BANK_ACCESS_KEY` is set, and fast retries.
+//! no credentials, the access key only if `BANK_ACCESS_KEY` is set, a local vault root kept in
+//! `.crucible/dev/{stage}/vault-root`, and fast retries.
 //!
 //! For testing history at scale on a deployment: `BANK_ARCHIVE_KEEP` and `BANK_SEGMENT_ROWS`
 //! archive sooner than the defaults (the Worker's `CRUCIBLE_ARCHIVE_KEEP` and
@@ -35,7 +41,7 @@
 
 use std::process::ExitCode;
 
-use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
+use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
 use crucible_iac::secrets::DotEnv;
 use crucible_iac::{GeneratedSecret, Secret, Stack};
 use crucible_iac_cloudflare::{
@@ -90,6 +96,11 @@ fn bank(stack: &mut Stack) {
         };
     }
     // ANCHOR_END: access-key
+    // ANCHOR: vault-root
+    if let Some(root) = vault_root(stack) {
+        worker = worker.secret(VAULT_ROOT.name(), root);
+    }
+    // ANCHOR_END: vault-root
     // ANCHOR: archive-knobs
     for (knob, var) in [
         ("BANK_ARCHIVE_KEEP", "CRUCIBLE_ARCHIVE_KEEP"),
@@ -145,6 +156,26 @@ fn access_key(stack: &mut Stack) -> Option<Secret> {
     }
 }
 // ANCHOR_END: access-key-source
+
+// ANCHOR: vault-root-source
+/// `BANK_VAULT_ROOT` from the secret sources; else, on a sealed stage, a root of the stage's own,
+/// never published. `dev` makes a local root when none is bound.
+fn vault_root(stack: &mut Stack) -> Option<Secret> {
+    match stack.secret("BANK_VAULT_ROOT") {
+        Ok(root) => Some(root),
+        Err(_) if stack.is_sealed() => {
+            Some(stack.generated_secret("vault-root", GeneratedSecret::bytes(32)))
+        }
+        Err(_) if stack.is_dev() => None,
+        Err(e) => {
+            stack.error(format!(
+                "{e}: an unsealed stage needs a vault root, or seal it to make one"
+            ));
+            None
+        }
+    }
+}
+// ANCHOR_END: vault-root-source
 
 // ANCHOR: main
 #[tokio::main(flavor = "current_thread")]

@@ -4,7 +4,7 @@
 mod support;
 
 use crucible_core::bindings::{Binding, D1, Queue as QueueOf};
-use crucible_core::{BindingKind, Manifest, Migration, RequiredBinding};
+use crucible_core::{BindingKind, Manifest, Migration, RequiredBinding, VaultManifest};
 use crucible_iac::{Action, Secret, Stack, StepResult};
 use crucible_iac_cloudflare::{
     Api, Bundle, D1Database, DomainWorker, Module, Queue, QueueConsumer, R2Bucket, WorkerScript,
@@ -346,10 +346,98 @@ fn manifest() -> Manifest {
             kind: BindingKind::D1,
             used_by: vec!["projection Ledger".into()],
         }],
+        vault: None,
     }
 }
 
 const LEDGER: Binding<D1> = Binding::new("LEDGER");
+
+/// A model that seals under `VAULT_ROOT`, keeping `older` roots for what they wrapped.
+fn vault_manifest(older: &[&str]) -> Manifest {
+    let names = std::iter::once("VAULT_ROOT").chain(older.iter().copied());
+    Manifest {
+        projections: Vec::new(),
+        bindings: names
+            .map(|name| RequiredBinding {
+                name: name.into(),
+                kind: BindingKind::StoreSecret,
+                used_by: vec!["the vault".into()],
+            })
+            .collect(),
+        vault: Some(VaultManifest {
+            root: "VAULT_ROOT".into(),
+            older: older.iter().map(|name| name.to_string()).collect(),
+        }),
+        ..manifest()
+    }
+}
+
+const ROOT_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const ROOT_B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+#[test]
+fn a_vault_root_is_bound_as_a_worker_secret_or_refused_at_plan_time() {
+    let dir = BuildDir::new("bound as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    let unbound = |stack: &mut Stack| {
+        DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone()).add(stack, "api");
+    };
+    let error = run(&world.engine(), Some(&unbound)).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "needs Secrets Store secret binding VAULT_ROOT (the vault); bind it with .secret(..) \
+             or .store_secret(..)"
+        ),
+        "{error}"
+    );
+    let bound = |stack: &mut Stack| {
+        DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone())
+            .secret("VAULT_ROOT", Secret::new("VAULT_ROOT", ROOT_A))
+            .add(stack, "api");
+    };
+    let (_, report) = run(&world.engine(), Some(&bound)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+}
+
+#[test]
+fn a_new_vault_root_is_refused_unless_the_old_one_stays_bound_as_an_older_root() {
+    let dir = BuildDir::new("rotated as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    let roots = |older: &'static [&'static str], bound: &'static [(&'static str, &'static str)]| {
+        let bundle = bundle.clone();
+        move |stack: &mut Stack| {
+            let mut worker = DomainWorker::from_bundle(vault_manifest(older), bundle.clone());
+            for (name, value) in bound {
+                worker = worker.secret(*name, Secret::new(*name, *value));
+            }
+            worker.add(stack, "api");
+        }
+    };
+    let (_, report) = run(&world.engine(), Some(&roots(&[], &[("VAULT_ROOT", ROOT_A)]))).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let first = world.cloud.scripts.borrow().values().next().unwrap().clone();
+
+    // The root's value replaced outright: every key it wrapped would stop unwrapping.
+    let error =
+        run(&world.engine(), Some(&roots(&[], &[("VAULT_ROOT", ROOT_B)]))).unwrap_err().to_string();
+    assert!(error.contains("the vault's root VAULT_ROOT changed"), "{error}");
+    assert!(error.contains("bind its old value as an older root"), "{error}");
+    // Nor may the old value move to an older root the model does not declare.
+    let error =
+        run(&world.engine(), Some(&roots(&[], &[("VAULT_ROOT", ROOT_B), ("UNDECLARED", ROOT_A)])))
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("the vault's root VAULT_ROOT changed"), "{error}");
+    assert_eq!(world.cloud.scripts.borrow().values().next().unwrap().etag, first.etag);
+
+    // Kept as an older root, the new root is an update.
+    let rotated = roots(&["VAULT_ROOT_1"], &[("VAULT_ROOT", ROOT_B), ("VAULT_ROOT_1", ROOT_A)]);
+    let (_, report) = run(&world.engine(), Some(&rotated)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert_ne!(world.cloud.scripts.borrow().values().next().unwrap().etag, first.etag);
+}
 const LEDGER_AS_QUEUE: Binding<QueueOf<String>> = Binding::new("LEDGER");
 
 /// A fake worker-build output directory, removed when dropped.

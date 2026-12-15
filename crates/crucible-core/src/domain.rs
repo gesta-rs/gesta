@@ -134,10 +134,12 @@ pub struct Cx<'a> {
     pub(crate) timers: Option<&'a RefCell<SelfTimers>>,
 }
 
-/// Commands `decide` scheduled for its own instance ([`Cx::schedule_self`]), in order.
+/// Commands `decide` scheduled for its own instance ([`Cx::schedule_self`]), in order, and
+/// whether it forgets the instance's own subject ([`Cx::forget_self`]).
 #[derive(Debug, Default)]
 pub(crate) struct SelfTimers {
     pub timers: Vec<(When, &'static str, Json)>,
+    pub forget: bool,
     pub error: Option<KitError>,
 }
 
@@ -177,6 +179,19 @@ impl<'a> Cx<'a> {
                 timers.error.get_or_insert(KitError::encode(C::NAME, error));
             }
         }
+    }
+
+    /// Forget this instance's own subject ([`crate::Sealed::own`]) in this commit: its key is
+    /// deleted and a tombstone kept, for good. Every value sealed under it stays where it is
+    /// and no longer opens, and a later command that seals under it is refused with 410. The
+    /// instance keeps accepting other commands. A rejected decision forgets nothing.
+    ///
+    /// The model must have a vault ([`crate::ModelBuilder::vault`]): otherwise the command is
+    /// refused with 400 and nothing is written.
+    pub fn forget_self(&self) {
+        let Some(cell) = self.timers else { return };
+        let Ok(mut effects) = cell.try_borrow_mut() else { return };
+        effects.forget = true;
     }
 }
 
@@ -270,6 +285,7 @@ pub struct Effects {
     pub(crate) sends: Vec<PendingSend>,
     pub(crate) enqueues: Vec<(&'static str, Json)>,
     pub(crate) timers: Vec<PendingTimer>,
+    pub(crate) forgets: Vec<String>,
     pub(crate) error: Option<KitError>,
 }
 
@@ -373,7 +389,24 @@ impl Effects {
         }
     }
 
+    /// Forget named subject `subject` ([`crate::Sealed::to`]): its key object deletes the key
+    /// and keeps a tombstone, for good. It is sent from the outbox like a command, at least
+    /// once; a second forget changes nothing. The model must have a vault: otherwise the
+    /// reaction fails, and its delivery is retried until it is dead-lettered.
+    pub fn forget(&mut self, subject: impl Into<String>) {
+        let subject = subject.into();
+        match crate::sealed::check_subject(&subject) {
+            Ok(()) => self.forgets.push(subject),
+            Err(_) => {
+                self.error.get_or_insert(KitError::BadSubject { subject });
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.sends.is_empty() && self.enqueues.is_empty() && self.timers.is_empty()
+        self.sends.is_empty()
+            && self.enqueues.is_empty()
+            && self.timers.is_empty()
+            && self.forgets.is_empty()
     }
 }

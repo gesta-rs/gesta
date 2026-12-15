@@ -47,8 +47,8 @@ the view to the account's events. `keyed_by_source` declares that each summary i
 its own, so a summary added after accounts have history gets it account by account
 ([backfill](/concepts/backfill/)). `.policy::<WelcomeBonus>(…)` subscribes the policy, and
 `sends` declares the commands it may send: sending any other is an error. `Transfers` comes later on
-this page; the archive, `LargeWithdrawals`, the projection, the `Payment` saga and the `Payments`
-view come in later pages. The stories build this model with `bank_domain::model()`, which panics if
+this page; the archive, the vault, `LargeWithdrawals`, the projection, the `Payment` saga and the
+`Payments` view come in later pages. The stories build this model with `bank_domain::model()`, which panics if
 it is invalid.
 
 ## A story for both

@@ -7,7 +7,7 @@ use crucible_core::{
     Address, Aggregate, Command, Cx, Envelope, Event, Handles, Json, Keys, Model, ObjectKind,
     RESERVED_ID_PREFIX, SendMeta, Steps, StreamId, When, derive_id, saga,
 };
-use crucible_host::{CommandRequest, CommandResponse, Limits};
+use crucible_host::{CommandRequest, CommandResponse, Limits, SqlValue};
 use crucible_memory::{Bounds, Crash, Explorer, Faults, JournalEntry, Memory};
 use serde::{Deserialize, Serialize};
 
@@ -430,6 +430,31 @@ fn a_finished_saga_is_pruned_after_its_retention() {
     request(&memory, 30);
     memory.settle().unwrap();
     assert!(memory.read(&saga("m1")).unwrap().finished);
+    let retention = Limits::default().retry_window() + 7 * 24 * 60 * 60 * 1_000;
+    memory.advance(retention + 60 * 60 * 1_000);
+    memory.settle().unwrap();
+    let snapshot = memory.read(&saga("m1")).unwrap();
+    assert_eq!((snapshot.version, snapshot.state, snapshot.finished), (0, Json::Null, false));
+    assert!(memory.lanes(&saga("m1")).unwrap().is_empty(), "the object holds nothing");
+}
+
+#[test]
+fn a_saga_finished_under_schema_5_is_still_pruned_after_the_upgrade() {
+    let memory = Memory::new(model());
+    request(&memory, 30);
+    memory.settle().unwrap();
+    assert!(memory.read(&saga("m1")).unwrap().finished);
+    let jobs = |memory: &Memory| {
+        memory.object_query(&saga("m1"), "SELECT name FROM crucible_jobs").unwrap()
+    };
+    assert!(jobs(&memory).contains(&vec![SqlValue::Text("retire".into())]), "{:?}", jobs(&memory));
+    // What schema 5 stored: the same job, named `forget`.
+    memory
+        .object_query(&saga("m1"), "UPDATE crucible_jobs SET name = 'forget' WHERE name = 'retire'")
+        .unwrap();
+    memory.object_query(&saga("m1"), "UPDATE crucible_meta SET schema = 5").unwrap();
+    // Every object restarts, and upgrades on its next touch.
+    memory.set_limits(Limits::default()).unwrap();
     let retention = Limits::default().retry_window() + 7 * 24 * 60 * 60 * 1_000;
     memory.advance(retention + 60 * 60 * 1_000);
     memory.settle().unwrap();

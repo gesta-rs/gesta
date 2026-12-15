@@ -21,6 +21,7 @@ use crucible_core::{
 };
 use serde::de::DeserializeOwned;
 
+use crate::reveal::{Answer, RevealError, Revealed};
 use crate::{CommandRequest, CommandResponse, ReadAfter, Receipt, Snapshot, Token};
 
 /// A typed call could not encode its command or decode an answer: the caller's types differ
@@ -65,6 +66,16 @@ pub trait Domain {
     /// View key `target` once it has applied what `token` lists, or, if the platform's wait
     /// runs out first, as it is then with `caught_up: false`.
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, Self::Error>;
+
+    /// What each sealed value in `sealed` holds (each in its wire form), in order. Each subject's
+    /// holder is asked once, and never through a cache: a forget is seen at once. The outer
+    /// error is the call's; each value's own is a [`RevealError`].
+    async fn reveal(&self, sealed: &[Json]) -> Result<Vec<Answer>, Self::Error>;
+
+    /// Forget named subject `subject`: its key object deletes the key and keeps a tombstone, for
+    /// good. Every value sealed under it stays where it is and no longer opens, and a command
+    /// that seals under it is refused with 410. Forgetting twice changes nothing.
+    async fn forget(&self, subject: &str) -> Result<(), Self::Error>;
 }
 
 /// A typed command outcome.
@@ -143,6 +154,24 @@ pub trait DomainExt: Domain {
         let snapshot = self.read(&Address::view(V::NAME, key)).await?;
         let state = decode(V::NAME, snapshot.state)?;
         Ok(Versioned { version: snapshot.version, state, caught_up: true })
+    }
+
+    /// What `sealed` holds ([`Domain::reveal`]), decoded as `T`.
+    async fn reveal_one<T: serde::Serialize + DeserializeOwned>(
+        &self,
+        sealed: &crucible_core::Sealed<T>,
+    ) -> Result<Result<Revealed<T>, RevealError>, Self::Error> {
+        let wire = serde_json::to_value(sealed)
+            .map_err(|e| CodecError::Encode(format!("a sealed value: {e}")))?;
+        let answer = self.reveal(std::slice::from_ref(&wire)).await?.into_iter().next();
+        Ok(match answer {
+            Some(Ok(Revealed::Value(value))) => {
+                Ok(Revealed::Value(decode("a sealed value", value)?))
+            }
+            Some(Ok(Revealed::Forgotten)) => Ok(Revealed::Forgotten),
+            Some(Err(error)) => Err(error),
+            None => Err(RevealError::Unavailable("no answer".into())),
+        })
     }
 
     /// View `V`'s state at `key` once it reflects the commands whose receipts' tokens were merged

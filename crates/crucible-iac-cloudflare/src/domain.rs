@@ -174,13 +174,21 @@ impl DomainWorker {
             }
         };
         script = script.durable_object(self.manifest.binding.clone(), class.clone());
+        let root = self.manifest.vault.as_ref().map(|vault| vault.root.as_str());
         for required in &self.manifest.bindings {
             let bound = self.bindings.iter().find(|b| b.name() == required.name);
+            // `dev` binds a local root the program leaves unbound (`DevConfig::local_root`).
+            if bound.is_none() && stack.is_dev() && root == Some(required.name.as_str()) {
+                continue;
+            }
             let kind = bound.and_then(|b| match b {
                 Binding::D1 { .. } => Some(BindingKind::D1),
                 Binding::Queue { .. } => Some(BindingKind::Queue),
                 Binding::R2 { .. } => Some(BindingKind::R2),
-                Binding::StoreSecret { .. } => Some(BindingKind::StoreSecret),
+                // A vault root is read as either kind (`crucible_cloudflare::secret`).
+                Binding::StoreSecret { .. } | Binding::SecretText { .. } => {
+                    Some(BindingKind::StoreSecret)
+                }
                 _ => None,
             });
             if kind != Some(required.kind) {
@@ -189,7 +197,7 @@ impl DomainWorker {
                     BindingKind::D1 => ".d1(..)",
                     BindingKind::Queue => ".queue(..)",
                     BindingKind::R2 => ".r2(..)",
-                    BindingKind::StoreSecret => ".store_secret(..)",
+                    BindingKind::StoreSecret => ".secret(..) or .store_secret(..)",
                 };
                 stack.error(match bound {
                     None => format!(
@@ -203,6 +211,7 @@ impl DomainWorker {
             }
         }
         script.bindings.extend(self.bindings);
+        script.vault = self.manifest.vault.clone();
         script.workers_dev = self.workers_dev;
         stack.add(id, script)
     }

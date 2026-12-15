@@ -34,6 +34,7 @@ mod kit;
 mod model;
 mod projection;
 mod saga;
+pub mod sealed;
 pub mod upcast;
 
 pub use address::{Address, MAX_OBJECT_NAME_LEN, ObjectKind, StreamId};
@@ -59,13 +60,14 @@ pub use kit::{
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,
-    ProjectionBuilder, ViewBuilder,
+    ProjectionBuilder, VaultManifest, ViewBuilder,
 };
 pub use projection::{
     MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,
     Statement, check_migration_name, migration_sql,
 };
 pub use saga::{Saga, SagaBuilder, SagaOf, SagaRecord, SagaSends, Steps};
+pub use sealed::{Sealed, SealedError, Subject, Vault};
 pub use upcast::Upcaster;
 
 /// Version of the wire format between hosts (outbox bodies, receipts, object names).

@@ -1,0 +1,159 @@
+---
+title: Crypto-shredding
+description: How an object seals values at ingress, where data keys live and how root keys wrap them, why receipts hold no plaintext, what a forget leaves behind, and how it is tested.
+sidebar:
+  order: 11
+---
+
+A [sealed value](/concepts/sealed-values/) arrives as plaintext in a command, and is stored only as
+a box. Each box is encrypted under a data key, and each data key is wrapped by the vault's root key.
+Forgetting a subject deletes its data key. Every box under it stays where it is and can no longer
+be opened.
+
+## The path of a command
+
+Sealing happens in the aggregate's object, in `crucible-host`, so memory and Cloudflare run the same
+code. A command goes through these steps:
+
+1. **Plan, before the transaction.** The object walks the command's JSON for `$crucible:sealed`
+   sentinels. It refuses, with `400`, a malformed sentinel, a bad subject, a form only the object
+   writes (`box`, `o:`, `forgotten`), more than 16 named subjects, and any sealed value at all when
+   the model has no vault. No error quotes a value.
+2. **Fetch, before the transaction.** For each named subject, the object takes the subject's key
+   from its cache, or asks the subject's key object, which creates the key on first use. A key
+   object holding a tombstone answers "forgotten", and the command is refused with `410`. This step
+   is async, so it runs outside the transaction.
+3. **Check the receipt, inside the transaction.** The command's fingerprint replaces each plain
+   value with an HMAC of it under its subject's key ([Receipts hold no plaintext](#receipts-hold-no-plaintext)).
+4. **Key the own subject.** A value sealed `to: "own"` reads the aggregate's own key row. A
+   tombstone refuses the command with `410`. No row yet: a new key is made, wrapped and written in
+   this transaction.
+5. **Seal.** Each `plain` sentinel becomes a `box`. Each value is sealed exactly once, and its bytes
+   never change afterwards.
+6. **Decide**, over boxes only. Then the commit runs as before.
+
+Plaintext exists only in the walk and in reveals. The command decodes after sealing, so a decode
+error, a panic message, a dead letter's error or a log line cannot echo a value.
+
+## The backstop
+
+A commit checks every value it would store or send for a `plain` sentinel: events, state, reply,
+outbox messages, inbox rows, parked and merge rows, and refold staging. A substring test for
+`$crucible:sealed` gates the walk, so values without sentinels cost one scan. A plain value fails
+the commit with `Unsealed` (`500`), and nothing is written. Domain code that builds `Sealed::to`
+itself is caught here.
+
+## Boxes
+
+A box is `v1.{nonce}.{ciphertext}`, base64url, sealed with XChaCha20-Poly1305 and a random 24-byte
+nonce. Its associated data is `crucible-sealed-v1`, the model's name and the box's `to`, separated
+by NUL bytes. A box opens only under its own model and subject: copied under another subject, it
+fails as tampered.
+
+Nonces are random, from the platform's entropy: `crypto.getRandomValues` in a Worker. Two equal
+values under one subject seal to different boxes, so a box says nothing about a yes-or-no field.
+Memory derives its random bytes from a label that names their use (the model, the subject, the
+command and the value's place in it), so every schedule of a scenario seals the same bytes and the
+explorer can compare them.
+
+## Data keys
+
+A data key is 32 random bytes. HMAC-SHA-256 derives two subkeys from it, one under the label
+`crucible-seal-v1` that seals and one under `crucible-fingerprint-v1` that keys fingerprints.
+
+Keys live in a `crucible_keys` table (`subject`, `root`, `wrapped`, `forgotten_at`), added by object
+schema v6:
+
+- **A named subject's key** is the one row of its key object, `{Model}.key:s/{subject}`: one
+  Durable Object per subject, so a forget touches one small object. It answers three calls: `/key`
+  returns the wrapped key, making it on first use; `/forget` forgets it; `/reveal` opens boxes
+  sealed under it.
+- **An aggregate's own key** is a row in the aggregate's own SQLite, read inside the transaction.
+  The aggregate answers `/reveal` for boxes sealed under it.
+
+A reveal sends each subject's boxes to the object that holds its key, and that object answers what
+each holds. No key leaves its holder, and a reveal never makes a key or any storage.
+
+A forget deletes `wrapped` and sets `forgotten_at` in one transaction. The tombstone keeps the
+subject and the time, for good.
+
+## Root keys
+
+The model declares its vault's root as a `Binding<StoreSecret>`: a Worker secret or a Secrets Store
+secret. A root is 32 bytes as base64url. Its id is the first 8 bytes, in hex, of SHA-256 of
+`crucible-root-id`, a NUL byte and the root.
+
+The active root wraps each new data key with XChaCha20-Poly1305. The associated data binds
+`crucible-key-v1`, the model, the subject and the root's id, and the key's row records that id.
+Unwrapping uses the root the row names, the active one or an older one (`Vault::older`). A row that
+names a root the Worker does not hold fails with `UnknownRoot(id)`.
+
+A Worker reads its roots once per isolate, before its first transaction, because a Secrets Store
+read is async. A failed read is logged with the binding's name, never its value, and tried again on
+the next request. Until it succeeds, commands that seal and reveals answer `503`.
+
+Changing the root would leave every data key unwrappable. `DomainWorker` refuses, at plan time, a
+deploy that binds a new root value unless the old value stays bound as an older root
+([DomainWorker](/reference/providers/domain-worker/#the-vault)).
+
+## The key cache
+
+An object keeps each named subject's unwrapped key for sealing, per isolate, for
+`CRUCIBLE_KEY_CACHE_MS` (60 s) after it fetched it, at most 1,000 keys. A command whose subject was
+forgotten while its key sat in the cache is accepted, and its box never opens: the key it sealed
+with no longer exists anywhere. Reveals never use the cache. An aggregate's own key is read in the
+transaction, never cached.
+
+## Receipts hold no plaintext
+
+A receipt keeps a fingerprint of its command for 30 days, to tell a resend from a reused command
+id. A plain SHA-256 of a command would let anyone holding the receipt confirm a guess at a sealed
+value, after the subject was forgotten. So the fingerprint replaces each plain value with
+HMAC-SHA-256 of its canonical JSON under the subject's fingerprint key.
+
+A resend with the same plaintext finds its receipt. A different plaintext under the same command
+id gets `409`. Once the subject is forgotten, its key is gone and the fingerprint cannot be
+recomputed or brute-forced.
+
+## What a forget leaves
+
+Every box stays byte for byte where it is: events, archive segments, inboxes, outbox rows, parked
+and merge rows, D1 rows and queue bodies. Each reveals as forgotten.
+
+A forget can race a command that seals under the same subject:
+
+- the command fetched its key before the forget and commits after it: its box is stored and never
+  opens;
+- the command fetched after the forget: it is refused with `410`.
+
+Those are the only outcomes. No schedule stores a box under a fresh key for a forgotten subject.
+
+`Effects::forget` and `Steps::forget` reach the key object through the outbox, in the lane named
+after the key object, at least once. A second forget of the same subject changes nothing.
+
+A Durable Object's storage can be restored to any point in the last 30 days, a deleted key
+included. A forget is final for the application at once, and for the account's administrators
+after 30 days. Rotating the root key, so an old root can be retired, would close that window; it
+is not built yet.
+
+## How it is tested
+
+- **Unit tests** in `crucible-host`: a box round-trips; the associated data binds the model and the
+  subject; a tampered box and a box moved to another subject fail as tampered; an unknown root is
+  reported by id; an older root unwraps.
+- **Memory suites** (`crucible-memory/tests/sealing.rs`, `shredding.rs`): `decide` sees only boxes;
+  a resend returns its receipt and a different value gets `409`; every `400` and `410` above, with no
+  value in any message; the backstop; the three ways to forget, under failed deliveries and lost
+  acks; reveals of a value, a forgotten one, a tampered one and an unreachable holder.
+- **The plaintext scan**: stories send marker values, then dump every table of every object, every
+  archive segment, D1, every queue message and every receipt. No marker appears, and no fingerprint
+  equals an unkeyed hash of one.
+- **The explorer** races a command against `Domain::forget` and `Effects::forget`, with the key
+  fetch as its own step, and checks the outcomes above under every schedule within its bounds.
+- **Crashes** before and after every call to a key object (creating the key, the forget, a refused
+  fetch) converge to the uncrashed result. `forget_self` runs inside its command's transaction, so
+  a crash there is a rollback.
+- **Conformance** scenarios run the same checks in memory and over HTTP against the conformance
+  Worker.
+- **Mutation checks**: sealing at serialization instead of ingress, either tombstone ignored, and a
+  forget that tombstones nothing are each caught by named tests.

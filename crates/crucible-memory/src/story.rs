@@ -9,8 +9,9 @@ use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 use crucible_core::{
     Address, Aggregate, Command, Handles, Json, Migration, Millis, Model, SendMeta, StreamId, View,
     bindings::{Binding, D1, Queue},
+    sealed::{self, SEALED},
 };
-use crucible_host::{CommandRequest, CommandResponse, Limits};
+use crucible_host::{CommandRequest, CommandResponse, Limits, Revealed, reveal};
 use serde::Serialize;
 
 use crate::{Faults, JournalEntry, Memory, Origin};
@@ -25,6 +26,41 @@ fn meta(command_id: &str) -> SendMeta {
         correlation_id: command_id.to_string(),
         ..SendMeta::default()
     }
+}
+
+/// `actual` with each sealed value replaced by what it holds, in the form an expected
+/// `Sealed` takes: `{to, plain}` for a value, `{to, forgotten: true}` for a forgotten one, and
+/// `own` for every aggregate's own subject. So `Sealed::to(s, v)` matches a box of `s` that
+/// opens to `v`, and `Sealed::own(v)` one of an own subject.
+fn opened(memory: &Memory, mut actual: Json) -> Json {
+    let found = reveal::sentinels(&actual);
+    if found.is_empty() {
+        return actual;
+    }
+    let answers =
+        memory.reveal(&found).unwrap_or_else(|e| panic!("story: revealing sealed values: {e}"));
+    let mut answers = answers.into_iter();
+    let _ = sealed::visit_mut::<()>(&mut actual, &mut |value: &mut Json| {
+        let to = value
+            .get(SEALED)
+            .and_then(|sealed| sealed.get("to"))
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let shown = if to.starts_with("o:") { "own".to_string() } else { to.clone() };
+        *value = match answers.next() {
+            Some(Ok(Revealed::Value(plain))) => {
+                serde_json::json!({ SEALED: { "to": shown, "plain": plain } })
+            }
+            Some(Ok(Revealed::Forgotten)) => {
+                serde_json::json!({ SEALED: { "to": shown, "forgotten": true } })
+            }
+            Some(Err(error)) => panic!("story: a value sealed under {to} did not reveal: {error}"),
+            None => panic!("story: a value sealed under {to} was not revealed"),
+        };
+        Ok(())
+    });
+    actual
 }
 
 fn describe(events: &[Json]) -> String {
@@ -161,6 +197,13 @@ impl Story {
     /// Deploy a new version of the model over the same storage.
     pub fn upgrade(self, model: Model) -> Self {
         self.memory.upgrade(model);
+        self
+    }
+
+    /// Forget named subject `subject`, as a client does ([`Memory::forget`]), then settle.
+    pub fn forget(self, subject: &str) -> Self {
+        self.memory.forget(subject).unwrap_or_else(|e| panic!("story: forget {subject}: {e}"));
+        self.settle("forget");
         self
     }
 
@@ -353,7 +396,9 @@ impl<C: Command> Then<C> {
         let stream = StreamId::new(A::NAME, id);
         let expected: Vec<Json> = events.into_iter().map(|e| json(&e)).collect();
         let window = self.window();
-        let actual = window.committed(&stream);
+        let memory = &window.story.memory;
+        let actual: Vec<Json> =
+            window.committed(&stream).into_iter().map(|e| opened(memory, e)).collect();
         if actual != expected {
             panic!(
                 "story: then_events {stream}:\n  expected {}\n  actual   {}",
@@ -373,7 +418,9 @@ impl<C: Command> Then<C> {
     ) -> Self {
         let expected: Vec<Json> = messages.into_iter().map(|m| json(&m)).collect();
         let window = self.window();
-        let actual = window.enqueued(queue.name());
+        let memory = &window.story.memory;
+        let actual: Vec<Json> =
+            window.enqueued(queue.name()).into_iter().map(|m| opened(memory, m)).collect();
         if actual != expected {
             panic!(
                 "story: then_enqueued {queue}:\n  expected {}\n  actual   {}",
@@ -389,8 +436,10 @@ impl<C: Command> Then<C> {
     pub fn then_reply(mut self, reply: C::Reply) -> Self {
         let expected = json(&reply);
         let window = self.window();
+        let memory = &window.story.memory;
         match &window.response {
-            CommandResponse::Accepted { receipt } if receipt.reply == expected => {}
+            CommandResponse::Accepted { receipt }
+                if opened(memory, receipt.reply.clone()) == expected => {}
             other => panic!("story: then_reply: expected reply {expected}, got {other:?}"),
         }
         window.outcome_asserted = true;
@@ -475,6 +524,7 @@ impl<C: Command> Then<C> {
             .read(&address)
             .unwrap_or_else(|e| panic!("story: then_view {address}: {e}"))
             .state;
+        let actual = opened(self.memory(), actual);
         if actual != expected {
             panic!("story: then_view {address}:\n  expected {expected}\n  actual   {actual}");
         }
@@ -504,6 +554,18 @@ impl<C: Command> Then<C> {
         self
     }
 
+    /// Named subject `subject` is forgotten: its key object holds a tombstone.
+    pub fn then_forgotten(self, subject: &str) -> Self {
+        let forgotten = self
+            .memory()
+            .forgotten(subject)
+            .unwrap_or_else(|e| panic!("story: then_forgotten {subject}: {e}"));
+        if !forgotten {
+            panic!("story: then_forgotten: {subject} was not forgotten");
+        }
+        self
+    }
+
     /// The aggregate instance's current state.
     pub fn then_state<A: Aggregate>(self, id: &str, state: A::State) -> Self {
         let expected = json(&state);
@@ -513,6 +575,7 @@ impl<C: Command> Then<C> {
             .read(&address)
             .unwrap_or_else(|e| panic!("story: then_state {address}: {e}"))
             .state;
+        let actual = opened(self.memory(), actual);
         if actual != expected {
             panic!("story: then_state {address}:\n  expected {expected}\n  actual   {actual}");
         }

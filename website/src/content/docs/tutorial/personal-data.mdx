@@ -1,0 +1,140 @@
+---
+title: Personal data
+description: Seal account holders' names under their owner and payment memos under the paying account, forget an owner, erase an account, and reveal what a caller may see.
+sidebar:
+  order: 10
+---
+
+The bank stores two kinds of personal data: an account holder's name, and the memo on a payment.
+Both end up in many places: events, views, the ledger, archived history. This page seals each
+value as it arrives, under the key of whoever it belongs to. Forgetting that key erases every copy
+at once, without rewriting any of them.
+
+## The vault's root key
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#vault-root"
+```
+
+Each person or account whose data is sealed gets a data key of its own. The vault's root key wraps
+every data key. It is a `Binding<StoreSecret>`: the Worker reads it from a Worker secret or from
+Secrets Store, and stories need no value, since the memory runtime derives one from its name.
+
+## Declare the vault
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#vault"
+```
+
+`.vault(..)` on the model's builder names the root. A model without a vault refuses any command
+that carries a sealed value, with `400`.
+
+## A sealed holder
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#open-command"
+```
+
+`holder` is a `Sealed<String>`. The account's object seals it as the command arrives, before
+`decide` runs. From then on, every copy is a box: ciphertext that only its subject's key opens.
+The field is optional so that accounts opened before it still decode.
+
+## Seal it in a client
+
+```rust snippet="examples/bank/bank-domain/tests/sealing.rs#sealed-helpers"
+```
+
+The client decides whose key seals each value. `Sealed::to("owner:ann", name)` seals under a
+**named subject**, here the owner, whose key lives in an object of its own. `Sealed::own(text)`
+seals under the aggregate the command reaches, whose key lives in the aggregate's own database. A
+subject is stored in plain text beside every box, so it is an id, never a name.
+
+## Check whose key sealed it
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#open"
+```
+
+`decide` sees the box, never the name. It can still read the box's subject, and the bank refuses a
+holder sealed under anyone but the account's owner: forgetting the owner must reach it.
+
+## Specify it with a story
+
+```rust snippet="examples/bank/bank-domain/tests/sealing.rs#holder-story"
+```
+
+In a story, an expected `Sealed::to(subject, value)` matches a stored box under that subject that
+opens to that value. The ledger's `holder` column, filled by the `Accounts` projection, holds the
+box's JSON: the subject is there, the name is not.
+
+## Forget an owner
+
+```rust snippet="examples/bank/bank-domain/tests/sealing.rs#forget-story"
+```
+
+`.forget("owner:ann")` forgets a named subject, as `Domain::forget` does in production. Its key is
+deleted and a tombstone kept. Both of Ann's accounts still hold her box, and it now reads as
+`Sealed::forgotten`. Bob's is untouched. The accounts keep working; a new command that seals under
+`owner:ann` would be refused with `410`.
+
+## A memo under the paying account
+
+```rust snippet="examples/bank/bank-domain/tests/sealing.rs#memo-story"
+```
+
+`Pay`'s memo is sealed under the paying account. The `Payment` saga copies the box into the
+payee's `Credit` without ever opening it, so the payee's history holds the payer's box. Stories
+show an aggregate's own subject as `own`.
+
+## Erase an account
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#erase"
+```
+
+`cx.forget_self()` forgets the account's own subject in the commit that records `Erased`. Every
+memo the account wrote, in its own history and in each payee's, stops opening. `require_open`
+refuses any later command to an erased account.
+
+## Reveal a holder
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#holder"
+```
+
+`GET /accounts/{id}/holder` reads the box from the ledger and opens it with `Domain::reveal`, which
+asks the owner's key object every time. It answers `{"holder": "Ann Smith"}`, or
+`{"forgotten": true}` once the owner is forgotten. A real app would first check that the caller is
+the owner.
+
+## Reveal a payment's memos
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#reveal-views"
+```
+
+`?reveal=1` on a view read answers its state with each box opened, or marked forgotten. The hook
+decides which reads may: the bank allows the `Payments` view, behind its access key.
+
+## Run it
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+```
+
+```bash
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test sealing -- --ignored
+```
+
+`dev` makes a local root in `.crucible/dev/<stage>/vault-root` and keeps it between runs. The suite
+opens accounts, reveals holders, forgets an owner, pays with a memo and erases the payer. Every name
+and memo it sends starts with `plaintext-marker`, so a search of the local state shows that none was
+stored in the clear:
+
+```bash
+grep -r -a -l plaintext-marker .crucible/dev/
+```
+
+## What you have now
+
+- A vault, whose root key wraps every data key.
+- Holders sealed under their owner, and memos under the paying account.
+- `forget` for an owner, and `Erase`, which forgets an account's own subject.
+- A Worker route and a view read that reveal what they allow.
+
+The concepts in depth: [Sealed values](/concepts/sealed-values/) and
+[Crypto-shredding](/how-it-works/crypto-shredding/). Deploying needs a root:
+[The vault's root](/tutorial/deploy/#the-vaults-root).

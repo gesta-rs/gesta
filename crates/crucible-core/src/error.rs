@@ -71,6 +71,11 @@ pub enum KitError {
         limit = crate::MAX_TIMER_KEY_LEN
     )]
     InvalidTimerKey { key: String, bytes: usize },
+    #[error(
+        "cannot forget {subject:?}: a subject is 1 to {limit} bytes of [A-Za-z0-9._:-]",
+        limit = crate::sealed::MAX_SUBJECT_LEN
+    )]
+    BadSubject { subject: String },
 }
 
 impl KitError {

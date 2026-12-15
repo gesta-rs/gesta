@@ -33,7 +33,8 @@ use std::{
 
 use crucible_core::{Address, Json, Millis, Model, SendMeta, StreamId};
 use crucible_host::{
-    CommandRequest, CommandResponse, HostError, Limits, ReadAfter, RunStatus, Snapshot, Token,
+    CommandRequest, CommandResponse, HostError, Limits, ReadAfter, RunStatus, SealKeys, Snapshot,
+    Token, reveal::Answer,
 };
 
 use crate::Memory;
@@ -580,7 +581,43 @@ impl World<'_> {
         request: &CommandRequest,
     ) -> Result<CommandResponse, HostError> {
         let action = format!("sends {} to {}", request.command, self.name(target));
-        self.act(&action, || self.memory.send(target, request))
+        // A command that seals under named subjects fetches their keys first, as a Worker does
+        // before the transaction: a step of its own, so anything may happen in between.
+        let named = crucible_host::ingress::plan(&request.payload, usize::MAX)
+            .is_ok_and(|plan| plan.named().next().is_some());
+        if !named {
+            return self.act(&action, || self.memory.send(target, request));
+        }
+        let keys = self.fetch_keys(target, &request.payload)?;
+        self.act(&action, || self.memory.send_with_keys(target, request, &keys))
+    }
+
+    /// The first half of a command that seals under named subjects: fetch their keys, as a
+    /// Worker does before the transaction ([`Memory::fetch_keys`]).
+    pub fn fetch_keys(&self, target: &Address, payload: &Json) -> Result<SealKeys, HostError> {
+        let action = format!("fetches the keys a command to {} seals under", self.name(target));
+        self.act(&action, || self.memory.fetch_keys(target, payload))
+    }
+
+    /// The second half: commit the command with the keys [`World::fetch_keys`] returned.
+    pub fn send_with_keys(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+        keys: &SealKeys,
+    ) -> Result<CommandResponse, HostError> {
+        let action = format!("sends {} to {}", request.command, self.name(target));
+        self.act(&action, || self.memory.send_with_keys(target, request, keys))
+    }
+
+    /// Forget named subject `subject` ([`Memory::forget`]).
+    pub fn forget(&self, subject: &str) -> Result<(), HostError> {
+        self.act(&format!("forgets {subject}"), || self.memory.forget(subject))
+    }
+
+    /// What sealed values hold ([`Memory::reveal`]).
+    pub fn reveal(&self, sealed: &[Json]) -> Result<Vec<Answer>, HostError> {
+        self.act(&format!("reveals {} sealed values", sealed.len()), || self.memory.reveal(sealed))
     }
 
     /// Append already-decided events ([`Memory::record`]).

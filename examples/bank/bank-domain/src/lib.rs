@@ -8,6 +8,10 @@
 //! payee that is not open yet, and refunds the payer at the deadline. The [`Payments`] view lists
 //! each payment's events from both accounts in causal order.
 //!
+//! Personal data is sealed ([`Sealed`]): an account's holder under its owner (`owner:{owner}`),
+//! a payment's memo under the payer's account. Forgetting an owner shreds the holder of every
+//! account they own; [`Erase`] shreds an account's memos in the commit that records it.
+//!
 //! [`late_consumers`] are consumers that arrive after accounts have history, which backfill
 //! fills: [`OwnerActivity`], [`AccountTotals`] and the [`Movements`] projection.
 //! [`definition_with_late_consumers`] is the bank with them; `bank-worker` deploys it when built
@@ -15,8 +19,8 @@
 
 use crucible_core::{
     Command, Cx, DefinitionError, Effects, Envelope, Event, Keys, Migration, Millis, Model,
-    ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued, Sql, SqlArg, Statement,
-    Steps, View, ViewOf, When, aggregate,
+    ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued, Sealed, Sql, SqlArg,
+    Statement, Steps, Subject, Vault, View, ViewOf, When, aggregate,
     bindings::{Binding, D1, Queue, R2, StoreSecret},
     saga,
 };
@@ -44,16 +48,53 @@ pub struct Account;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event)]
 #[serde(tag = "type")]
 pub enum AccountEvent {
-    Opened { owner: String },
-    Deposited { amount: u64 },
-    Withdrew { amount: u64 },
-    TransferredOut { to: String, amount: u64 },
-    TransferredIn { from: String, amount: u64 },
+    Opened {
+        owner: String,
+        /// The holder's name, sealed under `owner:{owner}`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<Sealed<String>>,
+    },
+    Deposited {
+        amount: u64,
+    },
+    Withdrew {
+        amount: u64,
+    },
+    TransferredOut {
+        to: String,
+        amount: u64,
+    },
+    TransferredIn {
+        from: String,
+        amount: u64,
+    },
     // The steps of a payment, which the `Payment` saga carries out.
-    PaymentRequested { payment: String, to: String, amount: u64 },
-    Debited { payment: String, amount: u64 },
-    Credited { payment: String, from: String, amount: u64 },
-    Refunded { payment: String, amount: u64 },
+    PaymentRequested {
+        payment: String,
+        to: String,
+        amount: u64,
+        /// Sealed under the payer's account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memo: Option<Sealed<String>>,
+    },
+    Debited {
+        payment: String,
+        amount: u64,
+    },
+    Credited {
+        payment: String,
+        from: String,
+        amount: u64,
+        /// The payer's memo, still sealed under the payer's account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memo: Option<Sealed<String>>,
+    },
+    Refunded {
+        payment: String,
+        amount: u64,
+    },
+    /// The account's own subject was forgotten in this commit: its memos no longer open.
+    Erased,
 }
 // ANCHOR_END: account-events
 
@@ -61,7 +102,11 @@ pub enum AccountEvent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountState {
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<Sealed<String>>,
     pub balance: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erased: bool,
 }
 // ANCHOR_END: account-state
 
@@ -73,7 +118,14 @@ pub enum Rejection {
     AlreadyOpen,
     NotOpen,
     InvalidAmount,
-    InsufficientFunds { balance: u64, requested: u64 },
+    InsufficientFunds {
+        balance: u64,
+        requested: u64,
+    },
+    /// An [`Open`]'s holder must be sealed under `owner:{owner}`.
+    HolderNotTheOwners,
+    /// The account was erased ([`Erase`]).
+    Erased,
 }
 // ANCHOR_END: rejection
 
@@ -83,11 +135,16 @@ pub struct Balance {
     pub balance: u64,
 }
 
+// ANCHOR: open-command
 #[derive(Debug, Clone, Serialize, Deserialize, Command)]
 #[command(rejection = Rejection)]
 pub struct Open {
     pub owner: String,
+    /// The holder's name, which the client seals under `owner:{owner}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<Sealed<String>>,
 }
+// ANCHOR_END: open-command
 
 #[derive(Debug, Clone, Serialize, Deserialize, Command)]
 #[command(reply = Balance, rejection = Rejection)]
@@ -115,6 +172,12 @@ pub struct ReceiveTransfer {
     pub from: String,
     pub amount: u64,
 }
+
+/// Forget the account's own subject, so its memos never open again, and refuse what needs the
+/// account open from then on.
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(rejection = Rejection)]
+pub struct Erase {}
 // ANCHOR_END: commands
 
 // ANCHOR: payment-commands
@@ -124,6 +187,9 @@ pub struct ReceiveTransfer {
 pub struct Pay {
     pub to: String,
     pub amount: u64,
+    /// Sealed under the payer's account: `Sealed::own(text)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<Sealed<String>>,
 }
 
 /// The reply to [`Pay`]: the payment's id, which keys its saga and its [`Payments`] timeline.
@@ -147,6 +213,8 @@ pub struct Credit {
     pub payment: String,
     pub from: String,
     pub amount: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<Sealed<String>>,
 }
 
 /// Sent by [`Payment`]: give the money back to the payer.
@@ -159,6 +227,9 @@ pub struct Refund {
 // ANCHOR_END: payment-commands
 
 fn require_open(state: &AccountState) -> Result<(), Rejection> {
+    if state.erased {
+        return Err(Rejection::Erased);
+    }
     if state.owner.is_some() { Ok(()) } else { Err(Rejection::NotOpen) }
 }
 
@@ -167,7 +238,10 @@ fn require_open(state: &AccountState) -> Result<(), Rejection> {
 impl Account {
     fn evolve(state: &mut AccountState, event: &AccountEvent) {
         match event {
-            AccountEvent::Opened { owner } => state.owner = Some(owner.clone()),
+            AccountEvent::Opened { owner, holder } => {
+                state.owner = Some(owner.clone());
+                state.holder = holder.clone();
+            }
             AccountEvent::Deposited { amount } => {
                 state.balance = state.balance.saturating_add(*amount)
             }
@@ -182,17 +256,28 @@ impl Account {
                 state.balance = state.balance.saturating_add(*amount)
             }
             AccountEvent::PaymentRequested { .. } => {}
+            AccountEvent::Erased => state.erased = true,
         }
     }
     // ANCHOR_END: evolve
 
+    // ANCHOR: open
     #[handles]
     fn open(state: &AccountState, command: &Open) -> Result<Vec<AccountEvent>, Rejection> {
         if state.owner.is_some() {
             return Err(Rejection::AlreadyOpen);
         }
-        Ok(vec![AccountEvent::Opened { owner: command.owner.clone() }])
+        // Decide sees a box, never the name, but it can check whose key sealed it.
+        let owners = format!("owner:{}", command.owner);
+        if command.holder.as_ref().is_some_and(|h| h.subject() != Subject::Named(&owners)) {
+            return Err(Rejection::HolderNotTheOwners);
+        }
+        Ok(vec![AccountEvent::Opened {
+            owner: command.owner.clone(),
+            holder: command.holder.clone(),
+        }])
     }
+    // ANCHOR_END: open
 
     #[handles(reply = balance)]
     fn deposit(state: &AccountState, command: &Deposit) -> Result<Vec<AccountEvent>, Rejection> {
@@ -259,6 +344,7 @@ impl Account {
             payment,
             to: command.to.clone(),
             amount: command.amount,
+            memo: command.memo.clone(),
         }])
     }
 
@@ -284,6 +370,7 @@ impl Account {
             payment: command.payment.clone(),
             from: command.from.clone(),
             amount: command.amount,
+            memo: command.memo.clone(),
         }])
     }
 
@@ -305,6 +392,16 @@ impl Account {
         Paying { payment: payment.unwrap_or_default() }
     }
     // ANCHOR_END: payment-handlers
+
+    // ANCHOR: erase
+    /// Shred the account's own subject in this commit: its memos, in every copy, stop opening.
+    #[handles]
+    fn erase(state: &AccountState, _: &Erase, cx: &Cx) -> Result<Vec<AccountEvent>, Rejection> {
+        require_open(state)?;
+        cx.forget_self();
+        Ok(vec![AccountEvent::Erased])
+    }
+    // ANCHOR_END: erase
 
     // ANCHOR: balance-reply
     /// The reply to deposits and withdrawals: the balance after them.
@@ -343,7 +440,7 @@ impl View for AccountSummary {
 impl ViewOf<Account> for AccountSummary {
     fn evolve(summary: &mut Summary, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
-            AccountEvent::Opened { owner } => summary.owner = Some(owner.clone()),
+            AccountEvent::Opened { owner, .. } => summary.owner = Some(owner.clone()),
             AccountEvent::Deposited { amount }
             | AccountEvent::TransferredIn { amount, .. }
             | AccountEvent::Credited { amount, .. }
@@ -357,7 +454,7 @@ impl ViewOf<Account> for AccountSummary {
                 summary.balance = summary.balance.saturating_sub(*amount);
                 summary.transactions += 1;
             }
-            AccountEvent::PaymentRequested { .. } => {}
+            AccountEvent::PaymentRequested { .. } | AccountEvent::Erased => {}
         }
     }
 }
@@ -472,7 +569,8 @@ pub const MIGRATIONS: &[Migration] = crucible_core::migrations!(
     "../migrations",
     "0001_accounts.sql",
     "0002_alerts.sql",
-    "0003_movements.sql"
+    "0003_movements.sql",
+    "0004_holders.sql"
 );
 // ANCHOR_END: ledger
 
@@ -489,9 +587,10 @@ impl ProjectionOf<Account> for Accounts {
     fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
         let id = e.stream.id.as_str();
         match &e.event {
-            AccountEvent::Opened { owner } => sql.exec(
-                "INSERT INTO accounts (id, owner, opened_at) VALUES (?1, ?2, ?3)",
-                [id.into(), owner.into(), e.at.into()],
+            // The holder goes in as its box: the ledger never holds the name.
+            AccountEvent::Opened { owner, holder } => sql.exec(
+                "INSERT INTO accounts (id, owner, opened_at, holder) VALUES (?1, ?2, ?3, ?4)",
+                [id.into(), owner.into(), e.at.into(), boxed(holder)],
             ),
             // Not idempotent, and need not be: each event is applied exactly once.
             AccountEvent::Deposited { amount }
@@ -509,8 +608,16 @@ impl ProjectionOf<Account> for Accounts {
                  WHERE id = ?1",
                 [id.into(), (*amount).into()],
             ),
-            AccountEvent::PaymentRequested { .. } => {}
+            AccountEvent::PaymentRequested { .. } | AccountEvent::Erased => {}
         }
+    }
+}
+
+/// A sealed value as a ledger column: its box as JSON text, or `NULL`.
+fn boxed(value: &Option<Sealed<String>>) -> SqlArg {
+    match value.as_ref().map(serde_json::to_string) {
+        Some(Ok(text)) => text.into(),
+        _ => SqlArg::Null,
     }
 }
 // ANCHOR_END: accounts-projection
@@ -565,12 +672,19 @@ pub struct PaymentState {
     pub expired: bool,
     /// Credits sent, retries included.
     pub credits: u32,
+    /// The payer's memo, carried to the payee as the box it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<Sealed<String>>,
 }
 
 impl PaymentState {
     fn credit(&mut self, steps: &mut Steps) {
-        let credit =
-            Credit { payment: self.payment.clone(), from: self.from.clone(), amount: self.amount };
+        let credit = Credit {
+            payment: self.payment.clone(),
+            from: self.from.clone(),
+            amount: self.amount,
+            memo: self.memo.clone(),
+        };
         steps.send::<Account, Credit>(&self.to, credit);
         self.credits += 1;
         self.phase = Phase::Crediting;
@@ -597,7 +711,7 @@ impl Payment {
 
     #[start(Account)]
     fn requested(e: &Envelope<AccountEvent>, steps: &mut Steps) -> Option<PaymentState> {
-        let AccountEvent::PaymentRequested { payment, to, amount } = &e.event else {
+        let AccountEvent::PaymentRequested { payment, to, amount, memo } = &e.event else {
             return None;
         };
         let debit = Debit { payment: payment.clone(), amount: *amount };
@@ -611,6 +725,7 @@ impl Payment {
             phase: Phase::Debiting,
             expired: false,
             credits: 0,
+            memo: memo.clone(),
         })
     }
 
@@ -722,11 +837,20 @@ pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
 pub const ACCESS_KEY: Binding<StoreSecret> = Binding::new("BANK_ACCESS_KEY");
 // ANCHOR_END: access-key-binding
 
+// ANCHOR: vault-root
+/// The vault's root key: 32 bytes of base64url, from a Worker secret or Secrets Store. It wraps
+/// the data key of every owner and account that seals a value.
+pub const VAULT_ROOT: Binding<StoreSecret> = Binding::new("BANK_VAULT_ROOT");
+// ANCHOR_END: vault-root
+
 // ANCHOR: model
 /// The bank's model definition, with every definition error. Hosts load this.
 pub fn definition() -> Result<Model, Vec<DefinitionError>> {
     Model::builder("Bank")
         .archive(ARCHIVE)
+        // ANCHOR: vault
+        .vault(Vault::root(VAULT_ROOT))
+        // ANCHOR_END: vault
         .aggregate::<Account>(Account::handles_all)
         .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
@@ -764,6 +888,7 @@ pub fn definition_with_late_consumers() -> Result<Model, Vec<DefinitionError>> {
 pub fn builder() -> ModelBuilder {
     Model::builder("Bank")
         .archive(ARCHIVE)
+        .vault(Vault::root(VAULT_ROOT))
         .aggregate::<Account>(Account::handles_all)
         .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
@@ -847,7 +972,7 @@ impl View for AccountTotals {
 impl ViewOf<Account> for AccountTotals {
     fn evolve(totals: &mut Totals, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
-            AccountEvent::Opened { .. } => {}
+            AccountEvent::Opened { .. } | AccountEvent::Erased => {}
             AccountEvent::Deposited { amount } => totals.deposited += amount,
             AccountEvent::Withdrew { amount } => totals.withdrawn += amount,
             AccountEvent::TransferredIn { amount, .. } => totals.transferred_in += amount,
@@ -871,7 +996,9 @@ impl Projection for Movements {
 impl ProjectionOf<Account> for Movements {
     fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
         let (amount, counterparty) = match &e.event {
-            AccountEvent::Opened { .. } | AccountEvent::PaymentRequested { .. } => return,
+            AccountEvent::Opened { .. }
+            | AccountEvent::PaymentRequested { .. }
+            | AccountEvent::Erased => return,
             AccountEvent::Deposited { amount }
             | AccountEvent::Withdrew { amount }
             | AccountEvent::Debited { amount, .. }

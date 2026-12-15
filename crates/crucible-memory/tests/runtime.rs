@@ -511,7 +511,10 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
+    // v6: the keys of sealed values.
+    let keys = db.query("SELECT COUNT(*) FROM crucible_keys", &[]).unwrap();
+    assert_eq!(keys[0][0], SqlValue::int(0));
     // Each staged row is in the lane to its target, none of them local.
     let lanes = object.lanes(&db).unwrap();
     assert!(lanes.iter().any(|(lane, _)| lane == "Test.view:Sum/all"), "{lanes:?}");

@@ -1,7 +1,9 @@
-use crucible_core::{Address, Json, MAX_OBJECT_NAME_LEN, SendMeta, StreamId};
+use crucible_core::{
+    Address, Json, MAX_OBJECT_NAME_LEN, Sealed, SendMeta, StreamId, sealed::SEALED,
+};
 use crucible_host::{
     CommandRequest, CommandResponse, DeadLetter, DomainExt, MAX_MARKS, Mark, ReadAfter, Receipt,
-    RunState, RunStatus, SagaState, Snapshot, Token, Touched,
+    RevealError, Revealed, RunState, RunStatus, SagaState, Snapshot, Token, Touched, reveal,
 };
 use serde_json::json;
 
@@ -9,7 +11,7 @@ use crate::{
     Failure, Harness, failure,
     fixture::{
         Activity, Causal, Ledger, MODEL, Mirror, Move, MoveState, POISON, Totals, mirror_of,
-        prefix_of,
+        prefix_of, profile::Profile,
     },
 };
 
@@ -660,4 +662,145 @@ pub(crate) async fn a_stuck_cause_dead_letters_what_waits_on_it<H: Harness>(
     read_until(harness, &ledger(&mirror_of(&poisoned)), |s| field(s, "balance") == json!(POISON))
         .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sealed values
+// ---------------------------------------------------------------------------------------------
+
+/// What a snapshot's state holds at a JSON pointer (`null` if nothing).
+fn at(snapshot: &Snapshot, pointer: &str) -> Json {
+    snapshot.state.pointer(pointer).cloned().unwrap_or(Json::Null)
+}
+
+fn profile(id: &str) -> Address {
+    Address::aggregate(<Profile as crucible_core::Aggregate>::NAME, id)
+}
+
+fn name(command_id: &str, text: &str) -> CommandRequest {
+    request(command_id, "Name", json!({ "name": Sealed::own(text.to_string()) }))
+}
+
+fn note(command_id: &str, owner: &str, text: &str) -> CommandRequest {
+    request(command_id, "Note", json!({ "note": Sealed::to(owner, text.to_string()) }))
+}
+
+fn value(text: &str) -> Result<Revealed<Json>, RevealError> {
+    Ok(Revealed::Value(json!(text)))
+}
+
+/// What `values` hold, through the harness's client.
+async fn reveal<H: Harness>(harness: &H, values: &[Json]) -> Result<Vec<reveal::Answer>, String> {
+    Ok(harness.reveal(values).await.map_err(failure)?)
+}
+
+/// A sealed value's form as stored: `box`, `plain` or `forgotten`, and its subject.
+fn form(value: &Json) -> (String, String) {
+    let inner = value.get(SEALED);
+    let form = ["box", "plain", "forgotten"]
+        .into_iter()
+        .find(|form| inner.and_then(|inner| inner.get(form)).is_some())
+        .unwrap_or("none");
+    let to = inner.and_then(|inner| inner.get("to")).and_then(Json::as_str).unwrap_or_default();
+    (form.to_string(), to.to_string())
+}
+
+pub(crate) async fn sealed_values_are_stored_as_boxes_and_revealed<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "sealed");
+    let target = profile(&id("p"));
+    accepted(send(harness, &target, &name(&id("c1"), "Ada")).await?)?;
+    accepted(send(harness, &target, &note(&id("c2"), &id("owner"), "alpha")).await?)?;
+    let card = read(harness, &target).await?;
+    let (name, note) = (field(&card, "name"), at(&card, "/notes/0"));
+    let own = format!("o:{MODEL}.agg:Profile/{}", id("p"));
+    ensure(form(&name) == ("box".into(), own.clone()), || format!("the name is stored as {name}"))?;
+    let named = format!("s:{}", id("owner"));
+    ensure(form(&note) == ("box".into(), named), || format!("the note is stored as {note}"))?;
+    let answers = reveal(harness, &[name, note]).await?;
+    ensure(answers == [value("Ada"), value("alpha")], || format!("revealed {answers:?}"))
+}
+
+pub(crate) async fn a_client_cannot_send_a_box<H: Harness>(harness: &H) -> Outcome {
+    let id = ids(harness, "replay");
+    let (theirs, mine) = (profile(&id("theirs")), profile(&id("mine")));
+    accepted(send(harness, &theirs, &note(&id("c1"), &id("owner"), "alpha")).await?)?;
+    let copied = at(&read(harness, &theirs).await?, "/notes/0");
+    let replay = request(&id("c2"), "Note", json!({ "note": copied }));
+    match send(harness, &mine, &replay).await {
+        Err(refused) if refused.status == 400 => {}
+        other => return Err(format!("a box sent by a client: expected 400, got {other:?}")),
+    }
+    let card = read(harness, &mine).await?;
+    ensure(card.version == 0, || format!("the refused command wrote {card:?}"))
+}
+
+pub(crate) async fn a_forgotten_subject_reads_as_forgotten_and_refuses_sealing<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "forget");
+    let target = profile(&id("p"));
+    accepted(send(harness, &target, &note(&id("c1"), &id("owner"), "alpha")).await?)?;
+    harness.forget(&id("owner")).await.map_err(failure)?;
+    let alpha = at(&read(harness, &target).await?, "/notes/0");
+    let answers = reveal(harness, &[alpha]).await?;
+    ensure(answers == [Ok(Revealed::Forgotten)], || format!("after the forget, {answers:?}"))?;
+    // Forgotten before anything was sealed under it, so no cache holds its key: refused at once.
+    harness.forget(&id("never")).await.map_err(failure)?;
+    match send(harness, &target, &note(&id("c2"), &id("never"), "beta")).await {
+        Err(refused) if refused.status == 410 => Ok(()),
+        other => Err(format!("sealing under a forgotten subject: expected 410, got {other:?}")),
+    }
+}
+
+pub(crate) async fn forget_self_forgets_in_the_commit_that_records_it<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "erase");
+    let target = profile(&id("p"));
+    accepted(send(harness, &target, &name(&id("c1"), "Bob")).await?)?;
+    let name_box = field(&read(harness, &target).await?, "name");
+    accepted(send(harness, &target, &request(&id("c2"), "Erase", Json::Null)).await?)?;
+    let answers = reveal(harness, &[name_box]).await?;
+    ensure(answers == [Ok(Revealed::Forgotten)], || format!("after the erase, {answers:?}"))?;
+    match send(harness, &target, &name(&id("c3"), "Bob again")).await {
+        Err(refused) if refused.status == 410 => Ok(()),
+        other => Err(format!("sealing under an erased profile: expected 410, got {other:?}")),
+    }
+}
+
+pub(crate) async fn a_policy_forgets_through_the_outbox<H: Harness>(harness: &H) -> Outcome {
+    let id = ids(harness, "shred");
+    let target = profile(&id("p"));
+    accepted(send(harness, &target, &note(&id("c1"), &id("owner"), "alpha")).await?)?;
+    let alpha = at(&read(harness, &target).await?, "/notes/0");
+    let leave = request(&id("c2"), "Leave", json!({ "owner": id("owner") }));
+    accepted(send(harness, &profile(&id("q")), &leave).await?)?;
+    let mut last = Vec::new();
+    for _ in 0..harness.patience().max(1) {
+        harness.settle().await?;
+        last = reveal(harness, std::slice::from_ref(&alpha)).await?;
+        if last == [Ok(Revealed::Forgotten)] {
+            return Ok(());
+        }
+    }
+    Err(format!("the policy's forget never took effect: {last:?}"))
+}
+
+pub(crate) async fn a_view_reads_revealed<H: Harness>(harness: &H) -> Outcome {
+    let id = ids(harness, "view");
+    let target = profile(&id("p"));
+    accepted(send(harness, &target, &name(&id("c1"), "Cy")).await?)?;
+    accepted(send(harness, &target, &note(&id("c2"), &id("owner"), "delta")).await?)?;
+    let key = view("Profiles", &id("p"));
+    read_until(harness, &key, |card| at(card, "/notes").as_array().is_some_and(|n| n.len() == 1))
+        .await?;
+    let card = harness.read_revealed(&key).await?;
+    let shown = (field(&card, "name"), at(&card, "/notes"));
+    ensure(shown == (json!("Cy"), json!(["delta"])), || format!("revealed {shown:?}"))?;
+    harness.forget(&id("owner")).await.map_err(failure)?;
+    let notes = at(&harness.read_revealed(&key).await?, "/notes");
+    let forgotten = json!([{ SEALED: { "to": format!("s:{}", id("owner")), "forgotten": true } }]);
+    ensure(notes == forgotten, || format!("after the forget, the notes read {notes}"))
 }

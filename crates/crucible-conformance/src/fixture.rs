@@ -13,13 +13,20 @@
 //! effect waits on a cause that is dead-lettered. The `Move` saga debits a ledger, credits
 //! another, and waits for the second to confirm, within a deadline.
 //!
+//! [`profile`]'s profiles hold personal data sealed under both kinds of subject, under the
+//! vault's root [`VAULT_ROOT`], and forget it in every way a model can.
+//!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
 //! so a Worker rebuilt with it refolds both from their history.
 
+pub mod profile;
+
+pub use profile::VAULT_ROOT;
+
 use crucible_core::{
     Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, ObjectKind,
-    Policy, PolicyOf, Steps, View, ViewOf, When,
+    Policy, PolicyOf, Steps, Vault, View, ViewOf, When,
     bindings::{Binding, R2},
     saga,
 };
@@ -579,5 +586,14 @@ pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {
         .view::<Causal>(|v| v.of::<Ledger>())
         .policy::<Mirror>(|p| p.of::<Ledger>().sends::<Ledger, Credit>())
         .saga::<Move>(Move::wire)
+        .vault(Vault::root(VAULT_ROOT))
+        .aggregate::<profile::Profile>(|a| {
+            a.handles::<profile::Name>()
+                .handles::<profile::Note>()
+                .handles::<profile::Erase>()
+                .handles::<profile::Leave>()
+        })
+        .view::<profile::Profiles>(|v| v.of::<profile::Profile>().keyed_by_source())
+        .policy::<profile::Shredder>(|p| p.of::<profile::Profile>())
         .build()
 }

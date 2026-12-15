@@ -29,8 +29,10 @@ aggregate's name is part of every object's name, so it never changes.
 
 An event is a fact. `#[derive(Event)]` names each variant's kind after it (`Opened`, `Deposited`,
 `Withdrew`, and the two sides of a transfer, `TransferredOut` and `TransferredIn`) and gives it
-revision 1. The last four are the steps of a payment, which [Sagas](/tutorial/sagas/) adds. Every event is stored forever with its kind and revision, so
-its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
+revision 1. The four after them are the steps of a payment, which [Sagas](/tutorial/sagas/) adds.
+`Opened`'s `holder` and the `Erased` event hold and erase personal data, which
+[Personal data](/tutorial/personal-data/) adds. Every event is stored forever with its kind and
+revision, so its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
 `{"type": "Deposited", "amount": 100}`.
 
 ## State
@@ -40,7 +42,7 @@ its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's n
 
 The state is what the account's events fold into. Its `Default` is the state before any event: no
 owner, so the account is not open. The object stores the state after every commit, so it must
-serialise.
+serialise. `holder` and `erased` come with personal data.
 
 ## Rejections
 
@@ -48,7 +50,8 @@ serialise.
 ```
 
 A rejection is a command's refusal, and part of its contract like the reply. Rejections are never
-stored. Sending the same command again decides it again.
+stored. Sending the same command again decides it again. `HolderNotTheOwners` and `Erased` come
+with personal data.
 
 ## Commands
 
@@ -58,7 +61,7 @@ stored. Sending the same command again decides it again.
 A command is a request with a typed reply and a typed rejection. `#[derive(Command)]` reads both
 from `#[command(reply = …, rejection = …)]`. Each defaults to `()`, so `Open` replies with nothing.
 The command's wire name is its type's name: `Open`, `Deposit`, `Withdraw`, `Transfer`,
-`ReceiveTransfer`.
+`ReceiveTransfer`, `Erase`.
 
 ## Evolve
 
@@ -109,10 +112,10 @@ add each part.
 
 ## What you have now
 
-- `AccountEvent`: five kinds of fact, stored forever, and four more for payments.
+- `AccountEvent`: five kinds of fact, stored forever, four more for payments, and `Erased`.
 - `AccountState`, folded from them by `evolve`.
-- `Open`, `Deposit`, `Withdraw`, `Transfer` and `ReceiveTransfer`, each with a typed reply and the
-  `Rejection` type.
+- `Open`, `Deposit`, `Withdraw`, `Transfer`, `ReceiveTransfer` and `Erase`, each with a typed reply
+  and the `Rejection` type.
 - Handlers that decide each command, purely.
 - A model holding the `Account` aggregate.
 

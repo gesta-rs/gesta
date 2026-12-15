@@ -44,6 +44,7 @@ are ES modules, `.wasm` is WebAssembly.
 | `durable_object_classes` | `Vec<String>` | none | update to add; removing one is refused |
 | `workers_dev` | `bool` | `false` | update |
 | `observability` | `bool` | `true` from `new` | update |
+| `vault` | `Option<VaultManifest>` | none; `DomainWorker` sets it from the manifest | update; a new root value without the old one kept as an older root is refused at plan time ([DomainWorker](/reference/providers/domain-worker/#the-vault)) |
 
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
 script is created before the old one is deleted. Every other change uploads the script again.

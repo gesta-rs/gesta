@@ -84,11 +84,17 @@ Worker on the next deploy.
 To read secrets from a dotenv file or a password manager instead, give the runner
 [secret sources](/infrastructure/secrets/).
 
-The bank's key is a long random string:
+The bank's key is a long random string. Its vault's root key, which wraps the keys that seal
+personal data, is 32 random bytes as base64url:
 
 ```bash
 export BANK_ACCESS_KEY=$(openssl rand -hex 32)
+export BANK_VAULT_ROOT=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
 ```
+
+Keep the root for as long as the stage lives: every sealed value is lost without it, and a deploy
+that changes it is refused ([Erasing personal data](/guides/erasing-personal-data/#keep-the-root)).
+A stage with [sealed state](/infrastructure/encrypted-state/) can generate both instead.
 
 ## Redeploying
 

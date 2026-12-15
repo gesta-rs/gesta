@@ -6,7 +6,8 @@ use crucible_core::{
 };
 use crucible_host::{
     CodecError, CommandRequest, CommandResponse, DeadLetter, Domain, DomainError, ReadAfter,
-    RunStatus, Snapshot, Token, Touched,
+    RevealError, RunStatus, Snapshot, Token, Touched,
+    reveal::{self, Answer},
 };
 use serde::de::DeserializeOwned;
 use worker::{Env, Method, ObjectNamespace, Stub};
@@ -14,7 +15,9 @@ use worker::{Env, Method, ObjectNamespace, Stub};
 use crate::{
     CallError, Config, ModelFn, load_model,
     models::install_panic_hook,
-    protocol::{self, MAX_TOUCH_IDS, Pending, RecordRequest, Storage, TouchAnswer, call},
+    protocol::{
+        self, MAX_TOUCH_IDS, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer, call,
+    },
 };
 
 /// Reaches a model's objects from a Worker (the front, or any other Worker with the binding).
@@ -53,6 +56,10 @@ pub enum ClientError {
     BadId(String),
     #[error("too many {what}: at most {limit}")]
     TooMany { what: &'static str, limit: usize },
+    #[error(transparent)]
+    Sealed(#[from] crucible_core::SealedError),
+    #[error("the model has no vault")]
+    NoVault,
 }
 
 impl From<CodecError> for ClientError {
@@ -86,7 +93,9 @@ impl ClientError {
             ClientError::InvalidCommandId(_)
             | ClientError::ObjectNameTooLong(_)
             | ClientError::BadId(_)
-            | ClientError::TooMany { .. } => 400,
+            | ClientError::TooMany { .. }
+            | ClientError::Sealed(_)
+            | ClientError::NoVault => 400,
             ClientError::Call(error) => error.status(),
             ClientError::Model(_)
             | ClientError::Binding(_)
@@ -282,5 +291,35 @@ impl Domain for Client {
         // Encoded tokens are URL-safe.
         let path = format!("{}?after={}&wait={}", protocol::READ, token.encode(), wait.as_millis());
         Ok(call::<(), ReadAfter>(&stub, Method::Get, &path, None, self.timeout + wait).await?)
+    }
+
+    /// Each subject's holder opens its boxes, all holders at once. A holder that cannot be
+    /// asked answers [`RevealError::Unavailable`] for its values.
+    async fn reveal(&self, sealed: &[Json]) -> Result<Vec<Answer>, ClientError> {
+        let plan = reveal::plan(&self.model, sealed);
+        let asks = plan.holders().iter().map(|holder| async move {
+            let stub = self.stub(&holder.address, None).map_err(|e| e.to_string())?;
+            let boxes = RevealBoxes { boxes: holder.boxes.clone() };
+            call::<_, Vec<Answer>>(
+                &stub,
+                Method::Post,
+                protocol::REVEAL,
+                Some(&boxes),
+                self.timeout,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        Ok(plan.finish(answers.into_iter().map(|a| a.map_err(RevealError::Unavailable)).collect()))
+    }
+
+    async fn forget(&self, subject: &str) -> Result<(), ClientError> {
+        crucible_core::sealed::check_subject(subject)?;
+        if self.model.vault().is_none() {
+            return Err(ClientError::NoVault);
+        }
+        let stub = self.stub(&Address::key(subject), Some(ObjectKind::Key))?;
+        Ok(call::<(), ()>(&stub, Method::Post, protocol::FORGET, None, self.timeout).await?)
     }
 }

@@ -27,11 +27,14 @@
 pub mod archive;
 mod domain;
 mod error;
+pub mod ingress;
 mod object;
 pub mod projections;
+pub mod reveal;
 mod schema;
 mod sql;
 mod token;
+pub mod vault;
 pub mod wire;
 
 pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
@@ -39,15 +42,18 @@ pub use domain::{
     CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, Sent, Versioned,
 };
 pub use error::{BUILD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
+pub use ingress::{SealKeys, SealPlan};
 pub use object::{
     Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,
     MergeStep, Object, PullStep, RefoldStep, SegmentPlan, Warnings, Work,
 };
+pub use reveal::{RevealError, Revealed};
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
 pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
 pub use wire::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
-    DrainPlan, DrainSummary, HotKey, ItemOutcome, Lane, LaneFailure, LaneReport, Note, PassStatus,
-    PullAnswer, PullRequest, ReadAfter, Receipt, RunState, RunStatus, Snapshot, Touched,
+    DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneFailure, LaneReport, Note,
+    PassStatus, PullAnswer, PullRequest, ReadAfter, Receipt, RevealRequest, RevealResponse,
+    RunState, RunStatus, Snapshot, Touched,
 };

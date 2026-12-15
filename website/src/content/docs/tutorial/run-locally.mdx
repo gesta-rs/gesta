@@ -29,7 +29,8 @@ instead, which adds consumers that [backfill](/concepts/backfill/) fills from th
 `Client` reaches the model's objects through the Durable Object binding. `Router` serves them over
 HTTP: `POST /cmd/{aggregate}/{id}/{command}` sends a command and `GET /view/{view}/{key}` reads a
 view. `.admin(…)` adds the `/_crucible/*` routes, which expose every object's state; the bank turns
-them on when its `CRUCIBLE_ADMIN` var is `1`. Before the router, the bank's `fetch` answers
+them on when its `CRUCIBLE_ADMIN` var is `1`. `.reveal_views(…)` comes with
+[Personal data](/tutorial/personal-data/). Before the router, the bank's `fetch` answers
 `GET /accounts`, `GET /alerts` and `GET /movements` from the ledger. Every route is on the
 [HTTP API](/reference/http-api/) page.
 
@@ -95,7 +96,9 @@ declares: the Durable Object class, the ledger and its migrations, the queue and
 archive bucket and the vars. It applies the migrations to the local database, then runs
 `wrangler dev` on port 8788. The stage is `--stage`, else `$CRUCIBLE_STAGE`, else `$USER`. `dev`
 needs no Cloudflare credentials and touches nothing in your account. Without `BANK_ACCESS_KEY`
-set, the local bank asks for no key.
+set, the local bank asks for no key. Without `BANK_VAULT_ROOT`, `dev` makes a local root and keeps
+it in `.crucible/dev/<stage>/vault-root`
+([A local vault root](/infrastructure/local-dev/#a-local-vault-root)).
 
 ## Open an account
 

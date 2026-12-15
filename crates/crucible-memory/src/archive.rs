@@ -40,6 +40,13 @@ impl MemoryArchive {
         self.segments.borrow().keys().cloned().collect()
     }
 
+    /// The keys of segments whose bytes hold `needle`.
+    pub(crate) fn find(&self, needle: &[u8]) -> Vec<String> {
+        let segments = self.segments.borrow();
+        let holds = |bytes: &Vec<u8>| bytes.windows(needle.len().max(1)).any(|w| w == needle);
+        segments.iter().filter(|(_, bytes)| holds(bytes)).map(|(key, _)| key.clone()).collect()
+    }
+
     pub(crate) fn remove(&self, key: &str) -> bool {
         self.segments.borrow_mut().remove(key).is_some()
     }

@@ -46,9 +46,24 @@ impl Domain for InMemory {
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         Domain::read_after(&self.memory, target, token).await
     }
+
+    async fn reveal(
+        &self,
+        sealed: &[crucible_core::Json],
+    ) -> Result<Vec<crucible_host::reveal::Answer>, MemoryError> {
+        Domain::reveal(&self.memory, sealed).await
+    }
+
+    async fn forget(&self, subject: &str) -> Result<(), MemoryError> {
+        Domain::forget(&self.memory, subject).await
+    }
 }
 
 impl Harness for InMemory {
+    async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Failure> {
+        self.memory.read_revealed(target).map_err(|e| failure(MemoryError::from(e)))
+    }
+
     async fn settle(&self) -> Result<(), String> {
         self.memory.settle().map(|_| ()).map_err(|e| e.to_string())
     }
@@ -107,7 +122,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 20);
+    assert_eq!(report.results.len(), 26);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

@@ -27,6 +27,14 @@ pub(crate) const BEGIN: &str = "/begin";
 pub(crate) const RUN: &str = "/run";
 /// Wake an object (an aggregate upgrades, lists itself and starts any discovery it needs).
 pub(crate) const TOUCH: &str = "/touch";
+/// A subject's holder (a key object or an aggregate) opens boxes sealed under it
+/// ([`crucible_host::Object::reveal`]).
+pub(crate) const REVEAL: &str = "/reveal";
+/// A key object's key, made on first use ([`crucible_host::Object::key_get`]): answered as
+/// [`crucible_host::KeyAnswer`], wrapped by the vault's root.
+pub(crate) const KEY: &str = "/key";
+/// A key object forgets its subject ([`crucible_host::Object::key_forget`]).
+pub(crate) const FORGET: &str = "/forget";
 /// Most object ids one touch request takes.
 pub const MAX_TOUCH_IDS: usize = 100;
 
@@ -46,6 +54,12 @@ pub struct ErrorBody {
 pub(crate) struct RecordRequest {
     pub events: Vec<Json>,
     pub meta: SendMeta,
+}
+
+/// Boxes sealed under the subject of the object asked ([`REVEAL`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RevealBoxes {
+    pub boxes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

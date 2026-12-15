@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crucible_core::VaultManifest;
 use crucible_core::bindings::{D1, R2, StoreSecret as StoreSecretKind};
 use crucible_iac::{
     Cx, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
@@ -103,6 +104,22 @@ impl Module {
                 Ok(bytes)
             }
         }
+    }
+}
+
+/// What a vault root binding holds, as far as props know it: a Worker secret's value hash, or which
+/// Secrets Store secret it names. `None` while a reference is unresolved, or if `name` is unbound.
+fn root_value(script: &WorkerScript, name: &str) -> Option<String> {
+    match script.bindings.iter().find(|binding| binding.name() == name)? {
+        Binding::SecretText { secret: Input::Value(secret), .. } => {
+            Some(format!("secret {}", secret.sha256()))
+        }
+        Binding::StoreSecret {
+            store_id: Input::Value(store),
+            secret_name: Input::Value(secret),
+            ..
+        } => Some(format!("store {store}/{secret}")),
+        _ => None,
     }
 }
 
@@ -221,6 +238,11 @@ pub struct WorkerScript {
     pub workers_dev: bool,
     #[serde(default)]
     pub observability: bool,
+    /// The bindings of a model's vault ([`crate::DomainWorker`] sets them from its manifest). A
+    /// deploy that binds a new value to the root is refused unless the old value stays bound to
+    /// one of the older roots: keys wrapped by the old root would never unwrap again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultManifest>,
 }
 
 impl Resource for WorkerScript {
@@ -317,6 +339,7 @@ impl WorkerScript {
             durable_object_classes: Vec::new(),
             workers_dev: false,
             observability: true,
+            vault: None,
         }
     }
 
@@ -639,6 +662,7 @@ impl Provider<WorkerScript> for WorkerScripts {
                     durable_object_classes: Vec::new(),
                     workers_dev: false,
                     observability: false,
+                    vault: None,
                 };
                 let attrs = WorkerScriptAttrs {
                     etag: s.get("etag").and_then(Json::as_str).map(str::to_owned),
@@ -738,6 +762,27 @@ impl Provider<WorkerScript> for WorkerScripts {
         } else {
             Diff::of(news, olds)
         }
+    }
+
+    fn refuse(&self, news: &WorkerScript, olds: &WorkerScript) -> Option<String> {
+        let (Some(vault), Some(was)) = (&news.vault, &olds.vault) else { return None };
+        let old = root_value(olds, &was.root)?;
+        let new = root_value(news, &vault.root)?;
+        if old == new
+            || vault.older.iter().any(|older| root_value(news, older).as_ref() == Some(&old))
+        {
+            return None;
+        }
+        Some(format!(
+            "the vault's root {} changed, so every data key the old root wrapped would stop \
+             unwrapping; bind its old value as an older root ({}) in the same deploy",
+            vault.root,
+            if vault.older.is_empty() {
+                "declare one with Vault::older".to_string()
+            } else {
+                vault.older.join(", ")
+            }
+        ))
     }
 
     async fn reconcile(

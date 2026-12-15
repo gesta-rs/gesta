@@ -55,7 +55,8 @@ token waits inside the Worker for up to `CRUCIBLE_READ_WAIT_MS` (5,000 ms by def
 
 The bank's payment test sends `Pay` through `Http`, as it would through `Memory`. The command goes
 to `POST /cmd/Account/{id}/Pay` with the command id as `Idempotency-Key`. The reply names the
-payment.
+payment. This one sends no `memo`; a memo is a [sealed value](/concepts/sealed-values/), which the
+client builds with `Sealed::own(text)` and the account seals as it arrives.
 
 ## Send after a token
 
@@ -72,6 +73,15 @@ the token's events are applied. `Http` sends the token as the `crucible-after` h
 retention, and whether it has finished. Each returns a `Versioned` with the version it reflects.
 Over HTTP, a view key is read at `GET /view/{view}/{key}`, and anything else through the admin
 routes.
+
+## Reveal and forget
+
+`reveal(&[sealed])` opens sealed values: each answers `Revealed::Value`, `Revealed::Forgotten`, or
+a `RevealError`. `reveal_one(&sealed)` opens one typed value. `forget(subject)` forgets a named
+subject for good. `Http` sends both through the admin routes (`POST /_crucible/reveal`,
+`POST /_crucible/forget`). `read_revealed(&address)` reads a view key with its values revealed,
+through `GET /view/{view}/{key}?reveal=1`, which the Worker serves only behind its
+`Router::reveal_views` hook. See [Sealed values](/concepts/sealed-values/#reveal).
 
 ## Errors
 

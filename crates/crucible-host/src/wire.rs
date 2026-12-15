@@ -418,3 +418,28 @@ pub struct DrainSummary {
     /// Receipts deleted because they outlived the retention window.
     pub pruned: u64,
 }
+
+/// A key's state: what a key object answers ([`crate::Object::key_get`]), and what a reveal
+/// finds in the key's row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KeyAnswer {
+    /// The subject's data key, wrapped by the root key it names.
+    Key(crate::vault::Wrapped),
+    /// No key was ever made: nothing was sealed under the subject.
+    Absent,
+    /// The subject was forgotten: its key is gone for good.
+    Forgotten,
+}
+
+/// `POST /_crucible/reveal`: sealed values, each in its wire form ([`crate::Domain::reveal`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevealRequest {
+    pub sealed: Vec<Json>,
+}
+
+/// What each value of a [`RevealRequest`] holds, in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevealResponse {
+    pub revealed: Vec<crate::reveal::Answer>,
+}

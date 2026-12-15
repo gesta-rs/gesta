@@ -59,21 +59,31 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name | no |
 | `400` | `ClockDrift` | the stamp of the command's `crucible-after` token is more than 60 s ahead of the object's clock | no |
 | `400` | `TooManyMarks` | the command's `crucible-after` token carries more than 512 marks | no |
+| `400` | `Sealed` | a sealed value in the command is malformed, names a subject that is not 1 to 128 bytes of `[A-Za-z0-9._:-]`, or takes a form only the object writes: a `box`, an `o:` subject or `forgotten`. Clients send `plain`. No message quotes a value | no |
+| `400` | `TooManySubjects` | the command's plain sealed values name more than 16 named subjects | no |
+| `400` | `NoVault` | the command carries a sealed value, and the model declares no vault | no |
+| `400` | bad request | `GET /view/…?reveal=1` on a router without `Router::reveal_views` | no |
 | `400` | `ClientError::BadId`, `TooMany` | `POST /_crucible/touch` named a string that is not a Durable Object id of this namespace, or more than 100 ids | no |
 | `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_crucible/*` route unless the router enables them | no |
+| `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
 | `409` | `PlanChanged` | a backfill run was started with another plan than the one it has: the consumer changed what it reads, or its path, under the same name. Rename it to rebuild it | no |
+| `410` | `Forgotten` | the command seals under a forgotten subject: a named subject after `forget`, or the aggregate's own after `forget_self`. Nothing seals under it again | no |
 | `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB (over 120 KiB to a queue), send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `CRUCIBLE_MAX_COMMIT_BYTES` of storage; nothing was written | no |
 | `500` | `Panicked` | domain code panicked; the transaction was rolled back | no |
 | `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
+| `500` | `Unsealed` | a commit would store or send a plain sealed value: domain code built `Sealed::to` or `Sealed::own` itself. Nothing was written | no |
+| `500` | `Vault` | a data key did not unwrap under the root it names, or no random bytes could be made | no |
 | `500` | `Identity`, `SchemaTooNew`, `Corrupt` | the object's storage belongs to another name, was written by newer code, or cannot be read | no |
 | `500` | `ClientError` | the model failed to build, the Durable Object namespace binding is missing or refused the object's name, or a typed call could not encode or decode | no |
 | `500` | `Codec` | a typed call made in memory could not encode its command or decode a reply or state | no |
 | `502` | `CallError::Decode` | an object answered `2xx` with a body the front could not read | no |
+| `502` | bad gateway | a value in a `?reveal=1` read could not be revealed: tampered, wrapped by a root the vault does not hold, or its key's holder unreachable. The message names the subject | yes |
 | `503` | `Timeout`, `Transport` | the object did not answer within `CRUCIBLE_CALL_TIMEOUT_MS` (10 s), or the call failed | yes |
 | `503` | `Sql` | a storage error | yes |
 | `503` | `Archive` | an archived history segment could not be read: missing, unreadable, not matching its checksum, or no archive bucket bound | yes |
 | `503` | `Refolding` | the object is rebuilding its state from a long or archived history after a revision bump; the message gives the progress | yes, `defer` 5000 (`Retry-After: 5`) |
+| `503` | `VaultUnavailable` | the vault's root keys are not loaded, or a subject's key could not be fetched from its key object | yes |
 | `503` | `UnknownTarget` | a backfill message named a consumer the object's build does not route to: the object still runs an older build, during a rollout | yes, `defer` 30000 |
 | `507` | `StorageFull` | the object's storage has reached `CRUCIBLE_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
 
@@ -140,6 +150,8 @@ A Worker that calls objects through `crucible_cloudflare::Client`, a
 | `InvalidCommandId` (checked before any call) | `400` | no |
 | `ObjectNameTooLong` (an id or key whose object name is over 1,024 bytes; checked before any call) | `400` | no |
 | `Encode`, `Decode` (a typed command, reply or state) | `500` | no |
+| `Sealed` (`forget` was given a malformed subject) | `400` | no |
+| `NoVault` (`forget` on a model with no vault) | `400` | no |
 | `Call(CallError::Timeout)`, `Call(CallError::Transport)` | `503` | yes |
 | `Call(CallError::Status)` (the object's error) | the object's | the object's `retryable` |
 | `Call(CallError::Decode)` | `502` | no |

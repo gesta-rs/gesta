@@ -9,7 +9,7 @@ use crucible_memory::{Faults, Limits, Story, Then};
 use serde_json::json;
 
 fn opened(owner: &str) -> bank_domain::AccountEvent {
-    Opened { owner: owner.into() }
+    Opened { owner: owner.into(), holder: None }
 }
 
 // ANCHOR: bank-story
@@ -31,9 +31,13 @@ fn the_model_is_valid() {
         [
             ("ALERTS", crucible_core::BindingKind::Queue),
             ("ARCHIVE", crucible_core::BindingKind::R2),
+            ("BANK_VAULT_ROOT", crucible_core::BindingKind::StoreSecret),
             ("LEDGER", crucible_core::BindingKind::D1)
         ]
     );
+    // The vault's root is declared, so a deployment that leaves it unbound fails at plan time.
+    let vault = manifest.vault.as_ref().expect("the bank seals personal data");
+    assert_eq!((vault.root.as_str(), vault.older.len()), ("BANK_VAULT_ROOT", 0));
     assert_eq!(manifest.projections, vec!["Accounts"]);
 
     assert_eq!(bank_domain::builder().build().unwrap().manifest(), manifest);
@@ -99,7 +103,7 @@ fn alerts_are_enqueued_once_per_withdrawal_under_faults() {
 #[test]
 fn opening_an_account_pays_the_welcome_bonus() {
     bank()
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
         .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
         .then_view::<AccountSummary>(
@@ -184,7 +188,11 @@ fn resending_a_command_returns_the_original_receipt() {
         .then_events::<Account>("a-1", [])
         .then_state::<Account>(
             "a-1",
-            bank_domain::AccountState { owner: Some("ann".into()), balance: 50 },
+            bank_domain::AccountState {
+                owner: Some("ann".into()),
+                balance: 50,
+                ..Default::default()
+            },
         );
 }
 // ANCHOR_END: resend
@@ -214,7 +222,7 @@ fn an_unasserted_event_fails_the_story() {
 fn policy_events_are_consequences_of_when() {
     // The bonus deposit lands on the same stream after settling: leaving it out is a mismatch.
     let _ = bank()
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_events::<Account>("a-1", [opened("ann")]);
 }
 
@@ -222,7 +230,9 @@ fn policy_events_are_consequences_of_when() {
 #[should_panic(expected = "Deposited")]
 fn unasserted_policy_events_are_listed() {
     // Asserting only the reply leaves both events unasserted, the policy's deposit included.
-    let _ = bank().when::<Account, Open>("a-1", Open { owner: "ann".into() }).then_reply(());
+    let _ = bank()
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
+        .then_reply(());
 }
 
 #[test]
@@ -249,7 +259,7 @@ fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
         bank()
             .with_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
-            .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+            .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
             .then_view::<AccountSummary>(
                 "a-1",
@@ -269,10 +279,10 @@ const ACCOUNTS: &str = "SELECT id, owner, balance, transactions FROM accounts OR
 #[test]
 fn the_accounts_projection_lists_every_account() {
     bank()
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
         .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
-        .when::<Account, Open>("b-2", Open { owner: "bob".into() })
+        .when::<Account, Open>("b-2", Open { owner: "bob".into(), holder: None })
         .then_reply(())
         .then_events::<Account>("b-2", [opened("bob"), Deposited { amount: WELCOME_BONUS }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 4 })
@@ -317,7 +327,7 @@ fn projections_apply_each_event_exactly_once_despite_faults() {
         let opened = bank()
             .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
-            .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+            .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_reply(())
             .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }]);
         let mut story = deposit(opened, 1, WELCOME_BONUS + 1);

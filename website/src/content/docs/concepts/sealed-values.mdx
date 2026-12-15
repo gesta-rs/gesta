@@ -1,0 +1,174 @@
+---
+title: Sealed values
+description: Personal data that the object encrypts as it arrives, under a subject's key. Forgetting the subject deletes the key, and every copy stays where it is and never opens again.
+sidebar:
+  order: 15
+---
+
+A sealed value is personal data that the aggregate's object encrypts as the command arrives, under
+the key of a **subject**: a person, a tenant, or the aggregate itself. Every copy afterwards is a
+**box**: in events, state, view inboxes, outbox messages, D1 rows, queue bodies and archived history.
+
+Forgetting the subject deletes its key and leaves a tombstone. The boxes stay where they are, byte
+for byte, and never open again. This is crypto-shredding: history is never rewritten, yet the data
+is gone.
+
+## A sealed field
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#open-command"
+```
+
+A field of type `Sealed<T>` holds a sealed value. The bank's `Open` carries the account holder's
+name. The field is optional only because accounts opened before sealing have no holder.
+
+## Seal it in the client
+
+```rust snippet="examples/bank/bank-domain/tests/sealing.rs#sealed-helpers"
+```
+
+A client builds one of two kinds:
+
+| constructor | subject | where its key lives |
+|---|---|---|
+| `Sealed::to(subject, value)` | a named subject, such as `owner:ann` | its key object, `{Model}.key:s/{subject}`: one object per subject |
+| `Sealed::own(value)` | the aggregate the command reaches | the aggregate's own SQLite |
+
+A named subject is 1 to 128 bytes of `[A-Za-z0-9._:-]`. It is stored in plain text beside every box,
+so it is an opaque id, never personal data itself. The bank names each owner's subject
+`owner:{owner}`.
+
+On the wire a sealed value is a `$crucible:sealed` sentinel:
+
+```json
+{"$crucible:sealed": {"to": "s:owner:ann", "plain": "Ann Smith"}}
+{"$crucible:sealed": {"to": "s:owner:ann", "box": "v1.<nonce>.<ciphertext>"}}
+{"$crucible:sealed": {"to": "s:owner:ann", "forgotten": true}}
+```
+
+A client sends only `plain`. The object seals it once, before `decide`, and every copy after that is
+the `box`. `Sealed::own` travels as `"to": "own"`, and the object writes its own name in its place
+(`o:Bank.agg:Account/ann.1`), so every copy of the box says where its key lives. `forgotten`
+appears only in revealed reads.
+
+A box from a client is refused with `400`. Boxes move only where model code moves them, so a box
+copied out of one record cannot be replayed into another command to have it revealed there.
+
+## What domain code sees
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#open"
+```
+
+`decide`, `evolve`, views, projections, policies and sagas see only boxes. `Sealed<T>` has no
+accessor for its value. Domain code can read its subject with `subject()`, and copy it into events,
+state, commands and replies. The bank checks that the holder is sealed under the owner's subject,
+so forgetting the owner reaches it.
+
+Domain code cannot seal. A commit that would store or send a plain value, because domain code built
+`Sealed::to` itself, fails with `500` and writes nothing. Only commands carry plaintext.
+
+A view key, a policy's routing or a D1 index cannot depend on a sealed value: each sees the box.
+
+## Forget a subject
+
+```rust snippet="examples/bank/bank-e2e/tests/sealing.rs#http-forget"
+```
+
+`Domain::forget(subject)` forgets a named subject. Its key object deletes the key and keeps a
+tombstone, for good. From then on:
+
+- every box under the subject, wherever it is, reveals as forgotten;
+- a command that seals under the subject is refused with `410`;
+- forgetting it again changes nothing.
+
+`Memory`, the Worker's `Client` and `crucible-client`'s `Http` all implement it. `Http` sends it
+through `POST /_crucible/forget`, one of the admin routes.
+
+## Forget from a policy
+
+```rust snippet="crates/crucible-conformance/src/fixture/profile.rs#shredder"
+```
+
+`Effects::forget(subject)` in a policy, and `Steps::forget(subject)` in a saga, forget a named
+subject through the outbox. The forget is delivered to the key object at least once, retried and
+dead-lettered like any delivery, in the outbox lane named after the key object.
+
+## Forget the aggregate's own subject
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#erase"
+```
+
+`Cx::forget_self()` in `decide` tombstones the aggregate's own key in the same commit as the
+decision's events. A rejection forgets nothing. The aggregate keeps accepting commands, and one
+that seals under `own` gets `410`. The bank's `Erase` shreds every memo the account wrote, in both
+accounts of each payment, and closes the account.
+
+## Specify it with a story
+
+```rust snippet="examples/bank/bank-domain/tests/sealing.rs#forget-story"
+```
+
+In stories, an expected `Sealed::to(subject, value)` matches a stored box under `subject` that
+opens to `value`. `Sealed::forgotten(subject)` matches a box under a forgotten subject.
+`Story::forget` forgets a named subject between steps, and `then_forgotten` checks its tombstone.
+An aggregate's own subject reads as `own`, so `Sealed::own(value)` and `Sealed::forgotten_own()`
+match it.
+
+Stories seal with deterministic randomness, so the boxes are the same on every run but no test text
+holds one. The memory runtime derives each root key from its binding's name: stories need no key.
+
+## Reveal
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#holder"
+```
+
+`Domain::reveal` opens boxes for code outside the objects: a Worker route, a queue consumer, a
+native client. For each value it answers `Revealed::Value`, `Revealed::Forgotten`, or an error:
+
+| `RevealError` | cause |
+|---|---|
+| `Tampered` | the box does not open under its subject's key: altered, moved from another subject, or not one crucible sealed |
+| `UnknownRoot(id)` | the key is wrapped by a root key the vault does not hold |
+| `Unavailable` | the key's holder could not be asked |
+
+A reveal always asks the key's holder, never a cache, so a forget is seen at once.
+`DomainExt::reveal_one` reveals one typed value. Domain code never reveals.
+
+## Reveal a view
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#reveal-views"
+```
+
+`GET /view/{view}/{key}?reveal=1` answers the view's state with each sealed value replaced by its
+plaintext or its `forgotten` form. Only a router with `reveal_views` serves it, and the hook decides
+who may see what: `403` when it refuses, `400` without a hook, and `502` naming the subject when a
+value cannot be revealed. Each distinct subject in the state costs one call to its key's holder.
+`crucible-client` reads it with `Http::read_revealed`.
+
+## The vault
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#vault-root"
+```
+
+A model that seals declares a vault: `.vault(Vault::root(VAULT_ROOT))` on its builder. The root key
+is 32 random bytes, as base64url in a Worker secret or a Secrets Store secret. It wraps every data
+key. Losing it loses every sealed value, so `DomainWorker` refuses a deploy that changes it unless
+the old value stays bound as an older root, `.older([..])`. Under `dev`, a stage without a root gets
+a local one ([Local development](/infrastructure/local-dev/#a-local-vault-root)).
+
+A command with a sealed value, sent to a model without a vault, is refused with `400`.
+
+## What sealing does not cover
+
+- **Ids are plain text.** Aggregate ids, view keys, subjects and object names appear in archive
+  headers, tokens and Durable Object names. Never make personal data an id.
+- **A box can move between fields of one subject.** The box is bound to its model and subject, not
+  to the field holding it.
+- **Point-in-time recovery.** Cloudflare can restore a Durable Object's storage to any point in the
+  last 30 days, deleted keys included. A forget is final for the application at once, and for the
+  account's administrators after 30 days.
+- **Rejected commands still create keys.** The key is fetched before `decide`, so a rejected
+  command creates its named subjects' key objects.
+- **History written before sealing** stays as it was stored. Rewriting it is planned.
+
+How each part works: [Crypto-shredding](/how-it-works/crypto-shredding/). A walk-through:
+[Erasing personal data](/guides/erasing-personal-data/).

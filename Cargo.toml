@@ -61,8 +61,10 @@ reqwest = { version = "0.13", features = ["multipart", "query"] }
 # Sealed IaC state (crucible-iac only: native).
 argon2 = "0.6"
 base64 = "0.23"
-chacha20poly1305 = "0.11"
+# Without default features, which pull in getrandom: crucible-host builds for wasm32.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
+hmac = "0.13"
 rpassword = "7"
 zeroize = "1"
 tokio = { version = "1", default-features = false }

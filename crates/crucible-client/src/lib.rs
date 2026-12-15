@@ -28,6 +28,9 @@
 //! | [`Domain::command`] | `POST /cmd/{aggregate}/{id}/{command}`, with `Idempotency-Key`, `X-Correlation-Id` and, for a command sent after a token, `Crucible-After` |
 //! | [`Domain::read`] | `GET /view/{view}/{key}` for a view key; `GET /_crucible/read/{kind}/{name}/{key}` (admin) for anything else |
 //! | [`Domain::read_after`] | `GET /view/{view}/{key}?after={token}`: `200` caught up, `202` not |
+//! | [`Domain::reveal`] | `POST /_crucible/reveal` (admin), `{"sealed": [...]}` |
+//! | [`Http::read_revealed`] | `GET /view/{view}/{key}?reveal=1`, where the Worker allows it |
+//! | [`Domain::forget`] | `POST /_crucible/forget/{subject}` (admin) |
 //!
 //! Ids and keys are percent-encoded as path segments. A command's context cannot be sent: the
 //! Worker's `Router` sets it from the request's credentials.
@@ -43,7 +46,8 @@ pub use crucible_host::{
     CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, Sent, Versioned,
 };
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, ReadAfter, RunStatus, Snapshot, Token, Touched,
+    CommandRequest, CommandResponse, DeadLetter, ReadAfter, RevealRequest, RevealResponse,
+    RunStatus, Snapshot, Token, Touched, reveal,
 };
 use reqwest::{Method, header::HeaderValue};
 use serde::de::DeserializeOwned;
@@ -163,6 +167,17 @@ impl Http {
     ) -> Result<T, Error> {
         let answer = self.call(Method::POST, path, &[], Some(body.to_string())).await?;
         expect(answer, ok, path)
+    }
+
+    /// A view key's state with each sealed value replaced by what it holds, or by its
+    /// `forgotten` form: `GET /view/{view}/{key}?reveal=1`. The Worker answers it only with
+    /// `Router::reveal_views`, and only when its hook allows the request (`403` otherwise).
+    pub async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Error> {
+        if target.kind != ObjectKind::View {
+            return Err(Error::Request(format!("{target} is not a view key")));
+        }
+        let (name, key) = (segment(&target.name), segment(&target.key));
+        self.get(&format!("/view/{name}/{key}?reveal=1")).await
     }
 
     // -----------------------------------------------------------------------------------------
@@ -320,6 +335,20 @@ impl Domain for Http {
         let caught_up = answer.status == 200;
         let snapshot = expect(answer, &[200, 202], &path)?;
         Ok(ReadAfter { snapshot, caught_up })
+    }
+
+    async fn reveal(&self, sealed: &[Json]) -> Result<Vec<reveal::Answer>, Error> {
+        let request = RevealRequest { sealed: sealed.to_vec() };
+        let body = serde_json::to_value(&request).map_err(|e| Error::Request(e.to_string()))?;
+        let answer: RevealResponse = self.post("/_crucible/reveal", &body, &[200]).await?;
+        Ok(answer.revealed)
+    }
+
+    async fn forget(&self, subject: &str) -> Result<(), Error> {
+        crucible_core::sealed::check_subject(subject).map_err(|e| Error::Request(e.to_string()))?;
+        let path = format!("/_crucible/forget/{}", segment(subject));
+        let _: Json = self.post(&path, &Json::Object(Default::default()), &[200]).await?;
+        Ok(())
     }
 }
 

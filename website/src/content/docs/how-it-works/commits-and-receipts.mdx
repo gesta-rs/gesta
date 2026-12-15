@@ -11,18 +11,23 @@ commit must deliver, and the alarm that will deliver them. If any step fails, no
 
 ## The command path
 
-Two checks run before any SQL:
+Three checks run before any SQL:
 
 1. **The command id.** It must be 1 to 128 bytes of printable ASCII without spaces, and must not
    start with `~`, which is reserved for policies' commands. Otherwise: 400.
 2. **The caller's stamp.** A command may carry a causal stamp from an earlier receipt. A stamp more
    than `max_drift` (60 s) ahead of the object's wall clock is refused with 400. See
    [Causal stamps](/how-it-works/causal-stamps/#the-drift-guard).
+3. **Sealed values.** A command that carries [sealed values](/concepts/sealed-values/) is checked,
+   and each named subject's key is fetched, before the transaction. A forgotten subject refuses it
+   with 410. See [Crypto-shredding](/how-it-works/crypto-shredding/#the-path-of-a-command).
 
 Then the SQL, all in one transaction:
 
 1. **Fingerprint.** A SHA-256 over the aggregate's name, the command's name, its payload as
-   canonical JSON (keys sorted), and the request's context.
+   canonical JSON (keys sorted), and the request's context. Each sealed value in the payload counts
+   as an HMAC of it under its subject's key, so a receipt holds nothing a guess could be checked
+   against once the subject is forgotten.
 2. **Receipt check.** If `crucible_receipts` holds the command id with the same fingerprint, the
    stored receipt is returned with `duplicate: true`, and nothing else runs. With a different
    fingerprint, the answer is `CommandIdReused` (409).
@@ -31,7 +36,8 @@ Then the SQL, all in one transaction:
 4. **Load.** The state snapshot is read from `crucible_meta`. If the aggregate's `STATE_REV` changed
    since it was written, the state is refolded first (see
    [The archive and refolds](/how-it-works/archive-and-refold/)).
-5. **Decide.** `decide` runs on the state. A rejection returns at once (422) and writes nothing.
+5. **Seal and decide.** Each sealed value is sealed into a box. `decide` runs on the state, and sees
+   only boxes. A rejection returns at once (422) and writes nothing.
 6. **Version fence.** `crucible_meta` takes the new version and state, but only if its version is
    still the one loaded.
 7. **Events.** Each event is inserted at the next `seq`, with consecutive causal stamps.

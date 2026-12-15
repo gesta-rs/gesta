@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     pin::pin,
     rc::Rc,
@@ -7,11 +7,12 @@ use std::{
     time::Duration,
 };
 
-use crucible_core::{Address, BindingKind, Joiner, Millis, Model, Plan, Target};
+use crucible_core::{Address, BindingKind, Joiner, Json, Millis, Model, Plan, Target};
 use crucible_host::{
     Applied, Archive, CommandRequest, DeliverRequest, DeliverResponse, DiscoverStep, HistoryPage,
-    HostError, ItemOutcome, Lane, LaneReport, LocalStep, MergeStep, Object, PullAnswer,
-    PullRequest, PullStep, ReadAfter, RefoldStep, SegmentPlan, SegmentRef, Token,
+    HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, LocalStep, MergeStep, Object, PullAnswer,
+    PullRequest, PullStep, ReadAfter, RefoldStep, SealKeys, SegmentPlan, SegmentRef, Token,
+    vault::{KEY_CACHE_CAPACITY, KeyCache, Unlocked},
 };
 use futures_util::future::{join_all, select};
 use serde::{Serialize, de::DeserializeOwned};
@@ -27,11 +28,13 @@ use crate::{
     d1, load_model,
     models::install_panic_hook,
     protocol::{
-        self, Pending, RecordRequest, Storage, TouchAnswer, call, error_response, json_response,
+        self, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer, call, error_response,
+        json_response,
     },
     queues,
     sql::DoSql,
     tx::{set_alarm, transaction},
+    vault,
     waiters::Deliveries,
 };
 
@@ -51,6 +54,10 @@ pub struct Host {
     model: ModelFn,
     config: Config,
     object: RefCell<Option<Rc<Object>>>,
+    /// The model's vault once its roots loaded ([`crate::vault::load`]).
+    vault: OnceCell<Option<Rc<Unlocked>>>,
+    /// Named subjects' keys fetched for sealing, for `CRUCIBLE_KEY_CACHE_MS`.
+    keys: RefCell<KeyCache>,
     draining: Cell<bool>,
     again: Cell<bool>,
     deliveries: Deliveries,
@@ -61,6 +68,7 @@ pub struct Host {
 // interior mutability is safe across a panic:
 // - `object` caches an `Object` (itself only a schema-ready flag), replaced under a short borrow,
 //   and invalidated by `tx` when work fails, which a caught panic does;
+// - `vault` is set once, whole; `keys` is a cache, changed under short borrows;
 // - `draining` is reset by `DrainLease`'s `Drop`, which runs while unwinding;
 // - `again` is a hint, reset at the start of every lap;
 // - `deliveries` only counts and wakes: a stale count or waker costs a spurious re-check.
@@ -141,12 +149,15 @@ impl Host {
     pub fn new(state: State, env: Env, model: ModelFn) -> Self {
         install_panic_hook();
         let config = Config::from_env(&env);
+        let keys = KeyCache::new(config.limits.key_cache, KEY_CACHE_CAPACITY);
         Self {
             state,
             env,
             model,
             config,
             object: RefCell::new(None),
+            vault: OnceCell::new(),
+            keys: RefCell::new(keys),
             draining: Cell::new(false),
             again: Cell::new(false),
             deliveries: Deliveries::default(),
@@ -171,6 +182,7 @@ impl Host {
         }
         let outcome = {
             let _lease = DrainLease(&self.draining);
+            self.load_vault().await;
             match self.drain().await {
                 Ok(()) => self.background().await,
                 failed => failed,
@@ -191,18 +203,25 @@ impl Host {
     // -----------------------------------------------------------------------------------------
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, Failure> {
+        self.load_vault().await;
         let url = req.url().map_err(|e| Failure::BadRequest(e.to_string()))?;
         let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
         let now = now();
         match (req.method(), url.path()) {
             (Method::Post, protocol::COMMAND) => {
                 let request: CommandRequest = body(req).await?;
-                ok(&self.tx(move |db, object| object.handle(db, &request, now))?)
+                let keys = self.fetch_keys(&request.payload).await?;
+                ok(&self.tx(move |db, object| object.handle_with_keys(db, &request, &keys, now))?)
             }
             (Method::Post, protocol::RECORD) => {
                 let request: RecordRequest = body(req).await?;
-                ok(&self
-                    .tx(move |db, object| object.record(db, &request.events, &request.meta, now))?)
+                let keys = self.fetch_keys(&Json::Array(request.events.clone())).await?;
+                ok(&self.tx(move |db, object| {
+                    object.record_with_keys(db, &request.events, &[], &request.meta, &keys, now)
+                })?)
+            }
+            (Method::Post, protocol::KEY) => {
+                ok(&self.tx(move |db, object| object.key_get(db, now))?)
             }
             (Method::Post, protocol::DELIVER) => {
                 let request: DeliverRequest = body(req).await?;
@@ -263,6 +282,14 @@ impl Host {
             (Method::Post, protocol::PULL) => {
                 let request: PullRequest = body(req).await?;
                 ok(&self.answer_pull(Rc::new(request)).await?)
+            }
+            (Method::Post, protocol::REVEAL) => {
+                let request: RevealBoxes = body(req).await?;
+                ok(&self
+                    .tx(move |db, object| object.reveal(db, &request.boxes).map(Applied::new))?)
+            }
+            (Method::Post, protocol::FORGET) => {
+                ok(&self.tx(move |db, object| object.key_forget(db, now))?)
             }
             (Method::Get, protocol::DEAD) => {
                 ok(&self.tx(|db, object| object.dead_letters(db).map(Applied::new))?)
@@ -714,13 +741,80 @@ impl Host {
                 None => return Ok(None),
             },
         };
-        let object = Rc::new(object.with_limits(self.config.limits));
+        let object = object.with_limits(self.config.limits);
+        let object = match self.vault.get().cloned().flatten() {
+            Some(vault) => object.with_vault(vault),
+            None => object,
+        };
+        let object = Rc::new(object);
         *self.object.borrow_mut() = Some(object.clone());
         Ok(Some(object))
     }
 
     fn model(&self) -> Result<Arc<Model>, Failure> {
         load_model(self.model).map_err(Failure::Internal)
+    }
+
+    /// Load the vault's roots, once per isolate. A failure is logged and tried again on the next
+    /// request; meanwhile sealing, unwrapping and reveals answer 503.
+    async fn load_vault(&self) {
+        if self.vault.get().is_some() {
+            return;
+        }
+        let model = match self.model() {
+            Ok(model) => model,
+            Err(_) => return,
+        };
+        match vault::load(&self.env, &model).await {
+            Ok(loaded) => {
+                if self.vault.set(loaded).is_ok() {
+                    // Built before the roots loaded: build again with them.
+                    *self.object.borrow_mut() = None;
+                }
+            }
+            Err(error) => console_error!("{}: {error}", self.label()),
+        }
+    }
+
+    /// The keys of the named subjects `payload` seals under, before the transaction: each from
+    /// the cache, or from its key object, unwrapped here. A subject forgotten answers 410.
+    async fn fetch_keys(&self, payload: &Json) -> Result<SealKeys, Failure> {
+        let plan = self.object()?.plan(payload)?;
+        let mut keys = SealKeys::default();
+        let named: Vec<String> = plan.named().map(str::to_owned).collect();
+        if named.is_empty() {
+            return Ok(keys);
+        }
+        let unavailable = || HostError::VaultUnavailable("the vault's roots are not loaded".into());
+        let vault = self.vault.get().cloned().flatten().ok_or_else(unavailable)?;
+        let model = self.model()?;
+        let namespace = self.namespace()?;
+        for to in named {
+            let now = now();
+            if let Some(key) = self.keys.borrow_mut().get(&to, now) {
+                keys.insert(&to, key);
+                continue;
+            }
+            let holder = model.object_name(&Address::key(to.strip_prefix("s:").unwrap_or(&to)));
+            let stub = namespace
+                .get_by_name(&holder)
+                .map_err(|e| HostError::VaultUnavailable(format!("{holder}: {e}")))?;
+            let timeout = self.config.call_timeout;
+            let answer = call::<(), KeyAnswer>(&stub, Method::Post, protocol::KEY, None, timeout)
+                .await
+                .map_err(|e| HostError::VaultUnavailable(format!("{holder}: {e}")))?;
+            let wrapped = match answer {
+                KeyAnswer::Key(wrapped) => wrapped,
+                KeyAnswer::Forgotten => return Err(HostError::Forgotten { subject: to }.into()),
+                KeyAnswer::Absent => {
+                    return Err(HostError::Corrupt(format!("{holder} made no key")).into());
+                }
+            };
+            let key = vault.roots().unwrap(&wrapped, model.name(), &to).map_err(HostError::from)?;
+            self.keys.borrow_mut().put(&to, key.clone(), now);
+            keys.insert(&to, key);
+        }
+        Ok(keys)
     }
 
     fn namespace(&self) -> Result<ObjectNamespace, Failure> {

@@ -1,4 +1,6 @@
-use crucible_core::{CommandIdError, KitError, Millis, ObjectNameTooLong};
+use crucible_core::{CommandIdError, KitError, Millis, ObjectNameTooLong, SealedError};
+
+use crate::vault::VaultError;
 
 use crate::SqlError;
 
@@ -74,6 +76,29 @@ pub enum HostError {
     /// types ([`crate::DomainExt`]).
     #[error(transparent)]
     Codec(#[from] crate::CodecError),
+    /// A sealed value in a command is malformed, names a bad subject, or takes a form only the
+    /// object writes (`o:` subjects, `forgotten`).
+    #[error(transparent)]
+    Sealed(#[from] SealedError),
+    /// A command's plain sealed values name more subjects than [`crate::Limits::max_subjects`].
+    #[error("the command seals under {subjects} subjects (at most {limit})")]
+    TooManySubjects { subjects: usize, limit: usize },
+    /// A command carries a plain sealed value, and the model declares no vault.
+    #[error("the model has no vault: it cannot seal values")]
+    NoVault,
+    /// A command seals under a subject that was forgotten. Nothing seals under it again.
+    #[error("subject {subject} was forgotten")]
+    Forgotten { subject: String },
+    /// A commit would store or send a plain sealed value: domain code built `Sealed::to` or
+    /// `Sealed::own` itself. Only commands carry plaintext. Nothing is written.
+    #[error("{what} holds a plain sealed value: only commands may carry plaintext")]
+    Unsealed { what: String },
+    /// A key did not unwrap, or no random bytes could be made.
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    /// The vault's root keys are not loaded, or a subject's key could not be fetched. Retried.
+    #[error("the vault is unavailable: {0}")]
+    VaultUnavailable(String),
 }
 
 impl HostError {
@@ -86,8 +111,12 @@ impl HostError {
             | HostError::ClockDrift { .. }
             | HostError::TooManyMarks { .. }
             | HostError::WrongMessage { .. }
+            | HostError::Sealed(_)
+            | HostError::TooManySubjects { .. }
+            | HostError::NoVault
             | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
             HostError::UnknownObject(_) => 404,
+            HostError::Forgotten { .. } => 410,
             HostError::Conflict { .. }
             | HostError::CommandIdReused { .. }
             | HostError::PlanChanged { .. } => 409,
@@ -96,12 +125,15 @@ impl HostError {
             HostError::Sql(_)
             | HostError::Archive(_)
             | HostError::Refolding { .. }
-            | HostError::UnknownTarget { .. } => 503,
+            | HostError::UnknownTarget { .. }
+            | HostError::VaultUnavailable(_) => 503,
             HostError::Kit(_)
             | HostError::Identity { .. }
             | HostError::SchemaTooNew { .. }
             | HostError::Corrupt(_)
             | HostError::Codec(_)
+            | HostError::Unsealed { .. }
+            | HostError::Vault(_)
             | HostError::Panicked(_) => 500,
         }
     }
@@ -109,8 +141,13 @@ impl HostError {
     /// Whether retrying the same delivery could succeed. Domain code is deterministic, so decode
     /// errors and panics are not retried: they go straight to the dead-letter table.
     pub fn retryable(&self) -> bool {
-        matches!(self, HostError::Sql(_) | HostError::Conflict { .. } | HostError::Archive(_))
-            || self.defer().is_some()
+        matches!(
+            self,
+            HostError::Sql(_)
+                | HostError::Conflict { .. }
+                | HostError::Archive(_)
+                | HostError::VaultUnavailable(_)
+        ) || self.defer().is_some()
     }
 
     /// For refusals that mean "not yet" rather than "failed": how long to wait before trying

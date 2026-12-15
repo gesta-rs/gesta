@@ -146,6 +146,22 @@ A stamp is milliseconds since the Unix epoch shifted left by 10 bits
 1,024 stamps per millisecond before the counter carries into the millisecond part, and keeps every
 stamp below 2⁵³ until the year 2248. [Causal stamps](/how-it-works/causal-stamps/) explains them.
 
+## Sealed values
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| named subject | 1 to 128 bytes of `[A-Za-z0-9._:-]` | fixed ([`MAX_SUBJECT_LEN`](/api/crucible_core/sealed/constant.MAX_SUBJECT_LEN.html)) | `400` |
+| named subjects in one command | 16 | `Limits::max_subjects` | `400` (`TooManySubjects`) |
+| a named subject's key, cached for sealing | 60,000 ms after it was fetched | var `CRUCIBLE_KEY_CACHE_MS` | fetched again from the subject's key object |
+| keys cached per isolate | 1,000 | fixed ([`KEY_CACHE_CAPACITY`](/api/crucible_host/vault/constant.KEY_CACHE_CAPACITY.html)) | the key fetched longest ago is dropped |
+| root key | 32 bytes, as 43 characters of base64url | fixed | commands that seal, and reveals, answer `503` (`VaultUnavailable`) until the secret holds one; the Worker logs which binding, never its value |
+
+Each named subject in a command may create a key object, so the cap bounds what one command can
+create. A command whose subject was forgotten while its key sat in the cache is accepted until the
+key expires, and its value never opens: the key it sealed with is gone. Reveals never read the
+cache, so a forget is seen at once by every reveal. [Crypto-shredding](/how-it-works/crypto-shredding/)
+explains each limit.
+
 ## D1
 
 Projection statements are checked when the commit computes them, against D1's limits:

@@ -1,0 +1,134 @@
+---
+title: Erasing personal data
+description: Seal personal data under the person it belongs to, erase it on request with a forget, show people their own data, and check that nothing leaks in plain text.
+sidebar:
+  order: 9
+---
+
+This guide makes a model able to erase a person's data on request, as the bank does. Each person's
+data is sealed under a subject of theirs. Erasing them is one forget: every copy of their data, in
+every event, view, archive and database row, stops opening. The concepts are in
+[Sealed values](/concepts/sealed-values/).
+
+## Choose the subjects
+
+Seal each piece of personal data under whoever can ask for it to be erased:
+
+- **A person, or a tenant**: a named subject, `Sealed::to(subject, value)`. The bank seals an
+  account holder's name under `owner:{owner}`, so erasing an owner reaches every account they own.
+- **The aggregate itself**: `Sealed::own(value)`. The bank seals a payment's memo under the paying
+  account, so erasing the account reaches the memo in both accounts' history.
+
+A subject is an id, stored in plain text beside every box, so it must not be personal data itself:
+use the id your system already has for the person, never their name or email address.
+
+## Declare the vault
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#vault"
+```
+
+The vault's root key wraps every data key. Its binding is a `Binding<StoreSecret>`:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#vault-root"
+```
+
+Stories need nothing more: the memory runtime derives a root from the binding's name.
+
+## Seal the fields
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#open-command"
+```
+
+A `Sealed<T>` field takes a value the client seals. Make the field optional when commands and
+events sent before it existed must still decode. Domain code can copy the box into events and
+check its subject, as the bank's `open` does:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#open"
+```
+
+## Erase a person
+
+```rust snippet="examples/bank/bank-e2e/tests/sealing.rs#http-forget"
+```
+
+`forget` takes the named subject. Every value sealed under it, anywhere, now reveals as forgotten,
+and a command that tries to seal a new value under it is refused with `410`. Forgetting is final:
+there is no undo.
+
+From domain code, a policy forgets with `effects.forget(subject)` and a saga with
+`steps.forget(subject)`, for instance when an account-closed event arrives.
+
+## Erase an aggregate's own data
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#erase"
+```
+
+`cx.forget_self()` forgets the aggregate's own subject in the commit that records `Erased`. The
+command and the shredding succeed or fail together.
+
+## Show people their data
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#holder"
+```
+
+A Worker route reveals what a caller may see, through `Domain::reveal`. The bank's ledger keeps the
+holder's box, and the route opens it on request. Check that the caller is the person the data
+belongs to before revealing it: the bank lets anyone with its access key see every holder, which a
+real app would not.
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#reveal-views"
+```
+
+`reveal_views` lets `GET /view/{view}/{key}?reveal=1` answer a view's state with its values
+revealed. The hook gets the request, the view and the key, and returns whether to allow it.
+
+## Bind the root when deploying
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#vault-root-source"
+```
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#vault-root"
+```
+
+The bank takes `BANK_VAULT_ROOT` from its [secret sources](/infrastructure/secrets/). On a sealed
+stage without one, it generates a root and keeps it in the stage's state. A plan that leaves the
+root unbound is refused. Under `dev`, a stage without a root gets a local one, kept between runs.
+
+Make a root with 32 random bytes as base64url:
+
+```bash
+openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+```
+
+## Keep the root
+
+Every data key is wrapped by the root. Lose the root, and every sealed value is lost with it. Keep
+it where you keep your other production secrets, outside the account.
+
+A deploy that changes the root's value is refused, because the keys the old root wrapped would stop
+opening. To change it, bind the new value as the root and the old one as an older root
+(`.older([VAULT_ROOT_1])`) in the same deploy. Rewrapping every key, so an old root can be retired,
+is not built yet.
+
+Cloudflare can restore a Durable Object's storage to any point in the last 30 days. Until then, an
+account administrator could bring a forgotten key back. Tell people a forget is final at once in
+the application, and after 30 days everywhere.
+
+## Check that nothing leaks
+
+Send values that carry a marker, such as `plaintext-marker`, then search everything stored for it.
+In stories, dump the memory runtime's objects, archive and database. Under `dev`, every Durable
+Object, D1 database and R2 bucket is a file under `.crucible/dev/{stage}/`:
+
+```bash
+grep -r -a -l plaintext-marker .crucible/dev/m12/
+```
+
+No file should match. Search the same files for a value stored in plain text, such as an account id,
+to be sure the search reads them. The bank's suite does both
+(`examples/bank/bank-e2e/tests/sealing.rs`).
+
+## What stays in plain text
+
+Ids, keys and subjects; anything a view routes on; and anything stored before the field was sealed.
+Seal fields before you store data in them, and keep personal data out of every id.

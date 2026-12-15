@@ -155,7 +155,9 @@ fn late_consumers_over_archived_history_equal_a_replay_of_it() {
             };
             <AccountTotals as ViewOf<bank_domain::Account>>::evolve(&mut expected, &envelope);
             let (kind, amount, counterparty) = match &line.event {
-                AccountEvent::Opened { .. } | AccountEvent::PaymentRequested { .. } => continue,
+                AccountEvent::Opened { .. }
+                | AccountEvent::PaymentRequested { .. }
+                | AccountEvent::Erased => continue,
                 AccountEvent::Deposited { amount } => ("Deposited", amount, Value::Null),
                 AccountEvent::Withdrew { amount } => ("Withdrew", amount, Value::Null),
                 AccountEvent::TransferredOut { to, amount } => {

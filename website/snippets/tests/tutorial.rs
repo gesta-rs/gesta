@@ -23,6 +23,7 @@ fn the_account_alone_makes_a_model() {
             "Credit",
             "Debit",
             "Deposit",
+            "Erase",
             "Open",
             "Pay",
             "ReceiveTransfer",
@@ -39,7 +40,7 @@ fn an_unasserted_event_is_reported_by_name() {
     let failed = std::panic::catch_unwind(|| {
         let _ = Story::new(model())
             .with_database(LEDGER, MIGRATIONS)
-            .given::<Account>("a-1", [Opened { owner: "ann".into() }])
+            .given::<Account>("a-1", [Opened { owner: "ann".into(), holder: None }])
             .when::<Account, Deposit>("a-1", Deposit { amount: 5 });
     });
     let payload = failed.expect_err("the story fails");
@@ -58,7 +59,10 @@ fn long_history() -> Story {
     Story::new(model())
         .with_database(LEDGER, MIGRATIONS)
         .with_limits(Limits { archive_keep: 5, segment_rows: 10, ..Limits::default() })
-        .given::<Account>("a-1", [Opened { owner: "ann".into() }].into_iter().chain(deposits))
+        .given::<Account>(
+            "a-1",
+            [Opened { owner: "ann".into(), holder: None }].into_iter().chain(deposits),
+        )
 }
 // ANCHOR_END: archive-in-memory
 

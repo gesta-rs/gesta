@@ -16,8 +16,10 @@ suite is what says the Worker does the same.
 
 The scenarios run over a small fixture model, `crucible_conformance::fixture`: ledgers that credit
 and debit, three views, a policy that mirrors credits into a second ledger, and a `Move` saga that
-moves money between two ledgers within a deadline. It archives old history to an R2 binding,
-`ARCHIVE`.
+moves money between two ledgers within a deadline. A `Profile` aggregate keeps
+[sealed values](/concepts/sealed-values/): a name under its own subject, notes under named
+subjects. A `Shredder` policy forgets a note's owner when they leave, and a `Profiles` view shows
+both. It archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAULT_ROOT`.
 
 | scenario | checks |
 |---|---|
@@ -40,6 +42,12 @@ moves money between two ledgers within a deadline. It archives old history to an
 | `a_saga_times_out_once` | a saga's deadline fires once, and nothing fires after it finished |
 | `an_effect_never_reaches_a_view_before_its_cause` | a mirrored credit reaches a shared view key only after the credit that caused it |
 | `a_stuck_cause_dead_letters_what_waits_on_it` | a cause dead-lettered on its way dead-letters its effect at the key, once, and never applies it |
+| `sealed_values_are_stored_as_boxes_and_revealed` | values are stored as boxes under the right subject, and reveal to what was sent |
+| `a_client_cannot_send_a_box` | a box copied from one aggregate and sent to another is refused with 400, and nothing is written |
+| `a_forgotten_subject_reads_as_forgotten_and_refuses_sealing` | after `forget`, a box reveals as forgotten, and sealing under the subject is refused with 410 |
+| `forget_self_forgets_in_the_commit_that_records_it` | `Erase` forgets the aggregate's own subject in its commit |
+| `a_policy_forgets_through_the_outbox` | a policy's `forget` reaches the key object through the outbox |
+| `a_view_reads_revealed` | `?reveal=1` shows a view's values, and forgotten ones in their `forgotten` form |
 | `nothing_was_dead_lettered` | runs last: no other scenario dead-lettered a message |
 
 Every id a run uses starts with the harness's run id, so runs against a deployment that keeps its
@@ -59,6 +67,7 @@ A platform joins the suite with a client of the fixture model, a
 | `dead_at(target)` | the dead letters one object holds |
 | `backfill(target)`, `backfill_status(target)` | start a backfill run, and read where it stands |
 | `touch(targets)` | wake objects by their platform id |
+| `read_revealed(target)` | a view key with its sealed values revealed; over HTTP, `GET /view/{view}/{key}?reveal=1` |
 | `patience()` | how many settle-and-check rounds an eventual check gets; default 1 |
 | `run_id()` | the prefix for every id this run touches |
 

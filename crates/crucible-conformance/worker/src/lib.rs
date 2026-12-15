@@ -2,7 +2,8 @@
 //! `crates/crucible-conformance/tests/http.rs`. Never deploy it anywhere public.
 //!
 //! Besides the [`Router`]'s routes, `GET /id?kind=&name=&key=` answers `{"id": …}`: an object's
-//! Durable Object id, so the suite can wake objects by id (`POST /_crucible/touch`).
+//! Durable Object id, so the suite can wake objects by id (`POST /_crucible/touch`). Every view
+//! reads revealed with `?reveal=1`, which a real Worker allows only to callers it trusts.
 
 use crucible_cloudflare::{Client, Router};
 use crucible_conformance::fixture;
@@ -20,7 +21,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if req.path() == "/id" {
         return object_id(&client, &req);
     }
-    Router::new(&client).admin(true).serve(req).await
+    Router::new(&client).admin(true).reveal_views(|_, _, _| true).serve(req).await
 }
 
 fn object_id(client: &Client, req: &Request) -> Result<Response> {

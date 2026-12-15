@@ -130,6 +130,18 @@ is refused otherwise:
 ```rust snippet="examples/bank/bank-infra/src/main.rs#access-key-source"
 ```
 
+## A local vault root
+
+A model that [seals values](/concepts/sealed-values/) needs its vault's root key bound. When the
+stack binds none, as the bank does under `dev` without `BANK_VAULT_ROOT`, `dev` makes one: 32
+random bytes as base64url, written once to `.crucible/dev/STAGE/vault-root` (readable only by its
+owner) and passed to the Worker through `.dev.vars`. Later runs read the same file, so values
+sealed in one run still reveal in the next. Delete the file only with the stage's local state:
+without it, every value sealed locally stays sealed for good.
+
+A root that a secret source holds is bound as it would be deployed. An older root
+(`Vault::older`) is never made up: one the stack leaves unbound is a plan error under `dev` too.
+
 ## Local state
 
 The local databases, queues, buckets and Durable Objects live in `.crucible/dev/STAGE/state` and

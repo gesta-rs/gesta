@@ -23,7 +23,8 @@ account is not open yet refuses the credit, so the payment tries again every 6 s
 not taken the money within 20 s, the payer is refunded.
 
 `PaymentState` is what the saga keeps between steps. It is stored as JSON in the saga's object and
-read back on every step. `credit` and `refund` are helpers that the steps share.
+read back on every step. Its `memo` is a [sealed value](/concepts/sealed-values/): the saga keeps
+and passes on the box, and never sees the text. `credit` and `refund` are helpers that the steps share.
 
 ## Define a saga
 

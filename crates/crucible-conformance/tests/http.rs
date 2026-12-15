@@ -98,9 +98,24 @@ impl Domain for Worker {
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, Error> {
         self.http.read_after(target, token).await
     }
+
+    async fn reveal(
+        &self,
+        sealed: &[crucible_core::Json],
+    ) -> Result<Vec<crucible_host::reveal::Answer>, Error> {
+        self.http.reveal(sealed).await
+    }
+
+    async fn forget(&self, subject: &str) -> Result<(), Error> {
+        self.http.forget(subject).await
+    }
 }
 
 impl Harness for Worker {
+    async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Failure> {
+        self.http.read_revealed(target).await.map_err(failure)
+    }
+
     async fn settle(&self) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
         Ok(())

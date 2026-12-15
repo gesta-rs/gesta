@@ -56,6 +56,18 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   most); a projection's batch waits for them.
 - **Client**: code outside the objects reaches them through `Domain` (`Memory`, the Worker's
   `Client`, `crucible-client`'s `Http`) and its typed calls, `DomainExt`.
+- **Sealed value**: personal data in a `Sealed<T>` field. A client sends it `plain`; the aggregate's
+  object seals it at **ingress**, before `decide`, into a **box**, and every copy afterwards is that
+  box. Domain code sees only boxes, and a commit that would store a plain value fails (the
+  **backstop**). A client may never send a box.
+- **Subject**: whose key seals a value. A **named subject** (`s:{id}`, a person or tenant) keeps its
+  **data key** in a **key object**, `{Model}.key:s/{subject}`; an aggregate's **own subject**
+  (`o:{object}`) keeps its key in the aggregate's SQLite. The **vault**'s **root key** wraps every
+  data key; older roots still unwrap.
+- **Forget**: delete a subject's data key and keep a **tombstone**, for good (`Domain::forget`,
+  `Effects::forget`, `Cx::forget_self`). Every box stays where it is and no longer opens; sealing
+  under the subject again is refused with 410. **Reveal**: open boxes outside domain code, always
+  asking the key's holder.
 
 **Infrastructure** (`crucible-iac`, `crucible-iac-cloudflare`):
 
@@ -103,7 +115,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 |---|---|---|
 | `crates/crucible-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
 | `crates/crucible-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
-| `crates/crucible-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens. |
+| `crates/crucible-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys. |
 | `crates/crucible-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
 | `crates/crucible-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker. |
 | `crates/crucible-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |

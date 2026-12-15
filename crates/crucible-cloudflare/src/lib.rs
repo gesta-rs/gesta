@@ -53,11 +53,12 @@ mod router;
 mod secrets;
 mod sql;
 mod tx;
+mod vault;
 mod waiters;
 
 pub use client::{Client, ClientError};
 pub use config::{Config, Faults};
-pub use crucible_host::{Domain, DomainExt, SagaState, Sent, Versioned};
+pub use crucible_host::{Domain, DomainExt, RevealError, Revealed, SagaState, Sent, Versioned};
 pub use d1::{Bindings, error_text, query};
 pub use host::Host;
 pub use models::{ModelFn, load_model};

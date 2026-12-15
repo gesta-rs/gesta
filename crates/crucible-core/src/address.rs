@@ -57,6 +57,9 @@ pub enum ObjectKind {
     Run,
     /// A saga instance ([`crate::Saga`]).
     Saga,
+    /// A named subject's key object: its data key, or its tombstone ([`crate::Sealed`]).
+    /// Framework code only.
+    Key,
 }
 
 impl ObjectKind {
@@ -69,6 +72,7 @@ impl ObjectKind {
             ObjectKind::Directory => "dir",
             ObjectKind::Run => "run",
             ObjectKind::Saga => "saga",
+            ObjectKind::Key => "key",
         }
     }
 
@@ -80,6 +84,7 @@ impl ObjectKind {
             "dir" => Some(ObjectKind::Directory),
             "run" => Some(ObjectKind::Run),
             "saga" => Some(ObjectKind::Saga),
+            "key" => Some(ObjectKind::Key),
             _ => None,
         }
     }
@@ -122,6 +127,12 @@ impl Address {
     /// The directory node of aggregate type `aggregate` at `path` (`""`: the root).
     pub fn directory(aggregate: impl Into<String>, path: impl Into<String>) -> Self {
         Self::new(ObjectKind::Directory, aggregate, path)
+    }
+
+    /// The key object of named subject `subject` (`s:{subject}` in a sealed value):
+    /// `key:s/{subject}`.
+    pub fn key(subject: impl Into<String>) -> Self {
+        Self::new(ObjectKind::Key, "s", subject)
     }
 
     /// The backfill run of a route target (`view:Name` or `projection:Name`): `run:view/Name`.

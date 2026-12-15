@@ -33,7 +33,8 @@ Worker first.
 
 The manifest names the model's Durable Object class (`BankDomain`) and its namespace binding
 (`DOMAIN`). The script defines that class, stored in SQLite, and binds it. `.d1`, `.queue` and `.r2`
-bind the resources the model uses, under the model's typed binding names. `.var` sets a
+bind the resources the model uses, under the model's typed binding names. `.secret` binds the
+vault's root key ([The vault](#the-vault)). `.var` sets a
 [`CRUCIBLE_*` var](/reference/configuration/#vars) or any other plain-text var.
 
 ## Options
@@ -70,11 +71,36 @@ the stack is invalid:
 ```
 
 - Every binding the model requires (its projections' databases, its policies' queues, its
-  archive's bucket) must be bound, with the right kind. A binding of another kind fails with
+  archive's bucket, its vault's roots) must be bound, with the right kind. A binding of another kind fails with
   `binding {name} must be a {kind}`.
 - The bundle must export the model's class. A Worker whose `export_model!` names another class
   fails with `the Worker does not export the model's Durable Object class {class}`.
 - A failed build is reported the same way, with worker-build's error.
+
+## The vault
+
+A model that [seals values](/concepts/sealed-values/) declares a vault, and its root key and each
+older root must be bound under their names: as a Worker secret, `.secret(name, Secret)`, or from
+Secrets Store, `.store_secret(binding, &secret)`. An unbound one is a stack error:
+
+```text
+api: the model needs Secrets Store secret binding BANK_VAULT_ROOT (the vault); bind it with .secret(..) or .store_secret(..)
+```
+
+Under `dev`, an unbound root is made locally instead
+([Local development](/infrastructure/local-dev/#a-local-vault-root)).
+
+The script records the vault's names in its `vault` prop. A deploy that binds a new value as the
+root is refused at plan time, unless an older root in the same deploy holds the old value:
+
+```text
+"api": refused: the vault's root BANK_VAULT_ROOT changed, so every data key the old root wrapped would stop unwrapping; bind its old value as an older root (declare one with Vault::older) in the same deploy
+```
+
+The apply diffs again and refuses the same step, so nothing is uploaded. A Worker secret's value is
+compared by the hash state keeps. A Secrets Store secret is compared by its store and secret ids:
+a new value written into the same store secret is not seen, so change a root kept there only by
+binding a new store secret and keeping the old one as an older root.
 
 ## Building
 

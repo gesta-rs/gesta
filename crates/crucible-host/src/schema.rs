@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `crucible_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -28,6 +28,9 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
             "DROP INDEX IF EXISTS crucible_outbox_target",
         ],
     ),
+    // Keys of sealed values: a new table, created above. A saga's cleanup job, `forget` until
+    // then, is `retire`: forgetting is what M12 does to a subject.
+    (6, &["UPDATE crucible_jobs SET name = 'retire' WHERE name = 'forget'"]),
 ];
 
 /// Run after [`STATEMENTS`] and any upgrade, on every object: what needs the newest columns.
@@ -287,6 +290,15 @@ pub(crate) const STATEMENTS: &[&str] = &[
     // Runs: sources that joined it and have not reported.
     "CREATE TABLE IF NOT EXISTS crucible_late (
         source TEXT PRIMARY KEY
+    )",
+    // Aggregates and key objects: the data keys of sealed values, by subject (`o:{object}` or
+    // `s:{subject}`), each wrapped by the root key `root` names. A forgotten key keeps its subject
+    // and `forgotten_at`, and nothing else: a tombstone, kept for good.
+    "CREATE TABLE IF NOT EXISTS crucible_keys (
+        subject TEXT PRIMARY KEY,
+        root TEXT,
+        wrapped TEXT,
+        forgotten_at INTEGER
     )",
     // Everyone: messages that could not be delivered.
     "CREATE TABLE IF NOT EXISTS crucible_dead (

@@ -5,17 +5,18 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** M1–M11 are complete: the domain kernel and in-memory runtime, the Durable
+> **Status: pre-alpha.** M1–M12 are complete: the domain kernel and in-memory runtime, the Durable
 > Object runtime, the IaC engine and its Cloudflare providers, macros, D1 projections, queues,
 > consistency tokens, history at scale (storage guards, upcasters, bounded refold, the R2 archive, causal
 > stamps), secrets (colour, secret sources including Infisical, sealed IaC state, generated secrets,
 > Cloudflare Secrets Store), backfill (the interleaving explorer, catch-up cursors, the directory, an
 > ordered merge), remote state (a state Worker with leases, fencing tokens and a version log, and
 > stack references), processes (durable timers, sagas, causal parking, the `Domain` client and
-> `crucible-client`), and operations (drift, adoption, retain and nuke). M1–M7 and M11 are verified on a
-> real Cloudflare account, and M8–M10 in memory and under `wrangler dev`: M8's real-account run is M16,
-> and M9's and M10's wait for a day with Durable Object quota to spare. M12–M17 are planned: see
-> [`docs/PLAN.md`](docs/PLAN.md).
+> `crucible-client`), operations (drift, adoption, retain and nuke), and crypto-shredding (sealed
+> values, forget and reveal). M1–M7, M11 and M12 are verified on a real Cloudflare account, and so is
+> M10's payment suite, which M12's run included. M8–M10 are verified in memory and under
+> `wrangler dev`: M8's real-account run is M16, and M9's waits for a day with Durable Object quota to
+> spare. M13–M18 are planned: see [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Documentation
 

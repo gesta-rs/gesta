@@ -128,6 +128,8 @@ pub enum Message {
     },
     /// A command sent by a policy to an aggregate.
     Command { command: String, payload: Json, meta: SendMeta },
+    /// Forget named subject `subject`, for its key object ([`crate::Effects::forget`]).
+    Forget { subject: String },
     /// A message a policy enqueued, for a queue binding. Its `id` is the same every time the
     /// policy reacts to the same event, so consumers can dedupe (queues deliver at least once).
     Enqueue { id: String, body: Json, correlation_id: String },
@@ -467,6 +469,9 @@ pub struct Commit {
     pub outbox: Vec<Outgoing>,
     /// Timers `decide` scheduled for this instance ([`crate::Cx::schedule_self`]).
     pub timers: Vec<TimerOp>,
+    /// `decide` forgot this instance's own subject ([`crate::Cx::forget_self`]): the host
+    /// tombstones its key in this commit.
+    pub forget_self: bool,
     /// Marks dropped to keep a message under [`MAX_MARKS`]: what was dropped is no longer
     /// waited for. Platforms log it.
     pub dropped_marks: usize,

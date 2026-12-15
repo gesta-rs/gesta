@@ -375,6 +375,7 @@ impl<A: Aggregate> AggregateKitImpl<A> {
             reply,
             outbox,
             timers: Vec::new(),
+            forget_self: false,
             dropped_marks,
         };
         Ok((commit, routes))
@@ -479,15 +480,12 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
                     input.hlc,
                     true,
                 )?;
-                let (timers, dropped) = self.self_timers(
-                    input.id,
-                    scheduled.into_inner(),
-                    input.meta,
-                    &commit,
-                    &routes,
-                    input.hlc,
-                )?;
+                let scheduled = scheduled.into_inner();
+                let forget_self = scheduled.forget;
+                let (timers, dropped) =
+                    self.self_timers(input.id, scheduled, input.meta, &commit, &routes, input.hlc)?;
                 commit.timers = timers;
+                commit.forget_self = forget_self;
                 commit.dropped_marks += dropped;
                 Ok(Handled::Accepted(commit))
             }
@@ -830,6 +828,13 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
                 },
             });
         }
+        // Forgetting is idempotent: a redelivered event forgets again, and nothing changes.
+        for subject in effects.forgets {
+            outgoing.push(Outgoing {
+                target: Address::key(subject.as_str()).into(),
+                message: Message::Forget { subject },
+            });
+        }
         Ok(Reaction { outbox: outgoing, timers, dropped_marks: 0 })
     }
 }
@@ -942,6 +947,7 @@ pub struct ModelBuilder {
     /// Bindings objects use: (name, kind, what uses it).
     bindings: Vec<(&'static str, BindingKind, String)>,
     archive: Option<&'static str>,
+    vault: Option<crate::Vault>,
     errors: Vec<DefinitionError>,
 }
 
@@ -953,6 +959,19 @@ impl ModelBuilder {
     pub fn archive(mut self, bucket: Binding<crate::bindings::R2>) -> Self {
         self.archive = Some(bucket.name());
         self.bindings.push((bucket.name(), BindingKind::R2, "the history archive".into()));
+        self
+    }
+
+    /// Seal values under this vault's root keys ([`crate::Sealed`]). Its bindings are Secrets
+    /// Store secrets (or Worker secrets of the same names), each 32 bytes of base64url. Without a
+    /// vault, a command carrying a plain sealed value is refused.
+    pub fn vault(mut self, vault: crate::Vault) -> Self {
+        for name in
+            std::iter::once(vault.root_binding()).chain(vault.older_bindings().iter().copied())
+        {
+            self.bindings.push((name, BindingKind::StoreSecret, "the vault".into()));
+        }
+        self.vault = Some(vault);
         self
     }
 
@@ -1335,7 +1354,10 @@ impl ModelBuilder {
                 ObjectKind::View => views.insert(reg.name, reg.kit),
                 ObjectKind::Policy => policies.insert(reg.name, reg.kit),
                 ObjectKind::Saga => sagas.insert(reg.name, reg.kit),
-                ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run => None,
+                ObjectKind::Aggregate
+                | ObjectKind::Directory
+                | ObjectKind::Run
+                | ObjectKind::Key => None,
             };
         }
         let mut projecting: BTreeMap<&'static str, Vec<ProjectionSub>> = BTreeMap::new();
@@ -1375,6 +1397,7 @@ impl ModelBuilder {
             projections,
             bindings,
             archive: self.archive.map(str::to_string),
+            vault: self.vault,
         }
     }
 }
@@ -1421,6 +1444,7 @@ pub struct Model {
     projections: Vec<&'static str>,
     bindings: Vec<RequiredBinding>,
     archive: Option<String>,
+    vault: Option<crate::Vault>,
 }
 
 impl Model {
@@ -1434,6 +1458,7 @@ impl Model {
             projections: Vec::new(),
             bindings: Vec::new(),
             archive: None,
+            vault: None,
             errors: Vec::new(),
         }
     }
@@ -1441,6 +1466,11 @@ impl Model {
     /// The R2 binding old history is archived to, if any ([`ModelBuilder::archive`]).
     pub fn archive(&self) -> Option<&str> {
         self.archive.as_deref()
+    }
+
+    /// The vault sealed values use, if any ([`ModelBuilder::vault`]).
+    pub fn vault(&self) -> Option<&crate::Vault> {
+        self.vault.as_ref()
     }
 
     pub fn name(&self) -> &str {
@@ -1466,7 +1496,9 @@ impl Model {
             ObjectKind::View => self.views.get(name),
             ObjectKind::Policy => self.policies.get(name),
             ObjectKind::Saga => self.sagas.get(name),
-            ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run => None,
+            ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key => {
+                None
+            }
         }
         .map(|kit| kit.as_ref())
     }
@@ -1480,6 +1512,11 @@ impl Model {
             }
             ObjectKind::Run => {
                 address.run_target().is_some_and(|target| self.plan(&target).is_some())
+            }
+            ObjectKind::Key => {
+                self.vault.is_some()
+                    && address.name == "s"
+                    && crate::sealed::check_subject(&address.key).is_ok()
             }
             kind => self.consumer(kind, &address.name).is_some(),
         }
@@ -1570,6 +1607,10 @@ impl Model {
             policies: self.policies.keys().map(|n| n.to_string()).collect(),
             projections: self.projections.iter().map(|n| n.to_string()).collect(),
             bindings: self.bindings.clone(),
+            vault: self.vault.as_ref().map(|vault| VaultManifest {
+                root: vault.root_binding().to_string(),
+                older: vault.older_bindings().iter().map(|name| name.to_string()).collect(),
+            }),
         }
     }
 
@@ -1607,6 +1648,19 @@ pub struct Manifest {
     /// Bindings the Worker must have, by name.
     #[serde(default)]
     pub bindings: Vec<RequiredBinding>,
+    /// The model's vault ([`ModelBuilder::vault`]), if it seals values. Its bindings are also in
+    /// `bindings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultManifest>,
+}
+
+/// A vault's bindings, by name: the root that wraps every new data key, and older roots that
+/// only unwrap. Infrastructure keeps an older root bound while any key it wrapped remains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultManifest {
+    pub root: String,
+    #[serde(default)]
+    pub older: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2088,6 +2142,46 @@ mod tests {
             errors.iter().any(|e| matches!(e, DefinitionError::InvalidBindingName { name, .. } if name == "no-dashes")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn a_vault_names_its_root_and_older_roots_as_store_secret_bindings() {
+        use crate::{Vault, bindings::StoreSecret};
+        const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+        const OLD: Binding<StoreSecret> = Binding::new("VAULT_ROOT_1");
+        let plain = Model::builder("Test").aggregate::<Counter>(|a| a.handles::<Add>()).build();
+        assert!(plain.unwrap().vault().is_none());
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .vault(Vault::root(ROOT).older([OLD]))
+            .build()
+            .unwrap();
+        let vault = model.vault().unwrap();
+        assert_eq!(vault.root_binding(), "VAULT_ROOT");
+        assert_eq!(vault.older_bindings(), ["VAULT_ROOT_1"]);
+        for name in ["VAULT_ROOT", "VAULT_ROOT_1"] {
+            let binding = model.bindings().iter().find(|b| b.name == name).unwrap();
+            assert_eq!(binding.kind, BindingKind::StoreSecret, "{name}");
+        }
+    }
+
+    #[test]
+    fn key_objects_are_named_by_their_subject_and_exist_only_with_a_vault() {
+        use crate::{Vault, bindings::StoreSecret};
+        const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+        let key = Address::key("owner-17");
+        assert_eq!(key.kind, ObjectKind::Key);
+        assert_eq!(key.object_name("Test"), "Test.key:s/owner-17");
+        let sealed = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .vault(Vault::root(ROOT))
+            .build()
+            .unwrap();
+        assert_eq!(sealed.parse_object_name("Test.key:s/owner-17"), Some(key.clone()));
+        assert_eq!(sealed.parse_object_name("Test.key:s/no spaces"), None);
+        assert_eq!(sealed.parse_object_name("Test.key:o/owner-17"), None);
+        let plain = Model::builder("Test").aggregate::<Counter>(|a| a.handles::<Add>()).build();
+        assert_eq!(plain.unwrap().parse_object_name("Test.key:s/owner-17"), None);
     }
 
     #[test]

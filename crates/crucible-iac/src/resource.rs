@@ -254,6 +254,16 @@ pub trait Provider<R: Resource>: 'static {
         Diff::of(news, olds)
     }
 
+    /// Why turning `olds` into `news` is refused outright, whatever the diff: a change that would
+    /// make data unreadable or lose it, which no flag allows. Checked when planning (a plan
+    /// error) and again at apply with every value known, before anything is sent. Values still
+    /// [`Input::Ref`](crate::Input::Ref) at plan time are unknown: refuse only what is known.
+    /// `None` by default.
+    fn refuse(&self, news: &R, olds: &R) -> Option<String> {
+        let _ = (news, olds);
+        None
+    }
+
     /// Create the resource (`prior: None`) or update it, returning its attributes.
     fn reconcile(
         &self,
@@ -491,6 +501,9 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
         let news: R = decode(news, "props")?;
         let olds: R = decode(olds, "stored props")?;
         let attrs: Option<R::Attrs> = attrs.map(|a| decode(a, "stored attributes")).transpose()?;
+        if let Some(reason) = self.provider.refuse(&news, &olds) {
+            return Err(format!("refused: {reason}"));
+        }
         Ok(self.provider.diff(&news, &olds, attrs.as_ref()))
     }
 

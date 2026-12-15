@@ -217,9 +217,9 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
             };
             <AccountTotals as ViewOf<Account>>::evolve(&mut totals, &envelope);
             let (amount, counterparty) = match &event {
-                AccountEvent::Opened { .. } | AccountEvent::PaymentRequested { .. } => {
-                    (None, Value::Null)
-                }
+                AccountEvent::Opened { .. }
+                | AccountEvent::PaymentRequested { .. }
+                | AccountEvent::Erased => (None, Value::Null),
                 AccountEvent::Deposited { amount }
                 | AccountEvent::Withdrew { amount }
                 | AccountEvent::Debited { amount, .. }

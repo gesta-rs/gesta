@@ -25,6 +25,9 @@ CRUCIBLE_CALL_TIMEOUT_MS = "5000"
 CRUCIBLE_MAX_ATTEMPTS = "50"
 CRUCIBLE_BASE_BACKOFF_MS = "20"
 CRUCIBLE_MAX_BACKOFF_MS = "500"
+# The vault's root, a test value (base64url of sha256("crucible-conformance-test-root")): this
+# Worker seals nothing worth keeping. A real Worker binds its root as a secret.
+VAULT_ROOT = "O4mAnMpOtLJBbxTKY3EEBsGxCUb-9W9zkQw0H24oYRI"
 
 # The model archives old history here (local R2 under `wrangler dev`).
 [[r2_buckets]]

@@ -4,7 +4,7 @@
 //! Nothing here reaches Cloudflare. Diffing sends no requests, and a plan reads the account only
 //! to find what a create would take over: here, an empty account.
 
-use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS};
+use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
 use crucible_iac::{
     Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
 };
@@ -402,6 +402,8 @@ fn bank_bundle() -> Bundle {
 fn the_banks_worker_from_its_manifest() {
     let bundle = bank_bundle();
     let stack = declare(|stack| {
+        // A test value: 32 bytes of base64url.
+        let root = Secret::new("BANK_VAULT_ROOT", "dGVzdC1yb290LXRlc3Qtcm9vdC10ZXN0LXJvb3QtdGU");
         // ANCHOR: domain-worker
         let model = bank_domain::model();
         let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
@@ -411,6 +413,7 @@ fn the_banks_worker_from_its_manifest() {
             .d1(LEDGER, &ledger)
             .queue(ALERTS, &alerts)
             .r2(ARCHIVE, &archive)
+            .secret(VAULT_ROOT.name(), root)
             .var("CRUCIBLE_READ_WAIT_MS", "2000")
             .workers_dev(true)
             .add(stack, "api");
@@ -435,7 +438,12 @@ fn the_banks_worker_from_its_manifest() {
         Binding::DurableObjectNamespace { name: "DOMAIN".into(), class_name: "BankDomain".into() }
     );
     let names: Vec<&str> = api.bindings.iter().map(Binding::name).collect();
-    assert_eq!(names, ["DOMAIN", "LEDGER", "ALERTS", "ARCHIVE", "CRUCIBLE_READ_WAIT_MS"]);
+    assert_eq!(
+        names,
+        ["DOMAIN", "LEDGER", "ALERTS", "ARCHIVE", "BANK_VAULT_ROOT", "CRUCIBLE_READ_WAIT_MS"]
+    );
+    // The vault is recorded, so a later deploy can refuse a changed root.
+    assert_eq!(api.vault.as_ref().map(|v| v.root.as_str()), Some("BANK_VAULT_ROOT"));
     assert_eq!(api.compatibility_date, COMPATIBILITY_DATE);
     assert_eq!(api.main_module, "index.js");
     assert!(api.observability && api.workers_dev);

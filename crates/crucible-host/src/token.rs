@@ -323,7 +323,7 @@ impl Token {
 }
 
 /// Unpadded base64url (RFC 4648 §5), enough for tokens.
-mod base64url {
+pub(crate) mod base64url {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     pub fn encode(bytes: &[u8]) -> String {

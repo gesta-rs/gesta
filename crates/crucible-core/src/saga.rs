@@ -85,6 +85,7 @@ pub trait SagaSends<C: Command>: Saga {
 pub struct Steps {
     sends: Vec<PendingSend>,
     timers: Vec<StepTimer>,
+    forgets: Vec<String>,
     finished: bool,
     error: Option<KitError>,
 }
@@ -145,6 +146,18 @@ impl Steps {
     /// ignored, and its state stays readable until it is pruned ([`Saga::retention`]).
     pub fn finish(&mut self) {
         self.finished = true;
+    }
+
+    /// Forget named subject `subject`, as [`crate::Effects::forget`] does: once this step
+    /// commits, through the outbox, at least once.
+    pub fn forget(&mut self, subject: impl Into<String>) {
+        let subject = subject.into();
+        match crate::sealed::check_subject(&subject) {
+            Ok(()) => self.forgets.push(subject),
+            Err(_) => {
+                self.error.get_or_insert(KitError::BadSubject { subject });
+            }
+        }
     }
 }
 
@@ -333,6 +346,12 @@ impl<S: Saga> SagaKit<S> {
                         ..SendMeta::default()
                     },
                 },
+            });
+        }
+        for subject in steps.forgets {
+            reaction.outbox.push(Outgoing {
+                target: Address::key(subject.as_str()).into(),
+                message: Message::Forget { subject },
             });
         }
         let itself = Address::new(ObjectKind::Saga, S::NAME, key);

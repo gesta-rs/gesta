@@ -3,6 +3,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, btree_map},
     panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -12,11 +13,14 @@ use crucible_core::{
 };
 use crucible_host::{
     Applied, Archive, ArchiveError, CommandRequest, CommandResponse, Cursor, DeadLetter,
-    DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, Lane, LaneReport, Limits,
-    LocalStep, MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter, Receipt,
-    RefoldStep, RunStatus, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token, Work,
-    projections,
+    DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport,
+    Limits, LocalStep, MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter,
+    Receipt, RefoldStep, RevealError, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot,
+    SqlConn, SqlValue, Token, Work, projections,
+    reveal::Answer,
+    vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
 };
+use sha2::{Digest, Sha256};
 
 use crate::{
     EPOCH, SqliteConn,
@@ -25,6 +29,57 @@ use crate::{
     explore::{Fault, Step},
     oracle::{Causes, Oracle, Traced},
 };
+
+/// An object as Memory hosts it: with Memory's limits and the model's vault.
+fn host(
+    model: Arc<Model>,
+    name: &str,
+    limits: Limits,
+    vault: &Option<Rc<Unlocked>>,
+) -> Result<Object, HostError> {
+    let object = Object::from_name(model, name)?.with_limits(limits);
+    Ok(match vault {
+        Some(vault) => object.with_vault(vault.clone()),
+        None => object,
+    })
+}
+
+/// The model's vault in memory. Each root is derived from its binding's name, so every Memory
+/// (and every build of one model) holds the same roots; randomness is [`LabelledEntropy`].
+fn memory_vault(model: &Model) -> Option<Rc<Unlocked>> {
+    let vault = model.vault()?;
+    let root = |binding: &str| {
+        let digest = Sha256::new()
+            .chain_update(b"crucible-memory-root\0")
+            .chain_update(binding.as_bytes())
+            .finalize();
+        RootKey::from_bytes(digest.into())
+    };
+    let older = vault.older_bindings().iter().map(|binding| root(binding)).collect();
+    let roots = Roots::new(root(vault.root_binding()), older);
+    Some(Rc::new(Unlocked::new(roots, Box::new(LabelledEntropy))))
+}
+
+/// Memory's randomness: bytes derived from the label alone (SHA-256 in counter mode), so a value
+/// sealed at the same place in the same command gets the same nonce in every schedule, and the
+/// explorer can compare schedules byte for byte. Never outside tests: see [`Entropy::fill`].
+struct LabelledEntropy;
+
+impl Entropy for LabelledEntropy {
+    fn fill(&self, label: &str, out: &mut [u8]) -> Result<(), String> {
+        for (block, chunk) in out.chunks_mut(32).enumerate() {
+            let digest = Sha256::new()
+                .chain_update(b"crucible-memory-entropy\0")
+                .chain_update(label.as_bytes())
+                .chain_update((block as u64).to_be_bytes())
+                .finalize();
+            for (byte, d) in chunk.iter_mut().zip(digest.iter()) {
+                *byte = *d;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Upper bound on alarms per `settle`, to turn a policy loop into an error instead of a hang.
 const MAX_ALARMS: usize = 100_000;
@@ -156,6 +211,14 @@ impl crucible_host::Domain for Memory {
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         Memory::read_after(self, target, token)
+    }
+
+    async fn reveal(&self, sealed: &[Json]) -> Result<Vec<Answer>, MemoryError> {
+        Ok(Memory::reveal(self, sealed)?)
+    }
+
+    async fn forget(&self, subject: &str) -> Result<(), MemoryError> {
+        Ok(Memory::forget(self, subject)?)
     }
 }
 
@@ -424,6 +487,10 @@ struct Inner {
     forced: Option<Fault>,
     /// Causality as the transactions ran ([`Memory::causes`]).
     oracle: Oracle,
+    /// The model's vault, its roots derived from their binding names ([`memory_vault`]).
+    vault: Option<Rc<Unlocked>>,
+    /// Named subjects' keys, kept for sealing as a Worker isolate keeps them.
+    key_cache: KeyCache,
 }
 
 impl Inner {
@@ -440,7 +507,7 @@ impl Inner {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),
             btree_map::Entry::Vacant(entry) => {
                 let model = self.model.clone();
-                let object = Object::from_name(model.clone(), name)?.with_limits(self.limits);
+                let object = host(model.clone(), name, self.limits, &self.vault)?;
                 let slot = match self.orphans.remove(name) {
                     Some(orphan) => Slot { object, model, next: None, ..orphan },
                     None => {
@@ -463,6 +530,39 @@ impl Inner {
         };
         slot.now = now;
         Ok(slot)
+    }
+
+    /// The keys of the named subjects `value` seals under ([`Memory::fetch_keys`]).
+    fn fetch_keys(&mut self, target: &Address, value: &Json) -> Result<SealKeys, HostError> {
+        let name = self.model.object_name(target);
+        let plan = host(self.model.clone(), &name, self.limits, &self.vault)?.plan(value)?;
+        let mut keys = SealKeys::default();
+        for to in plan.named() {
+            let now = self.now;
+            if let Some(key) = self.key_cache.get(to, now) {
+                keys.insert(to, key);
+                continue;
+            }
+            let subject = to.strip_prefix("s:").unwrap_or(to);
+            let holder = self.model.object_name(&Address::key(subject));
+            let clock = self.clock(&holder);
+            let wrapped = match self.key_call(&holder, |db, object| object.key_get(db, clock))? {
+                KeyAnswer::Key(wrapped) => wrapped,
+                KeyAnswer::Forgotten => {
+                    return Err(HostError::Forgotten { subject: to.to_owned() });
+                }
+                KeyAnswer::Absent => {
+                    return Err(HostError::Corrupt(format!("{holder} made no key")));
+                }
+            };
+            let vault = self.vault.clone().ok_or_else(|| {
+                HostError::VaultUnavailable("the vault's root keys are not loaded".into())
+            })?;
+            let key = vault.roots().unwrap(&wrapped, self.model.name(), to)?;
+            self.key_cache.put(to, key.clone(), now);
+            keys.insert(to, key);
+        }
+        Ok(keys)
     }
 
     /// SplitMix64: deterministic, seedable, no dependencies.
@@ -588,13 +688,26 @@ impl Inner {
         Ok(None)
     }
 
+    /// A call to key object `holder` (a key's `get` or `forget`), one transaction, counted as a
+    /// step for [`Memory::crash_at`]. A crash answers 503, as a key object that does not
+    /// answer does on every platform, and whatever it did before dying stays done.
+    fn key_call<T>(
+        &mut self,
+        holder: &str,
+        call: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
+    ) -> Result<T, HostError> {
+        let answer = self.step(holder, |inner| inner.slot(holder)?.tx(call))?;
+        answer.ok_or_else(|| HostError::VaultUnavailable(format!("{holder} did not answer")))
+    }
+
     /// The isolate hosting `name` dies: its memory is lost, its storage kept, and its alarm
     /// fires again.
     fn restart(&mut self, name: &str) -> Result<(), HostError> {
         let now = self.now;
         let limits = self.limits;
+        let vault = self.vault.clone();
         let slot = self.slot(name)?;
-        slot.object = Object::from_name(slot.model.clone(), name)?.with_limits(limits);
+        slot.object = host(slot.model.clone(), name, limits, &vault)?;
         slot.alarm = Some(now);
         slot.next = None;
         Ok(())
@@ -1037,10 +1150,10 @@ impl Inner {
             Step::Upgrade { object } => {
                 let model = self.model.clone();
                 let limits = self.limits;
-                match Object::from_name(model.clone(), object) {
+                match host(model.clone(), object, limits, &self.vault) {
                     Ok(next) => {
                         let slot = self.slot(object)?;
-                        slot.object = next.with_limits(limits);
+                        slot.object = next;
                         slot.model = model;
                         slot.next = None;
                     }
@@ -1345,7 +1458,6 @@ impl Memory {
     pub fn shared(model: Arc<Model>) -> Self {
         Self {
             inner: RefCell::new(Inner {
-                model,
                 objects: BTreeMap::new(),
                 now: EPOCH,
                 limits: Limits::default(),
@@ -1362,6 +1474,9 @@ impl Memory {
                 crash: None,
                 forced: None,
                 oracle: Oracle::default(),
+                vault: memory_vault(&model),
+                key_cache: KeyCache::new(Limits::default().key_cache, KEY_CACHE_CAPACITY),
+                model,
             }),
         }
     }
@@ -1409,8 +1524,10 @@ impl Memory {
     pub fn set_limits(&self, limits: Limits) -> Result<(), HostError> {
         let mut inner = self.inner.borrow_mut();
         inner.limits = limits;
+        inner.key_cache = KeyCache::new(limits.key_cache, KEY_CACHE_CAPACITY);
+        let vault = inner.vault.clone();
         for (name, slot) in &mut inner.objects {
-            slot.object = Object::from_name(slot.model.clone(), name)?.with_limits(limits);
+            slot.object = host(slot.model.clone(), name, limits, &vault)?;
         }
         Ok(())
     }
@@ -1422,13 +1539,18 @@ impl Memory {
         let mut inner = self.inner.borrow_mut();
         let model = Arc::new(model);
         let limits = inner.limits;
+        // Roots derive from their bindings' names, so a build that keeps them keeps its keys.
+        if inner.vault.is_none() {
+            inner.vault = memory_vault(&model);
+        }
+        let vault = inner.vault.clone();
         let objects = std::mem::take(&mut inner.objects);
         let orphans = std::mem::take(&mut inner.orphans);
         for (name, mut slot) in objects.into_iter().chain(orphans) {
             slot.next = None;
-            match Object::from_name(model.clone(), &name) {
+            match host(model.clone(), &name, limits, &vault) {
                 Ok(object) => {
-                    slot.object = object.with_limits(limits);
+                    slot.object = object;
                     slot.model = model.clone();
                     inner.objects.insert(name, slot);
                 }
@@ -1440,17 +1562,37 @@ impl Memory {
         inner.model = model;
     }
 
-    /// Send a command through the front door.
+    /// Send a command through the front door: fetch the keys it seals under, then commit it.
     pub fn send(
         &self,
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, HostError> {
+        let keys = self.fetch_keys(target, &request.payload)?;
+        self.send_with_keys(target, request, &keys)
+    }
+
+    /// The keys of the named subjects `value` seals under, as a Worker fetches them before a
+    /// command's transaction: from the key cache ([`crucible_host::Limits::key_cache`]), or
+    /// from each subject's key object, which makes one if it has none. Refused as
+    /// [`Object::plan`] refuses, and with 410 for a forgotten subject.
+    pub fn fetch_keys(&self, target: &Address, value: &Json) -> Result<SealKeys, HostError> {
+        self.inner.borrow_mut().fetch_keys(target, value)
+    }
+
+    /// Commit a command with the keys [`Memory::fetch_keys`] returned: the second half of
+    /// [`Memory::send`], so the explorer can schedule steps between the two.
+    pub fn send_with_keys(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+        keys: &SealKeys,
+    ) -> Result<CommandResponse, HostError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
         let now = inner.clock(&name);
         let response = inner.traced(&name, &Causes::new(), |inner| {
-            inner.slot(&name)?.tx(|db, object| object.handle(db, request, now))
+            inner.slot(&name)?.tx(|db, object| object.handle_with_keys(db, request, keys, now))
         })?;
         inner.journal_response(&name, target, &request.command, &response, Origin::Client)?;
         Ok(response)
@@ -1466,10 +1608,13 @@ impl Memory {
     ) -> Result<CommandResponse, HostError> {
         let mut inner = self.inner.borrow_mut();
         let target = Address::aggregate(&stream.aggregate, &stream.id);
+        let keys = inner.fetch_keys(&target, &Json::Array(events.to_vec()))?;
         let name = inner.model.object_name(&target);
         let now = inner.clock(&name);
         let response = inner.traced(&name, &Causes::new(), |inner| {
-            inner.slot(&name)?.tx(|db, object| object.record(db, events, meta, now))
+            inner
+                .slot(&name)?
+                .tx(|db, object| object.record_with_keys(db, events, &[], meta, &keys, now))
         })?;
         inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
         Ok(response)
@@ -1490,10 +1635,11 @@ impl Memory {
         let payloads: Vec<Json> = events.iter().map(|(_, _, payload)| payload.clone()).collect();
         let stored_as: Vec<(String, u32)> =
             events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
+        let keys = inner.fetch_keys(&target, &Json::Array(payloads.clone()))?;
         let response = inner.traced(&name, &Causes::new(), |inner| {
-            inner
-                .slot(&name)?
-                .tx(|db, object| object.record_stored(db, &payloads, &stored_as, meta, now))
+            inner.slot(&name)?.tx(|db, object| {
+                object.record_with_keys(db, &payloads, &stored_as, meta, &keys, now)
+            })
         })?;
         inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
         Ok(response)
@@ -1621,6 +1767,134 @@ impl Memory {
         }
         inner.now = inner.now.max(deadline);
         Ok(settled)
+    }
+
+    /// Forget a named subject: its key object deletes the key and keeps a tombstone, for good.
+    /// Idempotent. Every box sealed under it stays where it is and no longer opens.
+    pub fn forget(&self, subject: &str) -> Result<(), HostError> {
+        crucible_core::sealed::check_subject(subject)?;
+        let mut inner = self.inner.borrow_mut();
+        if inner.model.vault().is_none() {
+            return Err(HostError::NoVault);
+        }
+        let name = inner.model.object_name(&Address::key(subject));
+        let now = inner.clock(&name);
+        inner.key_call(&name, |db, object| object.key_forget(db, now))
+    }
+
+    /// Whether named subject `subject` was forgotten: its key object holds a tombstone. Reads
+    /// without creating the key object.
+    pub fn forgotten(&self, subject: &str) -> Result<bool, MemoryError> {
+        let inner = self.inner.borrow();
+        let name = inner.model.object_name(&Address::key(subject));
+        let Some(slot) = inner.objects.get(&name) else {
+            return Ok(false);
+        };
+        let keys = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'crucible_keys'";
+        if slot.db.query(keys, &[]).map_err(HostError::from)?.is_empty() {
+            return Ok(false);
+        }
+        let to = SqlValue::Text(format!("s:{subject}"));
+        let rows = slot
+            .db
+            .query("SELECT forgotten_at FROM crucible_keys WHERE subject = ?1", &[to])
+            .map_err(HostError::from)?;
+        Ok(rows.first().and_then(|row| row.first()).is_some_and(|at| *at != SqlValue::Null))
+    }
+
+    /// What each sealed value in `sealed` holds ([`crucible_host::Domain::reveal`]): each
+    /// subject's holder opens its boxes, asked once, never through the sealing cache. A holder
+    /// that fails answers [`RevealError::Unavailable`] for its values.
+    pub fn reveal(&self, sealed: &[Json]) -> Result<Vec<Answer>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let plan = crucible_host::reveal::plan(&inner.model, sealed);
+        let mut answers = Vec::with_capacity(plan.holders().len());
+        for holder in plan.holders() {
+            let name = inner.model.object_name(&holder.address);
+            let opened = inner
+                .slot(&name)
+                .and_then(|slot| slot.tx(|db, o| o.reveal(db, &holder.boxes).map(Applied::new)));
+            answers.push(opened.map_err(|error| RevealError::Unavailable(error.to_string())));
+        }
+        Ok(plan.finish(answers))
+    }
+
+    /// An object's state with each sealed value replaced by what it holds, or by its forgotten
+    /// form: what `GET /view/{view}/{key}?reveal=1` answers. A value that does not reveal (500
+    /// here, 502 from a Worker) fails the read.
+    pub fn read_revealed(&self, target: &Address) -> Result<Snapshot, HostError> {
+        let mut snapshot = self.read(target)?;
+        let sealed = crucible_host::reveal::sentinels(&snapshot.state);
+        if sealed.is_empty() {
+            return Ok(snapshot);
+        }
+        let answers = self.reveal(&sealed)?;
+        crucible_host::reveal::substitute(&mut snapshot.state, answers)
+            .map_err(|failure| HostError::Corrupt(failure.to_string()))?;
+        Ok(snapshot)
+    }
+
+    /// Run `sql` against an object's own database, for tests that look at what it stores.
+    pub fn object_query(
+        &self,
+        target: &Address,
+        sql: &str,
+    ) -> Result<Vec<crucible_host::Row>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let slot = inner.slot(&name)?;
+        Ok(slot.db.query(sql, &[])?)
+    }
+
+    /// Every place Memory stores `needle` as text, for plaintext scans: each object's tables
+    /// (`"{object} {table}"`), archive segments (`"archive {key}"`), D1 databases
+    /// (`"d1 {database}"`) and queue messages (`"queue {name}"`). Values held as text inside
+    /// JSON count as they are stored, escaped.
+    pub fn find(&self, needle: &str) -> Result<Vec<String>, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        let mut found = Vec::new();
+        let dbs = inner.objects.iter().chain(inner.orphans.iter());
+        for (name, slot) in dbs {
+            let tables = slot
+                .db
+                .query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", &[])
+                .map_err(HostError::from)?;
+            for table in tables.iter().filter_map(|row| row.first()?.as_str()) {
+                let rows = slot
+                    .db
+                    .query(&format!("SELECT * FROM \"{table}\""), &[])
+                    .map_err(HostError::from)?;
+                let holds = |value: &SqlValue| match value {
+                    SqlValue::Text(text) => text.contains(needle),
+                    SqlValue::Blob(bytes) => {
+                        bytes.windows(needle.len().max(1)).any(|w| w == needle.as_bytes())
+                    }
+                    _ => false,
+                };
+                if rows.iter().flatten().any(holds) {
+                    found.push(format!("{name} {table}"));
+                }
+            }
+        }
+        found.extend(
+            inner.archive.find(needle.as_bytes()).into_iter().map(|key| format!("archive {key}")),
+        );
+        for (name, db) in &mut inner.databases {
+            let dump = db
+                .dump()
+                .map_err(|error| MemoryError::Database { database: name.clone(), error })?;
+            if dump.to_string().contains(needle) {
+                found.push(format!("d1 {name}"));
+            }
+        }
+        for (name, messages) in &inner.queues {
+            let text =
+                serde_json::to_string(messages).map_err(|e| HostError::Corrupt(e.to_string()))?;
+            if text.contains(needle) {
+                found.push(format!("queue {name}"));
+            }
+        }
+        Ok(found)
     }
 
     /// Bytes of storage the object at `target` uses ([`crucible_host::SqlConn::database_size`]).

@@ -5,7 +5,8 @@
 //! `.crucible/dev/{stage}/wrangler.jsonc`: the Worker's main module, its Durable Object classes,
 //! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
 //! stack's consumers of those queues, R2 buckets, Secrets Store secrets and vars; Worker secrets
-//! that have a value go to `.dev.vars`. It then applies the migrations to the local databases,
+//! that have a value go to `.dev.vars`. A model's vault root the program leaves unbound gets a
+//! local root, made once into `vault-root` and kept. It then applies the migrations to the local databases,
 //! puts each Secrets Store secret's value in the local store (`wrangler secrets-store secret
 //! create`, the value on stdin) and runs `wrangler dev`. Local state lives in
 //! `.crucible/dev/{stage}/state`. Nothing in the account is touched.
@@ -49,6 +50,10 @@ pub struct DevConfig {
     pub modules: Vec<(String, String)>,
     /// Secrets Store secrets to put in the local store before `wrangler dev` starts.
     pub store_secrets: Vec<LocalStoreSecret>,
+    /// The vault's root binding, when the program binds none: [`write()`] binds a local root,
+    /// made once into `vault-root` under the stage's directory and kept, so local sealed data
+    /// survives restarts.
+    pub local_root: Option<String>,
 }
 
 /// A Secrets Store secret for the local store.
@@ -322,7 +327,43 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     if !vars.is_empty() {
         set(&mut config, "vars", Json::Object(vars));
     }
-    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets })
+    let local_root = script
+        .vault
+        .as_ref()
+        .map(|vault| vault.root.clone())
+        .filter(|root| !script.bindings.iter().any(|binding| binding.name() == root));
+    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets, local_root })
+}
+
+/// The stage's local vault root: read from `{dir}/vault-root`, or made there once (32 random bytes
+/// of base64url, mode 0600). Deleting the file makes local sealed data unreadable.
+fn local_root(dir: &Path) -> Result<String, String> {
+    use base64::Engine as _;
+    let path = dir.join("vault-root");
+    let read = |path: &Path| {
+        std::fs::read_to_string(path)
+            .map(|text| text.trim().to_owned())
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    if path.exists() {
+        return read(&path);
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("cannot make a local vault root: {e}"))?;
+    let root = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(&path) {
+        Ok(mut file) => {
+            writeln!(file, "{root}").map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(root)
+        }
+        // Another `dev` made it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read(&path),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// A `.dev.vars` value: double-quoted, with backslashes, quotes and newlines escaped.
@@ -345,7 +386,11 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
     std::fs::write(&config_path, header + &text + "\n").map_err(|e| io(&config_path, e))?;
 
     let vars_path = dir.join(".dev.vars");
-    if rendered.dev_vars.is_empty() {
+    let mut dev_vars = rendered.dev_vars.clone();
+    if let Some(name) = &rendered.local_root {
+        dev_vars.push((name.clone(), local_root(dir)?));
+    }
+    if dev_vars.is_empty() {
         match std::fs::remove_file(&vars_path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(&vars_path, e)),
             _ => {}
@@ -356,7 +401,7 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&vars_path).map_err(|e| io(&vars_path, e))?;
-        for (name, value) in &rendered.dev_vars {
+        for (name, value) in &dev_vars {
             writeln!(file, "{name}={}", dotenv_quote(value)).map_err(|e| io(&vars_path, e))?;
         }
     }
@@ -738,6 +783,76 @@ mod tests {
         assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
         assert_eq!(rendered.migrations[0].1, "migrations/ledger");
         assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);
+    }
+
+    /// A model that seals under `VAULT_ROOT`, as a Worker built for `dev`.
+    fn sealing_worker(stack: &mut Stack, root: Option<&str>) {
+        let manifest = crucible_core::Manifest {
+            model: "App".into(),
+            class_name: "AppDomain".into(),
+            binding: "DOMAIN".into(),
+            wire_rev: 1,
+            aggregates: Vec::new(),
+            views: Vec::new(),
+            policies: Vec::new(),
+            projections: Vec::new(),
+            bindings: vec![crucible_core::RequiredBinding {
+                name: "VAULT_ROOT".into(),
+                kind: crucible_core::BindingKind::StoreSecret,
+                used_by: vec!["the vault".into()],
+            }],
+            vault: Some(crucible_core::VaultManifest {
+                root: "VAULT_ROOT".into(),
+                older: Vec::new(),
+            }),
+        };
+        let bundle = crate::Bundle {
+            main_module: "index.js".into(),
+            modules: vec![Module::text("index.js", "export class AppDomain {}")],
+            exports: vec!["AppDomain".into()],
+        };
+        let mut worker = crate::DomainWorker::from_bundle(manifest, bundle);
+        if let Some(value) = root {
+            worker = worker.secret("VAULT_ROOT", Secret::new("VAULT_ROOT", value));
+        }
+        worker.add(stack, "api");
+    }
+
+    #[test]
+    fn a_vault_root_the_program_leaves_unbound_is_made_once_and_kept() {
+        let stage = StageId::new("app", "dev").unwrap();
+        let mut stack = Stack::for_dev(stage.clone());
+        sealing_worker(&mut stack, None);
+        assert_eq!(stack.errors(), [] as [String; 0]);
+        let rendered = render(&stack, None, Path::new("/tmp/dev")).unwrap();
+        assert_eq!(rendered.local_root.as_deref(), Some("VAULT_ROOT"));
+
+        let dir = std::env::temp_dir().join(format!("crucible-dev-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let read = |dir: &Path| {
+            let vars = std::fs::read_to_string(dir.join(".dev.vars")).unwrap();
+            let line = vars.lines().find(|l| l.starts_with("VAULT_ROOT=")).unwrap().to_owned();
+            line.trim_start_matches("VAULT_ROOT=").trim_matches('"').to_owned()
+        };
+        write(&rendered, &stage, &dir).unwrap();
+        let first = read(&dir);
+        assert_eq!(first.len(), 43, "32 bytes of unpadded base64url");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("vault-root")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        write(&rendered, &stage, &dir).unwrap();
+        assert_eq!(read(&dir), first, "local data must survive a restart");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A root the program binds (from its secret sources) is used as it is.
+        let mut stack = Stack::for_dev(stage);
+        sealing_worker(&mut stack, Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        let rendered = render(&stack, None, Path::new("/tmp/dev")).unwrap();
+        assert_eq!(rendered.local_root, None);
+        assert!(rendered.dev_vars.iter().any(|(name, _)| name == "VAULT_ROOT"));
     }
 
     #[test]

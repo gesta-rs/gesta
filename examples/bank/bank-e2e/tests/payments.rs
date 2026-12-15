@@ -44,7 +44,7 @@ fn patience() -> Duration {
 }
 
 async fn open(bank: &Http, id: &str) {
-    let open = Open { owner: id.split('-').next().unwrap_or(id).into() };
+    let open = Open { owner: id.split('-').next().unwrap_or(id).into(), holder: None };
     let sent = bank.send::<Account, Open>(id, &open, fresh("open")).await.unwrap();
     assert!(matches!(sent, Sent::Accepted { .. }), "open {id}: {sent:?}");
 }
@@ -57,7 +57,7 @@ async fn deposit(bank: &Http, id: &str, amount: u64) {
 // ANCHOR: http-pay
 /// Starts a payment; its id.
 async fn pay(bank: &Http, from: &str, to: &str, amount: u64) -> String {
-    let pay = Pay { to: to.into(), amount };
+    let pay = Pay { to: to.into(), amount, memo: None };
     match bank.send::<Account, Pay>(from, &pay, fresh("pay")).await.unwrap() {
         Sent::Accepted { reply, .. } => reply.payment,
         other => panic!("pay from {from}: {other:?}"),
@@ -156,7 +156,9 @@ async fn a_payment_the_payer_cannot_afford_fails() {
     assert_eq!(state.phase, Phase::Failed, "{state:?}");
     assert_eq!(timeline(&bank, &payment, 1).await, [format!("PaymentRequested@{ann}")]);
     // Refused at the front: nothing to pay.
-    let sent = bank.send::<Account, Pay>(&ann, &Pay { to: bob, amount: 0 }, fresh("pay")).await;
+    let sent = bank
+        .send::<Account, Pay>(&ann, &Pay { to: bob, amount: 0, memo: None }, fresh("pay"))
+        .await;
     assert!(matches!(sent, Ok(Sent::Rejected(Rejection::InvalidAmount))), "{sent:?}");
 }
 

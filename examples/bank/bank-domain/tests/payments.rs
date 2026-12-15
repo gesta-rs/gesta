@@ -42,20 +42,32 @@ fn kind(event: &bank_domain::AccountEvent) -> &'static str {
 fn a_payment_debits_the_payer_and_credits_the_payee() {
     let payment = payment_of("pay-1");
     let then = bank()
-        .given::<Account>("ann.1", [Opened { owner: "ann".into() }, Deposited { amount: 100 }])
-        .given::<Account>("bob.1", [Opened { owner: "bob".into() }])
-        .when_as::<Account, Pay>("pay-1", "ann.1", Pay { to: "bob.1".into(), amount: 30 })
+        .given::<Account>(
+            "ann.1",
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+        )
+        .given::<Account>("bob.1", [Opened { owner: "bob".into(), holder: None }])
+        .when_as::<Account, Pay>(
+            "pay-1",
+            "ann.1",
+            Pay { to: "bob.1".into(), amount: 30, memo: None },
+        )
         .then_reply(Paying { payment: payment.clone() })
         .then_events::<Account>(
             "ann.1",
             [
-                PaymentRequested { payment: payment.clone(), to: "bob.1".into(), amount: 30 },
+                PaymentRequested {
+                    payment: payment.clone(),
+                    to: "bob.1".into(),
+                    amount: 30,
+                    memo: None,
+                },
                 Debited { payment: payment.clone(), amount: 30 },
             ],
         )
         .then_events::<Account>(
             "bob.1",
-            [Credited { payment: payment.clone(), from: "ann.1".into(), amount: 30 }],
+            [Credited { payment: payment.clone(), from: "ann.1".into(), amount: 30, memo: None }],
         );
     let (state, finished) = saga(then.memory(), &payment);
     assert_eq!((state.phase, state.credits, finished), (Phase::Paid, 1, true));
@@ -70,13 +82,25 @@ fn a_payment_debits_the_payer_and_credits_the_payee() {
 fn a_payment_the_payer_cannot_afford_fails() {
     let payment = payment_of("pay-1");
     let then = bank()
-        .given::<Account>("ann.1", [Opened { owner: "ann".into() }, Deposited { amount: 100 }])
-        .given::<Account>("bob.1", [Opened { owner: "bob".into() }])
-        .when_as::<Account, Pay>("pay-1", "ann.1", Pay { to: "bob.1".into(), amount: 500 })
+        .given::<Account>(
+            "ann.1",
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+        )
+        .given::<Account>("bob.1", [Opened { owner: "bob".into(), holder: None }])
+        .when_as::<Account, Pay>(
+            "pay-1",
+            "ann.1",
+            Pay { to: "bob.1".into(), amount: 500, memo: None },
+        )
         .then_reply(Paying { payment: payment.clone() })
         .then_events::<Account>(
             "ann.1",
-            [PaymentRequested { payment: payment.clone(), to: "bob.1".into(), amount: 500 }],
+            [PaymentRequested {
+                payment: payment.clone(),
+                to: "bob.1".into(),
+                amount: 500,
+                memo: None,
+            }],
         )
         .then_rejected_by::<Account, Debit>(
             "ann.1",
@@ -91,10 +115,10 @@ fn a_payment_the_payer_cannot_afford_fails() {
 #[test]
 fn a_payment_to_nowhere_is_refused_before_it_starts() {
     bank()
-        .given::<Account>("ann.1", [Opened { owner: "ann".into() }])
-        .when::<Account, Pay>("ann.1", Pay { to: "bob.1".into(), amount: 0 })
+        .given::<Account>("ann.1", [Opened { owner: "ann".into(), holder: None }])
+        .when::<Account, Pay>("ann.1", Pay { to: "bob.1".into(), amount: 0, memo: None })
         .then_rejected(Rejection::InvalidAmount)
-        .when::<Account, Pay>("cy.1", Pay { to: "bob.1".into(), amount: 5 })
+        .when::<Account, Pay>("cy.1", Pay { to: "bob.1".into(), amount: 5, memo: None })
         .then_rejected(Rejection::NotOpen);
 }
 
@@ -102,24 +126,37 @@ fn a_payment_to_nowhere_is_refused_before_it_starts() {
 #[test]
 fn a_payee_opened_late_is_paid_on_a_retry() {
     let payment = payment_of("pay-1");
-    let credited = Credited { payment: payment.clone(), from: "ann.1".into(), amount: 30 };
+    let credited =
+        Credited { payment: payment.clone(), from: "ann.1".into(), amount: 30, memo: None };
     let then = bank()
-        .given::<Account>("ann.1", [Opened { owner: "ann".into() }, Deposited { amount: 100 }])
-        .when_as::<Account, Pay>("pay-1", "ann.1", Pay { to: "cy.1".into(), amount: 30 })
+        .given::<Account>(
+            "ann.1",
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+        )
+        .when_as::<Account, Pay>(
+            "pay-1",
+            "ann.1",
+            Pay { to: "cy.1".into(), amount: 30, memo: None },
+        )
         .then_reply(Paying { payment: payment.clone() })
         .then_events::<Account>(
             "ann.1",
             [
-                PaymentRequested { payment: payment.clone(), to: "cy.1".into(), amount: 30 },
+                PaymentRequested {
+                    payment: payment.clone(),
+                    to: "cy.1".into(),
+                    amount: 30,
+                    memo: None,
+                },
                 Debited { payment: payment.clone(), amount: 30 },
             ],
         )
         .then_rejected_by::<Account, Credit>("cy.1", Rejection::NotOpen)
-        .when::<Account, Open>("cy.1", Open { owner: "cy".into() })
+        .when::<Account, Open>("cy.1", Open { owner: "cy".into(), holder: None })
         .then_reply(())
         .then_events::<Account>(
             "cy.1",
-            [Opened { owner: "cy".into() }, Deposited { amount: WELCOME_BONUS }],
+            [Opened { owner: "cy".into(), holder: None }, Deposited { amount: WELCOME_BONUS }],
         )
         // The retry is due: the credit goes through.
         .wait(PAYMENT_RETRY)
@@ -134,13 +171,25 @@ fn a_payee_opened_late_is_paid_on_a_retry() {
 fn a_payee_never_opened_is_refunded_at_the_deadline() {
     let payment = payment_of("pay-1");
     let mut then = bank()
-        .given::<Account>("ann.1", [Opened { owner: "ann".into() }, Deposited { amount: 100 }])
-        .when_as::<Account, Pay>("pay-1", "ann.1", Pay { to: "zed.1".into(), amount: 30 })
+        .given::<Account>(
+            "ann.1",
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+        )
+        .when_as::<Account, Pay>(
+            "pay-1",
+            "ann.1",
+            Pay { to: "zed.1".into(), amount: 30, memo: None },
+        )
         .then_reply(Paying { payment: payment.clone() })
         .then_events::<Account>(
             "ann.1",
             [
-                PaymentRequested { payment: payment.clone(), to: "zed.1".into(), amount: 30 },
+                PaymentRequested {
+                    payment: payment.clone(),
+                    to: "zed.1".into(),
+                    amount: 30,
+                    memo: None,
+                },
                 Debited { payment: payment.clone(), amount: 30 },
             ],
         )
@@ -175,12 +224,12 @@ fn a_credit_in_flight_at_the_deadline_is_refunded_when_it_is_refused() {
     memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
     memory.set_limits(Limits { max_attempts: 1_000, ..Limits::default() }).unwrap();
     let ann = Address::aggregate("Account", "ann.1");
-    send(&memory, &ann, "open", &Open { owner: "ann".into() });
+    send(&memory, &ann, "open", &Open { owner: "ann".into(), holder: None });
     memory.settle().unwrap();
     // Every delivery to zed.1 fails until the deadline has passed.
     memory.set_fault_targets(["Bank.agg:Account/zed.1"]);
     memory.set_faults(Faults { fail_delivery: 1.0, lose_ack: 0.0, seed: 1 });
-    send(&memory, &ann, "pay-1", &Pay { to: "zed.1".into(), amount: 5 });
+    send(&memory, &ann, "pay-1", &Pay { to: "zed.1".into(), amount: 5, memo: None });
     memory.settle_for(1_000).unwrap();
     // Settling never jumps to a timer: time travel does.
     memory.advance(PAYMENT_TIMEOUT);
@@ -227,13 +276,13 @@ fn held(held: &str, sender: &Address) -> Vec<(String, usize, usize)> {
     memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
     let (ann, bob) =
         (Address::aggregate("Account", "ann.1"), Address::aggregate("Account", "bob.1"));
-    send(&memory, &ann, "open-ann", &Open { owner: "ann".into() });
-    send(&memory, &bob, "open-bob", &Open { owner: "bob".into() });
+    send(&memory, &ann, "open-ann", &Open { owner: "ann".into(), holder: None });
+    send(&memory, &bob, "open-bob", &Open { owner: "bob".into(), holder: None });
     memory.settle().unwrap();
     memory.set_limits(Limits { max_attempts: 1, ..Limits::default() }).unwrap();
     memory.set_fault_targets([held]);
     memory.set_faults(Faults { fail_delivery: 1.0, lose_ack: 0.0, seed: 1 });
-    send(&memory, &ann, "pay-1", &Pay { to: "bob.1".into(), amount: 5 });
+    send(&memory, &ann, "pay-1", &Pay { to: "bob.1".into(), amount: 5, memo: None });
     memory.settle().unwrap();
     let letters = memory.dead_letters(sender).unwrap();
     letters

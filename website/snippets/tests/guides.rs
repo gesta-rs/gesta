@@ -19,7 +19,7 @@ use serde_json::json;
 const DAY: u64 = 24 * 60 * 60 * 1_000;
 
 fn opened(owner: &str) -> AccountEvent {
-    Opened { owner: owner.into() }
+    Opened { owner: owner.into(), holder: None }
 }
 
 // ---- testing with stories ------------------------------------------------------------------
@@ -38,7 +38,10 @@ fn a_deposit_reaches_the_account_and_its_summary() {
         .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
         .then_reply(Balance { balance: 105 })
         .then_events::<Account>("a-1", [Deposited { amount: 5 }])
-        .then_state::<Account>("a-1", AccountState { owner: Some("ann".into()), balance: 105 })
+        .then_state::<Account>(
+            "a-1",
+            AccountState { owner: Some("ann".into()), balance: 105, ..Default::default() },
+        )
         .then_view::<AccountSummary>(
             "a-1",
             Summary { owner: Some("ann".into()), balance: 105, transactions: 2 },
@@ -51,7 +54,7 @@ fn a_deposit_reaches_the_account_and_its_summary() {
 fn history_made_by_a_command_runs_the_policies() {
     bank()
         // The welcome bonus policy reacts: the account opens with 10.
-        .given_command::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .given_command::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .when::<Account, Withdraw>("a-1", Withdraw { amount: WELCOME_BONUS })
         .then_reply(Balance { balance: 0 })
         .then_events::<Account>("a-1", [Withdrew { amount: WELCOME_BONUS }]);
@@ -72,7 +75,7 @@ fn history_given_as_events_does_not() {
 #[test]
 fn opening_an_account_commits_the_bonus_and_projects_it() {
     bank()
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
         // `Opened` from the command, `Deposited` from the welcome bonus policy.
         .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
@@ -186,7 +189,7 @@ fn a_round_up_reaches_an_open_savings_account() {
 #[test]
 #[should_panic(expected = "unasserted outcomes")]
 fn an_unasserted_bonus_fails_the_story() {
-    bank().when::<Account, Open>("a-1", Open { owner: "ann".into() }).then_reply(());
+    bank().when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None }).then_reply(());
 }
 // ANCHOR_END: unasserted
 
@@ -197,7 +200,7 @@ fn an_unasserted_bonus_fails_the_story() {
                            {\"amount\":10,\"type\":\"Deposited\"}] \
                            (assert them with then_events)")]
 fn the_unasserted_message_lists_the_events() {
-    bank().when::<Account, Open>("a-1", Open { owner: "ann".into() }).then_reply(());
+    bank().when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None }).then_reply(());
 }
 
 // ANCHOR: dead-letter
@@ -206,7 +209,7 @@ fn the_unasserted_message_lists_the_events() {
 fn a_dead_letter_always_fails_the_story() {
     // No `with_database`: the Accounts projection has no table to write to.
     Story::new(model())
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
         .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }]);
 }
@@ -217,7 +220,7 @@ fn a_dead_letter_always_fails_the_story() {
 fn stories_run_on_a_virtual_clock() {
     let then = bank()
         .at(EPOCH + 3 * DAY)
-        .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+        .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
         .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
         .then_rows(
@@ -285,7 +288,7 @@ fn the_bonus_is_paid_once_under_faults() {
             .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
             // Faulty deliveries use attempts; leave plenty before a dead letter.
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
-            .when::<Account, Open>("a-1", Open { owner: "ann".into() })
+            .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_reply(())
             .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
             .then_view::<AccountSummary>(
@@ -611,7 +614,7 @@ async fn a_function_over_domain_runs_in_memory() {
     // ANCHOR: domain-in-memory
     let bank = Memory::new(model());
     bank.migrate(LEDGER.name(), MIGRATIONS).unwrap();
-    let open = Open { owner: "ann".into() };
+    let open = Open { owner: "ann".into(), holder: None };
     DomainExt::send::<Account, Open>(&bank, "a-1", &open, "open-a-1").await.unwrap();
     bank.settle().unwrap();
 

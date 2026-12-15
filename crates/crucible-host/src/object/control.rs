@@ -873,6 +873,7 @@ impl Object {
         let state = match self.address.kind {
             ObjectKind::Run if exists => serde_json::to_value(self.read_run(conn)?),
             ObjectKind::Run => serde_json::to_value(self.idle_run()?),
+            ObjectKind::Key => Ok(crucible_core::Json::Null),
             _ if !exists => Ok(serde_json::json!({ "split": false, "listed": 0 })),
             _ => {
                 let count = conn.query("SELECT COUNT(*) FROM crucible_dir", &[])?;

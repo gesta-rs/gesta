@@ -11,7 +11,7 @@
 use std::fmt;
 
 use crucible_core::{Address, Millis};
-use crucible_host::{DeadLetter, Domain, DomainError, RunStatus, Touched};
+use crucible_host::{DeadLetter, Domain, DomainError, RunStatus, Snapshot, Touched};
 
 pub mod fixture;
 mod scenarios;
@@ -48,6 +48,11 @@ pub trait Harness: Domain {
     /// Object id posted to `/_crucible/touch`. An address with no object behind it is missing,
     /// and stays without one.
     async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure>;
+
+    /// A view key's state with each sealed value replaced by what it holds, or by its
+    /// `forgotten` form. Over HTTP: `GET /view/{view}/{key}?reveal=1`, which the Worker allows
+    /// with `Router::reveal_views`.
+    async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Failure>;
 
     /// How many settle-and-check rounds an eventual check gets before failing.
     fn patience(&self) -> u32 {
@@ -144,6 +149,12 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_saga_times_out_once,
         an_effect_never_reaches_a_view_before_its_cause,
         a_stuck_cause_dead_letters_what_waits_on_it,
+        sealed_values_are_stored_as_boxes_and_revealed,
+        a_client_cannot_send_a_box,
+        a_forgotten_subject_reads_as_forgotten_and_refuses_sealing,
+        forget_self_forgets_in_the_commit_that_records_it,
+        a_policy_forgets_through_the_outbox,
+        a_view_reads_revealed,
     );
     report
         .results

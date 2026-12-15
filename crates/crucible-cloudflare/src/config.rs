@@ -21,6 +21,7 @@ use worker::Env;
 /// | `CRUCIBLE_DISCOVER_ROWS` | 1000 | history rows one backfill discovery step routes; discovery also pauses while a view key or projection it fills has this many messages pending |
 /// | `CRUCIBLE_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
 /// | `CRUCIBLE_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
+/// | `CRUCIBLE_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
 /// | `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
 /// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 /// | `CRUCIBLE_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
@@ -104,6 +105,7 @@ impl Config {
                 .unwrap_or(defaults.limits.discover_rows),
             feed_page: parse(&read, "CRUCIBLE_FEED_PAGE").unwrap_or(defaults.limits.feed_page),
             merge_rows: parse(&read, "CRUCIBLE_MERGE_ROWS").unwrap_or(defaults.limits.merge_rows),
+            key_cache: parse(&read, "CRUCIBLE_KEY_CACHE_MS").unwrap_or(defaults.limits.key_cache),
             ..defaults.limits
         };
         let millis = |name: &str, default: Duration| {

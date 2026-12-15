@@ -15,12 +15,14 @@ it, and removes it again.
 export CLOUDFLARE_API_TOKEN=...
 export CLOUDFLARE_ACCOUNT_ID=...
 export BANK_ACCESS_KEY=$(openssl rand -hex 32)
+export BANK_VAULT_ROOT=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
 ```
 
 The token must be allowed to edit what the stack creates: Workers scripts and their workers.dev
 routes, D1 databases, queues and R2 buckets. `BANK_ACCESS_KEY` is a long random string that every
 request to the deployed bank must carry. Keep the same key for later deploys of this stage: a new
-key is a change to the Worker. Never commit any of the three.
+key is a change to the Worker. `BANK_VAULT_ROOT` is the root key that protects the bank's personal
+data ([The vault's root](#the-vaults-root)). Never commit any of the four.
 
 ## The access key
 
@@ -52,6 +54,19 @@ is bound, every request must carry the header `Authorization: Bearer` followed b
 other request gets 401. A key that is bound but cannot be read answers 500, so no request is served
 unchecked. The comparison does not reveal, through its timing, how much of a guess was right. The
 admin routes are behind the key too.
+
+## The vault's root
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#vault-root-source"
+```
+
+The bank seals each account holder's name, so only its owner's key opens it
+([Personal data](/tutorial/personal-data/)). Every such key is wrapped by the vault's root key, 32
+random bytes as base64url, which the Worker gets as the secret `BANK_VAULT_ROOT`. A stage with
+sealed state makes a root of its own and never prints it. Under `dev`, the root is made locally.
+
+Keep the root for as long as the stage lives. Lose it, and every sealed value is lost with it. A
+deploy that changes it is refused, unless the old value stays bound as an older root.
 
 ## Deploy
 

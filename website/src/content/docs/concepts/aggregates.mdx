@@ -91,6 +91,11 @@ third parameter, `cx: &Cx`:
 `cx.derive_id(salt)` returns an id derived from the command id and `salt`. It is the same every time
 the command is decided, so it can name something the command creates.
 
+A command's [sealed values](/concepts/sealed-values/) reach `decide` as boxes, already sealed.
+`decide` can copy a box into an event and read its subject, never its value.
+`cx.forget_self()` forgets the aggregate's own subject in the commit the command makes
+([Forget the aggregate's own subject](/concepts/sealed-values/#forget-the-aggregates-own-subject)).
+
 Domain code must not panic. A Worker built with `worker-build --panic-unwind` rolls the
 transaction back and answers 500, but the command fails the same way every time it is sent. Use
 checked or saturating arithmetic, as `Item` does.

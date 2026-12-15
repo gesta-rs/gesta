@@ -3,7 +3,9 @@
 //! for `Open`, `Deposit`, `Withdraw` and `Transfer`, and
 //! `GET /view/AccountSummary/{id}[?after=<token>]`), plus routes reading the ledger database:
 //! - `GET /accounts[?id={id}]`: the [`bank_domain::Accounts`] projection, the last 100 accounts
-//!   by id, or one;
+//!   by id, or one. Each row's `holder` is the box the ledger keeps, never the name;
+//! - `GET /accounts/{id}/holder`: the holder's name, `{"holder": name}`, opened by its owner's key
+//!   on request, or `{"forgotten": true}` once the owner is forgotten;
 //! - `GET /alerts`: what this Worker's queue consumer recorded;
 //! - `GET /movements?account={id}`: one account's rows of the [`bank_domain::Movements`]
 //!   projection, which the `late-consumers` build keeps.
@@ -11,11 +13,16 @@
 //! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {key}`, where the
 //! key is what the deployment binds as [`ACCESS_KEY`] (a Worker secret, or a Secrets Store
 //! secret). Under `wrangler dev` without a key the bank is open. A real app would authenticate
-//! users and pass the actor to [`Router::context`].
+//! users, pass the actor to [`Router::context`], and reveal a holder or a payment's memos only to
+//! the people they belong to. Here the key stands for all of them: `GET
+//! /view/Payments/{payment}?reveal=1` reveals a payment's memos to anyone who holds it.
 
 use bank_domain::{ACCESS_KEY, Alert, LEDGER, record_alert};
-use crucible_cloudflare::{Bindings, Client, ModelFn, Router, SecretError, consume, query, secret};
-use crucible_core::{Queued, Statement};
+use crucible_cloudflare::{
+    Bindings, Client, Domain, ModelFn, Revealed, Router, SecretError, consume, query, secret,
+};
+use crucible_core::{Json, Queued, Statement, View};
+use serde_json::json;
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
 /// The model this build deploys. The `late-consumers` feature adds consumers to a bank whose
@@ -49,7 +56,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if req.method() == Method::Get {
         let listing = match req.path().as_str() {
             "/accounts" => Some(
-                "SELECT id, owner, balance, transactions FROM accounts ORDER BY id DESC LIMIT 100",
+                "SELECT id, owner, balance, transactions, holder FROM accounts
+                 ORDER BY id DESC LIMIT 100",
             ),
             "/alerts" => Some("SELECT id, account, amount FROM alerts ORDER BY id DESC LIMIT 100"),
             _ => None,
@@ -61,7 +69,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         };
         let statement = match (listing, req.path().as_str()) {
             (Some(_), "/accounts") if param("id").is_some() => Some(Statement::new(
-                "SELECT id, owner, balance, transactions FROM accounts WHERE id = ?1",
+                "SELECT id, owner, balance, transactions, holder FROM accounts WHERE id = ?1",
                 [param("id").unwrap_or_default().into()],
             )),
             (Some(sql), _) => Some(Statement::new(sql, [])),
@@ -78,6 +86,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 Err(error) => Response::error(error, 500),
             };
         }
+        let path = req.path();
+        if let Some(id) = path.strip_prefix("/accounts/").and_then(|p| p.strip_suffix("/holder")) {
+            return holder(&env, id).await;
+        }
     }
     // ANCHOR: router
     let client = match Client::new(&env, MODEL) {
@@ -86,9 +98,44 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     };
     // Admin routes (every object's state, dead letters) only when the deployment opts in.
     let admin = env.var("CRUCIBLE_ADMIN").is_ok_and(|v| v.to_string() == "1");
-    Router::new(&client).admin(admin).serve(req).await
+    Router::new(&client)
+        .admin(admin)
+        // ANCHOR: reveal-views
+        // `?reveal=1` opens the memos in a payment's timeline; every other view stays sealed.
+        .reveal_views(|_, view, _| view == bank_domain::Payments::NAME)
+        // ANCHOR_END: reveal-views
+        .serve(req)
+        .await
     // ANCHOR_END: router
 }
+
+// ANCHOR: holder
+/// The holder of account `id`: the box the ledger keeps, opened by its owner's key.
+async fn holder(env: &Env, id: &str) -> Result<Response> {
+    let statement = Statement::new("SELECT holder FROM accounts WHERE id = ?1", [id.into()]);
+    let rows = match query(&env.d1_of(LEDGER)?, &statement).await {
+        Ok(rows) => rows,
+        Err(error) => return Response::error(error, 500),
+    };
+    let boxed = rows.first().and_then(|row| row.get("holder")).and_then(Json::as_str);
+    let Some(Ok(sealed)) = boxed.map(serde_json::from_str::<Json>) else {
+        return Response::error("no such account, or it has no holder", 404);
+    };
+    let client = match Client::new(env, MODEL) {
+        Ok(client) => client,
+        Err(error) => return Response::error(error.to_string(), 500),
+    };
+    match client.reveal(&[sealed]).await {
+        Ok(answers) => match answers.into_iter().next() {
+            Some(Ok(Revealed::Value(name))) => Response::from_json(&json!({ "holder": name })),
+            Some(Ok(Revealed::Forgotten)) => Response::from_json(&json!({ "forgotten": true })),
+            Some(Err(error)) => Response::error(error.to_string(), 502),
+            None => Response::error("the vault gave no answer", 502),
+        },
+        Err(error) => Response::error(error.to_string(), error.status()),
+    }
+}
+// ANCHOR_END: holder
 
 // ANCHOR: queue-consumer
 /// Record each alert [`bank_domain::LargeWithdrawals`] raised, once (the queue may deliver one

@@ -618,7 +618,7 @@ pub(crate) fn plan(
         let decision = match decided {
             Ok(decision) => decision,
             Err(e) => {
-                errors.push(format!("cannot diff {:?}: {e}", resource.fqn));
+                errors.push(format!("{:?}: {e}", resource.fqn));
                 continue;
             }
         };

@@ -32,6 +32,10 @@ each parameter's size, and integers JavaScript can hold exactly. A statement ove
 command (500) and nothing is written, so a projection never jams its lane with SQL that D1 would
 refuse. [Limits](/reference/limits/) has the numbers.
 
+A [sealed value](/concepts/sealed-values/) reaches `project` as a box. Store it as the box's JSON,
+as the bank's `holder` column does: the database never holds the plaintext, and forgetting the
+subject makes its copy unreadable too. A column that SQL filters or sorts on cannot be sealed.
+
 A read of the database right after a command may not show it yet. Consistency tokens cover views,
 not projections.
 

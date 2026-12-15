@@ -1,5 +1,7 @@
 use crucible_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
-use crucible_host::{CommandRequest, CommandResponse, Domain, Token};
+use crucible_host::{
+    CommandRequest, CommandResponse, Domain, RevealRequest, RevealResponse, Snapshot, Token, reveal,
+};
 use serde::{Deserialize, Serialize};
 use worker::{Method, Request, Response};
 
@@ -24,6 +26,7 @@ pub const AFTER: &str = "crucible-after";
 /// | `POST /cmd/{aggregate}/{id}/{command}` + `Idempotency-Key`, body = command JSON | `200` accepted, `422` rejected, `409` id reused; body = the outcome |
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
+/// | `GET /view/{view}/{key}?reveal=1` (with `after` or without) | as above, each sealed value in the state replaced by its plaintext, or by its `forgotten` form. Only with [`Router::reveal_views`]: `400` without it, `403` when its hook refuses, `502` naming the subject when a value cannot be revealed |
 ///
 /// With [`Router::admin`], also the routes below. They expose every object's state: enable them
 /// only for tests and operators. `{kind}` is `agg`, `view`, `policy` or `saga`.
@@ -39,6 +42,8 @@ pub const AFTER: &str = "crucible-after";
 /// | `POST /_crucible/backfill/{view\|projection}/{name}` | `202` the backfill run's status, once started (or, over a complete run, another round begun); safe to repeat. `409` if the run has another plan, `404` for an unknown consumer |
 /// | `GET /_crucible/backfill/{view\|projection}/{name}` | `200` the run's status: `idle`, `discovering`, `merging` or `complete`, each pass's counts and times, late sources, up to 20 hot keys |
 /// | `POST /_crucible/touch`, body `{"ids": [...]}` | `200` `{touched, missing}`: wakes each object by its Durable Object id, at most 100; an id with no object behind it creates none |
+/// | `POST /_crucible/reveal`, body `{"sealed": [...]}` | `200` `{"revealed": [...]}`: what each sealed value holds, in order ([`crucible_host::Domain::reveal`]) |
+/// | `POST /_crucible/forget/{subject}` | `200` `{}`: the named subject is forgotten, for good ([`crucible_host::Domain::forget`]); `400` for a malformed subject or a model without a vault |
 ///
 /// Ids and keys are URL path segments: percent-encode them (they may contain `/`). An id or key
 /// that makes an object name over [`crucible_core::MAX_OBJECT_NAME_LEN`] bytes (1,024, counting
@@ -47,12 +52,18 @@ pub struct Router<'a> {
     client: &'a Client,
     admin: bool,
     context: Context,
+    reveal_views: Option<RevealHook<'a>>,
 }
+
+/// Whether a request may read view `view`'s key `key` revealed ([`Router::reveal_views`]).
+type RevealHook<'a> = Box<dyn Fn(&Request, &str, &str) -> bool + 'a>;
 
 enum Failure {
     Client(ClientError),
     BadRequest(String),
+    Forbidden(String),
     NotFound(String),
+    BadGateway(String),
 }
 
 impl From<ClientError> for Failure {
@@ -63,7 +74,15 @@ impl From<ClientError> for Failure {
 
 impl<'a> Router<'a> {
     pub fn new(client: &'a Client) -> Self {
-        Self { client, admin: false, context: Context::new() }
+        Self { client, admin: false, context: Context::new(), reveal_views: None }
+    }
+
+    /// Answer `GET /view/{view}/{key}?reveal=1` with each sealed value in the state revealed,
+    /// when `hook(request, view, key)` allows it: the app's authorization. Each distinct subject
+    /// in the state costs one call to its holder.
+    pub fn reveal_views(mut self, hook: impl Fn(&Request, &str, &str) -> bool + 'a) -> Self {
+        self.reveal_views = Some(Box::new(hook));
+        self
     }
 
     /// Expose the `/_crucible/*` routes.
@@ -87,7 +106,9 @@ impl<'a> Router<'a> {
                 error_response(error.status(), &error.to_string(), error.retryable(), error.defer())
             }
             Err(Failure::BadRequest(error)) => error_response(400, &error, false, None),
+            Err(Failure::Forbidden(error)) => error_response(403, &error, false, None),
             Err(Failure::NotFound(error)) => error_response(404, &error, false, None),
+            Err(Failure::BadGateway(error)) => error_response(502, &error, true, None),
         }
     }
 
@@ -111,18 +132,34 @@ impl<'a> Router<'a> {
                 self.command(&req, aggregate, &id.join("/"), command, payload).await
             }
             (Method::Get, ["view", view, key @ ..]) if !key.is_empty() => {
-                let target = Address::view(*view, key.join("/"));
-                match url.query_pairs().find(|(name, _)| name == "after") {
-                    None => ok(&self.client.read(&target).await?),
-                    Some((_, token)) => {
-                        let token = Token::decode(&token)
-                            .map_err(|e| Failure::BadRequest(e.to_string()))?;
-                        let read = self.client.read_after(&target, &token).await?;
-                        let status = if read.caught_up { 200 } else { 202 };
-                        json_response(&read.snapshot, status)
-                            .map_err(|e| Failure::BadRequest(e.to_string()))
+                let key = key.join("/");
+                let target = Address::view(*view, &key);
+                let revealed =
+                    url.query_pairs().any(|(name, value)| name == "reveal" && value == "1");
+                if revealed {
+                    let hook = self.reveal_views.as_ref().ok_or_else(|| {
+                        Failure::BadRequest(
+                            "?reveal=1 is not enabled (Router::reveal_views)".into(),
+                        )
+                    })?;
+                    if !hook(&req, view, &key) {
+                        return Err(Failure::Forbidden(format!("cannot reveal {view}/{key}")));
                     }
                 }
+                let (mut snapshot, status) =
+                    match url.query_pairs().find(|(name, _)| name == "after") {
+                        None => (self.client.read(&target).await?, 200),
+                        Some((_, token)) => {
+                            let token = Token::decode(&token)
+                                .map_err(|e| Failure::BadRequest(e.to_string()))?;
+                            let read = self.client.read_after(&target, &token).await?;
+                            (read.snapshot, if read.caught_up { 200 } else { 202 })
+                        }
+                    };
+                if revealed {
+                    self.reveal_state(&mut snapshot).await?;
+                }
+                json_response(&snapshot, status).map_err(|e| Failure::BadRequest(e.to_string()))
             }
             (Method::Get, ["_crucible", rest @ ..]) if self.admin => {
                 let query = url.query_pairs().into_owned().collect::<Vec<_>>();
@@ -134,6 +171,15 @@ impl<'a> Router<'a> {
                 let status = self.client.backfill(&format!("{kind}:{name}")).await?;
                 json_response(&status, 202).map_err(|e| Failure::BadRequest(e.to_string()))
             }
+            (Method::Post, ["_crucible", "reveal"]) if self.admin => {
+                let request: RevealRequest = serde_json::from_value(body(&mut req).await?)
+                    .map_err(|e| Failure::BadRequest(format!("body: {e}")))?;
+                ok(&RevealResponse { revealed: self.client.reveal(&request.sealed).await? })
+            }
+            (Method::Post, ["_crucible", "forget", subject]) if self.admin => {
+                self.client.forget(subject).await?;
+                ok(&serde_json::json!({}))
+            }
             (Method::Post, ["_crucible", "touch"]) if self.admin => {
                 let ids: TouchRequest = serde_json::from_value(body(&mut req).await?)
                     .map_err(|e| Failure::BadRequest(format!("body: {e}")))?;
@@ -141,6 +187,17 @@ impl<'a> Router<'a> {
             }
             (method, _) => Err(Failure::NotFound(format!("no route {method:?} {}", url.path()))),
         }
+    }
+
+    /// Replace each sealed value in `snapshot`'s state with what it holds.
+    async fn reveal_state(&self, snapshot: &mut Snapshot) -> Result<(), Failure> {
+        let sealed = reveal::sentinels(&snapshot.state);
+        if sealed.is_empty() {
+            return Ok(());
+        }
+        let answers = self.client.reveal(&sealed).await?;
+        reveal::substitute(&mut snapshot.state, answers)
+            .map_err(|failure| Failure::BadGateway(failure.to_string()))
     }
 
     async fn command(
