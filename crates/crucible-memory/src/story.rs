@@ -7,11 +7,12 @@
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 
 use crucible_core::{
-    Address, Aggregate, Command, Handles, Json, Migration, Millis, Model, SendMeta, StreamId, View,
+    Address, Aggregate, Command, Decision, Handles, Json, Migration, Millis, Model, SendMeta,
+    StreamId, View,
     bindings::{Binding, D1, Queue},
     sealed::{self, SEALED},
 };
-use crucible_host::{CommandRequest, CommandResponse, Limits, Revealed, reveal};
+use crucible_host::{CommandRequest, CommandResponse, DecideRequest, Limits, Revealed, reveal};
 use serde::Serialize;
 
 use crate::{Faults, JournalEntry, Memory, Origin};
@@ -241,6 +242,41 @@ impl Story {
         }
     }
 
+    /// The decision under test, sent as a client sends one ([`Memory::decide`]). Everything it
+    /// causes (after settling) must then be asserted, each part's events included.
+    pub fn decide<D: Decision>(mut self, command: D::Command) -> Then<D::Command> {
+        self.sent += 1;
+        let command_id = format!("story-cmd-{}", self.sent);
+        self.decide_as::<D>(&command_id, command)
+    }
+
+    /// Like [`Story::decide`] with an explicit command id (resends, reused ids).
+    pub fn decide_as<D: Decision>(self, command_id: &str, command: D::Command) -> Then<D::Command> {
+        let start = self.memory.journal_len();
+        let request = DecideRequest {
+            decision: D::NAME.to_string(),
+            payload: json(&command),
+            meta: meta(command_id),
+        };
+        let response = self
+            .memory
+            .decide(&request)
+            .unwrap_or_else(|e| panic!("story: decision {} {command:?} failed: {e}", D::NAME));
+        self.settle("decide");
+        Then {
+            window: Some(Window {
+                story: self,
+                start,
+                response,
+                outcome_asserted: false,
+                asserted_streams: BTreeSet::new(),
+                asserted_entries: BTreeSet::new(),
+                asserted_queues: BTreeSet::new(),
+            }),
+            _command: PhantomData,
+        }
+    }
+
     fn send<A, C>(&self, command_id: &str, id: &str, command: &C) -> CommandResponse
     where
         A: Handles<C>,
@@ -340,7 +376,7 @@ impl Window {
                     let from = match origin {
                         Origin::Delivery { from } => from,
                         Origin::Timer => "a timer".to_string(),
-                        Origin::Client | Origin::Seed => continue,
+                        Origin::Client | Origin::Seed | Origin::Decision { .. } => continue,
                     };
                     problems.push(format!(
                         "{target} rejected {command} sent by {from} with {rejection} (assert it with then_rejected_by)"
@@ -619,6 +655,20 @@ impl<C: Command> Then<C> {
         C2: Command,
     {
         self.finish().when_as::<A, C2>(command_id, id, command)
+    }
+
+    /// Check this step, then send the next decision under test.
+    pub fn decide<D: Decision>(mut self, command: D::Command) -> Then<D::Command> {
+        self.finish().decide::<D>(command)
+    }
+
+    /// Check this step, then send the next decision under test with an explicit id.
+    pub fn decide_as<D: Decision>(
+        mut self,
+        command_id: &str,
+        command: D::Command,
+    ) -> Then<D::Command> {
+        self.finish().decide_as::<D>(command_id, command)
     }
 
     fn finish(&mut self) -> Story {

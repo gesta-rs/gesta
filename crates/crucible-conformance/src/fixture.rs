@@ -16,11 +16,15 @@
 //! [`profile`]'s profiles hold personal data sealed under both kinds of subject, under the
 //! vault's root [`VAULT_ROOT`], and forget it in every way a model can.
 //!
+//! [`settle`]'s decision debits one ledger and credits another at once; a policy and a saga send
+//! it too.
+//!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
 //! so a Worker rebuilt with it refolds both from their history.
 
 pub mod profile;
+pub mod settle;
 
 pub use profile::VAULT_ROOT;
 
@@ -462,16 +466,19 @@ impl PolicyOf<Ledger> for Mirror {
 }
 
 /// Every object that may hold an outbox after commands to ledger `id`: the ledger, its mirror,
-/// and the Mirror policy keys of both. Platforms that cannot list their objects (Durable Objects
+/// the Mirror policy keys of both, its Settler policy key and the ledger it settles into. Platforms that cannot list their objects (Durable Objects
 /// cannot) ask these for dead letters. Objects whose names are too long to exist
 /// ([`crucible_core::MAX_OBJECT_NAME_LEN`]) are left out.
 pub fn senders(id: &str) -> Vec<Address> {
     let mirror = mirror_of(id);
+    let settler = <settle::Settler as Policy>::NAME;
     [
         Address::aggregate(Ledger::NAME, id),
         Address::policy(Mirror::NAME, id),
         Address::aggregate(Ledger::NAME, &mirror),
         Address::policy(Mirror::NAME, &mirror),
+        Address::policy(settler, id),
+        Address::aggregate(Ledger::NAME, settle::settled_of(id)),
     ]
     .into_iter()
     .filter(|sender| sender.check_object_name(MODEL).is_ok())
@@ -586,6 +593,9 @@ pub fn model() -> Result<Model, Vec<crucible_core::DefinitionError>> {
         .view::<Causal>(|v| v.of::<Ledger>())
         .policy::<Mirror>(|p| p.of::<Ledger>().sends::<Ledger, Credit>())
         .saga::<Move>(Move::wire)
+        .decision::<settle::Settle>(|d| d.reads::<Ledger>())
+        .policy::<settle::Settler>(|p| p.of::<Ledger>().decides::<settle::Settle>())
+        .saga::<settle::Escrow>(settle::Escrow::wire)
         .vault(Vault::root(VAULT_ROOT))
         .aggregate::<profile::Profile>(|a| {
             a.handles::<profile::Name>()

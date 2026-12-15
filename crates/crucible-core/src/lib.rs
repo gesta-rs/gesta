@@ -25,6 +25,7 @@ extern crate self as crucible_core;
 
 mod address;
 pub mod bindings;
+mod decision;
 pub mod directory;
 mod domain;
 mod error;
@@ -44,6 +45,10 @@ pub use bindings::{Binding, BindingKind, RequiredBinding};
 /// `crucible-macros`.
 #[cfg(feature = "macros")]
 pub use crucible_macros::{Command, Event, aggregate, saga};
+pub use decision::{
+    DecideInput, Decided, Decision, DecisionBuilder, DecisionCx, DecisionKit, DecisionPart,
+    DecisionRead, Involves, Reads, Records,
+};
 pub use domain::{
     Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, MAX_TIMER_KEY_LEN,
     Millis, Policy, PolicyOf, View, ViewOf, When,
@@ -54,9 +59,9 @@ pub use json::{
     fingerprint,
 };
 pub use kit::{
-    AggregateKit, Commit, ConsumerKit, Control, Counts, EventMeta, HandleInput, Handled, Joiner,
-    MAX_MARKS, Mark, Message, Outcome, Outgoing, Path, Plan, Queued, Reaction, RecordInput, Report,
-    Route, SendMeta, StoredEvent, Target, Timer, TimerOp,
+    AggregateKit, Commit, ConsumerKit, Control, Counts, DecisionTag, EventMeta, Group, HandleInput,
+    Handled, Joiner, MAX_MARKS, Mark, Member, Message, Outcome, Outgoing, Path, Plan, Queued,
+    Reaction, RecordInput, Report, Route, SendMeta, Span, StoredEvent, Target, Timer, TimerOp,
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,

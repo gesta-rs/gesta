@@ -15,11 +15,14 @@
 //!   `Merged` to every source that sent `Go`, and applies deliveries as they arrive.
 
 use crucible_core::{
-    Address, ConsumerKit, Control, Mark, Message, Millis, ObjectKind, Outgoing, Path, StoredEvent,
-    StreamId,
+    Address, ConsumerKit, Control, DecisionTag, Group, Mark, Message, Millis, ObjectKind, Outgoing,
+    Path, StoredEvent, StreamId,
 };
 
-use super::{ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object, park::Staged};
+use super::{
+    ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object,
+    park::{Arriving, Staged},
+};
 use crate::{HostError, Note, PullAnswer, PullRequest, SqlConn, SqlValue, archive::SegmentRef};
 
 /// Job: apply a merging key's buffer.
@@ -101,6 +104,14 @@ impl Object {
             && self.model.plan(&self.view_target()).is_some_and(|plan| plan.path == Path::Merge)
     }
 
+    /// Wake a merging key's job: what it waits for may have arrived.
+    pub(super) fn wake_merge(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
+        if self.merge_state(conn)?.as_deref() == Some(MERGING) {
+            self.schedule_merge(conn, now)?;
+        }
+        Ok(())
+    }
+
     fn schedule_merge(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
         conn.exec(
             "INSERT INTO crucible_jobs (name, due_at) VALUES (?1, ?2)
@@ -110,14 +121,20 @@ impl Object {
         Ok(())
     }
 
+    /// Buffer `event` of `source`, at its stamp: a decision's events all stand at its last
+    /// stamp, so the merge reaches them together.
     fn buffer(
         &self,
         conn: &dyn SqlConn,
         source: &StreamId,
         event: &StoredEvent,
         marks: &[Mark],
+        group: Option<&Group>,
         history: bool,
     ) -> Result<(), HostError> {
+        if let Some(group) = group {
+            self.keep_group(conn, source, event.seq, group)?;
+        }
         if !marks.is_empty() {
             conn.exec(
                 "INSERT INTO crucible_merge_marks (source, seq, marks) VALUES (?1, ?2, ?3)
@@ -152,6 +169,7 @@ impl Object {
         source: &StreamId,
         event: &StoredEvent,
         marks: &[Mark],
+        group: Option<&Group>,
         now: Millis,
     ) -> Result<Option<Applied<Note>>, HostError> {
         match self.merge_state(conn)?.as_deref() {
@@ -164,7 +182,7 @@ impl Object {
             Some(_) => {}
         }
         self.check_storage(conn)?;
-        self.buffer(conn, source, event, marks, false)?;
+        self.buffer(conn, source, event, marks, group, false)?;
         Ok(Some(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? }))
     }
 
@@ -182,9 +200,12 @@ impl Object {
         match control {
             // A feed reaching a key that finished merging (a source listed late, or a rollback
             // gap) applies at once, out of merge order.
-            Control::Feed { source, event } if done => {
-                self.apply_events(conn, kit, &[(source.clone(), event.clone(), Vec::new())], now)
-            }
+            Control::Feed { source, event } if done => self.apply_events(
+                conn,
+                kit,
+                &[(source.clone(), event.clone(), Vec::new(), None)],
+                now,
+            ),
             Control::Feed { source, event } => {
                 if self.is_duplicate(conn, source, event.seq)? {
                     return Ok(Applied::new(Note::Duplicate));
@@ -195,7 +216,7 @@ impl Object {
                      ON CONFLICT (source) DO UPDATE SET cursor = MAX(cursor, excluded.cursor)",
                     &[source.to_string().into(), SqlValue::int(event.seq)],
                 )?;
-                self.buffer(conn, source, event, &[], true)?;
+                self.buffer(conn, source, event, &[], None, true)?;
                 match state.as_deref() {
                     None => self.set_merge_state(conn, WAITING)?,
                     Some(MERGING) => self.schedule_merge(conn, now)?,
@@ -307,7 +328,7 @@ impl Object {
                 self.store_pull(conn, answer)?;
             }
             let kit = self.consumer_kit()?;
-            let mut batch: Vec<(StreamId, StoredEvent, Vec<Mark>)> = Vec::new();
+            let mut batch: Vec<Arriving> = Vec::new();
             let mut blocked = None;
             while batch.len() < self.limits.merge_rows.max(1) {
                 if let Some(feed) = self.blocking_feed(conn)? {
@@ -323,20 +344,21 @@ impl Object {
                 let source = StreamId::parse(cols.str(0)?)
                     .ok_or_else(|| HostError::corrupt("a buffered event's source"))?;
                 let seq = cols.u64(1)?;
+                // A decision's events are one entry, taken together whatever the cap: the batch
+                // is one transaction, and an event left behind would show part of the decision.
                 let event: StoredEvent = cols.decode(2)?;
-                conn.exec(
-                    "DELETE FROM crucible_merge WHERE source = ?1 AND seq = ?2",
-                    &[source.to_string().into(), SqlValue::int(seq)],
-                )?;
-                let marks = conn.query(
-                    "DELETE FROM crucible_merge_marks WHERE source = ?1 AND seq = ?2 RETURNING marks",
-                    &[source.to_string().into(), SqlValue::int(seq)],
-                )?;
-                let marks: Vec<Mark> = match marks.first() {
-                    Some(row) => Cols::new(row, "buffered marks").decode(0)?,
-                    None => Vec::new(),
-                };
-                batch.push((source, event, marks));
+                if let Some(decision) = &event.meta.decision {
+                    match self.entry(conn, decision)? {
+                        Ok(entry) => batch.extend(entry),
+                        Err(why) => {
+                            blocked = Some(why);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Some(taken) = self.unbuffer(conn, &source, seq)? else { break };
+                batch.push(taken);
             }
             let mut alarm = if batch.is_empty() {
                 None
@@ -345,8 +367,8 @@ impl Object {
             };
             let step = match blocked {
                 Some(Blocked::Pull(request)) => MergeStep::Pull(request),
-                Some(Blocked::FeedEnd) => {
-                    // The `FeedEnd` on its way reschedules the job.
+                Some(Blocked::FeedEnd | Blocked::Member) => {
+                    // The `FeedEnd` or the member on its way reschedules the job.
                     conn.exec("DELETE FROM crucible_jobs WHERE name = ?1", &[MERGE_JOB.into()])?;
                     MergeStep::Idle
                 }
@@ -408,7 +430,7 @@ impl Object {
         self.check_storage(conn)?;
         for event in &answer.events {
             if event.seq > cursor && event.seq <= until {
-                self.buffer(conn, &answer.source, event, &[], true)?;
+                self.buffer(conn, &answer.source, event, &[], None, true)?;
             }
         }
         let more = !answer.done && answer.reached < until;
@@ -534,15 +556,16 @@ impl Object {
         &self,
         conn: &dyn SqlConn,
         kit: &dyn ConsumerKit,
-        events: &[(StreamId, StoredEvent, Vec<Mark>)],
+        events: &[Arriving],
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         self.check_storage(conn)?;
         let mut current = self.load_consumer(conn, kit)?;
         let before = current.state.clone();
         let mut staged = Staged::default();
-        for (source, event, marks) in events {
-            self.place(conn, kit, &mut current, &mut staged, source, event, marks, now)?;
+        for (source, event, marks, group) in events {
+            let group = group.as_ref();
+            self.place(conn, kit, &mut current, &mut staged, source, event, marks, group, now)?;
         }
         if staged.applied > 0 {
             self.release_parked(conn, kit, &mut current, &mut staged, now)?;
@@ -551,8 +574,116 @@ impl Object {
     }
 }
 
+impl Object {
+    /// The decision `decision`'s events buffered here, in `(hlc, stream, seq)` order, once every
+    /// one of them that reaches this key is here; else why not. A part's events are all here
+    /// once its source's feed is past them (or holds no more history, or does not exist), and
+    /// every member a live delivery's group names is here, applied or dead-lettered. With a dead
+    /// member, every event of the entry carries the group, so the key dead-letters it too.
+    fn entry(
+        &self,
+        conn: &dyn SqlConn,
+        decision: &DecisionTag,
+    ) -> Result<Result<Vec<Arriving>, Blocked>, HostError> {
+        for span in &decision.parts {
+            let feed = conn.query(
+                "SELECT cursor, until, more FROM crucible_feeds WHERE source = ?1",
+                &[span.stream.to_string().into()],
+            )?;
+            let Some(row) = feed.first() else { continue };
+            let cols = Cols::new(row, "feed");
+            let (cursor, until, more) = (cols.u64(0)?, cols.u64(1)?, cols.u64(2)? == 1);
+            if more && cursor < span.last {
+                return Ok(Err(Blocked::Pull(PullRequest {
+                    target: self.view_target(),
+                    key: self.name.clone(),
+                    source: span.stream.clone(),
+                    after: cursor,
+                    until,
+                    limit: self.limits.feed_page.max(1),
+                })));
+            }
+        }
+        let rows = conn.query(
+            "SELECT source, seq, event FROM crucible_merge WHERE hlc = ?1",
+            &[SqlValue::int(decision.hlc)],
+        )?;
+        let mut members = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let cols = Cols::new(row, "merge buffer");
+            let event: StoredEvent = cols.decode(2)?;
+            if event.meta.decision.as_ref().is_some_and(|tag| tag.tx == decision.tx) {
+                let source = StreamId::parse(cols.str(0)?)
+                    .ok_or_else(|| HostError::corrupt("a buffered event's source"))?;
+                members.push((source, cols.u64(1)?));
+            }
+        }
+        let mut dead = None;
+        for (source, seq) in &members {
+            let Some(group) = self.group_of(conn, source, *seq)? else { continue };
+            for member in &group.members {
+                let (source, seq) = (&member.source, member.seq);
+                let buffered = conn.query(
+                    "SELECT 1 FROM crucible_merge WHERE source = ?1 AND seq = ?2",
+                    &[source.to_string().into(), SqlValue::int(seq)],
+                )?;
+                if !buffered.is_empty() || self.is_duplicate(conn, source, seq)? {
+                    continue;
+                }
+                let skipped = conn.query(
+                    "SELECT 1 FROM crucible_skipped WHERE source = ?1 AND seq = ?2",
+                    &[source.to_string().into(), SqlValue::int(seq)],
+                )?;
+                if skipped.is_empty() {
+                    return Ok(Err(Blocked::Member));
+                }
+                dead = Some(group.clone());
+            }
+        }
+        let mut entry = Vec::with_capacity(members.len());
+        for (source, seq) in &members {
+            if let Some((source, event, marks, _)) = self.unbuffer(conn, source, *seq)? {
+                entry.push((source, event, marks, dead.clone()));
+            }
+        }
+        entry.sort_by(|(a, x, ..), (b, y, ..)| (x.meta.hlc, a, x.seq).cmp(&(y.meta.hlc, b, y.seq)));
+        Ok(Ok(entry))
+    }
+
+    /// Take event `seq` of `source` out of the merge buffer, with its marks and its group.
+    fn unbuffer(
+        &self,
+        conn: &dyn SqlConn,
+        source: &StreamId,
+        seq: u64,
+    ) -> Result<Option<Arriving>, HostError> {
+        let taken = conn.query(
+            "DELETE FROM crucible_merge WHERE source = ?1 AND seq = ?2 RETURNING event",
+            &[source.to_string().into(), SqlValue::int(seq)],
+        )?;
+        let Some(row) = taken.first() else { return Ok(None) };
+        let event: StoredEvent = Cols::new(row, "merge buffer").decode(0)?;
+        let marks = conn.query(
+            "DELETE FROM crucible_merge_marks WHERE source = ?1 AND seq = ?2 RETURNING marks",
+            &[source.to_string().into(), SqlValue::int(seq)],
+        )?;
+        let marks: Vec<Mark> = match marks.first() {
+            Some(row) => Cols::new(row, "buffered marks").decode(0)?,
+            None => Vec::new(),
+        };
+        let group = conn.query(
+            "DELETE FROM crucible_grouped WHERE source = ?1 AND seq = ?2 RETURNING grp",
+            &[source.to_string().into(), SqlValue::int(seq)],
+        )?;
+        let group = group.first().map(|row| Cols::new(row, "group").decode(0)).transpose()?;
+        Ok(Some((source.clone(), event, marks, group)))
+    }
+}
+
 /// Why a merge step stopped short.
 enum Blocked {
     Pull(PullRequest),
     FeedEnd,
+    /// A decision's live delivery names a member that has not arrived.
+    Member,
 }

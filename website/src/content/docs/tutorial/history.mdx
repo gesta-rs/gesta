@@ -58,8 +58,8 @@ stands in for R2 with an in-memory archive. One `given` writes the account's 31 
 
 Whenever it holds 15 rows or more locally (5 to keep and a whole segment of 10), the account seals
 its oldest 10. It sealed rows 1 to 10, then 11 to 20, and keeps 21 to 31 locally. Reading the stream returns all 31 events in order: the segments
-first, each checked against its checksum, then the local rows. The summary view's inbox was archived
-the same way.
+first, each checked against its checksum, then the local rows. The inboxes of the summary view and the
+owner's balance were archived the same way.
 
 ## Refold archived history
 

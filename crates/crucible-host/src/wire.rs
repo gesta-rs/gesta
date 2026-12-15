@@ -57,6 +57,19 @@ pub struct Receipt {
     /// or for a command that recorded nothing, the latest before it. The token carries it too.
     #[serde(default)]
     pub hlc: u64,
+    /// A decision's parts, one per instance it involved, the primary's first; empty for a
+    /// command. `stream`, `version` and `events` above are the primary's part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// What a decision recorded on one instance ([`Receipt::parts`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub stream: StreamId,
+    /// The instance's version after the part: its events are the last `events` before it.
+    pub version: u64,
+    pub events: u64,
 }
 
 impl Receipt {

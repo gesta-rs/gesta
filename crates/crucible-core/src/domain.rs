@@ -3,8 +3,9 @@ use std::{cell::RefCell, collections::BTreeMap, fmt::Debug};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Json, KitError, StreamId,
+    Decision, Json, KitError, StreamId,
     bindings::{Binding, Queue},
+    decision::PendingDecide,
     json::derive_id,
 };
 
@@ -100,7 +101,7 @@ pub trait Aggregate: Sized + 'static {
     /// Bump when `State`'s shape or `evolve` changes: hosts discard the stored snapshot and refold
     /// the state from the instance's own event log.
     const STATE_REV: u32 = 1;
-    type State: Serialize + DeserializeOwned + Clone + Debug;
+    type State: Serialize + DeserializeOwned + Clone + Debug + 'static;
     type Event: Event;
 
     fn initial() -> Self::State;
@@ -283,6 +284,7 @@ pub trait PolicyOf<A: Aggregate>: Policy {
 #[derive(Debug, Default)]
 pub struct Effects {
     pub(crate) sends: Vec<PendingSend>,
+    pub(crate) decides: Vec<PendingDecide>,
     pub(crate) enqueues: Vec<(&'static str, Json)>,
     pub(crate) timers: Vec<PendingTimer>,
     pub(crate) forgets: Vec<String>,
@@ -329,6 +331,20 @@ impl Effects {
     {
         if let Some(send) = self.pending::<A, C>(id, &command) {
             self.sends.push(send);
+        }
+    }
+
+    /// Send decision `D` with `command` ([`crate::Decision`]); declare it with
+    /// `PolicyBuilder::decides`. It goes to the decision's primary, the instance its command
+    /// involves whose object name sorts first, under an id derived from the event as a send's
+    /// is, so a redelivered event decides once. A command that involves no instance fails the
+    /// reaction.
+    pub fn decide<D: Decision>(&mut self, command: D::Command) {
+        match PendingDecide::new::<D>(&command) {
+            Ok(decide) => self.decides.push(decide),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
         }
     }
 
@@ -405,6 +421,7 @@ impl Effects {
 
     pub fn is_empty(&self) -> bool {
         self.sends.is_empty()
+            && self.decides.is_empty()
             && self.enqueues.is_empty()
             && self.timers.is_empty()
             && self.forgets.is_empty()

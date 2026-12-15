@@ -36,7 +36,7 @@ These are answers, not failures.
 
 | status | when | body |
 |---|---|---|
-| `200` | the command was accepted, now or earlier under the same `Idempotency-Key` (then `receipt.duplicate` is `true`) | `{"outcome": "accepted", "receipt": …}` |
+| `200` | the command was accepted, now or earlier under the same `Idempotency-Key` (then `receipt.duplicate` is `true`). A decision's receipt names each instance's events in `parts` | `{"outcome": "accepted", "receipt": …}` |
 | `422` | `decide` rejected the command; nothing was written | `{"outcome": "rejected", "rejection": …}` |
 | `409` | this aggregate instance already accepted a different command under the same `Idempotency-Key`: another command name, payload or context | `{"outcome": "command_id_reused", "command_id": …}` |
 | `200` | a view read, or a read after a token once the view key has caught up | `{"version": …, "state": …}` |
@@ -56,10 +56,11 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `InvalidCommandId` | the `Idempotency-Key` is empty, over 128 bytes, not printable ASCII without spaces, or starts with `~` | no |
 | `400` | `ObjectNameTooLong` | the id or key makes an object name (`{model}.{kind}:{name}/{key}`) over 1,024 bytes; the front refuses it before any object is reached | no |
 | `400` | `Kit(Decode)` | the body does not decode as the command; or stored state or events do not decode as the current types (a shape change without a revision bump) | no |
-| `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name | no |
+| `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name, or the model has no decision of that name | no |
+| `400` | `TooManyParticipants` | the decision's command involves more than 16 instances | no |
 | `400` | `ClockDrift` | the stamp of the command's `crucible-after` token is more than 60 s ahead of the object's clock | no |
 | `400` | `TooManyMarks` | the command's `crucible-after` token carries more than 512 marks | no |
-| `400` | `Sealed` | a sealed value in the command is malformed, names a subject that is not 1 to 128 bytes of `[A-Za-z0-9._:-]`, or takes a form only the object writes: a `box`, an `o:` subject or `forgotten`. Clients send `plain`. No message quotes a value | no |
+| `400` | `Sealed` | a sealed value in the command is malformed, names a subject that is not 1 to 128 bytes of `[A-Za-z0-9._:-]`, or takes a form only the object writes: a `box`, an `o:` subject or `forgotten`. Clients send `plain`. A decision's command may not seal with `Sealed::own`: a decision has no one instance to own a value. No message quotes a value | no |
 | `400` | `TooManySubjects` | the command's plain sealed values name more than 16 named subjects | no |
 | `400` | `NoVault` | the command carries a sealed value, and the model declares no vault | no |
 | `400` | bad request | `GET /view/…?reveal=1` on a router without `Router::reveal_views` | no |
@@ -84,6 +85,10 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `503` | `Archive` | an archived history segment could not be read: missing, unreadable, not matching its checksum, or no archive bucket bound | yes |
 | `503` | `Refolding` | the object is rebuilding its state from a long or archived history after a revision bump; the message gives the progress | yes, `defer` 5000 (`Retry-After: 5`) |
 | `503` | `VaultUnavailable` | the vault's root keys are not loaded, or a subject's key could not be fetched from its key object | yes |
+| `503` | `Held` | the instance takes part in a decision that is not decided yet: it refuses commands, and other decisions, until it is | yes, `defer` 1000 (`Retry-After: 1`) |
+| `503` | `Pending` | the decision under this `Idempotency-Key` is held and not decided yet; the primary finishes it | yes, `defer` 1000 (`Retry-After: 1`) |
+| `503` | `Contended` | every attempt of the decision (8) met a held instance, or one whose version moved since it was read | yes |
+| `503` | `Unreachable` | a decision's participant did not answer, or answered something that is not an answer | yes |
 | `503` | `UnknownTarget` | a backfill message named a consumer the object's build does not route to: the object still runs an older build, during a rollout | yes, `defer` 30000 |
 | `507` | `StorageFull` | the object's storage has reached `CRUCIBLE_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
 

@@ -54,6 +54,17 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Mark**: a cause a message carries: a view key or projection that must have applied
   `(source, seq)` first. A view key **parks** an event until its causes are applied (15 minutes at
   most); a projection's batch waits for them.
+- **Decision**: one command decided against several aggregate instances (`involves`, at most 16),
+  recording events on each; every event commits or none does. Clients (`DomainExt::decide`),
+  policies (`Effects::decide`) and sagas (`Steps::decide`) send one. The **primary** is the
+  involved instance whose name sorts first: it reads the others, decides, holds the attempt in
+  `crucible_decisions` and commits; its local commit is the commit point. Each other instance is a
+  **participant**: its prepare keeps an **intent** (`crucible_intents`) until the outcome reaches it
+  in lane `decide:{participant}`. A held instance refuses commands and other decisions with 503
+  `Held`.
+- **Group**: a decision's events that reach one ordered view key. The key parks the members
+  (`crucible_grouped`) until all have arrived, then applies them in one transaction, so a read never
+  shows part of a decision.
 - **Client**: code outside the objects reaches them through `Domain` (`Memory`, the Worker's
   `Client`, `crucible-client`'s `Http`) and its typed calls, `DomainExt`.
 - **Sealed value**: personal data in a `Sealed<T>` field. A client sends it `plain`; the aggregate's

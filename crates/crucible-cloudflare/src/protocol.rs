@@ -35,6 +35,16 @@ pub(crate) const REVEAL: &str = "/reveal";
 pub(crate) const KEY: &str = "/key";
 /// A key object forgets its subject ([`crucible_host::Object::key_forget`]).
 pub(crate) const FORGET: &str = "/forget";
+/// A client's decision, at its primary, which drives it ([`crucible_host::decision::drive`]):
+/// answered as a command is.
+pub(crate) const DECIDE: &str = "/decide";
+/// A decision's read of a participant ([`crucible_host::Object::decision_read`]).
+pub(crate) const DECISION_READ: &str = "/decision/read";
+/// A participant prepares its part of an attempt ([`crucible_host::Object::prepare_decision`]).
+pub(crate) const PREPARE: &str = "/prepare";
+/// A participant asks the primary what became of an attempt
+/// ([`crucible_host::Object::decision_outcome`]).
+pub(crate) const OUTCOME: &str = "/outcome";
 /// Most object ids one touch request takes.
 pub const MAX_TOUCH_IDS: usize = 100;
 
@@ -60,6 +70,12 @@ pub(crate) struct RecordRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RevealBoxes {
     pub boxes: Vec<String>,
+}
+
+/// The attempt a participant asks about ([`OUTCOME`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct OutcomeRequest {
+    pub tx: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

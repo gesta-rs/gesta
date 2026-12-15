@@ -55,7 +55,8 @@ Every handler is pure and synchronous, as `decide` is, and must not panic.
 
 The macro also generates `wire`. Register the saga with it:
 `.saga::<Payment>(Payment::wire)`. `wire` declares each aggregate the saga reads (one per
-`#[keys]`) and each command it sends (one per `#[reply]` or `#[rejected]` command).
+`#[keys]`), each command it sends (one per `#[reply]` or `#[rejected]` command) and each
+decision it sends (one per `#[reply(decision = D)]` or `#[rejected(decision = D)]`).
 
 The builder refuses a saga that reads no aggregate, and one that sends a command its target does
 not handle. A step that sends a command `wire` did not declare fails with 500, and is
@@ -67,12 +68,14 @@ dead-lettered.
 state:
 
 - `steps.send::<A, C>(id, command)` sends command `C` to aggregate `A`'s instance `id`.
+- `steps.decide::<D>(command)` sends a [decision](/concepts/decisions/). Its reply and rejection
+  are heard once, as a command's are, by `#[reply(decision = D)]` and `#[rejected(decision = D)]`.
 - `steps.schedule(key, when)` sets timer `key` to fire at `when`
   ([Timers](/concepts/timers/)). Scheduling a key that has a pending timer replaces it.
 - `steps.cancel(key)` cancels timer `key`. Cancelling a key with no pending timer does nothing.
 - `steps.finish()` finishes the saga.
 
-A sent command's id is numbered from the saga's name, its key and how many commands it has sent,
+A sent command's or decision's id is numbered from the saga's name, its key and how many it has sent,
 in the reserved `~` namespace. A step that runs again sends the same command with the same id, and
 the aggregate returns its first receipt. The command carries the saga's correlation id.
 

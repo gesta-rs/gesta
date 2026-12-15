@@ -107,6 +107,17 @@ carry no marks, so effects reach them as they arrive. Each source is still appli
 read after a token still waits for the token's events.
 A `keyed_by_source()` view needs no marks: each key is fed by one stream.
 
+## Decisions are applied whole
+
+A [decision](/concepts/decisions/) records events on several aggregate instances in one step. An
+ordered key that two or more of them reach keeps each until the others arrive, then applies them in
+one transaction. The bank's `OwnerBalance` sums an owner's accounts, and a move between two of them
+never shows as money missing from one. A read after the decision's receipt token waits for all of
+them.
+
+An `unordered()` view applies each instance's part as it arrives, and may show part of a decision.
+A `keyed_by_source()` view's key is fed by one instance, so it sees that instance's part only.
+
 ## Hot keys
 
 Each key is one object, and one object handles about 1,000 requests a second. A key fed by many

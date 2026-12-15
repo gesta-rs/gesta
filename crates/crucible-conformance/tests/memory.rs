@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crucible_conformance::{Failure, Harness, failure, fixture, run_all};
 use crucible_core::{Address, Millis};
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, Domain, ReadAfter, RunStatus, Snapshot, Token,
-    Touched,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, ReadAfter, RunStatus,
+    Snapshot, Token, Touched,
 };
 use crucible_memory::{Faults, JournalEntry, Limits, Memory, MemoryError};
 
@@ -37,6 +37,10 @@ impl Domain for InMemory {
         request: &CommandRequest,
     ) -> Result<CommandResponse, MemoryError> {
         self.memory.command(target, request).await
+    }
+
+    async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, MemoryError> {
+        Domain::decision(&self.memory, request).await
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, MemoryError> {
@@ -122,7 +126,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 26);
+    assert_eq!(report.results.len(), 30);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

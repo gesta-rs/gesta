@@ -18,15 +18,17 @@ no state of its own.
 - `effects.send::<A, C>(id, command)` sends command `C` to aggregate `A`'s instance `id`;
 - `effects.enqueue(QUEUE, &message)` puts a message on a queue ([Queues](/concepts/queues/));
 - `effects.schedule::<A, C>(key, when, id, command)` sends the command later, unless
-  `effects.cancel(key)` cancels it first ([Timers](/concepts/timers/#a-policys-timers)).
+  `effects.cancel(key)` cancels it first ([Timers](/concepts/timers/#a-policys-timers));
+- `effects.decide::<D>(command)` sends a [decision](/concepts/decisions/) to the instances it
+  involves.
 
 `react` is pure and must not panic. It does nothing itself: its effects are written to the policy
 object's outbox, in the transaction that marks the event applied, and delivered from there.
 
 Register the policy with what it reads and everything it may do:
 `.policy::<Fulfilment>(|p| p.of::<Order>().sends::<Item, Reserve>())`. A send not declared with
-`sends`, or an enqueue to a queue not declared with `enqueues`, fails the delivery and dead-letters
-it.
+`sends`, an enqueue to a queue not declared with `enqueues`, or a decision not declared with
+`decides`, fails the delivery and dead-letters it.
 
 Like a view, a policy routes each event to a key with `keys`, by default the aggregate instance's
 id. Each policy key is an object, and it applies one stream's events in order.
@@ -78,3 +80,11 @@ tests, so old events never re-run side effects.
 
 A policy registered after history exists acts on new events only. Unlike views and projections,
 policies are never [backfilled](/concepts/backfill/).
+
+## Decisions reach a policy in parts
+
+A [decision](/concepts/decisions/) records events on several instances. A policy reacts to each
+instance's events as they reach it, as it would to any commit, and may react to one part before
+another instance has recorded its own. A policy that must not react to a decision checks the event:
+the bank's `Transfers` policy skips a `TransferredOut` that a move recorded (`moved: true`), since
+the move recorded the money's arrival too.

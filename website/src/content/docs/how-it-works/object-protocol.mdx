@@ -51,16 +51,25 @@ Every object creates the same tables on its first write; each kind uses the ones
 
 | Table | Used by | Holds |
 |---|---|---|
-| `crucible_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock |
-| `crucible_events` | aggregates | The event log: `seq` from 1, `kind`, `rev`, payload, command and correlation ids, `at`, `hlc` |
-| `crucible_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc` |
+| `crucible_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock, its count of decision attempts |
+| `crucible_events` | aggregates | The event log: `seq` from 1, `kind`, `rev`, payload, command and correlation ids, `at`, `hlc`, and the decision that recorded it |
+| `crucible_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc`, and a decision's parts |
 | `crucible_outbox` | aggregates, policies | Messages to deliver: target, body, attempts, `next_at`, last error |
 | `crucible_dead` | aggregates, policies | Messages that ran out of attempts or failed for good |
 | `crucible_checkpoints` | views, policies | The last `seq` applied from each source stream |
 | `crucible_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
-| `crucible_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `archive`, `refold` |
+| `crucible_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask` |
 | `crucible_segments` | aggregates, views | Archived ranges of the log: key, checksum, size, pending or sealed |
 | `crucible_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
+| `crucible_parked` | views | Events waiting for their causes ([Causal parking](/how-it-works/causal-parking/)) |
+| `crucible_keys` | aggregates, key objects | Data keys of sealed values, wrapped, and tombstones ([Crypto-shredding](/how-it-works/crypto-shredding/)) |
+| `crucible_decisions` | aggregates | A decision's attempts at their primary: the plan, held, committed or aborted, and the outcomes still unacknowledged |
+| `crucible_intents` | aggregates | A participant's prepared part of an attempt, until its outcome arrives |
+| `crucible_grouped` | views | The group of each decision member a key holds ([Two-phase commit](/how-it-works/two-phase-commit/#groups)) |
+
+Backfill keeps its cursors, directory listings, runs and merge buffers in tables of its own
+(`crucible_routed`, `crucible_dir`, `crucible_run`, `crucible_merge` and others), described on
+[Backfill](/how-it-works/backfill/).
 
 An aggregate's `version` is its stream position. A view's or policy's `version` counts the events it
 has applied. A view's inbox position equals its version after applying that row, so positions stay
@@ -96,7 +105,7 @@ answers its initial state at version 0, and no tables are created.
 
 ## Schema upgrades in place
 
-The table layout has a version, `SCHEMA_VERSION`, now 3. It is stored in `crucible_meta.schema`.
+The table layout has a version, `SCHEMA_VERSION`, now 7. It is stored in `crucible_meta.schema`.
 An object checks it before the first operation that touches its tables:
 
 - **Same version:** nothing to do.
@@ -106,10 +115,16 @@ An object checks it before the first operation that touches its tables:
 - **Newer:** refused with `HostError::SchemaTooNew` (500). After a rollback to older code, objects
   that newer code upgraded answer 500 rather than being misread.
 
-Version 2 added the receipt's token. Version 3 added causal stamps to `crucible_meta`,
-`crucible_events` and `crucible_receipts`. Events stored before version 3 keep a stamp of 0, which
-reads as their commit time. New tables need no upgrade step: `CREATE TABLE IF NOT EXISTS` runs
-first.
+| Version | Added |
+|---|---|
+| 2 | the receipt's token |
+| 3 | causal stamps in `crucible_meta`, `crucible_events` and `crucible_receipts`; events stored before keep 0, which reads as their commit time |
+| 4 | catch-up cursors; the upgrade marks every route of the running build live |
+| 5 | outbox lanes; every row staged before is a delivery, in the lane to its target |
+| 6 | keys of sealed values; a saga's cleanup job is renamed `retire` |
+| 7 | decisions: the attempt counter, a receipt's parts, each event's decision, and three tables |
+
+New tables need no upgrade step: `CREATE TABLE IF NOT EXISTS` runs first.
 
 Upgrades add columns; they never rewrite stored history. A change to an event's shape goes through
 a revision and an upcaster, applied when the event is read. See

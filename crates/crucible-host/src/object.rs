@@ -12,6 +12,7 @@ use crate::ingress::{self, SealKeys, SealPlan, Site};
 use crate::vault::{DataKey, Unlocked, Wrapped};
 
 mod control;
+mod decide;
 mod discover;
 mod keys;
 mod merge;
@@ -138,6 +139,16 @@ pub struct Limits {
     /// ([`crate::vault::KeyCache`]). Within it, a command may still seal under a key forgotten
     /// since: its box never opens. Reveals never use the cache.
     pub key_cache: Millis,
+    /// The most instances one decision may involve (16).
+    pub max_participants: usize,
+    /// Attempts a decision's request makes before answering 503 `Contended` (8).
+    pub decide_attempts: u32,
+    /// How long a participant holds its intent before asking the primary for the outcome
+    /// (10 s, `CRUCIBLE_HOLD_TIMEOUT_MS`).
+    pub hold_timeout: Millis,
+    /// How long after its hold the primary's `decide` job finishes an attempt whose request
+    /// has not (1 s).
+    pub finish_after: Millis,
 }
 
 impl Default for Limits {
@@ -167,6 +178,10 @@ impl Default for Limits {
             directory: Shape::default(),
             max_subjects: 16,
             key_cache: 60_000,
+            max_participants: 16,
+            decide_attempts: 8,
+            hold_timeout: 10_000,
+            finish_after: 1_000,
         }
     }
 }
@@ -318,11 +333,32 @@ pub struct Warnings {
     /// Parked events applied out of order after [`Limits::park_timeout`]: their cause never
     /// arrived.
     pub overdue: usize,
+    /// A decision's parts applied past [`Limits::max_commit_bytes`]: decided, so not refused.
+    pub oversized_parts: usize,
 }
 
 impl Warnings {
     pub fn any(&self) -> bool {
-        self.dropped_marks > 0 || self.overdue > 0
+        self.dropped_marks > 0 || self.overdue > 0 || self.oversized_parts > 0
+    }
+}
+
+/// How [`Object::persist`] stores a commit's receipt.
+#[derive(Clone, Copy)]
+struct Persisting<'a> {
+    command_id: &'a str,
+    print: &'a str,
+    /// A decision's token, listing every part's marks; `None`: this commit's own.
+    token: Option<&'a str>,
+    /// A decision's parts, for the primary's receipt.
+    parts: &'a [crate::Part],
+    /// A participant's part: applied whatever its size, its receipt kept only if the id is free.
+    part: bool,
+}
+
+impl<'a> Persisting<'a> {
+    fn command(command_id: &'a str, print: &'a str) -> Self {
+        Self { command_id, print, token: None, parts: &[], part: false }
     }
 }
 
@@ -417,6 +453,12 @@ impl Object {
         self.warnings.set(warnings);
     }
 
+    fn oversized_part(&self) {
+        let mut warnings = self.warnings.get();
+        warnings.oversized_parts += 1;
+        self.warnings.set(warnings);
+    }
+
     fn overdue(&self, count: usize) {
         let mut warnings = self.warnings.get();
         warnings.overdue = warnings.overdue.saturating_add(count);
@@ -461,28 +503,10 @@ impl Object {
         keys: &SealKeys,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
-        check_command_id(&request.meta.command_id)?;
-        let ahead = hlc::millis(request.meta.hlc).saturating_sub(now);
-        if ahead > self.limits.max_drift {
-            return Err(HostError::ClockDrift { ahead, limit: self.limits.max_drift });
-        }
-        let marks = request.meta.marks.len();
-        if marks > crucible_core::MAX_MARKS {
-            return Err(HostError::TooManyMarks { marks, limit: crucible_core::MAX_MARKS });
-        }
-        // A caller's marks may name view keys only. A view key gives up on a cause that never
-        // comes ([`Limits::park_timeout`]); a projection's batch would wait for it forever.
-        let viewed;
-        let meta = if request.meta.marks.iter().all(|mark| mark.target.starts_with("view:")) {
-            &request.meta
-        } else {
-            let marks = request.meta.marks.iter().filter(|mark| mark.target.starts_with("view:"));
-            viewed = SendMeta { marks: marks.cloned().collect(), ..request.meta.clone() };
-            &viewed
-        };
+        let meta = self.admit(&request.meta, now)?;
         let plan = self.plan(&request.payload)?;
         let command = Ingressing { payload: &request.payload, plan: &plan, keys };
-        self.guard(|| self.handle_parts(conn, &request.command, command, meta, now))
+        self.guard(|| self.handle_parts(conn, &request.command, command, &meta, now))
     }
 
     /// Append already-decided events (imports, story `given`). Idempotent by `meta.command_id`.
@@ -537,6 +561,7 @@ impl Object {
             if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
                 return Ok(Applied::new(response));
             }
+            self.refuse_if_held(conn)?;
             self.check_storage(conn)?;
             let sealed = match sealing.seal(self, &all, &meta.command_id)? {
                 Cow::Owned(Json::Array(sealed)) => Cow::Owned(sealed),
@@ -552,9 +577,16 @@ impl Object {
                 meta,
                 now,
                 hlc: hlc::next(now, current.hlc, meta.hlc),
+                decision: None,
             })?;
             sealing.store(self, conn)?;
-            self.persist(conn, current.version, commit, &meta.command_id, &print, now)
+            self.persist(
+                conn,
+                current.version,
+                commit,
+                &Persisting::command(&meta.command_id, &print),
+                now,
+            )
         })
     }
 
@@ -574,6 +606,8 @@ impl Object {
         if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
             return Ok(Applied::new(response));
         }
+        // Held by a decision: refused at once, retryable.
+        self.refuse_if_held(conn)?;
         self.check_storage(conn)?;
         // Sealed once, here: `decide` and everything after it see boxes only.
         let payload = sealing.seal(self, ingressing.payload, &meta.command_id)?;
@@ -602,7 +636,8 @@ impl Object {
                     }
                     self.tombstone(conn, &format!("o:{}", self.name), now)?;
                 }
-                self.persist(conn, current.version, commit, &meta.command_id, &print, now)
+                let persisting = Persisting::command(&meta.command_id, &print);
+                self.persist(conn, current.version, commit, &persisting, now)
             }
         }
     }
@@ -648,7 +683,8 @@ impl Object {
         print: &str,
     ) -> Result<Option<CommandResponse>, HostError> {
         let rows = conn.query(
-            "SELECT fingerprint, version, events, reply, at, token, hlc FROM crucible_receipts WHERE command_id = ?1",
+            "SELECT fingerprint, version, events, reply, at, token, hlc, parts
+             FROM crucible_receipts WHERE command_id = ?1",
             &[command_id.into()],
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
@@ -671,6 +707,10 @@ impl Object {
                 token_overflowed: overflowed(&token),
                 token,
                 hlc: cols.u64(6)?,
+                parts: match cols.str(7)? {
+                    "" => Vec::new(),
+                    parts => serde_json::from_str(parts).map_err(HostError::corrupt)?,
+                },
             },
         }))
     }
@@ -680,14 +720,14 @@ impl Object {
         conn: &dyn SqlConn,
         before: u64,
         commit: crucible_core::Commit,
-        command_id: &str,
-        print: &str,
+        persisting: &Persisting<'_>,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
+        let Persisting { command_id, print, .. } = *persisting;
         let size = conn.database_size()?;
         let state = self.encode("state", &commit.state)?;
         // The object's clock after this commit: its last event's stamp (a commit that recorded
-        // nothing leaves it as it was).
+        // nothing leaves it as it was). A decision's part leaves it at the decision's last stamp.
         let stamp = commit.events.last().map(|event| event.meta.stamp());
         // The fence: a single-writer object should never see this fail, but if two writers ever
         // race (a platform bug), one of them must lose rather than fork the stream.
@@ -707,8 +747,9 @@ impl Object {
         let clock = Cols::new(row, "meta").u64(0)?;
         for event in &commit.events {
             conn.exec(
-                "INSERT INTO crucible_events (seq, kind, rev, payload, command_id, correlation_id, at, hlc)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO crucible_events
+                    (seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 &[
                     SqlValue::int(event.seq),
                     event.kind.as_str().into(),
@@ -718,6 +759,10 @@ impl Object {
                     event.meta.correlation_id.as_str().into(),
                     SqlValue::int(event.meta.at),
                     SqlValue::int(event.meta.hlc),
+                    match &event.meta.decision {
+                        Some(tag) => serde_json::to_string(tag).map_err(HostError::corrupt)?.into(),
+                        None => SqlValue::Null,
+                    },
                 ],
             )?;
         }
@@ -725,13 +770,26 @@ impl Object {
         let timers = commit.timers;
         self.dropped_marks(commit.dropped_marks);
         // Marks before lagging routes' deliveries are dropped: a read after the token waits
-        // until backfill has applied the write.
-        let token = Token::of_outbox(&commit.outbox).with_hlc(clock).encode();
+        // until backfill has applied the write. A decision's lists every part's.
+        let token = match persisting.token {
+            Some(token) => token.to_string(),
+            None => Token::of_outbox(&commit.outbox).with_hlc(clock).encode(),
+        };
+        let parts = match persisting.parts {
+            [] => String::new(),
+            parts => serde_json::to_string(parts).map_err(HostError::corrupt)?,
+        };
         let (outbox, discovering) =
             self.route_commit(conn, before, commit.version, commit.outbox, now)?;
+        // A participant's part keeps a receipt only if its id is free: the part was decided, and
+        // an id the caller also used for a command here must not refuse it.
+        let conflict = if persisting.part { "ON CONFLICT (command_id) DO NOTHING" } else { "" };
         conn.exec(
-            "INSERT INTO crucible_receipts (command_id, fingerprint, version, events, reply, at, token, hlc)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            &format!(
+                "INSERT INTO crucible_receipts
+                   (command_id, fingerprint, version, events, reply, at, token, hlc, parts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) {conflict}"
+            ),
             &[
                 command_id.into(),
                 print.into(),
@@ -741,6 +799,7 @@ impl Object {
                 SqlValue::int(now),
                 token.as_str().into(),
                 SqlValue::int(clock),
+                parts.into(),
             ],
         )?;
         let scheduled = conn.query(
@@ -761,7 +820,10 @@ impl Object {
         }
         // Measured rather than estimated: what the platform counts, fan-out and indexes included.
         let added = conn.database_size()?.saturating_sub(size);
-        if added > self.limits.max_commit_bytes {
+        if added > self.limits.max_commit_bytes && persisting.part {
+            // Decided: a participant must not refuse its part.
+            self.oversized_part();
+        } else if added > self.limits.max_commit_bytes {
             return Err(HostError::TooLarge {
                 what: format!("{} commit", self.name),
                 bytes: usize::try_from(added).unwrap_or(usize::MAX),
@@ -781,6 +843,7 @@ impl Object {
                     token_overflowed: overflowed(&token),
                     token,
                     hlc: clock,
+                    parts: persisting.parts.to_vec(),
                 },
             },
             alarm,
@@ -817,11 +880,18 @@ impl Object {
             }
             (
                 ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga,
-                Message::Event { source, event, marks },
-            ) => self.consume(conn, source, event, marks, now),
+                Message::Event { source, event, marks, group },
+            ) => self.consume(conn, source, event, marks, group.as_ref(), now),
             (ObjectKind::View, Message::Skipped { source, seq, error, projection: None }) => {
                 self.skipped(conn, source, *seq, error, now)
             }
+            (ObjectKind::Aggregate, Message::Decided { tx, committed }) => {
+                self.decided(conn, tx, *committed, now)
+            }
+            (_, Message::Decided { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a decision's outcome",
+            }),
             (ObjectKind::Key, Message::Forget { subject }) if *subject == self.address.key => {
                 let forgotten = self.key_forget(conn, now)?;
                 Ok(Applied { value: Note::Applied, alarm: forgotten.alarm })
@@ -840,6 +910,12 @@ impl Object {
             (_, Message::Command { .. }) => {
                 Err(HostError::WrongMessage { object: self.name.clone(), message: "a command" })
             }
+            // A decision needs calls to other objects: its platform runs it at the primary
+            // ([`crate::decision::drive`]), never in one transaction.
+            (_, Message::Decide { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a decision, which its platform runs",
+            }),
             (_, Message::Event { .. }) => {
                 Err(HostError::WrongMessage { object: self.name.clone(), message: "an event" })
             }
@@ -861,6 +937,7 @@ impl Object {
         source: &StreamId,
         event: &StoredEvent,
         marks: &[crucible_core::Mark],
+        group: Option<&crucible_core::Group>,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         let kit = self.consumer_kit()?;
@@ -868,13 +945,18 @@ impl Object {
         if self.is_duplicate(conn, source, event.seq)? {
             return Ok(Applied::new(Note::Duplicate));
         }
+        // Only a view key applies a decision's events together; to anyone else, a group is
+        // meaningless.
+        let group = group.filter(|_| self.address.kind == ObjectKind::View);
         // A view key waiting for, or merging, a backfill's history buffers live deliveries.
         if self.is_merge_key()
-            && let Some(buffered) = self.buffer_unless_done(conn, source, event, marks, now)?
+            && let Some(buffered) =
+                self.buffer_unless_done(conn, source, event, marks, group, now)?
         {
             return Ok(buffered);
         }
-        self.apply_events(conn, kit, &[(source.clone(), event.clone(), marks.to_vec())], now)
+        let arriving = (source.clone(), event.clone(), marks.to_vec(), group.cloned());
+        self.apply_events(conn, kit, &[arriving], now)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1081,11 +1163,13 @@ impl Object {
         now: Millis,
     ) -> Result<Option<Failed>, HostError> {
         let rows = conn.query(
-            "SELECT target, body, attempts FROM crucible_outbox WHERE id = ?1",
+            "SELECT target, body, attempts, lane FROM crucible_outbox WHERE id = ?1",
             &[id.into()],
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "outbox row");
+        // A decision's outcome is never given up on: a participant without it stays held.
+        let outcome = cols.str(3)?.starts_with(decide::DECIDED_LANE);
         if let Some(wait) = defer {
             // "Not yet" (the target is full, or refolding): wait, but it is no attempt.
             conn.exec(
@@ -1095,7 +1179,7 @@ impl Object {
             return Ok(Some(Failed::Deferred));
         }
         let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
-        if !retryable || attempts >= self.limits.max_attempts {
+        if !outcome && (!retryable || attempts >= self.limits.max_attempts) {
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
             conn.exec(
                 "INSERT INTO crucible_dead (target, body, attempts, error, at)
@@ -1210,13 +1294,14 @@ impl Object {
         })
     }
 
-    /// Up to `rows_per_lane` messages to `target`, in order, cut at `lane_bytes`.
-    fn lane(&self, conn: &dyn SqlConn, target: &str) -> Result<Option<Lane>, HostError> {
+    /// Up to `rows_per_lane` messages of lane `lane`, in order, cut at `lane_bytes`. The lane's
+    /// target is its rows': a delivery's lane is named by it, a decision's outcomes' lane is not.
+    fn lane(&self, conn: &dyn SqlConn, lane: &str) -> Result<Option<Lane>, HostError> {
         // Sizes first, so a lane of large messages is cut at `lane_bytes` without loading the
         // messages past the cut.
         let sizes = conn.query(
             "SELECT id, length(body) FROM crucible_outbox WHERE lane = ?1 ORDER BY id LIMIT ?2",
-            &[target.into(), SqlValue::int(self.limits.rows_per_lane as u64)],
+            &[lane.into(), SqlValue::int(self.limits.rows_per_lane as u64)],
         )?;
         let (mut last, mut bytes) = (None, 0usize);
         for row in &sizes {
@@ -1229,15 +1314,17 @@ impl Object {
         }
         let Some(last) = last else { return Ok(None) };
         let rows = conn.query(
-            "SELECT id, body FROM crucible_outbox WHERE lane = ?1 AND id <= ?2 ORDER BY id",
-            &[target.into(), last.into()],
+            "SELECT id, body, target FROM crucible_outbox WHERE lane = ?1 AND id <= ?2 ORDER BY id",
+            &[lane.into(), last.into()],
         )?;
         let mut items = Vec::with_capacity(rows.len());
+        let mut target = lane.to_string();
         for row in &rows {
             let cols = Cols::new(row, "outbox row");
             items.push(DeliverItem { id: cols.i64(0)?, message: cols.decode(1)? });
+            target = cols.str(2)?.to_string();
         }
-        Ok(Some(Lane { target: target.to_string(), items }))
+        Ok(Some(Lane { target, items }))
     }
 
     /// What this object's alarm would do at `now`, one piece at a time: for schedulers that
@@ -1303,11 +1390,16 @@ impl Object {
             for report in reports {
                 for id in &report.delivered {
                     let deleted = conn.query(
-                        "DELETE FROM crucible_outbox WHERE id = ?1 RETURNING body",
+                        "DELETE FROM crucible_outbox WHERE id = ?1 RETURNING body, lane",
                         &[(*id).into()],
                     )?;
                     let Some(row) = deleted.first() else { continue };
                     summary.delivered += 1;
+                    // A participant has its outcome: the attempt's row goes once all have.
+                    let cols = Cols::new(row, "outbox row");
+                    if cols.str(1)?.starts_with(decide::DECIDED_LANE) {
+                        self.told(conn, cols.str(0)?)?;
+                    }
                     // A saga hears what became of its command once: with the row.
                     if self.address.kind == ObjectKind::Saga
                         && let Some((_, outcome)) =
@@ -1373,7 +1465,15 @@ impl Object {
         outcome: Outcome,
         now: Millis,
     ) -> Result<(), HostError> {
-        let Message::Command { command, payload, .. } = sent else { return Ok(()) };
+        let (command, payload) = match sent {
+            Message::Command { command, payload, .. } => (command, payload),
+            // Heard by the handler of the decision's command, as a send's outcome is.
+            Message::Decide { decision, payload, .. } => match self.model.decision(&decision) {
+                Some(kit) => (kit.command().to_string(), payload),
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
         let body = serde_json::to_string(&Message::Outcome { command, payload, outcome })
             .map_err(HostError::corrupt)?;
         conn.exec(
@@ -2238,8 +2338,8 @@ impl Object {
                 return Ok(Vec::new());
             }
             let rows = conn.query(
-                "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc FROM crucible_events
-                 WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+                "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision
+                 FROM crucible_events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
                 &[SqlValue::int(after), SqlValue::int(limit as u64)],
             )?;
             rows.iter().map(event_from_row).collect()
@@ -2462,7 +2562,8 @@ impl Object {
         if meta.state_rev != kit.state_rev() {
             self.refold_inline(conn, Log::Events, &meta)?;
             let rows = conn.query(
-                "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc FROM crucible_events ORDER BY seq",
+                "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision
+                 FROM crucible_events ORDER BY seq",
                 &[],
             )?;
             let events = rows.iter().map(event_from_row).collect::<Result<Vec<_>, _>>()?;
@@ -2532,6 +2633,10 @@ fn event_from_row(row: &Row) -> Result<StoredEvent, HostError> {
             correlation_id: cols.str(5)?.to_string(),
             at: cols.u64(6)?,
             hlc: cols.u64(7)?,
+            decision: match row.get(8) {
+                None | Some(SqlValue::Null) => None,
+                Some(_) => Some(cols.decode(8)?),
+            },
         },
     })
 }

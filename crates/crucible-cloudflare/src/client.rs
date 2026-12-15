@@ -5,8 +5,8 @@ use crucible_core::{
     StreamId, check_command_id,
 };
 use crucible_host::{
-    CodecError, CommandRequest, CommandResponse, DeadLetter, Domain, DomainError, ReadAfter,
-    RevealError, RunStatus, Snapshot, Token, Touched,
+    CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, DomainError,
+    HostError, Limits, ReadAfter, RevealError, RunStatus, Snapshot, Token, Touched, decision,
     reveal::{self, Answer},
 };
 use serde::de::DeserializeOwned;
@@ -29,6 +29,7 @@ pub struct Client {
     namespace: ObjectNamespace,
     timeout: Duration,
     read_wait: Duration,
+    limits: Limits,
 }
 
 /// Why a [`Client`] call failed.
@@ -60,6 +61,16 @@ pub enum ClientError {
     Sealed(#[from] crucible_core::SealedError),
     #[error("the model has no vault")]
     NoVault,
+    /// Refused before any object was reached, as an object would refuse it: a decision that is
+    /// not the model's, a command that does not decode, or too many instances involved.
+    #[error("{error}")]
+    Refused { status: u16, error: String },
+}
+
+impl From<HostError> for ClientError {
+    fn from(error: HostError) -> Self {
+        ClientError::Refused { status: error.status(), error: error.to_string() }
+    }
 }
 
 impl From<CodecError> for ClientError {
@@ -97,6 +108,7 @@ impl ClientError {
             | ClientError::Sealed(_)
             | ClientError::NoVault => 400,
             ClientError::Call(error) => error.status(),
+            ClientError::Refused { status, .. } => *status,
             ClientError::Model(_)
             | ClientError::Binding(_)
             | ClientError::Encode(_)
@@ -126,7 +138,8 @@ impl Client {
             .durable_object(model.binding())
             .map_err(|e| ClientError::Binding(format!("{}: {e}", model.binding())))?;
         let config = Config::from_env(env);
-        Ok(Self { model, namespace, timeout: config.call_timeout, read_wait: config.read_wait })
+        let (timeout, read_wait, limits) = (config.call_timeout, config.read_wait, config.limits);
+        Ok(Self { model, namespace, timeout, read_wait, limits })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -277,6 +290,18 @@ impl Domain for Client {
         check_command_id(&request.meta.command_id)?;
         let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
         Ok(call(&stub, Method::Post, protocol::COMMAND, Some(request), self.timeout).await?)
+    }
+
+    /// Sent to the primary, the instance the command involves whose object name sorts first,
+    /// which drives every attempt.
+    async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, ClientError> {
+        check_command_id(&request.meta.command_id)?;
+        let names = decision::involved(&self.model, &self.limits, request)?;
+        let primary = names.first().and_then(|name| self.model.parse_object_name(name));
+        let primary =
+            primary.ok_or_else(|| ClientError::UnknownObject(request.decision.clone()))?;
+        let stub = self.stub(&primary, Some(ObjectKind::Aggregate))?;
+        Ok(call(&stub, Method::Post, protocol::DECIDE, Some(request), self.timeout).await?)
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {

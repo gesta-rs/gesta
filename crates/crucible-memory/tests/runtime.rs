@@ -483,8 +483,10 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!first.token.is_empty(), "two views follow the counter");
 
     // Turn it into what schema 1 wrote: receipts had no token column, nothing had a causal
-    // stamp (schema 3), and the outbox had no lanes (schema 5).
+    // stamp (schema 3), the outbox had no lanes (schema 5), and there were no decisions (7).
     for statement in [
+        "ALTER TABLE crucible_meta DROP COLUMN attempts",
+        "ALTER TABLE crucible_events DROP COLUMN decision",
         "DROP INDEX crucible_outbox_lane",
         "ALTER TABLE crucible_outbox DROP COLUMN lane",
         "CREATE INDEX crucible_outbox_target ON crucible_outbox (target, id)",
@@ -511,10 +513,20 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(SCHEMA_VERSION, 7);
     // v6: the keys of sealed values.
     let keys = db.query("SELECT COUNT(*) FROM crucible_keys", &[]).unwrap();
     assert_eq!(keys[0][0], SqlValue::int(0));
+    // v7: decisions and intents, a counter of attempts, and the parts of a decision's receipt.
+    let attempts = db.query("SELECT attempts FROM crucible_meta", &[]).unwrap();
+    assert_eq!(attempts[0][0], SqlValue::int(0));
+    let held = db.query(
+        "SELECT (SELECT COUNT(*) FROM crucible_decisions) + (SELECT COUNT(*) FROM crucible_intents)",
+        &[],
+    );
+    assert_eq!(held.unwrap()[0][0], SqlValue::int(0));
+    let parts = db.query("SELECT parts FROM crucible_receipts WHERE command_id = 'two'", &[]);
+    assert_eq!(parts.unwrap()[0][0], SqlValue::Text(String::new()));
     // Each staged row is in the lane to its target, none of them local.
     let lanes = object.lanes(&db).unwrap();
     assert!(lanes.iter().any(|(lane, _)| lane == "Test.view:Sum/all"), "{lanes:?}");

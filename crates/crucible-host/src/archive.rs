@@ -84,8 +84,17 @@ impl Log {
     /// The rows as stored, in segment column order.
     pub(crate) fn columns(self) -> &'static str {
         match self {
-            Log::Events => "seq, kind, rev, payload, command_id, correlation_id, at, hlc",
+            Log::Events => "seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision",
             Log::Inbox => "id, source, seq, event",
+        }
+    }
+
+    /// How many of [`Log::columns`] every segment row holds: a later column (`decision`) is
+    /// left out of a row where it is `NULL`, so a row encodes as it did before the column.
+    fn base_columns(self) -> usize {
+        match self {
+            Log::Events => 8,
+            Log::Inbox => 4,
         }
     }
 
@@ -175,7 +184,7 @@ pub(crate) fn encode(object: &str, log: Log, rows: &[Row]) -> Result<Vec<u8>, Ho
     let mut out = serde_json::to_vec(&header).map_err(HostError::corrupt)?;
     for row in rows {
         out.push(b'\n');
-        let values: Vec<serde_json::Value> = row
+        let mut values: Vec<serde_json::Value> = row
             .iter()
             .map(|value| match value {
                 SqlValue::Integer(n) => Ok((*n).into()),
@@ -184,6 +193,9 @@ pub(crate) fn encode(object: &str, log: Log, rows: &[Row]) -> Result<Vec<u8>, Ho
                 other => Err(HostError::corrupt(format!("unexpected log value {other:?}"))),
             })
             .collect::<Result<_, _>>()?;
+        while values.len() > log.base_columns() && values.last() == Some(&serde_json::Value::Null) {
+            values.pop();
+        }
         serde_json::to_writer(&mut out, &values).map_err(HostError::corrupt)?;
     }
     out.push(b'\n');
@@ -220,6 +232,19 @@ pub(crate) fn decode(
     for line in lines {
         let entry = match segment.log {
             Log::Events => {
+                let mut values: Vec<serde_json::Value> =
+                    serde_json::from_slice(line).map_err(|e| bad(format!("row: {e}")))?;
+                let decision = match values.len() {
+                    8 => None,
+                    9 => match values.pop() {
+                        Some(serde_json::Value::String(tag)) => Some(
+                            serde_json::from_str(&tag)
+                                .map_err(|e| bad(format!("decision: {e}")))?,
+                        ),
+                        _ => None,
+                    },
+                    n => return Err(bad(format!("a row of {n} columns"))),
+                };
                 let (seq, kind, rev, payload, command_id, correlation_id, at, hlc): (
                     u64,
                     String,
@@ -229,11 +254,12 @@ pub(crate) fn decode(
                     String,
                     u64,
                     u64,
-                ) = serde_json::from_slice(line).map_err(|e| bad(format!("row: {e}")))?;
+                ) = serde_json::from_value(serde_json::Value::Array(values))
+                    .map_err(|e| bad(format!("row: {e}")))?;
                 let source = own.cloned().ok_or_else(|| bad("events of no stream".into()))?;
                 let payload =
                     serde_json::from_str(&payload).map_err(|e| bad(format!("payload: {e}")))?;
-                let meta = EventMeta { command_id, correlation_id, at, hlc };
+                let meta = EventMeta { command_id, correlation_id, at, hlc, decision };
                 HistoryEntry {
                     position: seq,
                     source,

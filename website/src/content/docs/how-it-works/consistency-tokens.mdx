@@ -34,6 +34,11 @@ the command's.
 The stamp is the aggregate's causal clock after the commit. A client that sends it back with its
 next command has that command stamped later: see [Causal stamps](/how-it-works/causal-stamps/).
 
+A decision's receipt carries one token for every instance's part: the marks of every event the
+decision routes, from every instance, computed at the primary's hold. A read after it at any key
+the decision reached waits for all of the decision's events there
+([Two-phase commit](/how-it-works/two-phase-commit/#groups)).
+
 A token covers the command's own events and nothing else. It has no marks for policies or queues.
 It also does not follow reactions: a read after the token of an `Open` waits for `Opened`, not for
 the `Deposited` that the `WelcomeBonus` policy sends in response.
@@ -43,7 +48,7 @@ the `Deposited` that the `WelcomeBonus` policy sends in response.
 A token travels as text: `ct2.` followed by the unpadded base64url of a JSON object.
 
 ```text
-{"h":1809639014400000,"m":[["AccountSummary","a-1","Account/a-1",1]]}
+{"h":1809639014400000,"m":[["AccountSummary","a-1","Account/a-1",1],["OwnerBalance","a-1","Account/a-1",1]]}
 ```
 
 `h` is the stamp; `m` lists the marks as `[view, key, source, seq]`; `p`, left out when empty,

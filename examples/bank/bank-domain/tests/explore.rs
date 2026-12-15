@@ -8,7 +8,7 @@ use bank_domain::{
     model,
 };
 use crucible_core::{Address, Event, ObjectKind, SendMeta, StreamId, derive_id, directory::Shape};
-use crucible_host::{CommandRequest, CommandResponse, Limits};
+use crucible_host::{CommandRequest, CommandResponse, DecideRequest, Limits};
 use crucible_memory::{Bounds, Explorer, Memory, World};
 use serde_json::{Value, json};
 
@@ -297,3 +297,66 @@ fn a_payee_never_opened_is_refunded_once_under_every_schedule() {
     println!("{explored}");
     assert_eq!(*phases.borrow(), BTreeSet::from(["Refunded".to_string()]), "{explored}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Moves
+// ---------------------------------------------------------------------------------------------
+
+/// A [`bank_domain::Move`] as a client sends it.
+fn move_money(command_id: &str, from: &str, to: &str, amount: u64) -> DecideRequest {
+    DecideRequest {
+        decision: "Move".into(),
+        payload: json!({ "from": from, "to": to, "amount": amount }),
+        meta: SendMeta { command_id: command_id.into(), ..SendMeta::default() },
+    }
+}
+
+fn owner_balance(memory: &Memory, owner: &str) -> Result<u64, String> {
+    let snapshot = memory.read(&Address::view("OwnerBalance", owner)).map_err(|e| e.to_string())?;
+    snapshot.state["balance"].as_u64().ok_or_else(|| format!("{owner}: {snapshot:?}"))
+}
+
+const ANN: [&str; 3] = ["ann.1", "ann.2", "ann.3"];
+
+/// Ann's accounts and her balance. The moves can reach `ann.2` in either order, so its history
+/// differs between schedules; what it holds does not.
+fn anns_balances(memory: &Memory) -> Result<Value, String> {
+    let accounts = ANN.map(|id| balance(memory, id));
+    let accounts: Result<Vec<u64>, String> = accounts.into_iter().collect();
+    Ok(json!([accounts?, owner_balance(memory, "ann")?]))
+}
+
+// ANCHOR: explore-moves
+/// Two moves among Ann's accounts, the second racing the first's prepare and outcome. At every
+/// step, Ann's balance reads what she holds: no read shows a move half done.
+///
+/// No delivery faults by default: the decisions and groups searches in `crucible-memory` fault
+/// the same steps. `EXPLORE_FAULTS=1` adds them, about six minutes in a debug build.
+#[test]
+fn moves_among_an_owners_accounts_never_show_in_their_balance_under_every_schedule() {
+    let total = 100 + 3 * WELCOME_BONUS;
+    let explored = Explorer::new(model())
+        .limits(one_directory_node())
+        .bounds(Bounds { deviations: 1, faults: 0, crashes: 0, depth: 400 }.with_env())
+        .invariant(move |memory| match owner_balance(memory, "ann")? {
+            balance if balance == total => Ok(()),
+            balance => Err(format!("Ann's balance reads {balance}, not {total}")),
+        })
+        .fingerprint(anns_balances)
+        .check(|memory| match anns_balances(memory)? {
+            balances if balances == json!([[80, 35, 15], 130]) => Ok(()),
+            balances => Err(format!("{balances}")),
+        })
+        .explore(|world| {
+            open(world, &ANN, 100);
+            // The first request ends once it holds, so the second races what follows.
+            let first = world.decide_once(&move_money("move-1", "ann.1", "ann.2", 30));
+            assert!(first.is_err(), "{first:?}");
+            accepted(world.decide(&move_money("move-2", "ann.2", "ann.3", 5)).unwrap());
+            accepted(world.decide(&move_money("move-1", "ann.1", "ann.2", 30)).unwrap());
+        })
+        .unwrap();
+    println!("moves: {explored}");
+    assert!(explored.schedules > 50, "{explored}");
+}
+// ANCHOR_END: explore-moves

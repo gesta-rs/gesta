@@ -155,6 +155,10 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         forget_self_forgets_in_the_commit_that_records_it,
         a_policy_forgets_through_the_outbox,
         a_view_reads_revealed,
+        a_decision_commits_at_every_instance_and_a_key_applies_it_whole,
+        a_resent_decision_answers_its_receipt_and_a_rejection_writes_nothing,
+        a_policy_and_a_saga_send_decisions_and_the_saga_hears_each_outcome,
+        racing_decisions_each_commit_whole_or_not_at_all,
     );
     report
         .results

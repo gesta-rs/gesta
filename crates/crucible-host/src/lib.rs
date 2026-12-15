@@ -25,6 +25,7 @@
 )]
 
 pub mod archive;
+pub mod decision;
 mod domain;
 mod error;
 pub mod ingress;
@@ -38,10 +39,15 @@ pub mod vault;
 pub mod wire;
 
 pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
-pub use domain::{
-    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, Sent, Versioned,
+pub use decision::{
+    Attempt, DecideRequest, DecisionCalls, DecisionJobs, DecisionPlan, Finished, Hold,
+    InstanceRead, PlannedPart, Prepare, PrepareAnswer, ReadAnswer, Sender, Verdict,
 };
-pub use error::{BUILD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
+pub use domain::{
+    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
+    Versioned,
+};
+pub use error::{BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{
     Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,
@@ -54,6 +60,6 @@ pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
 pub use wire::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
     DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneFailure, LaneReport, Note,
-    PassStatus, PullAnswer, PullRequest, ReadAfter, Receipt, RevealRequest, RevealResponse,
+    Part, PassStatus, PullAnswer, PullRequest, ReadAfter, Receipt, RevealRequest, RevealResponse,
     RunState, RunStatus, Snapshot, Touched,
 };

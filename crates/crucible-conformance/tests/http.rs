@@ -20,8 +20,8 @@ use crucible_conformance::{
 };
 use crucible_core::{Address, Millis, StreamId};
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, MAX_MARKS, Mark, ReadAfter, Receipt, RunStatus,
-    Snapshot, Token, Touched,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, MAX_MARKS, Mark, ReadAfter,
+    Receipt, RunStatus, Snapshot, Token, Touched,
 };
 
 struct Worker {
@@ -89,6 +89,16 @@ impl Domain for Worker {
             self.sagas.borrow_mut().insert(key.to_string());
         }
         self.http.command(target, request).await
+    }
+
+    async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, Error> {
+        if let (Some(from), Some(to)) = (
+            request.payload.get("from").and_then(|id| id.as_str()),
+            request.payload.get("to").and_then(|id| id.as_str()),
+        ) {
+            self.ledgers.borrow_mut().extend([from.to_string(), to.to_string()]);
+        }
+        self.http.decision(request).await
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, Error> {

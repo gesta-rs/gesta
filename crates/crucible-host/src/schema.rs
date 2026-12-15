@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `crucible_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -31,6 +31,16 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
     // Keys of sealed values: a new table, created above. A saga's cleanup job, `forget` until
     // then, is `retire`: forgetting is what M12 does to a subject.
     (6, &["UPDATE crucible_jobs SET name = 'retire' WHERE name = 'forget'"]),
+    // Decisions: three new tables, created above, a counter of attempts, the receipt's parts,
+    // and each event's decision.
+    (
+        7,
+        &[
+            "ALTER TABLE crucible_meta ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE crucible_receipts ADD COLUMN parts TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE crucible_events ADD COLUMN decision TEXT",
+        ],
+    ),
 ];
 
 /// Run after [`STATEMENTS`] and any upgrade, on every object: what needs the newest columns.
@@ -50,7 +60,8 @@ pub(crate) const STATEMENTS: &[&str] = &[
         version INTEGER NOT NULL,
         state TEXT NOT NULL,
         state_rev INTEGER NOT NULL,
-        hlc INTEGER NOT NULL DEFAULT 0
+        hlc INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0
     )",
     // Aggregates: the event log. `seq` is the stream position, starting at 1.
     "CREATE TABLE IF NOT EXISTS crucible_events (
@@ -61,7 +72,8 @@ pub(crate) const STATEMENTS: &[&str] = &[
         command_id TEXT NOT NULL,
         correlation_id TEXT NOT NULL,
         at INTEGER NOT NULL,
-        hlc INTEGER NOT NULL DEFAULT 0
+        hlc INTEGER NOT NULL DEFAULT 0,
+        decision TEXT
     )",
     // Aggregates: accepted commands by id, so a resend returns the original receipt (and its
     // consistency token). Pruned after the retention window.
@@ -73,7 +85,8 @@ pub(crate) const STATEMENTS: &[&str] = &[
         reply TEXT NOT NULL,
         at INTEGER NOT NULL,
         token TEXT NOT NULL DEFAULT '',
-        hlc INTEGER NOT NULL DEFAULT 0
+        hlc INTEGER NOT NULL DEFAULT 0,
+        parts TEXT NOT NULL DEFAULT ''
     )",
     "CREATE INDEX IF NOT EXISTS crucible_receipts_at ON crucible_receipts (at)",
     // Everyone: messages staged in the same transaction as the change that caused them, each in
@@ -299,6 +312,39 @@ pub(crate) const STATEMENTS: &[&str] = &[
         root TEXT,
         wrapped TEXT,
         forgotten_at INTEGER
+    )",
+    // Aggregates, as a decision's primary: each attempt (`tx`, the object's name and its
+    // `attempts` counter) and its plan. `held` until the commit point (`committed`) or an abort
+    // (`aborted`); `waiting` counts the participants not yet told the outcome, and the row goes
+    // once it reaches 0. While a row is `held`, the instance is held.
+    "CREATE TABLE IF NOT EXISTS crucible_decisions (
+        tx TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        plan TEXT NOT NULL,
+        state TEXT NOT NULL,
+        waiting INTEGER NOT NULL,
+        at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS crucible_decisions_command ON crucible_decisions (command_id)",
+    // Aggregates, as a decision's participant: the part it prepared for attempt `tx` of
+    // `primary`, at its version `version`, until the outcome. At most one row; while it exists,
+    // the instance is held.
+    "CREATE TABLE IF NOT EXISTS crucible_intents (
+        tx TEXT PRIMARY KEY,
+        primary_name TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        part TEXT NOT NULL,
+        at INTEGER NOT NULL
+    )",
+    // View keys: the group of each member of a decision the key holds, parked or buffered by a
+    // merge, until the group is applied or dead-lettered.
+    "CREATE TABLE IF NOT EXISTS crucible_grouped (
+        source TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        tx TEXT NOT NULL,
+        grp TEXT NOT NULL,
+        PRIMARY KEY (source, seq)
     )",
     // Everyone: messages that could not be delivered.
     "CREATE TABLE IF NOT EXISTS crucible_dead (

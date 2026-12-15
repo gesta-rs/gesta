@@ -22,6 +22,8 @@ use crucible_host::{
 };
 use sha2::{Digest, Sha256};
 
+mod decide;
+
 use crate::{
     EPOCH, SqliteConn,
     archive::{ArchiveFaults, MemoryArchive},
@@ -114,6 +116,9 @@ pub enum Origin {
     Delivery { from: String },
     /// A timer the aggregate scheduled for itself (`Cx::schedule_self`).
     Timer,
+    /// A part of decision `tx`: recorded at its primary's commit point, or at a participant
+    /// once the outcome reached it.
+    Decision { tx: String },
 }
 
 /// Something observable that happened, in order.
@@ -149,6 +154,12 @@ pub enum JournalEntry {
     /// View key `object` applied `count` parked events out of order: their causes never came
     /// within [`Limits::park_timeout`].
     ParkedTooLong {
+        object: String,
+        count: usize,
+    },
+    /// Participant `object` recorded `count` decided parts past [`Limits::max_commit_bytes`]: a
+    /// participant does not refuse what was decided.
+    OversizedParts {
         object: String,
         count: usize,
     },
@@ -203,6 +214,13 @@ impl crucible_host::Domain for Memory {
         request: &CommandRequest,
     ) -> Result<CommandResponse, MemoryError> {
         Ok(self.send(target, request)?)
+    }
+
+    async fn decision(
+        &self,
+        request: &crucible_host::DecideRequest,
+    ) -> Result<CommandResponse, MemoryError> {
+        Ok(self.decide(request)?)
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, MemoryError> {
@@ -268,6 +286,14 @@ enum Continuation {
     MergePull(PullRequest),
     /// Merge on, with the source's answer.
     MergeApply(PullAnswer),
+    /// Prepare the attempt's participant at this index (a call from the primary).
+    DecidePrepare(crucible_host::DecisionPlan, usize),
+    /// Commit the attempt if every participant prepared, else abort it.
+    DecideFinish(crucible_host::DecisionPlan, bool),
+    /// Ask the primary for the outcome of the attempt this participant holds an intent for.
+    AskPrimary { primary: String, tx: String },
+    /// Apply what the primary answered.
+    AskAnswer { tx: String, verdict: crucible_host::Verdict },
 }
 
 /// The background jobs' names, as the host stores them.
@@ -276,13 +302,15 @@ const DISCOVER: &str = "discover";
 const MERGE: &str = "merge";
 const RELEASE: &str = "release";
 
-/// The order an alarm runs background jobs in: refold, discover, merge, then archive.
+/// The order an alarm runs background jobs in: decisions, refold, discover, merge, then archive.
 fn job_rank(job: &str) -> u8 {
     match job {
-        REFOLD => 0,
-        DISCOVER => 1,
-        MERGE => 2,
-        _ => 3,
+        decide::DECIDE => 0,
+        decide::ASK => 1,
+        REFOLD => 2,
+        DISCOVER => 3,
+        MERGE => 4,
+        _ => 5,
     }
 }
 
@@ -292,6 +320,8 @@ impl Continuation {
             Self::RefoldFetch(_) | Self::RefoldFold(..) => REFOLD,
             Self::DiscoverFetch(_) | Self::DiscoverRoute(..) => DISCOVER,
             Self::ArchivePut(_) | Self::ArchiveSeal(..) => "archive",
+            Self::DecidePrepare(..) | Self::DecideFinish(..) => decide::DECIDE,
+            Self::AskPrimary { .. } | Self::AskAnswer { .. } => decide::ASK,
             Self::MergePull(_) | Self::MergeApply(_) => MERGE,
         }
     }
@@ -491,6 +521,12 @@ struct Inner {
     vault: Option<Rc<Unlocked>>,
     /// Named subjects' keys, kept for sealing as a Worker isolate keeps them.
     key_cache: KeyCache,
+    /// Run for the explorer: a delivered decision holds, and its primary's `decide` job
+    /// finishes it in steps of their own ([`Inner::deliver_decide`]).
+    stepwise: bool,
+    /// What each decision attempt's request followed, by attempt: its events' causes, for the
+    /// oracle.
+    decision_causes: BTreeMap<String, Causes>,
 }
 
 impl Inner {
@@ -789,7 +825,12 @@ impl Inner {
             self.journal.push(JournalEntry::MarksDropped { object: object.clone(), count });
         }
         if warnings.overdue > 0 {
-            self.journal.push(JournalEntry::ParkedTooLong { object, count: warnings.overdue });
+            let count = warnings.overdue;
+            self.journal.push(JournalEntry::ParkedTooLong { object: object.clone(), count });
+        }
+        if warnings.oversized_parts > 0 {
+            let count = warnings.oversized_parts;
+            self.journal.push(JournalEntry::OversizedParts { object, count });
         }
     }
 
@@ -851,8 +892,11 @@ impl Inner {
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
         }
-        // A crash during the local steps, refold, discovery or merge ends the alarm there.
+        // A crash during the local steps, decisions, refold, discovery or merge ends the alarm
+        // there.
         if self.run_local(name)?
+            && self.run_decide(name)?
+            && self.run_ask(name)?
             && self.run_refold(name)?
             && self.run_discover(name)?
             && self.run_merge(name)?
@@ -1205,6 +1249,11 @@ impl Inner {
         }
         let now = self.now;
         let next = self.slot(name)?.next.take();
+        if job == decide::DECIDE || job == decide::ASK {
+            let next = self.decision_step(name, job, next)?;
+            self.slot(name)?.next = next;
+            return Ok(());
+        }
         let next = match next {
             None => {
                 if job == REFOLD {
@@ -1290,6 +1339,12 @@ impl Inner {
                 }
                 None
             }
+            Some(
+                next @ (Continuation::DecidePrepare(..)
+                | Continuation::DecideFinish(..)
+                | Continuation::AskPrimary { .. }
+                | Continuation::AskAnswer { .. }),
+            ) => self.decision_step(name, next.job(), Some(next))?,
         };
         self.slot(name)?.next = next;
         Ok(())
@@ -1376,17 +1431,35 @@ impl Inner {
                 break;
             }
             let input = match &item.message {
-                Message::Command { .. } => self.oracle.row(from, item.id),
+                Message::Command { .. } | Message::Decide { .. } => self.oracle.row(from, item.id),
                 Message::Event { source, event, .. } => {
                     self.oracle.through(&(source.to_string(), event.seq))
                 }
+                // A participant's part is caused by what its decision's request followed.
+                Message::Decided { tx, .. } => {
+                    self.decision_causes.get(tx).cloned().unwrap_or_default()
+                }
                 _ => Causes::new(),
             };
-            let received = self.traced(&lane.target, &input, |inner| {
-                inner
-                    .slot(&lane.target)
-                    .and_then(|slot| slot.tx(|db, object| object.receive(db, &item.message, now)))
-            });
+            let received = match &item.message {
+                Message::Decide { decision, payload, meta } => {
+                    self.deliver_decide(&lane.target, decision, payload, meta, &input)
+                }
+                message @ Message::Decided { tx, .. } => {
+                    self.recording(&lane.target, tx, |inner| {
+                        inner.traced(&lane.target, &input, |inner| {
+                            inner.slot(&lane.target).and_then(|slot| {
+                                slot.tx(|db, object| object.receive(db, message, now))
+                            })
+                        })
+                    })
+                }
+                message => self.traced(&lane.target, &input, |inner| {
+                    inner
+                        .slot(&lane.target)
+                        .and_then(|slot| slot.tx(|db, object| object.receive(db, message, now)))
+                }),
+            };
             let note = match received {
                 Ok(note) => note,
                 Err(error) => {
@@ -1398,10 +1471,19 @@ impl Inner {
                 Note::Accepted { receipt } => {
                     let address = self.slot(&lane.target).map(|slot| slot.object.address().clone());
                     let mut reply = input;
-                    if let Ok(address) = address {
+                    // A decision's receipt lists every part; a command's is its own.
+                    let mut parts: Vec<(String, u64, u64)> = receipt
+                        .parts
+                        .iter()
+                        .map(|part| (part.stream.to_string(), part.version, part.events))
+                        .collect();
+                    if let (true, Ok(address)) = (parts.is_empty(), address) {
                         let stream = StreamId::new(&address.name, &address.key).to_string();
-                        let first = receipt.version.saturating_sub(receipt.events) + 1;
-                        reply.extend((first..=receipt.version).map(|seq| (stream.clone(), seq)));
+                        parts.push((stream, receipt.version, receipt.events));
+                    }
+                    for (stream, version, events) in parts {
+                        let first = version.saturating_sub(events) + 1;
+                        reply.extend((first..=version).map(|seq| (stream.clone(), seq)));
                     }
                     self.oracle.answered(from, item.id, reply);
                 }
@@ -1476,9 +1558,17 @@ impl Memory {
                 oracle: Oracle::default(),
                 vault: memory_vault(&model),
                 key_cache: KeyCache::new(Limits::default().key_cache, KEY_CACHE_CAPACITY),
+                stepwise: false,
+                decision_causes: BTreeMap::new(),
                 model,
             }),
         }
+    }
+
+    /// Run decisions as the explorer does: a delivered decision holds and is answered
+    /// [`HostError::Pending`], and its primary's `decide` job finishes it in steps.
+    pub(crate) fn set_stepwise(&self) {
+        self.inner.borrow_mut().stepwise = true;
     }
 
     pub fn model(&self) -> Arc<Model> {

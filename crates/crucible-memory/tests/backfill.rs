@@ -350,8 +350,11 @@ fn the_schema_4_upgrade_marks_the_running_builds_routes_live() {
     for n in 1..=2 {
         object.handle(&db, &add(&n.to_string(), n), 1_000).unwrap();
     }
-    // What schema 3 wrote: no cursors, and no lanes (schema 5).
+    // What schema 3 wrote: no cursors, no lanes (schema 5), and no decisions (schema 7).
     for statement in [
+        "ALTER TABLE crucible_meta DROP COLUMN attempts",
+        "ALTER TABLE crucible_events DROP COLUMN decision",
+        "ALTER TABLE crucible_receipts DROP COLUMN parts",
         "DROP TABLE crucible_routed",
         "DROP INDEX crucible_outbox_lane",
         "ALTER TABLE crucible_outbox DROP COLUMN lane",

@@ -224,7 +224,7 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
                 | AccountEvent::Withdrew { amount }
                 | AccountEvent::Debited { amount, .. }
                 | AccountEvent::Refunded { amount, .. } => (Some(*amount), Value::Null),
-                AccountEvent::TransferredOut { to: other, amount }
+                AccountEvent::TransferredOut { to: other, amount, .. }
                 | AccountEvent::TransferredIn { from: other, amount }
                 | AccountEvent::Credited { from: other, amount, .. } => {
                     (Some(*amount), json!(other))

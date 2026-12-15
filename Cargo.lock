@@ -382,6 +382,7 @@ dependencies = [
  "crucible-core",
  "crucible-host",
  "crucible-memory",
+ "futures-util",
  "pollster",
  "serde",
  "serde_json",

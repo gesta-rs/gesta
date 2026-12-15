@@ -426,11 +426,47 @@ struct SagaParts {
     keys: Vec<(Path, Ident)>,
     start: Vec<(Path, Ident)>,
     on: Vec<(Path, Ident)>,
-    /// (aggregate, command, function) for `#[reply(A)]` and `#[rejected(A)]`.
-    reply: Vec<(Path, Type, Ident)>,
-    rejected: Vec<(Path, Type, Ident)>,
+    /// (what the command goes to, command, function) for `#[reply(..)]` and `#[rejected(..)]`.
+    reply: Vec<(Named, Type, Ident)>,
+    rejected: Vec<(Named, Type, Ident)>,
     timeout: Option<Ident>,
     retention: bool,
+}
+
+/// What a saga role's attribute names: an aggregate (`#[reply(Account)]`), or a decision
+/// (`#[reply(decision = Move)]`), which only outcome handlers may name.
+#[derive(Clone)]
+enum Named {
+    Aggregate(Path),
+    Decision(Path),
+}
+
+impl Named {
+    fn parse(tokens: TokenStream) -> Result<Self> {
+        if let Ok(pair) = syn::parse2::<syn::MetaNameValue>(tokens.clone()) {
+            if pair.path.is_ident("decision") {
+                return Ok(Named::Decision(as_path(&pair.value)?));
+            }
+            return Err(Error::new(
+                pair.path.span(),
+                "expected an aggregate, or `decision = YourDecision`",
+            ));
+        }
+        Ok(Named::Aggregate(syn::parse2::<Path>(tokens)?))
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Named::Aggregate(path) | Named::Decision(path) => path,
+        }
+    }
+
+    fn same(&self, other: &Named) -> bool {
+        matches!(
+            (self, other),
+            (Named::Aggregate(_), Named::Aggregate(_)) | (Named::Decision(_), Named::Decision(_))
+        ) && same(self.path(), other.path())
+    }
 }
 
 fn same(a: &impl quote::ToTokens, b: &impl quote::ToTokens) -> bool {
@@ -474,7 +510,7 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         if function.sig.ident == "retention" {
             parts.retention = true;
         }
-        let mut marked: Option<(String, Option<Path>, Span)> = None;
+        let mut marked: Option<(String, Option<Named>, Span)> = None;
         let mut kept = Vec::with_capacity(function.attrs.len());
         for attr in std::mem::take(&mut function.attrs) {
             let Some(role) = roles.iter().find(|role| attr.path().is_ident(role)) else {
@@ -484,36 +520,38 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             if marked.is_some() {
                 return Err(Error::new(attr.span(), "a function has one saga role"));
             }
-            let aggregate = match &attr.meta {
-                Meta::List(list) => Some(syn::parse2::<Path>(list.tokens.clone())?),
+            let named = match &attr.meta {
+                Meta::List(list) => Some(Named::parse(list.tokens.clone())?),
                 _ => None,
             };
-            marked = Some((role.to_string(), aggregate, attr.span()));
+            marked = Some((role.to_string(), named, attr.span()));
         }
         function.attrs = kept;
-        let Some((role, aggregate, span)) = marked else { continue };
+        let Some((role, named, span)) = marked else { continue };
         let ident = function.sig.ident.clone();
-        let needs = |aggregate: Option<Path>| {
-            aggregate.ok_or_else(|| {
-                Error::new(span, format!("name the aggregate: `#[{role}(YourAggregate)]`"))
-            })
+        let aggregate_needed =
+            || Error::new(span, format!("name the aggregate: `#[{role}(YourAggregate)]`"));
+        let needs = |named: Option<Named>| match named {
+            Some(Named::Aggregate(path)) => Ok(path),
+            _ => Err(aggregate_needed()),
         };
+        let target = |named: Option<Named>| named.ok_or_else(aggregate_needed);
         let outcome = "an outcome handler is `fn(state: &mut State, command: &Command, \
                        reply_or_rejection: &R, steps: &mut Steps)`";
         match role.as_str() {
-            "keys" => parts.keys.push((needs(aggregate)?, ident)),
-            "start" => parts.start.push((needs(aggregate)?, ident)),
-            "on" => parts.on.push((needs(aggregate)?, ident)),
+            "keys" => parts.keys.push((needs(named)?, ident)),
+            "start" => parts.start.push((needs(named)?, ident)),
+            "on" => parts.on.push((needs(named)?, ident)),
             "reply" => {
                 let command = param_type(function, 1, outcome)?;
-                parts.reply.push((needs(aggregate)?, command, ident));
+                parts.reply.push((target(named)?, command, ident));
             }
             "rejected" => {
                 let command = param_type(function, 1, outcome)?;
-                parts.rejected.push((needs(aggregate)?, command, ident));
+                parts.rejected.push((target(named)?, command, ident));
             }
             _ => {
-                if aggregate.is_some() {
+                if named.is_some() {
                     return Err(Error::new(span, "`#[timeout]` takes no aggregate"));
                 }
                 if parts.timeout.replace(ident).is_some() {
@@ -586,23 +624,23 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         });
     }
 
-    // One `SagaSends<C>` per command sent; one registration per (aggregate, command).
-    let mut commands: Vec<(Path, Type)> = Vec::new();
-    for (aggregate, command, _) in parts.reply.iter().chain(&parts.rejected) {
+    // One `SagaSends<C>` per command sent; one registration per (aggregate or decision, command).
+    let mut commands: Vec<(Named, Type)> = Vec::new();
+    for (named, command, _) in parts.reply.iter().chain(&parts.rejected) {
         if let Some((seen, _)) = commands.iter().find(|(_, c)| same(c, command)) {
-            if !same(seen, aggregate) {
+            if !seen.same(named) {
                 return Err(Error::new(
-                    aggregate.span(),
-                    "a command's reply and rejection handlers name the same aggregate",
+                    named.path().span(),
+                    "a command's reply and rejection handlers name the same aggregate or decision",
                 ));
             }
         } else {
-            commands.push((aggregate.clone(), command.clone()));
+            commands.push((named.clone(), command.clone()));
         }
     }
     let mut sends = Vec::new();
     for (_, command) in &commands {
-        let handler = |list: &[(Path, Type, Ident)]| {
+        let handler = |list: &[(Named, Type, Ident)]| {
             list.iter().find(|(_, c, _)| same(c, command)).map(|(_, _, f)| f.clone())
         };
         let on_reply = match handler(&parts.reply) {
@@ -653,7 +691,10 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         }
     });
     let reads = aggregates.iter();
-    let sent = commands.iter().map(|(aggregate, command)| quote!(.sends::<#aggregate, #command>()));
+    let sent = commands.iter().map(|(named, command)| match named {
+        Named::Aggregate(aggregate) => quote!(.sends::<#aggregate, #command>()),
+        Named::Decision(decision) => quote!(.decides::<#decision>()),
+    });
     Ok(quote! {
         #block
 
@@ -892,5 +933,65 @@ mod tests {
         .to_string();
         assert_eq!(out.matches(". sends :: < Account , Debit > ()").count(), 1, "{out}");
         assert_eq!(out.matches("SagaSends < Debit >").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_sagas_outcome_handlers_may_name_a_decision() {
+        let out = saga(
+            quote!(state = S),
+            quote! {
+                impl Pay {
+                    #[keys(Account)]
+                    fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                    #[start(Account)]
+                    fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                    #[reply(decision = Move)]
+                    fn moved(s: &mut S, c: &MoveMoney, r: &Moved, steps: &mut Steps) {}
+                    #[rejected(decision = Move)]
+                    fn refused(s: &mut S, c: &MoveMoney, r: &Rejection, steps: &mut Steps) {}
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert_eq!(out.matches(". decides :: < Move > ()").count(), 1, "{out}");
+        assert_eq!(out.matches("SagaSends < MoveMoney >").count(), 1, "{out}");
+        assert_eq!(out.matches(". sends ::").count(), 0, "{out}");
+    }
+
+    #[test]
+    fn a_decision_names_only_outcome_handlers_and_the_same_one_for_both() {
+        let error = |item: TokenStream| saga(quote!(state = S), item).unwrap_err().to_string();
+        let mixed = quote! {
+            impl Pay {
+                #[keys(Account)]
+                fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                #[start(Account)]
+                fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                #[reply(Account)]
+                fn moved(s: &mut S, c: &MoveMoney, r: &Moved, steps: &mut Steps) {}
+                #[rejected(decision = Move)]
+                fn refused(s: &mut S, c: &MoveMoney, r: &Rejection, steps: &mut Steps) {}
+            }
+        };
+        assert!(error(mixed).contains("name the same aggregate or decision"));
+        let started = quote! {
+            impl Pay {
+                #[start(decision = Move)]
+                fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+            }
+        };
+        assert!(error(started).contains("`#[start(YourAggregate)]`"));
+        let other = quote! {
+            impl Pay {
+                #[keys(Account)]
+                fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                #[start(Account)]
+                fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                #[reply(aggregate = Account)]
+                fn moved(s: &mut S, c: &MoveMoney, r: &Moved, steps: &mut Steps) {}
+            }
+        };
+        assert!(error(other).contains("`decision = YourDecision`"));
     }
 }

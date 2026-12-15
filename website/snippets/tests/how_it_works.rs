@@ -223,7 +223,8 @@ fn a_crash_at_any_archiving_step_converges() {
     let balance = 10 + (1..=31).sum::<u64>();
     assert_eq!(expected.0, json!({ "owner": "ann", "balance": balance }));
     assert_eq!(expected.1.len(), 33);
-    assert_eq!(expected.3.len(), 4, "{:?}", expected.3);
+    // The account's events, and the inboxes of `AccountSummary` and `OwnerBalance`: two each.
+    assert_eq!(expected.3.len(), 6, "{:?}", expected.3);
     assert_eq!(dead_letters(&reference), 0);
     assert!(steps > 20, "{steps} steps");
 }
@@ -242,15 +243,13 @@ fn a_token_names_the_view_keys_a_command_reached() {
 
     let token = Token::decode(&receipt.token).unwrap();
     let marks: Vec<Mark> = token.marks().collect();
-    assert_eq!(
-        marks,
-        [Mark {
-            view: "AccountSummary".into(),
-            key: "a-1".into(),
-            source: StreamId::new("Account", "a-1"),
-            seq: 1,
-        }]
-    );
+    let mark = |view: &str| Mark {
+        view: view.into(),
+        key: "a-1".into(),
+        source: StreamId::new("Account", "a-1"),
+        seq: 1,
+    };
+    assert_eq!(marks, [mark("AccountSummary"), mark("OwnerBalance")]);
     assert_eq!(token.hlc(), receipt.hlc);
 
     // A read after the token waits for that delivery, and no other.

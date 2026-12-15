@@ -17,12 +17,13 @@ use std::{
 };
 
 use crucible_core::{
-    Address, Aggregate, Command, Context, Handles, Json, Millis, ObjectKind, Saga, SendMeta, View,
+    Address, Aggregate, Command, Context, Decision, Handles, Json, Millis, ObjectKind, Saga,
+    SendMeta, View,
 };
 use serde::de::DeserializeOwned;
 
 use crate::reveal::{Answer, RevealError, Revealed};
-use crate::{CommandRequest, CommandResponse, ReadAfter, Receipt, Snapshot, Token};
+use crate::{CommandRequest, CommandResponse, DecideRequest, ReadAfter, Receipt, Snapshot, Token};
 
 /// A typed call could not encode its command or decode an answer: the caller's types differ
 /// from the model the objects run.
@@ -59,6 +60,11 @@ pub trait Domain {
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, Self::Error>;
+
+    /// Send a decision's command: decided against every instance it involves, and recorded at
+    /// all of them or at none ([`crucible_core::Decision`]). A resend with the same command id
+    /// answers the same receipt, whose `parts` name each instance's events.
+    async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, Self::Error>;
 
     /// The object's version and state now. An object never written reads as its initial state.
     async fn read(&self, target: &Address) -> Result<Snapshot, Self::Error>;
@@ -147,6 +153,24 @@ pub trait DomainExt: Domain {
         let meta =
             SendMeta { correlation_id: command_id.clone(), command_id, ..SendMeta::default() };
         SendCommand { domain: self, id, command, meta, aggregate: PhantomData }
+    }
+
+    /// Send `command` to decision `D`, as `command_id`: decided against every instance it
+    /// involves, and recorded at all of them or at none. Set more with the builder, as for
+    /// [`DomainExt::send`], then await it:
+    ///
+    /// ```ignore
+    /// let sent = domain.decide::<Move>(&move_money, "move-7").after(&token).await?;
+    /// ```
+    fn decide<'a, D: Decision>(
+        &'a self,
+        command: &'a D::Command,
+        command_id: impl Into<String>,
+    ) -> SendDecision<'a, Self, D> {
+        let command_id = command_id.into();
+        let meta =
+            SendMeta { correlation_id: command_id.clone(), command_id, ..SendMeta::default() };
+        SendDecision { domain: self, command, meta, decision: PhantomData }
     }
 
     /// View `V`'s state at `key`.
@@ -240,10 +264,25 @@ impl<D: ?Sized, A, C> SendCommand<'_, D, A, C> {
     /// stamped after theirs, and its deliveries to the view keys `token` lists wait there until
     /// theirs are applied. Repeat to send after several.
     pub fn after(mut self, token: &Token) -> Self {
-        self.meta.hlc = self.meta.hlc.max(token.hlc());
-        crucible_core::Mark::merge(&mut self.meta.marks, token.causes());
+        after(&mut self.meta, token);
         self
     }
+}
+
+fn after(meta: &mut SendMeta, token: &Token) {
+    meta.hlc = meta.hlc.max(token.hlc());
+    crucible_core::Mark::merge(&mut meta.marks, token.causes());
+}
+
+fn sent<C: Command>(response: CommandResponse) -> Result<Sent<C>, CodecError> {
+    Ok(match response {
+        CommandResponse::Accepted { receipt } => {
+            let reply = decode(C::NAME, receipt.reply.clone())?;
+            Sent::Accepted { reply, receipt }
+        }
+        CommandResponse::Rejected { rejection } => Sent::Rejected(decode(C::NAME, rejection)?),
+        CommandResponse::CommandIdReused { .. } => Sent::CommandIdReused,
+    })
 }
 
 impl<'a, D, A, C> IntoFuture for SendCommand<'a, D, A, C>
@@ -261,16 +300,57 @@ where
                 .map_err(|e| CodecError::Encode(format!("{}: {e}", C::NAME)))?;
             let request = CommandRequest { command: C::NAME.to_string(), payload, meta: self.meta };
             let target = Address::aggregate(A::NAME, self.id);
-            Ok(match self.domain.command(&target, &request).await? {
-                CommandResponse::Accepted { receipt } => {
-                    let reply = decode(C::NAME, receipt.reply.clone())?;
-                    Sent::Accepted { reply, receipt }
-                }
-                CommandResponse::Rejected { rejection } => {
-                    Sent::Rejected(decode(C::NAME, rejection)?)
-                }
-                CommandResponse::CommandIdReused { .. } => Sent::CommandIdReused,
-            })
+            Ok(sent(self.domain.command(&target, &request).await?)?)
+        })
+    }
+}
+
+/// A decision on its way ([`DomainExt::decide`]): set its correlation, context and causes, then
+/// await it.
+#[must_use = "a decision is sent only when awaited"]
+pub struct SendDecision<'a, D: ?Sized, X: Decision> {
+    domain: &'a D,
+    command: &'a X::Command,
+    meta: SendMeta,
+    decision: PhantomData<fn() -> X>,
+}
+
+impl<D: ?Sized, X: Decision> SendDecision<'_, D, X> {
+    /// Tie the decision to the work that caused it; the command id by default.
+    pub fn correlation(mut self, correlation_id: impl Into<String>) -> Self {
+        self.meta.correlation_id = correlation_id.into();
+        self
+    }
+
+    /// Context passed to `decide`, as for [`SendCommand::context`].
+    pub fn context(mut self, context: Context) -> Self {
+        self.meta.context = context;
+        self
+    }
+
+    /// Send the decision after the commands whose receipts carried `token`, as for
+    /// [`SendCommand::after`].
+    pub fn after(mut self, token: &Token) -> Self {
+        after(&mut self.meta, token);
+        self
+    }
+}
+
+impl<'a, D, X> IntoFuture for SendDecision<'a, D, X>
+where
+    D: Domain + ?Sized,
+    X: Decision,
+{
+    type Output = Result<Sent<X::Command>, D::Error>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let name = <X::Command as Command>::NAME;
+            let payload = serde_json::to_value(self.command)
+                .map_err(|e| CodecError::Encode(format!("{name}: {e}")))?;
+            let request = DecideRequest { decision: X::NAME.to_string(), payload, meta: self.meta };
+            Ok(sent(self.domain.decision(&request).await?)?)
         })
     }
 }

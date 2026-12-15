@@ -76,6 +76,16 @@ pub enum KitError {
         limit = crate::sealed::MAX_SUBJECT_LEN
     )]
     BadSubject { subject: String },
+    #[error("decision {decision} recorded on {instance}, which its command does not involve")]
+    NotInvolved { decision: String, instance: String },
+    #[error(
+        "decision {decision} involves {aggregate}, which it does not read (DecisionBuilder::reads)"
+    )]
+    UndeclaredRead { decision: String, aggregate: String },
+    #[error("decision {decision}'s command involves no instance")]
+    NothingInvolved { decision: String },
+    #[error("{consumer} sent decision {decision} without declaring it with .decides()")]
+    UndeclaredDecision { consumer: String, decision: String },
 }
 
 impl KitError {
@@ -125,4 +135,14 @@ pub enum DefinitionError {
         "view {view} is keyed by source but reads {aggregates:?}: a key fed by one source reads one aggregate"
     )]
     KeyedBySource { view: String, aggregates: Vec<String> },
+    #[error("invalid decision name {name:?}: {reason}")]
+    InvalidDecisionName { name: String, reason: &'static str },
+    #[error("decision {decision} is registered twice")]
+    DuplicateDecision { decision: String },
+    #[error("decision {decision} reads no aggregates")]
+    NoReads { decision: String },
+    #[error("decision {decision} reads {aggregate}, which is not registered in the model")]
+    UnknownRead { decision: String, aggregate: String },
+    #[error("{kind} {name} decides {decision}, which is not registered in the model")]
+    UnknownDecision { kind: ObjectKind, name: String, decision: String },
 }

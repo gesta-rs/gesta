@@ -1,0 +1,130 @@
+---
+title: Two-phase commit
+description: How a decision commits at every instance it involves or at none, recovers from crashes without a clock deciding anything, and reaches a view key whole.
+sidebar:
+  order: 12
+---
+
+A [decision](/concepts/decisions/) records events on several instances, each in its own object
+with its own SQLite database. No transaction spans two objects, so the instances agree through a
+two-phase commit. One of them drives it, and its own local commit is the commit point.
+
+## Names
+
+- The **primary** is the involved instance whose object name sorts first. `involves` is pure, so a
+  resend reaches the same primary.
+- Every other involved instance is a **participant**.
+- An **attempt** is one try of a decision, named by its `tx`: the primary's object name and a
+  counter kept in its `crucible_meta`, such as `Bank.agg:Account/ann.1#3`. A `tx` is never reused,
+  so a late message of an old attempt is never taken for a new one.
+- An **intent** is a participant's prepared part, kept in `crucible_intents` until its outcome
+  arrives.
+
+## The steps
+
+| Step | Where | What |
+|---|---|---|
+| 1. Read | one call to each participant | Each answers its state, version and clock, or `Held`. A read never creates storage. |
+| 2. Decide | the primary, outside any transaction | `decide` runs. Each part's events are folded with its aggregate's `evolve`, for `reply`. A rejection stands only if a second read finds every version unchanged. |
+| 3. Hold | one transaction at the primary | Answers the stored receipt if the command id was decided before. Otherwise checks its own version, and every part's events (sizes, sealed values). Writes the attempt's row in `crucible_decisions`, `held`, with the plan: each part's events, sequence numbers, stamps and groups. Arms the `decide` job. |
+| 4. Prepare | one call to each participant | The participant checks that its version is the one read and that it is under its storage budget, then writes its intent. Answers `Prepared` (also to a repeat), `Conflict` or `Held`. |
+| 5. Commit | one transaction at the primary | The commit point, only from `held`. Records the primary's part as an ordinary commit (events, routes, outbox, receipt), sets the row `committed`, and writes each participant's outcome to the outbox, in lane `decide:{participant}`. |
+| 6. Outcome | the drain, then one transaction at each participant | Committed: the participant records its part as planned, keeps a receipt under the decision's command id, and deletes its intent. Aborted: it deletes its intent. |
+| 7. Forget | one transaction at the primary | Each acknowledged outcome counts down the row's `waiting`. At zero, the row is deleted. |
+
+The request that starts an attempt drives it through every step it can, and answers the receipt or
+the rejection. If it ends first, after a timeout or an eviction, it answers 503 `Pending`. The
+primary's `decide` job finishes the attempt 1 s after the hold, and a resend then answers the
+receipt.
+
+## Stamps
+
+Every event of a decision is stamped at the hold, consecutively, from a clock past every clock the
+reads returned: the decision happens after everything it read. Every part's events carry the hold's
+time as their `at`. Policies, timers, parking and the merge place all of a decision's events at the
+stamp of its last one, so a decision sits at one point in [causal order](/concepts/ordering/).
+
+## Abort and contention
+
+- A participant that answers `Conflict` or `Held`, or does not answer, aborts the attempt. In one
+  transaction, the row becomes `aborted` and the outbox carries the outcome to every participant. A
+  row already `committed` stays so: an abort never undoes a commit.
+- The request then tries a new attempt after a pause of 10 ms doubling to 250 ms, jittered. After
+  8 attempts (`Limits::decide_attempts`) it answers 503 `Contended`.
+- A participant that is refolding, or over its storage budget, answers as it would a command (503,
+  507). The primary aborts, and the request answers the same at once.
+- Nothing waits while held. An attempt that meets a held instance lets go of everything, so
+  decisions never deadlock.
+
+## Holds
+
+The primary is held while its row is `held`, and a participant while it keeps an intent. A held
+instance refuses commands, and other attempts' reads and prepares, with 503 `Held` and
+`Retry-After: 1`. A lane delivering a command to it waits without counting an attempt. A read of its
+state answers its last commit.
+
+## Recovery
+
+No clock decides an outcome. Timeouts only make someone ask.
+
+- The primary's `decide` job finishes a `held` row: the prepares and the commit, or the abort.
+- Outcome lanes are retried with the outbox's backoff and never dead-lettered. A participant without
+  its outcome stays held.
+- A participant whose intent is older than `hold_timeout` (10 s, `CRUCIBLE_HOLD_TIMEOUT_MS`) asks
+  the primary, from its `ask` job, and applies the answer as it would the outcome. The primary
+  answers pending while the row is `held`, then committed or aborted.
+- The primary deletes a row only once every participant acknowledged its outcome. A participant
+  that asks about a `tx` the primary no longer holds keeps a stray intent, from a prepare that
+  arrived after its attempt ended: the answer is aborted.
+
+## A participant's part
+
+Once its outcome arrives, a participant's part is an ordinary commit. Its policies react to it. Its
+views and projections are routed from its own outbox, with its own catch-up cursors, and its own
+directory listing. Its receipt makes a repeated outcome harmless. A committed part is recorded even
+past `max_commit_bytes`: it was decided, and the participant must not refuse it. The Worker logs a
+warning; in memory, the journal records `OversizedParts`.
+The primary's own part is checked against the cap at the commit point, and refused with 413 there.
+
+## Groups
+
+At the hold, the primary routes every part's events as each participant will route them. For each
+ordered view key that two or more of the decision's events reach, it makes a **group**: the
+attempt's `tx` and each member's `(stream, seq)`. Each part's deliveries to that key carry the
+key's group beside their [marks](/how-it-works/causal-parking/). Nothing a group depends on can
+change while every instance is held.
+
+At the key:
+
+- A member is parked, its group kept in `crucible_grouped`, until every member is there and every
+  member's causes are applied.
+- The member that completes the group releases them all in one transaction, in
+  `(stamp, stream, seq)` order. Events parked behind a member, later events of its stream, are
+  released after it.
+- A group has no park timeout, and an event parked behind a waiting member waits with it. Only a
+  primary writes groups: a client cannot send one.
+- A member dead-lettered on its way is replaced in its lane by `Skipped`. The key then dead-letters
+  the other members. A view never shows part of a decision, though it may show none of it.
+
+The receipt's token marks every member at every view key the decision reached, so a read after it
+waits for every group.
+
+## History and the merge
+
+Every event a decision records keeps the decision in history: its `tx`, its last stamp, and each
+part's stream and sequence range. A key filled by a merge ([backfill](/how-it-works/backfill/))
+counts a decision's events as one entry at that stamp. It applies the entry once every part's
+stream has its member buffered, or is past it. Discovery and the stream path are per source and
+unchanged.
+
+A decision committed while discovery passes its instances, one part found in a source's history
+and another delivered live, can show in parts at a merging key.
+
+## Crash safety
+
+Each step is one transaction or one call, and repeating it is harmless. The memory runtime crashes
+before and after every step of a decision over two and over three instances, and every run
+converges to the uncrashed result. The explorer runs two decisions sharing an instance, and one over
+three instances racing a command, under every schedule within one deviation, one delivery fault and
+one crash. After every step, each intent names an attempt that is held or whose outcome is on its
+way; at the end, each decision is recorded at every instance or at none.

@@ -31,7 +31,8 @@ An event is a fact. `#[derive(Event)]` names each variant's kind after it (`Open
 `Withdrew`, and the two sides of a transfer, `TransferredOut` and `TransferredIn`) and gives it
 revision 1. The four after them are the steps of a payment, which [Sagas](/tutorial/sagas/) adds.
 `Opened`'s `holder` and the `Erased` event hold and erase personal data, which
-[Personal data](/tutorial/personal-data/) adds. Every event is stored forever with its kind and
+[Personal data](/tutorial/personal-data/) adds. `TransferredOut`'s `moved` marks a move, which
+[Decisions](/tutorial/decisions/) adds. Every event is stored forever with its kind and
 revision, so its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
 `{"type": "Deposited", "amount": 100}`.
 

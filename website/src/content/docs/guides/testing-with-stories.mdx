@@ -52,6 +52,13 @@ What a `given` causes is not asserted. Only the `when` step is.
 id, `story-cmd-1`, `story-cmd-2` and so on. `when_as(command_id, id, command)` sets the id
 yourself, to test resends.
 
+`decide::<D>(command)` sends a [decision](/concepts/decisions/) instead, and `decide_as(command_id,
+command)` with an id. The story asserts each instance's part with `then_events`, and a part left
+unasserted fails it:
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#move-story"
+```
+
 ## Then
 
 Each assertion checks one outcome of the `when` step:

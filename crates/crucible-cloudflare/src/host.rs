@@ -7,11 +7,12 @@ use std::{
     time::Duration,
 };
 
-use crucible_core::{Address, BindingKind, Joiner, Json, Millis, Model, Plan, Target};
+use crucible_core::{Address, BindingKind, Joiner, Json, Message, Millis, Model, Plan, Target};
 use crucible_host::{
-    Applied, Archive, CommandRequest, DeliverRequest, DeliverResponse, DiscoverStep, HistoryPage,
-    HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, LocalStep, MergeStep, Object, PullAnswer,
-    PullRequest, PullStep, ReadAfter, RefoldStep, SealKeys, SegmentPlan, SegmentRef, Token,
+    Applied, Archive, CommandRequest, DecideRequest, DeliverItem, DeliverRequest, DeliverResponse,
+    DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, LocalStep,
+    MergeStep, Object, Prepare, PullAnswer, PullRequest, PullStep, ReadAfter, RefoldStep, SealKeys,
+    SegmentPlan, SegmentRef, Token,
     vault::{KEY_CACHE_CAPACITY, KeyCache, Unlocked},
 };
 use futures_util::future::{join_all, select};
@@ -28,8 +29,8 @@ use crate::{
     d1, load_model,
     models::install_panic_hook,
     protocol::{
-        self, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer, call, error_response,
-        json_response,
+        self, OutcomeRequest, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer, call,
+        error_response, json_response,
     },
     queues,
     sql::DoSql,
@@ -37,6 +38,8 @@ use crate::{
     vault,
     waiters::Deliveries,
 };
+
+mod decide;
 
 /// After a failed drain (storage error, not a delivery failure), try again this much later.
 const DRAIN_RETRY_MS: Millis = 5_000;
@@ -227,16 +230,28 @@ impl Host {
                 let request: DeliverRequest = body(req).await?;
                 // An unknown or misaddressed object fails the whole delivery, not item by item.
                 self.object()?;
-                // One transaction per message, in order, stopping at the first failure.
-                let response = DeliverResponse::collect(&request.items, |message| {
-                    let message = message.clone();
-                    self.tx(move |db, object| object.receive(db, &message, now))
-                        .map_err(Failure::into_host)
-                });
+                let response = self.receive_all(&request.items, now).await;
                 if response.outcomes.iter().any(|o| matches!(o, ItemOutcome::Delivered { .. })) {
                     self.deliveries.applied();
                 }
                 ok(&response)
+            }
+            (Method::Post, protocol::DECIDE) => {
+                let request: DecideRequest = body(req).await?;
+                ok(&self.decide(request).await?)
+            }
+            (Method::Post, protocol::DECISION_READ) => {
+                ok(&self.tx(move |db, object| object.decision_read(db, now))?)
+            }
+            (Method::Post, protocol::PREPARE) => {
+                let prepare: Prepare = body(req).await?;
+                ok(&self.tx(move |db, object| object.prepare_decision(db, &prepare, now))?)
+            }
+            (Method::Post, protocol::OUTCOME) => {
+                let asked: OutcomeRequest = body(req).await?;
+                ok(&self.tx(move |db, object| {
+                    object.decision_outcome(db, &asked.tx).map(Applied::new)
+                })?)
             }
             (Method::Get, protocol::READ) => match query.get("after") {
                 None => ok(&self.tx(|db, object| object.read(db).map(Applied::new))?),
@@ -303,6 +318,32 @@ impl Host {
             })?),
             (method, path) => Err(Failure::NotFound(format!("no route {method:?} {path}"))),
         }
+    }
+
+    /// Apply delivered `items` in order, each in a transaction of its own (a decision, driven
+    /// in steps of its own), stopping at the first failure.
+    async fn receive_all(&self, items: &[DeliverItem], now: Millis) -> DeliverResponse {
+        let mut outcomes = Vec::with_capacity(items.len());
+        for item in items {
+            let received = match &item.message {
+                Message::Decide { decision, payload, meta } => {
+                    self.deliver_decide(decision, payload, meta).await
+                }
+                message => {
+                    let message = message.clone();
+                    self.tx(move |db, object| object.receive(db, &message, now))
+                        .map_err(Failure::into_host)
+                }
+            };
+            match received {
+                Ok(note) => outcomes.push(ItemOutcome::Delivered { note }),
+                Err(error) => {
+                    outcomes.push(ItemOutcome::from_error(&error));
+                    break;
+                }
+            }
+        }
+        DeliverResponse { outcomes }
     }
 
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
@@ -445,6 +486,14 @@ impl Host {
                 warnings.overdue
             );
         }
+        if result.is_ok() && warnings.oversized_parts > 0 {
+            console_warn!(
+                "{}: recorded {} decided parts past CRUCIBLE_MAX_COMMIT_BYTES: a participant \
+                 does not refuse what was decided",
+                self.label(),
+                warnings.oversized_parts
+            );
+        }
         if let Err(error) = &result {
             // Rolled back: cached schema state may be stale.
             object.invalidate();
@@ -527,12 +576,14 @@ impl Host {
         }
     }
 
-    /// After a drain: local steps (timers, saga steps), then the background jobs, each bounded
-    /// per alarm. A refold first (commands wait for it), then backfill discovery, a view key's
-    /// merge and archiving, while time is left. Each reschedules itself if unfinished.
+    /// After a drain: local steps (timers, saga steps) and the decision jobs, then the
+    /// background jobs, each bounded per alarm. A refold first (commands wait for it), then
+    /// backfill discovery, a view key's merge and archiving, while time is left. Each
+    /// reschedules itself if unfinished.
     async fn background(&self) -> Result<(), Failure> {
         let started = now();
         self.local_steps()?;
+        self.decision_jobs().await?;
         let archive = self.archive()?;
         self.refold(archive.as_ref()).await?;
         let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);

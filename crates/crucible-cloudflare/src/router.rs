@@ -1,6 +1,7 @@
 use crucible_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
 use crucible_host::{
-    CommandRequest, CommandResponse, Domain, RevealRequest, RevealResponse, Snapshot, Token, reveal,
+    CommandRequest, CommandResponse, DecideRequest, Domain, RevealRequest, RevealResponse,
+    Snapshot, Token, reveal,
 };
 use serde::{Deserialize, Serialize};
 use worker::{Method, Request, Response};
@@ -24,6 +25,7 @@ pub const AFTER: &str = "crucible-after";
 /// | route | answers |
 /// |---|---|
 /// | `POST /cmd/{aggregate}/{id}/{command}` + `Idempotency-Key`, body = command JSON | `200` accepted, `422` rejected, `409` id reused; body = the outcome |
+/// | `POST /decide/{decision}` + `Idempotency-Key`, body = the decision's command JSON | as a command: `200` accepted (the receipt's `parts` name each instance's events), `422` rejected, `409` id reused. `503` `Held` or `Pending` with `Retry-After: 1`, or `Contended`: send it again with the same key |
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
 /// | `GET /view/{view}/{key}?reveal=1` (with `after` or without) | as above, each sealed value in the state replaced by its plaintext, or by its `forgotten` form. Only with [`Router::reveal_views`]: `400` without it, `403` when its hook refuses, `502` naming the subject when a value cannot be revealed |
@@ -53,6 +55,16 @@ pub struct Router<'a> {
     admin: bool,
     context: Context,
     reveal_views: Option<RevealHook<'a>>,
+}
+
+/// A command's or decision's outcome: `200` accepted, `422` rejected, `409` id reused.
+fn outcome(response: &CommandResponse) -> Result<Response, Failure> {
+    let status = match response {
+        CommandResponse::Accepted { .. } => 200,
+        CommandResponse::Rejected { .. } => 422,
+        CommandResponse::CommandIdReused { .. } => 409,
+    };
+    json_response(response, status).map_err(|e| Failure::BadRequest(e.to_string()))
 }
 
 /// Whether a request may read view `view`'s key `key` revealed ([`Router::reveal_views`]).
@@ -129,7 +141,19 @@ impl<'a> Router<'a> {
         match (method, segments.as_slice()) {
             (Method::Post, ["cmd", aggregate, id @ .., command]) if !id.is_empty() => {
                 let payload = body(&mut req).await?;
-                self.command(&req, aggregate, &id.join("/"), command, payload).await
+                let request = CommandRequest {
+                    command: command.to_string(),
+                    payload,
+                    meta: self.meta(&req)?,
+                };
+                let target = Address::aggregate(*aggregate, id.join("/"));
+                outcome(&self.client.command(&target, &request).await?)
+            }
+            (Method::Post, ["decide", decision]) => {
+                let payload = body(&mut req).await?;
+                let meta = self.meta(&req)?;
+                let request = DecideRequest { decision: decision.to_string(), payload, meta };
+                outcome(&self.client.decision(&request).await?)
             }
             (Method::Get, ["view", view, key @ ..]) if !key.is_empty() => {
                 let key = key.join("/");
@@ -200,14 +224,9 @@ impl<'a> Router<'a> {
             .map_err(|failure| Failure::BadGateway(failure.to_string()))
     }
 
-    async fn command(
-        &self,
-        req: &Request,
-        aggregate: &str,
-        id: &str,
-        command: &str,
-        payload: Json,
-    ) -> Result<Response, Failure> {
+    /// A command's or decision's meta from the request's headers: its idempotency key
+    /// (required), correlation and causes, and the router's context.
+    fn meta(&self, req: &Request) -> Result<SendMeta, Failure> {
         let header = |name: &str| req.headers().get(name).ok().flatten();
         let command_id = header(IDEMPOTENCY_KEY)
             .ok_or_else(|| Failure::BadRequest(format!("missing {IDEMPOTENCY_KEY} header")))?;
@@ -222,24 +241,7 @@ impl<'a> Router<'a> {
                 (token.hlc(), token.causes())
             }
         };
-        let request = CommandRequest {
-            command: command.to_string(),
-            payload,
-            meta: SendMeta {
-                command_id,
-                correlation_id,
-                context: self.context.clone(),
-                hlc,
-                marks,
-            },
-        };
-        let response = self.client.command(&Address::aggregate(aggregate, id), &request).await?;
-        let status = match response {
-            CommandResponse::Accepted { .. } => 200,
-            CommandResponse::Rejected { .. } => 422,
-            CommandResponse::CommandIdReused { .. } => 409,
-        };
-        json_response(&response, status).map_err(|e| Failure::BadRequest(e.to_string()))
+        Ok(SendMeta { command_id, correlation_id, context: self.context.clone(), hlc, marks })
     }
 
     async fn admin_route(

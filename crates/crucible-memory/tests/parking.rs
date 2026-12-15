@@ -288,7 +288,7 @@ fn event(memory: &Memory, id: &str, seq: u64) -> StoredEvent {
 
 /// `event` of cell `id`, with `marks`.
 fn delivery(memory: &Memory, id: &str, seq: u64, marks: Vec<Mark>) -> Message {
-    Message::Event { source: stream(id), event: event(memory, id, seq), marks }
+    Message::Event { source: stream(id), event: event(memory, id, seq), marks, group: None }
 }
 
 /// Log `tag` must have applied event `seq` of cell `id`.

@@ -4,6 +4,9 @@
 //! amount is withdrawn; and a projection listing every account in a D1 database. Old history is
 //! archived to an R2 bucket.
 //!
+//! A [`Move`] moves money between two accounts in one decision: both record their part, or
+//! neither does. [`OwnerBalance`] sums an owner's accounts, and never shows a move half done.
+//!
 //! Payments go through the [`Payment`] saga: it debits the payer, credits the payee, retries a
 //! payee that is not open yet, and refunds the payer at the deadline. The [`Payments`] view lists
 //! each payment's events from both accounts in causal order.
@@ -18,9 +21,10 @@
 //! with its `late-consumers` feature.
 
 use crucible_core::{
-    Command, Cx, DefinitionError, Effects, Envelope, Event, Keys, Migration, Millis, Model,
-    ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued, Sealed, Sql, SqlArg,
-    Statement, Steps, Subject, Vault, View, ViewOf, When, aggregate,
+    Command, Cx, Decision, DecisionCx, DefinitionError, Effects, Envelope, Event, Involves, Keys,
+    Migration, Millis, Model, ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued,
+    Reads, Records, Sealed, Sql, SqlArg, Statement, Steps, Subject, Vault, View, ViewOf, When,
+    aggregate,
     bindings::{Binding, D1, Queue, R2, StoreSecret},
     saga,
 };
@@ -63,6 +67,10 @@ pub enum AccountEvent {
     TransferredOut {
         to: String,
         amount: u64,
+        /// Recorded by a [`Move`], which recorded the `TransferredIn` too, so [`Transfers`] has
+        /// nothing to send.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        moved: bool,
     },
     TransferredIn {
         from: String,
@@ -126,6 +134,8 @@ pub enum Rejection {
     HolderNotTheOwners,
     /// The account was erased ([`Erase`]).
     Erased,
+    /// A [`MoveMoney`] from an account to itself.
+    SameAccount,
 }
 // ANCHOR_END: rejection
 
@@ -318,7 +328,11 @@ impl Account {
                 requested: command.amount,
             });
         }
-        Ok(vec![AccountEvent::TransferredOut { to: command.to.clone(), amount: command.amount }])
+        Ok(vec![AccountEvent::TransferredOut {
+            to: command.to.clone(),
+            amount: command.amount,
+            moved: false,
+        }])
     }
 
     /// Always accepted: the money left the other account, so it lands here, open or not.
@@ -486,7 +500,8 @@ impl PolicyOf<Account> for WelcomeBonus {
 // ---------------------------------------------------------------------------------------------
 
 // ANCHOR: transfers
-/// The other side of a transfer: money that left one account is received by the other.
+/// The other side of a transfer: money that left one account is received by the other. A move's
+/// `TransferredOut` is skipped: the [`Move`] that recorded it recorded the other side too.
 pub struct Transfers;
 
 impl Policy for Transfers {
@@ -495,13 +510,144 @@ impl Policy for Transfers {
 
 impl PolicyOf<Account> for Transfers {
     fn react(envelope: &Envelope<AccountEvent>, effects: &mut Effects) {
-        if let AccountEvent::TransferredOut { to, amount } = &envelope.event {
+        if let AccountEvent::TransferredOut { to, amount, moved: false } = &envelope.event {
             let from = envelope.stream.id.clone();
             effects.send::<Account, ReceiveTransfer>(to, ReceiveTransfer { from, amount: *amount });
         }
     }
 }
 // ANCHOR_END: transfers
+
+// ---------------------------------------------------------------------------------------------
+// Moves
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: move
+// ANCHOR: move-command
+/// Move money between two accounts at once: both record their part, or neither does. A
+/// [`Transfer`] moves it in two commits, with the money in flight between them.
+#[derive(Debug, Clone, Serialize, Deserialize, Command)]
+#[command(reply = Moved, rejection = Rejection)]
+pub struct MoveMoney {
+    pub from: String,
+    pub to: String,
+    pub amount: u64,
+}
+
+/// The two balances after a move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub from: u64,
+    pub to: u64,
+}
+// ANCHOR_END: move-command
+
+// ANCHOR: move-decision
+/// Decides a [`MoveMoney`] over both accounts.
+pub struct Move;
+
+impl Decision for Move {
+    const NAME: &'static str = "Move";
+    type Command = MoveMoney;
+
+    fn involves(command: &MoveMoney, accounts: &mut Involves) {
+        accounts.of::<Account>(&command.from).of::<Account>(&command.to);
+    }
+
+    fn decide(reads: &Reads, command: &MoveMoney, _: &DecisionCx) -> Result<Records, Rejection> {
+        if command.amount == 0 {
+            return Err(Rejection::InvalidAmount);
+        }
+        if command.from == command.to {
+            return Err(Rejection::SameAccount);
+        }
+        let from = account(reads, &command.from);
+        require_open(&from)?;
+        require_open(&account(reads, &command.to))?;
+        if command.amount > from.balance {
+            return Err(Rejection::InsufficientFunds {
+                balance: from.balance,
+                requested: command.amount,
+            });
+        }
+        let (to, amount) = (command.to.clone(), command.amount);
+        let mut records = Records::new();
+        records
+            .record::<Account>(
+                &command.from,
+                AccountEvent::TransferredOut { to, amount, moved: true },
+            )
+            .record::<Account>(
+                &command.to,
+                AccountEvent::TransferredIn { from: command.from.clone(), amount },
+            );
+        Ok(records)
+    }
+
+    fn reply(after: &Reads, command: &MoveMoney) -> Moved {
+        Moved {
+            from: account(after, &command.from).balance,
+            to: account(after, &command.to).balance,
+        }
+    }
+}
+
+/// An involved account's state, as the decision read it.
+fn account(reads: &Reads, id: &str) -> AccountState {
+    reads.state::<Account>(id).cloned().unwrap_or_default()
+}
+// ANCHOR_END: move-decision
+// ANCHOR_END: move
+
+// ---------------------------------------------------------------------------------------------
+// OwnerBalance view
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: owner-balance
+/// What one owner holds across their accounts. A [`Move`] between two of them reaches this key
+/// whole, so no read shows the money gone from one and not yet in the other. A [`Transfer`] or
+/// a [`Pay`] between them takes two commits, and a read between them shows the money in flight.
+pub struct OwnerBalance;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerTotal {
+    pub balance: u64,
+}
+
+impl View for OwnerBalance {
+    const NAME: &'static str = "OwnerBalance";
+    type State = OwnerTotal;
+
+    fn initial(_: &str) -> OwnerTotal {
+        OwnerTotal::default()
+    }
+}
+
+impl ViewOf<Account> for OwnerBalance {
+    fn keys(envelope: &Envelope<AccountEvent>) -> Keys {
+        Keys::one(owner_of(&envelope.stream.id))
+    }
+
+    fn evolve(total: &mut OwnerTotal, envelope: &Envelope<AccountEvent>) {
+        match &envelope.event {
+            AccountEvent::Deposited { amount }
+            | AccountEvent::TransferredIn { amount, .. }
+            | AccountEvent::Credited { amount, .. }
+            | AccountEvent::Refunded { amount, .. } => {
+                total.balance = total.balance.saturating_add(*amount);
+            }
+            AccountEvent::Withdrew { amount }
+            | AccountEvent::TransferredOut { amount, .. }
+            | AccountEvent::Debited { amount, .. } => {
+                total.balance = total.balance.saturating_sub(*amount);
+            }
+            AccountEvent::Opened { .. }
+            | AccountEvent::PaymentRequested { .. }
+            | AccountEvent::Erased => {}
+        }
+    }
+}
+// ANCHOR_END: owner-balance
 
 // ---------------------------------------------------------------------------------------------
 // LargeWithdrawals policy
@@ -859,6 +1005,10 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         .projection::<Accounts>(|p| p.of::<Account>())
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
+        // ANCHOR: register-move
+        .decision::<Move>(|d| d.reads::<Account>())
+        .view::<OwnerBalance>(|v| v.of::<Account>())
+        // ANCHOR_END: register-move
         .build()
 }
 // ANCHOR_END: model
@@ -897,6 +1047,8 @@ pub fn builder() -> ModelBuilder {
         .projection::<Accounts>(|p| p.of::<Account>())
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
+        .decision::<Move>(|d| d.reads::<Account>())
+        .view::<OwnerBalance>(|v| v.of::<Account>())
 }
 
 /// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
@@ -1003,7 +1155,7 @@ impl ProjectionOf<Account> for Movements {
             | AccountEvent::Withdrew { amount }
             | AccountEvent::Debited { amount, .. }
             | AccountEvent::Refunded { amount, .. } => (*amount, None),
-            AccountEvent::TransferredOut { to: other, amount }
+            AccountEvent::TransferredOut { to: other, amount, .. }
             | AccountEvent::TransferredIn { from: other, amount }
             | AccountEvent::Credited { from: other, amount, .. } => (*amount, Some(other.as_str())),
         };

@@ -58,6 +58,18 @@ to `POST /cmd/Account/{id}/Pay` with the command id as `Idempotency-Key`. The re
 payment. This one sends no `memo`; a memo is a [sealed value](/concepts/sealed-values/), which the
 client builds with `Sealed::own(text)` and the account seals as it arrives.
 
+## Send a decision
+
+```rust snippet="examples/bank/bank-e2e/tests/moves.rs#http-move"
+```
+
+`decide::<D>(&command, command_id)` sends a [decision](/concepts/decisions/), as `send` sends a
+command. `Http` sends it to `POST /decide/{decision}` with the command id as `Idempotency-Key`. The
+answer is `Sent<C>`: a receipt and the reply, a rejection, or a reused id. While a decision commits,
+the instances it involves answer other commands and decisions with 503 `Held`. A request whose
+decision is not decided yet answers 503 `Pending`, and one that met held instances in every attempt
+503 `Contended`. All three are `retryable()`: send the same command id again, after `defer()`.
+
 ## Send after a token
 
 `.after(&token)` on a send orders the command after the commands whose receipts carried the token.

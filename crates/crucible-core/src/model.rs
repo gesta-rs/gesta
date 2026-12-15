@@ -12,12 +12,13 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DefinitionError,
-    Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json, Keys, KitError, Mark,
-    Message, ObjectKind, Outgoing, Path, Plan, Policy, PolicyOf, Projection, ProjectionOf,
-    Reaction, RecordInput, Route, Saga, SagaBuilder, SendMeta, Sql, StoredEvent, StreamId, Target,
-    Timer, TimerOp, View, ViewOf, WIRE_REV,
+    Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DecisionTag,
+    DefinitionError, Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json,
+    Keys, KitError, Mark, Message, ObjectKind, Outgoing, Path, Plan, Policy, PolicyOf, Projection,
+    ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder, SendMeta, Sql, StoredEvent,
+    StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
     bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
+    decision::{Decision, DecisionBuilder, DecisionKit, DecisionKitImpl},
     domain::{PendingTimer, SelfTimers},
     json::reserved_id,
     saga::SagaKit,
@@ -26,11 +27,14 @@ use crate::{
 const DEFAULT_BINDING: &str = "DOMAIN";
 const MAX_NAME_LEN: usize = 64;
 
-fn decode<T: DeserializeOwned>(what: impl fmt::Display, value: &Json) -> Result<T, KitError> {
+pub(crate) fn decode<T: DeserializeOwned>(
+    what: impl fmt::Display,
+    value: &Json,
+) -> Result<T, KitError> {
     T::deserialize(value).map_err(|e| KitError::decode(what, e))
 }
 
-fn encode<T: Serialize>(what: impl fmt::Display, value: &T) -> Result<Json, KitError> {
+pub(crate) fn encode<T: Serialize>(what: impl fmt::Display, value: &T) -> Result<Json, KitError> {
     serde_json::to_value(value).map_err(|e| KitError::encode(what, e))
 }
 
@@ -145,6 +149,7 @@ impl Subscription {
                     source: stream.clone(),
                     event: event.clone(),
                     marks: Vec::new(),
+                    group: None,
                 },
             });
         }
@@ -302,6 +307,7 @@ impl<A: Aggregate> AggregateKitImpl<A> {
         now: crate::Millis,
         hlc: u64,
         to_policies: bool,
+        decision: Option<&DecisionTag>,
     ) -> Result<(Commit, Vec<Mark>), KitError> {
         let stream = StreamId::new(A::NAME, id);
         let mut stored = Vec::with_capacity(events.len());
@@ -316,6 +322,7 @@ impl<A: Aggregate> AggregateKitImpl<A> {
                     correlation_id: meta.correlation_id.clone(),
                     at: now,
                     hlc: hlc.saturating_add(offset),
+                    decision: decision.cloned(),
                 },
             });
         }
@@ -479,6 +486,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
                     input.now,
                     input.hlc,
                     true,
+                    None,
                 )?;
                 let scheduled = scheduled.into_inner();
                 let forget_self = scheduled.forget;
@@ -514,6 +522,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
             input.now,
             input.hlc,
             false,
+            None,
         )?;
         // History written by older code is stored, and sent, as that code wrote it.
         for (index, ((kind, rev), json)) in input.stored_as.iter().zip(input.events).enumerate() {
@@ -534,6 +543,31 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
                 }
             }
         }
+        Ok(commit)
+    }
+
+    fn part(&self, input: RecordInput<'_>) -> Result<Commit, KitError> {
+        let mut state = self.state(input.state)?;
+        let mut events = Vec::with_capacity(input.events.len());
+        for json in input.events {
+            let event: A::Event = decode(format_args!("{} event", A::NAME), json)?;
+            A::evolve(&mut state, &event);
+            events.push(event);
+        }
+        // Decided now, by a decision: its events reach policies and sagas, as a command's do.
+        // Every copy of each event keeps the decision, and stands at its last stamp.
+        let (commit, _) = self.commit(
+            input.id,
+            input.version,
+            &state,
+            &events,
+            Json::Null,
+            input.meta,
+            input.now,
+            input.hlc,
+            true,
+            input.decision,
+        )?;
         Ok(commit)
     }
 
@@ -702,6 +736,7 @@ type ReactFn =
 pub struct PolicyBuilder<P: Policy> {
     sources: Vec<(&'static str, KeysFn, ReactFn)>,
     sends: Vec<(&'static str, &'static str)>,
+    decides: Vec<&'static str>,
     queues: Vec<&'static str>,
     _marker: PhantomData<fn() -> P>,
 }
@@ -733,6 +768,12 @@ impl<P: Policy> PolicyBuilder<P> {
         self
     }
 
+    /// Declare that this policy sends decision `D` ([`Effects::decide`]).
+    pub fn decides<D: Decision>(mut self) -> Self {
+        self.decides.push(D::NAME);
+        self
+    }
+
     /// Declare that this policy enqueues to `queue` (which the Worker must bind; see
     /// [`Model::bindings`]).
     pub fn enqueues<M: 'static>(mut self, queue: Binding<Queue<M>>) -> Self {
@@ -744,6 +785,7 @@ impl<P: Policy> PolicyBuilder<P> {
 struct PolicyKit<P: Policy> {
     sources: BTreeMap<&'static str, ReactFn>,
     sends: BTreeSet<(&'static str, &'static str)>,
+    decides: BTreeSet<&'static str>,
     queues: BTreeSet<&'static str>,
     _marker: PhantomData<fn() -> P>,
 }
@@ -795,6 +837,20 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
             let command_id =
                 reserved_id(&["policy", P::NAME, key, &source_name, &seq, &index.to_string()]);
             outgoing.push(self.command(send, command_id, event, marks)?);
+        }
+        for (index, decide) in effects.decides.into_iter().enumerate() {
+            let index = index.to_string();
+            let command_id =
+                reserved_id(&["policy", P::NAME, key, &source_name, &seq, "decide", &index]);
+            let meta = SendMeta {
+                command_id,
+                correlation_id: event.meta.correlation_id.clone(),
+                context: Context::new(),
+                // What the decision records is stamped after the event that caused it.
+                hlc: event.meta.stamp(),
+                marks: marks.to_vec(),
+            };
+            outgoing.push(decide.outgoing(P::NAME, &self.decides, meta)?);
         }
         let mut timers = Vec::with_capacity(effects.timers.len());
         for timer in effects.timers {
@@ -910,6 +966,12 @@ impl<P: Projection> ProjectionBuilder<P> {
     }
 }
 
+struct DecisionReg {
+    name: &'static str,
+    reads: Vec<&'static str>,
+    kit: Arc<dyn DecisionKit>,
+}
+
 struct ProjectionReg {
     name: &'static str,
     database: &'static str,
@@ -933,6 +995,7 @@ struct ConsumerReg {
     unordered: bool,
     sources: Vec<(&'static str, KeysFn)>,
     sends: Vec<(&'static str, &'static str)>,
+    decides: Vec<&'static str>,
     kit: Arc<dyn ConsumerKit>,
 }
 
@@ -944,6 +1007,7 @@ pub struct ModelBuilder {
     aggregates: Vec<AggregateReg>,
     consumers: Vec<ConsumerReg>,
     projections: Vec<ProjectionReg>,
+    decisions: Vec<DecisionReg>,
     /// Bindings objects use: (name, kind, what uses it).
     bindings: Vec<(&'static str, BindingKind, String)>,
     archive: Option<&'static str>,
@@ -1075,6 +1139,7 @@ impl ModelBuilder {
             unordered: builder.unordered,
             sources,
             sends: Vec::new(),
+            decides: Vec::new(),
             kit: Arc::new(ViewKit::<V> { sources: applies, _marker: PhantomData }),
         });
         self
@@ -1087,6 +1152,7 @@ impl ModelBuilder {
         let builder = configure(PolicyBuilder {
             sources: Vec::new(),
             sends: Vec::new(),
+            decides: Vec::new(),
             queues: Vec::new(),
             _marker: PhantomData,
         });
@@ -1113,9 +1179,11 @@ impl ModelBuilder {
             unordered: true,
             sources,
             sends: builder.sends.clone(),
+            decides: builder.decides.clone(),
             kit: Arc::new(PolicyKit::<P> {
                 sources: reacts,
                 sends: builder.sends.into_iter().collect(),
+                decides: builder.decides.into_iter().collect(),
                 queues: builder.queues.into_iter().collect(),
                 _marker: PhantomData,
             }),
@@ -1149,6 +1217,12 @@ impl ModelBuilder {
             sends.push((aggregate, command));
             outcomes.insert(command, outcome);
         }
+        // A decision's outcome is heard by its command's handler, as a send's is.
+        let mut decides = Vec::new();
+        for (decision, command, outcome) in builder.decides {
+            decides.push(decision);
+            outcomes.insert(command, outcome);
+        }
         self.consumers.push(ConsumerReg {
             kind: ObjectKind::Saga,
             name: S::NAME,
@@ -1156,9 +1230,11 @@ impl ModelBuilder {
             unordered: true,
             sources,
             sends: sends.clone(),
+            decides: decides.clone(),
             kit: Arc::new(SagaKit::<S> {
                 sources: events,
                 sends: sends.into_iter().collect(),
+                decides: decides.into_iter().collect(),
                 outcomes,
                 _marker: PhantomData,
             }),
@@ -1192,12 +1268,29 @@ impl ModelBuilder {
 
     /// Validate everything and wire subscriptions into aggregates. Returns every problem found:
     /// those found while registering, then the model's, the aggregates' and the consumers', in order.
+    /// Register decision `D`, which reads and records on instances of the aggregates `configure`
+    /// declares ([`DecisionBuilder::reads`]).
+    pub fn decision<D: Decision>(
+        mut self,
+        configure: impl FnOnce(DecisionBuilder<D>) -> DecisionBuilder<D>,
+    ) -> Self {
+        let builder = configure(DecisionBuilder::new());
+        let reads = builder.reads.iter().map(|(name, _)| *name).collect();
+        self.decisions.push(DecisionReg {
+            name: D::NAME,
+            reads,
+            kit: Arc::new(DecisionKitImpl::new(builder)),
+        });
+        self
+    }
+
     pub fn build(mut self) -> Result<Model, Vec<DefinitionError>> {
         let mut errors = std::mem::take(&mut self.errors);
         self.check_model(&mut errors);
         let catalogue = self.check_aggregates(&mut errors);
         self.check_consumers(&catalogue, &mut errors);
         self.check_projections(&catalogue, &mut errors);
+        self.check_decisions(&catalogue, &mut errors);
         let bindings = self.check_bindings(&mut errors);
         if errors.is_empty() { Ok(self.assemble(bindings)) } else { Err(errors) }
     }
@@ -1237,6 +1330,31 @@ impl ModelBuilder {
     fn check_model(&self, errors: &mut Vec<DefinitionError>) {
         if let Err(reason) = check_model_name(&self.name) {
             errors.push(DefinitionError::InvalidModelName { name: self.name.clone(), reason });
+        }
+    }
+
+    /// Check each decision's name, that it is registered once, and that it reads aggregates the
+    /// model hosts.
+    fn check_decisions(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
+        let mut seen = BTreeSet::new();
+        for reg in &self.decisions {
+            if let Err(reason) = check_name(reg.name) {
+                errors.push(DefinitionError::InvalidDecisionName { name: reg.name.into(), reason });
+            }
+            if !seen.insert(reg.name) {
+                errors.push(DefinitionError::DuplicateDecision { decision: reg.name.into() });
+            }
+            if reg.reads.is_empty() {
+                errors.push(DefinitionError::NoReads { decision: reg.name.into() });
+            }
+            for aggregate in &reg.reads {
+                if !catalogue.has(aggregate) {
+                    errors.push(DefinitionError::UnknownRead {
+                        decision: reg.name.into(),
+                        aggregate: (*aggregate).into(),
+                    });
+                }
+            }
         }
     }
 
@@ -1299,6 +1417,15 @@ impl ModelBuilder {
                         policy: name.into(),
                         aggregate: aggregate.into(),
                         command: command.into(),
+                    });
+                }
+            }
+            for &decision in &reg.decides {
+                if !self.decisions.iter().any(|reg| reg.name == decision) {
+                    errors.push(DefinitionError::UnknownDecision {
+                        kind,
+                        name: name.into(),
+                        decision: decision.into(),
                     });
                 }
             }
@@ -1395,6 +1522,7 @@ impl ModelBuilder {
             policies,
             sagas,
             projections,
+            decisions: self.decisions.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
             bindings,
             archive: self.archive.map(str::to_string),
             vault: self.vault,
@@ -1442,6 +1570,7 @@ pub struct Model {
     policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     sagas: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     projections: Vec<&'static str>,
+    decisions: BTreeMap<&'static str, Arc<dyn DecisionKit>>,
     bindings: Vec<RequiredBinding>,
     archive: Option<String>,
     vault: Option<crate::Vault>,
@@ -1456,6 +1585,7 @@ impl Model {
             aggregates: Vec::new(),
             consumers: Vec::new(),
             projections: Vec::new(),
+            decisions: Vec::new(),
             bindings: Vec::new(),
             archive: None,
             vault: None,
@@ -1485,6 +1615,11 @@ impl Model {
     /// Durable Object namespace binding name the Worker uses to reach the class.
     pub fn binding(&self) -> &str {
         &self.binding
+    }
+
+    /// Decision `name`, if the model has it ([`ModelBuilder::decision`]).
+    pub fn decision(&self, name: &str) -> Option<&dyn DecisionKit> {
+        self.decisions.get(name).map(|kit| kit.as_ref())
     }
 
     pub fn aggregate(&self, name: &str) -> Option<&dyn AggregateKit> {
@@ -2045,6 +2180,7 @@ mod tests {
                 correlation_id: "corr".into(),
                 at: 0,
                 hlc: 77,
+                decision: None,
             },
         };
         let first = policy.apply("c-1", &mut Json::Null, &source, &event, &[]).unwrap();
@@ -2108,6 +2244,7 @@ mod tests {
                 correlation_id: "corr".into(),
                 at: 0,
                 hlc: 77,
+                decision: None,
             },
         };
         let first = policy.apply("c-1", &mut Json::Null, &source, &event(2), &[]).unwrap();
@@ -2448,6 +2585,7 @@ mod tests {
                 correlation_id: "corr".into(),
                 at: 0,
                 hlc: 77,
+                decision: None,
             },
         };
         let first = policy.apply("p", &mut Json::Null, &source, &event(2), &[]).unwrap();
@@ -2492,6 +2630,7 @@ mod tests {
                 correlation_id: "corr".into(),
                 at: 0,
                 hlc: 77,
+                decision: None,
             },
         };
         let source = StreamId::new("Counter", "c-1");

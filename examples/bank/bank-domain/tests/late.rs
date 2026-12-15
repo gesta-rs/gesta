@@ -160,7 +160,7 @@ fn late_consumers_over_archived_history_equal_a_replay_of_it() {
                 | AccountEvent::Erased => continue,
                 AccountEvent::Deposited { amount } => ("Deposited", amount, Value::Null),
                 AccountEvent::Withdrew { amount } => ("Withdrew", amount, Value::Null),
-                AccountEvent::TransferredOut { to, amount } => {
+                AccountEvent::TransferredOut { to, amount, .. } => {
                     ("TransferredOut", amount, json!(to))
                 }
                 AccountEvent::TransferredIn { from, amount } => {

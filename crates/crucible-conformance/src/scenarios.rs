@@ -2,16 +2,19 @@ use crucible_core::{
     Address, Json, MAX_OBJECT_NAME_LEN, Sealed, SendMeta, StreamId, sealed::SEALED,
 };
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, DomainExt, MAX_MARKS, Mark, ReadAfter, Receipt,
-    RevealError, Revealed, RunState, RunStatus, SagaState, Snapshot, Token, Touched, reveal,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, DomainExt, MAX_MARKS, Mark,
+    ReadAfter, Receipt, RevealError, Revealed, RunState, RunStatus, SagaState, Snapshot, Token,
+    Touched, reveal,
 };
 use serde_json::json;
 
 use crate::{
     Failure, Harness, failure,
     fixture::{
-        Activity, Causal, Ledger, MODEL, Mirror, Move, MoveState, POISON, Totals, mirror_of,
-        prefix_of, profile::Profile,
+        Activity, Causal, Ledger, LedgerRejection, MODEL, Mirror, Move, MoveState, POISON, Totals,
+        mirror_of, prefix_of,
+        profile::Profile,
+        settle::{ESCROW, ESCROW_PREFIX, Escrow, EscrowState, settled_of},
     },
 };
 
@@ -803,4 +806,228 @@ pub(crate) async fn a_view_reads_revealed<H: Harness>(harness: &H) -> Outcome {
     let notes = at(&harness.read_revealed(&key).await?, "/notes");
     let forgotten = json!([{ SEALED: { "to": format!("s:{}", id("owner")), "forgotten": true } }]);
     ensure(notes == forgotten, || format!("after the forget, the notes read {notes}"))
+}
+
+fn settle_up(command_id: &str, from: &str, to: &str, amount: u64) -> DecideRequest {
+    DecideRequest {
+        decision: "Settle".into(),
+        payload: json!({ "from": from, "to": to, "amount": amount }),
+        meta: SendMeta {
+            command_id: command_id.to_string(),
+            correlation_id: command_id.to_string(),
+            ..SendMeta::default()
+        },
+    }
+}
+
+/// Send a decision through the harness's client, its error as the suite compares them.
+async fn decide<H: Harness>(
+    harness: &H,
+    request: &DecideRequest,
+) -> Result<CommandResponse, Failure> {
+    harness.decision(request).await.map_err(failure)
+}
+
+/// The `Escrow` saga at `key`, settled and read until `done` holds, within the harness's
+/// patience.
+async fn escrow_until<H: Harness>(
+    harness: &H,
+    key: &str,
+    done: impl Fn(&SagaState<EscrowState>) -> bool,
+) -> Result<SagaState<EscrowState>, String> {
+    let mut last = None;
+    for _ in 0..harness.patience().max(1) {
+        harness.settle().await?;
+        let read = harness.saga::<Escrow>(key).await.map_err(failure)?;
+        if done(&read.state) {
+            return Ok(read.state);
+        }
+        last = Some(read.state);
+    }
+    Err(format!("Escrow/{key} never reached the expected state; last read {last:?}"))
+}
+
+fn escrow_outcome(saga: &SagaState<EscrowState>) -> &str {
+    saga.state.as_ref().map_or("", |state| state.outcome.as_str())
+}
+
+/// `target`, read until its `events` reach `whole`, failing at any read that shows `part`: a
+/// key that applies a decision's events together never shows some without the others.
+async fn never_in_part<H: Harness>(
+    harness: &H,
+    target: &Address,
+    part: &[u64],
+    whole: u64,
+) -> Result<Snapshot, String> {
+    let mut last = None;
+    // A read before the first settle too: in memory, the only one that can see a key midway.
+    for round in 0..=harness.patience().max(1) {
+        if round > 0 {
+            harness.settle().await?;
+        }
+        let snapshot = read(harness, target).await?;
+        let events = field(&snapshot, "events");
+        ensure(!part.iter().any(|n| events == json!(n)), || {
+            format!("{target} showed part of a decision: {snapshot:?}")
+        })?;
+        if events == json!(whole) {
+            return Ok(snapshot);
+        }
+        last = Some(snapshot);
+    }
+    Err(format!("{target} never applied the decision; last read {last:?}"))
+}
+
+/// A decision records its part at each ledger it involves and answers one receipt naming both.
+/// Both parts reach one `Activity` key, which applies them together: no read shows one without
+/// the other, and a read after the receipt's token waits for both.
+pub(crate) async fn a_decision_commits_at_every_instance_and_a_key_applies_it_whole<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "decide");
+    let (a, b) = (id("a"), id("b"));
+    accepted(send(harness, &ledger(&a), &credit(&id("c1"), 10)).await?)?;
+    let activity = view(<Activity as crucible_core::View>::NAME, prefix_of(&a));
+    read_until(harness, &activity, |s| field(s, "events") == json!(1)).await?;
+
+    let receipt = accepted(decide(harness, &settle_up(&id("d1"), &a, &b, 4)).await?)?;
+    ensure(receipt.reply == json!({ "from": 6, "to": 4 }), || {
+        format!("the reply is both balances after: {receipt:?}")
+    })?;
+    let parts: Vec<(&str, u64)> =
+        receipt.parts.iter().map(|part| (part.stream.id.as_str(), part.version)).collect();
+    ensure(parts == [(a.as_str(), 2), (b.as_str(), 1)], || {
+        format!("the receipt names each part: {receipt:?}")
+    })?;
+
+    never_in_part(harness, &activity, &[2], 3).await?;
+    let after = read_after(harness, &activity, &receipt.token).await?;
+    ensure(field(&after, "events") == json!(3), || format!("after the token: {after:?}"))?;
+    ensure(balance(harness, &a).await? == json!(6), || format!("{a} keeps 6"))?;
+    ensure(balance(harness, &b).await? == json!(4), || format!("{b} has 4"))
+}
+
+/// A decision sent again under its command id answers its receipt; under the id with another
+/// command, `CommandIdReused`. A rejected decision writes nothing at any instance.
+pub(crate) async fn a_resent_decision_answers_its_receipt_and_a_rejection_writes_nothing<
+    H: Harness,
+>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "redecide");
+    let (a, b, c) = (id("a"), id("b"), id("c"));
+    accepted(send(harness, &ledger(&a), &credit(&id("c1"), 10)).await?)?;
+    let first = accepted(decide(harness, &settle_up(&id("d1"), &a, &b, 4)).await?)?;
+    let again = accepted(decide(harness, &settle_up(&id("d1"), &a, &b, 4)).await?)?;
+    ensure(again.duplicate && Receipt { duplicate: false, ..again.clone() } == first, || {
+        format!("a resend answers the receipt: {first:?} then {again:?}")
+    })?;
+    let reused = decide(harness, &settle_up(&id("d1"), &a, &b, 5)).await?;
+    ensure(matches!(reused, CommandResponse::CommandIdReused { .. }), || {
+        format!("the id with another command is refused: {reused:?}")
+    })?;
+
+    let refused = decide(harness, &settle_up(&id("d2"), &a, &c, 100)).await?;
+    let insufficient = LedgerRejection::Insufficient { balance: 6, requested: 100 };
+    ensure(refused == CommandResponse::Rejected { rejection: json!(insufficient) }, || {
+        format!("a decision that cannot be met is rejected: {refused:?}")
+    })?;
+    harness.settle().await?;
+    let (at_a, at_c) = (read(harness, &ledger(&a)).await?, read(harness, &ledger(&c)).await?);
+    ensure(at_a.version == 2 && at_c.version == 0, || {
+        format!("the rejection wrote nothing: {at_a:?}, {at_c:?}")
+    })
+}
+
+/// A policy's decision: a credit to a `~settle` ledger is settled into its `~settled` ledger. A
+/// saga's: a ledger's confirmation of `escrow:{to}` settles [`ESCROW`] into `to`, and the saga
+/// hears the reply, or the rejection when the ledger cannot pay.
+pub(crate) async fn a_policy_and_a_saga_send_decisions_and_the_saga_hears_each_outcome<
+    H: Harness,
+>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "senders");
+    let source = id("p~settle");
+    accepted(send(harness, &ledger(&source), &credit(&id("c1"), 5)).await?)?;
+    read_until(harness, &ledger(&settled_of(&source)), |s| field(s, "balance") == json!(5)).await?;
+    ensure(balance(harness, &source).await? == json!(0), || format!("{source} was settled"))?;
+
+    let (rich, poor) = (id("rich"), id("poor"));
+    accepted(send(harness, &ledger(&rich), &credit(&id("c2"), 30)).await?)?;
+    let paid = format!("{ESCROW_PREFIX}{}", id("to"));
+    accepted(send(harness, &ledger(&rich), &confirm(&id("k1"), &paid)).await?)?;
+    let settled = escrow_until(harness, &paid, |s| s.finished).await?;
+    ensure(escrow_outcome(&settled) == format!("settled: 5 {ESCROW}"), || {
+        format!("the saga hears the reply: {settled:?}")
+    })?;
+
+    let unpaid = format!("{ESCROW_PREFIX}{}", id("to2"));
+    accepted(send(harness, &ledger(&poor), &confirm(&id("k2"), &unpaid)).await?)?;
+    let refused = escrow_until(harness, &unpaid, |s| s.finished).await?;
+    let why = LedgerRejection::Insufficient { balance: 0, requested: ESCROW };
+    ensure(escrow_outcome(&refused) == format!("refused: {why:?}"), || {
+        format!("the saga hears the rejection: {refused:?}")
+    })?;
+    ensure(balance(harness, &id("to2")).await? == json!(0), || "nothing was paid".into())
+}
+
+/// Decisions racing each other and commands at one ledger. Each decision ends accepted, or 503
+/// (`Contended` after its attempts); each command accepted, or 503 `Held`. None is half
+/// applied: a ledger a decision credits holds the amount exactly when the decision was
+/// accepted, the source lost what was moved, and the `Activity` key never shows one part.
+pub(crate) async fn racing_decisions_each_commit_whole_or_not_at_all<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "contend");
+    let hub = id("hub");
+    accepted(send(harness, &ledger(&hub), &credit(&id("c0"), 100)).await?)?;
+    let activity = view(<Activity as crucible_core::View>::NAME, prefix_of(&hub));
+    read_until(harness, &activity, |s| field(s, "events") == json!(1)).await?;
+
+    let spokes: Vec<String> = (1..=6).map(|n| id(&format!("s{n}"))).collect();
+    let decisions: Vec<DecideRequest> = spokes
+        .iter()
+        .enumerate()
+        .map(|(n, spoke)| settle_up(&id(&format!("d{n}")), &hub, spoke, 5))
+        .collect();
+    let credits: Vec<CommandRequest> = (1..=4).map(|n| credit(&id(&format!("c{n}")), 1)).collect();
+    let target = ledger(&hub);
+    let (decided, credited) = futures_util::future::join(
+        futures_util::future::join_all(decisions.iter().map(|r| decide(harness, r))),
+        futures_util::future::join_all(credits.iter().map(|r| send(harness, &target, r))),
+    )
+    .await;
+
+    let mut moved = Vec::new();
+    for (spoke, answer) in spokes.iter().zip(&decided) {
+        match answer {
+            Ok(CommandResponse::Accepted { .. }) => moved.push(spoke.as_str()),
+            Err(failure) if failure.status == 503 => {}
+            other => return Err(format!("decision to {spoke}: {other:?}")),
+        }
+    }
+    let mut added = 0;
+    for answer in &credited {
+        match answer {
+            Ok(CommandResponse::Accepted { .. }) => added += 1,
+            Err(failure) if failure.status == 503 && failure.error.contains("held") => {}
+            other => return Err(format!("a credit to the hub: {other:?}")),
+        }
+    }
+
+    // Each accepted decision adds both its parts to the key, so the count stays odd.
+    let events = 1 + added + 2 * moved.len() as u64;
+    let snapshot = read_until(harness, &activity, |s| field(s, "events") == json!(events)).await?;
+    ensure(snapshot.version == events, || format!("each event applies once: {snapshot:?}"))?;
+    for spoke in &spokes {
+        let expected = if moved.contains(&spoke.as_str()) { 5 } else { 0 };
+        ensure(balance(harness, spoke).await? == json!(expected), || {
+            format!("{spoke} holds {expected} by its decision's answer")
+        })?;
+    }
+    let left = 100 + added - 5 * moved.len() as u64;
+    ensure(balance(harness, &hub).await? == json!(left), || {
+        format!("the hub keeps {left}: {} moved, {added} credited", moved.len())
+    })
 }

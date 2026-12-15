@@ -1,0 +1,143 @@
+---
+title: Decisions
+description: A decision decides one command against several aggregate instances and records events on each. Every event commits, or none does, and an ordered view never shows part of one.
+sidebar:
+  order: 16
+---
+
+A decision decides one command against several aggregate instances at once. It reads every
+instance the command involves, decides against all their states together, and records events on
+each. Every event commits, or none does.
+
+An [aggregate](/concepts/aggregates/) is the consistency boundary of one instance. A decision
+widens it to the instances one command names, for that command only. Each instance stays an
+ordinary aggregate: it keeps its own history, and folds what a decision records on it with its own
+`evolve`.
+
+## The bank's move
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#move"
+```
+
+`MoveMoney` is an ordinary command, with a reply and a rejection. `Move` decides it:
+
+- `involves` names the instances the command involves: the two accounts. Naming an instance twice
+  names it once.
+- `decide` sees each involved instance's state in `reads` and returns the events to record on
+  each, or a rejection. An instance that never committed reads as its initial state at version 0,
+  so a decision can create one. A move refuses an account that is not open.
+- `reply` sees each instance's state after its events.
+
+`decide` and `reply` are pure and synchronous, as an aggregate's are, and must not panic. A
+decision records events and nothing else. It keeps no state, sets no timer and forgets no subject.
+Policies react to its events.
+
+A move records the events a transfer records, `TransferredOut` and `TransferredIn`, so every view
+and projection of accounts takes it unchanged. `moved: true` marks money that has already arrived:
+the `Transfers` policy, which credits the other side of a transfer, skips it.
+
+## Register it
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#register-move"
+```
+
+`reads::<A>()` declares an aggregate type the decision involves. A decision may read several. The
+builder refuses a decision that reads nothing, one that reads a type the model does not host, and
+two decisions with one name. A decision deploys nothing: it runs in the objects of the instances it
+involves.
+
+## Send one
+
+A client sends a decision with `decide`, as it sends a command with `send`:
+
+```rust snippet="examples/bank/bank-e2e/tests/moves.rs#http-move"
+```
+
+The answer is a receipt, a rejection or a reused id, as for a command. A resend answers the stored
+receipt. The receipt's `parts` name each instance's events; its token covers all of them. Over
+HTTP the route is `POST /decide/{decision}`, such as `POST /decide/Move`, with the command id in
+`Idempotency-Key` ([HTTP API](/reference/http-api/)).
+
+A policy sends one with `effects.decide::<D>(command)`, and declares it with `.decides::<D>()` on
+its builder:
+
+```rust snippet="crates/crucible-conformance/src/fixture/settle.rs#settler"
+```
+
+Its command id is derived from the event, as a policy's commands are, so a redelivered event
+decides once.
+
+A saga sends one with `steps.decide::<D>(command)`, and hears its reply or its rejection once:
+
+```rust snippet="crates/crucible-conformance/src/fixture/settle.rs#escrow"
+```
+
+`#[reply(decision = Settle)]` and `#[rejected(decision = Settle)]` name the decision where a
+command's handlers name its aggregate.
+
+## Held instances
+
+While a decision commits, the instances it involves are held. A held instance refuses commands and
+other decisions at once with 503 `Held` and `Retry-After: 1`. A read of its state answers its last
+commit.
+
+The receipt answers once the primary commits. Each other instance records its part when the
+outcome reaches it, usually one delivery later, so a read of that instance's state right after the
+receipt can show it before the decision. An ordered view key never shows part of the decision, and
+a read after the receipt's token waits for every part there.
+
+An attempt that meets a held instance lets go of everything and tries again, so decisions never
+wait on each other and never deadlock. After 8 attempts the request answers 503 `Contended`. A
+request that ends before its decision is decided answers 503 `Pending`, and the decision is
+finished without it. All three are retryable: send the same command id again. A policy's or a
+saga's decision is retried in its lane: after `Held` or `Pending` without counting an attempt, after
+`Contended` as a failed delivery.
+
+## What a view shows
+
+An ordered view key never shows part of a decision. The bank's `OwnerBalance` sums what an owner
+holds across their accounts:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#owner-balance"
+```
+
+A move between two of Ann's accounts reaches Ann's key as a group of two events. Each account
+delivers its own part, and the key keeps the first until the other arrives. It then applies both in
+one transaction:
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#never-half-a-move"
+```
+
+A transfer between the same accounts is two commits, and a read between them shows the money in
+flight ([Choosing a process](/guides/choosing-a-process/)).
+
+A read after a decision's receipt token waits until every key the decision reached has applied all
+of it. Two keys may still be at different points between reads.
+
+These see each part on its own:
+
+- Policies and sagas react to each instance's events as to any event.
+- `unordered()` views apply each part as it arrives.
+- D1 projections and queues take each instance's part in that instance's lane, so a query can see
+  one part without the other.
+- A `keyed_by_source()` view sees each instance at its own key, so nothing needs grouping.
+
+## Specify it with a story
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#move-story"
+```
+
+`decide::<D>` sends the decision under test, as `when` sends a command. `then_events` asserts each
+instance's part, and a part left unasserted fails the story. `decide_as` sends with an explicit
+command id, for resends.
+
+## Limits
+
+- A decision involves at most 16 instances. More is refused with 400 (`TooManyParticipants`).
+- A request makes 8 attempts before answering 503 `Contended`.
+- A decision's command may seal values under named subjects, as a command does.
+  `Sealed::own` is refused with 400: a decision has no one instance to own a value.
+- A participant whose outcome has not arrived asks the primary every 10 s
+  (`CRUCIBLE_HOLD_TIMEOUT_MS`).
+
+[Two-phase commit](/how-it-works/two-phase-commit/) explains how the instances agree.

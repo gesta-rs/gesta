@@ -1,0 +1,93 @@
+---
+title: Choosing a process
+description: A policy, a saga or a decision, compared on the bank's three ways to move money between accounts. What each guarantees, what a read can see, and what each costs.
+sidebar:
+  order: 10
+---
+
+The bank moves money between accounts three ways: a transfer, a payment and a move. Each is a
+different kind of process. This guide compares them, so you can choose one for a process of your
+own.
+
+| | Transfer | Payment | Move |
+|---|---|---|---|
+| Kind | [policy](/concepts/policies/) | [saga](/concepts/sagas/) | [decision](/concepts/decisions/) |
+| Commits | 2, one at each account | 3 or more: the request, the debit, the credit, and any retry or refund | 1 decision, recorded at both accounts |
+| What it checks | the payer's funds | the payer's funds, then the payee's account | both accounts at once |
+| A refused second step | cannot happen: the credit is always accepted | retried every 6 s, refunded after 20 s | nothing is recorded |
+| The money in flight | between the two commits | between the debit and the credit, and while retrying | never, at an ordered view key |
+| Who hears the outcome | no one | the saga, each step's once | the sender, at once |
+| While it runs | nothing waits | nothing waits | both accounts refuse other commands with 503 `Held` |
+
+## A transfer: a policy
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#transfers"
+```
+
+`Transfer` records `TransferredOut` at the payer. The `Transfers` policy reacts, and sends
+`ReceiveTransfer` to the payee, which records `TransferredIn`. Two commits, at two objects.
+
+A policy suits an effect that cannot be refused. `ReceiveTransfer` is always accepted: the money
+left the payer, so it lands at the payee, open or not. Nothing hears the outcome, and nothing could
+undo the first commit if the second failed. Between the two commits, the money is in flight:
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#transfer-in-flight"
+```
+
+`OwnerBalance` sums Ann's accounts. After the payer's alarm delivers `TransferredOut`, Ann's
+balance reads 20 less, until the policy's command reaches the payee.
+
+## A payment: a saga
+
+A payment debits the payer, then credits the payee. The credit can be refused: the payee's account
+may not be open yet. The saga hears the refusal, tries again every 6 s, and refunds the payer when
+20 s have passed ([Sagas](/concepts/sagas/)).
+
+A saga suits a process whose steps can be refused, or that waits: retries, deadlines,
+compensation. It hears each step's outcome once and decides what to do next. Each step is its own
+commit, so the money is in flight between the debit and the credit, and a payment that ends in a
+refund was visible as debited while it ran.
+
+## A move: a decision
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#move"
+```
+
+`Move` reads both accounts, checks that both are open and that the payer can pay, and records an
+event on each. Both commit, or neither does.
+
+A decision suits a rule that needs several instances' state at once: "both accounts are open, and
+the payer has the money". It also suits a reading that must never see the change half done: an
+ordered view key applies both parts in one transaction.
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#never-half-a-move"
+```
+
+What it costs:
+
+- Every instance must be named up front, from the command alone, and at most 16.
+- Every instance must be reachable now. A decision does not wait for an account to open; it is
+  refused.
+- While it commits, the instances it involves are held. Commands to them, and other decisions,
+  answer 503 `Held` and are sent again. A busy instance makes decisions contend, and after 8
+  attempts a request answers 503 `Contended`.
+- Each move takes a read of each instance, a hold, a prepare per participant, a commit and an
+  outcome per participant: more calls and more rows written than one command.
+
+## In the bank, under load
+
+```rust snippet="examples/bank/bank-e2e/tests/moves.rs#e2e-owner-balance"
+```
+
+Over HTTP, against the bank Worker: 24 moves among one owner's four accounts run at once, while a
+loop reads the owner's balance. Every read equals what the owner holds. The same suite pays between
+two accounts while reading, and finds a read that shows the money in flight.
+
+## Choosing
+
+- An effect that cannot be refused, where a read may see it in flight: a **policy**.
+- A process whose steps can be refused, that waits, retries or compensates: a **saga**.
+- A rule over several instances' state, decided now, that no read may see half done: a
+  **decision**.
+
+A policy or saga can send a decision as one of its steps, with `effects.decide` or `steps.decide`.

@@ -452,7 +452,14 @@ fn a_saga_finished_under_schema_5_is_still_pruned_after_the_upgrade() {
     memory
         .object_query(&saga("m1"), "UPDATE crucible_jobs SET name = 'forget' WHERE name = 'retire'")
         .unwrap();
-    memory.object_query(&saga("m1"), "UPDATE crucible_meta SET schema = 5").unwrap();
+    for statement in [
+        "ALTER TABLE crucible_meta DROP COLUMN attempts",
+        "ALTER TABLE crucible_events DROP COLUMN decision",
+        "ALTER TABLE crucible_receipts DROP COLUMN parts",
+        "UPDATE crucible_meta SET schema = 5",
+    ] {
+        memory.object_query(&saga("m1"), statement).unwrap();
+    }
     // Every object restarts, and upgrades on its next touch.
     memory.set_limits(Limits::default()).unwrap();
     let retention = Limits::default().retry_window() + 7 * 24 * 60 * 60 * 1_000;

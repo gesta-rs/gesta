@@ -492,8 +492,12 @@ fn an_outbox_from_schema_4_keeps_its_messages() {
     let placed = object.handle(&db, &request("place", &Place { expires_in: 5_000 }), 1_000);
     accepted(placed.unwrap().value);
 
-    // What schema 4 wrote: an outbox without lanes, indexed by target (and no timers yet).
+    // What schema 4 wrote: an outbox without lanes, indexed by target (and no timers or
+    // decisions yet).
     for statement in [
+        "ALTER TABLE crucible_meta DROP COLUMN attempts",
+        "ALTER TABLE crucible_events DROP COLUMN decision",
+        "ALTER TABLE crucible_receipts DROP COLUMN parts",
         "DELETE FROM crucible_outbox WHERE lane LIKE '~%'",
         "DROP INDEX crucible_outbox_lane",
         "ALTER TABLE crucible_outbox DROP COLUMN lane",
@@ -514,7 +518,7 @@ fn an_outbox_from_schema_4_keeps_its_messages() {
     assert!(lanes.iter().all(|(lane, _)| !lane.starts_with('~')), "{lanes:?}");
     let schema = db.query("SELECT schema FROM crucible_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(SCHEMA_VERSION, 7);
     let index =
         db.query("SELECT 1 FROM sqlite_master WHERE name = 'crucible_outbox_target'", &[]).unwrap();
     assert!(index.is_empty(), "the old index is dropped");

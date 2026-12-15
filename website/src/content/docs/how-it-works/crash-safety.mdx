@@ -18,6 +18,7 @@ first, take each step so that repeating it is harmless, and converge on retry.
 | A timer | Its row in `~timer:{key}`, in the transaction that schedules it | The step that fires it deletes the row in its own transaction; a command it sends has a derived id, so a resend is a duplicate |
 | A saga hearing an outcome | The outcome's row in `~local`, in the transaction that deletes the delivered row | The row is deleted once, so the outcome is staged once; the step deletes it as it runs |
 | Parking an event | The parked row, in the delivery's transaction | A redelivery finds it parked or applied; a release applies it in the transaction that deletes the row |
+| A decision | The attempt's row in `crucible_decisions` at the primary, then an intent at each participant | Each step checks the row's state; a repeated prepare answers `Prepared`, and a repeated outcome finds the participant's receipt ([Two-phase commit](/how-it-works/two-phase-commit/#recovery)) |
 | Dead-lettering what waits on a skipped cause | The skipped cause, in `crucible_skipped` | A dead letter at a key is written once per event; a skip already recorded is ignored |
 | Pruning a finished saga | The `forget` job, when the saga finishes | One transaction drops every table, and only once the outbox is empty |
 | Archiving a segment | A pending row in `crucible_segments`, with key and checksum | The segment's bytes depend only on its rows, so a second write stores the same bytes |
@@ -85,6 +86,14 @@ Parking and releasing take no step of their own. A view key parks an event in th
 transaction, and releases it in the transaction that covers it, so a crash is a rollback or a lost
 answer. The `release` job, which applies an event whose cause never came, is one transaction too.
 Pruning a finished saga runs inside the drain's closing transaction.
+
+Decisions are crashed the same way.
+`crashes_before_and_after_every_step_converge_to_the_uncrashed_result` crashes a decision over two
+instances, and one over three, before and after each of its steps: each read, the hold, each
+prepare and the commit, and the `decide` and `ask` jobs' steps when a crash leaves them work. The
+client sends again until it has its receipt. Every run must end in the uncrashed run's state, with
+no intent or attempt left behind. Outcomes are deliveries, so failed deliveries and lost
+acknowledgements cover them, in the explorer's decision searches.
 
 ## Crashing the IaC engine
 

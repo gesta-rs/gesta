@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 crucible-core = { workspace = true }
 crucible-host = { workspace = true }
+# Scenarios race decisions concurrently.
+futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

@@ -17,12 +17,39 @@ pub struct EventMeta {
     /// [`EventMeta::stamp`], which falls back to `at`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub hlc: u64,
+    /// The decision that recorded this event, if one did ([`DecisionTag`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionTag>,
+}
+
+/// What an event a decision recorded keeps of its decision: the attempt, the stamp of its last
+/// event, and every part's events. It names no view key, so a view added later finds its groups
+/// from it: at a key, the decision's events count as one entry, at `hlc` ([`Group`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionTag {
+    pub tx: String,
+    pub hlc: u64,
+    pub parts: Vec<Span>,
+}
+
+/// Events `first..=last` of `stream`: one part of a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub stream: StreamId,
+    pub first: u64,
+    pub last: u64,
 }
 
 impl EventMeta {
     /// The event's causal stamp; for events stored before stamps existed, its wall-clock time.
+    /// Every event a decision recorded stands at the decision's last stamp: they are one cause,
+    /// and what follows from any of them is stamped after all of them.
     pub fn stamp(&self) -> u64 {
-        if self.hlc == 0 { crate::hlc::from_millis(self.at) } else { self.hlc }
+        match &self.decision {
+            Some(decision) => decision.hlc,
+            None if self.hlc == 0 => crate::hlc::from_millis(self.at),
+            None => self.hlc,
+        }
     }
 }
 
@@ -114,6 +141,31 @@ pub struct SendMeta {
     pub marks: Vec<Mark>,
 }
 
+/// A decision's events at one view key: the key parks each until all have arrived, then applies
+/// them in one transaction, so no read of it shows part of the decision ([`crate::Decision`]).
+/// Only the primary of a decision makes groups; a client cannot send one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// The decision's attempt.
+    pub tx: String,
+    /// Every event of the decision routed to this key, the one carrying the group included.
+    pub members: Vec<Member>,
+}
+
+/// One event of a [`Group`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Member {
+    pub source: StreamId,
+    pub seq: u64,
+}
+
+impl Group {
+    /// Whether event `seq` of `source` is one of the group's.
+    pub fn has(&self, source: &StreamId, seq: u64) -> bool {
+        self.members.iter().any(|member| member.source == *source && member.seq == seq)
+    }
+}
+
 /// What travels between objects through outboxes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -125,9 +177,16 @@ pub enum Message {
         event: StoredEvent,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         marks: Vec<Mark>,
+        /// The decision's events this view key applies together with this one, if a decision
+        /// recorded it and routed two or more of its events here ([`Group`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<Group>,
     },
     /// A command sent by a policy to an aggregate.
     Command { command: String, payload: Json, meta: SendMeta },
+    /// A decision a policy or saga sent ([`crate::Effects::decide`], [`crate::Steps::decide`]),
+    /// to the instance its command involves whose object name sorts first: its primary.
+    Decide { decision: String, payload: Json, meta: SendMeta },
     /// Forget named subject `subject`, for its key object ([`crate::Effects::forget`]).
     Forget { subject: String },
     /// A message a policy enqueued, for a queue binding. Its `id` is the same every time the
@@ -160,6 +219,9 @@ pub enum Message {
     Timeout { key: String },
     /// What became of a command a saga sent: a local step of the saga ([`crate::SagaSends`]).
     Outcome { command: String, payload: Json, outcome: Outcome },
+    /// The outcome of decision attempt `tx`, from its primary to a participant
+    /// ([`crate::Decision`]): apply the part it prepared, or let it go.
+    Decided { tx: String, committed: bool },
 }
 
 /// How the aggregate answered a command a saga sent ([`Message::Outcome`]).
@@ -456,6 +518,8 @@ pub struct RecordInput<'a> {
     pub now: Millis,
     /// Stamp of the first event, as in [`HandleInput::hlc`].
     pub hlc: u64,
+    /// The decision recording these events, for [`AggregateKit::part`]: each event keeps it.
+    pub decision: Option<&'a DecisionTag>,
 }
 
 /// Everything a host must persist atomically for an accepted command.
@@ -494,6 +558,10 @@ pub trait AggregateKit: Send + Sync {
     /// Append already-decided events (imports, story `given`): evolve, no decide, reply is `null`.
     /// Fans out to views and projections, never to policies: history never re-triggers effects.
     fn record(&self, input: RecordInput<'_>) -> Result<Commit, KitError>;
+    /// A decision's part on this instance ([`crate::Decision`]): its events, decided by the
+    /// decision, evolved and fanned out as a command's are, to policies and sagas too. Reply is
+    /// `null`; `stored_as` is ignored.
+    fn part(&self, input: RecordInput<'_>) -> Result<Commit, KitError>;
     /// Rebuild state from the full event log (after a `STATE_REV` bump).
     fn refold(&self, events: &[StoredEvent]) -> Result<Json, KitError> {
         self.fold(self.initial()?, events)

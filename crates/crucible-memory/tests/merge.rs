@@ -308,6 +308,7 @@ fn stored(seq: u64, hlc: u64, n: u64) -> StoredEvent {
             correlation_id: format!("c{seq}"),
             at: 1,
             hlc,
+            decision: None,
         },
     }
 }

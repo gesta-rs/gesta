@@ -162,6 +162,20 @@ key expires, and its value never opens: the key it sealed with is gone. Reveals 
 cache, so a forget is seen at once by every reveal. [Crypto-shredding](/how-it-works/crypto-shredding/)
 explains each limit.
 
+## Decisions
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| instances one decision involves | 16 | `Limits::max_participants` | `400` (`TooManyParticipants`) |
+| attempts one request makes | 8, pausing 10 ms doubling to 250 ms between them | `Limits::decide_attempts` | `503` (`Contended`): send it again |
+| how long a participant keeps its intent before asking the primary | 10,000 ms | var `CRUCIBLE_HOLD_TIMEOUT_MS` | it asks again every 10 s until the outcome arrives |
+| how long after the hold the primary's `decide` job finishes an attempt its request left | 1,000 ms | `Limits::finish_after` | the job prepares and commits, or aborts |
+| how long a held instance asks a sender to wait | 1 s | fixed ([`HELD_RETRY`](/api/crucible_host/constant.HELD_RETRY.html)) | `503` (`Held` or `Pending`), `Retry-After: 1` |
+
+An instance is held from the hold, or its prepare, until its outcome. Nothing times a hold out:
+only the primary decides, and a participant whose outcome is late asks it.
+[Two-phase commit](/how-it-works/two-phase-commit/) explains each limit.
+
 ## D1
 
 Projection statements are checked when the commit computes them, against D1's limits:

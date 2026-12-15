@@ -1,13 +1,14 @@
 ---
 title: Ordering
-description: The order crucible guarantees (per source, causes before effects along chains, and causal stamps), and what it does not guarantee.
+description: The order crucible guarantees (per source, causes before effects along chains, causal stamps, and a decision applied whole), and what it does not guarantee.
 sidebar:
   order: 11
 ---
 
-Crucible guarantees three things about order. Each source's events arrive in order. An effect
+Crucible guarantees four things about order. Each source's events arrive in order. An effect
 reaches a view key or projection after its causes, along chains of messages. Every event carries a
-causal stamp that puts causes before effects. It does not order events from unrelated sources.
+causal stamp that puts causes before effects. An ordered view key applies a decision's events
+together. It does not order events from unrelated sources.
 
 ## Per-source order
 
@@ -106,7 +107,13 @@ instances merges their histories by stamp, then stream, then `seq`, so a cause i
 effect ([Backfill](/concepts/backfill/#two-paths)). A live event that reaches a merging key keeps
 its marks, and waits for its causes there too.
 
-## What is not ordered yet
+## A decision is applied whole
 
-**M13** adds decisions across several aggregates, with atomic visibility: a view never shows part
-of a decision. It does not exist yet. See the [roadmap](/project/roadmap/).
+A [decision](/concepts/decisions/) records events on several instances at once. Every one of them
+is stamped at the decision's hold, after everything it read, and the decision sits at the stamp of
+its last event: policies, timers, parking and the merge place it there.
+
+An ordered view key that several of the decision's events reach parks each until the others arrive,
+then applies them in one transaction, in `(stamp, stream, seq)` order. A read never shows part of
+it. `unordered()` views, projections, queues, policies and sagas take each instance's part on its
+own ([What a view shows](/concepts/decisions/#what-a-view-shows)).

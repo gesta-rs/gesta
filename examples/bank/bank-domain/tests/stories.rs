@@ -23,7 +23,7 @@ fn bank() -> Story {
 fn the_model_is_valid() {
     let manifest = model().manifest();
     assert_eq!(manifest.class_name, "BankDomain");
-    assert_eq!(manifest.views, vec!["AccountSummary", "Payments"]);
+    assert_eq!(manifest.views, vec!["AccountSummary", "OwnerBalance", "Payments"]);
     assert_eq!(manifest.policies, vec!["LargeWithdrawals", "Transfers", "WelcomeBonus"]);
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!(
@@ -43,7 +43,10 @@ fn the_model_is_valid() {
     assert_eq!(bank_domain::builder().build().unwrap().manifest(), manifest);
     // The bank with its late consumers is the same bank, plus them.
     let late = definition_with_late_consumers().unwrap().manifest();
-    assert_eq!(late.views, vec!["AccountSummary", "AccountTotals", "OwnerActivity", "Payments"]);
+    assert_eq!(
+        late.views,
+        vec!["AccountSummary", "AccountTotals", "OwnerActivity", "OwnerBalance", "Payments"]
+    );
     assert_eq!(late.projections, vec!["Accounts", "Movements"]);
     let late_bindings: Vec<_> = late.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!((late.policies, late_bindings), (manifest.policies, bindings));
@@ -148,7 +151,10 @@ fn a_transfer_moves_money_to_the_other_account() {
         .given::<Account>("bob.1", [opened("bob")])
         .when::<Account, Transfer>("ann.1", Transfer { to: "bob.1".into(), amount: 30 })
         .then_reply(Balance { balance: 70 })
-        .then_events::<Account>("ann.1", [TransferredOut { to: "bob.1".into(), amount: 30 }])
+        .then_events::<Account>(
+            "ann.1",
+            [TransferredOut { to: "bob.1".into(), amount: 30, moved: false }],
+        )
         .then_events::<Account>("bob.1", [TransferredIn { from: "ann.1".into(), amount: 30 }])
         .when::<Account, Transfer>("ann.1", Transfer { to: "bob.1".into(), amount: 71 })
         .then_rejected(Rejection::InsufficientFunds { balance: 70, requested: 71 })

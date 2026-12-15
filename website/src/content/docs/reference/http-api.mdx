@@ -18,6 +18,7 @@ The tables on this page are generated from the router's docs.
 | route | answers |
 |---|---|
 | `POST /cmd/{aggregate}/{id}/{command}` + `Idempotency-Key`, body = command JSON | `200` accepted, `422` rejected, `409` id reused; body = the outcome |
+| `POST /decide/{decision}` + `Idempotency-Key`, body = the decision's command JSON | as a command: `200` accepted (the receipt's `parts` name each instance's events), `422` rejected, `409` id reused. `503` `Held` or `Pending` with `Retry-After: 1`, or `Contended`: send it again with the same key |
 | `GET /view/{view}/{key}` | `200` `{version, state}` |
 | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `CRUCIBLE_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
 | `GET /view/{view}/{key}?reveal=1` (with `after` or without) | as above, each sealed value in the state replaced by its plaintext, or by its `forgotten` form. Only with `Router::reveal_views`: `400` without it, `403` when its hook refuses, `502` naming the subject when a value cannot be revealed |

@@ -18,8 +18,9 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Address, Aggregate, Command, Envelope, Handles, Json, Keys, KitError, Millis, ObjectKind,
-    StreamId, When,
+    Address, Aggregate, Command, Decision, Envelope, Handles, Json, Keys, KitError, Millis,
+    ObjectKind, StreamId, When,
+    decision::PendingDecide,
     domain::{PendingSend, check_timer_key},
     json::reserved_id,
     kit::{
@@ -84,6 +85,7 @@ pub trait SagaSends<C: Command>: Saga {
 #[derive(Debug, Default)]
 pub struct Steps {
     sends: Vec<PendingSend>,
+    decides: Vec<PendingDecide>,
     timers: Vec<StepTimer>,
     forgets: Vec<String>,
     finished: bool,
@@ -114,6 +116,19 @@ impl Steps {
             }),
             Err(error) => {
                 self.error.get_or_insert(KitError::encode(C::NAME, error));
+            }
+        }
+    }
+
+    /// Send decision `D` with `command` ([`crate::Decision`]; declare it with
+    /// [`SagaBuilder::decides`]) to its primary, the instance its command involves whose object
+    /// name sorts first. Its id is numbered as a send's is, and its outcome comes back through
+    /// [`SagaSends`] for its command. A command that involves no instance fails the step.
+    pub fn decide<D: Decision>(&mut self, command: D::Command) {
+        match PendingDecide::new::<D>(&command) {
+            Ok(decide) => self.decides.push(decide),
+            Err(error) => {
+                self.error.get_or_insert(error);
             }
         }
     }
@@ -228,11 +243,13 @@ type OutcomeFn<S> = Box<
 pub struct SagaBuilder<S: Saga> {
     pub(crate) sources: Vec<(&'static str, KeysFn, EventFn<S>)>,
     pub(crate) sends: Vec<(&'static str, &'static str, OutcomeFn<S>)>,
+    /// (decision, its command, the command's outcome).
+    pub(crate) decides: Vec<(&'static str, &'static str, OutcomeFn<S>)>,
 }
 
 impl<S: Saga> SagaBuilder<S> {
     pub(crate) fn new() -> Self {
-        Self { sources: Vec::new(), sends: Vec::new() }
+        Self { sources: Vec::new(), sends: Vec::new(), decides: Vec::new() }
     }
 
     /// Read events of aggregate `A` with `<S as SagaOf<A>>`.
@@ -264,34 +281,54 @@ impl<S: Saga> SagaBuilder<S> {
         C: Command,
         S: SagaSends<C>,
     {
-        let outcome: OutcomeFn<S> = Box::new(|state, payload, outcome, steps| {
-            let command: C = serde_json::from_value(payload.clone())
-                .map_err(|error| KitError::decode(C::NAME, error))?;
-            match outcome {
-                Outcome::Accepted { reply, .. } => {
-                    let reply: C::Reply = serde_json::from_value(reply.clone())
-                        .map_err(|error| KitError::decode(format!("{} reply", C::NAME), error))?;
-                    <S as SagaSends<C>>::on_reply(state, &command, &reply, steps);
-                }
-                Outcome::Rejected { rejection } => {
-                    let rejection: C::Rejection = serde_json::from_value(rejection.clone())
-                        .map_err(|error| {
-                            KitError::decode(format!("{} rejection", C::NAME), error)
-                        })?;
-                    <S as SagaSends<C>>::on_rejection(state, &command, &rejection, steps);
-                }
-            }
-            Ok(())
-        });
-        self.sends.push((A::NAME, C::NAME, outcome));
+        self.sends.push((A::NAME, C::NAME, outcome::<S, C>()));
         self
     }
+
+    /// Declare that this saga sends decision `D` ([`Steps::decide`]), and hears its outcome with
+    /// `<S as SagaSends<D::Command>>`, as for a command.
+    pub fn decides<D>(mut self) -> Self
+    where
+        D: Decision,
+        S: SagaSends<D::Command>,
+    {
+        let command = <D::Command as Command>::NAME;
+        self.decides.push((D::NAME, command, outcome::<S, D::Command>()));
+        self
+    }
+}
+
+/// How saga `S` hears the outcome of command `C`.
+fn outcome<S, C>() -> OutcomeFn<S>
+where
+    S: SagaSends<C>,
+    C: Command,
+{
+    Box::new(|state, payload, outcome, steps| {
+        let command: C = serde_json::from_value(payload.clone())
+            .map_err(|error| KitError::decode(C::NAME, error))?;
+        match outcome {
+            Outcome::Accepted { reply, .. } => {
+                let reply: C::Reply = serde_json::from_value(reply.clone())
+                    .map_err(|error| KitError::decode(format!("{} reply", C::NAME), error))?;
+                <S as SagaSends<C>>::on_reply(state, &command, &reply, steps);
+            }
+            Outcome::Rejected { rejection } => {
+                let rejection: C::Rejection = serde_json::from_value(rejection.clone())
+                    .map_err(|error| KitError::decode(format!("{} rejection", C::NAME), error))?;
+                <S as SagaSends<C>>::on_rejection(state, &command, &rejection, steps);
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) struct SagaKit<S: Saga> {
     pub(crate) sources: BTreeMap<&'static str, EventFn<S>>,
     /// Declared sends: (aggregate, command).
     pub(crate) sends: BTreeSet<(&'static str, &'static str)>,
+    /// Declared decisions.
+    pub(crate) decides: BTreeSet<&'static str>,
     /// Outcome handlers, by command name.
     pub(crate) outcomes: BTreeMap<&'static str, OutcomeFn<S>>,
     pub(crate) _marker: PhantomData<fn() -> S>,
@@ -347,6 +384,18 @@ impl<S: Saga> SagaKit<S> {
                     },
                 },
             });
+        }
+        for decide in steps.decides {
+            let command_id = reserved_id(&["saga", S::NAME, key, &record.sent.to_string()]);
+            record.sent = record.sent.saturating_add(1);
+            let meta = SendMeta {
+                command_id,
+                correlation_id: record.correlation_id.clone(),
+                hlc,
+                marks: record.marks.clone(),
+                ..SendMeta::default()
+            };
+            reaction.outbox.push(decide.outgoing(S::NAME, &self.decides, meta)?);
         }
         for subject in steps.forgets {
             reaction.outbox.push(Outgoing {

@@ -33,8 +33,8 @@ use std::{
 
 use crucible_core::{Address, Json, Millis, Model, SendMeta, StreamId};
 use crucible_host::{
-    CommandRequest, CommandResponse, HostError, Limits, ReadAfter, RunStatus, SealKeys, Snapshot,
-    Token, reveal::Answer,
+    CommandRequest, CommandResponse, DecideRequest, HostError, Limits, ReadAfter, RunStatus,
+    SealKeys, Snapshot, Token, reveal::Answer,
 };
 
 use crate::Memory;
@@ -78,11 +78,13 @@ impl Step {
     }
 
     /// Whether the two steps commute: they touch disjoint objects. A client action may touch
-    /// anything, and moving the clock changes what every object may do.
+    /// anything, moving the clock changes what every object may do, and a decision's step
+    /// (`decide`, `ask`) calls an object other than its own.
     fn independent(&self, other: &Self) -> bool {
         let touches = |step: &Self| -> Option<Vec<String>> {
             match step {
                 Self::Client | Self::Fire { .. } => None,
+                Self::Background { job, .. } if job == "decide" || job == "ask" => None,
                 Self::Deliver { from, to } => Some(vec![from.clone(), to.clone()]),
                 Self::Background { object, .. } | Self::Upgrade { object } => {
                     Some(vec![object.clone()])
@@ -558,13 +560,30 @@ impl World<'_> {
     }
 
     /// The client's action `act`, retried (as a client honouring `Retry-After` does) while it
-    /// is refused because an object refolds or is full, as long as other steps can run.
+    /// is refused because an object refolds, is full or is held by a decision, as long as other
+    /// steps can run.
     fn act<T>(&self, action: &str, act: impl Fn() -> Result<T, HostError>) -> Result<T, HostError> {
+        self.act_while(action, |_| false, act)
+    }
+
+    /// [`World::act`], also retrying while `more` says so.
+    fn act_while<T>(
+        &self,
+        action: &str,
+        more: impl Fn(&HostError) -> bool,
+        act: impl Fn() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
         loop {
             self.turn(action);
             match act() {
-                Err(HostError::Refolding { .. } | HostError::StorageFull { .. })
-                    if !matches!(self.next(false), Next::Quiet) => {}
+                Err(
+                    error @ (HostError::Refolding { .. }
+                    | HostError::StorageFull { .. }
+                    | HostError::Held { .. }
+                    | HostError::Contended { .. }
+                    | HostError::Pending { .. }),
+                ) if (!matches!(error, HostError::Pending { .. }) || more(&error))
+                    && !matches!(self.next(false), Next::Quiet) => {}
                 result => return result,
             }
         }
@@ -608,6 +627,24 @@ impl World<'_> {
     ) -> Result<CommandResponse, HostError> {
         let action = format!("sends {} to {}", request.command, self.name(target));
         self.act(&action, || self.memory.send_with_keys(target, request, keys))
+    }
+
+    /// Send a decision until it is answered, as a client honouring `Retry-After` does: each
+    /// request is a [`World::decide_once`], and a request answered [`HostError::Pending`] is
+    /// sent again once other steps have run. Answers the receipt or the rejection.
+    pub fn decide(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
+        let action = format!("decides {} ({})", request.decision, request.meta.command_id);
+        self.act_while(&action, |_| true, || self.memory.decide_hold(request))
+    }
+
+    /// Send a decision once: read every participant, then decide and hold at the primary, as
+    /// one client action. Each later call (a prepare, the commit or abort) is a step of the
+    /// primary's `decide` job, so a request that holds answers [`HostError::Pending`], and a
+    /// resend answers the receipt once the attempt has committed. Retried only while an
+    /// instance is held.
+    pub fn decide_once(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
+        let action = format!("decides {} once ({})", request.decision, request.meta.command_id);
+        self.act(&action, || self.memory.decide_hold(request))
     }
 
     /// Forget named subject `subject` ([`Memory::forget`]).
@@ -1032,6 +1069,7 @@ impl Explorer {
         reference: Option<&Json>,
     ) -> (Outcome, Run) {
         let memory = Memory::shared(self.model.clone());
+        memory.set_stepwise();
         let run = RefCell::new(Run::new(mode, bounds));
         if let Err(error) = memory.set_limits(self.limits) {
             return (Outcome::Failed(format!("setting limits: {error}")), run.into_inner());

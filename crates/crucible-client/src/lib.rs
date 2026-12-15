@@ -41,13 +41,14 @@
 
 use std::time::Duration;
 
-use crucible_core::{Address, Json, ObjectKind, StoredEvent, StreamId};
+use crucible_core::{Address, Json, ObjectKind, SendMeta, StoredEvent, StreamId};
 pub use crucible_host::{
-    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, Sent, Versioned,
+    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
+    Versioned,
 };
 use crucible_host::{
-    CommandRequest, CommandResponse, DeadLetter, ReadAfter, RevealRequest, RevealResponse,
-    RunStatus, Snapshot, Token, Touched, reveal,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, ReadAfter, RevealRequest,
+    RevealResponse, RunStatus, Snapshot, Token, Touched, reveal,
 };
 use reqwest::{Method, header::HeaderValue};
 use serde::de::DeserializeOwned;
@@ -269,6 +270,33 @@ impl Http {
     }
 }
 
+impl Http {
+    /// A command or decision to `path`, with its meta as the Router reads it from headers.
+    async fn send_command(
+        &self,
+        path: &str,
+        meta: &SendMeta,
+        payload: &Json,
+    ) -> Result<CommandResponse, Error> {
+        let mut headers = vec![(IDEMPOTENCY_KEY, meta.command_id.clone())];
+        if !meta.correlation_id.is_empty() {
+            headers.push((CORRELATION_ID, meta.correlation_id.clone()));
+        }
+        let after = Token::from_causes(meta.hlc, &meta.marks);
+        if !after.is_empty() {
+            headers.push((AFTER, after.encode()));
+        }
+        let answer = self.call(Method::POST, path, &headers, Some(payload.to_string())).await?;
+        // 409 is a reused command id (a command response) or a version conflict (an error).
+        if matches!(answer.status, 200 | 409 | 422)
+            && let Ok(response) = serde_json::from_str::<CommandResponse>(&answer.text)
+        {
+            return Ok(response);
+        }
+        Err(failed(answer, path))
+    }
+}
+
 impl Domain for Http {
     type Error = Error;
 
@@ -291,24 +319,18 @@ impl Domain for Http {
             segment(&target.key),
             segment(&request.command)
         );
-        let meta = &request.meta;
-        let mut headers = vec![(IDEMPOTENCY_KEY, meta.command_id.clone())];
-        if !meta.correlation_id.is_empty() {
-            headers.push((CORRELATION_ID, meta.correlation_id.clone()));
+        self.send_command(&path, &request.meta, &request.payload).await
+    }
+
+    /// `POST /decide/{decision}`, answered as a command is.
+    async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, Error> {
+        if !request.meta.context.is_empty() {
+            return Err(Error::Request(
+                "a decision's context cannot be sent over HTTP: the Worker's Router sets it".into(),
+            ));
         }
-        let after = Token::from_causes(meta.hlc, &meta.marks);
-        if !after.is_empty() {
-            headers.push((AFTER, after.encode()));
-        }
-        let answer =
-            self.call(Method::POST, &path, &headers, Some(request.payload.to_string())).await?;
-        // 409 is a reused command id (a command response) or a version conflict (an error).
-        if matches!(answer.status, 200 | 409 | 422)
-            && let Ok(response) = serde_json::from_str::<CommandResponse>(&answer.text)
-        {
-            return Ok(response);
-        }
-        Err(failed(answer, &path))
+        let path = format!("/decide/{}", segment(&request.decision));
+        self.send_command(&path, &request.meta, &request.payload).await
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, Error> {

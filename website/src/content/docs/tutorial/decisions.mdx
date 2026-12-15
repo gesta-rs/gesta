@@ -1,0 +1,124 @@
+---
+title: Decisions
+description: Move money between two accounts in one decision that records on both or on neither, keep an owner's balance that never shows a move half done, and check it under every schedule.
+sidebar:
+  order: 11
+---
+
+A transfer moves money in two commits, and a payment in three or more. Between them, the money has
+left one account and not yet reached the other. This page adds a third way, a move: one decision
+that records on both accounts, or on neither. It also adds `OwnerBalance`, a view of what an owner
+holds across their accounts, which never shows a move half done.
+
+## Ask for a move
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#move-command"
+```
+
+`MoveMoney` is a command like any other, with a reply and a rejection. Its reply, `Moved`, holds
+both balances after the move. A move from an account to itself is refused with a new rejection,
+`SameAccount`.
+
+## Decide against both accounts
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#move-decision"
+```
+
+`involves` names the two accounts. `decide` sees both states at once, so it can refuse an account
+that is not open at either end, and a payer who cannot pay. It records `TransferredOut` on the
+payer and `TransferredIn` on the payee. `reply` reads both balances after. See
+[Decisions](/concepts/decisions/).
+
+## Leave a move to its decision
+
+```diff
+         if let AccountEvent::TransferredOut { to, amount, moved: false } = &envelope.event {
+```
+
+A move records the events a transfer records, so the `Transfers` policy would credit the payee a
+second time. `TransferredOut` gains a `moved` field, `true` for a move, and the policy skips it.
+The field is left out when `false`, so transfers stored before it read the same.
+
+## Register it
+
+```diff
+         .view::<Payments>(|v| v.of::<Account>())
++        .decision::<Move>(|d| d.reads::<Account>())
+         .build()
+```
+
+`reads::<Account>()` declares the aggregate type the decision involves. A decision deploys
+nothing: it runs in the accounts' own objects.
+
+## A move story
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#move-story"
+```
+
+`decide::<Move>` sends the decision under test, as `when` sends a command. The story asserts each
+account's part with `then_events`. A part left unasserted fails the story, as an unasserted event
+does.
+
+## An owner's balance
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#owner-balance"
+```
+
+`OwnerBalance` is keyed by owner, so every account of Ann's feeds the key `ann`. Register it beside
+the decision with `.view::<OwnerBalance>(|v| v.of::<Account>())`. It is an ordered view: it applies
+each event after its causes, and a decision's events at one key together.
+
+## Never half a move
+
+```rust snippet="examples/bank/bank-domain/tests/moves.rs#never-half-a-move"
+```
+
+The test runs one alarm at a time. `ann.1` is the primary: its alarm delivers its part to Ann's
+key, and the outcome to `ann.2`. Ann's key keeps that part until `ann.2`'s arrives, then applies
+both. Every read between equals what Ann holds. The same steps for a transfer show the money in
+flight: see [Choosing a process](/guides/choosing-a-process/).
+
+## Every schedule
+
+```rust snippet="examples/bank/bank-domain/tests/explore.rs#explore-moves"
+```
+
+Two moves race among Ann's three accounts. `decide_once` ends the first request once it holds, so
+the second move, from `ann.2`, races the first's prepare and outcome there. In some schedules it
+meets `ann.2` held and tries again. `invariant` reads Ann's balance after every step of every
+schedule. `fingerprint` is what every schedule must end with: the moves can reach `ann.2` in either
+order, so its history differs, but no balance does.
+
+## Send one over HTTP
+
+```rust snippet="examples/bank/bank-e2e/tests/moves.rs#http-move"
+```
+
+`decide::<Move>` sends the decision to `POST /decide/Move`, with the command id as its
+`Idempotency-Key`. While a decision commits, its accounts refuse other commands and decisions with
+503 `Held`. A retryable 503 is sent again with the same command id, which answers the first
+receipt.
+
+## Run it
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+```
+
+```bash
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test moves -- --ignored
+```
+
+The suite moves money, checks a refusal, and runs 24 moves among one owner's four accounts while it
+reads the owner's balance: every read equals what the owner holds. It then pays between two
+accounts while reading, and finds a read that shows the payment in flight.
+
+## What you have now
+
+- `MoveMoney`, decided by `Move` over both accounts.
+- A `Transfers` policy that leaves moves alone.
+- `OwnerBalance`, which never shows a move half done.
+- A search of every schedule, reading the owner's balance at every step.
+
+The concepts in depth: [Decisions](/concepts/decisions/) and
+[Two-phase commit](/how-it-works/two-phase-commit/).

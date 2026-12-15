@@ -104,6 +104,20 @@ event, it releases the parked heads, the lowest `seq` of each source, whose caus
 oldest stamp first, until none is. One transaction releases at most 200 (`merge_rows`); the
 `release` job carries on.
 
+## A decision's group
+
+A [decision](/concepts/decisions/)'s events that reach one ordered key form a **group**, named by
+the decision's attempt. Each delivery of a member carries the key's group beside its marks
+([Two-phase commit](/how-it-works/two-phase-commit/#groups)). The key parks every member, keeping
+its group in `crucible_grouped`, until every member has arrived and every member's causes are
+applied. The member that completes the group releases them all in one transaction, in
+`(stamp, stream, seq)` order.
+
+An event parked behind a member, a later event of its source, waits for the whole group. A group
+has no park timeout: only a decision's primary writes groups, so a client cannot make one wait
+forever, and a member still on its way is retried until it arrives or is dead-lettered. A member
+dead-lettered on its way dead-letters the rest of its group at the key.
+
 ## Waiting in a projection
 
 A projection is applied in D1 batches, and a batch cannot park. Instead, each item whose marks name
@@ -152,8 +166,8 @@ once.
 ## A cause that never comes
 
 A client's token is not authenticated, so a mark in it can name an event that does not exist. A
-parked event that has waited `Limits::park_timeout` (15 min) is applied anyway, out of order. The
-platform warns: `applied N parked events out of order: their causes never came`. In memory, the
+parked event that has waited `Limits::park_timeout` (15 min) is applied anyway, out of order, unless
+it waits for a group. The platform warns: `applied N parked events out of order: their causes never came`. In memory, the
 journal records `ParkedTooLong`. The `release` job wakes the key at the oldest parked event's time
 plus the timeout.
 
@@ -178,6 +192,8 @@ Each of the token's marks becomes a cause, carrying the token's stamp
 
 The parking suite in `crates/crucible-memory/tests/parking.rs` runs chains through a policy, through
 a saga, into a projection, and racing a backfill merge, under every schedule the
-[explorer](/guides/exploring-schedules/) reaches within its bounds. A happens-before oracle,
+[explorer](/guides/exploring-schedules/) reaches within its bounds. The groups suite,
+`crates/crucible-memory/tests/groups.rs`, also reads every key after every step and checks that none
+shows part of a decision. A happens-before oracle,
 recorded from the transactions themselves, checks that no target applies an effect before its
 cause.

@@ -22,6 +22,7 @@ use worker::Env;
 /// | `CRUCIBLE_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
 /// | `CRUCIBLE_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 /// | `CRUCIBLE_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
+/// | `CRUCIBLE_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
 /// | `CRUCIBLE_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
 /// | `CRUCIBLE_FAULT_DELIVER` / `CRUCIBLE_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 /// | `CRUCIBLE_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
@@ -106,6 +107,8 @@ impl Config {
             feed_page: parse(&read, "CRUCIBLE_FEED_PAGE").unwrap_or(defaults.limits.feed_page),
             merge_rows: parse(&read, "CRUCIBLE_MERGE_ROWS").unwrap_or(defaults.limits.merge_rows),
             key_cache: parse(&read, "CRUCIBLE_KEY_CACHE_MS").unwrap_or(defaults.limits.key_cache),
+            hold_timeout: parse(&read, "CRUCIBLE_HOLD_TIMEOUT_MS")
+                .unwrap_or(defaults.limits.hold_timeout),
             ..defaults.limits
         };
         let millis = |name: &str, default: Duration| {
@@ -152,9 +155,11 @@ mod tests {
             ("CRUCIBLE_FAULT_ACK", "1.5"),
             ("CRUCIBLE_LANES", "many"),
             ("CRUCIBLE_FAULT_TARGETS", " Bank.view:Payments/ ,, Bank.agg:"),
+            ("CRUCIBLE_HOLD_TIMEOUT_MS", "2000"),
         ]);
         let config = Config::from_vars(|name| vars.get(name).map(|v| v.to_string()));
         assert_eq!(config.limits.max_attempts, 50);
+        assert_eq!(config.limits.hold_timeout, 2_000);
         assert_eq!(config.limits.lanes, 6);
         assert_eq!(config.call_timeout, Duration::from_millis(2500));
         let targets = vec!["Bank.view:Payments/".to_string(), "Bank.agg:".to_string()];

@@ -79,7 +79,12 @@ fn old_history_moves_to_the_archive_and_reads_back_whole() {
     let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
     assert_eq!(seqs, (1..=31).collect::<Vec<_>>());
     // ANCHOR_END: archive-read-back
-    assert_eq!(memory.archive_keys().len(), 4, "the account's two segments and its view's two");
+    let keys = memory.archive_keys();
+    assert_eq!(
+        keys.len(),
+        6,
+        "the account's two segments, and two for each view's inbox: {keys:?}"
+    );
 }
 
 #[test]

@@ -83,6 +83,8 @@ pub fn aggregate(args: TokenStream, item: TokenStream) -> TokenStream {
 ///   `#[rejected(A)] fn(state, command: &C, rejection: &C::Rejection, steps)`: the outcome of
 ///   command `C` (read from the second parameter), sent to aggregate `A`. A missing one of the
 ///   two does nothing.
+/// - `#[reply(decision = D)]` and `#[rejected(decision = D)]`: the same, for the command of
+///   decision `D`, which the saga sends with `Steps::decide`. Registered with `.decides::<D>()`.
 /// - `#[timeout] fn(state, key: &str, steps)`: a timer fired.
 ///
 /// A `fn retention() -> Millis` in the block sets `Saga::retention`. Also adds `wire`, for
