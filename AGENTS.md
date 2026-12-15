@@ -139,6 +139,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `gesta-docs` crate. |
 | `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
+| `.github/workflows` | — | CI: the offline rung, and the docs site published to GitHub Pages. |
 
 Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`
 (for the manifest only), `state ← {state-worker, iac-cloudflare}`, and `iac ← infisical`. The IaC
@@ -228,6 +229,12 @@ cargo clippy -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker \
 cargo test --workspace
 ```
 
+CI (`.github/workflows/ci.yml`) runs this rung on every push to `main` and every pull request. It
+also clippies `bank-worker` with `late-consumers`, checks that `core`, `host`, `state` and the bank's
+domain bring no tokio, mio or getrandom into wasm, and builds the site. The tests run in three jobs:
+`gesta-memory`, `gesta-docs` and the rest. A push to `main` whose jobs all pass publishes the site to
+https://nrf110.github.io/gesta/. The other two rungs stay manual.
+
 **2. Under `wrangler dev`** (local workerd, no credentials)
 
 ```bash
@@ -307,6 +314,7 @@ Never keep a second copy of anything in this table. Link to it, include it, or g
 | A limit or default | `reference/limits.mdx` and wherever the number is explained |
 | Code a page includes by anchor | keep the anchor; if the code's meaning changed, reread the page around it |
 | The toolchain or setup | `start/install.mdx` and the README |
+| A command of the offline rung | `.github/workflows/ci.yml`, which runs it |
 | A finished milestone | PLAN.md's done section (results with numbers, decisions and deviations), the README's status line |
 
 The roadmap page is generated from PLAN.md's milestone lines (`**M7: Title** — planned.`); keep that
@@ -322,7 +330,8 @@ format.
 - **Never edit a generated region** (`{/* generated:begin NAME */}` … `{/* generated:end NAME */}`) or a
   rendered page (`project/plan.md`, `project/roadmap.md`, `project/findings.md`). Change the source.
 - **Link with absolute paths**: `/concepts/views/`, `/reference/limits/#storage`. The build fails on a
-  broken link or anchor.
+  broken link or anchor. The published site lives under `/gesta/`, and `plugins/base-links.mjs` adds
+  that base at build time, so pages still link from the root.
 - **Every page has** `title`, `description` and `sidebar.order` in its frontmatter.
 - In `.mdx`, `{`, `}` and `<` outside code are syntax: put them in code spans or escape them.
 
@@ -335,6 +344,8 @@ cargo test --workspace                # includes the generated-reference test an
 ```
 
 A change is done when all three pass. `npm run dev` previews the site at http://localhost:4321.
+CI builds the site with `SITE_URL=https://nrf110.github.io/gesta/`, which serves it under `/gesta/`
+and checks the links there; set the same variable to build it that way locally.
 
 # Writing standard
 

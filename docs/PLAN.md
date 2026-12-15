@@ -16,6 +16,11 @@ aggregates/actors, plus an Alchemy-equivalent Infrastructure-as-Code layer. Work
   used only for local `dev`. Phased: Worker script (+ DO class), D1, Queue first.
 - **API style:** plain traits + enums at the core; derive macros layered on once the traits are stable.
 - **Cloudflare account:** user will export `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for real-account checks.
+- **CI** (decided 2026-12-15, after M13): GitHub Actions runs the offline rung on every push to `main`
+  and every pull request, with the tests in three jobs, and publishes the docs site from a green
+  `main` to GitHub Pages at `https://nrf110.github.io/gesta/`. The site moved under that base, and
+  `plugins/base-links.mjs` adds it to links at build time. The `wrangler dev` and real-account rungs
+  stay manual. Crates are not published yet.
 
 ## Research verdict: cqrs-es vs ddd_cqrs_es
 

@@ -1,5 +1,7 @@
 # Gesta
 
+[![CI](https://github.com/nrf110/gesta/actions/workflows/ci.yml/badge.svg)](https://github.com/nrf110/gesta/actions/workflows/ci.yml)
+
 A Rust framework for domain-driven backends built with CQRS and event sourcing, running on Cloudflare.
 Each aggregate instance, view key and policy key is a Durable Object with its own SQLite database;
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
@@ -21,9 +23,10 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
 ## Documentation
 
-The docs site lives in [`website/`](website/): a tutorial that builds the bank example, the concepts,
-infrastructure guides, generated reference, how each guarantee holds, and the API docs. Build and
-preview it locally (Node.js 22 or later):
+The docs site is at **https://nrf110.github.io/gesta/**: a tutorial that builds the bank example, the
+concepts, infrastructure guides, generated reference, how each guarantee holds, and the API docs. CI
+publishes it from `main`. Its sources live in [`website/`](website/); build and preview them locally
+(Node.js 22 or later):
 
 ```bash
 cd website && npm install && npm run dev   # http://localhost:4321
@@ -50,6 +53,7 @@ site's Install page (`website/src/content/docs/start/install.mdx`).
 | `examples/bank` | The reference app: domain and stories, Worker, infra program, end-to-end tests |
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
 | `docs/PLAN.md` | The roadmap, and every milestone's decisions and results |
+| `.github/workflows/ci.yml` | CI: fmt, clippy and the tests on every push and pull request; publishes the site |
 | `spikes/` | Phase 0 experiments; findings in `spikes/FINDINGS.md` |
 
 Contributors and coding agents: read [`AGENTS.md`](AGENTS.md).

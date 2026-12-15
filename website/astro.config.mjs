@@ -3,19 +3,28 @@ import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
 import starlightLinksValidator from "starlight-links-validator";
 import starlightLlmsTxt from "starlight-llms-txt";
+import { remarkBaseLinks } from "./plugins/base-links.mjs";
 import { remarkRustSnippets } from "./plugins/rust-snippets.mjs";
 
 const group = (label, directory) => ({ label, items: [{ autogenerate: { directory } }] });
 
+// Where the site is published, path included: CI builds it for https://nrf110.github.io/gesta/.
+// The path becomes Astro's base. Unset, the site builds for the local preview's root.
+const url = new URL(process.env.SITE_URL ?? "http://localhost:4321/");
+const base = url.pathname.replace(/\/$/, "") || "/";
+const prefix = base === "/" ? "" : base;
+
 export default defineConfig({
-  // No public host yet: links in llms.txt point at the local preview unless SITE_URL says otherwise.
-  site: process.env.SITE_URL ?? "http://localhost:4321",
-  markdown: { remarkPlugins: [remarkRustSnippets] },
+  site: url.origin,
+  base,
+  markdown: { remarkPlugins: [remarkRustSnippets, [remarkBaseLinks, { prefix }]] },
   integrations: [
     starlight({
       title: "Gesta",
       description:
         "A Rust framework for event-sourced backends on Cloudflare: Durable Objects host the domain, and native infrastructure as code deploys it.",
+      routeMiddleware: "./src/route-data.ts",
+      social: [{ icon: "github", label: "GitHub", href: "https://github.com/nrf110/gesta" }],
       sidebar: [
         group("Start here", "start"),
         group("Tutorial: the bank", "tutorial"),
@@ -39,7 +48,7 @@ export default defineConfig({
       ],
       plugins: [
         // rustdoc lives under /api/ as static files, outside the content collection.
-        starlightLinksValidator({ exclude: ["/api/**"] }),
+        starlightLinksValidator({ exclude: [`${prefix}/api/**`] }),
         starlightLlmsTxt(),
       ],
     }),

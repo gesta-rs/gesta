@@ -1,0 +1,145 @@
+# The offline rung of the verification ladder (AGENTS.md), and the docs site.
+#
+# Every push to main and every pull request runs fmt, clippy (native and wasm), the workspace's tests
+# in three parallel jobs, and the site's full build, links checked under the base path it is served
+# at. A push to main whose jobs all pass publishes the site to GitHub Pages.
+#
+# The `wrangler dev` and real-account rungs stay manual: they need nightly, worker-build, wrangler
+# and, for the account, credentials.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to a pull request cancels its older run. Runs on main queue instead, so the site is
+# published in push order.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Backtraces keep their line numbers, and a fresh test build stays near 2 GB.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain, its components and the wasm target, from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo clippy (wasm)
+        run: >-
+          cargo clippy --locked -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker
+          -p gesta-state -p gesta-state-worker
+          --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: cargo clippy (wasm, the bank's late consumers)
+        run: >-
+          cargo clippy --locked -p bank-worker --features late-consumers
+          --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: core, host, state and the bank's domain build for wasm without tokio, mio or getrandom
+        run: |
+          found=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-state -p bank-domain \
+            -e normal --target wasm32-unknown-unknown --prefix none \
+            | grep -E '^(tokio|mio|getrandom) ' | sort -u || true)
+          if [ -n "$found" ]; then
+            echo "::error::found in the wasm dependency tree: $found"
+            exit 1
+          fi
+
+  test:
+    name: test (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The explorer searches dominate: gesta-memory's and the docs' tests take about as long as
+        # everything else together.
+        include:
+          - shard: gesta-memory
+            args: -p gesta-memory
+          - shard: gesta-docs
+            args: -p gesta-docs
+          - shard: rest
+            args: --workspace --exclude gesta-memory --exclude gesta-docs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked ${{ matrix.args }}
+
+  site:
+    name: docs site
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Where the site is published. Its path, /gesta/, becomes the site's base, and links are
+      # checked as they will be served.
+      SITE_URL: https://nrf110.github.io/gesta/
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      # `npm run build` documents the crates with its own target directory.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target/site-doc"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      # rustdoc, the site, and every internal link and anchor.
+      - run: npm run build
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: website/dist
+
+  deploy:
+    name: publish the site
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [lint, test, site]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
