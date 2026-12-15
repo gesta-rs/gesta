@@ -356,7 +356,10 @@ For the docs site, rustdoc, PLAN.md and commit messages alike:
 
 - A milestone is planned in PLAN.md first (scope and verification), built on a branch named
   `m<N>-<slug>`, verified up the ladder, and closed with a "done" section in PLAN.md before merging.
-- `main` moves by fast-forward. There is no remote yet.
-- Commit only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are short and
-  imperative. The body says what changed and how it was verified.
-- When the project has a remote and releases, add pull request and release-note conventions here.
+- `main` moves by fast-forward and is pushed to `origin`, the public repository
+  `github.com/nrf110/gesta`. Never force-push it. Other branches stay local unless asked.
+- Commit and push only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are
+  short and imperative. The body says what changed and how it was verified.
+- The repository is public: commits use a GitHub noreply address as `user.email`, never a personal
+  one, and history is scanned for secrets before it is first pushed.
+- When the project has releases, add pull request and release-note conventions here.
