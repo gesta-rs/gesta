@@ -24,8 +24,19 @@ bucket exist. `.var` binds plain text; `.secret` binds a
 a hash.
 
 `.durable_object(binding, class)` declares a Durable Object class the script defines, stored in
-SQLite, and binds its namespace. `.workers_dev(true)` serves the script at
+SQLite, and binds its namespace. `.durable_object_in(binding, class, &worker)` binds a class another
+Worker defines; that Worker deploys first. `.workers_dev(true)` serves the script at
 `https://{name}.<subdomain>.workers.dev` and sets the `url` attribute.
+
+| builder | does |
+|---|---|
+| `.rename_class(from, to)` | renames a class in one upload, keeping its objects |
+| `.rename_class_aliased(from, to)` | the same in three deploys, exporting `to` as `from` until the rename is live |
+| `.delete_class(class)` | deletes a class and its objects; marked as deleting data in the plan |
+| `.transfer_class(class, &target)` | gives a class, with its objects, to `target` |
+| `.receive_class(binding, class, &source)` | takes a class from `source`, and binds it once it arrives |
+
+[Durable Object classes](/infrastructure/durable-object-classes/) walks through each.
 
 A module is `Module::text(name, code)` for inline code, or `Module::file(name, path)`, which reads
 and hashes the file when it is declared. Its content type follows the extension: `.js` and `.mjs`
@@ -41,7 +52,8 @@ are ES modules, `.wasm` is WebAssembly.
 | `compatibility_date` | `String` | given to `new` | update |
 | `compatibility_flags` | `Vec<String>` | none | update |
 | `bindings` | `Vec<Binding>` | none | update |
-| `durable_object_classes` | `Vec<String>` | none | update to add; removing one is refused |
+| `durable_object_classes` | `Vec<String>` | none | update to add; removing one is refused at plan time |
+| `class_changes` | `Vec<ClassChange>` | none | update while a step is due ([Durable Object classes](#durable-object-classes)) |
 | `workers_dev` | `bool` | `false` | update |
 | `observability` | `bool` | `true` from `new` | update |
 | `vault` | `Option<VaultManifest>` | none; `DomainWorker` sets it from the manifest | update; a new root value without the old one kept as an older root is refused at plan time ([DomainWorker](/reference/providers/domain-worker/#the-vault)) |
@@ -49,7 +61,8 @@ are ES modules, `.wasm` is WebAssembly.
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
 script is created before the old one is deleted. Every other change uploads the script again.
 
-A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `PlainText` or `SecretText`.
+A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `PlainText` or `SecretText`. A
+`DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
 The `.d1`, `.queue` and `.r2` builders accept the model's typed constants (`Binding<D1>`,
 `Binding<Queue<M>>`, `Binding<R2>`) or a plain string, so a queue's binding cannot bind a database.
 
@@ -59,18 +72,21 @@ The `.d1`, `.queue` and `.r2` builders accept the model's typed constants (`Bind
 |---|---|---|---|
 | `name` | `String` | yes | the script's name |
 | `etag` | `Option<String>` | no | changes with every upload of its code, gesta's or anyone's |
-| `durable_object_classes` | `Vec<String>` | no | the classes uploaded, sorted; not observed |
+| `durable_object_classes` | `Vec<String>` | no | the live classes the last upload declared; not observed |
+| `class_records` | `BTreeMap<String, ClassRecord>` | no | tombstones and expected transfers, by class; not observed |
+| `aliases` | `BTreeMap<String, String>` | no | old class names the code exports as aliases of new ones; not observed |
 | `secrets` | `Vec<String>` | no | the names of its secret bindings, sorted |
 | `url` | `Option<String>` | no | the workers.dev URL, when `workers_dev` is on |
 | `compatibility_date` | `String` | no | as the script reports it |
 | `compatibility_flags` | `Vec<String>` | no | sorted |
-| `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class, database id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
+| `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class (`{script}/{class}` for another Worker's), database id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
 | `tags` | `Vec<String>` | no | sorted: gesta's markers and any others |
 | `observability` | `bool` | no | whether Workers Logs is on |
 | `workers_dev` | `bool` | no | whether the workers.dev route is on |
 
 Other resources reference the script by `output("name")`. A
-[`QueueConsumer`](/reference/providers/queue-consumer/) does.
+[`QueueConsumer`](/reference/providers/queue-consumer/) does. A Worker on the other side of a class
+transfer reads `name` and `class_records` through recorded references.
 
 ## Read and ownership
 
@@ -80,8 +96,9 @@ bindings, compatibility settings, tags and observability; a `404` or code 10007 
 subdomain route says whether workers.dev is on, and the account's script list gives its `etag`.
 Secrets are compared by name: Cloudflare never returns a value.
 
-Cloudflare does not report a script's Durable Object classes, so a read keeps the recorded ones
-(`UNOBSERVED`). [`drift`](/infrastructure/drift/) lists them as unchecked.
+Cloudflare does not report a script's Durable Object classes, tombstones or aliases, so a read
+keeps the recorded `durable_object_classes`, `class_records` and `aliases` (`UNOBSERVED`).
+[`drift`](/infrastructure/drift/) lists them as unchecked.
 
 Every upload tags the script with five markers: `gesta`, `gesta:stack:{stack}`,
 `gesta:stage:{stage}`, `gesta:fqn:{id}` and `gesta:instance:{instance}`. The tags decide
@@ -101,9 +118,9 @@ the stage's.
 Each apply first reads the script under its name and claims it: a script that is not the stage's
 is never uploaded over, unless the deploy [adopts](/infrastructure/adopting/) it. It then uploads
 the whole script with one multipart `PUT`. The metadata part carries the main module,
-compatibility date and flags, bindings, observability and the five tags. When the script defines Durable Object
-classes, it also carries an `exports` map that declares each one with
-`{"type": "durable-object", "storage": "sqlite"}`. Each module is one more part.
+compatibility date and flags, bindings, observability and the five tags. When the script has
+Durable Object classes, it also carries an `exports` map ([below](#durable-object-classes)). Each
+module is one more part.
 
 The upload declares every class each time, so uploading the same script twice changes nothing.
 Adding a class is an ordinary update.
@@ -129,12 +146,58 @@ A script's name owns its Durable Objects. Deleting the script deletes every obje
 replacing it (a changed fixed name) starts the new script's objects empty.
 :::
 
-Removing a Durable Object class from a deployed script would delete that class's data, so the
-apply refuses it before sending anything:
-`removing Durable Object classes [..] from script {script} would delete their data`. Keep the class
-declared, or destroy the script. To keep a script's objects through any change, protect it with
+To keep a script's objects through any change, protect it with
 [`Stack::protect`](/api/gesta_iac/struct.Stack.html#method.protect); see
 [Protecting resources](/infrastructure/protecting-resources/).
+
+## Durable Object classes
+
+One function computes each upload's `exports` map from the props and the recorded attrs. The plan
+calls it for `diff`, the refusals and the step's detail lines; `reconcile` calls it to build the
+upload. Each class gets one entry:
+
+| entry | sent for |
+|---|---|
+| `{"type": "durable-object", "storage": "sqlite"}` | a live class |
+| `{…, "state": "renamed", "renamed_to": to}` | a renamed class, from the rename's step on |
+| `{…, "state": "deleted"}` | a deleted class |
+| `{…, "state": "transferred", "transferred_to": script}` | a class given away, from the commit on |
+| `{…, "state": "expecting-transfer", "storage": "sqlite", "transfer_from": script}` | a class expected from another Worker |
+
+A step is due when the computation gives it a detail line other than a wait or "done". `diff` is
+`Update` when the props changed or a step is due, and `Noop` otherwise: a waiting transfer or a
+removable tombstone uploads nothing.
+
+Each tombstone (renamed, deleted, transferred) is recorded in `class_records` and sent on every
+upload until Cloudflare lists it in the answer's `exports_reconciliation.removable_entries`. A
+removable record is not sent; it is dropped at the first upload after its change is no longer
+declared. A transfer's commit is observed, not taken from the answer: after an upload that sends an
+uncommitted `transferred` entry, the provider lists the account's Durable Object namespaces, and the
+record is committed once the class's namespace belongs to the target.
+
+An aliased rename's first two uploads add a module, `gesta-main.js`
+([`ALIAS_MODULE`](/api/gesta_iac_cloudflare/constant.ALIAS_MODULE.html)), and make it the main
+module:
+
+```js
+export * from "./index.js";
+export { default } from "./index.js";
+export { Tally as Counter } from "./index.js";
+```
+
+The plan refuses, before anything is sent:
+
+- dropping a recorded live class that no change covers:
+  `removing Durable Object class {class} from script {script} would delete its data; keep it, rename
+  it (rename_class), transfer it (transfer_class), or delete it with its data (delete_class)`;
+- declaring a class that has a recorded tombstone, without the change that made it;
+- `delete_class` of a class that is also declared;
+- a rename whose source is still declared, or whose target is already a recorded live class;
+- two changes for one class, or a transfer of a class the script does not have.
+
+A step that deletes data (`delete_class`) is refused on a protected Worker, and an apply refuses
+one its plan did not show. Cloudflare's own refusal of an exports map is code 100402; the step's
+failure lists each class's scenario, reason and suggestion.
 
 ## Nuke
 
@@ -167,9 +230,11 @@ All paths are under `/accounts/{account_id}`.
 | `POST /workers/scripts/{name}/subdomain` | every apply |
 | `GET /workers/subdomain` | `workers_dev` is on; cached after the first call |
 | `DELETE /workers/scripts/{name}?force=true` | delete |
-| `GET /workers/durable_objects/namespaces` | nuke: the namespaces a delete takes with it |
+| `GET /workers/durable_objects/namespaces` | after an upload that commits a class transfer; nuke: the namespaces a delete takes with it |
 
 Rustdoc: [`WorkerScript`](/api/gesta_iac_cloudflare/struct.WorkerScript.html),
 [`WorkerScripts`](/api/gesta_iac_cloudflare/struct.WorkerScripts.html),
 [`Module`](/api/gesta_iac_cloudflare/struct.Module.html),
-[`Binding`](/api/gesta_iac_cloudflare/enum.Binding.html).
+[`Binding`](/api/gesta_iac_cloudflare/enum.Binding.html),
+[`ClassChange`](/api/gesta_iac_cloudflare/enum.ClassChange.html),
+[`ClassRecord`](/api/gesta_iac_cloudflare/enum.ClassRecord.html).

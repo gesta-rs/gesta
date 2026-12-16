@@ -1,5 +1,6 @@
-//! The script the providers' suites deploy: v1, v2 and v3 of a stack using every provider, then
-//! a destroy.
+//! The script the providers' suites deploy: v1, v2 and v3 of a stack using every provider, v4
+//! three times (an aliased rename of a Durable Object class, a step a deploy), v5 (a class
+//! deleted), then a destroy. And [`TRANSFER`]: a class moving between two Workers.
 
 use gesta_core::Migration;
 use gesta_iac::{Secret, Stack};
@@ -10,6 +11,14 @@ use gesta_iac_cloudflare::{
 
 use super::{World, run};
 
+/// The classes v1 to v3 of the suites' Worker define.
+pub const CLASSES: &str = "export class Counter {}\nexport class Second {}\n";
+/// v4 renames `Second` and adds `Third`.
+pub const V4_CLASSES: &str =
+    "export class Counter {}\nexport class SecondV2 {}\nexport class Third {}\n";
+/// v5 drops `Third`.
+pub const V5_CLASSES: &str = "export class Counter {}\nexport class SecondV2 {}\n";
+
 pub fn worker(
     version: &str,
     archive: &gesta_iac::Handle<R2Bucket>,
@@ -17,8 +26,20 @@ pub fn worker(
     jobs: &gesta_iac::Handle<Queue>,
     key: &gesta_iac::Handle<StoreSecret>,
 ) -> WorkerScript {
+    worker_defining(CLASSES, version, archive, db, jobs, key)
+}
+
+/// The suites' Worker, its code defining `classes`.
+pub fn worker_defining(
+    classes: &str,
+    version: &str,
+    archive: &gesta_iac::Handle<R2Bucket>,
+    db: &gesta_iac::Handle<D1Database>,
+    jobs: &gesta_iac::Handle<Queue>,
+    key: &gesta_iac::Handle<StoreSecret>,
+) -> WorkerScript {
     WorkerScript::new(
-        Module::text("index.js", format!("export default {{}} // {version}")),
+        Module::text("index.js", format!("{classes}export default {{}} // {version}")),
         "2026-11-01",
     )
     .durable_object("COUNTER", "Counter")
@@ -107,9 +128,68 @@ pub fn v3(stack: &mut Stack) {
     stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
 }
 
+/// `Second` becomes `SecondV2` with an alias: three deploys of this program (alias, rename, drop
+/// the alias). A class `Third` arrives.
+pub fn v4(stack: &mut Stack) {
+    later(stack, V4_CLASSES, |script| {
+        script
+            .durable_object("SECOND", "SecondV2")
+            .rename_class_aliased("Second", "SecondV2")
+            .durable_object("THIRD", "Third")
+    });
+}
+
+/// `Third` is deleted with its data.
+pub fn v5(stack: &mut Stack) {
+    later(stack, V5_CLASSES, |script| {
+        script
+            .durable_object("SECOND", "SecondV2")
+            .rename_class_aliased("Second", "SecondV2")
+            .delete_class("Third")
+    });
+}
+
+/// v3's stack, its Worker's code defining `classes` and its classes as `classes_of` declares.
+fn later(stack: &mut Stack, classes: &str, classes_of: impl Fn(WorkerScript) -> WorkerScript) {
+    let archive = stack.add("archive", R2Bucket::default().force_destroy(true));
+    let db = stack
+        .add("db", D1Database::default().location_hint("weur").migrations(&[ACCOUNTS, ALERTS]));
+    let jobs = stack.add("jobs", Queue::named("jobs").settings(delayed()));
+    let key = store_key(stack, "second-store-value-4567", Some("shared-key"));
+    let script = worker_defining(classes, "v4", &archive, &db, &jobs, &key);
+    let script = stack.add("worker", classes_of(script));
+    stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(5)));
+}
+
 pub type Program = Option<fn(&mut Stack)>;
 
-pub const SCRIPT: [Program; 4] = [Some(v1), Some(v2), Some(v3), None];
+pub const SCRIPT: [Program; 8] =
+    [Some(v1), Some(v2), Some(v3), Some(v4), Some(v4), Some(v4), Some(v5), None];
+
+const WIDGET: &str = "export class Widget {}\nexport default {}\n";
+
+/// Before the transfer: the Worker `api` hosts `Widget`.
+pub fn widget_at_api(stack: &mut Stack) {
+    let api = WorkerScript::new(Module::text("index.js", WIDGET), "2026-11-01")
+        .durable_object("WIDGET", "Widget");
+    stack.add("api", api);
+}
+
+/// `Widget` moves from `api` to `shop`, declared once: `shop` expects it, `api` commits, `shop`
+/// binds it, a step a deploy. Each names the other through recorded references.
+pub fn widget_to_shop(stack: &mut Stack) {
+    let shop = stack.handle::<WorkerScript>("shop");
+    let api = WorkerScript::new(Module::text("index.js", WIDGET), "2026-11-01")
+        .durable_object("WIDGET", "Widget")
+        .transfer_class("Widget", &shop);
+    let api = stack.add("api", api);
+    let receiver = WorkerScript::new(Module::text("index.js", WIDGET), "2026-11-01")
+        .receive_class("WIDGET", "Widget", &api);
+    stack.add("shop", receiver);
+}
+
+pub const TRANSFER: [Program; 5] =
+    [Some(widget_at_api), Some(widget_to_shop), Some(widget_to_shop), Some(widget_to_shop), None];
 
 pub fn program(p: &Program) -> Option<&dyn Fn(&mut Stack)> {
     p.as_ref().map(|f| f as &dyn Fn(&mut Stack))
@@ -117,10 +197,15 @@ pub fn program(p: &Program) -> Option<&dyn Fn(&mut Stack)> {
 
 /// Requests made, and the account's shape, after each step of [`SCRIPT`] without failures.
 pub fn reference() -> (Vec<usize>, Vec<Vec<String>>) {
+    reference_of(&SCRIPT)
+}
+
+/// Requests made, and the account's shape, after each step of `script` without failures.
+pub fn reference_of(script: &[Program]) -> (Vec<usize>, Vec<Vec<String>>) {
     let world = World::default();
     let mut counts = Vec::new();
     let mut shapes = Vec::new();
-    for p in &SCRIPT {
+    for p in script {
         let before = world.cloud.request_count();
         let (_, report) = run(&world.engine(), program(p)).unwrap();
         assert!(report.succeeded(), "{report:#?}");

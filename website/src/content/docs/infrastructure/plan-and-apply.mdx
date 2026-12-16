@@ -61,6 +61,25 @@ Plan for shop/dev:
 Which changes need a replace is up to each resource's provider. For the Cloudflare resources it is
 stated on their pages under [Providers](/reference/providers/worker-script/).
 
+## Detail lines
+
+A provider can add **detail lines** under a step: what the change does that its action does not
+say. A Worker lists its [Durable Object class](/infrastructure/durable-object-classes/) changes:
+
+```text
+Plan for shop/dev:
+  ~ update                     api   Cloudflare.WorkerScript
+      class Widget → shop: transfer, step 2 of 3 (commit)
+    no change                  shop  Cloudflare.WorkerScript
+      class Widget ← api: transfer waits for api to commit
+0 to create, 1 to update, 0 to replace, 0 to delete, 1 unchanged.
+```
+
+A step with detail lines is listed even when it changes nothing, so a step that waits shows why;
+the count still calls it unchanged. A line that deletes data for good, such as
+`class Legacy: delete, with its data`, is marked as a delete. A
+[protected](/infrastructure/protecting-resources/#what-it-refuses) resource refuses one.
+
 ## Replacing
 
 A replace keeps the resource's id and gets a new [instance id](/infrastructure/stacks-and-resources/#physical-names),
@@ -141,6 +160,11 @@ Plan for shop/dev:
 
 The order of severity is: no change; create or update; create-first replace; delete-first replace;
 delete.
+
+The same holds for detail lines that delete data. The apply computes them again with every value
+known; one the plan did not show is not done:
+`NOT DONE: it would delete data (class Legacy: delete, with its data), which the plan did not show;
+plan again to review it`.
 
 ## When a step fails
 

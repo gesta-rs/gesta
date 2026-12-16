@@ -32,10 +32,11 @@ pub struct Declared {
 /// The desired infrastructure of one stage, built by your program and handed to
 /// [`Session::plan`](crate::Session::plan).
 ///
-/// Resources reference each other through [`Handle::output`]. A handle only exists once its
-/// resource has been added, so references always point backwards and the graph cannot have
-/// cycles. Mistakes (bad or duplicate ids, unserializable props) are collected and reported
-/// together when planning.
+/// Resources reference each other through [`Handle::output`]. A handle from [`Stack::add`] only
+/// exists once its resource has been added, and an output reference must point backwards, so the
+/// graph cannot have cycles. [`Handle::recorded`] references read state from before the run and
+/// add no dependency: they may point forwards, through [`Stack::handle`]. Mistakes (bad or
+/// duplicate ids, unserializable props) are collected and reported together when planning.
 #[derive(Debug)]
 pub struct Stack {
     stage: StageId,
@@ -50,6 +51,8 @@ pub struct Stack {
     stored: BTreeMap<String, GeneratedSecret>,
     /// The generated secrets declared, by the SHA-256 of their value.
     generated: BTreeMap<String, String>,
+    /// What each [`Stack::handle`] named: the fqn and the resource type.
+    handles: Vec<(String, &'static str)>,
 }
 
 impl Stack {
@@ -65,6 +68,7 @@ impl Stack {
             sealed: false,
             stored: BTreeMap::new(),
             generated: BTreeMap::new(),
+            handles: Vec::new(),
         }
     }
 
@@ -252,6 +256,7 @@ impl Stack {
                 fqn: fqn.clone(),
                 path: vec!["secret".to_owned()],
                 secret: false,
+                recorded: false,
             })),
             None => serde_json::to_value(secret),
         };
@@ -280,6 +285,12 @@ impl Stack {
     /// and references to other stages' outputs.
     pub fn output(&mut self, name: &str, value: impl Serialize) {
         match serde_json::to_value(value) {
+            Ok(value) if references(&value).iter().any(|r| r.recorded) => {
+                self.errors.push(format!(
+                    "output {name:?} holds a recorded reference; outputs are resolved after the \
+                     run, so use Handle::output"
+                ));
+            }
             Ok(value) => match self.upstream_of(&format!("output {name:?}"), &value) {
                 Ok(_) => {
                     self.outputs.insert(name.to_owned(), value);
@@ -313,9 +324,10 @@ impl Stack {
 
     fn upstream_of(&self, who: &str, json: &Json) -> Result<Vec<String>, String> {
         let mut upstream = BTreeSet::new();
-        for Reference { fqn, .. } in references(json) {
-            // Another stage's outputs are read when planning, not deployed in this run.
-            if fqn.starts_with('@') {
+        for Reference { fqn, recorded, .. } in references(json) {
+            // Another stage's outputs are read when planning, not deployed in this run, and a
+            // recorded reference reads state from before it: neither is a dependency.
+            if fqn.starts_with('@') || recorded {
                 continue;
             }
             if !self.resources.iter().any(|r| r.fqn == fqn) {
@@ -368,6 +380,47 @@ impl Stack {
     pub fn errors(&self) -> &[String] {
         &self.errors
     }
+
+    /// A handle to the resource declared under `fqn` as an `R`, now or later in the program.
+    /// Use it for [`Handle::recorded`] references, which may point forwards: two resources can
+    /// then name each other. Planning checks that `fqn` is declared as an `R`. A
+    /// [`Handle::output`] through it must still point backwards, like any other.
+    pub fn handle<R: Resource>(&mut self, fqn: &str) -> Handle<R> {
+        self.handles.push((fqn.to_owned(), R::TYPE));
+        Handle { fqn: fqn.to_owned(), _resource: PhantomData }
+    }
+
+    /// Problems only the whole program shows: a [`Stack::handle`] naming nothing, or something of
+    /// another type, and a recorded reference to a resource that is not declared.
+    pub(crate) fn whole_program_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let declared = |fqn: &str| self.resources.iter().find(|r| r.fqn == fqn);
+        for (fqn, resource_type) in &self.handles {
+            match declared(fqn) {
+                None => errors.push(format!(
+                    "a handle names {fqn:?} as a {resource_type}, but {fqn:?} is not declared"
+                )),
+                Some(found) if found.resource_type != *resource_type => errors.push(format!(
+                    "a handle names {fqn:?} as a {resource_type}, but it is declared as a {}",
+                    found.resource_type
+                )),
+                Some(_) => {}
+            }
+        }
+        for resource in &self.resources {
+            for reference in references(&resource.props).into_iter().filter(|r| r.recorded) {
+                let by_handle = self.handles.iter().any(|(fqn, _)| *fqn == reference.fqn);
+                if declared(&reference.fqn).is_none() && !by_handle {
+                    errors.push(format!(
+                        "{:?} has a recorded reference to {:?}, which is not declared",
+                        resource.fqn, reference.fqn
+                    ));
+                }
+            }
+        }
+        errors.dedup();
+        errors
+    }
 }
 
 /// A declared resource, for referencing its attributes from other resources' props.
@@ -395,6 +448,20 @@ impl<R: Resource> Handle<R> {
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
             secret: false,
+            recorded: false,
+        })
+    }
+
+    /// The attribute at `path` as state held it before this run, for another resource's props.
+    /// It adds no dependency, so two resources can name each other through it (see
+    /// [`Stack::handle`]). It is always known when planning, and the apply sees the same value:
+    /// `None` when the resource has no state yet, or no such attribute.
+    pub fn recorded<T>(&self, path: &str) -> Input<Option<T>> {
+        Input::Ref(Reference {
+            fqn: self.fqn.clone(),
+            path: path.split('.').map(str::to_owned).collect(),
+            secret: false,
+            recorded: true,
         })
     }
 }

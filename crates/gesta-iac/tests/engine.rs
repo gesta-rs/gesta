@@ -534,7 +534,10 @@ fn an_update_that_turns_out_to_be_a_replace_is_refused_until_planned() {
             (
                 "on_upload",
                 Action::Update,
-                StepResult::ExceedsPlan { needs: Action::Replace { delete_first: false } }
+                StepResult::ExceedsPlan {
+                    needs: Action::Replace { delete_first: false },
+                    destroys: Vec::new()
+                }
             ),
             ("photos", Action::Cleanup { delete: 1, forget: 0 }, StepResult::Deferred),
         ]

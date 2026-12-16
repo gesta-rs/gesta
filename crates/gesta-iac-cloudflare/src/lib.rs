@@ -33,6 +33,7 @@
 mod admin;
 mod api;
 mod bundle;
+mod classes;
 mod d1;
 mod dev;
 mod domain;
@@ -48,6 +49,7 @@ pub use api::{
     API_BASE, Api, ApiError, Body, Http, Message, Method, Part, Request, Response, Retry, Transport,
 };
 pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
+pub use classes::{ALIAS_MODULE, ClassChange, ClassRecord, Peer};
 pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME, MigrationFile};
 pub use dev::{
     DEV_DIR, DevConfig, Runner, WRANGLER, render as render_dev, run, write as write_dev,
@@ -70,7 +72,7 @@ pub use secrets_store::{
 pub use state::{Connect, DEFAULT_TTL, DurableStateStore, HttpTransport, StateTransport};
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
-    content_type, durable_object_exports,
+    content_type,
 };
 
 use gesta_iac::Providers;

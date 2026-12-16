@@ -48,6 +48,27 @@ impl Diff {
     }
 }
 
+/// A line a provider shows under a plan's step: what the change does that its action does not
+/// say, such as a Durable Object class it renames or deletes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detail {
+    pub text: String,
+    /// It deletes data for good. Refused on a protected resource, and an apply refuses one its
+    /// plan did not show.
+    pub destroys: bool,
+}
+
+impl Detail {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into(), destroys: false }
+    }
+
+    /// A detail that deletes data for good.
+    pub fn destroying(text: impl Into<String>) -> Self {
+        Self { text: text.into(), destroys: true }
+    }
+}
+
 /// The props and attributes a resource was last applied with.
 #[derive(Debug)]
 pub struct Prior<'a, R: Resource> {
@@ -255,13 +276,25 @@ pub trait Provider<R: Resource>: 'static {
     }
 
     /// Why turning `olds` into `news` is refused outright, whatever the diff: a change that would
-    /// make data unreadable or lose it, which no flag allows. Checked when planning (a plan
-    /// error) and again at apply with every value known, before anything is sent. Values still
+    /// make data unreadable or lose it, which no flag allows. `attrs` are the recorded ones, as
+    /// for [`diff`](Provider::diff). Checked when planning (a plan error) and again at apply with
+    /// every value known, before anything is sent. Values still
     /// [`Input::Ref`](crate::Input::Ref) at plan time are unknown: refuse only what is known.
     /// `None` by default.
-    fn refuse(&self, news: &R, olds: &R) -> Option<String> {
-        let _ = (news, olds);
+    fn refuse(&self, news: &R, olds: &R, attrs: Option<&R::Attrs>) -> Option<String> {
+        let _ = (news, olds, attrs);
         None
+    }
+
+    /// What turning `olds` (`None` for a create) into `news` does that its action does not say,
+    /// shown under its step in the plan, even when the step changes nothing. A
+    /// [destroying](Detail::destroying) detail is refused on a protected resource, and the apply
+    /// computes the details again with every value known: one that destroys and was not in the
+    /// plan is refused ([`StepResult::ExceedsPlan`](crate::StepResult::ExceedsPlan)). Empty by
+    /// default.
+    fn details(&self, news: &R, olds: Option<&R>, attrs: Option<&R::Attrs>) -> Vec<Detail> {
+        let _ = (news, olds, attrs);
+        Vec::new()
     }
 
     /// Create the resource (`prior: None`) or update it, returning its attributes.
@@ -423,6 +456,12 @@ pub(crate) trait Erased {
     fn stable_attrs(&self) -> &'static [&'static str];
     fn unobserved(&self) -> &'static [&'static str];
     fn diff(&self, news: &Json, olds: &Json, attrs: Option<&Json>) -> Result<Diff, String>;
+    fn details(
+        &self,
+        news: &Json,
+        olds: Option<&Json>,
+        attrs: Option<&Json>,
+    ) -> Result<Vec<Detail>, String>;
     fn read<'a>(
         &'a self,
         cx: &'a Cx,
@@ -501,10 +540,22 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
         let news: R = decode(news, "props")?;
         let olds: R = decode(olds, "stored props")?;
         let attrs: Option<R::Attrs> = attrs.map(|a| decode(a, "stored attributes")).transpose()?;
-        if let Some(reason) = self.provider.refuse(&news, &olds) {
+        if let Some(reason) = self.provider.refuse(&news, &olds, attrs.as_ref()) {
             return Err(format!("refused: {reason}"));
         }
         Ok(self.provider.diff(&news, &olds, attrs.as_ref()))
+    }
+
+    fn details(
+        &self,
+        news: &Json,
+        olds: Option<&Json>,
+        attrs: Option<&Json>,
+    ) -> Result<Vec<Detail>, String> {
+        let news: R = decode(news, "props")?;
+        let olds: Option<R> = olds.map(|o| decode(o, "stored props")).transpose()?;
+        let attrs: Option<R::Attrs> = attrs.map(|a| decode(a, "stored attributes")).transpose()?;
+        Ok(self.provider.details(&news, olds.as_ref(), attrs.as_ref()))
     }
 
     fn reconcile<'a>(

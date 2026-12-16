@@ -81,8 +81,8 @@ pub use nuke::{Entry as NukeEntry, Nuke, NukeOptions, NukeReport};
 pub use outputs::{Read, StackRef};
 pub use plan::{Action, Finding, Plan, Step, Summary};
 pub use resource::{
-    Cx, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError, Providers,
-    Resource, Scope,
+    Cx, Detail, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError,
+    Providers, Resource, Scope,
 };
 pub use seal::Sealing;
 pub use secret::{SECRET_KEY, Secret, SecretError};

@@ -41,7 +41,8 @@ fn init_deploys_the_named_state_worker_and_a_second_init_upgrades_it_in_place() 
     let scripts = world.cloud.scripts.borrow().clone();
     assert_eq!(scripts.keys().collect::<Vec<_>>(), ["gesta-state-team"]);
     let deployed = &scripts["gesta-state-team"];
-    let classes: Vec<&str> = deployed.classes.iter().map(String::as_str).collect();
+    let classes = world.cloud.classes_of("gesta-state-team");
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
     assert_eq!(classes, ["StateIndex", "StateStage"]);
     let secrets: Vec<&str> = deployed.secrets.iter().map(String::as_str).collect();
     assert_eq!(secrets, [STATE_TOKEN]);
@@ -80,9 +81,10 @@ fn init_takes_over_a_state_worker_deployed_before_fqn_tags_and_refuses_one_gesta
     };
 
     // Before M11, uploads carried three tags and no fqn: still this stage's Worker.
-    let mut old = Script::outside(&["gesta", "gesta:stack:gesta", "gesta:stage:state"]);
-    old.classes = ["StateIndex".to_owned(), "StateStage".to_owned()].into();
+    let old = Script::outside(&["gesta", "gesta:stack:gesta", "gesta:stage:state"]);
     world.cloud.scripts.borrow_mut().insert("gesta-state-team".into(), old);
+    world.cloud.add_namespace("gesta-state-team", "StateIndex");
+    world.cloud.add_namespace("gesta-state-team", "StateStage");
     init("team").unwrap();
     let tags = world.cloud.scripts.borrow()["gesta-state-team"].tags.clone();
     assert_eq!(&tags[..4], ["gesta", "gesta:stack:gesta", "gesta:stage:state", "gesta:fqn:worker"]);

@@ -70,7 +70,14 @@ A Worker whose code is inline (`Module::text`) has its modules written under
 `.gesta/dev/STAGE/worker/`. A Worker built from files, as a `DomainWorker` is, runs from where
 it was built.
 
-Each Durable Object class is listed as a SQLite class in one migration, tagged `v1`.
+Each Durable Object class is listed as a SQLite class in one migration, tagged `v1`. A binding to
+a class another Worker defines (`durable_object_in`) carries `script_name`, that Worker's local
+name.
+
+[Class changes](/infrastructure/durable-object-classes/) are not replayed locally: the migration
+lists the classes the props declare now. A renamed class starts empty under its new name, and
+local data under the old name is left in `.gesta/dev/STAGE/state`. A received class is local from
+the start.
 
 ## Databases
 

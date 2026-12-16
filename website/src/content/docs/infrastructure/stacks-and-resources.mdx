@@ -62,6 +62,20 @@ A reference can only point to a resource declared before it, so the graph never 
 engine creates `orders`, `emails` and `uploads` before `api`, and `api` before `email-sender`.
 Deletes run the other way. See [Plan and apply](/infrastructure/plan-and-apply/).
 
+## Recorded references
+
+Some resources must name each other, such as two Workers that
+[transfer a Durable Object class](/infrastructure/durable-object-classes/#transferring-a-class):
+
+```rust snippet="website/snippets/tests/infrastructure.rs#transfer"
+```
+
+`stack.handle::<WorkerScript>("shop")` names a resource declared later in the program. Through it,
+`transfer_class` holds a **recorded reference**: `shop`'s attributes as state held them before the
+run (`Handle::recorded`), or `null` if it has never been deployed. A recorded reference adds no
+dependency, so it can point either way, and a run never waits on it. The plan refuses a handle whose
+resource is not declared, or is declared with another type.
+
 ## Outputs
 
 `stack.output("url", api.output::<String>("url"))` names a value to print after a deploy. Here it is

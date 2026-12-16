@@ -41,6 +41,8 @@ pub struct DomainWorker {
     compatibility_date: String,
     bindings: Vec<Binding>,
     workers_dev: bool,
+    renamed_from: Option<String>,
+    received_from: Option<Handle<WorkerScript>>,
 }
 
 impl DomainWorker {
@@ -64,6 +66,8 @@ impl DomainWorker {
             compatibility_date: COMPATIBILITY_DATE.into(),
             bindings: Vec::new(),
             workers_dev: false,
+            renamed_from: None,
+            received_from: None,
         }
     }
 
@@ -142,6 +146,24 @@ impl DomainWorker {
         self
     }
 
+    /// The model's class was named `old` (`export_model!`'s `class` was `old`): rename it,
+    /// keeping its objects, in three deploys of the same program
+    /// ([`WorkerScript::rename_class_aliased`]).
+    #[must_use]
+    pub fn renamed_from(mut self, old: impl Into<String>) -> Self {
+        self.renamed_from = Some(old.into());
+        self
+    }
+
+    /// The model's class, with its objects, comes from the Worker `source`, which declares
+    /// [`WorkerScript::transfer_class`] for it ([`WorkerScript::receive_class`]). The model's
+    /// binding is added once the class has arrived.
+    #[must_use]
+    pub fn received_from(mut self, source: &Handle<WorkerScript>) -> Self {
+        self.received_from = Some(source.clone());
+        self
+    }
+
     /// Build (if asked to) and declare the script as `id`. A failed build, or a bundle that
     /// does not export the model's class, is reported as a stack error.
     pub fn add(self, stack: &mut Stack, id: &str) -> Handle<WorkerScript> {
@@ -173,7 +195,14 @@ impl DomainWorker {
                 WorkerScript::new(Module::text("index.js", ""), self.compatibility_date)
             }
         };
-        script = script.durable_object(self.manifest.binding.clone(), class.clone());
+        let binding = self.manifest.binding.clone();
+        script = match &self.received_from {
+            Some(source) => script.receive_class(binding, class.clone(), source),
+            None => script.durable_object(binding, class.clone()),
+        };
+        if let Some(old) = &self.renamed_from {
+            script = script.rename_class_aliased(old.clone(), class.clone());
+        }
         let root = self.manifest.vault.as_ref().map(|vault| vault.root.as_str());
         for required in &self.manifest.bindings {
             let bound = self.bindings.iter().find(|b| b.name() == required.name);

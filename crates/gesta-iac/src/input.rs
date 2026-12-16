@@ -24,6 +24,10 @@ pub struct Reference {
     /// [`Secret`](crate::Secret).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret: bool,
+    /// The attribute as state held it before the run ([`Handle::recorded`](crate::Handle::recorded)):
+    /// no dependency edge, and `null` when the resource or attribute is not recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded: bool,
 }
 
 impl fmt::Display for Reference {
@@ -209,6 +213,7 @@ mod tests {
             fqn: fqn.into(),
             path: path.iter().map(|s| (*s).to_owned()).collect(),
             secret: false,
+            recorded: false,
         }
     }
 

@@ -37,9 +37,10 @@ fn a_stack_deploys_changes_and_destroys_in_a_safe_order() {
         [
             "consumer app-test-jobs <- app-test-worker {\"batch_size\":10}",
             "d1 app-test-db hint=None migrations=[\"0001_accounts.sql\"]",
+            "namespace app-test-worker.Counter sqlite=true born app-test-worker.Counter",
             "queue app-test-jobs {\"delivery_delay\":0,\"delivery_paused\":false,\"message_retention_period\":345600}",
             "r2 app-test-archive objects=3",
-            "script app-test-worker main=23b classes={\"Counter\"} bindings=[\"COUNTER->do Counter\", \
+            "script app-test-worker main=70b classes={\"Counter\"} bindings=[\"COUNTER->do Counter\", \
              \"DB->d1 app-test-db\", \"JOBS->queue app-test-jobs\", \"ARCHIVE->r2 app-test-archive\", \
              \"STORE_KEY->store-secret app-test-key\", \"GREETING=hello\", \"ACCESS:secret_text\"] \
              secrets={\"ACCESS\"} workers_dev=true tags=[\"gesta\", \"gesta:stack:app\", \
@@ -172,20 +173,63 @@ fn every_failed_request_recovers_on_the_next_run_sealed() {
 }
 
 fn every_failed_request_recovers_in(new_world: fn() -> World) {
-    let (counts, shapes) = reference();
+    let faulted = fault_sweep(&SCRIPT, new_world, Pacing::Exact);
+    assert!(faulted.len() > 60, "{}", faulted.len());
+    // Among them the settings sent after a queue's create: refused, the next run finds the new
+    // queue by name with no attributes recorded, and must still send them.
+    assert!(faulted.iter().any(|r| r.starts_with("PATCH /queues/")), "{faulted:#?}");
+}
+
+#[test]
+fn a_class_transfer_recovers_from_every_failed_request() {
+    let faulted = fault_sweep(&TRANSFER, World::default, Pacing::Paced);
+    // Among them the namespace list read after the commit.
+    assert!(faulted.iter().any(|r| r == "GET /workers/durable_objects/namespaces"), "{faulted:#?}");
+}
+
+#[test]
+fn a_class_transfer_recovers_from_every_crash_point() {
+    crash_sweep(&TRANSFER, World::default);
+}
+
+/// How closely a faulted script must follow an unfaulted one.
+#[derive(Clone, Copy, PartialEq)]
+enum Pacing {
+    /// Every step ends with the unfaulted shape of that step.
+    Exact,
+    /// Workers that pace each other through recorded references: a failed run keeps the steps
+    /// that succeeded, so a later run may take the next one early. Every step ends with an
+    /// unfaulted shape of that step or a later one, and the script with the unfaulted end.
+    Paced,
+}
+
+/// Each request of each step of `script` failing, before and after it takes effect, then the
+/// rest of the script, ending as `pacing` says. The requests faulted.
+fn fault_sweep(script: &[Program], new_world: fn() -> World, pacing: Pacing) -> Vec<String> {
+    let (counts, shapes) = reference_of(script);
     let mut runs = 0;
     let mut recovered_in_run = Vec::new();
     let mut faulted = Vec::new();
+    let mut ahead = 0;
+    let check = |shape: &Vec<String>, k: usize, what: &str| match pacing {
+        Pacing::Exact => assert_eq!(*shape, shapes[k], "{what}"),
+        Pacing::Paced => {
+            assert!(shapes[k..].contains(shape), "{what}: {shape:#?}");
+            if k + 1 == shapes.len() {
+                assert_eq!(*shape, shapes[k], "{what}");
+            }
+        }
+    };
     for (step, &count) in counts.iter().enumerate() {
         for at in 0..count {
             for when in [When::Before, When::After] {
                 let world = new_world();
-                for p in &SCRIPT[..step] {
+                for p in &script[..step] {
                     assert!(run(&world.engine(), program(p)).unwrap().1.succeeded());
                 }
                 let index = world.cloud.request_count() + at;
                 world.cloud.fail(index, when);
-                let outcome = run(&world.engine(), program(&SCRIPT[step]));
+                let outcome = run(&world.engine(), program(&script[step]));
                 world.cloud.calm();
                 let request = world.cloud.requests.borrow()[index].clone();
                 faulted.push(request.clone());
@@ -203,24 +247,21 @@ fn every_failed_request_recovers_in(new_world: fn() -> World) {
                     // The provider recovered within the run (a lost answer to a create, found
                     // again by name): the account must already be right.
                     recovered_in_run.push(format!("step {step} {request} ({when:?})"));
-                    assert_eq!(
-                        world.cloud.shape(),
-                        shapes[step],
-                        "step {step}, {request} failing ({when:?})"
-                    );
+                    let what = format!("step {step}, {request} failing ({when:?})");
+                    check(&world.cloud.shape(), step, &what);
                 }
                 // The interrupted step again (a no-op if it recovered), then the rest.
-                for (k, p) in SCRIPT.iter().enumerate().skip(step) {
+                for (k, p) in script.iter().enumerate().skip(step) {
                     let (_, report) = run(&world.engine(), program(p)).unwrap();
                     assert!(
                         report.succeeded(),
                         "step {k} after request {at} of step {step} failed ({when:?}): {report:#?}"
                     );
-                    assert_eq!(
-                        world.cloud.shape(),
-                        shapes[k],
-                        "step {k} after request {at} of step {step} failed ({when:?})"
-                    );
+                    let shape = world.cloud.shape();
+                    let what =
+                        format!("step {k} after request {at} of step {step} failed ({when:?})");
+                    check(&shape, k, &what);
+                    ahead += usize::from(shape != shapes[k]);
                 }
                 runs += 1;
             }
@@ -228,13 +269,12 @@ fn every_failed_request_recovers_in(new_world: fn() -> World) {
     }
     // Every request of every step, failing before and after it took effect.
     assert_eq!(runs, 2 * counts.iter().sum::<usize>());
-    assert!(runs > 60, "{counts:?}");
-    // Among them the settings sent after a queue's create: refused, the next run finds the new
-    // queue by name with no attributes recorded, and must still send them.
-    assert!(faulted.iter().any(|r| r.starts_with("PATCH /queues/")), "{faulted:#?}");
     // Only lost answers recover in the run; a refused request always fails it.
     assert!(recovered_in_run.iter().all(|r| r.ends_with("(After)")), "{recovered_in_run:#?}");
-    println!("{runs} faulted runs; recovered within the run: {recovered_in_run:#?}");
+    println!(
+        "{runs} faulted runs, {ahead} steps ahead; recovered within the run: {recovered_in_run:#?}"
+    );
+    faulted
 }
 
 #[test]
@@ -249,13 +289,20 @@ fn every_crash_point_recovers_sealed() {
 }
 
 fn every_crash_point_recovers_in(new_world: fn() -> World) {
-    let (_, shapes) = reference();
+    let writes = crash_sweep(&SCRIPT, new_world);
+    assert!(writes > 20, "{writes}");
+}
+
+/// The state store crashing at each write of `script`, then a restart: every step ends with the
+/// shape of an uncrashed run. The number of writes.
+fn crash_sweep(script: &[Program], new_world: fn() -> World) -> usize {
+    let (_, shapes) = reference_of(script);
     let writes = {
         let world = new_world();
         let crashing = Crashing::after(&world.store, usize::MAX);
         let api = world.api();
         let engine = world.engine_on(&crashing, &api);
-        for p in &SCRIPT {
+        for p in script {
             assert!(run(&engine, program(p)).unwrap().1.succeeded());
         }
         usize::MAX - crashing.writes_left()
@@ -266,8 +313,8 @@ fn every_crash_point_recovers_in(new_world: fn() -> World) {
         let api = world.api();
         let engine = world.engine_on(&crashing, &api);
         let mut step = 0;
-        while step < SCRIPT.len() {
-            match run(&engine, program(&SCRIPT[step])) {
+        while step < script.len() {
+            match run(&engine, program(&script[step])) {
                 Ok((_, report)) => {
                     assert!(report.succeeded(), "{report:#?}");
                     step += 1;
@@ -275,9 +322,9 @@ fn every_crash_point_recovers_in(new_world: fn() -> World) {
                 Err(_) => break,
             }
         }
-        assert!(step < SCRIPT.len(), "write {crash_at} never crashed");
+        assert!(step < script.len(), "write {crash_at} never crashed");
         // Restart: the interrupted step again, then the rest.
-        for (k, p) in SCRIPT.iter().enumerate().skip(step) {
+        for (k, p) in script.iter().enumerate().skip(step) {
             let (_, report) = run(&world.engine(), program(p)).unwrap();
             assert!(report.succeeded(), "step {k} after a crash at write {crash_at}: {report:#?}");
             assert_eq!(
@@ -287,8 +334,8 @@ fn every_crash_point_recovers_in(new_world: fn() -> World) {
             );
         }
     }
-    assert!(writes > 20, "{writes}");
     println!("{writes} crash points");
+    writes
 }
 
 #[test]
@@ -322,12 +369,23 @@ fn dropping_a_durable_object_class_is_refused_before_anything_is_sent() {
             .add("worker", script.secret("ACCESS", Secret::new("ACCESS", "first-key-0123456789")));
         stack.add("consumer", QueueConsumer::new(&jobs, &script).settings(batch(10)));
     };
-    let (_, report) = run(&world.engine(), Some(&without)).unwrap();
-    let step = report.steps.iter().find(|s| s.fqn == "worker").unwrap();
+    let sent = world.cloud.request_count();
+    let errors = match run(&world.engine(), Some(&without)) {
+        Err(gesta_iac::Error::Invalid(errors)) => errors,
+        other => panic!("expected a plan error, got {other:?}"),
+    };
     assert!(
-        matches!(&step.result, StepResult::Failed(e) if e.contains("[\"Counter\"]") && e.contains("delete their data")),
-        "{step:?}"
+        errors.iter().any(|e| e.contains("removing Durable Object class Counter")
+            && e.contains("would delete its data")
+            && e.contains("delete_class")),
+        "{errors:?}"
     );
+    let writes = world.cloud.requests.borrow()[sent..]
+        .iter()
+        .filter(|r| !r.starts_with("GET "))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(writes.is_empty(), "{writes:?}");
     assert_eq!(world.cloud.shape(), before);
 }
 
@@ -506,8 +564,8 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
     };
     let (_, report) = run(&world.engine(), Some(&program)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
-    let script = world.cloud.scripts.borrow().values().next().unwrap().clone();
-    assert_eq!(script.classes.iter().collect::<Vec<_>>(), ["TestDomain"]);
+    let (name, script) = world.cloud.scripts.borrow().clone().into_iter().next().unwrap();
+    assert_eq!(world.cloud.classes_of(&name).iter().collect::<Vec<_>>(), ["TestDomain"]);
     assert_eq!(script.bindings[0]["name"], "DOMAIN");
     assert_eq!(script.bindings[1]["name"], "LEDGER");
     assert_eq!(script.modules.keys().collect::<Vec<_>>(), ["index.js", "index_bg.wasm"]);

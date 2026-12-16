@@ -1,0 +1,132 @@
+---
+title: Durable Object classes
+description: Rename, delete and transfer a Worker's Durable Object classes, a step per deploy, keeping or deleting their data on purpose.
+sidebar:
+  order: 13
+---
+
+A Durable Object class owns a **namespace**: every object of the class, with its data. Cloudflare
+ties the namespace to the script and the class name. Renaming the class in code, or moving it to
+another Worker, would start it empty. Dropping it would delete its data.
+
+Gesta keeps a namespace through such changes. You declare the change once. Each deploy of the
+same program takes its next step, and the Worker's state records which steps are done.
+
+## Declaring classes
+
+```rust snippet="website/snippets/tests/infrastructure.rs#before-rename"
+```
+
+`.durable_object(binding, class)` declares a class the code defines and binds it. Every upload
+sends Cloudflare an `exports` map with one entry per class. The class's namespace is made on the
+first upload that declares it.
+
+Removing a declared class is refused at plan time, before anything is sent:
+
+```text
+removing Durable Object class Legacy from script shop-dev-api-a1b2c3d4 would delete its data;
+keep it, rename it (rename_class), transfer it (transfer_class), or delete it with its data
+(delete_class)
+```
+
+## Renaming a class
+
+```rust snippet="website/snippets/tests/infrastructure.rs#rename"
+```
+
+The code now defines `Tally` instead of `Counter`, and `rename_class_aliased` keeps `Counter`'s
+objects under the new name. It takes three deploys of this program:
+
+| deploy | the plan shows | what is uploaded |
+|---|---|---|
+| 1 | `class Counter → Tally: rename, step 1 of 3 (alias)` | the code, which also exports `Tally` as `Counter`; bindings name `Counter` |
+| 2 | `class Counter → Tally: rename, step 2 of 3` | the rename; bindings name `Tally`; the alias stays |
+| 3 | `class Counter → Tally: rename, step 3 of 3 (drop the alias)` | the code without the alias |
+
+Until the third deploy the code exports `Tally` under both names, so a request that names either
+class while a version rolls out finds it. Gesta writes the alias: a module named
+`gesta-main.js` becomes the main module, re-exports the built one and adds
+`export { Tally as Counter }`. The main module must have a default export.
+
+`rename_class("Counter", "Tally")` renames in one upload, without the alias. Running code that
+still uses `Counter` fails until the new version is live.
+
+## Tombstones
+
+The rename leaves a **tombstone**: an entry `{"state": "renamed", "renamed_to": "Tally"}` for
+`Counter` in the exports map. Gesta records each tombstone in the Worker's state and sends it with
+every upload until Cloudflare reports it removable: it changes nothing any more, and no other
+Worker binds the class. A tombstone is sent whether or not its change is still declared.
+
+Once it is removable, the plan says so:
+
+```text
+class Counter → Tally: done; Cloudflare reports its tombstone removable, so its declaration can go
+```
+
+The next upload after the declaration goes leaves the tombstone out. Declaring `Counter` again
+while its tombstone is recorded is refused: it would make a new, empty class under a name
+Cloudflare still tracks.
+
+## Deleting a class
+
+```rust snippet="website/snippets/tests/infrastructure.rs#delete"
+```
+
+`delete_class` deletes the class and every object of it, for good. The code must no longer define
+it, and no other Worker may bind it. The plan marks the line as deleting data:
+
+```text
+  ~ update                     api  Cloudflare.WorkerScript
+      class Legacy: delete, with its data
+```
+
+A [protected](/infrastructure/protecting-resources/) Worker refuses it at plan time. An apply
+never deletes a class its plan did not show deleting.
+
+## Transferring a class
+
+```rust snippet="website/snippets/tests/infrastructure.rs#transfer"
+```
+
+The Widget objects move from `api` to `shop`. The two Workers name each other.
+`stack.handle("shop")` names a Worker declared later in the program. `transfer_class` and
+`receive_class` read the other Worker as state held it before the run, through a **recorded
+reference**. A recorded reference adds no dependency, so the two can name each other. See
+[Stacks and resources](/infrastructure/stacks-and-resources/#recorded-references).
+
+A transfer takes three deploys. Each step waits for the other side's previous one:
+
+| deploy | `shop` | `api` |
+|---|---|---|
+| 1 | `transfer, step 1 of 3 (expect it)`: Cloudflare records the pending transfer | `transfer waits for shop to expect it` |
+| 2 | `transfer waits for api to commit` | `transfer, step 2 of 3 (commit)`: the namespace moves to `shop` |
+| 3 | `transfer, step 3 of 3 (bind it)`: `shop` binds `WIDGET` | unchanged |
+
+`api` keeps the class declared until its code no longer defines it. From the commit on, its own
+`WIDGET` binding points at `shop`'s namespace. `api` must have been deployed before `shop` can
+expect the class: otherwise the step fails with `api has not been deployed; deploy it first`.
+
+To call it off, stop declaring `receive_class` before the commit. The plan shows
+`class Widget: cancel the transfer from {api}`, and Cloudflare drops the pending transfer. A
+target that keeps declaring the class makes it afresh, empty.
+
+A [`DomainWorker`](/reference/providers/domain-worker/#renaming-and-receiving-its-class) can
+receive the model's class, and rename it when `export_model!` names a new one.
+
+## When a step fails
+
+Each step is one upload. A failed or interrupted deploy leaves the step to the next run, which
+sends it again; Cloudflare treats a step it already applied as a stale tombstone.
+
+Cloudflare refuses an exports map it cannot apply with error code 100402. The step's failure
+lists each class, Cloudflare's scenario for it, its reason and any suggestion:
+
+```text
+PUT /workers/scripts/{name}: HTTP 400: [100402] {message}; [{scenario}] {class}: {reason} ({suggestion})
+```
+
+For example, `tombstone_delete_blocked_by_external_bindings` means another Worker still binds a
+class being deleted.
+
+The provider's details are in [WorkerScript](/reference/providers/worker-script/#durable-object-classes).

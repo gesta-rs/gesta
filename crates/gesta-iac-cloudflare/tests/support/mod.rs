@@ -5,8 +5,9 @@
 //! - a new queue has Cloudflare's default settings unless its create sets some; every answer that
 //!   describes a queue (get, list, create, edit) reports them, and an edit changes only those it
 //!   sends;
-//! - an upload must bind D1 databases and queues that exist, and declare (in `exports`) every
-//!   Durable Object class the script already has, plus any its bindings name;
+//! - an upload must bind D1 databases and queues that exist; its `exports` map follows
+//!   [`exports`]' rules, and each Durable Object binding names a class its script (or the script
+//!   in `script_name`) owns once the map is applied;
 //! - secrets an upload leaves out are kept until deleted; a script's settings report its bindings
 //!   (secrets by name only, D1 databases by `id`, Durable Object namespaces with their
 //!   `namespace_id`), compatibility date and flags, tags and observability, and the script list
@@ -36,6 +37,7 @@ use gesta_iac::{
     StoreError,
 };
 
+pub mod exports;
 pub mod script;
 // Not every suite uses the shared script.
 use futures_util::future::LocalBoxFuture;
@@ -44,12 +46,15 @@ use gesta_iac_cloudflare::{Api, Body, Method, Request, Response, Retry, Transpor
 pub use script::*;
 use serde_json::{Value as Json, json};
 
+pub use exports::{Namespace, Namespaces};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
     pub main: String,
     pub modules: BTreeMap<String, String>,
     pub bindings: Vec<Json>,
-    pub classes: BTreeSet<String>,
+    /// The last upload's `exports` map, or `null`.
+    pub exports: Json,
     pub secrets: BTreeSet<String>,
     pub workers_dev: bool,
     pub tags: Vec<String>,
@@ -66,7 +71,7 @@ impl Script {
             main: "index.js".into(),
             modules: BTreeMap::from([("index.js".into(), "export default {}".into())]),
             bindings: Vec::new(),
-            classes: BTreeSet::new(),
+            exports: Json::Null,
             secrets: BTreeSet::new(),
             workers_dev: false,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
@@ -114,6 +119,8 @@ pub enum When {
 #[derive(Debug, Default)]
 pub struct Cloudflare {
     pub scripts: RefCell<BTreeMap<String, Script>>,
+    /// Durable Object namespaces, and transfers pending and committed.
+    pub namespaces: RefCell<Namespaces>,
     /// id → (name, location hint)
     pub databases: RefCell<BTreeMap<String, (String, Option<String>)>>,
     pub queues: RefCell<BTreeMap<String, Queue>>,
@@ -144,14 +151,27 @@ pub struct Cloudflare {
     pub slept: RefCell<Vec<Duration>>,
 }
 
-type Answer = Result<Json, (u16, u32, String)>;
+/// A refused request: its status, and the envelope's one error (with `meta`, if any).
+#[derive(Debug)]
+pub struct Refusal {
+    status: u16,
+    code: u32,
+    message: String,
+    meta: Option<Json>,
+}
+
+fn refusal(status: u16, code: u32, message: impl Into<String>) -> Refusal {
+    Refusal { status, code, message: message.into(), meta: None }
+}
+
+type Answer = Result<Json, Refusal>;
 
 fn not_found(code: u32, what: &str) -> Answer {
-    Err((404, code, format!("{what} not found")))
+    Err(refusal(404, code, format!("{what} not found")))
 }
 
 fn bad(code: u32, message: impl Into<String>) -> Answer {
-    Err((400, code, message.into()))
+    Err(refusal(400, code, message.into()))
 }
 
 /// A name without the 8-character instance suffix gesta adds.
@@ -206,6 +226,26 @@ impl Cloudflare {
     pub fn secret_named(&self, base_name: &str) -> String {
         let secrets = self.store_secrets.borrow();
         secrets.iter().find(|(_, s)| base(&s.name) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// The classes `script` owns a Durable Object namespace for.
+    pub fn classes_of(&self, script: &str) -> BTreeSet<String> {
+        self.namespaces.borrow().classes_of(script)
+    }
+
+    /// The id of the namespace `script` owns for `class`.
+    pub fn namespace_of(&self, script: &str, class: &str) -> Option<String> {
+        self.namespaces.borrow().owned(script, class)
+    }
+
+    /// A SQLite namespace for `class`, owned by `script`, made outside gesta. Its id.
+    pub fn add_namespace(&self, script: &str, class: &str) -> String {
+        let id = self.id("ns");
+        let born = format!("{script}.{class}");
+        let namespace =
+            Namespace { script: script.into(), class: class.into(), sqlite: true, born };
+        self.namespaces.borrow_mut().all.insert(id.clone(), namespace);
+        id
     }
 
     /// A bucket made outside gesta, holding no objects.
@@ -286,7 +326,11 @@ impl Cloudflare {
                             base(b["bucket_name"].as_str().unwrap_or_default())
                         ),
                         "durable_object_namespace" => {
-                            format!("{name}->do {}", b["class_name"].as_str().unwrap_or_default())
+                            let class = b["class_name"].as_str().unwrap_or_default();
+                            match b["script_name"].as_str() {
+                                Some(host) => format!("{name}->do {}.{class}", base(host)),
+                                None => format!("{name}->do {class}"),
+                            }
                         }
                         "plain_text" => {
                             format!("{name}={}", b["text"].as_str().unwrap_or_default())
@@ -311,10 +355,27 @@ impl Cloudflare {
                 "script {} main={main}b classes={:?} bindings={bindings:?} secrets={:?} workers_dev={} \
                  tags={tags:?}",
                 base(name),
-                script.classes,
+                self.classes_of(name),
                 script.secrets,
                 script.workers_dev
             ));
+        }
+        // A namespace by where it is and what it was made as: equal ids are not (runs order
+        // their requests differently), but a rename or transfer that kept the data shows.
+        let namespaces = self.namespaces.borrow();
+        for namespace in namespaces.all.values() {
+            let (born_script, born_class) =
+                namespace.born.rsplit_once('.').unwrap_or((&namespace.born, ""));
+            shape.push(format!(
+                "namespace {}.{} sqlite={} born {}.{born_class}",
+                base(&namespace.script),
+                namespace.class,
+                namespace.sqlite,
+                base(born_script)
+            ));
+        }
+        for ((target, class), source) in &namespaces.pending {
+            shape.push(format!("pending {}.{class} <- {}", base(target), base(source)));
         }
         let migrations = self.migrations.borrow();
         for (id, (name, hint)) in databases.iter() {
@@ -370,22 +431,20 @@ impl Cloudflare {
                     })
                     .collect(),
             )),
-            // Every class a script declares is a namespace of that script.
             (Method::Get, ["workers", "durable_objects", "namespaces"]) => Ok(Json::Array(
-                self.scripts
+                self.namespaces
                     .borrow()
+                    .all
                     .iter()
-                    .flat_map(|(name, s)| {
-                        s.classes.iter().map(move |class| {
-                            json!({ "id": format!("ns-{name}-{class}"), "name": format!("{name}_{class}"),
-                                    "script": name, "class": class, "use_sqlite": true })
-                        })
+                    .map(|(id, n)| {
+                        json!({ "id": id, "name": format!("{}_{}", n.script, n.class),
+                                "script": n.script, "class": n.class, "use_sqlite": n.sqlite })
                     })
                     .collect(),
             )),
             (Method::Get, ["workers", "scripts", name, "settings"]) => {
                 match self.scripts.borrow().get(*name) {
-                    Some(script) => Ok(settings_json(script)),
+                    Some(script) => Ok(settings_json(name, script, &self.namespaces.borrow())),
                     None => not_found(10007, "script"),
                 }
             }
@@ -406,6 +465,7 @@ impl Cloudflare {
                     return bad(10064, "script is a queue consumer");
                 }
                 self.scripts.borrow_mut().remove(*name);
+                self.namespaces.borrow_mut().drop_script(name);
                 Ok(Json::Null)
             }
             (Method::Post, ["workers", "scripts", name, "subdomain"]) => {
@@ -651,7 +711,7 @@ impl Cloudflare {
                 let name = body["name"].as_str().unwrap_or_default().to_owned();
                 let mut buckets = self.buckets.borrow_mut();
                 if buckets.contains_key(&name) {
-                    return Err((409, 10004, "the bucket already exists, and you own it".into()));
+                    return Err(refusal(409, 10004, "the bucket already exists, and you own it"));
                 }
                 let objects = (1..=3).map(|i| format!("seed/{i}.jsonl")).collect();
                 buckets.insert(name.clone(), objects);
@@ -670,7 +730,7 @@ impl Cloudflare {
                 match buckets.get(*name) {
                     None => not_found(10006, "bucket"),
                     Some(objects) if !objects.is_empty() => {
-                        Err((409, 10008, "the bucket you tried to delete is not empty".into()))
+                        Err(refusal(409, 10008, "the bucket you tried to delete is not empty"))
                     }
                     Some(_) => {
                         buckets.remove(*name);
@@ -702,7 +762,7 @@ impl Cloudflare {
             )),
             (Method::Post, ["secrets_store", "stores"]) => {
                 if !self.stores.borrow().is_empty() {
-                    return Err((409, 1001, "maximum number of stores exceeded".into()));
+                    return Err(refusal(409, 1001, "maximum number of stores exceeded"));
                 }
                 let name = body["name"].as_str().unwrap_or_default().to_owned();
                 let id = self.id("store");
@@ -714,7 +774,7 @@ impl Cloudflare {
                     return not_found(1002, "store");
                 }
                 if self.store_secrets.borrow().values().any(|s| s.store == *id) {
-                    return Err((409, 1003, "store_not_empty".into()));
+                    return Err(refusal(409, 1003, "store_not_empty"));
                 }
                 self.stores.borrow_mut().remove(*id);
                 Ok(Json::Null)
@@ -743,7 +803,7 @@ impl Cloudflare {
                     let name = secret["name"].as_str().unwrap_or_default().to_owned();
                     let mut secrets = self.store_secrets.borrow_mut();
                     if secrets.values().any(|s| s.store == *store && s.name == name) {
-                        return Err((409, 1004, "secret name already exists".into()));
+                        return Err(refusal(409, 1004, "secret name already exists"));
                     }
                     if secrets.len() >= MAX_STORE_SECRETS {
                         return bad(1005, "maximum number of secrets exceeded");
@@ -799,7 +859,7 @@ impl Cloudflare {
                 secrets.remove(*id);
                 Ok(Json::Null)
             }
-            _ => Err((404, 7000, format!("no route for {} {}", request.method, request.path))),
+            _ => Err(refusal(404, 7000, format!("no route for {} {}", request.method, request.path))),
         }
     }
 
@@ -812,8 +872,8 @@ impl Cloudflare {
         let Some(metadata) = parts.iter().find(|p| p.name == "metadata") else {
             return bad(10021, "no metadata part");
         };
-        let metadata: Json =
-            serde_json::from_slice(&metadata.bytes).map_err(|e| (400, 10021, e.to_string()))?;
+        let metadata: Json = serde_json::from_slice(&metadata.bytes)
+            .map_err(|e| refusal(400, 10021, e.to_string()))?;
         let main = metadata["main_module"].as_str().unwrap_or_default().to_owned();
         let modules: BTreeMap<String, String> = parts
             .iter()
@@ -823,10 +883,6 @@ impl Cloudflare {
         if !modules.contains_key(&main) {
             return bad(10021, format!("main module {main} is not among the parts"));
         }
-        let classes: BTreeSet<String> = metadata["exports"]
-            .as_object()
-            .map(|e| e.keys().cloned().collect())
-            .unwrap_or_default();
         let bindings = metadata["bindings"].as_array().cloned().unwrap_or_default();
         let mut secrets = BTreeSet::new();
         for binding in &bindings {
@@ -855,11 +911,6 @@ impl Cloudflare {
                 {
                     return bad(10085, "R2 bucket binding: bucket not found");
                 }
-                "durable_object_namespace"
-                    if !classes.contains(binding["class_name"].as_str().unwrap_or_default()) =>
-                {
-                    return bad(10061, "Durable Object class is not exported");
-                }
                 "secret_text" => {
                     secrets.insert(binding["name"].as_str().unwrap_or_default().to_owned());
                 }
@@ -875,16 +926,18 @@ impl Cloudflare {
                 _ => {}
             }
         }
+        let (namespaces, reconciliation) = self.reconcile(name, &main, &modules, &metadata)?;
+        // Each Durable Object binding names a class its host owns once the map is applied.
+        for binding in bindings.iter().filter(|b| b["type"] == "durable_object_namespace") {
+            let class = binding["class_name"].as_str().unwrap_or_default();
+            let host = binding["script_name"].as_str().unwrap_or(name);
+            if namespaces.owned(host, class).is_none() {
+                return bad(10061, format!("{host} has no Durable Object namespace for {class}"));
+            }
+        }
+        *self.namespaces.borrow_mut() = namespaces;
         let mut scripts = self.scripts.borrow_mut();
         let existing = scripts.get(name);
-        if let Some(existing) = existing
-            && let Some(missing) = existing.classes.iter().find(|c| !classes.contains(*c))
-        {
-            return bad(
-                10074,
-                format!("Durable Object class {missing} must be declared in exports"),
-            );
-        }
         // Secrets the upload leaves out are kept.
         secrets.extend(existing.map(|s| s.secrets.clone()).unwrap_or_default());
         let workers_dev = existing.is_some_and(|s| s.workers_dev);
@@ -904,7 +957,7 @@ impl Cloudflare {
                 main,
                 modules,
                 bindings: bindings.clone(),
-                classes,
+                exports: metadata["exports"].clone(),
                 secrets,
                 workers_dev,
                 tags: strings("tags"),
@@ -917,25 +970,76 @@ impl Cloudflare {
                 etag: etag.clone(),
             },
         );
-        Ok(json!({ "id": name, "etag": etag }))
+        let mut answer = json!({ "id": name, "etag": etag });
+        if let Some(reconciliation) = reconciliation {
+            answer["exports_reconciliation"] = reconciliation;
+        }
+        Ok(answer)
+    }
+
+    /// Applies an upload's `exports` map ([`exports`]): the namespaces afterwards, and the
+    /// answer's `exports_reconciliation` if the upload sent a map.
+    fn reconcile(
+        &self,
+        name: &str,
+        main: &str,
+        modules: &BTreeMap<String, String>,
+        metadata: &Json,
+    ) -> Result<(Namespaces, Option<Json>), Refusal> {
+        let code = exports::code_exports(main, modules);
+        let scripts = self.scripts.borrow();
+        let elsewhere: Vec<(String, Json)> = scripts
+            .iter()
+            .filter(|(other, _)| *other != name)
+            .flat_map(|(other, s)| s.bindings.iter().map(move |b| (other.clone(), b.clone())))
+            .filter(|(_, b)| b["type"] == "durable_object_namespace")
+            .collect();
+        let mut all: BTreeSet<String> = scripts.keys().cloned().collect();
+        all.insert(name.to_owned());
+        let upload = exports::Upload {
+            script: name,
+            code: &code,
+            exports: &metadata["exports"],
+            elsewhere: &elsewhere,
+            scripts: &all,
+        };
+        match self.namespaces.borrow().reconcile(&upload, || self.id("ns")) {
+            Ok((namespaces, answer)) => {
+                Ok((namespaces, metadata.get("exports").is_some().then_some(answer)))
+            }
+            Err(details) => Err(Refusal {
+                status: 400,
+                code: 100_402,
+                message: "Durable Object exports reconciliation failed".into(),
+                meta: Some(json!({ "details": details })),
+            }),
+        }
     }
 }
 
 /// A script's settings as the API reports them: secrets by name only, D1 databases by `id`, and
-/// Durable Object namespaces with their `namespace_id`.
-fn settings_json(script: &Script) -> Json {
+/// Durable Object namespaces with their `namespace_id` (and `script_name`, if the upload gave one).
+fn settings_json(name: &str, script: &Script, namespaces: &Namespaces) -> Json {
     let mut bindings: Vec<Json> = script
         .bindings
         .iter()
         .filter(|b| b["type"] != "secret_text")
         .map(|b| match b["type"].as_str().unwrap_or_default() {
             "d1" => json!({ "type": "d1", "name": b["name"], "id": b["database_id"] }),
-            "durable_object_namespace" => json!({
-                "type": "durable_object_namespace",
-                "name": b["name"],
-                "class_name": b["class_name"],
-                "namespace_id": format!("ns-{}", b["class_name"].as_str().unwrap_or_default()),
-            }),
+            "durable_object_namespace" => {
+                let class = b["class_name"].as_str().unwrap_or_default();
+                let host = b["script_name"].as_str().unwrap_or(name);
+                let mut binding = json!({
+                    "type": "durable_object_namespace",
+                    "name": b["name"],
+                    "class_name": class,
+                    "namespace_id": namespaces.owned(host, class),
+                });
+                if let Some(host) = b["script_name"].as_str() {
+                    binding["script_name"] = json!(host);
+                }
+                binding
+            }
             _ => b.clone(),
         })
         .collect();
@@ -1038,11 +1142,17 @@ impl Transport for Fake {
                         body: json!({ "success": true, "errors": [], "result": result }),
                         retry_after: None,
                     },
-                    Err((status, code, message)) => Response {
-                        status,
-                        body: json!({ "success": false, "errors": [{ "code": code, "message": message }], "result": null }),
-                        retry_after: None,
-                    },
+                    Err(Refusal { status, code, message, meta }) => {
+                        let mut error = json!({ "code": code, "message": message });
+                        if let Some(meta) = meta {
+                            error["meta"] = meta;
+                        }
+                        Response {
+                            status,
+                            body: json!({ "success": false, "errors": [error], "result": null }),
+                            retry_after: None,
+                        }
+                    }
                 })
             }
         };

@@ -51,6 +51,14 @@ error: the stack is invalid:
   - "photos" is protected, and its change needs a replace, which deletes its current copy; unprotect it first (deploy without `protect`, or run `unprotect`)
 ```
 
+And so does an update that deletes data, which the plan shows as a detail line, such as a Worker
+deleting a [Durable Object class](/infrastructure/durable-object-classes/#deleting-a-class):
+
+```text
+error: the stack is invalid:
+  - "api" is protected, and its change deletes data (class Legacy: delete, with its data); unprotect it first (deploy without `protect`, or run `unprotect`)
+```
+
 The check uses both the program and state: a resource is treated as protected if either says so.
 Removing `protect` and making a destructive change in the same deploy is still refused.
 

@@ -1545,3 +1545,154 @@ Nuke for shop/dev (state: 4 rows):
     let (_, out) = world.cli(&guarded, "nuke").await;
     assert!(out.ends_with("Nothing to delete.\n"), "{out}");
 }
+
+// ---- Durable Object classes ----------------------------------------------------------------
+
+mod classes {
+    use gesta_iac::{Detail, Input, Provider, Stack, StageId};
+    use gesta_iac_cloudflare::{
+        Api, ClassChange, Module, WorkerScript, WorkerScriptAttrs, WorkerScripts,
+    };
+    use serde_json::json;
+
+    const COUNTER_JS: &str = "export class Counter {}\nexport default {}\n";
+    const TALLY_JS: &str = "export class Tally {}\nexport default {}\n";
+
+    // ANCHOR: before-rename
+    fn counting(stack: &mut Stack) {
+        let api = WorkerScript::new(Module::text("index.js", COUNTER_JS), "2026-11-01")
+            .durable_object("COUNTER", "Counter");
+        stack.add("api", api);
+    }
+    // ANCHOR_END: before-rename
+
+    // ANCHOR: rename
+    fn renamed(stack: &mut Stack) {
+        let api = WorkerScript::new(Module::text("index.js", TALLY_JS), "2026-11-01")
+            .durable_object("COUNTER", "Tally")
+            .rename_class_aliased("Counter", "Tally");
+        stack.add("api", api);
+    }
+    // ANCHOR_END: rename
+
+    // ANCHOR: delete
+    fn without_legacy(stack: &mut Stack) {
+        let api = WorkerScript::new(Module::text("index.js", COUNTER_JS), "2026-11-01")
+            .durable_object("COUNTER", "Counter")
+            .delete_class("Legacy");
+        stack.add("api", api);
+    }
+    // ANCHOR_END: delete
+
+    const WIDGET_JS: &str = "export class Widget {}\nexport default {}\n";
+
+    // ANCHOR: transfer
+    fn moving(stack: &mut Stack) {
+        let shop = stack.handle::<WorkerScript>("shop");
+        let api = WorkerScript::new(Module::text("index.js", WIDGET_JS), "2026-11-01")
+            .durable_object("WIDGET", "Widget")
+            .transfer_class("Widget", &shop);
+        let api = stack.add("api", api);
+        let shop = WorkerScript::new(Module::text("index.js", WIDGET_JS), "2026-11-01")
+            .receive_class("WIDGET", "Widget", &api);
+        stack.add("shop", shop);
+    }
+    // ANCHOR_END: transfer
+
+    fn declared(program: fn(&mut Stack), id: &str) -> WorkerScript {
+        let mut stack = Stack::new(StageId::new("shop", "dev").unwrap());
+        program(&mut stack);
+        assert!(stack.errors().is_empty(), "{:?}", stack.errors());
+        let resource = stack.resources().iter().find(|r| r.fqn == id).unwrap();
+        serde_json::from_value(resource.props.clone()).unwrap()
+    }
+
+    /// The Worker as a deploy recorded it.
+    fn recorded(attrs: serde_json::Value) -> WorkerScriptAttrs {
+        let mut attrs = attrs;
+        attrs["name"] = json!("shop-dev-api-a1b2c3d4");
+        serde_json::from_value(attrs).unwrap()
+    }
+
+    fn texts(details: Vec<Detail>) -> Vec<String> {
+        details.into_iter().map(|d| d.text).collect()
+    }
+
+    #[test]
+    fn a_rename_takes_the_next_step_at_each_deploy_of_one_program() {
+        let provider = WorkerScripts { api: Api::from_env() };
+        let (olds, news) = (declared(counting, "api"), declared(renamed, "api"));
+        let renamed_record = json!({ "state": "renamed", "to": "Tally", "removable": false });
+        let steps = [
+            (json!({ "durable_object_classes": ["Counter"] }), "rename, step 1 of 3 (alias)"),
+            (
+                json!({ "durable_object_classes": ["Counter"], "aliases": { "Counter": "Tally" } }),
+                "rename, step 2 of 3",
+            ),
+            (
+                json!({ "durable_object_classes": ["Tally"],
+                        "class_records": { "Counter": renamed_record },
+                        "aliases": { "Counter": "Tally" } }),
+                "rename, step 3 of 3 (drop the alias)",
+            ),
+        ];
+        for (attrs, step) in steps {
+            let attrs = recorded(attrs);
+            assert_eq!(
+                texts(provider.details(&news, Some(&olds), Some(&attrs))),
+                [format!("class Counter → Tally: {step}")]
+            );
+        }
+        let done = recorded(json!({
+            "durable_object_classes": ["Tally"],
+            "class_records": { "Counter": { "state": "renamed", "to": "Tally", "removable": true } },
+        }));
+        assert_eq!(
+            texts(provider.details(&news, Some(&news), Some(&done))),
+            ["class Counter → Tally: done; Cloudflare reports its tombstone removable, so its \
+              declaration can go"]
+        );
+    }
+
+    #[test]
+    fn a_class_delete_is_marked_as_deleting_data() {
+        let provider = WorkerScripts { api: Api::from_env() };
+        let news = declared(without_legacy, "api");
+        let attrs = recorded(json!({ "durable_object_classes": ["Counter", "Legacy"] }));
+        assert_eq!(
+            provider.details(&news, Some(&news), Some(&attrs)),
+            [Detail::destroying("class Legacy: delete, with its data")]
+        );
+    }
+
+    #[test]
+    fn dropping_a_class_is_refused() {
+        let provider = WorkerScripts { api: Api::from_env() };
+        let news = declared(counting, "api");
+        let attrs = recorded(json!({ "durable_object_classes": ["Counter", "Legacy"] }));
+        let refusal = provider.refuse(&news, &news, Some(&attrs)).unwrap();
+        assert!(
+            refusal.starts_with(
+                "removing Durable Object class Legacy from script shop-dev-api-a1b2c3d4 would \
+                 delete its data; keep it, rename it (rename_class), transfer it \
+                 (transfer_class), or delete it with its data (delete_class)"
+            ),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_transfer_names_its_peer_without_depending_on_it() {
+        let mut stack = Stack::new(StageId::new("shop", "dev").unwrap());
+        moving(&mut stack);
+        assert!(stack.errors().is_empty(), "{:?}", stack.errors());
+        // Neither waits for the other: each reads the other as state held it before the run.
+        assert!(stack.resources().iter().all(|r| r.upstream.is_empty()));
+        let api = declared(moving, "api");
+        let [ClassChange::Transfer { class, to }] = api.class_changes.as_slice() else {
+            panic!("{:?}", api.class_changes);
+        };
+        assert_eq!((class.as_str(), to.fqn.as_str()), ("Widget", "shop"));
+        assert!(matches!(&to.name, Input::Ref(r) if r.recorded && r.path == ["name"]));
+    }
+}

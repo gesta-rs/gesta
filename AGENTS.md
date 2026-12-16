@@ -101,6 +101,15 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   `{stack}-{stage}-{id}-{instance}`.
 - **Stable attrs**: attrs an update never changes, so plans can resolve references to them.
 - **Plan ceiling**: a deploy may do less than its plan showed, never more.
+- **Detail**: a line a provider prints under a plan step (`Provider::details`). One that
+  `destroys` deletes data for good: protect refuses it, and the apply refuses one the plan did not
+  show.
+- **Recorded reference**: `Handle::recorded(path)`, an attribute as state held it before the run.
+  It adds no dependency, so two resources can name each other; `Stack::handle` names one declared
+  later.
+- **Tombstone**: an `exports` entry for a Durable Object class that is not live (renamed, deleted,
+  transferred). A Worker records it in `class_records` and sends it on every upload until
+  Cloudflare reports it removable.
 - **Secret source**: where `stack.secret(key)` looks (env, dotenv, a command, Infisical); a run asks
   its sources in order, and the first that holds the key wins.
 - **Write-ahead state**: each resource's row is written before every provider call, so an

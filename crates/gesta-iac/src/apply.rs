@@ -17,7 +17,9 @@ use serde_json::Value as Json;
 
 use crate::input::{pick, resolve};
 use crate::names::StageId;
-use crate::plan::{Action, Decision, Finding, Plan, action_of, decide};
+use crate::plan::{
+    Action, Decision, Finding, Plan, action_of, decide, details_basis, recorded_value,
+};
 use crate::resource::{Adopt, Cx, Erased, ProviderError, Providers};
 use crate::stack::Declared;
 use crate::state::{
@@ -40,10 +42,12 @@ pub enum StepResult {
     /// Not attempted: deletes and cleanups only run when every other step succeeded.
     Deferred,
     /// Not attempted: once the values its plan could not know were known, it needed `needs`,
-    /// which is more destructive than the plan's action. Nothing was changed; plan again to see
-    /// (and approve) it.
+    /// which is more destructive than the plan's action, or its change deletes data the plan did
+    /// not show (`destroys`, the [details](crate::Detail) that say so). Nothing was changed; plan
+    /// again to see (and approve) it.
     ExceedsPlan {
         needs: Action,
+        destroys: Vec<String>,
     },
 }
 
@@ -87,11 +91,19 @@ impl Report {
                 StepResult::Deferred => {
                     (Role::Warning, "deferred (an earlier step failed)".to_owned())
                 }
-                StepResult::ExceedsPlan { needs } => (
+                StepResult::ExceedsPlan { needs, destroys } if destroys.is_empty() => (
                     Role::Error,
                     format!(
                         "NOT DONE: it would {}, which the plan did not show; plan again to review it",
                         needs.to_string().trim_start_matches(|c: char| !c.is_alphabetic())
+                    ),
+                ),
+                StepResult::ExceedsPlan { destroys, .. } => (
+                    Role::Error,
+                    format!(
+                        "NOT DONE: it would delete data ({}), which the plan did not show; plan \
+                         again to review it",
+                        destroys.join("; ")
                     ),
                 ),
             };
@@ -127,7 +139,7 @@ enum Finished {
     Done(Action),
     Failed(Action, String),
     Blocked(String),
-    Exceeded { planned: Action, needs: Action },
+    Exceeded { planned: Action, needs: Action, destroys: Vec<String> },
 }
 
 impl Finished {
@@ -199,6 +211,11 @@ struct Run<'a, S> {
     externals: &'a crate::outputs::Externals,
     /// What the plan said for each declared resource: the most the apply may do to it.
     planned: BTreeMap<&'a str, Action>,
+    /// The destroying details the plan showed, by declared resource: the only data its apply
+    /// may delete.
+    destroys: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    /// The rows the plan was made from, which recorded references read.
+    recorded: BTreeMap<&'a str, &'a ResourceState>,
     /// What reading the cloud found, by declared resource.
     findings: BTreeMap<&'a str, &'a Finding>,
     /// Attributes `--refresh` read, by fqn.
@@ -294,6 +311,7 @@ impl<S: StateStore> Run<'_, S> {
             let attrs = self.attrs.borrow();
             let lookup = |r: &crate::Reference| match self.externals.values.get(r) {
                 Some(value) => Some(value.clone()),
+                None if r.recorded => Some(recorded_value(&self.recorded, r)),
                 None => pick(attrs.get(&r.fqn)?, &r.path).cloned(),
             };
             resolve(&resource.props, &lookup)
@@ -325,7 +343,22 @@ impl<S: StateStore> Run<'_, S> {
         // The plan is a ceiling: with every value now known, doing less than planned is fine,
         // doing more is not. Refuse before writing anything.
         if action.severity() > planned.severity() {
-            return Ok(Finished::Exceeded { planned, needs: action });
+            return Ok(Finished::Exceeded { planned, needs: action, destroys: Vec::new() });
+        }
+        // So is the data its change deletes.
+        let (olds, attrs) = details_basis(row.as_ref(), finding, self.observed.get(fqn));
+        let details = match provider.details(&news, olds, attrs) {
+            Ok(details) => details,
+            Err(e) => return Ok(Finished::Failed(planned, e)),
+        };
+        let allowed = self.destroys.get(fqn);
+        let unplanned: Vec<String> = details
+            .into_iter()
+            .filter(|d| d.destroys && !allowed.is_some_and(|a| a.contains(d.text.as_str())))
+            .map(|d| d.text)
+            .collect();
+        if !unplanned.is_empty() {
+            return Ok(Finished::Exceeded { planned, needs: action, destroys: unplanned });
         }
         let failed = |e: String| Ok(Finished::Failed(action, e));
         let refused = |e: ProviderError, fresh| Ok(Finished::Failed(action, failure(e, fresh)));
@@ -519,6 +552,15 @@ pub(crate) async fn apply<S: StateStore>(
             })
             .map(|s| (s.fqn.as_str(), s.action))
             .collect(),
+        destroys: plan
+            .steps
+            .iter()
+            .map(|s| {
+                let texts = s.details.iter().filter(|d| d.destroys).map(|d| d.text.as_str());
+                (s.fqn.as_str(), texts.collect())
+            })
+            .collect(),
+        recorded: plan.rows.iter().map(|r| (r.fqn.as_str(), r)).collect(),
         findings: plan
             .steps
             .iter()
@@ -601,8 +643,8 @@ fn report(fqn: &str, finished: &Finished, planned: Action) -> StepReport {
         Finished::Done(action) => (*action, StepResult::Done),
         Finished::Failed(action, e) => (*action, StepResult::Failed(e.clone())),
         Finished::Blocked(by) => (planned, StepResult::Blocked { by: by.clone() }),
-        Finished::Exceeded { planned, needs } => {
-            (*planned, StepResult::ExceedsPlan { needs: *needs })
+        Finished::Exceeded { planned, needs, destroys } => {
+            (*planned, StepResult::ExceedsPlan { needs: *needs, destroys: destroys.clone() })
         }
     };
     StepReport { fqn: fqn.to_owned(), action, result }

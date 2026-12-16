@@ -1,12 +1,13 @@
 //! Worker scripts: their modules, bindings, Durable Object classes and workers.dev route.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gesta_core::VaultManifest;
 use gesta_core::bindings::{D1, R2, StoreSecret as StoreSecretKind};
 use gesta_iac::{
-    Cx, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
+    Cx, Detail, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
     ProviderError, Resource, Scope, Secret,
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,9 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use crate::api::{Api, ApiError, Method, Part, Request, set};
+use crate::classes::{
+    self, ALIAS_MODULE, ClassChange, ClassRecord, ClassUpload, EXPORTS_REFUSED, Peer,
+};
 use crate::d1::D1Database;
 use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
@@ -127,10 +131,12 @@ fn root_value(script: &WorkerScript, name: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Binding {
-    /// A Durable Object class defined by this script.
+    /// A Durable Object class: defined by this script, or by the script `script_name` names.
     DurableObjectNamespace {
         name: String,
         class_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_name: Option<Input<String>>,
     },
     D1 {
         name: String,
@@ -176,8 +182,16 @@ impl Binding {
     /// The binding as the upload's metadata spells it.
     fn to_api(&self) -> Result<Json, ProviderError> {
         Ok(match self {
-            Self::DurableObjectNamespace { name, class_name } => {
-                json!({ "type": "durable_object_namespace", "name": name, "class_name": class_name })
+            Self::DurableObjectNamespace { name, class_name, script_name } => {
+                let mut json = json!({
+                    "type": "durable_object_namespace",
+                    "name": name,
+                    "class_name": class_name,
+                });
+                if let Some(script) = script_name {
+                    set(&mut json, "script_name", json!(script.get()?));
+                }
+                json
             }
             Self::D1 { name, database_id } => {
                 json!({ "type": "d1", "name": name, "database_id": database_id.get()? })
@@ -229,10 +243,14 @@ pub struct WorkerScript {
     #[serde(default)]
     pub bindings: Vec<Binding>,
     /// Durable Object classes the script defines, stored in SQLite. They are declared on every
-    /// upload (the `exports` map), so adding one is an ordinary update; removing one is refused,
-    /// as it would delete the class's data.
+    /// upload (the `exports` map), so adding one is an ordinary update. Removing one is refused
+    /// at plan time, as it would delete the class's data, unless a [`ClassChange`] covers it.
     #[serde(default)]
     pub durable_object_classes: Vec<String>,
+    /// Renames, deletes and transfers of its classes. Each is declared once; each deploy takes
+    /// its next step ([`WorkerScript::rename_class`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_changes: Vec<ClassChange>,
     /// Serve the script at `https://{name}.{account subdomain}.workers.dev`.
     #[serde(default)]
     pub workers_dev: bool,
@@ -257,10 +275,19 @@ pub struct WorkerScriptAttrs {
     /// Changes with every upload of its code, gesta's or anyone's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
-    /// The classes its uploads declared. Cloudflare does not report them, so a read keeps the
-    /// recorded ones ([`WorkerScripts`]' `UNOBSERVED`).
+    /// The live classes its last upload declared. Cloudflare does not report them, so a read
+    /// keeps the recorded ones ([`WorkerScripts`]' `UNOBSERVED`), as it does `class_records`
+    /// and `aliases`.
     #[serde(default)]
     pub durable_object_classes: Vec<String>,
+    /// Entries that are not live, by class: tombstones (sent on every upload until Cloudflare
+    /// reports them removable) and transfers it expects.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub class_records: BTreeMap<String, ClassRecord>,
+    /// Old class names its code exports as aliases of new ones (old → new), through
+    /// [`ALIAS_MODULE`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     /// Names of its secrets, sorted. Cloudflare keeps a secret an upload leaves out, so the next
     /// upload deletes the ones no longer declared.
     #[serde(default)]
@@ -305,7 +332,10 @@ impl BindingAttrs {
         let field = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_owned);
         let kind = field("type")?;
         let target = match kind.as_str() {
-            "durable_object_namespace" => field("class_name"),
+            "durable_object_namespace" => match field("script_name") {
+                Some(script) => field("class_name").map(|class| format!("{script}/{class}")),
+                None => field("class_name"),
+            },
             "d1" => field("id").or_else(|| field("database_id")),
             "queue" => field("queue_name"),
             "r2_bucket" => field("bucket_name"),
@@ -337,6 +367,7 @@ impl WorkerScript {
             compatibility_flags: Vec::new(),
             bindings: Vec::new(),
             durable_object_classes: Vec::new(),
+            class_changes: Vec::new(),
             workers_dev: false,
             observability: true,
             vault: None,
@@ -373,8 +404,114 @@ impl WorkerScript {
         if !self.durable_object_classes.contains(&class_name) {
             self.durable_object_classes.push(class_name.clone());
         }
-        self.bindings.push(Binding::DurableObjectNamespace { name: binding.into(), class_name });
+        self.bindings.push(Binding::DurableObjectNamespace {
+            name: binding.into(),
+            class_name,
+            script_name: None,
+        });
         self
+    }
+
+    /// Bind `class_name`, a Durable Object class the Worker `host` defines. `host` deploys
+    /// first: the binding names it by its `name` attribute.
+    #[must_use]
+    pub fn durable_object_in(
+        mut self,
+        binding: impl Into<String>,
+        class_name: impl Into<String>,
+        host: &Handle<WorkerScript>,
+    ) -> Self {
+        self.bindings.push(Binding::DurableObjectNamespace {
+            name: binding.into(),
+            class_name: class_name.into(),
+            script_name: Some(host.output("name")),
+        });
+        self
+    }
+
+    fn declare(&mut self, class: &str) {
+        if !self.durable_object_classes.iter().any(|c| c == class) {
+            self.durable_object_classes.push(class.to_owned());
+        }
+    }
+
+    /// Rename the class `from` to `to` in one upload, keeping its objects. The code must define
+    /// `to` and no longer `from`; bindings name `to`. Running code that still uses `from` fails
+    /// until the new version is live: [`WorkerScript::rename_class_aliased`] avoids that.
+    /// Declares `to` if it is not declared.
+    #[must_use]
+    pub fn rename_class(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
+        let (from, to) = (from.into(), to.into());
+        self.declare(&to);
+        self.class_changes.push(ClassChange::Rename { from, to, alias: false });
+        self
+    }
+
+    /// Rename the class `from` to `to`, keeping its objects, in three deploys of the same
+    /// program: gesta exports `to` under the old name too ([`ALIAS_MODULE`]), then renames, then
+    /// drops the alias. The main module must have a default export. Declares `to` if it is not
+    /// declared.
+    #[must_use]
+    pub fn rename_class_aliased(mut self, from: impl Into<String>, to: impl Into<String>) -> Self {
+        let (from, to) = (from.into(), to.into());
+        self.declare(&to);
+        self.class_changes.push(ClassChange::Rename { from, to, alias: true });
+        self
+    }
+
+    /// Delete the class `class` and every object of it, for good. The code must no longer
+    /// define it, and no other Worker may bind it. The plan marks the step as deleting data;
+    /// a protected Worker refuses it.
+    #[must_use]
+    pub fn delete_class(mut self, class: impl Into<String>) -> Self {
+        self.class_changes.push(ClassChange::Delete { class: class.into() });
+        self
+    }
+
+    /// Give the class `class`, with its objects, to the Worker `target`, which declares
+    /// [`WorkerScript::receive_class`] for it: `target` expects it, this Worker commits, then
+    /// `target` binds it, a step per deploy. This Worker keeps the class declared until its code
+    /// no longer defines it; its own bindings of the class follow it to `target`.
+    #[must_use]
+    pub fn transfer_class(
+        mut self,
+        class: impl Into<String>,
+        target: &Handle<WorkerScript>,
+    ) -> Self {
+        self.class_changes
+            .push(ClassChange::Transfer { class: class.into(), to: Peer::of(target) });
+        self
+    }
+
+    /// Take the class `class`, with its objects, from the Worker `source`, which declares
+    /// [`WorkerScript::transfer_class`] for it, and bind it as `binding` once it arrives. `source`
+    /// may be declared later in the program ([`Stack::handle`](gesta_iac::Stack::handle)).
+    #[must_use]
+    pub fn receive_class(
+        mut self,
+        binding: impl Into<String>,
+        class: impl Into<String>,
+        source: &Handle<WorkerScript>,
+    ) -> Self {
+        let class = class.into();
+        self = self.durable_object(binding, class.clone());
+        self.class_changes.push(ClassChange::Receive { class, from: Peer::of(source) });
+        self
+    }
+
+    /// The props with what peers recorded left out, for comparing.
+    fn without_peers(&self) -> Self {
+        let mut props = self.clone();
+        for change in &mut props.class_changes {
+            match change {
+                ClassChange::Transfer { to: peer, .. }
+                | ClassChange::Receive { from: peer, .. } => {
+                    *peer = peer.blank();
+                }
+                ClassChange::Rename { .. } | ClassChange::Delete { .. } => {}
+            }
+        }
+        props
     }
 
     #[must_use]
@@ -449,40 +586,6 @@ fn sorted(items: &[String]) -> Vec<String> {
     items
 }
 
-fn sorted_unique(classes: &[String]) -> Vec<String> {
-    let mut classes = classes.to_vec();
-    classes.sort();
-    classes.dedup();
-    classes
-}
-
-/// The upload's `exports` map: every Durable Object class the script has, stored in SQLite.
-/// Cloudflare keeps the classes an upload declares, so sending the same map again (a retry after
-/// a crash) changes nothing, and a new class in the map is created.
-pub fn durable_object_exports(classes: &[String]) -> Json {
-    let map: serde_json::Map<String, Json> = sorted_unique(classes)
-        .into_iter()
-        .map(|class| (class, json!({ "type": "durable-object", "storage": "sqlite" })))
-        .collect();
-    Json::Object(map)
-}
-
-/// Refuse to drop Durable Object classes the script was recorded with: that deletes their data.
-pub(crate) fn check_classes(
-    script: &str,
-    recorded: &[String],
-    declared: &[String],
-) -> Result<(), String> {
-    let removed: Vec<&String> = recorded.iter().filter(|c| !declared.contains(c)).collect();
-    if removed.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "removing Durable Object classes {removed:?} from script {script} would delete their data; \
-         gesta does not do that (yet). Keep them declared, or destroy the script"
-    ))
-}
-
 /// Creates, updates and deletes [`WorkerScript`]s.
 #[derive(Clone, Debug)]
 pub struct WorkerScripts {
@@ -498,6 +601,7 @@ impl WorkerScripts {
             match self.api.call(request).await {
                 Err(e)
                     if binds_resources
+                        && !e.has_code(EXPORTS_REFUSED)
                         && attempt < 10
                         && (400..500).contains(&e.status)
                         && (e.mentions("not found") || e.mentions("does not exist")) =>
@@ -640,7 +744,8 @@ fn owner_of(cx: &Cx, tags: &[String]) -> Owner {
 
 impl Provider<WorkerScript> for WorkerScripts {
     const STABLE_ATTRS: &'static [&'static str] = &["name"];
-    const UNOBSERVED: &'static [&'static str] = &["durable_object_classes"];
+    const UNOBSERVED: &'static [&'static str] =
+        &["durable_object_classes", "class_records", "aliases"];
     /// After the consumers that run it, before what it binds.
     const NUKE_RANK: Option<u8> = Some(1);
 
@@ -659,6 +764,7 @@ impl Provider<WorkerScript> for WorkerScripts {
                     compatibility_flags: Vec::new(),
                     bindings: Vec::new(),
                     durable_object_classes: Vec::new(),
+                    class_changes: Vec::new(),
                     workers_dev: false,
                     observability: false,
                     vault: None,
@@ -666,6 +772,8 @@ impl Provider<WorkerScript> for WorkerScripts {
                 let attrs = WorkerScriptAttrs {
                     etag: s.get("etag").and_then(Json::as_str).map(str::to_owned),
                     durable_object_classes: Vec::new(),
+                    class_records: BTreeMap::new(),
+                    aliases: BTreeMap::new(),
                     secrets: Vec::new(),
                     url: None,
                     compatibility_date: String::new(),
@@ -725,11 +833,21 @@ impl Provider<WorkerScript> for WorkerScripts {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let workers_dev = self.on_workers_dev(&name).await?;
+        let mut observed = BindingAttrs::all(&bindings);
+        // A binding to one of its own classes names no other script.
+        let own = format!("{name}/");
+        for binding in observed.iter_mut().filter(|b| b.kind == "durable_object_namespace") {
+            if let Some(class) = binding.target.as_deref().and_then(|t| t.strip_prefix(&own)) {
+                binding.target = Some(class.to_owned());
+            }
+        }
         let attrs = WorkerScriptAttrs {
             etag: self.etag(&name).await?,
             durable_object_classes: attrs
                 .map(|a| a.durable_object_classes.clone())
                 .unwrap_or_default(),
+            class_records: attrs.map(|a| a.class_records.clone()).unwrap_or_default(),
+            aliases: attrs.map(|a| a.aliases.clone()).unwrap_or_default(),
             secrets: sorted(&secrets),
             url: if workers_dev { Some(self.url(&name).await?) } else { None },
             compatibility_date: settings
@@ -738,7 +856,7 @@ impl Provider<WorkerScript> for WorkerScripts {
                 .unwrap_or_default()
                 .to_owned(),
             compatibility_flags: sorted(&strings(&settings, "compatibility_flags")),
-            bindings: BindingAttrs::all(&bindings),
+            bindings: observed,
             tags: sorted(&strings(&settings, "tags")),
             observability: settings
                 .pointer("/observability/enabled")
@@ -750,20 +868,43 @@ impl Provider<WorkerScript> for WorkerScripts {
         Ok(Observed::Found { attrs, owner })
     }
 
+    /// An update when the props changed (what peers recorded aside), or when a class change has
+    /// a step due.
     fn diff(
         &self,
         news: &WorkerScript,
         olds: &WorkerScript,
-        _attrs: Option<&WorkerScriptAttrs>,
+        attrs: Option<&WorkerScriptAttrs>,
     ) -> Diff {
         if news.name != olds.name {
-            Diff::Replace { delete_first: false }
-        } else {
-            Diff::of(news, olds)
+            return Diff::Replace { delete_first: false };
+        }
+        match Diff::of(&news.without_peers(), &olds.without_peers()) {
+            Diff::Noop if classes::plan(news, attrs).due => Diff::Update,
+            diff => diff,
         }
     }
 
-    fn refuse(&self, news: &WorkerScript, olds: &WorkerScript) -> Option<String> {
+    /// What its class changes do: each step, each wait, and each change that is done.
+    fn details(
+        &self,
+        news: &WorkerScript,
+        _olds: Option<&WorkerScript>,
+        attrs: Option<&WorkerScriptAttrs>,
+    ) -> Vec<Detail> {
+        classes::plan(news, attrs).details
+    }
+
+    fn refuse(
+        &self,
+        news: &WorkerScript,
+        olds: &WorkerScript,
+        attrs: Option<&WorkerScriptAttrs>,
+    ) -> Option<String> {
+        let refused = classes::plan(news, attrs).refused;
+        if !refused.is_empty() {
+            return Some(refused.join("; "));
+        }
         let (Some(vault), Some(was)) = (&news.vault, &olds.vault) else { return None };
         let old = root_value(olds, &was.root)?;
         let new = root_value(news, &vault.root)?;
@@ -793,10 +934,9 @@ impl Provider<WorkerScript> for WorkerScripts {
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
         let base = format!("/workers/scripts/{name}");
 
-        let classes = sorted_unique(&news.durable_object_classes);
-        if let Some(prior) = &prior {
-            check_classes(&name, &prior.attrs.durable_object_classes, &classes)
-                .map_err(ProviderError::new)?;
+        let classes = classes::plan(news, prior.as_ref().map(|p| p.attrs));
+        if !classes.refused.is_empty() {
+            return Err(ProviderError::new(classes.refused.join("; ")));
         }
 
         // Observe what is under the name, and whose it is, before uploading over it.
@@ -816,21 +956,27 @@ impl Provider<WorkerScript> for WorkerScripts {
         let mut bindings = Vec::new();
         let mut secrets = Vec::new();
         for binding in &news.bindings {
-            bindings.push(binding.to_api()?);
+            if let Some(json) = binding_json(binding, &classes)? {
+                bindings.push(json);
+            }
             if let Binding::SecretText { name, .. } = binding {
                 secrets.push(name.clone());
             }
         }
+        let main_module =
+            if classes.aliases.is_empty() { news.main_module.as_str() } else { ALIAS_MODULE };
         let mut metadata = json!({
-            "main_module": news.main_module,
+            "main_module": main_module,
             "compatibility_date": news.compatibility_date,
             "compatibility_flags": news.compatibility_flags,
             "bindings": bindings,
             "tags": tags(cx),
             "observability": { "enabled": news.observability },
         });
-        if !classes.is_empty() {
-            set(&mut metadata, "exports", durable_object_exports(&classes));
+        if !classes.exports.is_empty() {
+            let exports: serde_json::Map<String, Json> =
+                classes.exports.clone().into_iter().collect();
+            set(&mut metadata, "exports", Json::Object(exports));
         }
         let mut parts = vec![Part {
             name: "metadata".into(),
@@ -844,6 +990,14 @@ impl Provider<WorkerScript> for WorkerScripts {
                 file_name: Some(module.name.clone()),
                 content_type: module.content_type.clone(),
                 bytes: module.bytes().map_err(ProviderError::new)?,
+            });
+        }
+        if !classes.aliases.is_empty() {
+            parts.push(Part {
+                name: ALIAS_MODULE.into(),
+                file_name: Some(ALIAS_MODULE.into()),
+                content_type: content_type(ALIAS_MODULE).into(),
+                bytes: classes::alias_module(&news.main_module, &classes.aliases).into_bytes(),
             });
         }
         let binds_resources = news.bindings.iter().any(|b| {
@@ -869,10 +1023,22 @@ impl Provider<WorkerScript> for WorkerScripts {
             }
         }
 
+        // The answer says which tombstones need not be sent again; a transfer is committed once
+        // the account lists its namespace under the target.
+        let mut records = classes.records.clone();
+        classes::mark_removable(&mut records, &uploaded);
+        if classes::uncommitted(&records) {
+            let namespaces =
+                self.api.list(&Request::get("/workers/durable_objects/namespaces")).await?;
+            classes::mark_committed(&mut records, &namespaces);
+        }
+
         let url = self.workers_dev(&name, news.workers_dev).await?;
         Ok(WorkerScriptAttrs {
             etag: uploaded.get("etag").and_then(Json::as_str).map(str::to_owned),
-            durable_object_classes: classes,
+            durable_object_classes: classes.live,
+            class_records: records,
+            aliases: classes.aliases,
             secrets: sorted(&secrets),
             url,
             compatibility_date: news.compatibility_date.clone(),
@@ -899,6 +1065,25 @@ impl Provider<WorkerScript> for WorkerScripts {
     }
 }
 
+/// A binding as the upload sends it, after the class plan: a binding of a class pointed at its
+/// alias or its new host, and none for a class the script still expects.
+fn binding_json(binding: &Binding, classes: &ClassUpload) -> Result<Option<Json>, ProviderError> {
+    let Binding::DurableObjectNamespace { name, class_name, script_name: None } = binding else {
+        return binding.to_api().map(Some);
+    };
+    if classes.unbound.contains(class_name) {
+        return Ok(None);
+    }
+    let Some((class, host)) = classes.redirects.get(class_name) else {
+        return binding.to_api().map(Some);
+    };
+    let mut json = json!({ "type": "durable_object_namespace", "name": name, "class_name": class });
+    if let Some(host) = host {
+        set(&mut json, "script_name", json!(host));
+    }
+    Ok(Some(json))
+}
+
 /// Delete the script `name` and its Durable Objects' data; one already gone is success.
 pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError> {
     let request = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
@@ -920,24 +1105,6 @@ pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn classes(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn durable_object_classes_are_declared_on_every_upload_and_never_dropped() {
-        assert_eq!(
-            durable_object_exports(&classes(&["B", "A", "B"])),
-            json!({
-                "A": { "type": "durable-object", "storage": "sqlite" },
-                "B": { "type": "durable-object", "storage": "sqlite" },
-            })
-        );
-        assert!(check_classes("s", &classes(&["A"]), &classes(&["A", "B"])).is_ok());
-        let error = check_classes("s", &classes(&["A", "B"]), &classes(&["A"])).unwrap_err();
-        assert!(error.contains("[\"B\"]") && error.contains("delete their data"), "{error}");
-    }
 
     #[test]
     fn content_types_follow_the_extension() {

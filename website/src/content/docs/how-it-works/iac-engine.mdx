@@ -26,6 +26,12 @@ dependency graph. A handle exists only once `Stack::add` returns it, so a refere
 at a resource declared earlier. Declaration order is a topological order, and a cycle cannot be
 written.
 
+A **recorded reference**, `handle.recorded("name")`, carries `"recorded": true` and adds no edge.
+It reads the attribute as state held it before the run, so it can name a resource declared later,
+through `Stack::handle(fqn)`, and two resources can name each other. The plan checks that every
+recorded reference's fqn and every `Stack::handle` call's fqn and type are declared. An output
+cannot hold one: outputs resolve after the run.
+
 ## Reading the cloud
 
 Every provider implements `read`: given the props and, when state has a row, its attributes, it
@@ -64,9 +70,19 @@ them against the state row:
 Rows the program no longer declares become deletes. Declared rows that still hold old copies from a
 replace become cleanups.
 
+Recorded references resolve from the rows the plan was made from: a row's stored attrs, or for a
+row left mid-step, its prior attrs. A missing row or path resolves to `null`. They are never
+known-after-apply, and the apply resolves them from the same rows, never from attrs written during
+the run.
+
+For each changed or detailed step, the plan also asks the provider's `details` for lines to print
+under it, given the new props, the old ones and the attrs (as read, with `--refresh`). A detail
+marked `destroys` deletes data for good.
+
 The plan collects every problem before it answers: a missing provider, a resource whose type
 changed, a reference to an attribute that does not exist, a replace or delete of a protected
-resource. All of them are reported at once, and nothing is applied.
+resource, a destroying detail on a protected resource, a provider's `refuse`. All of them are
+reported at once, and nothing is applied.
 
 ### The adoption probe
 
@@ -115,6 +131,10 @@ nothing, forget  <  create, update, adopt  <  replace (create first)  <  replace
 A step that now needs a higher rank than its plan showed is refused with `ExceedsPlan` before
 anything is written for it. That run deletes nothing, and the next plan shows the larger change for
 approval.
+
+Destroying details are ranked the same way. The plan hands the apply its destroying details per
+resource; the apply computes them again, and a step with one the plan did not show is refused with
+`ExceedsPlan`, naming the details (`destroys`).
 
 An apply also refuses a plan whose state rows changed after it was made (`StalePlan`).
 

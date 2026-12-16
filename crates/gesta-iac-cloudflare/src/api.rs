@@ -134,6 +134,10 @@ pub struct Message {
     pub code: u32,
     #[serde(default)]
     pub message: String,
+    /// Structured detail some errors carry: an `exports` refusal (code 100402) lists each class's
+    /// reason in `meta.details`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Json>,
 }
 
 /// A request that did not succeed, after any retries.
@@ -163,6 +167,15 @@ impl fmt::Display for ApiError {
                 write!(f, "{sep}{}", e.message)?;
             } else {
                 write!(f, "{sep}[{}] {}", e.code, e.message)?;
+            }
+            // Each class's reason an `exports` refusal gives.
+            let details = e.meta.as_ref().and_then(|m| m.get("details")?.as_array());
+            for detail in details.into_iter().flatten() {
+                let text = |key: &str| detail.get(key).and_then(Json::as_str).unwrap_or_default();
+                write!(f, "; [{}] {}: {}", text("scenario"), text("class"), text("message"))?;
+                if let Some(suggestion) = detail.get("suggestion").and_then(Json::as_str) {
+                    write!(f, " ({suggestion})")?;
+                }
             }
         }
         Ok(())
@@ -340,7 +353,7 @@ impl Api {
                     method: request.method,
                     path: request.path.clone(),
                     status: 0,
-                    errors: vec![Message { code: 0, message }],
+                    errors: vec![Message { code: 0, message, meta: None }],
                     unanswered,
                 },
             });
@@ -406,6 +419,7 @@ impl Api {
                     message: "this account has no workers.dev subdomain; choose one in the \
                               Cloudflare dashboard (Workers & Pages), then deploy again"
                         .into(),
+                    meta: None,
                 }],
                 unanswered: false,
             });
@@ -521,6 +535,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_exports_refusal_shows_each_class_reason() {
+        let body = json!({ "success": false, "errors": [{
+            "code": 100402,
+            "message": "Durable Object exports reconciliation failed",
+            "meta": { "details": [
+                { "class": "Legacy", "scenario": "tombstone_delete_class_still_in_code",
+                  "message": "remove the class from code first",
+                  "suggestion": "stop exporting Legacy" },
+                { "class": "W", "scenario": "transferred_pending_not_found",
+                  "message": "the target does not expect W" },
+            ] },
+        }] });
+        let error = ApiError {
+            method: Method::Put,
+            path: "/workers/scripts/s".into(),
+            status: 400,
+            errors: errors_of(&body),
+            unanswered: false,
+        };
+        assert_eq!(
+            error.to_string(),
+            "PUT /workers/scripts/s: HTTP 400: [100402] Durable Object exports reconciliation \
+             failed; [tombstone_delete_class_still_in_code] Legacy: remove the class from code \
+             first (stop exporting Legacy); [transferred_pending_not_found] W: the target does not \
+             expect W"
+        );
+    }
 
     /// Answers from a script, recording requests and sleeps.
     #[derive(Default)]

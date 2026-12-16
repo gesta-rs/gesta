@@ -111,6 +111,7 @@ impl StackRef {
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
             secret: TypeId::of::<T>() == TypeId::of::<Secret>(),
+            recorded: false,
         })
     }
 }

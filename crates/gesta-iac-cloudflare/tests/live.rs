@@ -21,6 +21,14 @@
 //! cargo test -p gesta-iac-cloudflare --test live secrets_store -- --ignored --nocapture
 //! ```
 //!
+//! Another moves a Durable Object class with its data: a counter object is written, its class is
+//! renamed with an alias (three deploys of one program), then transferred to a second Worker
+//! (three more), and the counter is read back after every deploy; it must keep counting.
+//!
+//! ```text
+//! cargo test -p gesta-iac-cloudflare --test live durable_object_classes -- --ignored --nocapture
+//! ```
+//!
 //! A third covers operations. A bucket made through the API under a name the program fixes is
 //! refused, then adopted with `--adopt`. A retained queue is forgotten by destroy and stays in the
 //! account. The program then deploys again, its state is dropped, and nuke finds exactly what the
@@ -544,5 +552,109 @@ async fn operations_adopt_retain_and_nuke_on_cloudflare() {
     left.extend(bucket_leftovers(&api, &prefix).await);
     outcome.unwrap();
     assert!(swept.succeeded(), "the sweep failed: {swept}");
+    assert!(left.is_empty(), "left behind: {left:#?}");
+}
+
+/// A Worker whose class `class` counts, reached through the binding `COUNTER`.
+fn counter_js(class: &str, version: &str) -> String {
+    format!(
+        r#"import {{ DurableObject }} from "cloudflare:workers";
+export class {class} extends DurableObject {{
+  async fetch() {{
+    const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+    await this.ctx.storage.put("n", n);
+    return new Response(String(n));
+  }}
+}}
+export default {{
+  async fetch(request, env) {{
+    const given = new TextEncoder().encode(request.headers.get("authorization") ?? "");
+    const wanted = new TextEncoder().encode(`Bearer ${{env.ACCESS}}`);
+    if (given.byteLength !== wanted.byteLength || !crypto.subtle.timingSafeEqual(given, wanted)) {{
+      return new Response("unauthorized", {{ status: 401 }});
+    }}
+    const stub = env.COUNTER.get(env.COUNTER.idFromName("c"));
+    return Response.json({{ version: "{version}", n: Number(await (await stub.fetch("https://do/")).text()) }});
+  }},
+}};
+"#
+    )
+}
+
+/// `api` hosts the counter: as `Counter` (`phase` 0), renamed to `Tally` (1), then moving to
+/// `shop` (2).
+fn classes_program(phase: u32, access: &Secret) -> impl Fn(&mut Stack) + '_ {
+    move |stack: &mut Stack| {
+        let class = if phase == 0 { "Counter" } else { "Tally" };
+        let code = counter_js(class, &format!("phase {phase}"));
+        let mut api = WorkerScript::new(Module::text("index.js", code.clone()), "2026-11-01")
+            .durable_object("COUNTER", class)
+            .secret("ACCESS", access.clone())
+            .workers_dev(true);
+        if phase >= 1 {
+            api = api.rename_class_aliased("Counter", "Tally");
+        }
+        if phase < 2 {
+            let api = stack.add("api", api);
+            stack.output("url", api.output::<String>("url"));
+            return;
+        }
+        let shop_handle = stack.handle::<WorkerScript>("shop");
+        let api = stack.add("api", api.transfer_class("Tally", &shop_handle));
+        let shop = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
+            .receive_class("COUNTER", "Tally", &api)
+            .secret("ACCESS", access.clone())
+            .workers_dev(true);
+        stack.add("shop", shop);
+        stack.output("url", api.output::<String>("url"));
+    }
+}
+
+async fn classes_checks(
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    access: &Secret,
+    token: &str,
+) -> Result<Vec<u64>, String> {
+    let mut counts = Vec::new();
+    for (phase, deploys) in [(0, 1), (1, 3), (2, 3)] {
+        let program = classes_program(phase, access);
+        for _ in 0..deploys {
+            let (_, report) = deploy(engine, stage, Some(&program)).await;
+            if !report.succeeded() {
+                return Err(format!("phase {phase} failed: {report:#?}"));
+            }
+            let url = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
+            let answer = fetch_until(&url, token, &format!("phase {phase}"))?;
+            let n = answer["n"].as_u64().ok_or(format!("no count: {answer}"))?;
+            if counts.last().is_some_and(|last| n <= *last) {
+                return Err(format!("the counter lost its data: {counts:?} then {n}"));
+            }
+            counts.push(n);
+        }
+    }
+    Ok(counts)
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "deploys to a real Cloudflare account"]
+async fn durable_object_classes_keep_their_data() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let stage = StageId::new(STACK, format!("c{now}")).unwrap();
+    let prefix = format!("{STACK}-c{now}-");
+    println!("stage {stage} (resource names start with {prefix})");
+    let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
+    let access = Secret::new("ACCESS", token.clone());
+    let api = Api::from_env();
+    let store = MemoryStore::new();
+    let engine = Engine::new(&store, providers(&api));
+
+    let outcome = classes_checks(&engine, &stage, &access, &token).await;
+
+    let (_, report) = deploy(&engine, &stage, None).await;
+    let left = leftovers(&api, &prefix).await;
+    println!("counts: {outcome:?}");
+    outcome.unwrap();
+    assert!(report.succeeded(), "destroy failed: {report:#?}");
     assert!(left.is_empty(), "left behind: {left:#?}");
 }

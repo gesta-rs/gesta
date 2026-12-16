@@ -49,6 +49,8 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 | `.var(name, text)` | none | a plain-text var |
 | `.secret(name, Secret)` | none | a secret |
 | `.workers_dev(bool)` | `false` | serve the script on workers.dev |
+| `.renamed_from(old)` | none | rename the model's class from `old`, keeping its objects |
+| `.received_from(&worker)` | none | take the model's class, with its objects, from another Worker |
 
 The script's name is always derived from the stack, stage and id, and observability is on. The
 compatibility date is the one gesta's runtime is tested with; change it only to test another.
@@ -76,6 +78,30 @@ the stack is invalid:
 - The bundle must export the model's class. A Worker whose `export_model!` names another class
   fails with `the Worker does not export the model's Durable Object class {class}`.
 - A failed build is reported the same way, with worker-build's error.
+
+## Renaming and receiving its class
+
+The model's class is the name `export_model!` gives it. Changing that name would start a new,
+empty class. Declare where its objects come from instead:
+
+```rust snippet="website/snippets/tests/providers.rs#domain-worker-renamed"
+```
+
+`.renamed_from("Bank")` renames the class `Bank` to the manifest's `BankDomain`, keeping every
+object. It takes three deploys of the same program: the first uploads the new code with
+`BankDomain` also exported as `Bank`, the second renames, the third drops the alias. The binding
+names whichever class holds the objects at each step. It is
+[`WorkerScript::rename_class_aliased`](/reference/providers/worker-script/#durable-object-classes).
+
+```rust snippet="website/snippets/tests/providers.rs#domain-worker-received"
+```
+
+`.received_from(&legacy)` takes the class, with its objects, from the Worker `legacy`, which
+declares `transfer_class` for it. The model's binding is added once the class has arrived: until
+then the Worker is uploaded without it and cannot reach the model's objects, so keep serving from
+`legacy`, whose own binding follows the class at the commit. The transfer takes three deploys; see
+[Durable Object classes](/infrastructure/durable-object-classes/#transferring-a-class). A
+`DomainWorker` only receives: the side that gives a class away is a `WorkerScript`.
 
 ## The vault
 

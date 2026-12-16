@@ -13,10 +13,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use gesta_iac_cloudflare::{
-    Api, Binding, Bundle, COMPATIBILITY_DATE, ConsumerSettings, D1Database, D1Databases,
-    DomainWorker, Method, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues,
-    R2Bucket, R2Buckets, Request, Response, SecretsStore, StoreSecret, StoreSecrets, Transport,
-    WorkerScript, WorkerScripts, providers,
+    Api, Binding, Bundle, COMPATIBILITY_DATE, ClassChange, ConsumerSettings, D1Database,
+    D1Databases, DomainWorker, Method, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings,
+    Queues, R2Bucket, R2Buckets, Request, Response, SecretsStore, StoreSecret, StoreSecrets,
+    Transport, WorkerScript, WorkerScripts, providers,
 };
 use pollster::FutureExt as _;
 use serde_json::json;
@@ -435,7 +435,11 @@ fn the_banks_worker_from_its_manifest() {
     assert_eq!(api.durable_object_classes, ["BankDomain"]);
     assert_eq!(
         api.bindings[0],
-        Binding::DurableObjectNamespace { name: "DOMAIN".into(), class_name: "BankDomain".into() }
+        Binding::DurableObjectNamespace {
+            name: "DOMAIN".into(),
+            class_name: "BankDomain".into(),
+            script_name: None,
+        }
     );
     let names: Vec<&str> = api.bindings.iter().map(Binding::name).collect();
     assert_eq!(
@@ -481,4 +485,64 @@ fn a_domain_worker_missing_a_binding_fails_the_plan() {
         error.contains("does not export the model's Durable Object class BankDomain"),
         "{error}"
     );
+}
+
+#[test]
+fn a_domain_worker_renamed_from_its_old_class() {
+    let bundle = bank_bundle();
+    let stack = declare(|stack| {
+        let model = bank_domain::model();
+        let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
+        let alerts = stack.add("alerts", Queue::default());
+        let archive = stack.add("archive", R2Bucket::default());
+        // ANCHOR: domain-worker-renamed
+        DomainWorker::from_bundle(model.manifest(), bundle)
+            .renamed_from("Bank")
+            .d1(LEDGER, &ledger)
+            .queue(ALERTS, &alerts)
+            .r2(ARCHIVE, &archive)
+            .add(stack, "api");
+        // ANCHOR_END: domain-worker-renamed
+    });
+    let api: WorkerScript = props(&stack, "api");
+    assert_eq!(api.durable_object_classes, ["BankDomain"]);
+    assert_eq!(
+        api.class_changes,
+        [ClassChange::Rename { from: "Bank".into(), to: "BankDomain".into(), alias: true }]
+    );
+}
+
+/// A hand-written Worker that hosted the bank's objects before the bank had its own Worker.
+const LEGACY_JS: &str = "export class BankDomain {}\nexport default {}\n";
+
+#[test]
+fn a_domain_worker_received_from_another_worker() {
+    let bundle = bank_bundle();
+    let stack = declare(|stack| {
+        let model = bank_domain::model();
+        let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
+        let alerts = stack.add("alerts", Queue::default());
+        let archive = stack.add("archive", R2Bucket::default());
+        // ANCHOR: domain-worker-received
+        let api = stack.handle::<WorkerScript>("api");
+        let legacy = WorkerScript::new(Module::text("index.js", LEGACY_JS), "2026-11-01")
+            .durable_object("DOMAIN", "BankDomain")
+            .transfer_class("BankDomain", &api);
+        let legacy = stack.add("legacy", legacy);
+        DomainWorker::from_bundle(model.manifest(), bundle)
+            .received_from(&legacy)
+            .d1(LEDGER, &ledger)
+            .queue(ALERTS, &alerts)
+            .r2(ARCHIVE, &archive)
+            .add(stack, "api");
+        // ANCHOR_END: domain-worker-received
+    });
+    let api: WorkerScript = props(&stack, "api");
+    assert_eq!(api.durable_object_classes, ["BankDomain"]);
+    assert!(matches!(
+        api.class_changes.as_slice(),
+        [ClassChange::Receive { class, from }] if class == "BankDomain" && from.fqn == "legacy"
+    ));
+    // The binding is held back until the class arrives; the props still declare it.
+    assert_eq!(api.bindings[0].name(), "DOMAIN");
 }

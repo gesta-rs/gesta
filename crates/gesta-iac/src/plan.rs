@@ -9,7 +9,7 @@ use crate::drift::compare;
 use crate::input::{Reference, pick, resolve_known};
 use crate::names::StageId;
 use crate::outputs::{Externals, Read, is_external};
-use crate::resource::{Diff, Erased, Observed, Owner, Providers};
+use crate::resource::{Detail, Diff, Erased, Observed, Owner, Providers};
 use crate::stack::{Declared, Stack};
 use crate::state::{Removal, ResourceState, Status};
 use crate::style::{Role, Styles};
@@ -112,6 +112,9 @@ pub struct Step {
     pub forget_old: bool,
     /// What reading the cloud found, if it changed the step.
     pub finding: Option<Finding>,
+    /// What the change does that its action does not say ([`Provider::details`](crate::Provider::details)),
+    /// shown under the step.
+    pub details: Vec<Detail>,
 }
 
 /// What reading the cloud before planning found about a resource.
@@ -345,7 +348,9 @@ impl Plan {
             writeln!(f, "  {}", styles.paint(Role::Dim, line))?;
         }
         let width = self.steps.iter().map(|s| s.fqn.len()).max().unwrap_or(0);
-        for step in self.steps.iter().filter(|s| s.action != Action::Noop || s.removal.is_some()) {
+        let shown =
+            |s: &&Step| s.action != Action::Noop || s.removal.is_some() || !s.details.is_empty();
+        for step in self.steps.iter().filter(shown) {
             let action = match (step.action, step.removal) {
                 (Action::Noop, Some(change)) => format!("  {}", removal_change(change)),
                 (action, _) => action.to_string(),
@@ -373,6 +378,10 @@ impl Plan {
                 write!(f, "  {}", styles.paint(Role::Dim, note))?;
             }
             writeln!(f)?;
+            for detail in &step.details {
+                let role = if detail.destroys { Role::Delete } else { Role::Dim };
+                writeln!(f, "      {}", styles.paint(role, &detail.text))?;
+            }
         }
         let s = self.summary();
         if !self.has_changes() {
@@ -473,6 +482,35 @@ pub(crate) fn decide(
     })
 }
 
+/// The stored props and attributes a declared resource's details are computed from: none for a
+/// create, and no attributes for a copy whose create or replace was interrupted (as [`decide`]).
+pub(crate) fn details_basis<'a>(
+    row: Option<&'a ResourceState>,
+    finding: Option<&Finding>,
+    observed: Option<&'a Json>,
+) -> (Option<&'a Json>, Option<&'a Json>) {
+    match row {
+        None => (None, None),
+        Some(row) if row.status == Status::Deleting || finding == Some(&Finding::Missing) => {
+            (None, None)
+        }
+        Some(row) if matches!(row.status, Status::Creating | Status::Replacing) => {
+            (Some(&row.props), None)
+        }
+        Some(row) => (Some(&row.props), observed.or(row.attrs.as_ref())),
+    }
+}
+
+/// The value a recorded reference reads: the attribute in the row's stored attributes (for a row
+/// left `updating`, those it was updated from), or `null` without one.
+pub(crate) fn recorded_value(rows: &BTreeMap<&str, &ResourceState>, reference: &Reference) -> Json {
+    rows.get(reference.fqn.as_str())
+        .and_then(|row| row.attrs.as_ref())
+        .and_then(|attrs| pick(attrs, &reference.path))
+        .cloned()
+        .unwrap_or(Json::Null)
+}
+
 /// What phase 2 does with a declared row's old copies.
 pub(crate) fn cleanup(row: &ResourceState) -> Action {
     let forget = row.old.iter().filter(|g| g.retained).count();
@@ -508,6 +546,7 @@ pub(crate) fn plan(
     new_id: &dyn Fn(&str) -> String,
 ) -> Result<Plan, Vec<String>> {
     let mut errors: Vec<String> = stack.map(|s| s.errors().to_vec()).unwrap_or_default();
+    errors.extend(stack.map(Stack::whole_program_errors).unwrap_or_default());
     errors.extend(
         providers.duplicates().iter().map(|t| format!("two providers are registered for {t}")),
     );
@@ -547,6 +586,10 @@ pub(crate) fn plan(
         }
         // References resolve now only to upstreams whose attributes cannot change in this run.
         let known = |reference: &Reference| -> bool {
+            // State from before the run is known now.
+            if reference.recorded {
+                return true;
+            }
             // Another stage's outputs were read before planning: a reference that did not
             // resolve is already a plan error.
             if is_external(reference) {
@@ -567,6 +610,9 @@ pub(crate) fn plan(
         let lookup = |reference: &Reference| -> Option<Json> {
             if !known(reference) {
                 return None;
+            }
+            if reference.recorded {
+                return Some(recorded_value(&by_fqn, reference));
             }
             if is_external(reference) {
                 return externals.get(reference);
@@ -623,6 +669,14 @@ pub(crate) fn plan(
             }
         };
         let action = action_of(decision, finding.as_ref());
+        let (olds, attrs) = details_basis(row, finding.as_ref(), observed.get(&resource.fqn));
+        let details = match provider.details(&news, olds, attrs) {
+            Ok(details) => details,
+            Err(e) => {
+                errors.push(format!("{:?}: {e}", resource.fqn));
+                continue;
+            }
+        };
         // A create looks first for what is already under the resource's name. Names never come
         // from references, so props with one not known yet are probed too.
         let probe = |instance_id: &str, fresh| Probe {
@@ -654,6 +708,17 @@ pub(crate) fn plan(
             ));
             continue;
         }
+        let destroys: Vec<&str> =
+            details.iter().filter(|d| d.destroys).map(|d| d.text.as_str()).collect();
+        if !destroys.is_empty() && has(Removal::Protect) {
+            errors.push(format!(
+                "{:?} is protected, and its change deletes data ({}); unprotect it first (deploy \
+                 without `protect`, or run `unprotect`)",
+                resource.fqn,
+                destroys.join("; ")
+            ));
+            continue;
+        }
         if action == (Action::Replace { delete_first: true }) && has(Removal::Retain) {
             errors.push(format!(
                 "{:?} is retained, and its change needs a delete-first replace, which deletes its \
@@ -674,6 +739,7 @@ pub(crate) fn plan(
                 .map(|r| (r.removal, resource.removal)),
             forget_old: matches!(action, Action::Replace { .. }) && has(Removal::Retain),
             finding,
+            details,
         });
     }
 
@@ -715,6 +781,7 @@ pub(crate) fn plan(
             removal: None,
             forget_old: false,
             finding: None,
+            details: Vec::new(),
         });
     }
 

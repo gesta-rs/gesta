@@ -196,8 +196,19 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
     for binding in &script.bindings {
         match binding {
-            Binding::DurableObjectNamespace { name, class_name } => {
-                objects.push(json!({ "name": name, "class_name": class_name }));
+            Binding::DurableObjectNamespace { name, class_name, script_name } => {
+                let mut entry = json!({ "name": name, "class_name": class_name });
+                if let Some(host) = script_name {
+                    let host = match referenced::<WorkerScript>(stack, host)? {
+                        Some(target) => {
+                            let worker: WorkerScript = props(target)?;
+                            worker.name.unwrap_or_else(|| local_name(stage, &target.fqn))
+                        }
+                        None => host.get().map_err(|e| e.to_string())?.clone(),
+                    };
+                    set(&mut entry, "script_name", json!(host));
+                }
+                objects.push(entry);
             }
             Binding::D1 { name, database_id } => {
                 let mut entry = json!({ "binding": name });
@@ -863,6 +874,39 @@ mod tests {
         assert_eq!((passed.color, passed.wrangler), (ColorChoice::Auto, args("--color never")));
         assert!(parse(&args("--color sometimes")).unwrap_err().contains("--color"));
         assert!(parse(&args("--color")).unwrap_err().contains("--color"));
+    }
+
+    #[test]
+    fn another_workers_class_and_a_received_class_render_locally() {
+        let stage = StageId::new("app", "dev").unwrap();
+        let mut stack = Stack::for_dev(stage);
+        let code = "export class Widget {}\nexport default {}";
+        let shop = stack.handle::<WorkerScript>("shop");
+        let api = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
+            .durable_object("WIDGET", "Widget")
+            .transfer_class("Widget", &shop);
+        let api = stack.add("api", api);
+        let shop = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
+            .receive_class("WIDGET", "Widget", &api);
+        let shop = stack.add("shop", shop);
+        let web = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+            .durable_object_in("WIDGET", "Widget", &shop);
+        stack.add("web", web);
+        let dir = Path::new("/tmp/dev");
+
+        let web = render(&stack, Some("web"), dir).unwrap().config;
+        assert_eq!(
+            web["durable_objects"],
+            json!({ "bindings": [{ "name": "WIDGET", "class_name": "Widget", "script_name": "app-dev-shop" }] })
+        );
+        assert_eq!(web.get("migrations"), None);
+        // Class changes are not replayed: a received class is local, and bound, from the start.
+        let shop = render(&stack, Some("shop"), dir).unwrap().config;
+        assert_eq!(
+            shop["durable_objects"],
+            json!({ "bindings": [{ "name": "WIDGET", "class_name": "Widget" }] })
+        );
+        assert_eq!(shop["migrations"], json!([{ "tag": "v1", "new_sqlite_classes": ["Widget"] }]));
     }
 
     #[test]
