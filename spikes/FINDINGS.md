@@ -102,3 +102,52 @@ Mechanics that matter:
 5. The object can read its own name from `state.id().name()`; the name header is unnecessary.
 6. Lanes of 6 × 128 drain ~768 rows per ~270 ms lap in production with cold targets: fine for v1. Revisit batch
    sizes after M2's chaos tests.
+
+## M14: hibernatable WebSockets from a Rust Durable Object ✅ (local)
+
+Run on 2026-12-15 with `worker` 0.9.0, wrangler 4.173.1 (`wrangler dev`, local workerd), compatibility date
+2026-11-01, and Node 24.22.3's `WebSocket` as the client. The Worker is `spikes/ws-hibernate`; every socket call
+goes through the raw bindings (`State::as_raw`, `WebSocketExt`), which return `Result`. Each frame names the object
+instance that sent it.
+
+```bash
+cd ws-hibernate && npx wrangler@4 dev --port 8790
+node scripts/s06_hibernate.mjs http://127.0.0.1:8790 15,75   # eviction, auto-response, alarm, frame size, closes
+node scripts/s06_hibernate.mjs http://127.0.0.1:8790 closes  # how long each kind of close takes
+node scripts/s06_hibernate.mjs http://127.0.0.1:8790 reload  # then change a source file
+```
+
+- **Sockets outlive their object.** With only a socket open, workerd evicted the object within 15 s, and again
+  during a 75 s idle. The socket stayed open. The next request built a new instance (builds 1 → 2 → 3 → 4 in one
+  isolate), which found the socket with `getWebSockets()`, with its attachment (`{cursor, accepted_by}`) and its
+  tag, and pushed to it.
+- **The auto-response lasts.** `setWebSocketAutoResponse("ping", "pong")`, set once when the first socket was
+  accepted, answered pings after each eviction without building the object: the next instance was built by the
+  request 3 s later. `getWebSocketAutoResponse` still returned it.
+- **An alarm can push.** An alarm set 75 s out fired in a new instance, which sent on the socket the first one
+  accepted.
+- **Frame size.** Text frames of 4,000,000 and 20,000,000 bytes sent from the object arrived whole.
+- **The front passes the upgrade through.** `stub.fetch_with_request(req)` with the client's own request, and the
+  object's response returned untouched, gave the client its 101.
+- **Every raw call returned `Ok`**: accept with tags, `getWebSockets`, `getTags`, the auto-response, and the
+  attachment's serialize and deserialize.
+- **Closes.**
+  - A frame other than `ping` closed with 1003 from `websocket_message`; the client saw 1003, clean.
+  - The handler must answer a client's close. Answered from `websocket_close`, the client closed in 2 ms (1000,
+    clean). Left unanswered, it gave up after 10 s with 1006.
+  - A server close (4001 `reauthorize`) reached the client with its code and reason, clean, but Node's `WebSocket`
+    reported it about 10 s later, whether the handler answered the client's echo or not, on live and restored
+    sockets alike (once, in the first run, at once).
+  - A reload (`wrangler dev` rebuilding after a source change) dropped a hibernated socket with 1006, without a
+    close frame.
+
+Consequences for M14:
+
+1. The design holds: cursors in attachments, sockets found after eviction, the alarm pushing, `ping` answered
+   without waking the object.
+2. Set the auto-response when a socket is accepted. It lasts; `new` need not set it.
+3. `websocket_close` answers the client's close.
+4. Clients reconnect on 1006 as on 1001: a reload, and perhaps a deploy, drops sockets without a close.
+5. A state up to 4 MB goes in one frame.
+6. For the real account: how soon an object is evicted, whether a deploy closes with 1001 or drops with 1006, and
+   how long a server close takes to reach a browser.

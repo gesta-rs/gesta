@@ -176,6 +176,21 @@ An instance is held from the hold, or its prepare, until its outcome. Nothing ti
 only the primary decides, and a participant whose outcome is late asks it.
 [Two-phase commit](/how-it-works/two-phase-commit/) explains each limit.
 
+## Watches
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| sockets one object holds | 1,000 (the platform allows 32,768) | var `GESTA_WATCH_MAX_SOCKETS` | `503` (`TooManyWatchers`), `Retry-After: 1` |
+| how long a socket stays open | 3,600,000 ms (1 h), from 1,000 to 86,400,000 | var `GESTA_WATCH_MAX_AGE_MS` | closed with `4001`; the client resumes from its cursor |
+| entries in one events frame | 100 | `Limits::watch_page_rows` | the rest follow in later frames |
+| bytes in one events frame | 1 MiB, past its first entry | `Limits::watch_page_bytes` | the rest follow in later frames |
+| how long a watch after a token waits | 5,000 ms | var `GESTA_READ_WAIT_MS` | it opens with `caught_up: false` |
+| rows written | none per frame or connect; one per `setAlarm` | fixed | — |
+
+A state frame holds one stored value, so it is under 4 MB. The alarm closes the sockets whose
+deadlines fall within a tenth of the maximum age together, so an object wakes about 10 times per
+maximum age to close sockets. [Watching](/how-it-works/watching/) explains each limit.
+
 ## D1
 
 Projection statements are checked when the commit computes them, against D1's limits:

@@ -36,6 +36,7 @@ mod schema;
 mod sql;
 mod token;
 pub mod vault;
+pub mod watch;
 pub mod wire;
 
 pub use archive::{Archive, ArchiveError, HistoryEntry, Log, SegmentRef};
@@ -47,7 +48,9 @@ pub use domain::{
     CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
     Versioned,
 };
-pub use error::{BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY};
+pub use error::{
+    BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY, WATCH_RETRY,
+};
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{
     Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,

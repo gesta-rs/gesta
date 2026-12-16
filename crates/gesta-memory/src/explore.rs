@@ -15,7 +15,10 @@
 //! Every schedule is checked: it settles within [`Bounds::depth`] steps; every view applies
 //! each source's events once and in order; its [`Memory::fingerprint`] equals the default
 //! schedule's (convergence); and the scenario's own checks ([`Explorer::check`]) hold. Its
-//! invariants ([`Explorer::invariant`]) hold after every step. A failure prints a trace, which
+//! invariants ([`Explorer::invariant`]) hold after every step, and so do the watchers' checks
+//! ([`World::watch`]): every state frame equals the key's state at its point, and a watcher's
+//! events are exactly the stored log, with no gap or repeat. Once settled, every connected
+//! watcher holds the key's current point. A failure prints a trace, which
 //! [`Explorer::replay`] runs again exactly, and the steps it took.
 //!
 //! `EXPLORE_DEVIATIONS`, `EXPLORE_FAULTS`, `EXPLORE_CRASHES`, `EXPLORE_DEPTH`, `EXPLORE_WALKS`
@@ -34,10 +37,10 @@ use std::{
 use gesta_core::{Address, Json, Millis, Model, SendMeta, StreamId};
 use gesta_host::{
     CommandRequest, CommandResponse, DecideRequest, HostError, Limits, ReadAfter, RunStatus,
-    SealKeys, Snapshot, Token, reveal::Answer,
+    SealKeys, Snapshot, Token, reveal::Answer, watch::Mode as WatchMode,
 };
 
-use crate::Memory;
+use crate::{Memory, WatchId};
 
 /// One thing that can happen next.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -527,6 +530,15 @@ impl World<'_> {
         if let Err(error) = self.memory.take(&option.step, option.fault) {
             self.abort(Stop::Failed(format!("{option} failed: {error}")));
         }
+        match self.memory.watch_violations(false) {
+            Ok(violations) if violations.is_empty() => {}
+            Ok(violations) => {
+                self.abort(Stop::Failed(format!("after {option}: {}", violations.join("; "))))
+            }
+            Err(error) => {
+                self.abort(Stop::Failed(format!("after {option}, reading watches: {error}")))
+            }
+        }
         for invariant in self.invariants {
             if let Err(message) = invariant(self.memory) {
                 self.abort(Stop::Failed(format!("after {option}: {message}")));
@@ -591,6 +603,23 @@ impl World<'_> {
 
     fn name(&self, target: &Address) -> String {
         self.memory.model().object_name(target)
+    }
+
+    /// Watch `target` from its start, as a client does: memory holds the watcher, the
+    /// explorer checks what it receives after every step, and [`Memory::watched`] shows it.
+    pub fn watch(&self, target: &Address, mode: WatchMode) -> Result<WatchId, HostError> {
+        self.act("watch", || self.memory.hold_watch(target, mode))
+    }
+
+    /// Drop a watcher's connection, as a lost network does.
+    pub fn disconnect(&self, watch: WatchId) {
+        self.turn("disconnect");
+        self.memory.drop_held(watch);
+    }
+
+    /// Open a dropped watcher's socket again, from its cursor.
+    pub fn reconnect(&self, watch: WatchId) -> Result<(), HostError> {
+        self.act("reconnect", || self.memory.reconnect_held(watch))
     }
 
     /// Send a command through the front door.
@@ -1095,6 +1124,11 @@ impl Explorer {
 
     /// The checks every settled schedule must pass.
     fn verify(&self, memory: &Memory, reference: Option<&Json>) -> Outcome {
+        match memory.watch_violations(true) {
+            Ok(violations) if violations.is_empty() => {}
+            Ok(violations) => return Outcome::Failed(violations.join("; ")),
+            Err(error) => return Outcome::Failed(format!("reading watches: {error}")),
+        }
         match memory.inbox_violations() {
             Ok(violations) if violations.is_empty() => {}
             Ok(violations) => {

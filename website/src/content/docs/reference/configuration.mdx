@@ -41,7 +41,9 @@ This table is generated from the docs of `gesta_cloudflare::Config`.
 | `GESTA_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 | `GESTA_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
 | `GESTA_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
-| `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
+| `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000); a watch opened with `after` waits as long |
+| `GESTA_WATCH_MAX_SOCKETS` | 1000 | WebSockets one object holds open for watches; past it, a watch is refused with 503 and `Retry-After: 1` |
+| `GESTA_WATCH_MAX_AGE_MS` | 3600000 (1 h) | how long a watch stays open before it closes with `4001` `reauthorize`, so its client passes the Worker's checks again and resumes from its cursor; 1000 to 86400000. Sockets due within a tenth of it close together |
 | `GESTA_FAULT_DELIVER` / `GESTA_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 | `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
 

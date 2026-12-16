@@ -23,6 +23,9 @@ use gesta_host::{
 use sha2::{Digest, Sha256};
 
 mod decide;
+mod watch;
+
+pub use watch::{WatchId, Watcher};
 
 use crate::{
     EPOCH, SqliteConn,
@@ -264,6 +267,18 @@ struct Slot {
     work: Option<(u64, Work)>,
     /// The most events a view key's merge buffer held after a commit ([`Memory::merge_peak`]).
     merge_peak: u64,
+    /// The sockets watching it ([`Memory::watch`]), kept across restarts as the platform
+    /// keeps hibernatable sockets.
+    sockets: Vec<watch::Sock>,
+    /// The scheduling clock (`Inner::now`, unskewed) when this slot was last handed out:
+    /// watch deadlines and alarms use it.
+    wall: Millis,
+    /// Its state at each point it reached while watched, read after each transaction: the
+    /// oracle state frames are checked against ([`Memory::state_at`]).
+    points: BTreeMap<(u32, u64), Json>,
+    /// When its alarm's watch step is next due: now while a socket is behind, else the earliest
+    /// deadline, as its last pass found.
+    watch_at: Option<Millis>,
 }
 
 /// The rest of a background job that spans steps: a fetch the refold asked for, a segment
@@ -301,6 +316,8 @@ const REFOLD: &str = "refold";
 const DISCOVER: &str = "discover";
 const MERGE: &str = "merge";
 const RELEASE: &str = "release";
+/// The alarm's watch step ([`Inner::run_watch`]), as the explorer names it.
+const WATCH: &str = "watch";
 
 /// The order an alarm runs background jobs in: decisions, refold, discover, merge, then archive.
 fn job_rank(job: &str) -> u8 {
@@ -373,6 +390,8 @@ impl Slot {
                 if let Some(at) = applied.alarm {
                     self.alarm = Some(at);
                 }
+                self.record_point();
+                self.push_watches();
                 Ok(applied.value)
             }
             Err(error) => {
@@ -527,6 +546,10 @@ struct Inner {
     /// What each decision attempt's request followed, by attempt: its events' causes, for the
     /// oracle.
     decision_causes: BTreeMap<String, Causes>,
+    /// The next socket's id ([`Memory::watch`]).
+    next_socket: u64,
+    /// Watchers memory holds for the explorer and stories ([`crate::World::watch`]).
+    held: Vec<watch::Held>,
 }
 
 impl Inner {
@@ -539,6 +562,7 @@ impl Inner {
 
     fn slot(&mut self, name: &str) -> Result<&mut Slot, HostError> {
         let now = self.clock(name);
+        let wall = self.now;
         let slot = match self.objects.entry(name.to_string()) {
             btree_map::Entry::Occupied(entry) => entry.into_mut(),
             btree_map::Entry::Vacant(entry) => {
@@ -558,6 +582,10 @@ impl Inner {
                             next: None,
                             work: None,
                             merge_peak,
+                            sockets: Vec::new(),
+                            wall,
+                            points: BTreeMap::new(),
+                            watch_at: None,
                         }
                     }
                 };
@@ -565,6 +593,7 @@ impl Inner {
             }
         };
         slot.now = now;
+        slot.wall = wall;
         Ok(slot)
     }
 
@@ -670,6 +699,26 @@ impl Inner {
             CommandResponse::CommandIdReused { .. } => {}
         }
         Ok(())
+    }
+
+    /// Whether object `name` caught up with `token`, running due alarms until it has or
+    /// nothing is due ([`Memory::read_after`]).
+    fn wait_for(&mut self, name: &str, token: &Token) -> Result<bool, MemoryError> {
+        let mut alarms = 0;
+        loop {
+            if self.slot(name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))? {
+                return Ok(true);
+            }
+            if token.overflowed() {
+                return Ok(false);
+            }
+            let Some(next) = self.next_due(None) else { return Ok(false) };
+            alarms += 1;
+            if alarms >= MAX_ALARMS {
+                return Err(MemoryError::NotSettling(alarms));
+            }
+            self.run_alarm(&next)?;
+        }
     }
 
     /// The object whose alarm runs next. Virtual time jumps straight to work that is waiting
@@ -902,6 +951,7 @@ impl Inner {
             && self.run_merge(name)?
         {
             self.run_archive(name)?;
+            self.run_watch(name)?;
         }
         Ok(summary.delivered)
     }
@@ -1133,6 +1183,11 @@ impl Inner {
                     earliest = Some((*at, name.clone(), lane.clone()));
                 }
             }
+            if let Some(at) = slot.watch_at.filter(|at| *at <= now)
+                && slot.watched()
+            {
+                steps.push((Step::Background { object: name.clone(), job: WATCH.into() }, at));
+            }
             if slot.next.is_none() {
                 let mut jobs: Vec<&(String, Millis)> =
                     jobs.into_iter().filter(|(_, at)| *at <= now).collect();
@@ -1198,11 +1253,13 @@ impl Inner {
                         slot.object = next;
                         slot.model = model;
                         slot.next = None;
+                        slot.drop_connections();
                     }
                     // The new build no longer hosts it: orphaned, as on Cloudflare.
                     Err(_) => {
                         if let Some(mut slot) = self.objects.remove(object) {
                             slot.next = None;
+                            slot.drop_connections();
                             self.orphans.insert(object.clone(), slot);
                         }
                     }
@@ -1244,6 +1301,9 @@ impl Inner {
     fn background_step(&mut self, name: &str, job: &str) -> Result<(), HostError> {
         if job.starts_with('~') {
             return self.local_step(name, job);
+        }
+        if job == WATCH {
+            return self.run_watch(name);
         }
         let now = self.now;
         let next = self.slot(name)?.next.take();
@@ -1558,6 +1618,8 @@ impl Memory {
                 key_cache: KeyCache::new(Limits::default().key_cache, KEY_CACHE_CAPACITY),
                 stepwise: false,
                 decision_causes: BTreeMap::new(),
+                next_socket: 0,
+                held: Vec::new(),
                 model,
             }),
         }
@@ -1622,7 +1684,8 @@ impl Memory {
 
     /// Deploy a new version of the model over the same storage. Objects it no longer hosts are
     /// orphaned, as a removed consumer's Durable Objects are on Cloudflare: kept, unreachable,
-    /// and found as they were by a later build that hosts them again.
+    /// and found as they were by a later build that hosts them again. Every socket is dropped
+    /// (`1006`), as a Worker reload drops hibernated sockets.
     pub fn upgrade(&self, model: Model) {
         let mut inner = self.inner.borrow_mut();
         let model = Arc::new(model);
@@ -1636,6 +1699,7 @@ impl Memory {
         let orphans = std::mem::take(&mut inner.orphans);
         for (name, mut slot) in objects.into_iter().chain(orphans) {
             slot.next = None;
+            slot.drop_connections();
             match host(model.clone(), &name, limits, &vault) {
                 Ok(object) => {
                     slot.object = object;
@@ -1746,21 +1810,7 @@ impl Memory {
     pub fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        let mut alarms = 0;
-        let caught_up = loop {
-            if inner.slot(&name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))? {
-                break true;
-            }
-            if token.overflowed() {
-                break false;
-            }
-            let Some(next) = inner.next_due(None) else { break false };
-            alarms += 1;
-            if alarms >= MAX_ALARMS {
-                return Err(MemoryError::NotSettling(alarms));
-            }
-            inner.run_alarm(&next)?;
-        };
+        let caught_up = inner.wait_for(&name, token)?;
         let snapshot = inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new))?;
         Ok(ReadAfter { snapshot, caught_up })
     }

@@ -64,12 +64,15 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `TooManySubjects` | the command's plain sealed values name more than 16 named subjects | no |
 | `400` | `NoVault` | the command carries a sealed value, and the model declares no vault | no |
 | `400` | bad request | `GET /view/…?reveal=1` on a router without `Router::reveal_views` | no |
+| `400` | `BadWatch` | a watch's `mode` is not `state` or `events`, its `cursor` does not parse or is of the other mode, an events cursor is past the end of the log, or `after` is given to an events watch or an aggregate | no |
 | `400` | `ClientError::BadId`, `TooMany` | `POST /_gesta/touch` named a string that is not a Durable Object id of this namespace, or more than 100 ids | no |
-| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them | no |
-| `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read | no |
+| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, and a view's events watch (`mode=events`) unless it enables `watch_view_events` | no |
+| `404` | `NotWatchable` | a watch named an object that is not a view key or an aggregate instance | no |
+| `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read, its `watch_aggregates` hook refused an aggregate's watch, or its `watch_view_events` hook refused a view key's events watch | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
 | `409` | `PlanChanged` | a backfill run was started with another plan than the one it has: the consumer changed what it reads, or its path, under the same name. Rename it to rebuild it | no |
 | `410` | `Forgotten` | the command seals under a forgotten subject: a named subject after `forget`, or the aggregate's own after `forget_self`. Nothing seals under it again | no |
+| `426` | upgrade required | a `/watch/…` request without `Upgrade: websocket` | no |
 | `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB (over 120 KiB to a queue), send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `GESTA_MAX_COMMIT_BYTES` of storage; nothing was written | no |
 | `500` | `Panicked` | domain code panicked; the transaction was rolled back | no |
 | `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
@@ -89,6 +92,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `503` | `Pending` | the decision under this `Idempotency-Key` is held and not decided yet; the primary finishes it | yes, `defer` 1000 (`Retry-After: 1`) |
 | `503` | `Contended` | every attempt of the decision (8) met a held instance, or one whose version moved since it was read | yes |
 | `503` | `Unreachable` | a decision's participant did not answer, or answered something that is not an answer | yes |
+| `503` | `TooManyWatchers` | the object holds `GESTA_WATCH_MAX_SOCKETS` (1,000) watch sockets already | yes, `defer` 1000 (`Retry-After: 1`) |
 | `503` | `UnknownTarget` | a backfill message named a consumer the object's build does not route to: the object still runs an older build, during a rollout | yes, `defer` 30000 |
 | `507` | `StorageFull` | the object's storage has reached `GESTA_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
 
@@ -105,6 +109,21 @@ A panic answers `500` only in Workers built with `worker-build --panic-unwind` (
 [`DomainWorker`](/reference/providers/domain-worker/) builds them). Built without it, a panic traps
 the wasm instance and the request never answers. Domain code must not panic.
 :::
+
+## Watch close codes
+
+A watch that upgraded ends with a WebSocket close code, not a status:
+
+| code | reason | cause | the client |
+|---|---|---|---|
+| `4001` | `reauthorize` | the socket reached `GESTA_WATCH_MAX_AGE_MS` (1 h) | resumes from its cursor |
+| `1001` | going away | the object is shutting down, for an update or an eviction | resumes from its cursor |
+| `1006` | none | the connection dropped without a close frame | resumes from its cursor |
+| `1011` | `send failed`, or the pass's error | a frame could not be sent, or the push pass failed | resumes from its cursor |
+| `1003` | `a watch accepts only ping` | the client sent something other than `ping` | stops |
+
+`gesta-client`'s `HttpWatcher` resumes on the first four codes by itself. See
+[Watching](/guides/watching/#close-codes).
 
 ## Retrying
 

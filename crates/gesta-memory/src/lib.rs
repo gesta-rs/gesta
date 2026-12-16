@@ -29,7 +29,9 @@ mod story;
 pub use archive::ArchiveFaults;
 pub use explore::{Bounds, Explored, Explorer, Failure, Fault, Step, World};
 pub use gesta_host::Limits;
-pub use memory::{Crash, Faults, JournalEntry, Memory, MemoryError, Origin, Settled};
+pub use memory::{
+    Crash, Faults, JournalEntry, Memory, MemoryError, Origin, Settled, WatchId, Watcher,
+};
 pub use sqlite::SqliteConn;
 pub use story::{Story, Then};
 

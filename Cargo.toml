@@ -68,6 +68,8 @@ hmac = "0.13"
 rpassword = "7"
 zeroize = "1"
 tokio = { version = "1", default-features = false }
+# WebSockets for gesta-client's watches (rustls, the platform's roots, as reqwest has them).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 # Blocking HTTP client for native tests that drive Workers (wrangler dev or deployed).
 ureq = { version = "3", features = ["json"] }
 

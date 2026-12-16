@@ -12,7 +12,10 @@ use gesta_core::{
     bindings::{Binding, D1, Queue},
     sealed::{self, SEALED},
 };
-use gesta_host::{CommandRequest, CommandResponse, DecideRequest, Limits, Revealed, reveal};
+use gesta_host::{
+    CommandRequest, CommandResponse, DecideRequest, Limits, Revealed, reveal,
+    watch::{Frame, Mode},
+};
 use serde::Serialize;
 
 use crate::{Faults, JournalEntry, Memory, Origin};
@@ -205,6 +208,16 @@ impl Story {
     pub fn forget(self, subject: &str) -> Self {
         self.memory.forget(subject).unwrap_or_else(|e| panic!("story: forget {subject}: {e}"));
         self.settle("forget");
+        self
+    }
+
+    /// Watch view key `V/key`'s state from here on, as a client does; assert what it showed
+    /// with [`Then::then_watched`].
+    pub fn watch_view<V: View>(self, key: &str) -> Self {
+        let address = Address::view(V::NAME, key);
+        self.memory
+            .hold_watch(&address, Mode::State)
+            .unwrap_or_else(|e| panic!("story: watch_view {address}: {e}"));
         self
     }
 
@@ -563,6 +576,27 @@ impl<C: Command> Then<C> {
         let actual = opened(self.memory(), actual);
         if actual != expected {
             panic!("story: then_view {address}:\n  expected {expected}\n  actual   {actual}");
+        }
+        self
+    }
+
+    /// Every watch of view key `V/key` ([`Story::watch_view`]) showed exactly these states, in
+    /// order, from the one it opened with.
+    pub fn then_watched<V: View>(
+        self,
+        key: &str,
+        states: impl IntoIterator<Item = V::State>,
+    ) -> Self {
+        let address = Address::view(V::NAME, key);
+        let expected = Json::Array(states.into_iter().map(|state| json(&state)).collect());
+        let shown = self.memory().watched(&address).into_iter().filter_map(|frame| match frame {
+            Frame::State { state, .. } => Some(opened(self.memory(), state)),
+            Frame::Events { .. } | Frame::Live { .. } => None,
+        });
+        let actual = Json::Array(shown.collect());
+        if actual != expected {
+            let name = self.memory().model().object_name(&address);
+            panic!("story: then_watched {name}:\n  expected {expected}\n  actual   {actual}");
         }
         self
     }

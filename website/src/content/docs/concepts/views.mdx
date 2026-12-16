@@ -70,6 +70,9 @@ A view is updated after the command commits, by a delivery from the aggregate's 
 right after a command may not show it yet. To read your own write, read after the receipt's
 [consistency token](/concepts/consistency-tokens/).
 
+A client can also watch a key over a WebSocket at `GET /watch/view/{view}/{key}`: the key's object
+sends its state after each change, or its inbox as it grows. See [Live views](/concepts/live-views/).
+
 A view keeps [sealed values](/concepts/sealed-values/) as the boxes its events carry, and a read
 answers them as boxes. `GET /view/{view}/{key}?reveal=1` answers them opened, where the Worker's
 `Router::reveal_views` hook allows it. A view's `keys` see only boxes, so a key never depends on a

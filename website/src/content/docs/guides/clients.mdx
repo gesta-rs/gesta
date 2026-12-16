@@ -95,6 +95,14 @@ subject for good. `Http` sends both through the admin routes (`POST /_gesta/reve
 through `GET /view/{view}/{key}?reveal=1`, which the Worker serves only behind its
 `Router::reveal_views` hook. See [Sealed values](/concepts/sealed-values/#reveal).
 
+## Watch
+
+`gesta_host::Watch` sits beside `Domain`: `watch(&address, mode, cursor, after)` opens a watch of
+a view key or an aggregate, and the watcher's `next()` returns its frames. `WatchExt` adds the typed
+`watch_view::<V>(key)` and `watch_events::<A>(id)`, and `WatcherExt` the typed `next_state::<T>()`
+and `next_events::<A>()`. `Memory` and `Http` implement it; a Worker's `Client` forwards a watch's
+upgrade to its object. See [Watching](/guides/watching/).
+
 ## Errors
 
 Every implementation's error is a `DomainError`. `status()` is the HTTP status the error answers

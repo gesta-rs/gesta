@@ -40,7 +40,11 @@ pub(crate) fn encode<T: Serialize>(what: impl fmt::Display, value: &T) -> Result
 
 /// Decode an event of `A` as stored at revision `rev` of `kind`: the one place stored events are
 /// read, so every reader upcasts them the same way.
-fn decode_stored<A: Aggregate>(kind: &str, rev: u32, payload: &Json) -> Result<A::Event, KitError> {
+pub fn decode_stored<A: Aggregate>(
+    kind: &str,
+    rev: u32,
+    payload: &Json,
+) -> Result<A::Event, KitError> {
     let upcasters = <A::Event as Event>::upcasters();
     let (read, payload) = crate::upcast::upcast(upcasters, A::NAME, kind, rev, payload)?;
     let event: A::Event = decode(format_args!("{} event {kind}", A::NAME), &payload)?;

@@ -3,11 +3,16 @@
 //!
 //! Besides the [`Router`]'s routes, `GET /id?kind=&name=&key=` answers `{"id": …}`: an object's
 //! Durable Object id, so the suite can wake objects by id (`POST /_gesta/touch`). Every view
-//! reads revealed with `?reveal=1`, which a real Worker allows only to callers it trusts.
+//! reads revealed with `?reveal=1`, which a real Worker allows only to callers it trusts. Every
+//! aggregate but `Profile` can be watched, and the events of every view but `Profiles`, so the
+//! suite sees each hook refuse one with `403`.
 
 use gesta_cloudflare::{Client, Router};
-use gesta_conformance::fixture;
-use gesta_core::{Address, ObjectKind};
+use gesta_conformance::fixture::{
+    self,
+    profile::{Profile, Profiles},
+};
+use gesta_core::{Address, Aggregate, ObjectKind, View};
 use worker::{Context, Env, Request, Response, Result, event};
 
 gesta_cloudflare::export_model!(class = ConformanceDomain, model = fixture::model);
@@ -21,7 +26,15 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if req.path() == "/id" {
         return object_id(&client, &req);
     }
-    Router::new(&client).admin(true).reveal_views(|_, _, _| true).serve(req).await
+    let profile = <Profile as Aggregate>::NAME;
+    let profiles = <Profiles as View>::NAME;
+    Router::new(&client)
+        .admin(true)
+        .reveal_views(|_, _, _| true)
+        .watch_aggregates(|_, aggregate, _| aggregate != profile)
+        .watch_view_events(|_, view, _| view != profiles)
+        .serve(req)
+        .await
 }
 
 fn object_id(client: &Client, req: &Request) -> Result<Response> {

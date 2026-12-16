@@ -7,14 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Native only. HTTP runs on the caller's tokio runtime.
+# Native only. HTTP and watches run on the caller's tokio runtime.
 [dependencies]
+futures-util = { workspace = true, features = ["sink"] }
 gesta-core = { workspace = true }
 gesta-host = { workspace = true }
 reqwest = { workspace = true }
+tokio = { workspace = true, features = ["net", "time"] }
+tokio-tungstenite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }

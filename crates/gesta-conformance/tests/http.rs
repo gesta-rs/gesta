@@ -12,9 +12,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use gesta_client::{Domain, DomainError, DomainExt, Error, Http, Sent};
+use futures_util::{SinkExt, StreamExt};
+use gesta_client::{
+    Cursor, Domain, DomainError, DomainExt, Error, Frame, Http, HttpWatcher, Mode, Sent, Watch,
+    Watcher,
+};
 use gesta_conformance::{
-    Failure, Harness, failure,
+    Failure, Harness, WatchReply, failure,
     fixture::{self, Credit, Ledger, Panic, Totals},
     run_all,
 };
@@ -121,7 +125,86 @@ impl Domain for Worker {
     }
 }
 
+/// How long a watch frame may take: a delivery under injected faults backs off for a while.
+const FRAME_WITHIN: Duration = Duration::from_secs(30);
+
+impl Watch for Worker {
+    type Error = Error;
+    type Watcher<'a> = Timed;
+
+    async fn watch(
+        &self,
+        target: &Address,
+        mode: Mode,
+        cursor: Option<Cursor>,
+        after: Option<&Token>,
+    ) -> Result<Timed, Error> {
+        Ok(Timed(Watch::watch(&self.http, target, mode, cursor, after).await?))
+    }
+}
+
+/// An [`HttpWatcher`] whose `next` gives up after [`FRAME_WITHIN`]: a real watch waits for as
+/// long as its key stays quiet, and a scenario must not.
+struct Timed(HttpWatcher);
+
+impl Watcher for Timed {
+    type Error = Error;
+
+    async fn next(&mut self) -> Option<Result<Frame, Error>> {
+        match tokio::time::timeout(FRAME_WITHIN, self.0.next()).await {
+            Ok(next) => next,
+            Err(_) => Some(Err(Error::Transport(format!(
+                "no frame within {FRAME_WITHIN:?} ({:?})",
+                self.0
+            )))),
+        }
+    }
+
+    fn cursor(&self) -> Option<Cursor> {
+        self.0.cursor()
+    }
+}
+
 impl Harness for Worker {
+    async fn send_on_watch(&self, target: &Address, text: &str) -> Result<WatchReply, Failure> {
+        let fail = |error: String| Failure { status: 0, error };
+        let url = format!(
+            "{}/watch/view/{}/{}?mode=state",
+            self.http.url().replacen("http", "ws", 1),
+            segment(&target.name),
+            segment(&target.key)
+        );
+        let exchange = async {
+            let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str())
+                .await
+                .map_err(|e| fail(format!("upgrade: {e}")))?;
+            // The first frame: the socket is open and served.
+            socket
+                .next()
+                .await
+                .ok_or_else(|| fail("no first frame".into()))?
+                .map_err(|e| fail(e.to_string()))?;
+            socket.send(text.into()).await.map_err(|e| fail(format!("send: {e}")))?;
+            loop {
+                match socket.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(reply))) => {
+                        return Ok(WatchReply::Text(reply.to_string()));
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame))) => {
+                        let code = frame.map_or(1005, |frame| u16::from(frame.code));
+                        return Ok(WatchReply::Closed(code));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(fail(error.to_string())),
+                    None => return Ok(WatchReply::Closed(1006)),
+                }
+            }
+        };
+        tokio::time::timeout(FRAME_WITHIN, exchange)
+            .await
+            .map_err(|_| fail(format!("no answer within {FRAME_WITHIN:?}")))?
+    }
+
     async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Failure> {
         self.http.read_revealed(target).await.map_err(failure)
     }
@@ -309,4 +392,57 @@ async fn a_flagged_token_answers_reads_at_once_and_orders_commands() {
     let sent = worker.send::<Ledger, Credit>(&ledger, &credit, "c2").after(&flagged).await;
     let Ok(Sent::Accepted { receipt: second, .. }) = sent else { panic!("{sent:?}") };
     assert!(second.hlc > first.hlc, "{second:?}");
+}
+
+/// What the Router refuses before a watch reaches its object: no upgrade (`426`), an aggregate
+/// its hook refuses (`403`), a bad query (`400`), and a view the model does not have (`404`).
+/// A watch typed through `WatchExt` decodes its frames.
+#[tokio::test]
+#[ignore = "needs the conformance Worker running (see the module docs)"]
+async fn the_router_refuses_watches_it_cannot_serve() {
+    use gesta_client::{WatchExt, WatcherExt};
+    use gesta_conformance::fixture::{
+        TotalsState,
+        profile::{Profile, Profiles},
+    };
+
+    let worker = Worker::from_env();
+    let ledger = format!("{}-router-watch:l", worker.run);
+    worker.credit(&ledger, "c1", 4).await.unwrap();
+
+    let plain = format!("/watch/view/Totals/{}", segment(&ledger));
+    let refused = worker.http.get::<serde_json::Value>(&plain).await.unwrap_err();
+    assert_eq!(refused.status(), 426, "{refused}");
+
+    let profile = Address::aggregate(<Profile as gesta_core::Aggregate>::NAME, "p-1");
+    let refused = Watch::watch(&worker.http, &profile, Mode::State, None, None).await.unwrap_err();
+    assert_eq!(refused.status(), 403, "{refused}");
+
+    let target = Address::view("Totals", &ledger);
+    let bad = Cursor::State { rev: 1, version: 1 };
+    let refused = Watch::watch(&worker.http, &target, Mode::Events, Some(bad), None).await;
+    assert_eq!(refused.unwrap_err().status(), 400);
+
+    // A view key's inbox holds its sources' events, so an events watch of one needs the router's
+    // `watch_view_events` hook, which refuses `Profiles`. Its state is what a read shows.
+    let profiles = Address::view(<Profiles as gesta_core::View>::NAME, "p-1");
+    let refused =
+        Watch::watch(&worker.http, &profiles, Mode::Events, None, None).await.unwrap_err();
+    assert_eq!(refused.status(), 403, "{refused}");
+    let mut state = Watch::watch(&worker.http, &profiles, Mode::State, None, None).await.unwrap();
+    let first = tokio::time::timeout(FRAME_WITHIN, state.next()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(first, Frame::State { version: 0, .. }), "{first:?}");
+
+    let nowhere = Address::view("Nowhere", "k");
+    let refused = Watch::watch(&worker.http, &nowhere, Mode::State, None, None).await.unwrap_err();
+    assert_eq!(refused.status(), 404, "{refused}");
+
+    // Typed: the key's state as `Totals` holds it.
+    let mut watcher = worker.http.watch_view::<Totals>(&ledger).await.unwrap();
+    let first = tokio::time::timeout(FRAME_WITHIN, watcher.next_state::<TotalsState>())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((first.version, first.state.balance, first.caught_up), (1, 4, true));
 }

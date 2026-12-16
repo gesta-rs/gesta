@@ -65,7 +65,7 @@ pub use kit::{
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,
-    ProjectionBuilder, VaultManifest, ViewBuilder,
+    ProjectionBuilder, VaultManifest, ViewBuilder, decode_stored,
 };
 pub use projection::{
     MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,

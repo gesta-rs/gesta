@@ -40,9 +40,12 @@ use crate::{
 };
 
 mod decide;
+mod watch;
 
 /// After a failed drain (storage error, not a delivery failure), try again this much later.
 const DRAIN_RETRY_MS: Millis = 5_000;
+/// The error of a watch asked for without `Upgrade: websocket` (426).
+const UPGRADE_REQUIRED: &str = "a watch needs a websocket upgrade (Upgrade: websocket)";
 
 /// The Durable Object side: one instance per object (aggregate instance, view key, policy key),
 /// all of one class per model. Use it through [`crate::export_model!`].
@@ -64,6 +67,11 @@ pub struct Host {
     draining: Cell<bool>,
     again: Cell<bool>,
     deliveries: Deliveries,
+    /// The earliest deadline among the object's sockets (`Some(None)`: no sockets), or `None`
+    /// until read from their attachments. No alarm is set later than it.
+    floor: Cell<Option<Option<Millis>>>,
+    /// The alarm this instance set last (`Some(None)`: none pending), or `None` if unknown.
+    armed: Cell<Option<Option<Millis>>>,
 }
 
 // `panic = "unwind"` builds (`worker-build --panic-unwind`) require the exported class to be
@@ -74,7 +82,8 @@ pub struct Host {
 // - `vault` is set once, whole; `keys` is a cache, changed under short borrows;
 // - `draining` is reset by `DrainLease`'s `Drop`, which runs while unwinding;
 // - `again` is a hint, reset at the start of every lap;
-// - `deliveries` only counts and wakes: a stale count or waker costs a spurious re-check.
+// - `deliveries` only counts and wakes: a stale count or waker costs a spurious re-check;
+// - `floor` and `armed` are hints: a stale one costs an early alarm or one more `setAlarm`.
 impl std::panic::UnwindSafe for Host {}
 impl std::panic::RefUnwindSafe for Host {}
 
@@ -93,6 +102,8 @@ enum Failure {
     BadRequest(String),
     NotFound(String),
     Internal(String),
+    /// A watch asked for without `Upgrade: websocket`.
+    UpgradeRequired,
 }
 
 impl From<HostError> for Failure {
@@ -110,6 +121,7 @@ impl Failure {
             Failure::BadRequest(error) => error_response(400, error, false, None),
             Failure::NotFound(error) => error_response(404, error, false, None),
             Failure::Internal(error) => error_response(500, error, false, None),
+            Failure::UpgradeRequired => error_response(426, UPGRADE_REQUIRED, false, None),
         }
     }
 
@@ -126,6 +138,7 @@ impl Failure {
         match self {
             Failure::Host(error) => error.to_string(),
             Failure::BadRequest(e) | Failure::NotFound(e) | Failure::Internal(e) => e.clone(),
+            Failure::UpgradeRequired => UPGRADE_REQUIRED.to_string(),
         }
     }
 }
@@ -164,6 +177,8 @@ impl Host {
             draining: Cell::new(false),
             again: Cell::new(false),
             deliveries: Deliveries::default(),
+            floor: Cell::new(None),
+            armed: Cell::new(None),
         }
     }
 
@@ -179,6 +194,8 @@ impl Host {
     pub async fn alarm(&self) -> worker::Result<Response> {
         // One drain at a time per object. If another alarm arrives meanwhile, the running drain
         // takes another lap instead of the two planning the same rows.
+        // This alarm fired: none is pending until something sets one.
+        self.armed.set(Some(None));
         if self.draining.replace(true) {
             self.again.set(true);
             return Response::ok("already draining");
@@ -186,18 +203,27 @@ impl Host {
         let outcome = {
             let _lease = DrainLease(&self.draining);
             self.load_vault().await;
+            let started = now();
             match self.drain().await {
-                Ok(()) => self.background().await,
+                Ok(()) => match self.background().await {
+                    Ok(()) => self.watch_step(started).await,
+                    failed => failed,
+                },
                 failed => failed,
             }
         };
         if let Err(failure) = outcome {
             console_error!("{}: alarm failed: {}", self.label(), failure.describe());
-            if let Err(error) = self
-                .raw_storage()
-                .and_then(|raw| set_alarm(&raw, now() + DRAIN_RETRY_MS).map_err(Failure::Host))
-            {
-                console_error!("{}: cannot re-arm the alarm: {}", self.label(), error.describe());
+            let at = now() + DRAIN_RETRY_MS;
+            match self.raw_storage().and_then(|raw| set_alarm(&raw, at).map_err(Failure::Host)) {
+                Ok(()) => self.armed.set(Some(Some(at))),
+                Err(error) => {
+                    console_error!(
+                        "{}: cannot re-arm the alarm: {}",
+                        self.label(),
+                        error.describe()
+                    )
+                }
             }
         }
         Response::ok("drained")
@@ -230,11 +256,8 @@ impl Host {
                 let request: DeliverRequest = body(req).await?;
                 // An unknown or misaddressed object fails the whole delivery, not item by item.
                 self.object()?;
-                let response = self.receive_all(&request.items, now).await;
-                if response.outcomes.iter().any(|o| matches!(o, ItemOutcome::Delivered { .. })) {
-                    self.deliveries.applied();
-                }
-                ok(&response)
+                // Each delivery that wrote woke the reads waiting here ([`Host::tx`]).
+                ok(&self.receive_all(&request.items, now).await)
             }
             (Method::Post, protocol::DECIDE) => {
                 let request: DecideRequest = body(req).await?;
@@ -268,6 +291,7 @@ impl Host {
                     ok(&self.read_after(Rc::new(token), wait.min(MAX_READ_WAIT)).await?)
                 }
             },
+            (Method::Get, protocol::WATCH) => self.open_watch(req, &query).await,
             (Method::Get, protocol::EVENTS) => {
                 let number = |name: &str, default: u64| {
                     query.get(name).map_or(Ok(default), |v| {
@@ -347,10 +371,17 @@ impl Host {
     }
 
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
-    /// Deliveries keep arriving meanwhile: Durable Objects interleave requests at awaits that are
-    /// not storage operations, and each applied delivery wakes the wait for a re-check. An
-    /// overflowed token ([`Token::overflowed`]) never catches up: it answers at once.
     async fn read_after(&self, token: Rc<Token>, wait: Duration) -> Result<ReadAfter, Failure> {
+        let caught_up = self.caught_up_within(token, wait).await?;
+        let snapshot = self.tx(|db, object| object.read(db).map(Applied::new))?;
+        Ok(ReadAfter { snapshot, caught_up })
+    }
+
+    /// Whether this view key applies what `token` lists within `wait`. Deliveries keep arriving
+    /// meanwhile: Durable Objects interleave requests at awaits that are not storage operations,
+    /// and each transaction that writes wakes the wait for a re-check ([`Host::tx`]). An
+    /// overflowed token ([`Token::overflowed`]) never catches up: it answers at once.
+    async fn caught_up_within(&self, token: Rc<Token>, wait: Duration) -> Result<bool, Failure> {
         let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         loop {
             let applied = self.deliveries.next();
@@ -359,8 +390,7 @@ impl Host {
                 self.tx(move |db, object| object.caught_up(db, &check).map(Applied::new))?;
             let remaining = deadline.saturating_sub(now());
             if caught_up || remaining == 0 || token.overflowed() {
-                let snapshot = self.tx(|db, object| object.read(db).map(Applied::new))?;
-                return Ok(ReadAfter { snapshot, caught_up });
+                return Ok(caught_up);
             }
             select(pin!(applied), pin!(Delay::from(Duration::from_millis(remaining)))).await;
         }
@@ -458,17 +488,43 @@ impl Host {
         }
     }
 
-    /// Run `work` in one storage transaction (see [`transaction`]).
+    /// Run `work` in one storage transaction (see [`transaction`]). Once it commits, if it
+    /// wrote, the reads waiting here re-check, and the push pass sends watchers what is due:
+    /// a rolled-back state is never pushed.
     fn tx<T: 'static>(
         &self,
         work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<T, Failure> {
+        let (value, wrote) = self.transact(work)?;
+        if wrote {
+            self.deliveries.applied();
+            self.push();
+        }
+        Ok(value)
+    }
+
+    /// Run `work` in one storage transaction, its alarm no later than the earliest socket
+    /// deadline. Returns its value and whether it wrote. Runs no push pass: the pass itself
+    /// runs in these.
+    fn transact<T: 'static>(
+        &self,
+        work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
+    ) -> Result<(T, bool), Failure> {
         let object = self.object()?;
+        let floor = self.watch_floor();
         let db = DoSql::new(self.state.storage().sql());
+        let written = db.written();
         let storage = self.raw_storage()?;
         let alarms = self.raw_storage()?;
         let inner = object.clone();
-        let result = transaction(&storage, alarms, move || work(&db, &inner));
+        let result = transaction(&storage, alarms, floor, move || work(&db, &inner)).map(
+            |(value, alarm)| {
+                if let Some(at) = alarm {
+                    self.armed.set(Some(Some(at)));
+                }
+                value
+            },
+        );
         let warnings = object.take_warnings();
         if result.is_ok() && warnings.dropped_marks > 0 {
             console_warn!(
@@ -502,14 +558,16 @@ impl Host {
                 let (db, at) = (DoSql::new(self.state.storage().sql()), now());
                 let inner = object.clone();
                 let (storage, alarms) = (self.raw_storage()?, self.raw_storage()?);
-                if let Err(error) =
-                    transaction(&storage, alarms, move || inner.schedule_refold(&db, at))
-                {
-                    console_error!("{}: cannot schedule the refold: {error}", self.label());
+                match transaction(&storage, alarms, floor, move || inner.schedule_refold(&db, at)) {
+                    Ok((_, Some(at))) => self.armed.set(Some(Some(at))),
+                    Ok((_, None)) => {}
+                    Err(error) => {
+                        console_error!("{}: cannot schedule the refold: {error}", self.label())
+                    }
                 }
             }
         }
-        Ok(result?)
+        Ok((result?, written.get() > 0))
     }
 
     /// The model's archive, if it has one.

@@ -1,0 +1,14 @@
+[package]
+name = "spike-ws-hibernate"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "M14 spike: hibernatable WebSockets in a Rust Durable Object, through the raw bindings"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

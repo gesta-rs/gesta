@@ -1,0 +1,97 @@
+---
+title: Watching
+description: How an object pushes frames to its watchers after each transaction, keeps each socket's cursor in its attachment so watches survive hibernation, and wakes its alarm only for what is due.
+sidebar:
+  order: 13
+---
+
+A watch is a WebSocket held by the object it watches. The object writes nothing for it: a socket's
+cursor and deadline live in the socket's **attachment**, which the platform keeps with the socket. This
+page says how frames are planned, sent and resumed. [Live views](/concepts/live-views/) says what a
+watcher sees.
+
+## The point
+
+Each object has a **point**: its `rev` and its `version` in `gesta_meta`. A view key's version counts
+the events it applied; an aggregate's counts its events. A key never written is at version 0 under the
+current `rev`. Reading the point is one read of one row.
+
+A socket is behind when its cursor is not the point. In state mode the cursor is the `{rev, version}`
+of the last frame. In events mode it is the last position sent.
+
+## The push pass
+
+After every transaction that writes, once it has committed, the platform runs a **push pass**:
+
+1. It reads the point and every open socket's attachment.
+2. `gesta_host::watch` plans at most one push per socket: a state frame, a page of entries, `Live`,
+   a segment to fetch, or a close.
+3. It sends each frame, then writes the socket's new attachment.
+
+The pass never runs inside the transaction, so a rolled-back state is never pushed. It runs after a
+command, a delivery, a release from parking, a merge step and a refold alike. The same pass wakes reads
+waiting after a token.
+
+Planning is shared code over `SqlConn`, so memory and Cloudflare plan the same frames. A state frame's
+snapshot is read once per pass, however many sockets want it. Sockets at the same position share a
+page.
+
+## Pages and the archive
+
+An events watch behind its point gets the next page of its log: 100 entries or 1 MiB, whichever
+comes first. Archived entries come from their segment in R2. A segment is fetched between
+transactions, never inside one, and the page is planned from it. One pass sends a socket one page, so
+a long replay advances one page per pass, and the alarm runs the next pass while a socket is still
+behind.
+
+## At least once
+
+A frame is sent before its socket's attachment is written. An object that stops between the two sends
+the frame again on its next pass, from the old cursor. Every watcher keeps its own cursor and drops
+a frame its cursor already covers: a state frame at or below its `{rev, version}`, an entry at or
+below its position. The frames it keeps are gap-free and in order.
+
+## Hibernation
+
+Nothing about a socket lives in the object's memory. A hibernated object is evicted with its sockets
+open; the next message, alarm or request wakes it, and it finds its sockets with `getWebSockets()`. The
+object answers `ping` with `pong` through the runtime's auto-response, which does not wake it.
+
+`export_model!` implements all three socket handlers, because the trait's defaults panic. Any message
+other than `ping` closes the socket with `1003`. Every socket call goes through bindings that return
+`Result`.
+
+## The alarm
+
+The object re-arms its alarm at the earliest of three times:
+
+- its other due work (outbox rows, timers, jobs);
+- now, if a socket is behind;
+- the earliest socket deadline.
+
+`setAlarm` writes a row, so the object calls it only when that time changes.
+
+A socket's deadline is its connect time plus `GESTA_WATCH_MAX_AGE_MS` (an hour). At a deadline, the
+alarm closes every socket whose deadline falls within a tenth of the maximum age of it, with `4001`
+"reauthorize". The object therefore wakes about 10 times per maximum age to close sockets, however
+many it holds. The client reconnects from its cursor, and the Worker checks its authorization again.
+
+## Connecting
+
+The Worker front checks the request as it checks a read. It asks the router's hook for an
+aggregate's watch (`watch_aggregates`) and for a view key's events (`watch_view_events`): 404
+without one, 403 when it refuses. It sends the object the mode, cursor and token it parsed, never
+the client's query. The object:
+
+1. refuses a bad query (400), a staged refold (503, `Retry-After: 5`) and a socket past
+   `GESTA_WATCH_MAX_SOCKETS` (503, `Retry-After: 1`);
+2. with `after`, waits as a read after the token does, up to `GESTA_READ_WAIT_MS`;
+3. accepts the socket with its attachment;
+4. runs a push pass, so its first frames are queued before the handshake completes;
+5. answers `101`.
+
+## What it costs
+
+A push and a connect write no rows. The alarm writes one row each time its time changes. Every pass
+reads each socket's attachment, which bounds sockets per object at 1,000 by default. The platform
+allows 32,768.

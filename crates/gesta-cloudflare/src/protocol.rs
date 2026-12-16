@@ -16,6 +16,8 @@ pub(crate) const RECORD: &str = "/record";
 pub(crate) const DELIVER: &str = "/deliver";
 pub(crate) const READ: &str = "/read";
 pub(crate) const EVENTS: &str = "/events";
+/// Open a watch: the client's upgrade request, passed through ([`forward`]).
+pub(crate) const WATCH: &str = "/watch";
 pub(crate) const DEAD: &str = "/dead";
 pub(crate) const PENDING: &str = "/pending";
 pub(crate) const STORAGE: &str = "/storage";
@@ -182,6 +184,31 @@ pub(crate) async fn call<B: Serialize, R: DeserializeOwned>(
         Err(_) => (format!("{text:.200}"), status >= 500, None),
     };
     Err(CallError::Status { status, error, retryable, defer })
+}
+
+/// Whether `req` asks for a WebSocket (`Upgrade: websocket`).
+pub(crate) fn upgrades(req: &Request) -> bool {
+    let upgrade = req.headers().get("upgrade").ok().flatten();
+    upgrade.is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+/// Pass a client's request through to an object at `path`, its headers with it (a WebSocket
+/// upgrade's `Upgrade` and `Sec-WebSocket-*`), and return the object's answer untouched: a `101`
+/// with its socket, or a refusal.
+pub(crate) async fn forward(
+    stub: &Stub,
+    req: &Request,
+    path: &str,
+    timeout: Duration,
+) -> Result<Response, CallError> {
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get).with_headers(req.headers().clone());
+    let request = Request::new_with_init(&format!("{ORIGIN}{path}"), &init)
+        .map_err(|e| CallError::Transport(e.to_string()))?;
+    match select(pin!(stub.fetch_with_request(request)), pin!(Delay::from(timeout))).await {
+        Either::Left((answer, _)) => answer.map_err(|e| CallError::Transport(e.to_string())),
+        Either::Right(((), _)) => Err(CallError::Timeout(timeout.as_millis())),
+    }
 }
 
 fn build_request<B: Serialize>(

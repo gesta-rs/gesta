@@ -2,13 +2,14 @@ use gesta_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
 use gesta_host::{
     CommandRequest, CommandResponse, DecideRequest, Domain, RevealRequest, RevealResponse,
     Snapshot, Token, reveal,
+    watch::{Cursor, Mode},
 };
 use serde::{Deserialize, Serialize};
-use worker::{Method, Request, Response};
+use worker::{Method, Request, Response, Url};
 
 use crate::{
     Client, ClientError,
-    protocol::{error_response, json_response},
+    protocol::{error_response, json_response, upgrades},
 };
 
 /// Header carrying a command's idempotency key. Required: a resend must reuse it.
@@ -29,6 +30,8 @@ pub const AFTER: &str = "gesta-after";
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `GESTA_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
 /// | `GET /view/{view}/{key}?reveal=1` (with `after` or without) | as above, each sealed value in the state replaced by its plaintext, or by its `forgotten` form. Only with [`Router::reveal_views`]: `400` without it, `403` when its hook refuses, `502` naming the subject when a value cannot be revealed |
+/// | `GET /watch/view/{view}/{key}?mode=&cursor=&after=` + `Upgrade: websocket` | `101` a WebSocket that pushes the key's frames ([`gesta_host::watch::Frame`]) as JSON text. `mode=state` (the default) sends the state after each change; `mode=events` replays the key's inbox, then follows it, only with [`Router::watch_view_events`] (`404` without it, `403` when its hook refuses): an inbox holds its sources' events. `cursor` resumes after the last frame the client holds; `after={token}`, on a state watch only, waits as a read after a token does, and the first frame says whether the key caught up. `400` for a bad mode, cursor or token or a cursor past the log's end; `426` without the upgrade; `503` + `Retry-After` while a refold runs or when the object holds `GESTA_WATCH_MAX_SOCKETS` sockets. The socket accepts only `ping` (answered `pong`; anything else closes it with `1003`) and closes with `4001` at `GESTA_WATCH_MAX_AGE_MS`, or `1011` when a push fails: reconnect with the cursor |
+/// | `GET /watch/aggregate/{aggregate}/{id}?mode=&cursor=` + `Upgrade: websocket` | as above, for an aggregate instance and its event log. Only with [`Router::watch_aggregates`]: `404` without it, `403` when its hook refuses |
 ///
 /// With [`Router::admin`], also the routes below. They expose every object's state: enable them
 /// only for tests and operators. `{kind}` is `agg`, `view`, `policy` or `saga`.
@@ -54,7 +57,9 @@ pub struct Router<'a> {
     client: &'a Client,
     admin: bool,
     context: Context,
-    reveal_views: Option<RevealHook<'a>>,
+    reveal_views: Option<Hook<'a>>,
+    watch_aggregates: Option<Hook<'a>>,
+    watch_view_events: Option<Hook<'a>>,
 }
 
 /// A command's or decision's outcome: `200` accepted, `422` rejected, `409` id reused.
@@ -67,8 +72,10 @@ fn outcome(response: &CommandResponse) -> Result<Response, Failure> {
     json_response(response, status).map_err(|e| Failure::BadRequest(e.to_string()))
 }
 
-/// Whether a request may read view `view`'s key `key` revealed ([`Router::reveal_views`]).
-type RevealHook<'a> = Box<dyn Fn(&Request, &str, &str) -> bool + 'a>;
+/// Whether a request may read view `view`'s key `key` revealed ([`Router::reveal_views`]),
+/// watch aggregate `aggregate`'s instance `id` ([`Router::watch_aggregates`]), or watch the
+/// events view `view`'s key `key` applied ([`Router::watch_view_events`]).
+type Hook<'a> = Box<dyn Fn(&Request, &str, &str) -> bool + 'a>;
 
 enum Failure {
     Client(ClientError),
@@ -76,6 +83,8 @@ enum Failure {
     Forbidden(String),
     NotFound(String),
     BadGateway(String),
+    /// A watch asked for without `Upgrade: websocket`.
+    UpgradeRequired,
 }
 
 impl From<ClientError> for Failure {
@@ -86,7 +95,15 @@ impl From<ClientError> for Failure {
 
 impl<'a> Router<'a> {
     pub fn new(client: &'a Client) -> Self {
-        Self { client, admin: false, context: Context::new(), reveal_views: None }
+        let context = Context::new();
+        Self {
+            client,
+            admin: false,
+            context,
+            reveal_views: None,
+            watch_aggregates: None,
+            watch_view_events: None,
+        }
     }
 
     /// Answer `GET /view/{view}/{key}?reveal=1` with each sealed value in the state revealed,
@@ -94,6 +111,24 @@ impl<'a> Router<'a> {
     /// in the state costs one call to its holder.
     pub fn reveal_views(mut self, hook: impl Fn(&Request, &str, &str) -> bool + 'a) -> Self {
         self.reveal_views = Some(Box::new(hook));
+        self
+    }
+
+    /// Serve `GET /watch/aggregate/{aggregate}/{id}` to requests `hook(request, aggregate, id)`
+    /// allows, and `403` to the rest. Without it, the route answers `404`. An aggregate's watch
+    /// shows every event it stores: allow only callers entitled to the whole stream.
+    pub fn watch_aggregates(mut self, hook: impl Fn(&Request, &str, &str) -> bool + 'a) -> Self {
+        self.watch_aggregates = Some(Box::new(hook));
+        self
+    }
+
+    /// Serve `GET /watch/view/{view}/{key}?mode=events` to requests `hook(request, view, key)`
+    /// allows, and `403` to the rest. Without it, an events watch of a view answers `404`; a
+    /// state watch needs no hook, since it shows what a read shows. A key's inbox holds the
+    /// events of every source that feeds it, unfolded: for a view keyed by its source, the
+    /// source's whole stream. Allow only callers entitled to those events.
+    pub fn watch_view_events(mut self, hook: impl Fn(&Request, &str, &str) -> bool + 'a) -> Self {
+        self.watch_view_events = Some(Box::new(hook));
         self
     }
 
@@ -121,6 +156,9 @@ impl<'a> Router<'a> {
             Err(Failure::Forbidden(error)) => error_response(403, &error, false, None),
             Err(Failure::NotFound(error)) => error_response(404, &error, false, None),
             Err(Failure::BadGateway(error)) => error_response(502, &error, true, None),
+            Err(Failure::UpgradeRequired) => {
+                error_response(426, "a watch needs a websocket upgrade", false, None)
+            }
         }
     }
 
@@ -185,6 +223,14 @@ impl<'a> Router<'a> {
                 }
                 json_response(&snapshot, status).map_err(|e| Failure::BadRequest(e.to_string()))
             }
+            (Method::Get, ["watch", "view", view, key @ ..]) if !key.is_empty() => {
+                let target = Address::view(*view, key.join("/"));
+                self.watch(&target, &url, &req).await
+            }
+            (Method::Get, ["watch", "aggregate", aggregate, id @ ..]) if !id.is_empty() => {
+                let target = Address::aggregate(*aggregate, id.join("/"));
+                self.watch(&target, &url, &req).await
+            }
             (Method::Get, ["_gesta", rest @ ..]) if self.admin => {
                 let query = url.query_pairs().into_owned().collect::<Vec<_>>();
                 self.admin_route(rest, &query).await
@@ -210,6 +256,58 @@ impl<'a> Router<'a> {
                 ok(&self.client.touch(&ids.ids).await?)
             }
             (method, _) => Err(Failure::NotFound(format!("no route {method:?} {}", url.path()))),
+        }
+    }
+
+    /// Pass a watch's upgrade through to its object, with the query read and checked here. The
+    /// object is sent the mode read here, never the client's query, so the hooks judge the
+    /// watch the object serves.
+    async fn watch(&self, target: &Address, url: &Url, req: &Request) -> Result<Response, Failure> {
+        let query = |name: &str| {
+            url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
+        };
+        let bad = |error: String| Failure::BadRequest(error);
+        let mode = match query("mode") {
+            Some(mode) => mode.parse::<Mode>().map_err(|e| bad(e.to_string()))?,
+            None => Mode::State,
+        };
+        self.allow_watch(target, mode, req)?;
+        if !upgrades(req) {
+            return Err(Failure::UpgradeRequired);
+        }
+        let cursor = query("cursor").map(|cursor| cursor.parse::<Cursor>());
+        let cursor = cursor.transpose().map_err(|e| bad(e.to_string()))?;
+        let after = query("after").map(|token| Token::decode(&token));
+        let after = after.transpose().map_err(|e| bad(e.to_string()))?;
+        Ok(self.client.watch(target, mode, cursor, after.as_ref(), req).await?)
+    }
+
+    /// Ask the hook that gates `target`'s watch in `mode`: an aggregate's in either mode
+    /// ([`Router::watch_aggregates`]), a view key's events ([`Router::watch_view_events`]). A
+    /// view key's state watch shows what a read shows, and needs none.
+    fn allow_watch(&self, target: &Address, mode: Mode, req: &Request) -> Result<(), Failure> {
+        let (hook, what, setter) = match (target.kind, mode) {
+            (ObjectKind::View, Mode::State) => return Ok(()),
+            (ObjectKind::View, Mode::Events) => {
+                (&self.watch_view_events, "view events watches", "Router::watch_view_events")
+            }
+            (ObjectKind::Aggregate, _) => {
+                (&self.watch_aggregates, "aggregate watches", "Router::watch_aggregates")
+            }
+            // Only views and aggregates have watch routes: anything else is refused, never let
+            // through without a hook.
+            (kind, _) => {
+                return Err(Failure::NotFound(format!("a {} cannot be watched", kind.tag())));
+            }
+        };
+        let hook = hook
+            .as_ref()
+            .ok_or_else(|| Failure::NotFound(format!("{what} are not enabled ({setter})")))?;
+        if hook(req, &target.name, &target.key) {
+            Ok(())
+        } else {
+            let events = if mode == Mode::Events { " events" } else { "" };
+            Err(Failure::Forbidden(format!("cannot watch {}/{}{events}", target.name, target.key)))
         }
     }
 

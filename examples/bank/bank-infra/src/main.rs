@@ -38,6 +38,10 @@
 //! revisions bumped, so it refolds every account and summary from its (archived) history.
 //! `BANK_FEATURES=late-consumers` adds consumers that backfill fills from the accounts' history
 //! (`bank_domain::late_consumers`); `backfill status` follows their runs.
+//!
+//! For testing watches: `BANK_WATCH_MAX_AGE_MS` closes sockets sooner than the hour of
+//! `GESTA_WATCH_MAX_AGE_MS` (at least 1,000), and `BANK_WATCH_MAX_SOCKETS` lowers the cap of
+//! `GESTA_WATCH_MAX_SOCKETS` (1,000 per object).
 
 use std::process::ExitCode;
 
@@ -110,6 +114,16 @@ fn bank(stack: &mut Stack) {
         }
     }
     // ANCHOR_END: archive-knobs
+    // ANCHOR: watch-knobs
+    for (knob, var) in [
+        ("BANK_WATCH_MAX_AGE_MS", "GESTA_WATCH_MAX_AGE_MS"),
+        ("BANK_WATCH_MAX_SOCKETS", "GESTA_WATCH_MAX_SOCKETS"),
+    ] {
+        if let Ok(value) = std::env::var(knob) {
+            worker = worker.var(var, value);
+        }
+    }
+    // ANCHOR_END: watch-knobs
     // ANCHOR: dev-vars
     if stack.is_dev() {
         // Retry fast, so tests under injected faults converge in seconds.

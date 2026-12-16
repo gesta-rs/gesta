@@ -75,6 +75,7 @@ Each assertion checks one outcome of the `when` step:
 | `then_view::<V>(key, state)` | the view key's state now |
 | `then_state::<A>(id, state)` | the aggregate instance's state now |
 | `then_rows(database, sql, rows)` | the query returns exactly these rows, as JSON objects |
+| `then_watched::<V>(key, states)` | every watch of the view key opened with `watch_view::<V>(key)` was shown exactly these states, in order, from the one it opened with |
 
 A command's consequences are part of its step. Opening an account commits `Opened`, the welcome
 bonus policy commits `Deposited`, and the projection writes the row:

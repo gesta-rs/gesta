@@ -86,7 +86,7 @@ writeFileSync(
   join(out, "findings.md"),
   frontmatter({
     title: "Spike findings",
-    description: "What the Phase 0 spikes established about Workers, Durable Objects and the upload API.",
+    description: "What the spikes established about Workers, Durable Objects, hibernatable WebSockets and the upload API.",
     sidebar: { order: 3 },
   }) +
     generated("spikes/FINDINGS.md") +

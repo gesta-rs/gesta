@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use bank_domain::{Account, Deposit, Erase, Open, Pay, Payments, Rejection};
+use bank_domain::{
+    Account, AccountSummary, Deposit, Erase, Open, Pay, Payments, Rejection, WELCOME_BONUS,
+};
 use gesta_client::{Domain, DomainError, DomainExt, Http, Sent};
 use gesta_core::{Address, Sealed};
 use serde_json::Value;
@@ -82,7 +84,15 @@ async fn open(bank: &Http, id: &str, owner: &str, name: &str) {
     assert!(matches!(sent, Sent::Accepted { .. }), "open {id}: {sent:?}");
 }
 
+/// Pays 3 from `from`, once its welcome bonus has arrived. The bonus is its only money, and a
+/// policy deposits it after `Open`: paid sooner, the saga's debit can reach the payer first and
+/// be refused, and the payment fails.
 async fn pay(bank: &Http, from: &str, to: &str, memo: &str) -> String {
+    let deadline = Instant::now() + patience();
+    while bank.view::<AccountSummary>(from).await.unwrap().state.balance < WELCOME_BONUS {
+        assert!(Instant::now() < deadline, "{from}'s welcome bonus never arrived");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let pay = Pay { to: to.into(), amount: 3, memo: Some(Sealed::own(memo.to_string())) };
     match bank.send::<Account, Pay>(from, &pay, fresh("pay")).await.unwrap() {
         Sent::Accepted { reply, .. } => reply.payment,

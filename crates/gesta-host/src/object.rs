@@ -17,6 +17,7 @@ mod discover;
 mod keys;
 mod merge;
 mod park;
+mod watch;
 
 pub use discover::{Cursor, DiscoverStep};
 pub use merge::{MergeStep, PullStep};
@@ -149,6 +150,18 @@ pub struct Limits {
     /// How long after its hold the primary's `decide` job finishes an attempt whose request
     /// has not (1 s).
     pub finish_after: Millis,
+    /// Sockets one object may hold ([`crate::watch`]); one more is refused with
+    /// [`HostError::TooManyWatchers`]. Every pass reads each socket's attachment, so this bounds
+    /// a pass's work (1,000; the platform allows 32,768).
+    pub watch_max_sockets: usize,
+    /// How long a socket stays open before it closes with [`crate::watch::REAUTHORIZE`], so its
+    /// client passes the Worker front's checks again (1 h, `GESTA_WATCH_MAX_AGE_MS`, within
+    /// [`crate::watch::MAX_AGE_RANGE`]). Sockets due within a tenth of it are closed together.
+    pub watch_max_age: Millis,
+    /// Most entries in one events frame (100).
+    pub watch_page_rows: usize,
+    /// Most entry bytes in one events frame past its first entry (1 MiB).
+    pub watch_page_bytes: usize,
 }
 
 impl Default for Limits {
@@ -182,6 +195,10 @@ impl Default for Limits {
             decide_attempts: 8,
             hold_timeout: 10_000,
             finish_after: 1_000,
+            watch_max_sockets: 1_000,
+            watch_max_age: HOUR,
+            watch_page_rows: 100,
+            watch_page_bytes: 1 << 20,
         }
     }
 }
@@ -1217,6 +1234,19 @@ impl Object {
             return Err(HostError::StorageFull { size, budget: self.limits.storage_budget });
         }
         Ok(())
+    }
+
+    /// When the object's earliest job is due, if it has one. A platform that arms the alarm for
+    /// something of its own (a socket's deadline) arms it for the earlier of the two, so no job
+    /// waits past its time. Run it in a transaction.
+    pub fn next_due(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
+        self.guard(|| {
+            if !self.exists(conn)? {
+                return Ok(None);
+            }
+            self.prepare(conn)?;
+            self.next_alarm(conn)
+        })
     }
 
     fn next_alarm(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {

@@ -1,7 +1,9 @@
 //! The bank on Cloudflare: [`bank_domain`]'s objects in one Durable Object class, behind
 //! Gesta's generic HTTP routes (`POST /cmd/Account/{id}/{command}` with an `Idempotency-Key`,
-//! for `Open`, `Deposit`, `Withdraw` and `Transfer`, and
-//! `GET /view/AccountSummary/{id}[?after=<token>]`), plus routes reading the ledger database:
+//! for `Open`, `Deposit`, `Withdraw` and `Transfer`, `GET /view/AccountSummary/{id}[?after=<token>]`,
+//! and the watches `GET /watch/view/{view}/{key}` (state only) and
+//! `GET /watch/aggregate/Account/{id}`), plus
+//! routes reading the ledger database:
 //! - `GET /accounts[?id={id}]`: the [`bank_domain::Accounts`] projection, the last 100 accounts
 //!   by id, or one. Each row's `holder` is the box the ledger keeps, never the name;
 //! - `GET /accounts/{id}/holder`: the holder's name, `{"holder": name}`, opened by its owner's key
@@ -21,7 +23,7 @@ use bank_domain::{ACCESS_KEY, Alert, LEDGER, record_alert};
 use gesta_cloudflare::{
     Bindings, Client, Domain, ModelFn, Revealed, Router, SecretError, consume, query, secret,
 };
-use gesta_core::{Json, Queued, Statement, View};
+use gesta_core::{Aggregate, Json, Queued, Statement, View};
 use serde_json::json;
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
@@ -104,6 +106,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // `?reveal=1` opens the memos in a payment's timeline; every other view stays sealed.
         .reveal_views(|_, view, _| view == bank_domain::Payments::NAME)
         // ANCHOR_END: reveal-views
+        // ANCHOR: watch-aggregates
+        // An account's events can be watched; no other aggregate's.
+        .watch_aggregates(|_, aggregate, _| aggregate == bank_domain::Account::NAME)
+        // ANCHOR_END: watch-aggregates
         .serve(req)
         .await
     // ANCHOR_END: router

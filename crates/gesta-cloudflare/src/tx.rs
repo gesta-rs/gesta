@@ -17,16 +17,20 @@ use worker::{
     worker_sys::DurableObjectStorage,
 };
 
-/// Run `work` in one storage transaction, arming the alarm it asks for inside the same one.
+/// Run `work` in one storage transaction, arming the alarm it asks for inside the same one, no
+/// later than `floor` (the object's earliest socket deadline). Returns the value and the alarm
+/// time it set, if it set one.
 ///
 /// `alarms` is a second handle on the same storage (the worker-sys type is not `Clone`, and the
 /// callback must own what it uses).
 pub(crate) fn transaction<T: 'static>(
     storage: &DurableObjectStorage,
     alarms: DurableObjectStorage,
+    floor: Option<Millis>,
     work: impl FnOnce() -> Result<Applied<T>, HostError> + 'static,
-) -> Result<T, HostError> {
-    let slot: Rc<RefCell<Option<Result<T, HostError>>>> = Rc::new(RefCell::new(None));
+) -> Result<(T, Option<Millis>), HostError> {
+    type Outcome<T> = Result<(T, Option<Millis>), HostError>;
+    let slot: Rc<RefCell<Option<Outcome<T>>>> = Rc::new(RefCell::new(None));
     let out = slot.clone();
     // `panic = "unwind"` builds require closures crossing into JS to be `UnwindSafe`. This one
     // is: it catches panics from `work` itself, and if anything else in it panicked,
@@ -38,10 +42,11 @@ pub(crate) fn transaction<T: 'static>(
         let result = catch_unwind(AssertUnwindSafe(work))
             .unwrap_or_else(|panic| Err(HostError::Panicked(panic_message(panic.as_ref()))))
             .and_then(|applied| {
-                if let Some(at) = applied.alarm {
+                let alarm = applied.alarm.map(|at| floor.map_or(at, |floor| at.min(floor)));
+                if let Some(at) = alarm {
                     set_alarm(&alarms, at)?;
                 }
-                Ok(applied.value)
+                Ok((applied.value, alarm))
             });
         let thrown =
             result.as_ref().err().map(|e| JsValue::from(js_sys::Error::new(&e.to_string())));

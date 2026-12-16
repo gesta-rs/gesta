@@ -8,9 +8,10 @@ use gesta_host::{
     CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, DomainError,
     HostError, Limits, ReadAfter, RevealError, RunStatus, Snapshot, Token, Touched, decision,
     reveal::{self, Answer},
+    watch::{Cursor, Mode},
 };
 use serde::de::DeserializeOwned;
-use worker::{Env, Method, ObjectNamespace, Stub};
+use worker::{Env, Method, ObjectNamespace, Request, Response, Stub};
 
 use crate::{
     CallError, Config, ModelFn, load_model,
@@ -190,6 +191,39 @@ impl Client {
     /// Bytes of storage `target` uses (its `databaseSize`), to compare with its storage budget.
     pub async fn storage(&self, target: &Address) -> Result<u64, ClientError> {
         Ok(self.get::<Storage>(target, protocol::STORAGE).await?.bytes)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Watches
+
+    /// Open a watch of `target`, a view key or an aggregate instance, for the client whose
+    /// upgrade request is `req`. Its object answers `101` with the socket, or refuses (`400`,
+    /// `404`, `426`, `503`); the answer comes back as it is, for the Worker to return. The
+    /// [`crate::Router`] serves it at `GET /watch/...`; a Worker with routes of its own calls it
+    /// from them, after its own checks.
+    pub async fn watch(
+        &self,
+        target: &Address,
+        mode: Mode,
+        cursor: Option<Cursor>,
+        after: Option<&Token>,
+        req: &Request,
+    ) -> Result<Response, ClientError> {
+        if !matches!(target.kind, ObjectKind::View | ObjectKind::Aggregate) {
+            return Err(HostError::NotWatchable(self.model.object_name(target)).into());
+        }
+        let stub = self.stub(target, None)?;
+        let mut path = format!("{}?mode={mode}", protocol::WATCH);
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&cursor={cursor}"));
+        }
+        let mut timeout = self.timeout;
+        if let Some(token) = after {
+            // Encoded tokens are URL-safe. The object waits up to its read wait.
+            path.push_str(&format!("&after={}", token.encode()));
+            timeout += self.read_wait;
+        }
+        Ok(protocol::forward(&stub, req, &path, timeout).await?)
     }
 
     // -----------------------------------------------------------------------------------------

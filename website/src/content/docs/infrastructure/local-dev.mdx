@@ -109,6 +109,10 @@ For a one-off change, pass vars to wrangler after `--`:
 cargo run -p bank-infra -- dev --port 8788 -- --var GESTA_FAULT_DELIVER:0.3
 ```
 
+`wrangler dev` hibernates idle objects as Cloudflare does, so [watches](/concepts/live-views/)
+behave locally as deployed. `--var GESTA_WATCH_MAX_AGE_MS:3000` closes every watch after 3 s, to
+see clients resume from their cursors.
+
 ## Secrets
 
 `dev` looks secrets up through the same [secret sources](/infrastructure/secrets/) as the other

@@ -109,7 +109,7 @@ impl Log {
 
 /// One entry of an object's history: its position in the log, the stream the event came from
 /// (the aggregate itself, or a view's source) and the event as stored.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub position: u64,
     pub source: StreamId,

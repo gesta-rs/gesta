@@ -101,6 +101,33 @@ macro_rules! export_model {
                 async fn alarm(&self) -> ::worker::Result<::worker::Response> {
                     self.host.alarm().await
                 }
+
+                // All three socket handlers, because the trait's defaults panic.
+                async fn websocket_message(
+                    &self,
+                    ws: ::worker::WebSocket,
+                    message: ::worker::WebSocketIncomingMessage,
+                ) -> ::worker::Result<()> {
+                    self.host.websocket_message(ws, message).await
+                }
+
+                async fn websocket_close(
+                    &self,
+                    ws: ::worker::WebSocket,
+                    code: usize,
+                    reason: ::std::string::String,
+                    was_clean: bool,
+                ) -> ::worker::Result<()> {
+                    self.host.websocket_close(ws, code, reason, was_clean).await
+                }
+
+                async fn websocket_error(
+                    &self,
+                    ws: ::worker::WebSocket,
+                    error: ::worker::Error,
+                ) -> ::worker::Result<()> {
+                    self.host.websocket_error(ws, error).await
+                }
             }
         };
     };

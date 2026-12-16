@@ -17,10 +17,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["sink"] }
 gesta-client = { workspace = true }
 gesta-memory = { workspace = true }
 pollster = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio-tungstenite = { workspace = true }
 # The scale run (`tests/scale.rs`) drives the Worker's routes directly, with its own retries.
 ureq = { workspace = true }
 

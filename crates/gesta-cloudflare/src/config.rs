@@ -1,6 +1,6 @@
 use std::{str::FromStr, time::Duration};
 
-use gesta_host::Limits;
+use gesta_host::{Limits, watch::MAX_AGE_RANGE};
 use worker::Env;
 
 /// Runtime settings, read from the Worker's vars. Every var is optional.
@@ -23,7 +23,9 @@ use worker::Env;
 /// | `GESTA_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 /// | `GESTA_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
 /// | `GESTA_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
-/// | `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000) |
+/// | `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000); a watch opened with `after` waits as long |
+/// | `GESTA_WATCH_MAX_SOCKETS` | 1000 | WebSockets one object holds open for watches; past it, a watch is refused with 503 and `Retry-After: 1` |
+/// | `GESTA_WATCH_MAX_AGE_MS` | 3600000 (1 h) | how long a watch stays open before it closes with `4001` `reauthorize`, so its client passes the Worker's checks again and resumes from its cursor; 1000 to 86400000. Sockets due within a tenth of it close together |
 /// | `GESTA_FAULT_DELIVER` / `GESTA_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 /// | `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +111,11 @@ impl Config {
             key_cache: parse(&read, "GESTA_KEY_CACHE_MS").unwrap_or(defaults.limits.key_cache),
             hold_timeout: parse(&read, "GESTA_HOLD_TIMEOUT_MS")
                 .unwrap_or(defaults.limits.hold_timeout),
+            watch_max_sockets: parse(&read, "GESTA_WATCH_MAX_SOCKETS")
+                .unwrap_or(defaults.limits.watch_max_sockets),
+            watch_max_age: parse(&read, "GESTA_WATCH_MAX_AGE_MS")
+                .filter(|age| MAX_AGE_RANGE.contains(age))
+                .unwrap_or(defaults.limits.watch_max_age),
             ..defaults.limits
         };
         let millis = |name: &str, default: Duration| {
@@ -168,5 +175,25 @@ mod tests {
         assert!(!config.faults.aimed_at("Bank.view:AccountSummary/a1"));
         assert!(Faults::default().aimed_at("anything"));
         assert_eq!(Config::from_vars(|_| None), Config::default());
+    }
+
+    #[test]
+    fn watch_limits_come_from_vars_and_a_max_age_out_of_range_is_ignored() {
+        let vars: HashMap<&str, &str> =
+            HashMap::from([("GESTA_WATCH_MAX_SOCKETS", "50"), ("GESTA_WATCH_MAX_AGE_MS", "60000")]);
+        let config = Config::from_vars(|name| vars.get(name).map(|v| v.to_string()));
+        assert_eq!(config.limits.watch_max_sockets, 50);
+        assert_eq!(config.limits.watch_max_age, 60_000);
+        for age in ["999", "86400001"] {
+            let config =
+                Config::from_vars(|name| (name == "GESTA_WATCH_MAX_AGE_MS").then(|| age.into()));
+            assert_eq!(config.limits.watch_max_age, Limits::default().watch_max_age, "{age}");
+        }
+        let edges = ["1000", "86400000"];
+        for (age, expected) in edges.into_iter().zip([1_000, 86_400_000]) {
+            let config =
+                Config::from_vars(|name| (name == "GESTA_WATCH_MAX_AGE_MS").then(|| age.into()));
+            assert_eq!(config.limits.watch_max_age, expected);
+        }
     }
 }

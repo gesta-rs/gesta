@@ -1,0 +1,123 @@
+---
+title: Watching
+description: Watch a view key or an aggregate from native code with gesta-client or from a browser, resume from a cursor, and handle each close code.
+sidebar:
+  order: 11
+---
+
+A watch is a WebSocket to `/watch/view/{view}/{key}` or `/watch/aggregate/{aggregate}/{id}`. This
+guide opens one from native code and from a browser, and says what to do with each close.
+[Live views](/concepts/live-views/) explains frames and cursors.
+
+## Watch from native code
+
+```rust snippet="examples/bank/bank-e2e/tests/watch.rs#watch-summary"
+```
+
+`gesta-client`'s `Http` implements `Watch`. `watch_view::<V>(key)` opens a state watch, and
+`watch_events::<A>(id)` an events watch of an aggregate. `next_state::<T>()` waits for the next state
+frame and decodes it; `next_events::<A>()` decodes an events frame's entries, running the event type's
+upcasters. Both return `None` once the watch has ended.
+
+The bank's test sends 20 deposits while it watches. A frame may cover several deposits: a frame shows
+the key's state when the pass ran, not each event. Each frame's version is later than the last.
+
+## Resume from a cursor
+
+```rust snippet="examples/bank/bank-e2e/tests/watch.rs#watch-resume"
+```
+
+`cursor()` is what the watcher has received. Opened from it, a watch sends only what came after, so a
+client that keeps its cursor across a restart misses nothing and repeats nothing.
+
+`HttpWatcher` resumes by itself, from its cursor, when its socket closes with `4001`, `1001`, `1006`
+or `1011`. It waits 100 ms before its first reconnect, doubling to 5 s, and honours a 503's
+`Retry-After`. A refusal (400, 403, 404) ends the watch with an error. `closed()` reports the last
+close, also after a resume.
+
+## Watch from a browser
+
+A browser needs no client library. Keep the cursor, pass it back, and drop what it covers:
+
+```js
+function watch(url, onState) {
+  let cursor = null;
+  let lastVersion = -1;
+  let lastRev = 0;
+  function open() {
+    const ws = new WebSocket(cursor ? `${url}?cursor=${cursor}` : url);
+    ws.onmessage = (message) => {
+      if (message.data === "pong") return;
+      const frame = JSON.parse(message.data);
+      if (frame.type !== "state") return;
+      // Drop a repeat: frames are sent at least once. A new revision is never a repeat.
+      if (frame.rev === lastRev && frame.version <= lastVersion) return;
+      [lastRev, lastVersion] = [frame.rev, frame.version];
+      cursor = `${frame.rev}.${frame.version}`;
+      onState(frame.state);
+    };
+    ws.onclose = (close) => {
+      if ([4001, 1001, 1006, 1011].includes(close.code)) setTimeout(open, 1000);
+    };
+    const ping = setInterval(() => ws.readyState === 1 && ws.send("ping"), 30000);
+    ws.addEventListener("close", () => clearInterval(ping));
+  }
+  open();
+}
+
+watch("wss://bank.example.com/watch/view/AccountSummary/ann.1", (summary) => {
+  document.querySelector("#balance").textContent = summary.balance;
+});
+```
+
+A browser cannot set an `Authorization` header on a WebSocket. Put the Worker behind a cookie, or
+check a short-lived token in the query in the Worker's own front before the router. The bank's access
+key is a bearer token, so the bank is watched from native code.
+
+## Close codes
+
+| Code | Reason | What the client does |
+|---|---|---|
+| `4001` | `reauthorize`: the socket reached `GESTA_WATCH_MAX_AGE_MS` | resume from its cursor; the Worker checks access again |
+| `1001` | the object is going away (an update) | resume from its cursor |
+| `1006` | the connection dropped, with no close frame | resume from its cursor |
+| `1011` | a send or a push pass failed | resume from its cursor |
+| `1003` | the client sent something other than `ping` | fix the client; a watch takes only `ping` |
+
+Send `ping` every 30 s or so to keep idle connections open through proxies. The object answers
+`pong` without waking.
+
+## Refusals
+
+A watch is refused before it upgrades:
+
+| Status | When |
+|---|---|
+| 400 | a bad `mode` or `cursor`, a token that does not decode, an events cursor past the end, `after` on an events watch or an aggregate |
+| 403 | the router's `watch_aggregates` hook refused the aggregate, or its `watch_view_events` hook refused a view key's events |
+| 404 | not a view or aggregate the model has, or the router has no hook for this watch: `watch_aggregates` for an aggregate, `watch_view_events` for a view key's events |
+| 426 | the request does not ask for a WebSocket upgrade |
+| 503 | the object is refolding (`Retry-After: 5`) or holds `GESTA_WATCH_MAX_SOCKETS` sockets (`Retry-After: 1`) |
+
+## Let clients watch aggregates
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#watch-aggregates"
+```
+
+An aggregate's log is its whole history, so aggregate watches are off until the Worker's `Router`
+names who may watch what. The hook gets the request, the aggregate's name and the id, as
+`reveal_views`' hook gets the request and the view. The bank allows `Account` alone.
+
+## Let clients watch a view's events
+
+A view key's events watch replays its inbox: every event its sources sent it, unfolded. For a view
+keyed by its source, such as the bank's `AccountSummary`, that is the source's whole stream. So
+events watches of view keys are off too, until `Router::watch_view_events(hook)` allows them. Its
+hook gets the request, the view's name and the key. A view key's state watch needs no hook: it
+shows what a read shows. The bank enables none.
+
+## In tests
+
+`Memory` implements `Watch` too: code written against `Watch` runs in a test and against a Worker
+alike. In stories, `watch_view::<V>(key)` watches from that point and `then_watched::<V>(key,
+states)` asserts every state it was shown. See [Testing with stories](/guides/testing-with-stories/).

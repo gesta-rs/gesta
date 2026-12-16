@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use gesta_conformance::{Failure, Harness, failure, fixture, run_all};
+use gesta_conformance::{Failure, Harness, WatchReply, failure, fixture, run_all};
 use gesta_core::{Address, Millis};
 use gesta_host::{
     CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, ReadAfter, RunStatus,
     Snapshot, Token, Touched,
+    watch::{Cursor, Mode, Watch},
 };
-use gesta_memory::{Faults, JournalEntry, Limits, Memory, MemoryError};
+use gesta_memory::{Faults, JournalEntry, Limits, Memory, MemoryError, Watcher};
 
 struct InMemory {
     memory: Memory,
@@ -63,7 +64,31 @@ impl Domain for InMemory {
     }
 }
 
+impl Watch for InMemory {
+    type Error = MemoryError;
+    type Watcher<'a> = Watcher<'a>;
+
+    async fn watch(
+        &self,
+        target: &Address,
+        mode: Mode,
+        cursor: Option<Cursor>,
+        after: Option<&Token>,
+    ) -> Result<Watcher<'_>, MemoryError> {
+        self.memory.watch(target, mode, cursor, after)
+    }
+}
+
 impl Harness for InMemory {
+    async fn send_on_watch(&self, target: &Address, text: &str) -> Result<WatchReply, Failure> {
+        let mut watcher = self.memory.watch(target, Mode::State, None, None).map_err(failure)?;
+        watcher.next_frame().map_err(failure)?;
+        Ok(match watcher.message(text) {
+            Some(reply) => WatchReply::Text(reply),
+            None => WatchReply::Closed(watcher.closed().map_or(0, |(code, _)| code)),
+        })
+    }
+
     async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Failure> {
         self.memory.read_revealed(target).map_err(|e| failure(MemoryError::from(e)))
     }
@@ -126,7 +151,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 30);
+    assert_eq!(report.results.len(), 35);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

@@ -1,0 +1,82 @@
+---
+title: Live views
+description: A watch follows a view key or an aggregate instance over a WebSocket, sending its state after each change or its log as it grows, and resumes from its cursor without a gap.
+sidebar:
+  order: 17
+---
+
+A read answers once. A **watch** follows a view key or an aggregate instance over a WebSocket: its
+object sends a **frame** each time the target moves. A client that loses its connection opens the
+watch again from its **cursor**, and misses nothing.
+
+## Watch a view key
+
+```rust snippet="website/snippets/tests/concepts.rs#watch-state"
+```
+
+A watch in state mode opens with the key's state now. It then sends the state after each
+transaction that moves the key. A frame carries `rev` and `version`: the view's revision, and how
+many events the key has applied. A transaction that moves nothing sends nothing.
+
+## Watch a log
+
+```rust snippet="website/snippets/tests/concepts.rs#watch-events"
+```
+
+In events mode a watch replays a log, then sends `Live`, then sends each entry as it commits. An
+aggregate's log is its events. A view key's log is its inbox: the events it applied, in the order
+it applied them. Each entry has its position.
+
+The replay reads archived segments too, in pages of 100 entries or 1 MiB. Entries arrive as
+stored, with their `rev`. A client brings them up to date with `gesta_core::decode_stored`, which
+runs the event type's [upcasters](/concepts/revisions-and-upcasters/).
+
+## Resume from a cursor
+
+```rust snippet="website/snippets/tests/concepts.rs#watch-resume"
+```
+
+A cursor is what a watcher has received: `{rev}.{version}` in state mode, a position in events
+mode. A watch opened from a cursor sends only what came after it.
+
+Frames are sent at least once. A crash between a frame's send and the socket's record of it sends
+the frame again. Every watcher drops the frames its cursor covers, so it never shows a repeat:
+`Memory`'s `Watcher` and `gesta-client`'s `HttpWatcher` both do.
+
+A refold changes `rev`, not `version`. After a `REV` bump, a state watch sends the refolded state as
+a new revision of the same version.
+
+## Watch after a token
+
+```rust snippet="website/snippets/tests/concepts.rs#watch-after"
+```
+
+A state watch of a view key can open after a [consistency token](/concepts/consistency-tokens/).
+It waits as a read after the token does. Its first frame carries `caught_up`: `true` once the key
+has applied what the token lists, `false` if the wait ran out first. Events watches and aggregates
+refuse `after` with 400.
+
+## What a frame shows
+
+A frame shows only what its target applied, so a watch keeps the guarantees of a read:
+
+- An ordered view key applies an effect after its cause ([ordering](/concepts/ordering/)). Every
+  frame shows the key at one of the points it reached.
+- A [decision](/concepts/decisions/)'s events reach an ordered key together, so no frame shows part
+  of one.
+- Sealed values stay boxes. A watch never reveals ([sealed values](/concepts/sealed-values/)).
+- A key still merging a backfill's history says so with `merging: true`. Its state is a prefix of
+  the final one ([backfill](/concepts/backfill/)).
+
+## Over HTTP
+
+`GET /watch/view/{view}/{key}` upgrades to a WebSocket. A state watch needs nothing more: it shows
+what a read shows. An events watch of a view key needs the Worker's `Router` to allow it with
+`watch_view_events`. A key's inbox holds its sources' events as stored, and for a view keyed by its
+source that is the source's whole stream.
+
+`GET /watch/aggregate/{aggregate}/{id}` needs `watch_aggregates`, in either mode: an aggregate's log
+is its whole history. Without its hook a watch answers 404, and 403 when the hook refuses.
+
+[Watching](/guides/watching/) covers the native client, a browser, reconnects and close codes.
+[How watching works](/how-it-works/watching/) covers the push pass, hibernation and the alarm.

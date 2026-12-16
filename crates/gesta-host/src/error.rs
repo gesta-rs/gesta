@@ -14,6 +14,8 @@ pub const BUILD_RETRY: Millis = 30_000;
 /// How long a sender waits before trying a held instance again ([`HostError::Held`]), or a
 /// decision whose attempt is still held ([`HostError::Pending`]).
 pub const HELD_RETRY: Millis = 1_000;
+/// How long a client waits before opening a watch again after [`HostError::TooManyWatchers`].
+pub const WATCH_RETRY: Millis = 1_000;
 
 /// Why an object could not process a request. The platform rolls the transaction back.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -114,6 +116,15 @@ pub enum HostError {
     Contended { command_id: String, attempts: u32 },
     #[error("the decision involves {participants} instances (at most {limit})")]
     TooManyParticipants { participants: usize, limit: usize },
+    /// A watch's mode, cursor or token cannot be used ([`crate::watch`]).
+    #[error("{0}")]
+    BadWatch(String),
+    /// Only view keys and aggregate instances can be watched.
+    #[error("{0} cannot be watched: only view keys and aggregate instances can")]
+    NotWatchable(String),
+    /// The object holds [`crate::Limits::watch_max_sockets`] sockets already.
+    #[error("{object} has {limit} watchers, its most")]
+    TooManyWatchers { object: String, limit: usize },
     /// Another object did not answer, or answered something that is not an answer.
     #[error("{object} did not answer: {error}")]
     Unreachable { object: String, error: String },
@@ -138,8 +149,9 @@ impl HostError {
             | HostError::TooManySubjects { .. }
             | HostError::NoVault
             | HostError::TooManyParticipants { .. }
+            | HostError::BadWatch(_)
             | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
-            HostError::UnknownObject(_) => 404,
+            HostError::UnknownObject(_) | HostError::NotWatchable(_) => 404,
             HostError::Forgotten { .. } => 410,
             HostError::Conflict { .. }
             | HostError::CommandIdReused { .. }
@@ -154,6 +166,7 @@ impl HostError {
             | HostError::Held { .. }
             | HostError::Pending { .. }
             | HostError::Contended { .. }
+            | HostError::TooManyWatchers { .. }
             | HostError::Unreachable { .. } => 503,
             HostError::Kit(_)
             | HostError::Identity { .. }
@@ -190,6 +203,7 @@ impl HostError {
             HostError::Refolding { .. } => Some(REFOLDING_RETRY),
             HostError::UnknownTarget { .. } => Some(BUILD_RETRY),
             HostError::Held { .. } | HostError::Pending { .. } => Some(HELD_RETRY),
+            HostError::TooManyWatchers { .. } => Some(WATCH_RETRY),
             HostError::Answered { defer, .. } => *defer,
             _ => None,
         }

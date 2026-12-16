@@ -145,6 +145,13 @@ from the request. The object checks it before anything else, and refuses a bad o
 starting with `~` are reserved for ids the framework derives, such as the commands policies send
 ([Policies](/concepts/policies/)).
 
+## Watch an instance
+
+A client can follow an instance's events as they commit, over a WebSocket at
+`GET /watch/aggregate/{aggregate}/{id}?mode=events`. The watch replays the stream from a position,
+archived segments included, then follows it. The Worker's `Router` serves it only where its
+`watch_aggregates` hook allows. See [Live views](/concepts/live-views/).
+
 ## The version fence
 
 An aggregate's commit writes only if the stream is still at the version `decide` saw. If it is not,

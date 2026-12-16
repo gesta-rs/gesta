@@ -67,6 +67,17 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   shows part of a decision.
 - **Client**: code outside the objects reaches them through `Domain` (`Memory`, the Worker's
   `Client`, `gesta-client`'s `Http`) and its typed calls, `DomainExt`.
+- **Watch**: a WebSocket to a view key or an aggregate instance, held by its object. It sends
+  **frames**: `state` (the target's state after a change), `events` (a page of its log, archived
+  segments included) and `live` (the replay reached the end). Its **cursor** is what the watcher has
+  received (`{rev}.{version}`, or a position); a watch opened from it resumes without a gap. Frames
+  are at least once, and every watcher drops the ones its cursor covers. The **push pass** runs after
+  every committed transaction that wrote: it plans each socket's frames from the object's **point**
+  (`rev`, `version`) and its attachment, which holds the cursor, so a watch writes no rows and
+  survives hibernation. A socket closes with `4001` at `GESTA_WATCH_MAX_AGE_MS`, and the client
+  resumes. `Watch` and `Watcher` sit beside `Domain`, implemented by `Memory` and `Http`. Over
+  HTTP, an aggregate's watch needs the router's `watch_aggregates` hook and a view key's events
+  watch its `watch_view_events` hook; a view key's state watch needs none.
 - **Sealed value**: personal data in a `Sealed<T>` field. A client sends it `plain`; the aggregate's
   object seals it at **ingress**, before `decide`, into a **box**, and every copy afterwards is that
   box. Domain code sees only boxes, and a commit that would store a plain value fails (the
@@ -128,7 +139,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/gesta-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
 | `crates/gesta-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys. |
 | `crates/gesta-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
-| `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker. |
+| `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker, and watches over WebSockets (`HttpWatcher`, on tokio-tungstenite). |
 | `crates/gesta-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/gesta-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
@@ -138,7 +149,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/gesta-state-worker` | wasm | The state Worker: `gesta-state` on Durable Object SQLite. `state init` deploys it. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `gesta-docs` crate. |
-| `spikes` | — | Phase 0 experiments, outside the workspace. Findings in `spikes/FINDINGS.md`. |
+| `spikes` | — | Experiments outside the workspace: Phase 0's, and M14's hibernatable WebSockets. Findings in `spikes/FINDINGS.md`. |
 | `.github/workflows` | — | CI: the offline rung, and the docs site published to GitHub Pages. |
 
 Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`

@@ -11,17 +11,17 @@
 use std::fmt;
 
 use gesta_core::{Address, Millis};
-use gesta_host::{DeadLetter, Domain, DomainError, RunStatus, Snapshot, Touched};
+use gesta_host::{DeadLetter, Domain, DomainError, RunStatus, Snapshot, Touched, watch::Watch};
 
 pub mod fixture;
 mod scenarios;
 
-/// How the suite reaches a platform running [`fixture::model`]: its client ([`Domain`]), and
-/// the hooks a test needs besides.
+/// How the suite reaches a platform running [`fixture::model`]: its client ([`Domain`] and
+/// [`Watch`]), and the hooks a test needs besides.
 ///
 /// Futures need not be `Send` (Workers' are not).
 #[allow(async_fn_in_trait)]
-pub trait Harness: Domain {
+pub trait Harness: Domain + Watch {
     /// Let deliveries caused so far make progress. In memory: run until idle. Over HTTP: wait.
     async fn settle(&self) -> Result<(), String>;
 
@@ -54,6 +54,10 @@ pub trait Harness: Domain {
     /// with `Router::reveal_views`.
     async fn read_revealed(&self, target: &Address) -> Result<Snapshot, Failure>;
 
+    /// Open a state watch of `target`, wait for its first frame, send `text` on the socket as
+    /// a client may, and report what came back. Over HTTP: a WebSocket of its own.
+    async fn send_on_watch(&self, target: &Address, text: &str) -> Result<WatchReply, Failure>;
+
     /// How many settle-and-check rounds an eventual check gets before failing.
     fn patience(&self) -> u32 {
         1
@@ -61,6 +65,15 @@ pub trait Harness: Domain {
 
     /// Prefix for every id a run touches, so runs against a persistent deployment never collide.
     fn run_id(&self) -> String;
+}
+
+/// What a watch's socket answered a message with ([`Harness::send_on_watch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchReply {
+    /// A text frame that is not a watch frame.
+    Text(String),
+    /// It closed, with this code.
+    Closed(u16),
 }
 
 /// A request the platform answered with an error, or did not answer.
@@ -159,6 +172,11 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_resent_decision_answers_its_receipt_and_a_rejection_writes_nothing,
         a_policy_and_a_saga_send_decisions_and_the_saga_hears_each_outcome,
         racing_decisions_each_commit_whole_or_not_at_all,
+        a_state_watch_sees_each_change_and_resumes_from_its_cursor,
+        an_events_watch_replays_a_view_keys_inbox_then_follows,
+        an_aggregate_is_watched_in_both_modes,
+        a_state_watch_after_a_token_starts_caught_up,
+        a_watch_answers_ping_and_refuses_what_it_cannot_serve,
     );
     report
         .results

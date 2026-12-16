@@ -45,7 +45,11 @@ use gesta_core::{Address, Json, ObjectKind, SendMeta, StoredEvent, StreamId};
 pub use gesta_host::{
     CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
     Versioned,
+    watch::{Cursor, Frame, Mode, Watch, WatchExt, Watcher, WatcherExt},
 };
+pub use watch::HttpWatcher;
+
+mod watch;
 use gesta_host::{
     CommandRequest, CommandResponse, DeadLetter, DecideRequest, ReadAfter, RevealRequest,
     RevealResponse, RunStatus, Snapshot, Token, Touched, reveal,

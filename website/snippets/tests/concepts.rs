@@ -11,7 +11,10 @@ use gesta_core::{
     bindings::{Binding, D1, Queue, R2},
     check_command_id, derive_id, hlc,
 };
-use gesta_host::{CommandRequest, CommandResponse, HostError, Limits, Receipt, Token};
+use gesta_host::{
+    CommandRequest, CommandResponse, HostError, Limits, Receipt, Token,
+    watch::{Cursor, Frame, Mode},
+};
 use gesta_memory::{Faults, Memory, Story};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -956,6 +959,83 @@ fn a_token_over_512_marks_is_issued_overflowed() {
     let mut merged = Token::new();
     merged.merge(&read);
     assert!(merged.overflowed());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live views
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_state_watch_shows_each_state_the_key_reaches() {
+    let memory = memory();
+    // ANCHOR: watch-state
+    let summary = Address::view("SkuSummary", "sku-1");
+    let mut watcher = memory.watch(&summary, Mode::State, None, None).unwrap();
+    // A key never written opens at its initial state, version 0.
+    let first = watcher.next_frame().unwrap().unwrap();
+    assert!(matches!(first, Frame::State { version: 0, .. }));
+    send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
+    // The transaction that applies the delivery moves the key: one frame.
+    let Some(Frame::State { version, state, .. }) = watcher.next_frame().unwrap() else {
+        panic!("a state frame")
+    };
+    assert_eq!((version, state), (1, json!({ "available": 5, "orders": 0 })));
+    // ANCHOR_END: watch-state
+}
+
+#[test]
+fn an_events_watch_replays_the_log_then_follows() {
+    let memory = memory();
+    send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
+    send::<Item, _>(&memory, "sku-1", "receive-2", Receive { quantity: 3 });
+    // ANCHOR: watch-events
+    let item = Address::aggregate("Item", "sku-1");
+    let mut watcher = memory.watch(&item, Mode::Events, None, None).unwrap();
+    // The log so far, then `Live` at its end...
+    let Some(Frame::Events { entries }) = watcher.next_frame().unwrap() else { panic!() };
+    let positions: Vec<u64> = entries.iter().map(|entry| entry.position).collect();
+    assert_eq!(positions, [1, 2]);
+    assert_eq!(watcher.next_frame().unwrap(), Some(Frame::Live { position: 2 }));
+    // ...then each event as it commits.
+    send::<Item, _>(&memory, "sku-1", "receive-3", Receive { quantity: 1 });
+    let Some(Frame::Events { entries }) = watcher.next_frame().unwrap() else { panic!() };
+    assert_eq!(entries.iter().map(|entry| entry.position).collect::<Vec<_>>(), [3]);
+    // ANCHOR_END: watch-events
+}
+
+#[test]
+fn a_watch_resumes_from_its_cursor() {
+    let memory = memory();
+    let summary = Address::view("SkuSummary", "sku-1");
+    // ANCHOR: watch-resume
+    let mut watcher = memory.watch(&summary, Mode::State, None, None).unwrap();
+    watcher.next_frame().unwrap();
+    let cursor = watcher.cursor();
+    assert_eq!(cursor, Some(Cursor::State { rev: 1, version: 0 }));
+    drop(watcher);
+    send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
+    memory.settle().unwrap();
+    // A watch opened from the cursor shows only what came after it.
+    let mut again = memory.watch(&summary, Mode::State, cursor, None).unwrap();
+    let Some(Frame::State { version, .. }) = again.next_frame().unwrap() else { panic!() };
+    assert_eq!(version, 1);
+    // ANCHOR_END: watch-resume
+}
+
+#[test]
+fn a_watch_after_a_token_opens_caught_up() {
+    let memory = memory();
+    // ANCHOR: watch-after
+    let receipt = send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
+    let token = Token::decode(&receipt.token).unwrap();
+    let summary = Address::view("SkuSummary", "sku-1");
+    let mut watcher = memory.watch(&summary, Mode::State, None, Some(&token)).unwrap();
+    // The first frame says whether the key applied what the token lists.
+    let Some(Frame::State { caught_up, state, .. }) = watcher.next_frame().unwrap() else {
+        panic!("a state frame")
+    };
+    assert_eq!((caught_up, state["available"].clone()), (Some(true), json!(5)));
+    // ANCHOR_END: watch-after
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+mod watch;
+pub(crate) use watch::*;
+
 type Outcome = Result<(), String>;
 
 /// Send through the harness's client, its error as the suite compares them.

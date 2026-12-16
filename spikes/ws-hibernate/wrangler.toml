@@ -1,0 +1,14 @@
+name = "gesta-spike-ws"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[[durable_objects.bindings]]
+name = "WATCH"
+class_name = "WatchSpike"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WatchSpike"]

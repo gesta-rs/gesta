@@ -75,6 +75,12 @@ calls, which a Worker's `Client`, the in-memory platform and the HTTP client `Ht
 `Token::merge` combines tokens. A read after the merged token waits for every command in it. To a
 client, a token is an opaque string: `ct2.` followed by base64url.
 
+## Watch after a token
+
+A state watch of a view key takes a token too: `GET /watch/view/{view}/{key}?after=TOKEN`. It waits
+as a read after the token does, then opens, and its first frame says `caught_up`. See
+[Live views](/concepts/live-views/#watch-after-a-token).
+
 ## What a token covers
 
 A token covers the view keys the command's own events reached, and nothing else:

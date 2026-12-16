@@ -1,0 +1,74 @@
+---
+title: Watching
+description: Watch an account's summary as deposits arrive, in a story and over a WebSocket, let clients watch an account's events, and resume a watch from its cursor.
+sidebar:
+  order: 12
+---
+
+A read answers once. This page watches an account's summary instead: the bank's objects push each
+new balance to the client as it lands. Nothing in the domain changes. Watches are served by the
+objects the bank already has.
+
+## Watch in a story
+
+```rust snippet="examples/bank/bank-domain/tests/watch.rs#watch-story"
+```
+
+`watch_view::<AccountSummary>("a-1")` opens a watch of the summary key, as a client would, at the
+point in the story where it appears. `then_watched` asserts every state the watch was shown, in order:
+the summary as it was when the watch opened, then after the deposit. A state the key never reached
+would fail the story, and so would a missing one.
+
+## Let clients watch an account
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#watch-aggregates"
+```
+
+Any view key's state can be watched at `GET /watch/view/{view}/{key}`. Events can be watched too,
+but only once the Worker's `Router` says who may: an aggregate's at
+`GET /watch/aggregate/{aggregate}/{id}` with `watch_aggregates`, and a view key's inbox with
+`watch_view_events`.
+An account's events are its whole history, so the bank allows `Account` and leaves the hook's other
+arguments, the request and the id, for a real app's checks.
+
+## Watch over HTTP
+
+```rust snippet="examples/bank/bank-e2e/tests/watch.rs#watch-summary"
+```
+
+`watch_view` upgrades to a WebSocket and returns a watcher. `next_state::<Summary>()` waits for the
+next state frame. The test watches the summary while it sends 20 deposits: every frame is a later
+version, the balance never goes down, and the last frame equals a read.
+
+## Resume from a cursor
+
+```rust snippet="examples/bank/bank-e2e/tests/watch.rs#watch-resume"
+```
+
+`cursor()` is what the watcher has received. A watch opened from it sends only what came after, so a
+client that loses its connection, or restarts, misses nothing. `HttpWatcher` does this by itself
+when its socket drops or the object closes it.
+
+## Run it
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+```
+
+```bash
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test watch -- --ignored
+```
+
+The suite watches a summary during deposits and replays an account's events, then follows new ones.
+It resumes a dropped watch, watches an owner's balance during 24 moves with every frame whole, and
+opens 200 watchers of one key. Set `BANK_WATCH_MAX_AGE_MS=3000` on both commands to see watches
+outlive their maximum age.
+
+## What you have now
+
+- A story that asserts every state a watcher saw.
+- Account events open to watchers, and no other aggregate's.
+- A client that resumes from its cursor.
+
+The concepts in depth: [Live views](/concepts/live-views/) and
+[Watching](/how-it-works/watching/).
