@@ -43,6 +43,8 @@ rewrite NAME, which rewrites the history of every instance of its aggregate type
 directory lists, and prints its status. Its input is --input, JSON or @FILE to read it from a
 file, and null without one; every instance gets the same. Begun again with the same input, a run
 changes nothing; other input under the same run is refused, so a new input needs a new --run.
+The directory's nodes keep the input for instances listed late, and the status never shows it:
+put no personal data in it.
 rewrite status prints where the run stands. --wait polls until it is complete. A complete run
 that lists failed instances exits 1.
 

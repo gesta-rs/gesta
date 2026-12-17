@@ -156,9 +156,13 @@ until the Worker's router allows them:
 A **rewrite run** rewrites every instance of a type, through the aggregate's
 [directory](/concepts/backfill/): `rewrite start SealNotes --wait`, or
 `POST /_gesta/rewrite/{rewrite}?run={run}` with the input as the body. Each instance rewrites under
-the run, and the run counts what each changed and lists up to 20 that failed. A run's input is the
-same for every instance, so it never names a person: erasing one person's data is a rewrite of
-their instances. Runs carry rewrites, never deletes.
+the run, and the run counts what each changed and lists up to 20 that failed. Runs carry
+rewrites, never deletes.
+
+A run's input is the same for every instance, so it never names a person: erasing one person's
+data is a rewrite of their instances. The input stays at every directory node the run passed, for
+as long as the node lives, so that an instance listed late is rewritten with it. The run's own
+object keeps only a fingerprint of it, and its status shows neither.
 
 An instance listed after the run passed its directory node is rewritten too, unless all its
 history came later than that, by more than the 60 s clock-drift allowance. Such an instance was

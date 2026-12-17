@@ -86,6 +86,13 @@ pub fn fingerprint(aggregate: &str, command: &str, payload: &Json, context: &Con
     ])
 }
 
+/// Fingerprint of a rewrite run's input: what the run keeps to tell its own input from other
+/// input, in place of the input ([`crate::Plan::kept`]). It is not keyed, so it can confirm a
+/// guessed input.
+pub fn input_fingerprint(input: &Json) -> String {
+    digest(&[b"$run-input", canonical_json(input).as_bytes()])
+}
+
 /// Command ids starting with this are derived by the framework (policy effects) and refused from
 /// callers, so a caller can never claim one first and suppress the effect.
 pub const RESERVED_ID_PREFIX: &str = "~";

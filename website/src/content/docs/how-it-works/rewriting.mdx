@@ -159,11 +159,17 @@ frame.
 
 A run is an object, `{Model}.run:rewrite/{Rewrite}.{run}`. It sends one pass down the aggregate's
 directory, as a backfill does. Each node keeps the input, and when it served the pass, for late
-listings, and relays the pass to its children and listed instances. Each instance accepts the rewrite under the reserved id
-`~run:{Rewrite}.{run}` and reports to its node when the rewrite ends; reports add up to the run,
-with each failed instance's error, the first 20 kept. An instance busy with another rewrite, a
-refold or a decision defers the pass without counting an attempt. One this build cannot rewrite
-(the rewrite or its input unknown to it) is reported failed.
+listings, and relays the pass to its children and listed instances. Each instance accepts the
+rewrite under the reserved id `~run:{Rewrite}.{run}` and reports to its node when the rewrite ends;
+reports add up to the run, with each failed instance's error, the first 20 kept. An instance busy
+with another rewrite, a refold or a decision defers the pass without counting an attempt. One this
+build cannot rewrite (the rewrite or its input unknown to it) is reported failed.
+
+The run object needs the input only to send its pass. It keeps its plan with the input replaced by
+a SHA-256 fingerprint (`Plan::kept`), enough to refuse other input with `409`, and its status
+shows neither. A node keeps the input in `gesta_run_input` for as long as it lives: unlike an
+instance, which blanks its input when its rewrite ends, a node cannot tell when its last late
+listing has come.
 
 A node pokes an instance listed after it served the pass with the pass and the time it served
 it. If the instance has no archived segment and its first event came more than `max_drift`

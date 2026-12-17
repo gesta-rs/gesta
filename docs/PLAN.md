@@ -2473,7 +2473,8 @@ What shipped:
   Stories: `Story::rewrite`, `Story::delete`, `Then::then_history`. The explorer: `World::rewrite`,
   `delete`, `run_rewrite`; every rewrite step, archive write, read and delete is a background step.
 - **Runs.** `{Model}.run:rewrite/{Rewrite}.{run}`, one pass down M8's directory; nodes keep the input
-  for late listings, with when they served the pass; each instance rewrites under
+  for late listings, with when they served the pass; the run object keeps only the input's
+  fingerprint (`Plan::kept`), and its status shows neither. Each instance rewrites under
   `~run:{Rewrite}.{run}` and reports when it ends. A late poke carries that time (`Control::Pass.served`),
   and an instance with no archived history whose first event came more than `max_drift` (60 s) after
   it reports done without being held: it was written after the run began.
@@ -2501,10 +2502,10 @@ What shipped:
 Results:
 - **Offline.** `cargo fmt --check` and clippy (native; wasm for the five wasm crates; bank-worker with
   `late-consumers` and with `late-consumers,sealed-notes`; `bank-domain` and `bank-e2e` with
-  `sealed-notes`) are clean. `cargo test --workspace`: 995 passed, 65 ignored, in 47 min 16 s; the
+  `sealed-notes`) are clean. `cargo test --workspace`: 996 passed, 65 ignored, in 53 min 30 s; the
   bank's `sealed-notes` rewrite stories, 6 passed. The site builds: 93 pages, every internal link
   valid, rustdoc for 11 crates.
-  - New suites: `gesta-memory`'s rewrites (93 tests); the bank's rewrite stories (6, and 6 more with
+  - New suites: `gesta-memory`'s rewrites (94 tests); the bank's rewrite stories (6, and 6 more with
     `sealed-notes`); unit tests in `gesta_core::rewrite`, the archive's generations and the token's
     rewrite marks; client wire tests (4) and CLI tests (3).
   - Crash suites, every step crashed before and after: a rewrite over archived history with copies
@@ -2527,7 +2528,7 @@ Results:
     | the bank: a delete racing deposits to the owner's other account | 77 (422 pruned), up to 102 steps | 44.1 s debug |
     | the bank: a `SealNotes` run racing deposits | 151 (563 pruned), up to 150 steps | 70.1 s debug |
 
-  - Mutation checks, every file restored with a fresh modification time. 126 mutations: 122 are
+  - Mutation checks, every file restored with a fresh modification time. 131 mutations: 127 are
     caught, three survive by design, and one showed dead code.
 
     | Area | Mutations | Caught by |
@@ -2546,6 +2547,7 @@ Results:
     | Projections (8) | a handler batch without its fence row; a batch projected again without fence rows; a fence refusal not read as a duplicate; a handler batch for a dead-lettered `Project`; a handler batch whatever the cursor; a waiting batch not projected again; projected again without the rewrite's mark, or from the old version | 1 to 4 tests each, the backfilling search among them |
     | Senders (7) | `Running` counting an attempt, or delivered at once; a delete of an aggregate not deletable; an unregistered sent rewrite; an undeclared one sent; a saga's outcome keyed by the rewrite alone; `then_history` accepting anything | 1 to 3 tests each |
     | Runs (12) | a delivered rewrite run inline; run ids outside `~`; a late poke without the input; a node keeping no input; failures not reported up; an end settling no poke; a complete run begun again; a run's poke inline; a busy instance's pass counted as an attempt; the late-poke skip never taken, without the drift allowance, or ignoring archived history | 1 to 3 tests each, the racing search among them |
+    | A run's input (5) | the run object keeping the input; the status showing its fingerprint; `kept()` keeping the input; a fingerprint ignoring the input; a begin compared with the plan unkept | `a_run_keeps_its_input_only_at_the_directory_nodes`, and the begin-again test for three |
     | The bank (12) | the ledger keeping no note, in either build; a handler not deleting the old row, or not projecting the new one; accounts not deletable; a deposit dropping its note; `SealNotes` keeping every event, or not registered; the upcaster keeping a plain note; a delta's sign flipped, or without its count | 1 to 2 stories each |
 
     Nine first survived and were caught once a test was strengthened or added: prepares not refused
@@ -2637,6 +2639,12 @@ Findings:
   `rewrite_history`, 404 over HTTP. Both fronts now ask `Model::can_rewrite`, and
   `a_rewrite_the_aggregate_lacks_is_not_found` checks it on both. Over HTTP the scenario first got
   403: the conformance Worker's hook, which runs before the model, allowed deletes of profiles only.
+- **The commit's security review found a run's input kept for good** at the run object and at
+  every directory node its pass reached, and returned by the run's status, while an instance blanks
+  its own input when its rewrite ends. The run object now keeps a fingerprint in its place
+  (`Plan::kept`), enough to refuse other input with 409, and its status shows neither;
+  `a_run_keeps_its_input_only_at_the_directory_nodes` failed on the status first. The nodes still
+  keep the input, for late listings (Known limits).
 - **Two notes never reached the archive.** With 2 notes an account held 4 events, under
   `BANK_ARCHIVE_KEEP` 4 plus `BANK_SEGMENT_ROWS` 5, so no R2 object held a note to rewrite. The
   suite writes 8.
@@ -2649,8 +2657,11 @@ Known limits:
 - A rewrite cannot move an event between view keys, so personal data in a key stays there.
 - An instance first written within `max_drift` (60 s) of a run's pass at its leaf is rewritten too,
   and refuses its first commands with a retryable 503 `Rewriting` while it is.
+- A run's input stays at every directory node its pass reached, for as long as the node lives, so
+  an instance listed late is rewritten with it. A run's input names no person.
 
 **Still deferred after M18:**
+- closing a rewrite run: deleting its input at the directory's nodes and ending its late pokes;
 - root-key rotation: rewrapping every data key so an old root can be retired (M12);
 - compaction rollups;
 - symbolic (input) exploration;

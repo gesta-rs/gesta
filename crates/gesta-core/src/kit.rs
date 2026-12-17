@@ -432,6 +432,25 @@ pub struct Plan {
     /// A rewrite run's input, the same for every instance.
     #[serde(default, skip_serializing_if = "Json::is_null")]
     pub input: Json,
+    /// The fingerprint of the input a kept plan no longer holds ([`Plan::kept`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_print: Option<String>,
+}
+
+impl Plan {
+    /// The plan as its run keeps it: a rewrite's input replaced by its fingerprint
+    /// ([`crate::input_fingerprint`]), so the run refuses other input without holding the input.
+    /// A kept plan is kept as it is.
+    pub fn kept(&self) -> Self {
+        if self.input.is_null() {
+            return self.clone();
+        }
+        Self {
+            input: Json::Null,
+            input_print: Some(crate::input_fingerprint(&self.input)),
+            ..self.clone()
+        }
+    }
 }
 
 /// Where an outbox message goes: an object of the model, or one of the Worker's bindings.

@@ -11,8 +11,8 @@ use gesta_core::{
 use gesta_host::watch::{Cursor, Frame, Mode};
 use gesta_host::{
     CommandResponse, DomainExt, Hold, HostError, InstanceRead, MergeStep, Note, REWRITING_RETRY,
-    ReadAnswer, Revealed, RewriteRequest, RewriteResponse, RewriteStep, RunState, SealKeys, Sender,
-    reveal::Answer,
+    ReadAnswer, Revealed, RewriteRequest, RewriteResponse, RewriteStep, RunState, RunStatus,
+    SealKeys, Sender, reveal::Answer,
 };
 use gesta_host::{HistoryEntry, Object, SqlConn};
 use gesta_memory::{
@@ -2185,6 +2185,34 @@ fn a_run_begun_again_with_its_input_changes_nothing_and_other_input_is_refused()
     assert_eq!(memory.rewrite_run_status("Redact", "r1").unwrap(), complete);
     let other = memory.rewrite_run("Redact", "r1", &json!({ "word": "plain" })).unwrap_err();
     assert!(matches!(other, HostError::PlanChanged { .. }), "{other:?}");
+    assert_eq!(other.status(), 409);
+}
+
+/// A run keeps its input only where a late listing needs it: at the directory nodes its pass
+/// reached. Its status, its own object and the instances it rewrote hold none of it once they are
+/// done, and the run still tells its own input from other input.
+#[test]
+fn a_run_keeps_its_input_only_at_the_directory_nodes() {
+    let memory = Memory::new(model());
+    memory.set_limits(Limits { directory: ROOT_ONLY, ..Limits::default() }).unwrap();
+    ten_notes_in(&memory, "a");
+    let input = json!({ "word": "whisper" });
+    let print = gesta_core::input_fingerprint(&input);
+    let shows = |status: &RunStatus| {
+        let text = serde_json::to_string(status).unwrap();
+        text.contains("whisper") || text.contains(&print)
+    };
+    let begun = memory.rewrite_run("Redact", "r1", &input).unwrap();
+    assert!(!shows(&begun), "{begun:?}");
+    memory.settle().unwrap();
+    let complete = memory.rewrite_run_status("Redact", "r1").unwrap();
+    assert_eq!(complete.state, RunState::Complete);
+    assert!(!shows(&complete), "{complete:?}");
+    let places = memory.find("whisper").unwrap();
+    assert!(!places.is_empty());
+    assert!(places.iter().all(|place| place.ends_with(" gesta_run_input")), "{places:?}");
+    assert_eq!(memory.rewrite_run("Redact", "r1", &input).unwrap(), complete);
+    let other = memory.rewrite_run("Redact", "r1", &json!({ "word": "plain" })).unwrap_err();
     assert_eq!(other.status(), 409);
 }
 

@@ -57,7 +57,7 @@ pub use error::{CommandIdError, DefinitionError, KitError, ObjectNameTooLong};
 pub use gesta_macros::{Command, Event, aggregate, saga};
 pub use json::{
     Json, MAX_COMMAND_ID_LEN, RESERVED_ID_PREFIX, canonical_json, check_command_id, derive_id,
-    fingerprint,
+    fingerprint, input_fingerprint,
 };
 pub use kit::{
     AggregateKit, Commit, ConsumerKit, Control, Counts, DecisionTag, EventMeta, Group, HandleInput,

@@ -882,7 +882,8 @@ impl Object {
         let mut outbox = Vec::new();
         let (state, existed) = match rows.first() {
             None => {
-                let text = serde_json::to_string(plan).map_err(HostError::corrupt)?;
+                // The run never needs a rewrite's input again once its pass is sent.
+                let text = serde_json::to_string(&plan.kept()).map_err(HostError::corrupt)?;
                 conn.exec(
                     "INSERT INTO gesta_run (id, plan, state, pass, began) VALUES (1, ?1, ?2, 1, ?3)",
                     &[text.into(), DISCOVERING.into(), SqlValue::int(now)],
@@ -893,7 +894,7 @@ impl Object {
             Some(row) => {
                 let cols = Cols::new(row, "run");
                 let stored: Plan = cols.decode(0)?;
-                if stored != *plan {
+                if stored != plan.kept() {
                     return Err(HostError::PlanChanged { target });
                 }
                 let (state, pass) = (cols.str(1)?.to_string(), cols.u64(2)?);
@@ -1146,7 +1147,8 @@ impl Object {
         Ok(RunStatus {
             target,
             state,
-            plan: Some(cols.decode(0)?),
+            // Neither a rewrite's input nor its fingerprint.
+            plan: Some(Plan { input_print: None, ..cols.decode::<Plan>(0)?.kept() }),
             began: optional(2)?,
             finished: optional(3)?,
             passes: statuses,

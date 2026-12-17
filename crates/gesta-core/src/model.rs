@@ -1964,6 +1964,7 @@ impl Model {
                 path: route.path,
                 aggregates: Vec::new(),
                 input: Json::Null,
+                input_print: None,
             });
             plan.aggregates.push((*name).to_string());
         }
@@ -1989,6 +1990,7 @@ impl Model {
             path: Path::Stream,
             aggregates: vec![kit.aggregate().to_string()],
             input: input.clone(),
+            input_print: None,
         }))
     }
 
