@@ -1,0 +1,210 @@
+---
+title: Rewriting
+description: How an instance rewrites its history in crash-safe steps while it holds commands, swaps new generations of archived segments in, and fixes every copy its events reached, exactly once in D1.
+sidebar:
+  order: 14
+---
+
+A [rewrite](/concepts/rewriting-history/) runs in two places. The instance rewrites its own
+history and the copies still at the source. Then each consumer its events reached fixes its own
+copies: a view key its inbox and state, a projection its D1 rows. Every step is a transaction or
+one archive call, written ahead, so a crash anywhere converges.
+
+## The record
+
+An instance keeps one row per rewrite it accepted in `gesta_rewrites`: its id, name, input and
+the fingerprint of both, its state, `through` (the version at acceptance), a cursor, how many
+events it changed, a pending archive key and the staged state of its refold. Its states, in order:
+
+| State | Work |
+|---|---|
+| `waiting` | a pending archive segment seals first |
+| `running` | history is rewritten, segment by segment, then page by page, up to `through` |
+| `copies` | copies still at the source are rewritten |
+| `refold` | the state is folded again from the rewritten history |
+| `done`, `failed` | the hold ends; the input and fingerprint are blanked |
+
+A resend of the rewrite id answers from the row. The input is blanked when the rewrite ends, after
+which a resend is compared by the rewrite's name only. Rows are kept for the receipt retention
+window, then pruned with receipts.
+
+## The hold
+
+From acceptance until `done` or `failed`, the instance refuses commands, records, decisions'
+holds and prepares, and reads for a decision, with `503 Rewriting { changed, through }` and
+`Retry-After: 5`. A delivery that meets it (a policy's command, a run's poke) is deferred without
+counting an attempt.
+
+The drain holds back every delivery of the instance's own events (`Event` and `Project` messages):
+they wait in the outbox for the copies step. Other lanes keep moving, so a committed decision's
+outcomes still reach its participants. A merging key's `/pull` answers `503`: it reads the
+instance's history once it is rewritten.
+
+Reads answer the state the instance had until the refold swaps the new one in.
+
+## Steps
+
+The `rewrite` job runs on the alarm, in position order up to `through`:
+
+1. **An archived segment.** Fetch and verify it. If no event changes, move the cursor past it.
+   Otherwise fetch the named keys its replacements seal under, record the next generation's key as
+   pending, write the new bytes, then in one transaction swap the segment's row to the new key,
+   queue the old key as garbage, stage the consumers' notices and move the cursor.
+2. **A page of local rows**, up to `segment_rows`. Run the handler to list the named subjects,
+   fetch their keys, then in one transaction run it again (it is pure), seal, update the changed
+   rows, stage the notices and move the cursor.
+3. **Copies.** Rewrite, in pages, every copy of a changed event still at the source: held rows,
+   outbox rows and dead letters. An `Event` message gets the new version. A `Project` message is
+   projected again from it and carries the rewrite's id. Then the drain resumes, and each lane
+   sends the rewritten deliveries ahead of the notices.
+4. **Refold**, if anything changed: the rewritten history is folded page by page into a staged
+   state, archived segments included. The swap writes the state, keeps `state_rev`, and increments
+   `gesta_meta.rewrites`.
+5. **Done.** The receipt is `{stream, rewrite_id, changed, token}`.
+
+A history that is all local and fits one page, with copies that fit one page, runs inside the
+request: steps 2 to 5 in one go, answering `200`. A rewrite sent by a policy, a saga or a run never
+runs inline: a handler that panicked there would fail the delivery until it was dead-lettered,
+where in the background it fails the rewrite.
+
+## Generations
+
+An archived segment is never changed in place. Its rewrite is written under the next generation's
+key:
+
+```text
+{log}-{first:020}-{last:020}.jsonl       generation 0
+{log}-{first:020}-{last:020}.g1.jsonl    generation 1
+{log}-{first:020}-{last:020}.g2.jsonl    …
+```
+
+Lines that did not change are copied byte for byte. Until the swap, nothing reads the new key: a
+crash before it writes the generation again, with fresh nonces, over the same key. The swap
+replaces the segment's row in `gesta_segments` (key, checksum, size) and queues the old key in
+`gesta_garbage` in one transaction.
+
+The `garbage` job deletes each queued key from the archive and removes its row only once the
+archive confirms. A key already gone is success. A failed delete is retried 30 s later, as archive
+writes are. A failed rewrite's pending key is queued too, so no generation is left behind.
+
+## Delete
+
+A delete runs the same pipeline, reading history instead of rewriting it: the pages and segments
+yield the view keys the events reached and each projection's handler statements. Its last
+transaction removes every local row, queues every segment's key as garbage, sets
+`gesta_meta.floor` to `through`, resets the state to `initial()`, deletes receipts and timer
+lanes, and tombstones the aggregate's own subject. The history reader answers every position at or
+below the floor as a dropped event, and discovery skips them.
+
+## View keys
+
+A source stages notices with the step that changed the events, one per view key the old versions
+reached, in that key's lane:
+
+```text
+Message::Rewritten { source, rewrite, ordinal, entries, dropped_through, done }
+```
+
+A key hears of an event only if its route was sent it: a live or holding route everything up to
+its `seq`, a lagging route up to its `through`. Later events reach it through discovery, already
+rewritten. A delete's notice carries `dropped_through` instead of entries. A notice larger than
+`max_message_bytes` is split.
+
+In one transaction, the key replaces each entry wherever it holds it: its inbox row (a dropped event
+keeps the row's id), a parked row, a merge-buffer row, a dead letter. Entries that sit only in
+archived inbox segments become pending (`gesta_rewrite_pending`). The index
+`gesta_segment_sources (log, first, source, low, high)`, written when a segment is planned, says
+which segments hold a source's events; a segment planned before schema 8 has no index rows and is
+scanned.
+
+The key's pass then runs in the background. It rewrites each segment that holds a pending entry,
+by the same generation swap and garbage queue as the source, then refolds into
+`gesta_rewrite_pass` while reads keep the old state. The swap increments `gesta_meta.rewrites` and
+records each rewrite it covered in `gesta_rewritten_at`. Notices that arrive during a pass join the
+next one.
+
+A merging key keeps the ordinal of the last notice each feed's source sent. It drops a pull
+answer from before that rewrite, and pulls again.
+
+## Projections
+
+For each changed event the source calls the projection's `RewriteOf` handler (with `None` for a
+dropped or deleted event) and stages `Message::RewriteProject { projection, source, seq, rewrite,
+statements }` in the projection's lane. D1 fences it in `gesta_rewritten (projection, stream, seq,
+rewrite)`: a second insert fails the batch, and the lane drops what is already applied and applies
+the rest, as for the event fence.
+
+Exactly one of two things reaches D1 for each changed event:
+
+- the event's own delivery had not applied when the copies step projected it again: that batch
+  applies what `project` makes of the new version and writes the fence row, and the handler's batch
+  is a duplicate, dropped;
+- it had applied, its acknowledgement lost: the projected-again batch fails the event fence and is
+  dropped with its fence row, and the handler's batch applies.
+
+A delivery dead-lettered at the source never applied, so it gets no handler batch. Its dead letter
+holds the projected-again batch, which writes the fence row if it is ever replayed.
+
+## Tokens and watchers
+
+A rewrite's receipt carries a token with rewrite marks, `(view, key, source, rewrite)`. A read after
+it waits until the key has recorded the rewrite in `gesta_rewritten_at`. The marks count toward
+the 512-mark cap.
+
+A watcher's point gains `rewrites`. A state cursor is `{rev}.{version}.{rewrites}`; a two-part
+cursor reads as `rewrites` 0. After a swap every state watcher of the instance or key gets one new
+frame.
+
+## Runs
+
+A run is an object, `{Model}.run:rewrite/{Rewrite}.{run}`. It sends one pass down the aggregate's
+directory, as a backfill does. Each node keeps the input, and when it served the pass, for late
+listings, and relays the pass to its children and listed instances. Each instance accepts the rewrite under the reserved id
+`~run:{Rewrite}.{run}` and reports to its node when the rewrite ends; reports add up to the run,
+with each failed instance's error, the first 20 kept. An instance busy with another rewrite, a
+refold or a decision defers the pass without counting an attempt. One this build cannot rewrite
+(the rewrite or its input unknown to it) is reported failed.
+
+A node pokes an instance listed after it served the pass with the pass and the time it served
+it. If the instance has no archived segment and its first event came more than `max_drift`
+(60 s) after that time, it reports done without taking the rewrite. A new instance is first
+written after the run began, so it holds nothing to rewrite, and its commands are never refused
+with `Rewriting`. An instance with older history, archived or local, is rewritten. So is one first
+written within `max_drift` of that time, since the node's clock and the instance's may disagree
+by that much: for about a minute after a pass, a new instance can take the rewrite and refuse its
+first commands with `Rewriting`. Skipping it sooner would risk skipping an older instance whose
+clock runs ahead.
+
+## What stays in the files
+
+A rewrite changes rows, and SQLite writes the pages that held them. It does not zero the bytes a
+deleted or replaced row leaves in a page's unused space, and Durable Objects refuse
+`PRAGMA secure_delete` and `VACUUM`. A query never returns those bytes; a reader of the raw file
+sees them until SQLite reuses the space. Durable Object point-in-time recovery and D1 Time Travel
+can restore a database to a moment before the rewrite for up to 30 days. An archived segment is a
+whole R2 object, and its old generation is deleted. A value sealed at ingress never reaches a file
+in plain text.
+
+## How it is tested
+
+- **Memory suites** (`gesta-memory/tests/rewrites.rs`, `sagas.rs`): local pages and segments,
+  sealing under both kinds of subject and under a forgotten one, dropped events,
+  `RewriteMovesEvent`, failure then a rerun, the hold, reads until the swap, inline rewrites; view
+  keys' inbox, parked, merge and dead-letter rows, the segment index and an unindexed segment, the
+  pass, tokens and watchers; projections exactly once under failed deliveries and lost acks;
+  deletes at the instance and at every key; runs; policies' and sagas' rewrites, heard once.
+- **Crashes** before and after each of the 51 steps of a rewrite over an archived instance, its
+  view key's segment rewrite and refold included, and of a delete: 102 runs each, every one
+  converging to the uncrashed result with the same archive keys. No generation is left behind.
+- **Archive faults** (failed and lost puts, failed and corrupt gets, failed and lost deletes, 30%
+  each, 8 seeds): every run converges or waits.
+- **The plaintext scan**: once settled, `Memory::find` finds nothing a rewrite sealed or dropped in
+  any table, the archive or D1.
+- **The explorer** races commands, decisions, deliveries, backfills and runs against rewrites,
+  checking after every step that nothing commits during the hold and, once settled, that views and
+  D1 equal a replay of the rewritten history.
+- **Conformance** scenarios run a field cleared, events dropped, a delete, a policy's delete and a
+  saga's rewrite then delete, in memory and over HTTP.
+- **Mutation checks**: the swap before the put, a garbage row removed before its delete succeeds,
+  commands accepted during the hold, a dropped event read as a gap, and the keys check removed are
+  each caught by named tests.

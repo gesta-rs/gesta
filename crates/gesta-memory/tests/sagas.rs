@@ -447,11 +447,13 @@ fn a_saga_finished_under_schema_5_is_still_pruned_after_the_upgrade() {
     let jobs =
         |memory: &Memory| memory.object_query(&saga("m1"), "SELECT name FROM gesta_jobs").unwrap();
     assert!(jobs(&memory).contains(&vec![SqlValue::Text("retire".into())]), "{:?}", jobs(&memory));
-    // What schema 5 stored: the same job, named `forget`.
+    // What schema 5 stored: the same job, named `forget` (and no decisions or rewrites yet).
     memory
         .object_query(&saga("m1"), "UPDATE gesta_jobs SET name = 'forget' WHERE name = 'retire'")
         .unwrap();
     for statement in [
+        "ALTER TABLE gesta_meta DROP COLUMN floor",
+        "ALTER TABLE gesta_meta DROP COLUMN rewrites",
         "ALTER TABLE gesta_meta DROP COLUMN attempts",
         "ALTER TABLE gesta_events DROP COLUMN decision",
         "ALTER TABLE gesta_receipts DROP COLUMN parts",

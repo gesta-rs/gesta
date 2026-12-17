@@ -51,14 +51,14 @@ Every object creates the same tables on its first write; each kind uses the ones
 
 | Table | Used by | Holds |
 |---|---|---|
-| `gesta_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock, its count of decision attempts |
+| `gesta_meta` | every object | One row: schema version, identity, version, state snapshot, `state_rev`, the object's causal clock, its count of decision attempts, a delete's floor, and how many rewrites its state has folded |
 | `gesta_events` | aggregates | The event log: `seq` from 1, `kind`, `rev`, payload, command and correlation ids, `at`, `hlc`, and the decision that recorded it |
 | `gesta_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc`, and a decision's parts |
 | `gesta_outbox` | aggregates, policies | Messages to deliver: target, body, attempts, `next_at`, last error |
 | `gesta_dead` | aggregates, policies | Messages that ran out of attempts or failed for good |
 | `gesta_checkpoints` | views, policies | The last `seq` applied from each source stream |
 | `gesta_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
-| `gesta_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask` |
+| `gesta_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask`, `rewrite`, `garbage` |
 | `gesta_segments` | aggregates, views | Archived ranges of the log: key, checksum, size, pending or sealed |
 | `gesta_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
 | `gesta_parked` | views | Events waiting for their causes ([Causal parking](/how-it-works/causal-parking/)) |
@@ -66,10 +66,16 @@ Every object creates the same tables on its first write; each kind uses the ones
 | `gesta_decisions` | aggregates | A decision's attempts at their primary: the plan, held, committed or aborted, and the outcomes still unacknowledged |
 | `gesta_intents` | aggregates | A participant's prepared part of an attempt, until its outcome arrives |
 | `gesta_grouped` | views | The group of each decision member a key holds ([Two-phase commit](/how-it-works/two-phase-commit/#groups)) |
+| `gesta_rewrites` | aggregates | Each rewrite accepted: its state, cursor, changes and staged state ([Rewriting](/how-it-works/rewriting/#the-record)) |
+| `gesta_garbage` | aggregates, views | Archive keys of replaced segment generations, until R2 confirms their delete |
+| `gesta_segment_sources` | views | Which sources' events each archived inbox segment holds |
 
 Backfill keeps its cursors, directory listings, runs and merge buffers in tables of its own
 (`gesta_routed`, `gesta_dir`, `gesta_run`, `gesta_merge` and others), described on
-[Backfill](/how-it-works/backfill/).
+[Backfill](/how-it-works/backfill/). A rewrite's progress at the source and at each view key it
+reaches lives in `gesta_rewrite_changes`, `gesta_rewrite_reached`, `gesta_rewrite_heard`,
+`gesta_rewrite_pending`, `gesta_rewrite_pass`, `gesta_rewritten_at` and `gesta_feed_rewrites`,
+described on [Rewriting](/how-it-works/rewriting/).
 
 An aggregate's `version` is its stream position. A view's or policy's `version` counts the events it
 has applied. A view's inbox position equals its version after applying that row, so positions stay
@@ -105,7 +111,7 @@ answers its initial state at version 0, and no tables are created.
 
 ## Schema upgrades in place
 
-The table layout has a version, `SCHEMA_VERSION`, now 7. It is stored in `gesta_meta.schema`.
+The table layout has a version, `SCHEMA_VERSION`, now 8. It is stored in `gesta_meta.schema`.
 An object checks it before the first operation that touches its tables:
 
 - **Same version:** nothing to do.
@@ -123,9 +129,11 @@ An object checks it before the first operation that touches its tables:
 | 5 | outbox lanes; every row staged before is a delivery, in the lane to its target |
 | 6 | keys of sealed values; a saga's cleanup job is renamed `retire` |
 | 7 | decisions: the attempt counter, a receipt's parts, each event's decision, and three tables |
+| 8 | rewrites: a delete's floor and the count of rewrites folded in `gesta_meta`, and twelve tables |
 
 New tables need no upgrade step: `CREATE TABLE IF NOT EXISTS` runs first.
 
 Upgrades add columns; they never rewrite stored history. A change to an event's shape goes through
 a revision and an upcaster, applied when the event is read. See
-[Revisions and upcasters](/concepts/revisions-and-upcasters/).
+[Revisions and upcasters](/concepts/revisions-and-upcasters/). Only a declared
+[rewrite or a delete](/concepts/rewriting-history/) changes stored events.

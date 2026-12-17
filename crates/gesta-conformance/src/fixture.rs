@@ -30,7 +30,7 @@ pub use profile::VAULT_ROOT;
 
 use gesta_core::{
     Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, ObjectKind,
-    Policy, PolicyOf, Steps, Vault, View, ViewOf, When,
+    Policy, PolicyOf, Rewrite, Rewritten, Steps, Stored, Vault, View, ViewOf, When,
     bindings::{Binding, R2},
     saga,
 };
@@ -572,6 +572,31 @@ impl Move {
     }
 }
 
+/// Blanks the memo of each credit that has one (a `Bulk` credit's padding): a rewrite of a
+/// ledger's history.
+pub struct ClearMemos;
+
+impl Rewrite for ClearMemos {
+    const NAME: &'static str = "ClearMemos";
+    type Of = Ledger;
+    type Input = ();
+
+    fn rewrite(event: &Stored<'_, Ledger>, _: &()) -> Rewritten<LedgerEvent> {
+        match event.event() {
+            Ok(LedgerEvent::Credited { amount, mirror, memo, of }) if !memo.is_empty() => {
+                let (amount, mirror, of) = (*amount, *mirror, of.clone());
+                Rewritten::Replace(LedgerEvent::Credited {
+                    amount,
+                    mirror,
+                    memo: String::new(),
+                    of,
+                })
+            }
+            _ => Rewritten::Keep,
+        }
+    }
+}
+
 /// The `Move` saga at `key`.
 pub fn saga(key: &str) -> Address {
     Address::new(ObjectKind::Saga, "Move", key)
@@ -597,13 +622,19 @@ pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
         .policy::<settle::Settler>(|p| p.of::<Ledger>().decides::<settle::Settle>())
         .saga::<settle::Escrow>(settle::Escrow::wire)
         .vault(Vault::root(VAULT_ROOT))
+        .rewrite::<ClearMemos>()
         .aggregate::<profile::Profile>(|a| {
             a.handles::<profile::Name>()
                 .handles::<profile::Note>()
                 .handles::<profile::Erase>()
                 .handles::<profile::Leave>()
+                .handles::<profile::Close>()
+                .deletable()
         })
+        .rewrite::<profile::DropNotes>()
         .view::<profile::Profiles>(|v| v.of::<profile::Profile>().keyed_by_source())
         .policy::<profile::Shredder>(|p| p.of::<profile::Profile>())
+        .policy::<profile::Closer>(|p| p.of::<profile::Profile>().deletes::<profile::Profile>())
+        .saga::<profile::Closure>(profile::Closure::wire)
         .build()
 }

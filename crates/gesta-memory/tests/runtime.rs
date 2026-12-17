@@ -483,8 +483,11 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!first.token.is_empty(), "two views follow the counter");
 
     // Turn it into what schema 1 wrote: receipts had no token column, nothing had a causal
-    // stamp (schema 3), the outbox had no lanes (schema 5), and there were no decisions (7).
+    // stamp (schema 3), the outbox had no lanes (schema 5), and there were no decisions (7) or
+    // rewrites (8).
     for statement in [
+        "ALTER TABLE gesta_meta DROP COLUMN floor",
+        "ALTER TABLE gesta_meta DROP COLUMN rewrites",
         "ALTER TABLE gesta_meta DROP COLUMN attempts",
         "ALTER TABLE gesta_events DROP COLUMN decision",
         "DROP INDEX gesta_outbox_lane",
@@ -513,7 +516,7 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     // v6: the keys of sealed values.
     let keys = db.query("SELECT COUNT(*) FROM gesta_keys", &[]).unwrap();
     assert_eq!(keys[0][0], SqlValue::int(0));
@@ -527,6 +530,14 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert_eq!(held.unwrap()[0][0], SqlValue::int(0));
     let parts = db.query("SELECT parts FROM gesta_receipts WHERE command_id = 'two'", &[]);
     assert_eq!(parts.unwrap()[0][0], SqlValue::Text(String::new()));
+    // v8: a floor and a count of rewrites, both 0, and nothing queued or rewritten.
+    let meta = db.query("SELECT floor, rewrites FROM gesta_meta", &[]).unwrap();
+    assert_eq!(meta[0], [SqlValue::int(0), SqlValue::int(0)]);
+    let rewrites = db.query(
+        "SELECT (SELECT COUNT(*) FROM gesta_rewrites) + (SELECT COUNT(*) FROM gesta_garbage)",
+        &[],
+    );
+    assert_eq!(rewrites.unwrap()[0][0], SqlValue::int(0));
     // Each staged row is in the lane to its target, none of them local.
     let lanes = object.lanes(&db).unwrap();
     assert!(lanes.iter().any(|(lane, _)| lane == "Test.view:Sum/all"), "{lanes:?}");

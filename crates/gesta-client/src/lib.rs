@@ -41,9 +41,10 @@
 
 use std::time::Duration;
 
-use gesta_core::{Address, Json, ObjectKind, SendMeta, StoredEvent, StreamId};
+use gesta_core::{Address, DELETE_REWRITE, Json, ObjectKind, SendMeta, StoredEvent, StreamId};
 pub use gesta_host::{
-    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
+    CodecError, Domain, DomainError, DomainExt, RevealError, Revealed, RewriteReceipt,
+    RewriteResponse, RunState, RunStatus, SagaState, SendCommand, SendDecision, SendRewrite, Sent,
     Versioned,
     watch::{Cursor, Frame, Mode, Watch, WatchExt, Watcher, WatcherExt},
 };
@@ -52,7 +53,7 @@ pub use watch::HttpWatcher;
 mod watch;
 use gesta_host::{
     CommandRequest, CommandResponse, DeadLetter, DecideRequest, ReadAfter, RevealRequest,
-    RevealResponse, RunStatus, Snapshot, Token, Touched, reveal,
+    RevealResponse, RewriteRequest, Snapshot, Token, Touched, reveal,
 };
 use reqwest::{Method, header::HeaderValue};
 use serde::de::DeserializeOwned;
@@ -236,6 +237,24 @@ impl Http {
         self.get(&run_path(target)?).await
     }
 
+    /// Start rewrite run `run` of rewrite `rewrite` with `input`:
+    /// `POST /_gesta/rewrite/{rewrite}?run={run}`, answered `202` with the run's status. Begun
+    /// again with its input, it changes nothing. A run name outside 1 to 64 of `[a-z0-9-]` is
+    /// refused before anything is sent.
+    pub async fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<RunStatus, Error> {
+        self.post(&rewrite_run_path(rewrite, run)?, input, &[202]).await
+    }
+
+    /// Where rewrite run `run` of rewrite `rewrite` stands.
+    pub async fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, Error> {
+        self.get(&rewrite_run_path(rewrite, run)?).await
+    }
+
     /// Wake objects by their Durable Object ids, at most 100.
     pub async fn touch(&self, ids: &[String]) -> Result<Touched, Error> {
         self.post("/_gesta/touch", &serde_json::json!({ "ids": ids }), &[200]).await
@@ -376,6 +395,35 @@ impl Domain for Http {
         let _: Json = self.post(&path, &Json::Object(Default::default()), &[200]).await?;
         Ok(())
     }
+
+    /// `POST /rewrite/{aggregate}/{id}/{rewrite}` with the input as its body, or
+    /// `POST /delete/{aggregate}/{id}`, the rewrite's id as `Idempotency-Key`: routes a Router
+    /// serves only with `Router::rewrites`. Answered `200` done, `202` still running, `422`
+    /// failed, `409` id reused.
+    async fn rewrite_history(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, Error> {
+        if target.kind != ObjectKind::Aggregate {
+            return Err(Error::Request(format!("{target} is not an aggregate")));
+        }
+        let at = format!("{}/{}", segment(&target.name), segment(&target.key));
+        let (path, body) = match request.rewrite.as_str() {
+            DELETE_REWRITE => (format!("/delete/{at}"), None),
+            rewrite => {
+                (format!("/rewrite/{at}/{}", segment(rewrite)), Some(request.input.to_string()))
+            }
+        };
+        let headers = [(IDEMPOTENCY_KEY, request.id.clone())];
+        let answer = self.call(Method::POST, &path, &headers, body).await?;
+        if matches!(answer.status, 200 | 202 | 409 | 422)
+            && let Ok(response) = serde_json::from_str::<RewriteResponse>(&answer.text)
+        {
+            return Ok(response);
+        }
+        Err(failed(answer, &path))
+    }
 }
 
 fn header(value: &str) -> Result<HeaderValue, Error> {
@@ -422,6 +470,12 @@ fn run_path(target: &str) -> Result<String, Error> {
         }
         _ => Err(Error::Request(format!("{target} is not view:Name or projection:Name"))),
     }
+}
+
+/// `/_gesta/rewrite/{rewrite}?run={run}`, for a run name that needs no escaping.
+fn rewrite_run_path(rewrite: &str, run: &str) -> Result<String, Error> {
+    gesta_core::check_run(run).map_err(|e| Error::Request(e.to_string()))?;
+    Ok(format!("/_gesta/rewrite/{}?run={run}", segment(rewrite)))
 }
 
 fn object_path(target: &Address) -> String {

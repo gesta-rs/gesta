@@ -57,4 +57,10 @@ impl Archive for R2Archive {
         };
         self.within(what, read).await
     }
+
+    /// R2 answers a delete of a key that is not there as it answers any other delete.
+    async fn delete(&self, key: &str) -> Result<(), ArchiveError> {
+        let what = format!("{} delete {key}", self.binding);
+        self.within(what, self.bucket.delete(key)).await
+    }
 }

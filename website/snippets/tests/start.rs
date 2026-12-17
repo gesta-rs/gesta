@@ -9,7 +9,7 @@ fn an_overdraft_is_rejected() {
     Story::new(model())
         .given::<Account>(
             "a-1",
-            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100, note: None }],
         )
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 500 })
         .then_rejected(Rejection::InsufficientFunds { balance: 100, requested: 500 })

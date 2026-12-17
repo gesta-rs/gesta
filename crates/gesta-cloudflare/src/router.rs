@@ -1,7 +1,7 @@
-use gesta_core::{Address, Context, Json, ObjectKind, SendMeta, StreamId};
+use gesta_core::{Address, Context, DELETE_REWRITE, Json, ObjectKind, SendMeta, StreamId};
 use gesta_host::{
     CommandRequest, CommandResponse, DecideRequest, Domain, RevealRequest, RevealResponse,
-    Snapshot, Token, reveal,
+    RewriteRequest, RewriteResponse, Snapshot, Token, reveal,
     watch::{Cursor, Mode},
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ pub const AFTER: &str = "gesta-after";
 /// | `GET /view/{view}/{key}?reveal=1` (with `after` or without) | as above, each sealed value in the state replaced by its plaintext, or by its `forgotten` form. Only with [`Router::reveal_views`]: `400` without it, `403` when its hook refuses, `502` naming the subject when a value cannot be revealed |
 /// | `GET /watch/view/{view}/{key}?mode=&cursor=&after=` + `Upgrade: websocket` | `101` a WebSocket that pushes the key's frames ([`gesta_host::watch::Frame`]) as JSON text. `mode=state` (the default) sends the state after each change; `mode=events` replays the key's inbox, then follows it, only with [`Router::watch_view_events`] (`404` without it, `403` when its hook refuses): an inbox holds its sources' events. `cursor` resumes after the last frame the client holds; `after={token}`, on a state watch only, waits as a read after a token does, and the first frame says whether the key caught up. `400` for a bad mode, cursor or token or a cursor past the log's end; `426` without the upgrade; `503` + `Retry-After` while a refold runs or when the object holds `GESTA_WATCH_MAX_SOCKETS` sockets. The socket accepts only `ping` (answered `pong`; anything else closes it with `1003`) and closes with `4001` at `GESTA_WATCH_MAX_AGE_MS`, or `1011` when a push fails: reconnect with the cursor |
 /// | `GET /watch/aggregate/{aggregate}/{id}?mode=&cursor=` + `Upgrade: websocket` | as above, for an aggregate instance and its event log. Only with [`Router::watch_aggregates`]: `404` without it, `403` when its hook refuses |
+/// | `POST /rewrite/{aggregate}/{id}/{rewrite}` + `Idempotency-Key` (the rewrite's id), body = the rewrite's input JSON | the instance's history rewritten ([`gesta_core::Rewrite`]). `200` done (the receipt), `202` still running after `GESTA_READ_WAIT_MS` (its progress: send it again with the same key), `422` failed (stopped at an event it could not rewrite), `409` the id was used for another rewrite. `404` for a rewrite the aggregate does not have; `503` `Rewriting` while another rewrite runs, or `Held`, with `Retry-After`. Only with [`Router::rewrites`]: `404` without it, `403` when its hook refuses |
+/// | `POST /delete/{aggregate}/{id}` + `Idempotency-Key` | the instance deleted ([`gesta_core::DELETE_REWRITE`]), answered as a rewrite. `404` for an aggregate not declared `.deletable()`. Only with [`Router::rewrites`], whose hook is asked with the rewrite `$delete` |
 ///
 /// With [`Router::admin`], also the routes below. They expose every object's state: enable them
 /// only for tests and operators. `{kind}` is `agg`, `view`, `policy` or `saga`.
@@ -46,9 +48,12 @@ pub const AFTER: &str = "gesta-after";
 /// | `GET /_gesta/events/{aggregate}/{id}?after=&limit=` | `200` its history after `after` (default 0), at most `limit` events (default 1000), as stored: archived segments, then local rows |
 /// | `POST /_gesta/backfill/{view\|projection}/{name}` | `202` the backfill run's status, once started (or, over a complete run, another round begun); safe to repeat. `409` if the run has another plan, `404` for an unknown consumer |
 /// | `GET /_gesta/backfill/{view\|projection}/{name}` | `200` the run's status: `idle`, `discovering`, `merging` or `complete`, each pass's counts and times, late sources, up to 20 hot keys |
+/// | `POST /_gesta/rewrite/{rewrite}?run={run}` (body: the input) | `202` the rewrite run's status, once started; begun again with its input, it changes nothing. `409` if the run has other input, `404` for a rewrite the model lacks, `400` without `run`, for a run name outside 1 to 64 of `[a-z0-9-]` or input the rewrite cannot read |
+/// | `GET /_gesta/rewrite/{rewrite}?run={run}` | `200` the rewrite run's status: `idle`, `rewriting` or `complete`, instances reached, events changed, instances failed (`passes[0].counts`), up to 20 failures |
 /// | `POST /_gesta/touch`, body `{"ids": [...]}` | `200` `{touched, missing}`: wakes each object by its Durable Object id, at most 100; an id with no object behind it creates none |
 /// | `POST /_gesta/reveal`, body `{"sealed": [...]}` | `200` `{"revealed": [...]}`: what each sealed value holds, in order ([`gesta_host::Domain::reveal`]) |
 /// | `POST /_gesta/forget/{subject}` | `200` `{}`: the named subject is forgotten, for good ([`gesta_host::Domain::forget`]); `400` for a malformed subject or a model without a vault |
+/// | `POST /_gesta/rewrite/{aggregate}/{id}/{rewrite}`, `POST /_gesta/delete/{aggregate}/{id}` (`Idempotency-Key`) | as `POST /rewrite` and `POST /delete`, asking no hook |
 ///
 /// Ids and keys are URL path segments: percent-encode them (they may contain `/`). An id or key
 /// that makes an object name over [`gesta_core::MAX_OBJECT_NAME_LEN`] bytes (1,024, counting
@@ -60,6 +65,22 @@ pub struct Router<'a> {
     reveal_views: Option<Hook<'a>>,
     watch_aggregates: Option<Hook<'a>>,
     watch_view_events: Option<Hook<'a>>,
+    rewrites: Option<RewriteHook<'a>>,
+}
+
+/// Whether a request may rewrite aggregate `aggregate`'s instance `id` with rewrite `rewrite`,
+/// `$delete` for a delete ([`Router::rewrites`]).
+type RewriteHook<'a> = Box<dyn Fn(&Request, &str, &str, &str) -> bool + 'a>;
+
+/// A rewrite's outcome: `200` done, `202` still running, `422` failed, `409` id reused.
+fn rewrite_outcome(response: &RewriteResponse) -> Result<Response, Failure> {
+    let status = match response {
+        RewriteResponse::Done { .. } => 200,
+        RewriteResponse::Accepted { .. } => 202,
+        RewriteResponse::Failed { .. } => 422,
+        RewriteResponse::RewriteIdReused { .. } => 409,
+    };
+    json_response(response, status).map_err(|e| Failure::BadRequest(e.to_string()))
 }
 
 /// A command's or decision's outcome: `200` accepted, `422` rejected, `409` id reused.
@@ -103,7 +124,17 @@ impl<'a> Router<'a> {
             reveal_views: None,
             watch_aggregates: None,
             watch_view_events: None,
+            rewrites: None,
         }
+    }
+
+    /// Serve `POST /rewrite/{aggregate}/{id}/{rewrite}` and `POST /delete/{aggregate}/{id}` to
+    /// requests `hook(request, aggregate, id, rewrite)` allows (`rewrite` is `$delete` for a
+    /// delete), and `403` to the rest. Without it, both routes answer `404`. A rewrite changes
+    /// stored history for good, and a delete removes it: allow only callers entitled to that.
+    pub fn rewrites(mut self, hook: impl Fn(&Request, &str, &str, &str) -> bool + 'a) -> Self {
+        self.rewrites = Some(Box::new(hook));
+        self
     }
 
     /// Answer `GET /view/{view}/{key}?reveal=1` with each sealed value in the state revealed,
@@ -193,6 +224,17 @@ impl<'a> Router<'a> {
                 let request = DecideRequest { decision: decision.to_string(), payload, meta };
                 outcome(&self.client.decision(&request).await?)
             }
+            (Method::Post, ["rewrite", aggregate, id @ .., rewrite]) if !id.is_empty() => {
+                let id = id.join("/");
+                self.allow_rewrite(&req, aggregate, &id, rewrite)?;
+                let input = body(&mut req).await?;
+                self.rewrite(&req, aggregate, &id, rewrite, input).await
+            }
+            (Method::Post, ["delete", aggregate, id @ ..]) if !id.is_empty() => {
+                let id = id.join("/");
+                self.allow_rewrite(&req, aggregate, &id, DELETE_REWRITE)?;
+                self.rewrite(&req, aggregate, &id, DELETE_REWRITE, Json::Null).await
+            }
             (Method::Get, ["view", view, key @ ..]) if !key.is_empty() => {
                 let key = key.join("/");
                 let target = Address::view(*view, &key);
@@ -241,10 +283,27 @@ impl<'a> Router<'a> {
                 let status = self.client.backfill(&format!("{kind}:{name}")).await?;
                 json_response(&status, 202).map_err(|e| Failure::BadRequest(e.to_string()))
             }
+            (Method::Post, ["_gesta", "rewrite", rewrite]) if self.admin => {
+                let run = run_of(&url)?;
+                let input = body(&mut req).await?;
+                let status = self.client.rewrite_run(rewrite, &run, &input).await?;
+                json_response(&status, 202).map_err(|e| Failure::BadRequest(e.to_string()))
+            }
             (Method::Post, ["_gesta", "reveal"]) if self.admin => {
                 let request: RevealRequest = serde_json::from_value(body(&mut req).await?)
                     .map_err(|e| Failure::BadRequest(format!("body: {e}")))?;
                 ok(&RevealResponse { revealed: self.client.reveal(&request.sealed).await? })
+            }
+            (Method::Post, ["_gesta", "rewrite", aggregate, id @ .., rewrite])
+                if self.admin && !id.is_empty() =>
+            {
+                let input = body(&mut req).await?;
+                self.rewrite(&req, aggregate, &id.join("/"), rewrite, input).await
+            }
+            (Method::Post, ["_gesta", "delete", aggregate, id @ ..])
+                if self.admin && !id.is_empty() =>
+            {
+                self.rewrite(&req, aggregate, &id.join("/"), DELETE_REWRITE, Json::Null).await
             }
             (Method::Post, ["_gesta", "forget", subject]) if self.admin => {
                 self.client.forget(subject).await?;
@@ -311,6 +370,41 @@ impl<'a> Router<'a> {
         }
     }
 
+    /// Ask [`Router::rewrites`]'s hook whether the request may run `rewrite` on aggregate
+    /// `aggregate`'s instance `id`.
+    fn allow_rewrite(
+        &self,
+        req: &Request,
+        aggregate: &str,
+        id: &str,
+        rewrite: &str,
+    ) -> Result<(), Failure> {
+        let hook = self.rewrites.as_ref().ok_or_else(|| {
+            Failure::NotFound("rewrites are not enabled (Router::rewrites)".into())
+        })?;
+        match hook(req, aggregate, id, rewrite) {
+            true => Ok(()),
+            false => Err(Failure::Forbidden(format!("cannot run {rewrite} on {aggregate}/{id}"))),
+        }
+    }
+
+    /// Send a rewrite of `aggregate`'s instance `id`, its id the request's `Idempotency-Key`.
+    async fn rewrite(
+        &self,
+        req: &Request,
+        aggregate: &str,
+        id: &str,
+        rewrite: &str,
+        input: Json,
+    ) -> Result<Response, Failure> {
+        let key = req.headers().get(IDEMPOTENCY_KEY).ok().flatten();
+        let key =
+            key.ok_or_else(|| Failure::BadRequest(format!("missing {IDEMPOTENCY_KEY} header")))?;
+        let request = RewriteRequest { rewrite: rewrite.to_string(), input, id: key };
+        let target = Address::aggregate(aggregate, id);
+        rewrite_outcome(&self.client.rewrite_history(&target, &request).await?)
+    }
+
     /// Replace each sealed value in `snapshot`'s state with what it holds.
     async fn reveal_state(&self, snapshot: &mut Snapshot) -> Result<(), Failure> {
         let sealed = reveal::sentinels(&snapshot.state);
@@ -358,6 +452,11 @@ impl<'a> Router<'a> {
             ["backfill", kind @ ("view" | "projection"), name] => {
                 ok(&self.client.backfill_status(&format!("{kind}:{name}")).await?)
             }
+            ["rewrite", rewrite] => {
+                let run = query.iter().find(|(k, _)| k == "run").map(|(_, v)| v.clone());
+                let run = run.ok_or_else(|| Failure::BadRequest(RUN_NEEDED.into()))?;
+                ok(&self.client.rewrite_run_status(rewrite, &run).await?)
+            }
             ["events", aggregate, id @ ..] if !id.is_empty() => {
                 let stream = StreamId::new(*aggregate, id.join("/"));
                 let limit = usize::try_from(number("limit", 1_000)?).unwrap_or(usize::MAX);
@@ -395,6 +494,16 @@ fn ok(value: &impl Serialize) -> Result<Response, Failure> {
 }
 
 /// The request body as JSON; an empty body is `null` (unit commands).
+const RUN_NEEDED: &str = "a rewrite run is named by ?run=";
+
+/// The `run` a rewrite run's route names in its query.
+fn run_of(url: &Url) -> Result<String, Failure> {
+    url.query_pairs()
+        .find(|(k, _)| k == "run")
+        .map(|(_, v)| v.into_owned())
+        .ok_or_else(|| Failure::BadRequest(RUN_NEEDED.into()))
+}
+
 async fn body(req: &mut Request) -> Result<Json, Failure> {
     let text = req.text().await.map_err(|e| Failure::BadRequest(e.to_string()))?;
     if text.trim().is_empty() {

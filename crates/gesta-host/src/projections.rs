@@ -12,6 +12,12 @@
 //! fails, the drain reads the checkpoints, marks what was already applied as duplicates, and
 //! applies the rest one event at a time, so one bad statement holds back its own event (and the
 //! ones after it, to keep order) but not those before it.
+//!
+//! A rewrite of an event's history sends its projections' handler batches
+//! ([`Message::RewriteProject`]), fenced by a row of `gesta_rewritten` per
+//! `(projection, stream, seq, rewrite)`. A batch projected again from the new version while it
+//! waited at the source writes the same rows, so exactly one of the two fixes what was projected
+//! of the old version: whichever reaches the database first, the other refused whole.
 
 use std::{
     collections::BTreeMap,
@@ -31,6 +37,26 @@ pub const SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_projections (
     seq INTEGER NOT NULL,
     PRIMARY KEY (projection, stream)
 )";
+
+/// The rewrites' fence: one row per handler batch applied, or per batch projected again for a
+/// rewrite. A second row is refused by the primary key, failing its transaction.
+pub const REWRITTEN_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_rewritten (
+    projection TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    rewrite TEXT NOT NULL,
+    PRIMARY KEY (projection, stream, seq, rewrite)
+)";
+
+/// Write the rewrite's fence row.
+const REWRITTEN: &str =
+    "INSERT INTO gesta_rewritten (projection, stream, seq, rewrite) VALUES (?1, ?2, ?3, ?4)";
+
+/// What the rewrites' fence's refusal says (SQLite: `UNIQUE constraint failed:
+/// gesta_rewritten.projection, ...`).
+fn is_rewritten_refusal(error: &str) -> bool {
+    error.contains("gesta_rewritten.")
+}
 
 /// Guards (one row each would fail the batch): `waiting` while a cause is not applied, `dead`
 /// once a cause was dead-lettered.
@@ -92,7 +118,10 @@ fn is_dead_cause(error: &str) -> bool {
 }
 
 fn setup() -> Vec<Statement> {
-    [SETUP, GUARD_SETUP, SKIPPED_SETUP].into_iter().map(|sql| Statement::new(sql, [])).collect()
+    [SETUP, GUARD_SETUP, SKIPPED_SETUP, REWRITTEN_SETUP]
+        .into_iter()
+        .map(|sql| Statement::new(sql, []))
+        .collect()
 }
 
 /// A database that runs statements in one transaction.
@@ -112,8 +141,11 @@ struct Item<'a> {
 }
 
 enum ItemKind<'a> {
-    /// A projection's statements, after its causes.
-    Project { statements: &'a [Statement], marks: &'a [Mark] },
+    /// A projection's statements, after its causes, writing the fence rows of the rewrites it
+    /// was projected again for.
+    Project { statements: &'a [Statement], marks: &'a [Mark], rewritten: &'a [String] },
+    /// A projection's rewrite handler's statements, once per rewrite.
+    Rewrite { rewrite: &'a str, statements: &'a [Statement] },
     /// A cause dead-lettered at its source: waiting guards fail for good.
     Skipped { error: &'a str },
 }
@@ -121,7 +153,7 @@ enum ItemKind<'a> {
 impl Item<'_> {
     fn statements(&self) -> Vec<Statement> {
         match &self.kind {
-            ItemKind::Project { statements, marks } => {
+            ItemKind::Project { statements, marks, rewritten } => {
                 let target = Mark::projection_target(self.projection);
                 let mut out = Vec::with_capacity(statements.len() + 2 + 2 * marks.len());
                 for mark in marks.iter().filter(|mark| mark.target == target) {
@@ -139,6 +171,15 @@ impl Item<'_> {
                 let at = [self.projection.into(), self.source.to_string().into(), self.seq.into()];
                 out.push(Statement::new(FENCE, at.clone()));
                 out.push(Statement::new(UNSKIP, at));
+                for rewrite in *rewritten {
+                    out.push(self.rewritten(rewrite));
+                }
+                out.extend(statements.iter().cloned());
+                out
+            }
+            ItemKind::Rewrite { rewrite, statements } => {
+                let mut out = Vec::with_capacity(statements.len() + 1);
+                out.push(self.rewritten(rewrite));
                 out.extend(statements.iter().cloned());
                 out
             }
@@ -155,6 +196,20 @@ impl Item<'_> {
     }
 }
 
+impl Item<'_> {
+    fn rewritten(&self, rewrite: &str) -> Statement {
+        Statement::new(
+            REWRITTEN,
+            [
+                self.projection.into(),
+                self.source.to_string().into(),
+                self.seq.into(),
+                rewrite.into(),
+            ],
+        )
+    }
+}
+
 fn transaction<'a>(items: impl IntoIterator<Item = &'a Item<'a>>) -> Vec<Statement> {
     let mut statements = setup();
     for item in items {
@@ -168,11 +223,17 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
     let mut items = Vec::with_capacity(lane.items.len());
     for item in &lane.items {
         items.push(match &item.message {
-            Message::Project { projection, source, seq, statements, marks } => Item {
+            Message::Project { projection, source, seq, statements, marks, rewritten } => Item {
                 projection,
                 source,
                 seq: *seq,
-                kind: ItemKind::Project { statements, marks },
+                kind: ItemKind::Project { statements, marks, rewritten },
+            },
+            Message::RewriteProject { projection, source, seq, rewrite, statements } => Item {
+                projection,
+                source,
+                seq: *seq,
+                kind: ItemKind::Rewrite { rewrite, statements },
             },
             Message::Skipped { source, seq, error, projection: Some(projection) } => {
                 Item { projection, source, seq: *seq, kind: ItemKind::Skipped { error } }
@@ -213,7 +274,9 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
         }
         match db.batch(transaction([item])).await {
             Ok(_) => outcomes.push(ItemOutcome::Delivered { note: Note::Applied }),
-            Err(error) if is_fence_refusal(&error) => {
+            // Applied already: the event's batch, or the rewrite's (by its handler, or by the
+            // event's batch projected again).
+            Err(error) if is_fence_refusal(&error) || is_rewritten_refusal(&error) => {
                 outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             }
             Err(error) => {

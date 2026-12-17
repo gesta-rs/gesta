@@ -6,7 +6,8 @@ use gesta_core::{
 };
 use gesta_host::{
     CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, DomainError,
-    HostError, Limits, ReadAfter, RevealError, RunStatus, Snapshot, Token, Touched, decision,
+    HostError, Limits, ReadAfter, RevealError, RewriteRequest, RewriteResponse, RunStatus,
+    Snapshot, Token, Touched, decision,
     reveal::{self, Answer},
     watch::{Cursor, Mode},
 };
@@ -244,6 +245,47 @@ impl Client {
         self.get(&run, protocol::RUN).await
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Rewrite runs
+
+    /// Start rewrite run `run` of rewrite `rewrite` with `input`: one pass down the directory of
+    /// the aggregate type it rewrites, each listed instance rewriting its history. Safe to
+    /// repeat with the same input, which changes nothing. Refused with `404` for a rewrite the
+    /// model lacks (a delete is never a run), `400` for a run name outside 1 to 64 of
+    /// `[a-z0-9-]` or input the rewrite cannot read, and `409` for other input under the same
+    /// run.
+    pub async fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<RunStatus, ClientError> {
+        let target = gesta_core::rewrite_target(rewrite, run);
+        let plan = self
+            .model
+            .rewrite_plan(rewrite, run, input)
+            .map_err(HostError::from)?
+            .ok_or_else(|| ClientError::UnknownObject(target.clone()))?;
+        let address = Address::run(&target).ok_or(ClientError::UnknownObject(target))?;
+        let stub = self.stub(&address, Some(ObjectKind::Run))?;
+        Ok(call(&stub, Method::Post, protocol::BEGIN, Some(&plan), self.timeout).await?)
+    }
+
+    /// Where rewrite run `run` of rewrite `rewrite` stands.
+    pub async fn rewrite_run_status(
+        &self,
+        rewrite: &str,
+        run: &str,
+    ) -> Result<RunStatus, ClientError> {
+        let target = gesta_core::rewrite_target(rewrite, run);
+        if self.model.rewrite(rewrite).is_none() {
+            return Err(ClientError::UnknownObject(target));
+        }
+        gesta_core::check_run(run).map_err(HostError::from)?;
+        let address = Address::run(&target).ok_or(ClientError::UnknownObject(target))?;
+        self.get(&address, protocol::RUN).await
+    }
+
     fn run(&self, target: &str) -> Result<(Address, gesta_core::Plan), ClientError> {
         let unknown = || ClientError::UnknownObject(target.to_string());
         let plan = self.model.plan(target).ok_or_else(unknown)?;
@@ -380,5 +422,25 @@ impl Domain for Client {
         }
         let stub = self.stub(&Address::key(subject), Some(ObjectKind::Key))?;
         Ok(call::<(), ()>(&stub, Method::Post, protocol::FORGET, None, self.timeout).await?)
+    }
+
+    /// Its object waits, up to the configured `GESTA_READ_WAIT_MS`, while the rewrite runs in
+    /// the background. A rewrite the model does not have for the aggregate, or a delete of an
+    /// aggregate not declared `.deletable()`, is refused with `404` before any object is reached.
+    async fn rewrite_history(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, ClientError> {
+        check_command_id(&request.id)?;
+        let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
+        if !self.model.can_rewrite(&target.name, &request.rewrite) {
+            let error =
+                format!("rewrite {} of {} is not part of this model", request.rewrite, target.name);
+            return Err(ClientError::Refused { status: 404, error });
+        }
+        let wait = self.read_wait;
+        let path = format!("{}?wait={}", protocol::REWRITE, wait.as_millis());
+        Ok(call(&stub, Method::Post, &path, Some(request), self.timeout + wait).await?)
     }
 }

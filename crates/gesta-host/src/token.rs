@@ -10,6 +10,9 @@
 //! client that sends its next command with the token (to any aggregate) has that command's events
 //! stamped after the first command's, however far apart the two objects' clocks are.
 //!
+//! A rewrite's receipt carries rewrite marks instead: each view key the rewrite reached, with the
+//! rewrite's id. A read of the key after it waits until the key's pass has folded that rewrite.
+//!
 //! It lists the projections the command's events were sent to as well. A read never waits on
 //! them; a command sent after the token, by a client or by a saga hearing the command's outcome,
 //! carries them as causes ([`Token::causes`]), so its effects reach each database after them.
@@ -19,7 +22,7 @@
 //! [overflowed](Token::overflowed): it still orders the next command, but a read after it cannot
 //! tell whether a view key has caught up, so it answers at once, not caught up.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gesta_core::{Address, Message, ObjectKind, Outgoing, StreamId};
 use serde::{Deserialize, Serialize};
@@ -57,6 +60,9 @@ pub struct Token {
     /// (projection, source) → seq: what each projection's database was sent. Always empty when
     /// `overflowed`.
     projections: BTreeMap<(String, StreamId), u64>,
+    /// (view, key, source, rewrite): rewrites each key must have folded. Always empty when
+    /// `overflowed`.
+    rewrites: BTreeSet<(String, String, StreamId, String)>,
     /// Causal stamp of the latest command it reflects (0: none).
     hlc: u64,
     /// Some marks did not fit, so it lists none ([`Token::overflowed`]).
@@ -73,6 +79,9 @@ struct Encoded {
     /// Added within `ct2`: a decoder that predates it ignores the field.
     #[serde(rename = "p", default, skip_serializing_if = "Vec::is_empty")]
     projections: Vec<(String, String, u64)>,
+    /// Added within `ct2`, as `p` was.
+    #[serde(rename = "w", default, skip_serializing_if = "Vec::is_empty")]
+    rewrites: Vec<(String, String, String, String)>,
     #[serde(rename = "o", default, skip_serializing_if = "std::ops::Not::not")]
     overflowed: bool,
 }
@@ -89,12 +98,13 @@ impl Token {
     /// No marks, no stamp, not overflowed: reading after it never waits, sending with it orders
     /// nothing.
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty() && self.projections.is_empty() && self.hlc == 0 && !self.overflowed
+        self.len() == 0 && self.hlc == 0 && !self.overflowed
     }
 
-    /// How many marks it lists, view keys and projections together: what [`MAX_MARKS`] caps.
+    /// How many marks it lists, of view keys, projections and rewrites together: what
+    /// [`MAX_MARKS`] caps.
     pub fn len(&self) -> usize {
-        self.marks.len().saturating_add(self.projections.len())
+        self.marks.len().saturating_add(self.projections.len()).saturating_add(self.rewrites.len())
     }
 
     /// Whether the token lost its marks because they did not fit an encoded token: past
@@ -160,12 +170,25 @@ impl Token {
         *seq = (*seq).max(mark.seq);
     }
 
+    /// Also wait until the view key `view`/`key` has folded rewrite `rewrite` of `source`.
+    /// Does nothing to an [overflowed](Token::overflowed) token.
+    pub fn add_rewrite(&mut self, view: &str, key: &str, source: &StreamId, rewrite: &str) {
+        if self.overflowed {
+            return;
+        }
+        self.rewrites.insert((view.into(), key.into(), source.clone(), rewrite.into()));
+    }
+
     /// Wait for both. Overflowed if either is; its stamp is the later of the two.
     pub fn merge(&mut self, other: &Token) {
         if other.overflowed {
             self.overflowed = true;
             self.marks.clear();
             self.projections.clear();
+            self.rewrites.clear();
+        }
+        for (view, key, source, rewrite) in &other.rewrites {
+            self.add_rewrite(view, key, source, rewrite);
         }
         for mark in other.marks() {
             self.add(mark);
@@ -242,8 +265,21 @@ impl Token {
             .collect()
     }
 
+    /// The rewrites the view key at `target` must have folded: (source, rewrite) pairs.
+    pub fn rewrites_for(&self, target: &Address) -> Vec<(StreamId, String)> {
+        if target.kind != ObjectKind::View {
+            return Vec::new();
+        }
+        self.rewrites
+            .iter()
+            .filter(|(view, key, _, _)| *view == target.name && *key == target.key)
+            .map(|(_, _, source, rewrite)| (source.clone(), rewrite.clone()))
+            .collect()
+    }
+
     /// `ct2.` + base64url of `{"h": stamp, "m": [[view, key, source, seq], …], "p":
-    /// [[projection, source, seq], …]}`; empty for an empty token. Never what [`Token::decode`]
+    /// [[projection, source, seq], …], "w": [[view, key, source, rewrite], …]}`; empty for an
+    /// empty token. Never what [`Token::decode`]
     /// refuses: when the marks do not fit ([`MAX_MARKS`] of both kinds together,
     /// [`MAX_TOKEN_LEN`]), it encodes `{"h": stamp, "m": [], "o": true}`, which decodes
     /// [overflowed](Token::overflowed).
@@ -264,8 +300,20 @@ impl Token {
                 .iter()
                 .map(|((projection, source), seq)| (projection.clone(), source.to_string(), *seq))
                 .collect();
-            let text =
-                Self::write(&Encoded { hlc: self.hlc, marks, projections, overflowed: false });
+            let rewrites = self
+                .rewrites
+                .iter()
+                .map(|(view, key, source, rewrite)| {
+                    (view.clone(), key.clone(), source.to_string(), rewrite.clone())
+                })
+                .collect();
+            let text = Self::write(&Encoded {
+                hlc: self.hlc,
+                marks,
+                projections,
+                rewrites,
+                overflowed: false,
+            });
             if text.len() <= MAX_TOKEN_LEN {
                 return text;
             }
@@ -274,6 +322,7 @@ impl Token {
             hlc: self.hlc,
             marks: Vec::new(),
             projections: Vec::new(),
+            rewrites: Vec::new(),
             overflowed: true,
         })
     }
@@ -302,11 +351,18 @@ impl Token {
         let encoded = if v1 {
             let marks =
                 serde_json::from_slice(&json).map_err(|_| TokenError("not a list of marks"))?;
-            Encoded { hlc: 0, marks, projections: Vec::new(), overflowed: false }
+            Encoded {
+                hlc: 0,
+                marks,
+                projections: Vec::new(),
+                rewrites: Vec::new(),
+                overflowed: false,
+            }
         } else {
             serde_json::from_slice(&json).map_err(|_| TokenError("not a token"))?
         };
-        if encoded.marks.len().saturating_add(encoded.projections.len()) > MAX_MARKS {
+        let count = encoded.marks.len().saturating_add(encoded.projections.len());
+        if count.saturating_add(encoded.rewrites.len()) > MAX_MARKS {
             return Err(TokenError("too many marks"));
         }
         let mut token = Self { hlc: encoded.hlc, overflowed: encoded.overflowed, ..Self::new() };
@@ -317,6 +373,10 @@ impl Token {
         for (projection, source, seq) in encoded.projections {
             let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
             token.add_projection(&projection, &source, seq);
+        }
+        for (view, key, source, rewrite) in encoded.rewrites {
+            let source = StreamId::parse(&source).ok_or(TokenError("bad stream"))?;
+            token.add_rewrite(&view, &key, &source, &rewrite);
         }
         Ok(token)
     }
@@ -452,8 +512,14 @@ mod tests {
         // At the length cap too: the one key that encodes to exactly MAX_TOKEN_LEN.
         let unflagged_len = |key_len: usize| {
             let marks = vec![(String::new(), "k".repeat(key_len), "A/0".into(), 1)];
-            Token::write(&Encoded { hlc: 9, marks, projections: Vec::new(), overflowed: false })
-                .len()
+            Token::write(&Encoded {
+                hlc: 9,
+                marks,
+                projections: Vec::new(),
+                rewrites: Vec::new(),
+                overflowed: false,
+            })
+            .len()
         };
         let longest = (MAX_TOKEN_LEN * 3 / 4 - 64..MAX_TOKEN_LEN * 3 / 4)
             .find(|key_len| unflagged_len(*key_len) == MAX_TOKEN_LEN)
@@ -546,6 +612,7 @@ mod tests {
                 .map(|i| (String::new(), String::new(), format!("A/{i}"), 1))
                 .collect(),
             projections: vec![("Accounts".into(), "A/0".into(), 1)],
+            rewrites: Vec::new(),
             overflowed: false,
         });
         assert_eq!(Token::decode(&forged).unwrap_err().0, "too many marks");
@@ -558,6 +625,7 @@ mod tests {
             hlc: 0,
             marks: marks.collect(),
             projections: Vec::new(),
+            rewrites: Vec::new(),
             overflowed: false,
         });
         assert!(forged.len() <= MAX_TOKEN_LEN, "{} bytes", forged.len());
@@ -566,9 +634,58 @@ mod tests {
         assert_eq!(Token::decode(&long).unwrap_err().0, "too long");
         // Marks forged into a flagged token are dropped: it lists none.
         let marks = vec![("Summary".into(), "a/1".into(), "Account/a/1".into(), 3)];
-        let flagged =
-            Token::write(&Encoded { hlc: 5, marks, projections: Vec::new(), overflowed: true });
+        let flagged = Token::write(&Encoded {
+            hlc: 5,
+            marks,
+            projections: Vec::new(),
+            rewrites: Vec::new(),
+            overflowed: true,
+        });
         let decoded = Token::decode(&flagged).unwrap();
         assert_eq!((decoded.overflowed(), decoded.marks().count(), decoded.hlc()), (true, 0, 5));
+    }
+    #[test]
+    fn tokens_carry_rewrite_marks_that_count_toward_the_cap_and_are_no_causes() {
+        let source = StreamId::new("Account", "a/1");
+        let summary = Address::view("Summary", "a/1");
+        let mut token = Token::new().with_hlc(7);
+        token.add_rewrite("Summary", "a/1", &source, "seal-1");
+        token.add_rewrite("Summary", "a/1", &source, "seal-1");
+        token.add_rewrite("Totals", "all", &source, "seal-1");
+        assert_eq!(token.len(), 2);
+        let decoded = Token::decode(&token.encode()).unwrap();
+        assert_eq!(decoded, token);
+        assert_eq!(decoded.rewrites_for(&summary), [(source.clone(), "seal-1".to_string())]);
+        assert!(decoded.marks_for(&summary).is_empty());
+        assert!(decoded.causes().is_empty(), "a rewrite orders no command");
+
+        let mut merged = Token::new();
+        merged.add_rewrite("Summary", "a/1", &source, "seal-2");
+        merged.merge(&decoded);
+        assert_eq!(merged.rewrites_for(&summary).len(), 2);
+
+        let mut full = token_of(0..MAX_MARKS - 1, 0);
+        full.add_rewrite("Summary", "a/1", &source, "seal-1");
+        assert!(!Token::decode(&full.encode()).unwrap().overflowed());
+        full.add_rewrite("Totals", "all", &source, "seal-1");
+        let over = Token::decode(&full.encode()).unwrap();
+        assert!(over.overflowed());
+        assert!(over.rewrites_for(&summary).is_empty());
+
+        let forged = Token::write(&Encoded {
+            hlc: 0,
+            marks: (0..MAX_MARKS)
+                .map(|i| (String::new(), String::new(), format!("A/{i}"), 1))
+                .collect(),
+            projections: Vec::new(),
+            rewrites: vec![("Summary".into(), "a/1".into(), "A/0".into(), "seal-1".into())],
+            overflowed: false,
+        });
+        assert_eq!(Token::decode(&forged).unwrap_err().0, "too many marks");
+
+        // A token without rewrite marks encodes as before.
+        let json =
+            base64url::decode(token_of(0..1, 0).encode().trim_start_matches(PREFIX)).unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("\"w\""));
     }
 }

@@ -19,12 +19,17 @@
 //! fills: [`OwnerActivity`], [`AccountTotals`] and the [`Movements`] projection.
 //! [`definition_with_late_consumers`] is the bank with them; `bank-worker` deploys it when built
 //! with its `late-consumers` feature.
+//!
+//! A deposit carries a note. The base build stores it plain, by mistake ([`NoteText`]); the
+//! `sealed-notes` build seals new notes under the account's own subject, and its `SealNotes`
+//! rewrite seals the notes stored before. Accounts are deletable: a delete drops an account's
+//! history, and its rows in the ledger.
 
 use gesta_core::{
     Command, Cx, Decision, DecisionCx, DefinitionError, Effects, Envelope, Event, Involves, Keys,
     Migration, Millis, Model, ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued,
-    Reads, Records, Sealed, Sql, SqlArg, Statement, Steps, Subject, Vault, View, ViewOf, When,
-    aggregate,
+    Reads, Records, RewriteOf, Sealed, Sql, SqlArg, Statement, Steps, Subject, Vault, View, ViewOf,
+    When, aggregate,
     bindings::{Binding, D1, Queue, R2, StoreSecret},
     saga,
 };
@@ -39,6 +44,18 @@ pub const REVISION: u32 = if cfg!(feature = "rev2") { 2 } else { 1 };
 
 /// Paid by [`WelcomeBonus`] into every newly opened account.
 pub const WELCOME_BONUS: u64 = 10;
+
+// ANCHOR: note-text
+/// A deposit's note as this build stores it. The base build stores it plain: a mistake, since a
+/// note can name a person. The `sealed-notes` build seals it under the account's own subject, at
+/// revision 2 of `Deposited`, and [`SealNotes`] seals the notes stored before.
+#[cfg(not(feature = "sealed-notes"))]
+pub type NoteText = String;
+/// A deposit's note as this build stores it: sealed under the account's own subject. The base
+/// build stored it plain, and [`SealNotes`] seals what it stored.
+#[cfg(feature = "sealed-notes")]
+pub type NoteText = Sealed<String>;
+// ANCHOR_END: note-text
 
 // ---------------------------------------------------------------------------------------------
 // Account aggregate
@@ -58,8 +75,12 @@ pub enum AccountEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holder: Option<Sealed<String>>,
     },
+    #[cfg_attr(feature = "sealed-notes", event(rev = 2, upcast = [plain_note_v1]))]
     Deposited {
         amount: u64,
+        /// The depositor's note ([`NoteText`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<NoteText>,
     },
     Withdrew {
         amount: u64,
@@ -160,6 +181,10 @@ pub struct Open {
 #[command(reply = Balance, rejection = Rejection)]
 pub struct Deposit {
     pub amount: u64,
+    /// A note for the deposit ([`NoteText`]): in the `sealed-notes` build, the client sends it
+    /// as `Sealed::own`, and the account seals it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<NoteText>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Command)]
@@ -252,7 +277,7 @@ impl Account {
                 state.owner = Some(owner.clone());
                 state.holder = holder.clone();
             }
-            AccountEvent::Deposited { amount } => {
+            AccountEvent::Deposited { amount, .. } => {
                 state.balance = state.balance.saturating_add(*amount)
             }
             AccountEvent::Withdrew { amount }
@@ -295,7 +320,7 @@ impl Account {
         if command.amount == 0 {
             return Err(Rejection::InvalidAmount);
         }
-        Ok(vec![AccountEvent::Deposited { amount: command.amount }])
+        Ok(vec![AccountEvent::Deposited { amount: command.amount, note: command.note.clone() }])
     }
 
     // ANCHOR: withdraw
@@ -426,6 +451,62 @@ impl Account {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Sealing the notes stored plain
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: note-upcaster
+/// A `Deposited` stored at revision 1, by the base build, as revision 2: a plain note cannot be
+/// a box, so the typed event goes without it. [`SealNotes`] reads the note from the payload as
+/// stored, and seals it.
+#[cfg(feature = "sealed-notes")]
+pub fn plain_note_v1(mut payload: serde_json::Value) -> Result<serde_json::Value, String> {
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove("note");
+    }
+    Ok(payload)
+}
+// ANCHOR_END: note-upcaster
+
+// ANCHOR: seal-notes
+/// Seals the notes the base build stored plain: each `Deposited` stored at revision 1 with a
+/// note becomes the same deposit with the note sealed under the account's own subject. Every
+/// other event is kept. Run it over every account with `rewrite start SealNotes`, once the
+/// `sealed-notes` build is deployed.
+#[cfg(feature = "sealed-notes")]
+pub struct SealNotes;
+
+#[cfg(feature = "sealed-notes")]
+impl gesta_core::Rewrite for SealNotes {
+    const NAME: &'static str = "SealNotes";
+    type Of = Account;
+    type Input = ();
+
+    fn rewrite(
+        event: &gesta_core::Stored<'_, Account>,
+        _: &(),
+    ) -> gesta_core::Rewritten<AccountEvent> {
+        let plain = event.payload().get("note").and_then(serde_json::Value::as_str);
+        match (event.kind(), event.rev(), plain, event.event()) {
+            ("Deposited", 1, Some(note), Ok(AccountEvent::Deposited { amount, .. })) => {
+                let note = Some(Sealed::own(note.to_string()));
+                gesta_core::Rewritten::Replace(AccountEvent::Deposited { amount: *amount, note })
+            }
+            _ => gesta_core::Rewritten::Keep,
+        }
+    }
+}
+// ANCHOR_END: seal-notes
+
+// ANCHOR: register-rewrites
+/// The bank's rewrites: [`SealNotes`] in the `sealed-notes` build, none in the base build.
+pub fn rewrites(bank: ModelBuilder) -> ModelBuilder {
+    #[cfg(feature = "sealed-notes")]
+    let bank = bank.rewrite::<SealNotes>();
+    bank
+}
+// ANCHOR_END: register-rewrites
+
+// ---------------------------------------------------------------------------------------------
 // AccountSummary view
 // ---------------------------------------------------------------------------------------------
 
@@ -455,7 +536,7 @@ impl ViewOf<Account> for AccountSummary {
     fn evolve(summary: &mut Summary, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
             AccountEvent::Opened { owner, .. } => summary.owner = Some(owner.clone()),
-            AccountEvent::Deposited { amount }
+            AccountEvent::Deposited { amount, .. }
             | AccountEvent::TransferredIn { amount, .. }
             | AccountEvent::Credited { amount, .. }
             | AccountEvent::Refunded { amount, .. } => {
@@ -488,8 +569,10 @@ impl Policy for WelcomeBonus {
 impl PolicyOf<Account> for WelcomeBonus {
     fn react(envelope: &Envelope<AccountEvent>, effects: &mut Effects) {
         if let AccountEvent::Opened { .. } = envelope.event {
-            effects
-                .send::<Account, Deposit>(&envelope.stream.id, Deposit { amount: WELCOME_BONUS });
+            effects.send::<Account, Deposit>(
+                &envelope.stream.id,
+                Deposit { amount: WELCOME_BONUS, note: None },
+            );
         }
     }
 }
@@ -630,7 +713,7 @@ impl ViewOf<Account> for OwnerBalance {
 
     fn evolve(total: &mut OwnerTotal, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
-            AccountEvent::Deposited { amount }
+            AccountEvent::Deposited { amount, .. }
             | AccountEvent::TransferredIn { amount, .. }
             | AccountEvent::Credited { amount, .. }
             | AccountEvent::Refunded { amount, .. } => {
@@ -716,7 +799,8 @@ pub const MIGRATIONS: &[Migration] = gesta_core::migrations!(
     "0001_accounts.sql",
     "0002_alerts.sql",
     "0003_movements.sql",
-    "0004_holders.sql"
+    "0004_holders.sql",
+    "0005_notes.sql"
 );
 // ANCHOR_END: ledger
 
@@ -739,7 +823,7 @@ impl ProjectionOf<Account> for Accounts {
                 [id.into(), owner.into(), e.at.into(), boxed(holder)],
             ),
             // Not idempotent, and need not be: each event is applied exactly once.
-            AccountEvent::Deposited { amount }
+            AccountEvent::Deposited { amount, .. }
             | AccountEvent::TransferredIn { amount, .. }
             | AccountEvent::Credited { amount, .. }
             | AccountEvent::Refunded { amount, .. } => sql.exec(
@@ -758,6 +842,54 @@ impl ProjectionOf<Account> for Accounts {
         }
     }
 }
+
+/// What an event moved in its account's row: the balance and the count of transactions.
+fn moved(event: &AccountEvent) -> (i64, i64) {
+    let signed = |amount: &u64| i64::try_from(*amount).unwrap_or(i64::MAX);
+    match event {
+        AccountEvent::Deposited { amount, .. }
+        | AccountEvent::TransferredIn { amount, .. }
+        | AccountEvent::Credited { amount, .. }
+        | AccountEvent::Refunded { amount, .. } => (signed(amount), 1),
+        AccountEvent::Withdrew { amount }
+        | AccountEvent::TransferredOut { amount, .. }
+        | AccountEvent::Debited { amount, .. } => (-signed(amount), 1),
+        AccountEvent::Opened { .. }
+        | AccountEvent::PaymentRequested { .. }
+        | AccountEvent::Erased => (0, 0),
+    }
+}
+
+// ANCHOR: accounts-rewrite
+/// A rewritten or deleted account's row: a deleted opening takes the row with it; any other
+/// event moves the balance and the count by what the new version moves less what the old one
+/// did.
+impl RewriteOf<Account> for Accounts {
+    fn rewrite(old: &Envelope<AccountEvent>, new: Option<&Envelope<AccountEvent>>, sql: &mut Sql) {
+        let id = old.stream.id.as_str();
+        match (&old.event, new.map(|new| &new.event)) {
+            (AccountEvent::Opened { .. }, None) => {
+                sql.exec("DELETE FROM accounts WHERE id = ?1", [id.into()]);
+            }
+            (AccountEvent::Opened { .. }, Some(AccountEvent::Opened { owner, holder })) => sql
+                .exec(
+                    "UPDATE accounts SET owner = ?2, holder = ?3 WHERE id = ?1",
+                    [id.into(), owner.into(), boxed(holder)],
+                ),
+            (old, new) => {
+                let (before, after) = (moved(old), new.map_or((0, 0), moved));
+                if before != after {
+                    sql.exec(
+                        "UPDATE accounts SET balance = balance + ?2,
+                         transactions = transactions + ?3 WHERE id = ?1",
+                        [id.into(), (after.0 - before.0).into(), (after.1 - before.1).into()],
+                    );
+                }
+            }
+        }
+    }
+}
+// ANCHOR_END: accounts-rewrite
 
 /// A sealed value as a ledger column: its box as JSON text, or `NULL`.
 fn boxed(value: &Option<Sealed<String>>) -> SqlArg {
@@ -992,24 +1124,28 @@ pub const VAULT_ROOT: Binding<StoreSecret> = Binding::new("BANK_VAULT_ROOT");
 // ANCHOR: model
 /// The bank's model definition, with every definition error. Hosts load this.
 pub fn definition() -> Result<Model, Vec<DefinitionError>> {
-    Model::builder("Bank")
+    let bank = Model::builder("Bank")
         .archive(ARCHIVE)
         // ANCHOR: vault
         .vault(Vault::root(VAULT_ROOT))
         // ANCHOR_END: vault
-        .aggregate::<Account>(Account::handles_all)
+        // ANCHOR: deletable
+        .aggregate::<Account>(|a| Account::handles_all(a).deletable())
+        // ANCHOR_END: deletable
         .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
         .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
-        .projection::<Accounts>(|p| p.of::<Account>())
+        // ANCHOR: projection-rewrites
+        .projection::<Accounts>(|p| p.of::<Account>().rewrites::<Account>())
+        // ANCHOR_END: projection-rewrites
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
         // ANCHOR: register-move
         .decision::<Move>(|d| d.reads::<Account>())
-        .view::<OwnerBalance>(|v| v.of::<Account>())
-        // ANCHOR_END: register-move
-        .build()
+        .view::<OwnerBalance>(|v| v.of::<Account>());
+    // ANCHOR_END: register-move
+    rewrites(bank).build()
 }
 // ANCHOR_END: model
 
@@ -1024,7 +1160,7 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
 pub fn late_consumers(bank: ModelBuilder) -> ModelBuilder {
     bank.view::<OwnerActivity>(|v| v.of::<Account>())
         .view::<AccountTotals>(|v| v.of::<Account>().keyed_by_source())
-        .projection::<Movements>(|p| p.of::<Account>())
+        .projection::<Movements>(|p| p.of::<Account>().rewrites::<Account>())
 }
 // ANCHOR_END: late-consumers
 
@@ -1036,19 +1172,20 @@ pub fn definition_with_late_consumers() -> Result<Model, Vec<DefinitionError>> {
 
 /// [`definition`]'s builder, to extend: the stories check that the two build the same model.
 pub fn builder() -> ModelBuilder {
-    Model::builder("Bank")
+    let bank = Model::builder("Bank")
         .archive(ARCHIVE)
         .vault(Vault::root(VAULT_ROOT))
-        .aggregate::<Account>(Account::handles_all)
+        .aggregate::<Account>(|a| Account::handles_all(a).deletable())
         .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
         .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
-        .projection::<Accounts>(|p| p.of::<Account>())
+        .projection::<Accounts>(|p| p.of::<Account>().rewrites::<Account>())
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
         .decision::<Move>(|d| d.reads::<Account>())
-        .view::<OwnerBalance>(|v| v.of::<Account>())
+        .view::<OwnerBalance>(|v| v.of::<Account>());
+    rewrites(bank)
 }
 
 /// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
@@ -1074,6 +1211,9 @@ pub struct Line {
 
 impl View for OwnerActivity {
     const NAME: &'static str = "OwnerActivity";
+    /// Each line holds its event, so the `sealed-notes` build, whose deposits hold boxes, cannot
+    /// read lines the base build folded: it refolds them from the inbox.
+    const REV: u32 = if cfg!(feature = "sealed-notes") { 2 } else { 1 };
     type State = Vec<Line>;
 
     fn initial(_: &str) -> Vec<Line> {
@@ -1125,7 +1265,7 @@ impl ViewOf<Account> for AccountTotals {
     fn evolve(totals: &mut Totals, envelope: &Envelope<AccountEvent>) {
         match &envelope.event {
             AccountEvent::Opened { .. } | AccountEvent::Erased => {}
-            AccountEvent::Deposited { amount } => totals.deposited += amount,
+            AccountEvent::Deposited { amount, .. } => totals.deposited += amount,
             AccountEvent::Withdrew { amount } => totals.withdrawn += amount,
             AccountEvent::TransferredIn { amount, .. } => totals.transferred_in += amount,
             AccountEvent::TransferredOut { amount, .. } => totals.transferred_out += amount,
@@ -1151,7 +1291,7 @@ impl ProjectionOf<Account> for Movements {
             AccountEvent::Opened { .. }
             | AccountEvent::PaymentRequested { .. }
             | AccountEvent::Erased => return,
-            AccountEvent::Deposited { amount }
+            AccountEvent::Deposited { amount, .. }
             | AccountEvent::Withdrew { amount }
             | AccountEvent::Debited { amount, .. }
             | AccountEvent::Refunded { amount, .. } => (*amount, None),
@@ -1160,8 +1300,8 @@ impl ProjectionOf<Account> for Movements {
             | AccountEvent::Credited { from: other, amount, .. } => (*amount, Some(other.as_str())),
         };
         sql.exec(
-            "INSERT INTO movements (account, seq, kind, amount, counterparty, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO movements (account, seq, kind, amount, counterparty, at, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             [
                 e.stream.id.as_str().into(),
                 e.seq.into(),
@@ -1169,9 +1309,39 @@ impl ProjectionOf<Account> for Movements {
                 amount.into(),
                 counterparty.map_or(SqlArg::Null, SqlArg::from),
                 e.at.into(),
+                note_column(&e.event),
             ],
         );
     }
+}
+
+// ANCHOR: movements-rewrite
+/// A rewritten event's row is the row `project` makes of its new version; a deleted or dropped
+/// event's row goes.
+impl RewriteOf<Account> for Movements {
+    fn rewrite(old: &Envelope<AccountEvent>, new: Option<&Envelope<AccountEvent>>, sql: &mut Sql) {
+        sql.exec(
+            "DELETE FROM movements WHERE account = ?1 AND seq = ?2",
+            [old.stream.id.as_str().into(), old.seq.into()],
+        );
+        if let Some(new) = new {
+            Self::project(new, sql);
+        }
+    }
+}
+// ANCHOR_END: movements-rewrite
+
+/// A deposit's note as the ledger keeps it, as stored: the text in the base build, the box as
+/// JSON in the `sealed-notes` build. `NULL` without one.
+fn note_column(event: &AccountEvent) -> SqlArg {
+    let AccountEvent::Deposited { note: Some(note), .. } = event else {
+        return SqlArg::Null;
+    };
+    #[cfg(not(feature = "sealed-notes"))]
+    let column = SqlArg::from(note.as_str());
+    #[cfg(feature = "sealed-notes")]
+    let column = boxed(&Some(note.clone()));
+    column
 }
 
 /// The bank's model, for stories. Panics only if [`definition`] is invalid, which the tests catch.

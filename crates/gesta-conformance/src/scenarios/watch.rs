@@ -17,7 +17,7 @@ fn totals() -> &'static str {
 }
 
 /// The watch's frames, up to and including the first for which `done` holds.
-async fn frames_until<W: Watcher>(
+pub(super) async fn frames_until<W: Watcher>(
     watcher: &mut W,
     what: &str,
     done: impl Fn(&Frame) -> bool,
@@ -40,7 +40,7 @@ async fn frames_until<W: Watcher>(
 }
 
 /// Open a watch, as the suite compares errors.
-async fn watch<'a, H: Harness>(
+pub(super) async fn watch<'a, H: Harness>(
     harness: &'a H,
     target: &gesta_core::Address,
     mode: Mode,
@@ -151,7 +151,7 @@ pub(crate) async fn a_state_watch_sees_each_change_and_resumes_from_its_cursor<H
     let seen = frames_until(&mut watcher, "the credits", |f| version_of(f) == Some(3)).await?;
     check_totals(&seen, &sums)?;
     let cursor = Watcher::cursor(&watcher);
-    ensure(cursor == Some(Cursor::State { rev: 1, version: 3 }), || {
+    ensure(cursor == Some(Cursor::State { rev: 1, version: 3, rewrites: 0 }), || {
         format!("the cursor is the last frame's point: {cursor:?}")
     })?;
     drop(watcher);
@@ -311,7 +311,7 @@ pub(crate) async fn a_watch_answers_ping_and_refuses_what_it_cannot_serve<H: Har
         format!("anything else closes the socket with 1003: {reply:?}")
     })?;
 
-    let other_mode = Some(Cursor::State { rev: 1, version: 1 });
+    let other_mode = Some(Cursor::State { rev: 1, version: 1, rewrites: 0 });
     let status = refused(harness, &target, Mode::Events, other_mode, None).await;
     ensure(status == 400, || format!("a cursor of the other mode is refused with 400: {status}"))?;
     let past = Some(Cursor::Events(5));

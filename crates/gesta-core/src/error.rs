@@ -86,6 +86,26 @@ pub enum KitError {
     NothingInvolved { decision: String },
     #[error("{consumer} sent decision {decision} without declaring it with .decides()")]
     UndeclaredDecision { consumer: String, decision: String },
+    #[error("no rewrite {rewrite}")]
+    UnknownRewrite { rewrite: String },
+    #[error("a rewrite run is named by 1 to 64 of [a-z0-9-], not {run:?}")]
+    BadRun { run: String },
+    #[error(
+        "{consumer} sent {rewrite} to {aggregate} without declaring it with .rewrites() or \
+         .deletes()"
+    )]
+    UndeclaredRewrite { consumer: String, aggregate: String, rewrite: String },
+    #[error(
+        "rewrite {rewrite} moves event {seq} of {stream} from view keys {from:?} to {to:?}: a \
+         replacement must reach the view keys its event reached"
+    )]
+    RewriteMovesEvent {
+        rewrite: String,
+        stream: String,
+        seq: u64,
+        from: Vec<String>,
+        to: Vec<String>,
+    },
 }
 
 impl KitError {
@@ -143,6 +163,16 @@ pub enum DefinitionError {
     NoReads { decision: String },
     #[error("decision {decision} reads {aggregate}, which is not registered in the model")]
     UnknownRead { decision: String, aggregate: String },
+    #[error("invalid rewrite name {name:?}: {reason}")]
+    InvalidRewriteName { name: String, reason: &'static str },
+    #[error("rewrite {rewrite} is registered twice")]
+    DuplicateRewrite { rewrite: String },
+    #[error("rewrite {rewrite} rewrites {aggregate}, which is not registered in the model")]
+    UnknownRewriteAggregate { rewrite: String, aggregate: String },
     #[error("{kind} {name} decides {decision}, which is not registered in the model")]
     UnknownDecision { kind: ObjectKind, name: String, decision: String },
+    #[error("{kind} {name} rewrites {aggregate} with {rewrite}, which the model does not register")]
+    UnknownSentRewrite { kind: ObjectKind, name: String, aggregate: String, rewrite: String },
+    #[error("{kind} {name} deletes {aggregate}, which is not declared .deletable()")]
+    NotDeletable { kind: ObjectKind, name: String, aggregate: String },
 }

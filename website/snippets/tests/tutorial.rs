@@ -41,7 +41,7 @@ fn an_unasserted_event_is_reported_by_name() {
         let _ = Story::new(model())
             .with_database(LEDGER, MIGRATIONS)
             .given::<Account>("a-1", [Opened { owner: "ann".into(), holder: None }])
-            .when::<Account, Deposit>("a-1", Deposit { amount: 5 });
+            .when::<Account, Deposit>("a-1", Deposit { amount: 5, note: None });
     });
     let payload = failed.expect_err("the story fails");
     let message = payload.downcast_ref::<String>().expect("a formatted panic message");
@@ -55,7 +55,7 @@ fn an_unasserted_event_is_reported_by_name() {
 /// The bank with a long account: opened, then 30 deposits, under archive knobs small enough to
 /// archive most of it.
 fn long_history() -> Story {
-    let deposits = (0..30).map(|_| Deposited { amount: 1 });
+    let deposits = (0..30).map(|_| Deposited { amount: 1, note: None });
     Story::new(model())
         .with_database(LEDGER, MIGRATIONS)
         .with_limits(Limits { archive_keep: 5, segment_rows: 10, ..Limits::default() })

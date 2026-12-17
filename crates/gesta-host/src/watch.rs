@@ -189,19 +189,24 @@ impl FromStr for Mode {
     }
 }
 
-/// Where a target stands: its state's revision (`STATE_REV`, or a view's `REV`) and its version
-/// (an aggregate's last `seq`, the events a view key applied, which is its inbox's last id).
+/// Where a target stands: its state's revision (`STATE_REV`, or a view's `REV`), its version
+/// (an aggregate's last `seq`, the events a view key applied, which is its inbox's last id) and
+/// how many rewrites of its history it has folded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point {
     pub rev: u32,
     pub version: u64,
+    #[serde(default)]
+    pub rewrites: u64,
 }
 
-/// What a socket has received, and what a client sends back to resume: `{rev}.{version}` in
-/// state mode (a refold changes `rev` and keeps `version`), a position in events mode.
+/// What a socket has received, and what a client sends back to resume:
+/// `{rev}.{version}.{rewrites}` in state mode (a refold changes `rev` and keeps `version`; a
+/// rewrite's swap changes `rewrites` and keeps both), a position in events mode. A state cursor
+/// of two parts reads as `rewrites` 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cursor {
-    State { rev: u32, version: u64 },
+    State { rev: u32, version: u64, rewrites: u64 },
     Events(u64),
 }
 
@@ -215,14 +220,15 @@ impl Cursor {
     }
 
     /// Whether a frame at `frame` holds nothing this cursor has not: a repeat, to drop. A state
-    /// frame is covered at the same revision and no newer version; a frame of another revision
-    /// never is, since a refold changes the revision either way (a rollback lowers it). An
-    /// events frame is covered at or below the cursor's position.
+    /// frame is covered at the same revision, no newer version and no more rewrites; a frame of
+    /// another revision never is, since a refold changes the revision either way (a rollback
+    /// lowers it). An events frame is covered at or below the cursor's position.
     pub fn covers(&self, frame: &Cursor) -> bool {
         match (self, frame) {
-            (Cursor::State { rev, version }, Cursor::State { rev: other, version: at }) => {
-                rev == other && at <= version
-            }
+            (
+                Cursor::State { rev, version, rewrites },
+                Cursor::State { rev: other, version: at, rewrites: folded },
+            ) => rev == other && at <= version && folded <= rewrites,
             (Cursor::Events(position), Cursor::Events(at)) => at <= position,
             _ => false,
         }
@@ -232,7 +238,7 @@ impl Cursor {
 impl fmt::Display for Cursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Cursor::State { rev, version } => write!(f, "{rev}.{version}"),
+            Cursor::State { rev, version, rewrites } => write!(f, "{rev}.{version}.{rewrites}"),
             Cursor::Events(position) => write!(f, "{position}"),
         }
     }
@@ -242,13 +248,24 @@ impl FromStr for Cursor {
     type Err = HostError;
 
     fn from_str(text: &str) -> Result<Self, HostError> {
-        let bad = || HostError::BadWatch(format!("cursor {text:?} is not REV.VERSION or POSITION"));
-        match text.split_once('.') {
-            Some((rev, version)) => Ok(Cursor::State {
+        let bad = || {
+            HostError::BadWatch(format!(
+                "cursor {text:?} is not REV.VERSION.REWRITES, REV.VERSION or POSITION"
+            ))
+        };
+        let parts: Vec<&str> = text.split('.').collect();
+        let number = |part: &str| part.parse::<u64>().map_err(|_| bad());
+        match parts.as_slice() {
+            [position] => number(position).map(Cursor::Events),
+            [rev, version] | [rev, version, _] => Ok(Cursor::State {
                 rev: rev.parse().map_err(|_| bad())?,
-                version: version.parse().map_err(|_| bad())?,
+                version: number(version)?,
+                rewrites: match parts.get(2) {
+                    Some(rewrites) => number(rewrites)?,
+                    None => 0,
+                },
             }),
-            None => text.parse().map(Cursor::Events).map_err(|_| bad()),
+            _ => Err(bad()),
         }
     }
 }
@@ -270,12 +287,15 @@ impl<'de> Deserialize<'de> for Cursor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
-    /// The target's state at `rev.version`. `merging`: a view key still merging a backfill's
-    /// history, so `state` is a prefix. `caught_up`: in the first frame of a watch opened after
-    /// a consistency token, whether the key had applied what the token says it was sent.
+    /// The target's state at `rev.version`, with `rewrites` rewrites of its history folded.
+    /// `merging`: a view key still merging a backfill's history, so `state` is a prefix.
+    /// `caught_up`: in the first frame of a watch opened after a consistency token, whether the
+    /// key had applied what the token says it was sent.
     State {
         rev: u32,
         version: u64,
+        #[serde(default)]
+        rewrites: u64,
         state: Json,
         #[serde(default)]
         merging: bool,
@@ -292,8 +312,8 @@ impl Frame {
     /// The cursor of a watcher that has received this frame.
     pub fn cursor(&self) -> Option<Cursor> {
         match self {
-            Frame::State { rev, version, .. } => {
-                Some(Cursor::State { rev: *rev, version: *version })
+            Frame::State { rev, version, rewrites, .. } => {
+                Some(Cursor::State { rev: *rev, version: *version, rewrites: *rewrites })
             }
             Frame::Events { entries } => entries.last().map(|entry| Cursor::Events(entry.position)),
             Frame::Live { position } => Some(Cursor::Events(*position)),
@@ -433,30 +453,36 @@ mod tests {
 
     #[test]
     fn cursors_read_and_print_as_rev_dot_version_or_a_position() {
-        assert_eq!("2.41".parse::<Cursor>().unwrap(), Cursor::State { rev: 2, version: 41 });
+        let at = |rev, version, rewrites| Cursor::State { rev, version, rewrites };
+        assert_eq!("2.41.3".parse::<Cursor>().unwrap(), at(2, 41, 3));
+        assert_eq!("2.41".parse::<Cursor>().unwrap(), at(2, 41, 0), "two parts: no rewrites");
         assert_eq!("41".parse::<Cursor>().unwrap(), Cursor::Events(41));
-        assert_eq!(Cursor::State { rev: 2, version: 41 }.to_string(), "2.41");
+        assert_eq!(at(2, 41, 3).to_string(), "2.41.3");
         assert_eq!(Cursor::Events(0).to_string(), "0");
-        for bad in ["", "x", "2.", ".41", "1.2.3", "-1", "2.-1"] {
+        for bad in ["", "x", "2.", ".41", "1.2.3.4", "1.2.", "1..3", "-1", "2.-1", "2.1.-1"] {
             assert_eq!(bad.parse::<Cursor>().map_err(|e| e.status()), Err(400), "{bad:?}");
         }
         assert_eq!(serde_json::to_string(&Cursor::Events(7)).unwrap(), "\"7\"");
         let back: Cursor = serde_json::from_str("\"3.9\"").unwrap();
-        assert_eq!(back, Cursor::State { rev: 3, version: 9 });
+        assert_eq!(back, at(3, 9, 0));
     }
 
     #[test]
     fn a_cursor_covers_repeats_and_never_another_revision() {
-        let at = Cursor::State { rev: 2, version: 41 };
-        assert!(at.covers(&Cursor::State { rev: 2, version: 41 }));
-        assert!(at.covers(&Cursor::State { rev: 2, version: 40 }));
-        assert!(!at.covers(&Cursor::State { rev: 2, version: 42 }));
+        let state = |rev, version, rewrites| Cursor::State { rev, version, rewrites };
+        let at = state(2, 41, 1);
+        assert!(at.covers(&state(2, 41, 1)));
+        assert!(at.covers(&state(2, 40, 1)));
+        assert!(at.covers(&state(2, 41, 0)));
+        assert!(!at.covers(&state(2, 42, 1)));
+        // A rewrite's swap is news at the same version.
+        assert!(!at.covers(&state(2, 41, 2)));
         // A refold, forwards or (after a rollback) backwards, is news at any version.
-        assert!(!at.covers(&Cursor::State { rev: 3, version: 41 }));
-        assert!(!at.covers(&Cursor::State { rev: 1, version: 41 }));
+        assert!(!at.covers(&state(3, 41, 1)));
+        assert!(!at.covers(&state(1, 41, 1)));
         assert!(Cursor::Events(9).covers(&Cursor::Events(9)));
         assert!(!Cursor::Events(9).covers(&Cursor::Events(10)));
-        assert!(!Cursor::Events(9).covers(&Cursor::State { rev: 1, version: 1 }));
+        assert!(!Cursor::Events(9).covers(&state(1, 1, 0)));
     }
 
     #[test]
@@ -464,6 +490,7 @@ mod tests {
         let state = Frame::State {
             rev: 2,
             version: 41,
+            rewrites: 1,
             state: serde_json::json!({ "balance": 25 }),
             merging: false,
             caught_up: None,
@@ -471,17 +498,23 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&state).unwrap(),
             serde_json::json!({
-                "type": "state", "rev": 2, "version": 41,
+                "type": "state", "rev": 2, "version": 41, "rewrites": 1,
                 "state": { "balance": 25 }, "merging": false,
             })
         );
+        // A frame from a server that predates rewrites reads as none folded.
+        let older: Frame = serde_json::from_value(serde_json::json!({
+            "type": "state", "rev": 2, "version": 41, "state": null, "merging": false,
+        }))
+        .unwrap();
+        assert_eq!(older.cursor(), Some(Cursor::State { rev: 2, version: 41, rewrites: 0 }));
         let live = Frame::Live { position: 41 };
         assert_eq!(
             serde_json::to_value(&live).unwrap(),
             serde_json::json!({ "type": "live", "position": 41 })
         );
         assert_eq!(live.cursor(), Some(Cursor::Events(41)));
-        assert_eq!(state.cursor(), Some(Cursor::State { rev: 2, version: 41 }));
+        assert_eq!(state.cursor(), Some(Cursor::State { rev: 2, version: 41, rewrites: 1 }));
         assert_eq!(Frame::Events { entries: Vec::new() }.cursor(), None);
     }
 
@@ -506,18 +539,18 @@ mod tests {
     }
 
     fn state(rev: u32, version: u64, caught_up: Option<bool>) -> Frame {
-        Frame::State { rev, version, state: Json::Null, merging: false, caught_up }
+        Frame::State { rev, version, rewrites: 0, state: Json::Null, merging: false, caught_up }
     }
 
     #[test]
     fn a_reader_drops_repeats_and_keeps_what_is_new() {
-        let mut reader = Reader::new(Some(Cursor::State { rev: 1, version: 2 }));
+        let mut reader = Reader::new(Some(Cursor::State { rev: 1, version: 2, rewrites: 0 }));
         assert_eq!(reader.keep(state(1, 2, None)), None);
         assert_eq!(reader.keep(state(1, 1, None)), None);
         assert!(reader.keep(state(1, 2, Some(true))).is_some(), "a caught_up frame is news");
         assert!(reader.keep(state(1, 3, None)).is_some());
         assert!(reader.keep(state(2, 3, None)).is_some(), "a new revision is news");
-        assert_eq!(reader.cursor(), Some(Cursor::State { rev: 2, version: 3 }));
+        assert_eq!(reader.cursor(), Some(Cursor::State { rev: 2, version: 3, rewrites: 0 }));
 
         let mut reader = Reader::new(Some(Cursor::Events(2)));
         let kept = reader.keep(Frame::Events { entries: (1..=4).map(entry).collect() });

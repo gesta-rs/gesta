@@ -41,6 +41,7 @@ fn state(version: u64) -> Frame {
     Frame::State {
         rev: 1,
         version,
+        rewrites: 0,
         state: json!({ "n": version }),
         merging: false,
         caught_up: None,
@@ -186,8 +187,8 @@ async fn a_watch_resumes_from_its_cursor_after_4001_and_a_dropped_socket_and_dro
         uris,
         vec![
             format!("/watch/view/Totals/a%2Fb?mode=state{after}").as_str(),
-            "/watch/view/Totals/a%2Fb?mode=state&cursor=1.2",
-            "/watch/view/Totals/a%2Fb?mode=state&cursor=1.3",
+            "/watch/view/Totals/a%2Fb?mode=state&cursor=1.2.0",
+            "/watch/view/Totals/a%2Fb?mode=state&cursor=1.3.0",
         ]
     );
     assert!(asked.iter().all(|asked| asked.authorization.as_deref() == Some("Bearer key-1")));

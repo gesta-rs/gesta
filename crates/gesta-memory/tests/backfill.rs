@@ -350,8 +350,11 @@ fn the_schema_4_upgrade_marks_the_running_builds_routes_live() {
     for n in 1..=2 {
         object.handle(&db, &add(&n.to_string(), n), 1_000).unwrap();
     }
-    // What schema 3 wrote: no cursors, no lanes (schema 5), and no decisions (schema 7).
+    // What schema 3 wrote: no cursors, no lanes (schema 5), no decisions (schema 7) and no
+    // rewrites (schema 8).
     for statement in [
+        "ALTER TABLE gesta_meta DROP COLUMN floor",
+        "ALTER TABLE gesta_meta DROP COLUMN rewrites",
         "ALTER TABLE gesta_meta DROP COLUMN attempts",
         "ALTER TABLE gesta_events DROP COLUMN decision",
         "ALTER TABLE gesta_receipts DROP COLUMN parts",
@@ -394,8 +397,14 @@ fn an_object_reached_by_id_reads_its_identity_from_its_database() {
     // A directory node, written by the pass it forwards.
     let node = Object::new(model.clone(), Address::directory("Counter", "3")).unwrap();
     let db = SqliteConn::open_in_memory().unwrap();
-    let pass =
-        Control::Pass { target: "view:Trail".into(), pass: 1, from: String::new(), go: false };
+    let pass = Control::Pass {
+        target: "view:Trail".into(),
+        pass: 1,
+        from: String::new(),
+        go: false,
+        input: Json::Null,
+        served: 0,
+    };
     node.receive(&db, &Message::Control { control: pass }, 1_000).unwrap();
     let stored = Object::stored(model, &db).unwrap().map(|object| object.name().to_string());
     assert_eq!(stored.as_deref(), Some(node.name()));
@@ -596,11 +605,11 @@ fn a_run_walks_the_directory_and_backfills_instances_nothing_woke() {
         let status = memory.backfill_status(target).unwrap();
         assert_eq!(status.state, RunState::Complete, "{target}: {status:?}");
         assert_eq!(status.late, 0);
-        assert_eq!(status.joined, Counts { sources: 40, events, keys: 0 }, "{target}");
+        assert_eq!(status.joined, Counts { sources: 40, events, ..Counts::default() }, "{target}");
     }
     let status = memory.backfill_status("view:Trail").unwrap();
     assert_eq!(status.passes.len(), 1);
-    assert_eq!(status.passes[0].counts, Counts { sources: 40, events, keys: 0 });
+    assert_eq!(status.passes[0].counts, Counts { sources: 40, events, ..Counts::default() });
     for n in 0..40 {
         let expected: Vec<u64> = (1..=n % 3 + 1).collect();
         assert_eq!(memory.read(&trail(&format!("c{n}"))).unwrap().state, json!(expected));
@@ -612,7 +621,7 @@ fn a_run_walks_the_directory_and_backfills_instances_nothing_woke() {
     memory.settle().unwrap();
     let status = memory.backfill_status("view:Trail").unwrap();
     assert_eq!(status.state, RunState::Complete);
-    assert_eq!(status.passes[1].counts, Counts { sources: 40, events, keys: 0 });
+    assert_eq!(status.passes[1].counts, Counts { sources: 40, events, ..Counts::default() });
     assert_eq!(memory.pending().unwrap(), 0);
 }
 
@@ -627,7 +636,11 @@ fn a_source_that_finds_a_target_lagging_starts_its_run() {
     for target in ["view:Trail", "projection:Adds"] {
         let status = memory.backfill_status(target).unwrap();
         assert_eq!(status.state, RunState::Complete, "{target}: {status:?}");
-        assert_eq!(status.joined, Counts { sources: 10, events: events + 1, keys: 0 }, "{target}");
+        assert_eq!(
+            status.joined,
+            Counts { sources: 10, events: events + 1, ..Counts::default() },
+            "{target}"
+        );
     }
     assert_eq!(memory.read(&trail("c0")).unwrap().state, json!([1, 7]));
     assert_eq!(memory.read(&trail("c5")).unwrap().state, json!([1, 2, 3]));
@@ -690,6 +703,8 @@ fn an_empty_leaf_answers_a_pass_and_writes_nothing() {
             pass: 1,
             from: "Test.dir:Counter/3".into(),
             go: false,
+            input: Json::Null,
+            served: 0,
         },
     };
     let answered = leaf.receive(&db, &pass, 1_000).unwrap();

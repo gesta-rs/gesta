@@ -4,10 +4,13 @@
 //! (an owner's id). `Erase` forgets the profile's own subject in the commit that records it;
 //! `Leave` makes the `Shredder` policy forget a named subject through the outbox. The
 //! `Profiles` view keeps the boxes, so a revealed read shows what they hold.
+//!
+//! A profile is deletable, and `DropNotes` drops its notes from history. `Close` deletes it
+//! through the `Closer` policy, or through the `Closure` saga, which drops its notes first.
 
 use gesta_core::{
-    Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Policy, PolicyOf, Sealed, View,
-    ViewOf,
+    Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Policy, PolicyOf, Rewrite,
+    RewriteDone, RewriteFailure, Rewritten, Sealed, Steps, Stored, View, ViewOf,
     bindings::{Binding, StoreSecret},
 };
 use serde::{Deserialize, Serialize};
@@ -21,10 +24,20 @@ pub struct Profile;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ProfileEvent {
-    Named { name: Sealed<String> },
-    Noted { note: Sealed<String> },
+    Named {
+        name: Sealed<String>,
+    },
+    Noted {
+        note: Sealed<String>,
+    },
     Erased,
-    Left { owner: String },
+    Left {
+        owner: String,
+    },
+    /// `how` names who deletes the profile: `policy` ([`Closer`]) or `saga` ([`Closure`]).
+    Closing {
+        how: String,
+    },
 }
 
 impl Event for ProfileEvent {
@@ -34,6 +47,7 @@ impl Event for ProfileEvent {
             ProfileEvent::Noted { .. } => "Noted",
             ProfileEvent::Erased => "Erased",
             ProfileEvent::Left { .. } => "Left",
+            ProfileEvent::Closing { .. } => "Closing",
         }
     }
 }
@@ -52,7 +66,7 @@ impl Card {
             ProfileEvent::Named { name } => self.name = Some(name.clone()),
             ProfileEvent::Noted { note } => self.notes.push(note.clone()),
             ProfileEvent::Erased => self.erased = true,
-            ProfileEvent::Left { .. } => {}
+            ProfileEvent::Left { .. } | ProfileEvent::Closing { .. } => {}
         }
     }
 }
@@ -161,6 +175,111 @@ impl Handles<Leave> for Profile {
     }
 
     fn reply(_: &Card, _: &[ProfileEvent]) {}
+}
+
+/// Ask for the profile to be deleted, by the policy or the saga `how` names.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Close {
+    pub how: String,
+}
+
+impl Command for Close {
+    const NAME: &'static str = "Close";
+    type Reply = ();
+    type Rejection = ProfileRejection;
+}
+
+impl Handles<Close> for Profile {
+    fn decide(_: &Card, c: &Close, _: &Cx<'_>) -> Result<Vec<ProfileEvent>, ProfileRejection> {
+        Ok(vec![ProfileEvent::Closing { how: c.how.clone() }])
+    }
+
+    fn reply(_: &Card, _: &[ProfileEvent]) {}
+}
+
+/// Drops every note from a profile's history; the rest is kept.
+pub struct DropNotes;
+
+impl Rewrite for DropNotes {
+    const NAME: &'static str = "DropNotes";
+    type Of = Profile;
+    type Input = ();
+
+    fn rewrite(event: &Stored<'_, Profile>, _: &()) -> Rewritten<ProfileEvent> {
+        match event.kind() {
+            "Noted" => Rewritten::Drop,
+            _ => Rewritten::Keep,
+        }
+    }
+}
+
+/// Deletes a profile that asks to be closed by the policy.
+pub struct Closer;
+
+impl Policy for Closer {
+    const NAME: &'static str = "Closer";
+}
+
+impl PolicyOf<Profile> for Closer {
+    fn react(e: &Envelope<ProfileEvent>, effects: &mut Effects) {
+        if matches!(&e.event, ProfileEvent::Closing { how } if how == "policy") {
+            effects.delete::<Profile>(&e.stream.id);
+        }
+    }
+}
+
+/// Closes a profile that asks to be closed by the saga: drops its notes, then deletes it, and
+/// keeps what it heard of each.
+pub struct Closure;
+
+/// What the [`Closure`] heard, in order.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Closed {
+    pub heard: Vec<String>,
+}
+
+#[gesta_core::saga(state = Closed)]
+impl Closure {
+    #[keys(Profile)]
+    fn keys(e: &Envelope<ProfileEvent>) -> Keys {
+        match &e.event {
+            ProfileEvent::Closing { how } if how == "saga" => Keys::one(&e.stream.id),
+            _ => Keys::none(),
+        }
+    }
+
+    #[start(Profile)]
+    fn start(e: &Envelope<ProfileEvent>, steps: &mut Steps) -> Option<Closed> {
+        steps.rewrite::<DropNotes>(&e.stream.id, &());
+        Some(Closed::default())
+    }
+
+    #[on(Profile)]
+    fn on(_: &mut Closed, _: &Envelope<ProfileEvent>, _: &mut Steps) {}
+
+    #[reply(rewrite = DropNotes)]
+    fn dropped(closed: &mut Closed, id: &str, _: &(), done: &RewriteDone, steps: &mut Steps) {
+        closed.heard.push(format!("dropped {}", done.changed));
+        steps.delete::<Profile>(id);
+    }
+
+    #[rejected(rewrite = DropNotes)]
+    fn not_dropped(
+        closed: &mut Closed,
+        _: &str,
+        _: &(),
+        failed: &RewriteFailure,
+        steps: &mut Steps,
+    ) {
+        closed.heard.push(format!("dropping failed: {}", failed.error));
+        steps.finish();
+    }
+
+    #[reply(delete = Profile)]
+    fn deleted(closed: &mut Closed, _: &str, done: &RewriteDone, steps: &mut Steps) {
+        closed.heard.push(format!("deleted {}", done.changed));
+        steps.finish();
+    }
 }
 
 // ANCHOR: shredder

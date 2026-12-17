@@ -16,7 +16,9 @@ use crate::{
     },
 };
 
+mod rewrite;
 mod watch;
+pub(crate) use rewrite::*;
 pub(crate) use watch::*;
 
 type Outcome = Result<(), String>;

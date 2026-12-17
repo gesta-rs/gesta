@@ -12,12 +12,13 @@ watcher sees.
 
 ## The point
 
-Each object has a **point**: its `rev` and its `version` in `gesta_meta`. A view key's version counts
-the events it applied; an aggregate's counts its events. A key never written is at version 0 under the
-current `rev`. Reading the point is one read of one row.
+Each object has a **point**: its `rev`, its `version` and its `rewrites` in `gesta_meta`. A view
+key's version counts the events it applied; an aggregate's counts its events. `rewrites` counts the
+[rewrites](/how-it-works/rewriting/) its state has folded. A key never written is at version 0 under
+the current `rev`. Reading the point is one read of one row.
 
-A socket is behind when its cursor is not the point. In state mode the cursor is the `{rev, version}`
-of the last frame. In events mode it is the last position sent.
+A socket is behind when its cursor is not the point. In state mode the cursor is the
+`{rev, version, rewrites}` of the last frame. In events mode it is the last position sent.
 
 ## The push pass
 
@@ -39,7 +40,8 @@ page.
 ## Pages and the archive
 
 An events watch behind its point gets the next page of its log: 100 entries or 1 MiB, whichever
-comes first. Archived entries come from their segment in R2. A segment is fetched between
+comes first. A dropped event is an entry like any other, so positions stay contiguous. An events
+watch of a deleted instance starts after its floor. Archived entries come from their segment in R2. A segment is fetched between
 transactions, never inside one, and the page is planned from it. One pass sends a socket one page, so
 a long replay advances one page per pass, and the alarm runs the next pass while a socket is still
 behind.

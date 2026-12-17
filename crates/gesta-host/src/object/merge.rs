@@ -413,9 +413,19 @@ impl Object {
     }
 
     /// Keep a pull's answer if the feed is still at the position it asked from: a retried or
-    /// late answer finds the cursor moved, and is dropped.
+    /// late answer finds the cursor moved, and is dropped. So is one the source gave before a
+    /// rewrite the key has since heard of: it holds versions the rewrite replaced.
     fn store_pull(&self, conn: &dyn SqlConn, answer: &PullAnswer) -> Result<(), HostError> {
         let source = answer.source.to_string();
+        let heard = conn.query(
+            "SELECT ordinal FROM gesta_feed_rewrites WHERE source = ?1",
+            &[source.as_str().into()],
+        )?;
+        if let Some(row) = heard.first()
+            && Cols::new(row, "feed rewrites").u64(0)? > answer.rewrites
+        {
+            return Ok(());
+        }
         let rows = conn.query(
             "SELECT cursor, until FROM gesta_feeds WHERE source = ?1 AND more = 1",
             &[source.as_str().into()],
@@ -450,12 +460,14 @@ impl Object {
             outbox.push(self.merged_message(&source));
         }
         conn.exec("DELETE FROM gesta_feeds", &[])?;
+        conn.exec("DELETE FROM gesta_feed_rewrites", &[])?;
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[MERGE_JOB.into()])?;
         self.enqueue(conn, &outbox, now)?;
         Ok(())
     }
 
-    /// A merge key's request for this source's history ([`PullRequest`]): read-only. Reads at
+    /// A merge key's request for this source's history ([`PullRequest`]): read-only, and
+    /// refused with `Rewriting` while the source rewrites its history. Reads at
     /// most [`crate::Limits::discover_rows`] history rows after `after` and through `until`,
     /// local or from `fetched` (the archived segment an earlier call asked for), upcasts and
     /// routes them as the commits did, and answers the key's events, at most `limit`. History
@@ -471,6 +483,8 @@ impl Object {
                 return Err(HostError::UnknownObject(self.name.clone()));
             }
             self.prepare(conn)?;
+            // Half-rewritten history is no answer: the key asks again once the rewrite ends.
+            self.refuse_if_rewriting(conn)?;
             let rows = self.limits.discover_rows.max(1);
             let after = request.after;
             let next = after.saturating_add(1);
@@ -515,6 +529,7 @@ impl Object {
                 events,
                 reached,
                 done: reached >= request.until,
+                rewrites: self.rewrites(conn)?,
             }))
         })
     }

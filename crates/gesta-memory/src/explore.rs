@@ -34,10 +34,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gesta_core::{Address, Json, Millis, Model, SendMeta, StreamId};
+use gesta_core::{Address, DELETE_REWRITE, Json, Millis, Model, SendMeta, StreamId};
 use gesta_host::{
-    CommandRequest, CommandResponse, DecideRequest, HostError, Limits, ReadAfter, RunStatus,
-    SealKeys, Snapshot, Token, reveal::Answer, watch::Mode as WatchMode,
+    CommandRequest, CommandResponse, DecideRequest, HostError, Limits, ReadAfter, RewriteRequest,
+    RewriteResponse, RunStatus, SealKeys, Snapshot, Token, reveal::Answer,
+    watch::Mode as WatchMode,
 };
 
 use crate::{Memory, WatchId};
@@ -572,8 +573,8 @@ impl World<'_> {
     }
 
     /// The client's action `act`, retried (as a client honouring `Retry-After` does) while it
-    /// is refused because an object refolds, is full or is held by a decision, as long as other
-    /// steps can run.
+    /// is refused because an object refolds, rewrites, is full or is held by a decision, as
+    /// long as other steps can run.
     fn act<T>(&self, action: &str, act: impl Fn() -> Result<T, HostError>) -> Result<T, HostError> {
         self.act_while(action, |_| false, act)
     }
@@ -590,6 +591,7 @@ impl World<'_> {
             match act() {
                 Err(
                     error @ (HostError::Refolding { .. }
+                    | HostError::Rewriting { .. }
                     | HostError::StorageFull { .. }
                     | HostError::Held { .. }
                     | HostError::Contended { .. }
@@ -733,9 +735,43 @@ impl World<'_> {
         self.memory.begin_rollout(Arc::new(model));
     }
 
+    /// Rewrite `target`'s history, as a client does ([`Memory::rewrite`]): a short history is
+    /// rewritten within the request, a longer one by background steps.
+    pub fn rewrite(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, HostError> {
+        let action = format!("rewrites {} ({} {})", self.name(target), request.rewrite, request.id);
+        self.act(&action, || self.memory.rewrite(target, request))
+    }
+
+    /// Delete `target` ([`DELETE_REWRITE`]) under rewrite id `id`, as a client does: as
+    /// [`World::rewrite`] rewrites it.
+    pub fn delete(&self, target: &Address, id: &str) -> Result<RewriteResponse, HostError> {
+        let request =
+            RewriteRequest { rewrite: DELETE_REWRITE.into(), input: Json::Null, id: id.into() };
+        self.act(&format!("deletes {} ({id})", self.name(target)), || {
+            self.memory.rewrite(target, &request)
+        })
+    }
+
     /// Start the backfill run of `target`, as the admin route does ([`Memory::backfill`]).
     pub fn backfill(&self, target: &str) -> Result<RunStatus, HostError> {
         self.act(&format!("starts the backfill of {target}"), || self.memory.backfill(target))
+    }
+
+    /// Start rewrite run `run` of `rewrite` with `input`, as the admin route does
+    /// ([`Memory::rewrite_run`]).
+    pub fn run_rewrite(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<RunStatus, HostError> {
+        self.act(&format!("starts rewrite run {rewrite}.{run}"), || {
+            self.memory.rewrite_run(rewrite, run, input)
+        })
     }
 
     /// Wait until the rollout has finished: other steps run, every object's

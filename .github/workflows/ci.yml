@@ -56,6 +56,12 @@ jobs:
         run: >-
           cargo clippy --locked -p bank-worker --features late-consumers
           --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: cargo clippy (the bank's sealed notes, native and wasm)
+        run: |
+          cargo clippy --locked -p bank-domain -p bank-e2e --features sealed-notes \
+            --all-targets -- -D warnings
+          cargo clippy --locked -p bank-worker --features late-consumers,sealed-notes \
+            --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: core, host, state and the bank's domain build for wasm without tokio, mio or getrandom
         run: |
           found=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-state -p bank-domain \
@@ -92,6 +98,9 @@ jobs:
           key: ${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked ${{ matrix.args }}
+      # The bank's sealed-notes build: its rewrite stories and searches.
+      - if: matrix.shard == 'rest'
+        run: cargo test --locked -p bank-domain --features sealed-notes --test rewrites
 
   site:
     name: docs site

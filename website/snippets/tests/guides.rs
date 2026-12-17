@@ -34,10 +34,10 @@ fn bank() -> Story {
 #[test]
 fn a_deposit_reaches_the_account_and_its_summary() {
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100, note: None }])
+        .when::<Account, Deposit>("a-1", Deposit { amount: 5, note: None })
         .then_reply(Balance { balance: 105 })
-        .then_events::<Account>("a-1", [Deposited { amount: 5 }])
+        .then_events::<Account>("a-1", [Deposited { amount: 5, note: None }])
         .then_state::<Account>(
             "a-1",
             AccountState { owner: Some("ann".into()), balance: 105, ..Default::default() },
@@ -78,7 +78,10 @@ fn opening_an_account_commits_the_bonus_and_projects_it() {
         .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
         // `Opened` from the command, `Deposited` from the welcome bonus policy.
-        .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+        .then_events::<Account>(
+            "a-1",
+            [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+        )
         .then_rows(
             LEDGER,
             "SELECT id, owner, balance FROM accounts",
@@ -91,7 +94,7 @@ fn opening_an_account_commits_the_bonus_and_projects_it() {
 #[test]
 fn a_large_withdrawal_enqueues_an_alert() {
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_000 })
         .then_reply(Balance { balance: 3_000 })
         .then_events::<Account>("a-1", [Withdrew { amount: 2_000 }])
@@ -104,9 +107,9 @@ fn a_large_withdrawal_enqueues_an_alert() {
 fn whens_chain() {
     bank()
         .given::<Account>("a-1", [opened("ann")])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 50 })
+        .when::<Account, Deposit>("a-1", Deposit { amount: 50, note: None })
         .then_reply(Balance { balance: 50 })
-        .then_events::<Account>("a-1", [Deposited { amount: 50 }])
+        .then_events::<Account>("a-1", [Deposited { amount: 50, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 0 })
         .then_rejected(Rejection::InvalidAmount)
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 20 })
@@ -120,15 +123,15 @@ fn whens_chain() {
 fn a_resend_returns_the_receipt_and_a_reused_id_is_refused() {
     bank()
         .given::<Account>("a-1", [opened("ann")])
-        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
+        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50, note: None })
         .then_reply(Balance { balance: 50 })
-        .then_events::<Account>("a-1", [Deposited { amount: 50 }])
+        .then_events::<Account>("a-1", [Deposited { amount: 50, note: None }])
         // The same command again: the original receipt, nothing new committed.
-        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
+        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50, note: None })
         .then_duplicate()
         .then_reply(Balance { balance: 50 })
         // The same id for a different command: refused.
-        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 70 })
+        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 70, note: None })
         .then_command_id_reused();
 }
 // ANCHOR_END: command-ids
@@ -148,7 +151,10 @@ impl PolicyOf<Account> for RoundUps {
             && amount % 10 != 0
         {
             let savings = format!("{}-savings", envelope.stream.id);
-            effects.send::<Account, Deposit>(&savings, Deposit { amount: 10 - amount % 10 });
+            effects.send::<Account, Deposit>(
+                &savings,
+                Deposit { amount: 10 - amount % 10, note: None },
+            );
         }
     }
 }
@@ -166,7 +172,7 @@ fn with_round_ups() -> Model {
 #[test]
 fn a_round_up_to_a_missing_savings_account_is_rejected() {
     Story::new(with_round_ups())
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 7 })
         .then_reply(Balance { balance: 93 })
         .then_events::<Account>("a-1", [Withdrew { amount: 7 }])
@@ -177,12 +183,12 @@ fn a_round_up_to_a_missing_savings_account_is_rejected() {
 #[test]
 fn a_round_up_reaches_an_open_savings_account() {
     Story::new(with_round_ups())
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("a-1-savings", [opened("ann")])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 7 })
         .then_reply(Balance { balance: 93 })
         .then_events::<Account>("a-1", [Withdrew { amount: 7 }])
-        .then_events::<Account>("a-1-savings", [Deposited { amount: 3 }]);
+        .then_events::<Account>("a-1-savings", [Deposited { amount: 3, note: None }]);
 }
 
 // ANCHOR: unasserted
@@ -211,7 +217,10 @@ fn a_dead_letter_always_fails_the_story() {
     Story::new(model())
         .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
-        .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }]);
+        .then_events::<Account>(
+            "a-1",
+            [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+        );
 }
 // ANCHOR_END: dead-letter
 
@@ -222,7 +231,10 @@ fn stories_run_on_a_virtual_clock() {
         .at(EPOCH + 3 * DAY)
         .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
-        .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+        .then_events::<Account>(
+            "a-1",
+            [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+        )
         .then_rows(
             LEDGER,
             "SELECT id, opened_at FROM accounts",
@@ -231,9 +243,9 @@ fn stories_run_on_a_virtual_clock() {
     // Receipts are kept for 30 days. After that, the same command is decided again.
     then.memory().advance(31 * DAY);
     then.memory().settle().unwrap();
-    then.when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 5 })
+    then.when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 5, note: None })
         .then_reply(Balance { balance: 15 })
-        .then_events::<Account>("a-1", [Deposited { amount: 5 }]);
+        .then_events::<Account>("a-1", [Deposited { amount: 5, note: None }]);
 }
 // ANCHOR_END: clock
 
@@ -290,7 +302,10 @@ fn the_bonus_is_paid_once_under_faults() {
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_reply(())
-            .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+            .then_events::<Account>(
+                "a-1",
+                [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+            )
             .then_view::<AccountSummary>(
                 "a-1",
                 Summary { owner: Some("ann".into()), balance: WELCOME_BONUS, transactions: 1 },
@@ -312,7 +327,7 @@ fn a_queue_may_receive_a_message_more_than_once() {
         let then = bank()
             .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
-            .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000 }])
+            .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000, note: None }])
             .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_000 })
             .then_reply(Balance { balance: 3_000 })
             .then_events::<Account>("a-1", [Withdrew { amount: 2_000 }])
@@ -597,7 +612,7 @@ async fn deposit_and_read<D: Domain>(
     amount: u64,
     command_id: &str,
 ) -> Result<Option<Summary>, D::Error> {
-    let deposit = Deposit { amount };
+    let deposit = Deposit { amount, note: None };
     let Sent::Accepted { receipt, .. } =
         bank.send::<Account, Deposit>(id, &deposit, command_id).await?
     else {

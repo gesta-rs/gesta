@@ -134,6 +134,18 @@ impl DataKey {
         Ok(Self(random::<32>(entropy, &["gesta-key", model, to])?))
     }
 
+    /// A key for sealing under `to` after `to` was forgotten, at `place`: used once and never
+    /// stored, so what it seals never opens. Its label differs from [`DataKey::generate`]'s, so a
+    /// platform that derives bytes from labels (memory) never makes the forgotten key again.
+    pub fn discarded(
+        model: &str,
+        to: &str,
+        place: &str,
+        entropy: &dyn Entropy,
+    ) -> Result<Self, VaultError> {
+        Ok(Self(random::<32>(entropy, &["gesta-discarded", model, to, place])?))
+    }
+
     fn subkey(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(hmac(&self.0, &[label]))
     }

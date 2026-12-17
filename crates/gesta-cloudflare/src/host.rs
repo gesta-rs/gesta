@@ -12,8 +12,8 @@ use gesta_core::{Address, BindingKind, Joiner, Json, Message, Millis, Model, Pla
 use gesta_host::{
     Applied, Archive, CommandRequest, DecideRequest, DeliverItem, DeliverRequest, DeliverResponse,
     DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, LocalStep,
-    MergeStep, Object, Prepare, PullAnswer, PullRequest, PullStep, ReadAfter, RefoldStep, SealKeys,
-    SegmentPlan, SegmentRef, Token,
+    MergeStep, Object, Prepare, PullAnswer, PullRequest, PullStep, ReadAfter, RefoldStep,
+    RewriteRequest, RewriteResponse, RewriteStep, SealKeys, SegmentPlan, SegmentRef, Token,
     vault::{KEY_CACHE_CAPACITY, KeyCache, Unlocked},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -252,6 +252,16 @@ impl Host {
             (Method::Post, protocol::KEY) => {
                 ok(&self.tx(move |db, object| object.key_get(db, now))?)
             }
+            (Method::Post, protocol::REWRITE) => {
+                let request: RewriteRequest = body(req).await?;
+                let wait = match query.get("wait") {
+                    Some(ms) => Duration::from_millis(
+                        ms.parse().map_err(|_| Failure::BadRequest(format!("bad wait: {ms}")))?,
+                    ),
+                    None => Duration::ZERO,
+                };
+                ok(&self.rewrite_within(Rc::new(request), wait.min(MAX_READ_WAIT)).await?)
+            }
             (Method::Post, protocol::DELIVER) => {
                 let request: DeliverRequest = body(req).await?;
                 // An unknown or misaddressed object fails the whole delivery, not item by item.
@@ -359,12 +369,14 @@ impl Host {
                         .map_err(Failure::into_host)
                 }
             };
-            match received {
-                Ok(note) => outcomes.push(ItemOutcome::Delivered { note }),
-                Err(error) => {
-                    outcomes.push(ItemOutcome::from_error(&error));
-                    break;
-                }
+            let outcome = match received {
+                Ok(note) => ItemOutcome::from_note(note),
+                Err(error) => ItemOutcome::from_error(&error),
+            };
+            let failed = matches!(outcome, ItemOutcome::Failed { .. });
+            outcomes.push(outcome);
+            if failed {
+                break;
             }
         }
         DeliverResponse { outcomes }
@@ -393,6 +405,34 @@ impl Host {
                 return Ok(caught_up);
             }
             select(pin!(applied), pin!(Delay::from(Duration::from_millis(remaining)))).await;
+        }
+    }
+
+    /// Accept or resend `request`; while the rewrite runs in the background, send it again
+    /// after each transaction that writes (the alarm's rewrite steps among them), until it ends
+    /// or `wait` runs out, then answer.
+    async fn rewrite_within(
+        &self,
+        request: Rc<RewriteRequest>,
+        wait: Duration,
+    ) -> Result<RewriteResponse, Failure> {
+        let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        // The named subjects a rewrite that runs here seals under: their keys first, fetched
+        // before the transaction. A resend is answered before any key is used.
+        let asked = request.clone();
+        let subjects =
+            self.tx(move |db, object| object.rewrite_subjects(db, &asked).map(Applied::new))?;
+        let keys = Rc::new(self.fetch_named(&subjects, true).await?);
+        loop {
+            let written = self.deliveries.next();
+            let (sent, keys) = (request.clone(), keys.clone());
+            let at = now();
+            let answer = self.tx(move |db, object| object.rewrite(db, &sent, &keys, at))?;
+            let remaining = deadline.saturating_sub(now());
+            if !matches!(answer, RewriteResponse::Accepted { .. }) || remaining == 0 {
+                return Ok(answer);
+            }
+            select(pin!(written), pin!(Delay::from(Duration::from_millis(remaining)))).await;
         }
     }
 
@@ -647,13 +687,105 @@ impl Host {
         let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
         self.discover(archive.as_ref(), started, budget).await?;
         self.merge(started, budget).await?;
-        let Some(archive) = archive else { return Ok(()) };
-        while now().saturating_sub(started) < budget {
-            if !self.archive_segment(&archive).await? {
-                break;
+        if let Some(archive) = archive.as_ref() {
+            while now().saturating_sub(started) < budget {
+                if !self.archive_segment(archive).await? {
+                    break;
+                }
+            }
+        }
+        // After archiving: a rewrite waits for a pending segment to seal.
+        self.rewrite(archive.as_ref(), started, budget).await?;
+        if let Some(archive) = archive.as_ref() {
+            while now().saturating_sub(started) < budget {
+                if !self.collect_garbage(archive).await? {
+                    break;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Up to `refold_pages` pages of a rewrite while time is left. A page is up to five
+    /// steps: its segment read, the keys its replacements seal under fetched, its transaction,
+    /// and for a segment it changed, the new generation written and then swapped in. A call that
+    /// fails (an archive read or write, a key object) backs the job off; a step that panics ends
+    /// the rewrite failed, since a pure handler panics the same way at every retry.
+    async fn rewrite(
+        &self,
+        archive: Option<&R2Archive>,
+        started: Millis,
+        budget: Millis,
+    ) -> Result<(), Failure> {
+        let mut keys = Rc::new(SealKeys::default());
+        for _ in 0..self.config.limits.refold_pages.max(1) {
+            if now().saturating_sub(started) >= budget {
+                return Ok(());
+            }
+            let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
+            let mut asked = false;
+            loop {
+                let (at, page, given) = (now(), fetched.clone(), keys.clone());
+                let step = self.tx(move |db, object| {
+                    let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                    object.rewrite_step(db, page, &given, at)
+                });
+                let step = match step {
+                    Ok(step) => step,
+                    Err(Failure::Host(HostError::Archive(problem))) => {
+                        return self.rewrite_later(&problem);
+                    }
+                    Err(Failure::Host(HostError::Panicked(panic))) => {
+                        console_error!("{}: the rewrite panicked: {panic}", self.label());
+                        let at = now();
+                        return self.tx(move |db, object| object.rewrite_panicked(db, &panic, at));
+                    }
+                    Err(failure) => return Err(failure),
+                };
+                match step {
+                    RewriteStep::More => break,
+                    RewriteStep::Idle | RewriteStep::Done => return Ok(()),
+                    // Keys asked again with keys in hand: try the page at the next alarm.
+                    RewriteStep::Keys(_) if asked => return Ok(()),
+                    RewriteStep::Keys(subjects) => match self.fetch_named(&subjects, true).await {
+                        Ok(given) => (keys, asked) = (Rc::new(given), true),
+                        Err(failure) => return self.rewrite_later(&failure.describe()),
+                    },
+                    // Another segment asked for right after one was given: the next page.
+                    RewriteStep::Fetch(_) if fetched.is_some() => break,
+                    RewriteStep::Fetch(segment) => {
+                        let Some(archive) = archive else {
+                            return self.rewrite_later("archived history, but no archive bound");
+                        };
+                        match archive.get(&segment.key).await {
+                            Ok(bytes) => fetched = Some(Rc::new((segment, bytes))),
+                            Err(error) => return self.rewrite_later(&error.to_string()),
+                        }
+                    }
+                    RewriteStep::Put(put) => {
+                        let Some(archive) = archive else {
+                            return self.rewrite_later("archived history, but no archive bound");
+                        };
+                        let written =
+                            archive.put(&put.segment.key, put.bytes.clone(), put.sha256()).await;
+                        if let Err(error) = written {
+                            return self.rewrite_later(&error.to_string());
+                        }
+                        let at = now();
+                        self.tx(move |db, object| object.rewrite_swap(db, &put, at))?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A call a rewrite's step needed failed: the step is taken again later.
+    fn rewrite_later(&self, problem: &str) -> Result<(), Failure> {
+        console_error!("{}: rewrite step failed, retrying later: {problem}", self.label());
+        let at = now();
+        self.tx(move |db, object| object.rewrite_retry_later(db, at))
     }
 
     /// Up to `rows_per_lane` local steps, oldest first, each in a transaction of its own. A step
@@ -830,6 +962,28 @@ impl Host {
         }
     }
 
+    /// Delete one archive key queued as garbage, if one is due: plan, delete, then remove its
+    /// row (or back off). Returns whether it collected one.
+    async fn collect_garbage(&self, archive: &R2Archive) -> Result<bool, Failure> {
+        let at = now();
+        let Some(key) = self.tx(move |db, object| object.plan_garbage(db, at))? else {
+            return Ok(false);
+        };
+        let deleted = archive.delete(&key).await;
+        let at = now();
+        match deleted {
+            Ok(()) => {
+                self.tx(move |db, object| object.collected(db, &key))?;
+                Ok(true)
+            }
+            Err(error) => {
+                console_error!("{}: archive delete failed, retrying later: {error}", self.label());
+                self.tx(move |db, object| object.garbage_failed(db, &key, at))?;
+                Ok(false)
+            }
+        }
+    }
+
     fn object(&self) -> Result<Rc<Object>, Failure> {
         self.object_if_any()?.ok_or_else(|| {
             Failure::NotFound("no object has this id (address objects by name)".into())
@@ -889,8 +1043,15 @@ impl Host {
     /// the cache, or from its key object, unwrapped here. A subject forgotten answers 410.
     async fn fetch_keys(&self, payload: &Json) -> Result<SealKeys, Failure> {
         let plan = self.object()?.plan(payload)?;
-        let mut keys = SealKeys::default();
         let named: Vec<String> = plan.named().map(str::to_owned).collect();
+        self.fetch_named(&named, false).await
+    }
+
+    /// The keys of named subjects `named` (`s:{subject}`), as [`Host::fetch_keys`] fetches
+    /// them. A forgotten subject answers 410, or, with `forgotten_ok`, is listed as forgotten: a
+    /// rewrite seals under it with a key no one keeps ([`SealKeys::forgotten`]).
+    async fn fetch_named(&self, named: &[String], forgotten_ok: bool) -> Result<SealKeys, Failure> {
+        let mut keys = SealKeys::default();
         if named.is_empty() {
             return Ok(keys);
         }
@@ -900,11 +1061,11 @@ impl Host {
         let namespace = self.namespace()?;
         for to in named {
             let now = now();
-            if let Some(key) = self.keys.borrow_mut().get(&to, now) {
-                keys.insert(&to, key);
+            if let Some(key) = self.keys.borrow_mut().get(to, now) {
+                keys.insert(to, key);
                 continue;
             }
-            let holder = model.object_name(&Address::key(to.strip_prefix("s:").unwrap_or(&to)));
+            let holder = model.object_name(&Address::key(to.strip_prefix("s:").unwrap_or(to)));
             let stub = namespace
                 .get_by_name(&holder)
                 .map_err(|e| HostError::VaultUnavailable(format!("{holder}: {e}")))?;
@@ -914,14 +1075,20 @@ impl Host {
                 .map_err(|e| HostError::VaultUnavailable(format!("{holder}: {e}")))?;
             let wrapped = match answer {
                 KeyAnswer::Key(wrapped) => wrapped,
-                KeyAnswer::Forgotten => return Err(HostError::Forgotten { subject: to }.into()),
+                KeyAnswer::Forgotten if forgotten_ok => {
+                    keys.forgotten(to.as_str());
+                    continue;
+                }
+                KeyAnswer::Forgotten => {
+                    return Err(HostError::Forgotten { subject: to.clone() }.into());
+                }
                 KeyAnswer::Absent => {
                     return Err(HostError::Corrupt(format!("{holder} made no key")).into());
                 }
             };
-            let key = vault.roots().unwrap(&wrapped, model.name(), &to).map_err(HostError::from)?;
-            self.keys.borrow_mut().put(&to, key.clone(), now);
-            keys.insert(&to, key);
+            let key = vault.roots().unwrap(&wrapped, model.name(), to).map_err(HostError::from)?;
+            self.keys.borrow_mut().put(to, key.clone(), now);
+            keys.insert(to, key);
         }
         Ok(keys)
     }

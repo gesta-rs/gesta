@@ -147,3 +147,8 @@ Like a policy, a saga hears events as they are committed. Events recorded as his
 - **Dead letters.** A saga hears nothing of a command that was dead-lettered. A timer covers it.
 - **Private commands.** A saga's commands are ordinary commands. Any client may send the bank's
   `Credit` too.
+- **Rewrites of what it heard.** A [rewrite](/concepts/rewriting-history/) of an aggregate never
+  reaches the sagas that heard its events, and a saga's state is not rewritten. A saga can send one,
+  with `steps.rewrite::<R>(id, &input)` or `steps.delete::<A>(id)`, and hears its outcome once:
+  `#[reply(rewrite = R)]` (the receipt), `#[rejected(rewrite = R)]` (the failure) and
+  `#[reply(delete = A)]`.

@@ -17,13 +17,16 @@ use std::{
 };
 
 use gesta_core::{
-    Address, Aggregate, Command, Context, Decision, Handles, Json, Millis, ObjectKind, Saga,
-    SendMeta, View,
+    Address, Aggregate, Command, Context, DELETE_REWRITE, Decision, Handles, Json, Millis,
+    ObjectKind, Rewrite, Saga, SendMeta, View,
 };
 use serde::de::DeserializeOwned;
 
 use crate::reveal::{Answer, RevealError, Revealed};
-use crate::{CommandRequest, CommandResponse, DecideRequest, ReadAfter, Receipt, Snapshot, Token};
+use crate::{
+    CommandRequest, CommandResponse, DecideRequest, ReadAfter, Receipt, RewriteRequest,
+    RewriteResponse, Snapshot, Token,
+};
 
 /// A typed call could not encode its command or decode an answer: the caller's types differ
 /// from the model the objects run.
@@ -82,6 +85,18 @@ pub trait Domain {
     /// good. Every value sealed under it stays where it is and no longer opens, and a command
     /// that seals under it is refused with 410. Forgetting twice changes nothing.
     async fn forget(&self, subject: &str) -> Result<(), Self::Error>;
+
+    /// Rewrite aggregate instance `target`'s stored history, or delete it
+    /// ([`gesta_core::Rewrite`], [`gesta_core::DELETE_REWRITE`]): the untyped call behind
+    /// [`DomainExt::rewrite`] and [`DomainExt::delete`]. A rewrite running in the
+    /// background is waited for, up to the platform's read wait (`GESTA_READ_WAIT_MS`), and
+    /// then answers its progress ([`RewriteResponse::Accepted`]): send the same request again
+    /// for its outcome. A resend of a finished rewrite answers what it answered.
+    async fn rewrite_history(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, Self::Error>;
 }
 
 /// A typed command outcome.
@@ -171,6 +186,51 @@ pub trait DomainExt: Domain {
         let meta =
             SendMeta { correlation_id: command_id.clone(), command_id, ..SendMeta::default() };
         SendDecision { domain: self, command, meta, decision: PhantomData }
+    }
+
+    /// Rewrite `R`'s aggregate instance `id` with `input`, as `rewrite_id`: the caller's
+    /// idempotency key, so a resend must reuse it. Awaited, it sends the request again until
+    /// the rewrite is no longer running, and answers how it ended; `.no_wait()` answers the
+    /// first answer.
+    ///
+    /// ```ignore
+    /// let ended = domain.rewrite::<SealNotes>("acc-1", &(), "seal-notes-1").await?;
+    /// ```
+    fn rewrite<'a, R: Rewrite>(
+        &'a self,
+        id: &'a str,
+        input: &'a R::Input,
+        rewrite_id: impl Into<String>,
+    ) -> SendRewrite<'a, Self> {
+        let input = serde_json::to_value(input)
+            .map_err(|e| CodecError::Encode(format!("{}'s input: {e}", R::NAME)));
+        let target = Address::aggregate(<R::Of as Aggregate>::NAME, id);
+        SendRewrite {
+            domain: self,
+            target,
+            rewrite: R::NAME,
+            input,
+            id: rewrite_id.into(),
+            wait: true,
+        }
+    }
+
+    /// Delete aggregate `A`'s instance `id`, as `rewrite_id`, waiting as
+    /// [`DomainExt::rewrite`] does. `A` must be declared `.deletable()`.
+    fn delete<'a, A: Aggregate>(
+        &'a self,
+        id: &'a str,
+        rewrite_id: impl Into<String>,
+    ) -> SendRewrite<'a, Self> {
+        let target = Address::aggregate(A::NAME, id);
+        SendRewrite {
+            domain: self,
+            target,
+            rewrite: DELETE_REWRITE,
+            input: Ok(Json::Null),
+            id: rewrite_id.into(),
+            wait: true,
+        }
     }
 
     /// View `V`'s state at `key`.
@@ -301,6 +361,48 @@ where
             let request = CommandRequest { command: C::NAME.to_string(), payload, meta: self.meta };
             let target = Address::aggregate(A::NAME, self.id);
             Ok(sent(self.domain.command(&target, &request).await?)?)
+        })
+    }
+}
+
+/// A rewrite or delete on its way ([`DomainExt::rewrite`], [`DomainExt::delete`]): await it.
+#[must_use = "a rewrite is sent only when awaited"]
+pub struct SendRewrite<'a, D: ?Sized> {
+    domain: &'a D,
+    target: Address,
+    rewrite: &'static str,
+    input: Result<Json, CodecError>,
+    id: String,
+    wait: bool,
+}
+
+impl<D: ?Sized> SendRewrite<'_, D> {
+    /// Answer the first answer, [`RewriteResponse::Accepted`] for a rewrite still running,
+    /// instead of sending again until it ends.
+    pub fn no_wait(mut self) -> Self {
+        self.wait = false;
+        self
+    }
+}
+
+impl<'a, D: Domain + ?Sized> IntoFuture for SendRewrite<'a, D> {
+    type Output = Result<RewriteResponse, D::Error>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let request = RewriteRequest {
+                rewrite: self.rewrite.to_string(),
+                input: self.input?,
+                id: self.id,
+            };
+            loop {
+                // Each request waits, up to the platform's read wait, before answering progress.
+                let answer = self.domain.rewrite_history(&self.target, &request).await?;
+                if !self.wait || !matches!(answer, RewriteResponse::Accepted { .. }) {
+                    return Ok(answer);
+                }
+            }
         })
     }
 }

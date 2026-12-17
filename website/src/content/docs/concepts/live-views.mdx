@@ -36,15 +36,20 @@ runs the event type's [upcasters](/concepts/revisions-and-upcasters/).
 ```rust snippet="website/snippets/tests/concepts.rs#watch-resume"
 ```
 
-A cursor is what a watcher has received: `{rev}.{version}` in state mode, a position in events
-mode. A watch opened from a cursor sends only what came after it.
+A cursor is what a watcher has received: `{rev}.{version}.{rewrites}` in state mode, a position in
+events mode. A watch opened from a cursor sends only what came after it. A state cursor of two
+parts, `{rev}.{version}`, reads as `rewrites` 0.
 
 Frames are sent at least once. A crash between a frame's send and the socket's record of it sends
 the frame again. Every watcher drops the frames its cursor covers, so it never shows a repeat:
 `Memory`'s `Watcher` and `gesta-client`'s `HttpWatcher` both do.
 
 A refold changes `rev`, not `version`. After a `REV` bump, a state watch sends the refolded state as
-a new revision of the same version.
+a new revision of the same version. A [rewrite](/concepts/rewriting-history/) changes `rewrites`:
+after its new state is swapped in, every state watcher of the instance or key gets one frame at the
+same version. Entries an events watcher already received stay with it; a new events watch replays
+the rewritten history, a dropped event as an entry of kind `$gesta:dropped`, which
+`WatcherExt::next_events` skips.
 
 ## Watch after a token
 

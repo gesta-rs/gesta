@@ -112,13 +112,15 @@ revision alone, folded into the same state, would need no bump.
 `given_stored` writes an event as older code stored it: its kind, its revision and its JSON
 payload. The account reads it through the upcaster, so its state has a currency, `EUR`.
 
-## Stored history is never rewritten
+## Stored history keeps its shape
 
 ```rust snippet="website/snippets/tests/tutorial.rs#stored-as-is"
 ```
 
 Upcasters run on every read, never on storage: the stored `Opened` is still revision 1, without a
-currency. History reads return events exactly as they were stored, with their revision.
+currency. History reads return events exactly as they were stored, with their revision. Stored
+events change only through a [rewrite](/concepts/rewriting-history/), which erases data, never to
+change a shape.
 
 ## What you have now
 

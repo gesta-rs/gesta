@@ -17,16 +17,20 @@
 //!   pass is done and every such source has reported.
 
 use gesta_core::{
-    Address, Control, Counts, Joiner, Message, Millis, ObjectKind, Outgoing, Path, Plan, Report,
-    Target,
+    Address, Control, Counts, Joiner, Json, MAX_RUN_FAILURES, Message, Millis, ObjectKind,
+    Outgoing, Path, Plan, Report, RunFailure, Target,
     directory::{self, MAX_DEPTH},
+    rewrite_of_target, run_rewrite_id,
 };
 
 use super::{
     Applied, Cols, Object,
     discover::{HOLDING, LIVE},
 };
-use crate::{HostError, HotKey, Note, PassStatus, RunState, RunStatus, SqlConn, SqlValue};
+use crate::{
+    HostError, HotKey, Note, PassStatus, RewriteRequest, RunState, RunStatus, SealKeys, SqlConn,
+    SqlValue, archive::Log,
+};
 
 const DISCOVERING: &str = "discovering";
 const COMPLETE: &str = "complete";
@@ -47,14 +51,14 @@ impl Object {
             (ObjectKind::Directory, Control::List { id, moved, holding }) => {
                 self.list(conn, id, *moved, holding, now)
             }
-            (ObjectKind::Directory, Control::Pass { target, pass, from, go }) => {
-                self.node_pass(conn, target, *pass, from, *go, now)
+            (ObjectKind::Directory, Control::Pass { target, pass, from, go, input, .. }) => {
+                self.node_pass(conn, target, *pass, from, *go, input, now)
             }
             (ObjectKind::Directory, Control::Settled { target }) => {
                 self.node_settled(conn, target, now)
             }
-            (ObjectKind::Aggregate, Control::Pass { target, pass, from, go }) => {
-                self.poke(conn, target, *pass, from, *go, now)
+            (ObjectKind::Aggregate, Control::Pass { target, pass, from, go, input, served }) => {
+                self.poke(conn, target, *pass, from, *go, input, *served, now)
             }
             (ObjectKind::Aggregate, Control::Settled { target }) => {
                 self.prepare(conn)?;
@@ -156,7 +160,44 @@ impl Object {
                 SqlValue::int(report.pass),
             ],
         )?;
+        if report.counts.failed > 0 {
+            let failures = serde_json::to_string(&report.failures).map_err(HostError::corrupt)?;
+            conn.exec(
+                "INSERT INTO gesta_run_failed (target, pass, child, failed, failures)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    report.target.as_str().into(),
+                    SqlValue::int(report.pass),
+                    report.from.as_str().into(),
+                    SqlValue::int(report.counts.failed),
+                    failures.into(),
+                ],
+            )?;
+        }
         self.pass_done_if_complete(conn, &report.target, report.pass, now)
+    }
+
+    /// A rewrite run's failures reported for pass `pass` here: how many, and the first
+    /// [`MAX_RUN_FAILURES`] by id.
+    fn run_failures(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        pass: u64,
+    ) -> Result<(u64, Vec<RunFailure>), HostError> {
+        let rows = conn.query(
+            "SELECT failed, failures FROM gesta_run_failed WHERE target = ?1 AND pass = ?2",
+            &[target.into(), SqlValue::int(pass)],
+        )?;
+        let (mut failed, mut failures) = (0u64, Vec::new());
+        for row in &rows {
+            let cols = Cols::new(row, "run failed");
+            failed = failed.saturating_add(cols.u64(0)?);
+            failures.extend(cols.decode::<Vec<RunFailure>>(1)?);
+        }
+        failures.sort();
+        failures.truncate(MAX_RUN_FAILURES);
+        Ok((failed, failures))
     }
 
     /// Finish pass `pass` of `target` if nothing is left to wait for: report up, or (at a run)
@@ -188,8 +229,11 @@ impl Object {
         }
         let cols = Cols::new(row, "pass");
         let parent = cols.str(0)?;
-        let counts = Counts { sources: cols.u64(1)?, events: cols.u64(2)?, keys: cols.u64(3)? };
-        let report = Report { target: target.into(), pass, from: self.name.clone(), counts };
+        let (failed, failures) = self.run_failures(conn, target, pass)?;
+        let counts =
+            Counts { sources: cols.u64(1)?, events: cols.u64(2)?, keys: cols.u64(3)?, failed };
+        let report =
+            Report { target: target.into(), pass, from: self.name.clone(), counts, failures };
         self.send_report(conn, parent, report, now)
     }
 
@@ -299,11 +343,17 @@ impl Object {
         }
         if !moved {
             let passes = conn.query(
-                "SELECT target, pass, go FROM gesta_pass ORDER BY began, target, pass",
+                "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
+                 LEFT JOIN gesta_run_input i ON i.target = p.target
+                 ORDER BY p.began, p.target, p.pass",
                 &[],
             )?;
             for row in &passes {
                 let cols = Cols::new(row, "pass");
+                let input = match cols.get(3)? {
+                    SqlValue::Null => Json::Null,
+                    _ => cols.decode(3)?,
+                };
                 outbox.push(Outgoing {
                     target: Address::aggregate(self.address.name.as_str(), id).into(),
                     message: Message::Control {
@@ -312,6 +362,8 @@ impl Object {
                             pass: cols.u64(1)?,
                             from: self.name.clone(),
                             go: cols.u64(2)? > 0,
+                            input,
+                            served: cols.u64(4)?,
                         },
                     },
                 });
@@ -343,6 +395,23 @@ impl Object {
         Ok(Applied { value, alarm })
     }
 
+    /// Whether every event this instance stores was committed after `bound`: none is archived,
+    /// and the first one kept here is later (or there is none).
+    fn written_only_after(&self, conn: &dyn SqlConn, bound: Millis) -> Result<bool, HostError> {
+        let archived = conn.query(
+            "SELECT 1 FROM gesta_segments WHERE log = ?1 LIMIT 1",
+            &[Log::Events.as_str().into()],
+        )?;
+        if !archived.is_empty() {
+            return Ok(false);
+        }
+        let first = conn.query("SELECT at FROM gesta_events ORDER BY seq LIMIT 1", &[])?;
+        match first.first() {
+            Some(row) => Ok(Cols::new(row, "events").u64(0)? > bound),
+            None => Ok(true),
+        }
+    }
+
     /// What this node knows of `target`'s barrier: `asked`, `passed`, or nothing.
     fn barrier(&self, conn: &dyn SqlConn, target: &str) -> Result<Option<String>, HostError> {
         let rows =
@@ -367,7 +436,9 @@ impl Object {
     }
 
     /// A pass reaching this node: record it, and forward it to the children and listed
-    /// instances, each of which it then waits for. An empty leaf answers at once.
+    /// instances, each of which it then waits for. An empty leaf answers at once. A rewrite
+    /// run's input is kept, for instances listed later.
+    #[allow(clippy::too_many_arguments)]
     fn node_pass(
         &self,
         conn: &dyn SqlConn,
@@ -375,6 +446,7 @@ impl Object {
         pass: u64,
         from: &str,
         go: bool,
+        input: &Json,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         let shape = self.limits.directory;
@@ -383,6 +455,7 @@ impl Object {
             pass,
             from: self.name.clone(),
             counts: Counts::default(),
+            failures: Vec::new(),
         };
         if !shape.is_inner(self.path()) && !self.exists(conn)? {
             // Nothing was ever listed here, and nothing is written now.
@@ -400,6 +473,13 @@ impl Object {
         }
         if go {
             self.pass_barrier(conn, target)?;
+        }
+        if rewrite_of_target(target).is_some() {
+            conn.exec(
+                "INSERT INTO gesta_run_input (target, input) VALUES (?1, ?2)
+                 ON CONFLICT (target) DO NOTHING",
+                &[target.into(), serde_json::to_string(input).map_err(HostError::corrupt)?.into()],
+            )?;
         }
         let mut children: Vec<Target> = Vec::new();
         if shape.is_inner(self.path()) || self.is_split(conn)? {
@@ -434,6 +514,8 @@ impl Object {
                         pass,
                         from: self.name.clone(),
                         go,
+                        input: input.clone(),
+                        served: 0,
                     },
                 },
             });
@@ -538,7 +620,11 @@ impl Object {
     }
 
     /// A pass reaching this instance: bring the cursors up to date (a lagging target starts
-    /// discovery), then report at once if the pass is done here, or once it is.
+    /// discovery), or, for a rewrite run, accept its rewrite. Then report at once if the pass is
+    /// done here, or once it is. A rewrite run's late poke (`served`, when its leaf served the
+    /// pass) skips an instance first written more than `max_drift` after it: its history holds
+    /// nothing from before the run, and taking the rewrite would only refuse its commands.
+    #[allow(clippy::too_many_arguments)]
     fn poke(
         &self,
         conn: &dyn SqlConn,
@@ -546,18 +632,60 @@ impl Object {
         pass: u64,
         from: &str,
         go: bool,
+        input: &Json,
+        served: Millis,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         self.prepare(conn)?;
-        if !self.aggregate_kit()?.routes().iter().any(|route| route.target == target) {
-            return Err(HostError::UnknownTarget {
-                object: self.name.clone(),
-                target: target.into(),
-            });
+        if let Some((rewrite, run)) = rewrite_of_target(target) {
+            let request = RewriteRequest {
+                rewrite: rewrite.into(),
+                input: input.clone(),
+                id: run_rewrite_id(rewrite, run),
+            };
+            // One this build cannot run is the instance's failure, not a delivery to retry.
+            if let Err(error) = self.check_rewrite(&request) {
+                let counts = Counts { sources: 1, failed: 1, ..Counts::default() };
+                let failures =
+                    vec![RunFailure { id: self.address.key.clone(), error: error.to_string() }];
+                let report = Report {
+                    target: target.into(),
+                    pass,
+                    from: self.name.clone(),
+                    counts,
+                    failures,
+                };
+                let answers = vec![Control::Report { report }];
+                return Ok(Applied::new(Note::Answered { answers }));
+            }
+            if served > 0
+                && self.written_only_after(conn, served.saturating_add(self.limits.max_drift))?
+            {
+                let counts = Counts { sources: 1, ..Counts::default() };
+                let report = Report {
+                    target: target.into(),
+                    pass,
+                    from: self.name.clone(),
+                    counts,
+                    failures: Vec::new(),
+                };
+                let answers = vec![Control::Report { report }];
+                return Ok(Applied::new(Note::Answered { answers }));
+            }
+            // Never inline: a handler that panics fails the rewrite in the background.
+            self.rewrite_sent(conn, &request, &SealKeys::default(), false, now)?;
+        } else {
+            if !self.aggregate_kit()?.routes().iter().any(|route| route.target == target) {
+                return Err(HostError::UnknownTarget {
+                    object: self.name.clone(),
+                    target: target.into(),
+                });
+            }
+            self.check_routes(conn, now)?;
         }
-        self.check_routes(conn, now)?;
-        if let Some(counts) = self.poke_ready(conn, target, pass, go, now)? {
-            let report = Report { target: target.into(), pass, from: self.name.clone(), counts };
+        if let Some((counts, failures)) = self.poke_ready(conn, target, pass, go, now)? {
+            let report =
+                Report { target: target.into(), pass, from: self.name.clone(), counts, failures };
             let answers = vec![Control::Report { report }];
             return Ok(Applied {
                 value: Note::Answered { answers },
@@ -572,12 +700,53 @@ impl Object {
         Ok(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? })
     }
 
-    /// Whether a poke for `target` can report, and its counts. A stream target, and a merge
-    /// target's discovery pass, report once its history is delivered from here. Past a merge
-    /// target's barrier (a `go` pass, a `Settled`), a holding source whose history is delivered
-    /// first releases what it held, sends `Go` to every key it fed, and turns live; it reports,
-    /// as a source that joined the run does, once live and every such key has merged.
+    /// Whether a poke for `target` can report, its counts and its failures. A stream target,
+    /// and a merge target's discovery pass, report once its history is delivered from here.
+    /// Past a merge target's barrier (a `go` pass, a `Settled`), a holding source whose history
+    /// is delivered first releases what it held, sends `Go` to every key it fed, and turns live;
+    /// it reports, as a source that joined the run does, once live and every such key has
+    /// merged. A rewrite run's poke reports once the run's rewrite is done or failed here.
     fn poke_ready(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        pass: u64,
+        go: bool,
+        now: Millis,
+    ) -> Result<Option<(Counts, Vec<RunFailure>)>, HostError> {
+        if let Some((rewrite, run)) = rewrite_of_target(target) {
+            return self.rewrite_report(conn, rewrite, run);
+        }
+        Ok(self.route_ready(conn, target, pass, go, now)?.map(|counts| (counts, Vec::new())))
+    }
+
+    /// What this instance reports of rewrite run `run`, once its rewrite has ended.
+    fn rewrite_report(
+        &self,
+        conn: &dyn SqlConn,
+        rewrite: &str,
+        run: &str,
+    ) -> Result<Option<(Counts, Vec<RunFailure>)>, HostError> {
+        let rows = conn.query(
+            "SELECT state, changed, error FROM gesta_rewrites WHERE id = ?1",
+            &[run_rewrite_id(rewrite, run).into()],
+        )?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let cols = Cols::new(row, "rewrite");
+        let counts = Counts { sources: 1, events: cols.u64(1)?, ..Counts::default() };
+        Ok(match cols.str(0)? {
+            super::rewrite::DONE => Some((counts, Vec::new())),
+            super::rewrite::FAILED => {
+                let error = cols.str(2).unwrap_or("").to_string();
+                let failure = RunFailure { id: self.address.key.clone(), error };
+                Some((Counts { failed: 1, ..counts }, vec![failure]))
+            }
+            _ => None,
+        })
+    }
+
+    /// [`Object::poke_ready`] for a route target.
+    fn route_ready(
         &self,
         conn: &dyn SqlConn,
         target: &str,
@@ -652,7 +821,9 @@ impl Object {
             let cols = Cols::new(row, "poke");
             let (target, pass, sender) = (cols.str(0)?, cols.u64(1)?, cols.str(2)?);
             let go = cols.u64(3)? > 0;
-            let Some(counts) = self.poke_ready(conn, target, pass, go, now)? else { continue };
+            let Some((counts, failures)) = self.poke_ready(conn, target, pass, go, now)? else {
+                continue;
+            };
             conn.exec(
                 "DELETE FROM gesta_pokes WHERE target = ?1 AND pass = ?2 AND sender = ?3",
                 &[target.into(), SqlValue::int(pass), sender.into()],
@@ -661,7 +832,8 @@ impl Object {
             if sender.is_empty() {
                 continue;
             }
-            let report = Report { target: target.into(), pass, from: self.name.clone(), counts };
+            let report =
+                Report { target: target.into(), pass, from: self.name.clone(), counts, failures };
             self.send_report(conn, sender, report, now)?;
             sent = true;
         }
@@ -725,7 +897,9 @@ impl Object {
                     return Err(HostError::PlanChanged { target });
                 }
                 let (state, pass) = (cols.str(1)?.to_string(), cols.u64(2)?);
-                if *by == Joiner::Admin && state == COMPLETE {
+                // A rewrite run is one pass: begun again with its input, it changes nothing.
+                let again = rewrite_of_target(&plan.target).is_none();
+                if *by == Joiner::Admin && state == COMPLETE && again {
                     let next = pass.saturating_add(1);
                     conn.exec(
                         "UPDATE gesta_run SET state = ?1, pass = ?2, finished = NULL WHERE id = 1",
@@ -815,6 +989,8 @@ impl Object {
                         pass,
                         from: self.name.clone(),
                         go,
+                        input: plan.input.clone(),
+                        served: 0,
                     },
                 },
             });
@@ -902,6 +1078,7 @@ impl Object {
             late: 0,
             joined: Counts::default(),
             hot: Vec::new(),
+            failures: Vec::new(),
         })
     }
 
@@ -928,8 +1105,11 @@ impl Object {
             &[target.as_str().into()],
         )?;
         let mut statuses = Vec::new();
+        let mut failures = Vec::new();
         for row in &passes {
             let pass = Cols::new(row, "pass");
+            let (failed, first) = self.run_failures(conn, &target, pass.u64(0)?)?;
+            failures = first;
             statuses.push(PassStatus {
                 pass: pass.u64(0)?,
                 go: pass.u64(6)? > 0,
@@ -938,11 +1118,17 @@ impl Object {
                     SqlValue::Null => None,
                     _ => Some(pass.u64(2)?),
                 },
-                counts: Counts { sources: pass.u64(3)?, events: pass.u64(4)?, keys: pass.u64(5)? },
+                counts: Counts {
+                    sources: pass.u64(3)?,
+                    events: pass.u64(4)?,
+                    keys: pass.u64(5)?,
+                    failed,
+                },
             });
         }
         let state = match statuses.last() {
             _ if complete => RunState::Complete,
+            _ if rewrite_of_target(&target).is_some() => RunState::Rewriting,
             Some(pass) if pass.go => RunState::Merging,
             _ => RunState::Discovering,
         };
@@ -965,8 +1151,14 @@ impl Object {
             finished: optional(3)?,
             passes: statuses,
             late: cols.u64(7)?,
-            joined: Counts { sources: cols.u64(4)?, events: cols.u64(5)?, keys: cols.u64(6)? },
+            joined: Counts {
+                sources: cols.u64(4)?,
+                events: cols.u64(5)?,
+                keys: cols.u64(6)?,
+                failed: 0,
+            },
             hot,
+            failures,
         })
     }
 }

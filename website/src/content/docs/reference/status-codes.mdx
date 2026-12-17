@@ -42,6 +42,11 @@ These are answers, not failures.
 | `200` | a view read, or a read after a token once the view key has caught up | `{"version": …, "state": …}` |
 | `202` | a read after a token whose wait (`GESTA_READ_WAIT_MS`) ran out first, or at once after an overflowed token | `{"version": …, "state": …}`, missing some of the token's events, or not known to have them |
 | `202` | `POST /_gesta/backfill/{view\|projection}/{name}` started the run, or another pass over a complete one, or found it under way | the run's status: `{"target": …, "state": …, "passes": […], …}` |
+| `200` | a [rewrite](/concepts/rewriting-history/) or delete is done, now or earlier under the same `Idempotency-Key` | `{"outcome": "done", "receipt": {"stream": …, "rewrite_id": …, "changed": …, "token": …}}` |
+| `202` | the rewrite is still running after `GESTA_READ_WAIT_MS`: send the same `Idempotency-Key` again for its outcome | `{"outcome": "accepted", "progress": {"state": …, "cursor": …, "through": …, "changed": …, …}}` |
+| `422` | the rewrite stopped at an event it could not rewrite: a replacement that moves the event to other view keys, one over the value cap, or one still holding a plain value. Events already rewritten stay rewritten | `{"outcome": "failed", "error": …, "changed": …}` |
+| `409` | this instance already took another rewrite or input under the same `Idempotency-Key` | `{"outcome": "rewrite_id_reused", "id": …}` |
+| `202` | `POST /_gesta/rewrite/{rewrite}?run={run}` started the run, or found it under way or complete | the run's status |
 
 The context is what the Worker passes to `Router::context`, such as the authenticated actor.
 Sending a rejected command again decides it again, against the state at that moment. A resent
@@ -66,11 +71,12 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | bad request | `GET /view/…?reveal=1` on a router without `Router::reveal_views` | no |
 | `400` | `BadWatch` | a watch's `mode` is not `state` or `events`, its `cursor` does not parse or is of the other mode, an events cursor is past the end of the log, or `after` is given to an events watch or an aggregate | no |
 | `400` | `ClientError::BadId`, `TooMany` | `POST /_gesta/touch` named a string that is not a Durable Object id of this namespace, or more than 100 ids | no |
-| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, and a view's events watch (`mode=events`) unless it enables `watch_view_events` | no |
+| `400` | `Kit(BadRun)`, `Kit(Decode)` | a rewrite run's name outside 1 to 64 of `[a-z0-9-]`, or input the rewrite cannot read | no |
+| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, a view's events watch (`mode=events`) unless it enables `watch_view_events`, and `/rewrite/…` and `/delete/…` unless it enables `rewrites`. A rewrite the aggregate does not have, a delete of an aggregate not declared `.deletable()`, and a rewrite run of a rewrite the model lacks or of `$delete` | no |
 | `404` | `NotWatchable` | a watch named an object that is not a view key or an aggregate instance | no |
-| `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read, its `watch_aggregates` hook refused an aggregate's watch, or its `watch_view_events` hook refused a view key's events watch | no |
+| `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read, its `watch_aggregates` hook refused an aggregate's watch, its `watch_view_events` hook refused a view key's events watch, or its `rewrites` hook refused a rewrite or a delete | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
-| `409` | `PlanChanged` | a backfill run was started with another plan than the one it has: the consumer changed what it reads, or its path, under the same name. Rename it to rebuild it | no |
+| `409` | `PlanChanged` | a backfill run was started with another plan than the one it has: the consumer changed what it reads, or its path, under the same name. Rename it to rebuild it. A rewrite run begun again with other input | no |
 | `410` | `Forgotten` | the command seals under a forgotten subject: a named subject after `forget`, or the aggregate's own after `forget_self`. Nothing seals under it again | no |
 | `426` | upgrade required | a `/watch/…` request without `Upgrade: websocket` | no |
 | `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB (over 120 KiB to a queue), send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `GESTA_MAX_COMMIT_BYTES` of storage; nothing was written | no |
@@ -89,6 +95,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `503` | `Refolding` | the object is rebuilding its state from a long or archived history after a revision bump; the message gives the progress | yes, `defer` 5000 (`Retry-After: 5`) |
 | `503` | `VaultUnavailable` | the vault's root keys are not loaded, or a subject's key could not be fetched from its key object | yes |
 | `503` | `Held` | the instance takes part in a decision that is not decided yet: it refuses commands, and other decisions, until it is | yes, `defer` 1000 (`Retry-After: 1`) |
+| `503` | `Rewriting` | the instance is rewriting its history: it refuses commands, decisions and records until the rewrite ends; the message gives the events changed and the version it rewrites up to. A delivery to it waits without counting an attempt | yes, `defer` 5000 (`Retry-After: 5`) |
 | `503` | `Pending` | the decision under this `Idempotency-Key` is held and not decided yet; the primary finishes it | yes, `defer` 1000 (`Retry-After: 1`) |
 | `503` | `Contended` | every attempt of the decision (8) met a held instance, or one whose version moved since it was read | yes |
 | `503` | `Unreachable` | a decision's participant did not answer, or answered something that is not an answer | yes |
@@ -97,7 +104,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `507` | `StorageFull` | the object's storage has reached `GESTA_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
 
 The router answers `404`, never `405`, for a known path with the wrong method. A `Refolding` object
-refuses reads too, and a `StorageFull` object does not. The numbers behind `413` and `507` are on
+refuses reads too; a `StorageFull` or `Rewriting` object does not. The numbers behind `413` and `507` are on
 [Limits](/reference/limits/#storage); the object name cap is under
 [Tokens and ids](/reference/limits/#tokens-and-ids).
 

@@ -18,3 +18,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 ureq = { workspace = true }
+
+[features]
+# Send notes as the `sealed-notes` build of the bank takes them (`tests/rewrites.rs`, phase two).
+sealed-notes = ["bank-domain/sealed-notes"]

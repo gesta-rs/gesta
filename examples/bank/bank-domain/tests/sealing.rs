@@ -37,7 +37,7 @@ fn an_accounts_holder_is_sealed_under_its_owner() {
         "ann.1",
         [
             Opened { owner: "ann".into(), holder: holder("ann", "Ann Smith") },
-            Deposited { amount: WELCOME_BONUS },
+            Deposited { amount: WELCOME_BONUS, note: None },
         ],
     );
     // The ledger keeps the box under the owner's subject, never the name.
@@ -65,9 +65,9 @@ fn forgetting_an_owner_shreds_the_holder_of_every_account_they_own() {
         .given_command::<Account, Open>("ann.2", open("ann", "Ann Smith"))
         .given_command::<Account, Open>("bob.1", open("bob", "Bob Jones"))
         .forget("owner:ann")
-        .when::<Account, Deposit>("ann.1", Deposit { amount: 5 })
+        .when::<Account, Deposit>("ann.1", Deposit { amount: 5, note: None })
         .then_reply(bank_domain::Balance { balance: WELCOME_BONUS + 5 })
-        .then_events::<Account>("ann.1", [Deposited { amount: 5 }])
+        .then_events::<Account>("ann.1", [Deposited { amount: 5, note: None }])
         .then_state::<Account>(
             "ann.1",
             AccountState {

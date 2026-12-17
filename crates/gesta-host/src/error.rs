@@ -8,6 +8,8 @@ use crate::SqlError;
 pub const STORAGE_FULL_RETRY: Millis = 30_000;
 /// How long a sender waits before retrying an object that is refolding its state.
 pub const REFOLDING_RETRY: Millis = 5_000;
+/// How long a sender waits before retrying an instance that is rewriting its history.
+pub const REWRITING_RETRY: Millis = 5_000;
 /// How long a sender waits before retrying an object whose build does not know a backfill
 /// target yet (a rollout in progress).
 pub const BUILD_RETRY: Millis = 30_000;
@@ -108,6 +110,13 @@ pub enum HostError {
     /// and prepares of other decisions until it is.
     #[error("{object} is held by a decision")]
     Held { object: String },
+    /// The instance is rewriting its history ([`crate::RewriteRequest`]): it refuses commands,
+    /// decisions and records until the rewrite ends. Senders retry later without counting
+    /// attempts.
+    #[error(
+        "{object} is rewriting its history: {changed} events changed, through version {through}"
+    )]
+    Rewriting { object: String, changed: u64, through: u64 },
     /// The decision's attempt is held and not yet decided: send it again for the receipt.
     #[error("decision {command_id} is not decided yet")]
     Pending { command_id: String },
@@ -150,7 +159,12 @@ impl HostError {
             | HostError::NoVault
             | HostError::TooManyParticipants { .. }
             | HostError::BadWatch(_)
-            | HostError::Kit(KitError::Decode { .. } | KitError::UnknownCommand { .. }) => 400,
+            | HostError::Kit(
+                KitError::Decode { .. }
+                | KitError::UnknownCommand { .. }
+                | KitError::UnknownRewrite { .. }
+                | KitError::BadRun { .. },
+            ) => 400,
             HostError::UnknownObject(_) | HostError::NotWatchable(_) => 404,
             HostError::Forgotten { .. } => 410,
             HostError::Conflict { .. }
@@ -164,6 +178,7 @@ impl HostError {
             | HostError::UnknownTarget { .. }
             | HostError::VaultUnavailable(_)
             | HostError::Held { .. }
+            | HostError::Rewriting { .. }
             | HostError::Pending { .. }
             | HostError::Contended { .. }
             | HostError::TooManyWatchers { .. }
@@ -201,6 +216,7 @@ impl HostError {
         match self {
             HostError::StorageFull { .. } => Some(STORAGE_FULL_RETRY),
             HostError::Refolding { .. } => Some(REFOLDING_RETRY),
+            HostError::Rewriting { .. } => Some(REWRITING_RETRY),
             HostError::UnknownTarget { .. } => Some(BUILD_RETRY),
             HostError::Held { .. } | HostError::Pending { .. } => Some(HELD_RETRY),
             HostError::TooManyWatchers { .. } => Some(WATCH_RETRY),

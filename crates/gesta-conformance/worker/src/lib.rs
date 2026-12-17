@@ -5,7 +5,8 @@
 //! Durable Object id, so the suite can wake objects by id (`POST /_gesta/touch`). Every view
 //! reads revealed with `?reveal=1`, which a real Worker allows only to callers it trusts. Every
 //! aggregate but `Profile` can be watched, and the events of every view but `Profiles`, so the
-//! suite sees each hook refuse one with `403`.
+//! suite sees each hook refuse one with `403`. Ledgers and profiles may be rewritten, and
+//! profiles deleted: a ledger's delete is refused.
 
 use gesta_cloudflare::{Client, Router};
 use gesta_conformance::fixture::{
@@ -28,11 +29,17 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
     let profile = <Profile as Aggregate>::NAME;
     let profiles = <Profiles as View>::NAME;
+    let ledger = <fixture::Ledger as Aggregate>::NAME;
     Router::new(&client)
         .admin(true)
         .reveal_views(|_, _, _| true)
         .watch_aggregates(|_, aggregate, _| aggregate != profile)
         .watch_view_events(|_, view, _| view != profiles)
+        // Every rewrite and delete of a ledger or a profile, but none of an id ending
+        // `:refused`: the model answers what the hook lets through, `404` for a ledger's delete.
+        .rewrites(|_, aggregate, id, _| {
+            (aggregate == ledger || aggregate == profile) && !id.ends_with(":refused")
+        })
         .serve(req)
         .await
 }

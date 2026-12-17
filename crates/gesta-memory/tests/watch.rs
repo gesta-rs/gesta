@@ -92,7 +92,7 @@ fn a_state_watch_starts_with_the_current_state_and_hears_each_transaction_that_m
     assert_eq!(states(&mut watcher), vec![(2, json!(15))]);
     fill(&memory, "a", 1);
     assert_eq!(states(&mut watcher), vec![(3, json!(16))]);
-    assert_eq!(watcher.cursor(), Some(Cursor::State { rev: 1, version: 3 }));
+    assert_eq!(watcher.cursor(), Some(Cursor::State { rev: 1, version: 3, rewrites: 0 }));
     // A transaction that moves nothing pushes nothing.
     memory.read(&total()).unwrap();
     assert_eq!(states(&mut watcher), vec![]);
@@ -112,7 +112,7 @@ fn a_watch_resumed_from_its_cursor_hears_only_what_it_missed() {
     let mut again = memory.watch(&total(), Mode::State, cursor, None).unwrap();
     assert_eq!(states(&mut again), vec![(2, json!(15))]);
     // A cursor at the key's point gets nothing until the key moves.
-    let current = Some(Cursor::State { rev: 1, version: 2 });
+    let current = Some(Cursor::State { rev: 1, version: 2, rewrites: 0 });
     let mut current = memory.watch(&total(), Mode::State, current, None).unwrap();
     assert_eq!(states(&mut current), vec![]);
 }
@@ -241,7 +241,7 @@ fn a_watch_after_a_token_says_in_its_first_frame_whether_the_key_caught_up() {
         "{first:?}"
     );
     // At the key's point already, it still gets that first frame.
-    let current = Some(Cursor::State { rev: 1, version: 1 });
+    let current = Some(Cursor::State { rev: 1, version: 1, rewrites: 0 });
     let mut current = memory.watch(&total(), Mode::State, current, Some(&token)).unwrap();
     assert!(matches!(
         frames(&mut current).as_slice(),
@@ -267,7 +267,7 @@ fn a_bad_cursor_is_refused_with_400_and_what_is_not_a_view_or_aggregate_with_404
     fill(&memory, "a", 1);
     let past = memory.watch(&pot("a"), Mode::Events, Some(Cursor::Events(5)), None).err();
     assert_eq!(past.map(|e| e.status()), Some(400));
-    let other = Some(Cursor::State { rev: 1, version: 1 });
+    let other = Some(Cursor::State { rev: 1, version: 1, rewrites: 0 });
     let mismatched = memory.watch(&pot("a"), Mode::Events, other, None).err();
     assert_eq!(mismatched.map(|e| e.status()), Some(400));
     let token = fill_token(&memory, "a", 2);
@@ -416,7 +416,7 @@ fn a_deploy_drops_sockets_and_a_watcher_back_on_a_new_revision_hears_it_whatever
         matches!(refolded.as_slice(), [Frame::State { rev: 2, version: 2, .. }]),
         "{refolded:?}"
     );
-    assert_eq!(watcher.cursor(), Some(Cursor::State { rev: 2, version: 2 }));
+    assert_eq!(watcher.cursor(), Some(Cursor::State { rev: 2, version: 2, rewrites: 0 }));
 }
 
 #[test]

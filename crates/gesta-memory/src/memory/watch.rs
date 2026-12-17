@@ -602,7 +602,11 @@ impl Inner {
             if settled && connected {
                 let point = slot.read(|db, object| object.watch_point(db))?;
                 let current = match mode {
-                    Mode::State => Cursor::State { rev: point.rev, version: point.version },
+                    Mode::State => Cursor::State {
+                        rev: point.rev,
+                        version: point.version,
+                        rewrites: point.rewrites,
+                    },
                     Mode::Events => Cursor::Events(point.version),
                 };
                 if cursor != Some(current) {

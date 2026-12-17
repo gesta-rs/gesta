@@ -106,3 +106,16 @@ In a Worker, query the database with `gesta_cloudflare::query`, passing the data
 A projection registered after history exists is filled from that history by
 [backfill](/concepts/backfill/): each instance streams its history down its database lane, and the
 fence applies each statement once, as it does live.
+
+## Rewritten events
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#movements-rewrite"
+```
+
+A projection of an aggregate that has a [rewrite](/concepts/rewriting-history/), or is deletable,
+implements `RewriteOf<A>` and is declared with `.rewrites::<A>()`, or the model does not build. For
+each changed event, `rewrite` gets the old version and the new one (`None` when it is dropped or
+deleted) and adds the statements that turn what `project` made of the old version into what it
+would make of the new. The statements run exactly once, behind a fence of their own
+(`gesta_rewritten`), and only on rows `project` made of the old version, so they may apply a
+difference (`balance = balance + ?2`).

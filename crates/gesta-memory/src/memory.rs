@@ -15,8 +15,8 @@ use gesta_host::{
     Applied, Archive, ArchiveError, CommandRequest, CommandResponse, Cursor, DeadLetter,
     DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport,
     Limits, LocalStep, MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter,
-    Receipt, RefoldStep, RevealError, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot,
-    SqlConn, SqlValue, Token, Work, projections,
+    Receipt, RefoldStep, RevealError, RewriteRequest, RewriteResponse, RewriteStep, RunStatus,
+    SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token, Work, projections,
     reveal::Answer,
     vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
 };
@@ -207,7 +207,8 @@ impl gesta_host::DomainError for MemoryError {
 }
 
 /// The in-process client: a command is handled at once ([`Memory::send`]), a read after a token
-/// runs deliveries until the key catches up ([`Memory::read_after`]).
+/// runs deliveries until the key catches up ([`Memory::read_after`]), and a rewrite runs alarms
+/// until it ends ([`Memory::rewrite_waiting`]).
 impl gesta_host::Domain for Memory {
     type Error = MemoryError;
 
@@ -240,6 +241,19 @@ impl gesta_host::Domain for Memory {
 
     async fn forget(&self, subject: &str) -> Result<(), MemoryError> {
         Ok(Memory::forget(self, subject)?)
+    }
+
+    async fn rewrite_history(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, MemoryError> {
+        // As the Worker's front does: a rewrite the aggregate lacks is not found.
+        if !self.inner.borrow().model.can_rewrite(&target.name, &request.rewrite) {
+            let what = format!("rewrite {} of {}", request.rewrite, target.name);
+            return Err(HostError::UnknownObject(what).into());
+        }
+        self.rewrite_waiting(target, request)
     }
 }
 
@@ -297,6 +311,20 @@ enum Continuation {
     ArchivePut(SegmentPlan),
     /// Seal the segment if it was written, else back off.
     ArchiveSeal(SegmentPlan, bool),
+    /// Fetch the keys a rewrite's next page seals under (the segment it read, if any, kept).
+    RewriteKeys(Vec<String>, Option<Fetched>),
+    /// Read the segment a rewrite asked for.
+    RewriteFetch(SegmentRef),
+    /// Take the rewrite's next step with the keys and the segment fetched.
+    RewriteWith(SealKeys, Option<Fetched>),
+    /// Write a segment's next generation.
+    RewritePut(gesta_host::SegmentPut),
+    /// Swap the new generation in if it was written, else back off.
+    RewriteSwap(gesta_host::SegmentPut, bool),
+    /// Delete a key queued as garbage from the archive.
+    GarbageDelete(String),
+    /// Remove the key's row if the delete succeeded, else back off.
+    GarbageCollect(String, bool),
     /// Ask the source for the history the merge asked for.
     MergePull(PullRequest),
     /// Merge on, with the source's answer.
@@ -311,15 +339,21 @@ enum Continuation {
     AskAnswer { tx: String, verdict: gesta_host::Verdict },
 }
 
+/// A segment read from the archive for a step: `None` if the archive has nothing at its key.
+type Fetched = (SegmentRef, Option<Vec<u8>>);
+
 /// The background jobs' names, as the host stores them.
 const REFOLD: &str = "refold";
 const DISCOVER: &str = "discover";
 const MERGE: &str = "merge";
 const RELEASE: &str = "release";
+const GARBAGE: &str = "garbage";
+const REWRITE: &str = "rewrite";
 /// The alarm's watch step ([`Inner::run_watch`]), as the explorer names it.
 const WATCH: &str = "watch";
 
-/// The order an alarm runs background jobs in: decisions, refold, discover, merge, then archive.
+/// The order an alarm runs background jobs in: decisions, refold, discover, merge, archive, then
+/// a rewrite (which waits for a pending segment to seal).
 fn job_rank(job: &str) -> u8 {
     match job {
         decide::DECIDE => 0,
@@ -327,6 +361,7 @@ fn job_rank(job: &str) -> u8 {
         REFOLD => 2,
         DISCOVER => 3,
         MERGE => 4,
+        REWRITE => 6,
         _ => 5,
     }
 }
@@ -337,6 +372,12 @@ impl Continuation {
             Self::RefoldFetch(_) | Self::RefoldFold(..) => REFOLD,
             Self::DiscoverFetch(_) | Self::DiscoverRoute(..) => DISCOVER,
             Self::ArchivePut(_) | Self::ArchiveSeal(..) => "archive",
+            Self::GarbageDelete(_) | Self::GarbageCollect(..) => GARBAGE,
+            Self::RewriteKeys(..)
+            | Self::RewriteFetch(_)
+            | Self::RewriteWith(..)
+            | Self::RewritePut(_)
+            | Self::RewriteSwap(..) => REWRITE,
             Self::DecidePrepare(..) | Self::DecideFinish(..) => decide::DECIDE,
             Self::AskPrimary { .. } | Self::AskAnswer { .. } => decide::ASK,
             Self::MergePull(_) | Self::MergeApply(_) => MERGE,
@@ -601,8 +642,17 @@ impl Inner {
     fn fetch_keys(&mut self, target: &Address, value: &Json) -> Result<SealKeys, HostError> {
         let name = self.model.object_name(target);
         let plan = host(self.model.clone(), &name, self.limits, &self.vault)?.plan(value)?;
+        let named: Vec<String> = plan.named().map(str::to_string).collect();
+        self.fetch_named(&named, false)
+    }
+
+    /// The keys of named subjects `named` (each `s:{subject}`), from the cache or their key
+    /// objects. A forgotten subject refuses a command with 410; for a rewrite
+    /// (`forgotten_ok`), it is recorded in the keys instead ([`SealKeys::forgotten`]).
+    fn fetch_named(&mut self, named: &[String], forgotten_ok: bool) -> Result<SealKeys, HostError> {
         let mut keys = SealKeys::default();
-        for to in plan.named() {
+        for to in named {
+            let to = to.as_str();
             let now = self.now;
             if let Some(key) = self.key_cache.get(to, now) {
                 keys.insert(to, key);
@@ -613,6 +663,10 @@ impl Inner {
             let clock = self.clock(&holder);
             let wrapped = match self.key_call(&holder, |db, object| object.key_get(db, clock))? {
                 KeyAnswer::Key(wrapped) => wrapped,
+                KeyAnswer::Forgotten if forgotten_ok => {
+                    keys.forgotten(to);
+                    continue;
+                }
                 KeyAnswer::Forgotten => {
                     return Err(HostError::Forgotten { subject: to.to_owned() });
                 }
@@ -823,6 +877,162 @@ impl Inner {
         Ok(())
     }
 
+    /// Delete the archive keys `name` queued as garbage, while one is due: plan, delete, then
+    /// remove its row (or back off), each a step. `false` if a crash ended the alarm.
+    fn run_garbage(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        // No step (and no crash point) unless the job is due.
+        let work = self.slot(name)?.work()?;
+        if !work.background.iter().any(|(job, at)| job == GARBAGE && *at <= now) {
+            return Ok(true);
+        }
+        loop {
+            let planned =
+                self.step(name, |inner| inner.slot(name)?.tx(|db, o| o.plan_garbage(db, now)))?;
+            let Some(planned) = planned else { return Ok(false) };
+            let Some(key) = planned else { return Ok(true) };
+            let deleted =
+                self.step(name, |inner| Ok(projections::ready(inner.archive.delete(&key))))?;
+            let Some(deleted) = deleted else { return Ok(false) };
+            let removed = self.step(name, |inner| {
+                let slot = inner.slot(name)?;
+                match deleted {
+                    Some(Ok(())) => slot.tx(|db, o| o.collected(db, &key)),
+                    _ => slot.tx(|db, o| o.garbage_failed(db, &key, now)),
+                }
+            })?;
+            if removed.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// The instance's rewrite, a step at a time while its job is due, at most
+    /// [`Limits::refold_pages`] steps an alarm. `false` if a crash ended the alarm.
+    fn run_rewrite(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        // No step (and no crash point) unless the job is due.
+        let work = self.slot(name)?.work()?;
+        if !work.background.iter().any(|(job, at)| job == REWRITE && *at <= now) {
+            return Ok(true);
+        }
+        let mut keys = SealKeys::default();
+        for _ in 0..self.limits.refold_pages.max(1) {
+            // A page: fetching its segment and its keys first, then writing a new generation
+            // and swapping it in, each a step of its own.
+            let mut fetched: Option<Fetched> = None;
+            let mut asked = false;
+            loop {
+                let step = self.step(name, |inner| {
+                    let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                    inner.slot(name)?.tx(|db, o| o.rewrite_step(db, page, &keys, now))
+                });
+                let step = match step {
+                    Ok(None) => return Ok(false),
+                    Ok(Some(step)) => step,
+                    // A segment missing or corrupt: back off, as on Cloudflare.
+                    Err(HostError::Archive(_)) => return self.rewrite_backs_off(name),
+                    Err(HostError::Panicked(panic)) => return self.rewrite_panicked(name, &panic),
+                    Err(error) => return Err(error),
+                };
+                match step {
+                    RewriteStep::More => break,
+                    RewriteStep::Idle | RewriteStep::Done => return Ok(true),
+                    // Each fetch of keys is a key object's call, a step of its own. One that
+                    // fails backs the job off, as an archive call does.
+                    RewriteStep::Keys(_) if asked => return Ok(true),
+                    RewriteStep::Keys(subjects) => match self.fetch_named(&subjects, true) {
+                        Ok(given) => (keys, asked) = (given, true),
+                        Err(HostError::VaultUnavailable(_)) => return self.rewrite_backs_off(name),
+                        Err(error) => return Err(error),
+                    },
+                    // Asked for another segment right after one was given: carry on next page.
+                    RewriteStep::Fetch(_) if fetched.is_some() => break,
+                    RewriteStep::Fetch(segment) => {
+                        let read = self.step(name, |inner| {
+                            Ok(projections::ready(inner.archive.get(&segment.key)))
+                        })?;
+                        match read {
+                            None => return Ok(false),
+                            Some(Some(Ok(bytes))) => fetched = Some((segment, bytes)),
+                            Some(_) => return self.rewrite_backs_off(name),
+                        }
+                    }
+                    RewriteStep::Put(put) => {
+                        let written = self.step(name, |inner| {
+                            let put = inner.archive.put(
+                                &put.segment.key,
+                                put.bytes.clone(),
+                                put.sha256(),
+                            );
+                            Ok(projections::ready(put))
+                        })?;
+                        let Some(written) = written else { return Ok(false) };
+                        if !matches!(written, Some(Ok(()))) {
+                            return self.rewrite_backs_off(name);
+                        }
+                        let swapped = self.step(name, |inner| {
+                            inner.slot(name)?.tx(|db, o| o.rewrite_swap(db, &put, now))
+                        })?;
+                        if swapped.is_none() {
+                            return Ok(false);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// A step of a rewrite panicked: it ends failed, a step of its own. `false` if a crash
+    /// ended the alarm.
+    fn rewrite_panicked(&mut self, name: &str, panic: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        let ended = self.step(name, |inner| {
+            inner.slot(name)?.tx(|db, object| object.rewrite_panicked(db, panic, now))
+        })?;
+        Ok(ended.is_some())
+    }
+
+    /// A rewrite's read or write of the archive failed: its job backs off, a step of its own.
+    /// `false` if a crash ended the alarm.
+    fn rewrite_backs_off(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        let failed = self.step(name, |inner| {
+            inner.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))
+        })?;
+        Ok(failed.is_some())
+    }
+
+    /// One step of a rewrite's job, for the explorer: what it continues with, if anything.
+    fn rewrite_job_step(
+        &mut self,
+        name: &str,
+        keys: &SealKeys,
+        fetched: Option<Fetched>,
+    ) -> Result<Option<Continuation>, HostError> {
+        let now = self.now;
+        let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+        let step = self.slot(name)?.tx(|db, object| object.rewrite_step(db, page, keys, now));
+        Ok(match step {
+            Err(HostError::Archive(_)) => {
+                self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
+                None
+            }
+            Err(HostError::Panicked(panic)) => {
+                self.slot(name)?.tx(|db, object| object.rewrite_panicked(db, &panic, now))?;
+                None
+            }
+            Err(error) => return Err(error),
+            Ok(RewriteStep::Keys(subjects)) => Some(Continuation::RewriteKeys(subjects, fetched)),
+            Ok(RewriteStep::Fetch(_)) if fetched.is_some() => None,
+            Ok(RewriteStep::Fetch(segment)) => Some(Continuation::RewriteFetch(segment)),
+            Ok(RewriteStep::Put(put)) => Some(Continuation::RewritePut(put)),
+            Ok(RewriteStep::Idle | RewriteStep::More | RewriteStep::Done) => None,
+        })
+    }
+
     fn history(&mut self, name: &str) -> Result<Vec<HistoryEntry>, HostError> {
         let mut entries: Vec<HistoryEntry> = Vec::new();
         loop {
@@ -951,7 +1161,9 @@ impl Inner {
             && self.run_merge(name)?
         {
             self.run_archive(name)?;
-            self.run_watch(name)?;
+            if self.run_rewrite(name)? && self.run_garbage(name)? {
+                self.run_watch(name)?;
+            }
         }
         Ok(summary.delivered)
     }
@@ -1068,7 +1280,7 @@ impl Inner {
     }
 
     /// A merge key's pull, made at its source: `None` if an archived segment it needs cannot be
-    /// read (the merge waits, as on Cloudflare).
+    /// read, or the source is rewriting its history (the merge waits, as on Cloudflare).
     fn pull(&mut self, request: &PullRequest) -> Result<Option<PullAnswer>, HostError> {
         let source =
             Address::aggregate(request.source.aggregate.as_str(), request.source.id.as_str());
@@ -1092,7 +1304,9 @@ impl Inner {
                     }
                     fetched = Some((segment, bytes));
                 }
-                Err(HostError::Archive(_)) => return Ok(None),
+                // A rewriting source answers when it is done: the merge waits, as it does for
+                // the archive.
+                Err(HostError::Archive(_) | HostError::Rewriting { .. }) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -1334,6 +1548,12 @@ impl Inner {
                         MergeStep::Pull(request) => Some(Continuation::MergePull(request)),
                         _ => None,
                     }
+                } else if job == REWRITE {
+                    self.rewrite_job_step(name, &SealKeys::default(), None)?
+                } else if job == GARBAGE {
+                    self.slot(name)?
+                        .tx(|db, object| object.plan_garbage(db, now))?
+                        .map(Continuation::GarbageDelete)
                 } else {
                     self.slot(name)?
                         .tx(|db, object| object.plan_archive(db, now))?
@@ -1356,6 +1576,51 @@ impl Inner {
             // A page that could not be read (missing, corrupt): back off, as on Cloudflare.
             Some(Continuation::RefoldFold(_, Err(_))) => {
                 self.slot(name)?.tx(|db, object| object.refold_failed(db, now))?;
+                None
+            }
+            // A key object that does not answer: the job stays due, and asks again.
+            Some(Continuation::RewriteKeys(subjects, fetched)) => {
+                match self.fetch_named(&subjects, true) {
+                    Ok(keys) => Some(Continuation::RewriteWith(keys, fetched)),
+                    Err(HostError::VaultUnavailable(_)) => {
+                        self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(Continuation::RewriteWith(keys, fetched)) => {
+                match self.rewrite_job_step(name, &keys, fetched)? {
+                    // Keys asked again with keys in hand: the job stays due.
+                    Some(Continuation::RewriteKeys(..)) => None,
+                    next => next,
+                }
+            }
+            Some(Continuation::RewriteFetch(segment)) => {
+                match projections::ready(self.archive.get(&segment.key)) {
+                    Some(Ok(bytes)) => {
+                        Some(Continuation::RewriteWith(SealKeys::default(), Some((segment, bytes))))
+                    }
+                    _ => {
+                        self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
+                        None
+                    }
+                }
+            }
+            Some(Continuation::RewritePut(put)) => {
+                let written = projections::ready(self.archive.put(
+                    &put.segment.key,
+                    put.bytes.clone(),
+                    put.sha256(),
+                ));
+                Some(Continuation::RewriteSwap(put, matches!(written, Some(Ok(())))))
+            }
+            Some(Continuation::RewriteSwap(put, true)) => {
+                self.slot(name)?.tx(|db, object| object.rewrite_swap(db, &put, now))?;
+                None
+            }
+            Some(Continuation::RewriteSwap(_, false)) => {
+                self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
                 None
             }
             Some(Continuation::DiscoverFetch(segment)) => {
@@ -1394,6 +1659,19 @@ impl Inner {
                     slot.tx(|db, object| object.seal_segment(db, &plan.segment, now))?;
                 } else {
                     slot.tx(|db, object| object.archive_failed(db, now))?;
+                }
+                None
+            }
+            Some(Continuation::GarbageDelete(key)) => {
+                let deleted = projections::ready(self.archive.delete(&key));
+                Some(Continuation::GarbageCollect(key, deleted.is_some_and(|done| done.is_ok())))
+            }
+            Some(Continuation::GarbageCollect(key, deleted)) => {
+                let slot = self.slot(name)?;
+                if deleted {
+                    slot.tx(|db, object| object.collected(db, &key))?;
+                } else {
+                    slot.tx(|db, object| object.garbage_failed(db, &key, now))?;
                 }
                 None
             }
@@ -1556,7 +1834,12 @@ impl Inner {
                 outcomes.push(ItemOutcome::failed("injected fault: acknowledgement lost", true));
                 break;
             }
-            outcomes.push(ItemOutcome::Delivered { note });
+            let outcome = ItemOutcome::from_note(note);
+            let running = matches!(outcome, ItemOutcome::Failed { .. });
+            outcomes.push(outcome);
+            if running {
+                break;
+            }
         }
         LaneReport::from_outcomes(lane, &outcomes)
     }
@@ -1576,9 +1859,14 @@ impl Inner {
             Note::Rejected { rejection, .. } => {
                 CommandResponse::Rejected { rejection: rejection.clone() }
             }
-            Note::Applied | Note::Duplicate | Note::Parked | Note::Sent | Note::Answered { .. } => {
-                return Ok(());
-            }
+            Note::Applied
+            | Note::Duplicate
+            | Note::Parked
+            | Note::Sent
+            | Note::Answered { .. }
+            | Note::Rewrote { .. }
+            | Note::RewriteFailed { .. }
+            | Note::Running { .. } => return Ok(()),
         };
         self.journal_response(target, &address, command, &response, origin)
     }
@@ -1750,6 +2038,52 @@ impl Memory {
         Ok(response)
     }
 
+    /// Rewrite an aggregate instance's stored history, or delete it ([`RewriteRequest`]), as a
+    /// caller does. A rewrite that fits one page answers done; any other is accepted and runs
+    /// as the instance's alarms come ([`Memory::settle`]), and a resend of its id answers how it
+    /// ended.
+    pub fn rewrite(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let subjects = inner
+            .slot(&name)?
+            .tx(|db, object| object.rewrite_subjects(db, request).map(Applied::new))?;
+        let keys = inner.fetch_named(&subjects, true)?;
+        let now = inner.clock(&name);
+        inner.traced(&name, &Causes::new(), |inner| {
+            inner.slot(&name)?.tx(|db, object| object.rewrite(db, request, &keys, now))
+        })
+    }
+
+    /// [`Memory::rewrite`], then, while the rewrite runs in the background, alarms, earliest
+    /// first, sending the request again after each, until it ends: the platforms' wait, which
+    /// in memory always runs to the end. It answers [`RewriteResponse::Accepted`] only when
+    /// nothing is left to run (an archive that never answers, say).
+    pub fn rewrite_waiting(
+        &self,
+        target: &Address,
+        request: &RewriteRequest,
+    ) -> Result<RewriteResponse, MemoryError> {
+        let mut alarms = 0;
+        loop {
+            let answer = self.rewrite(target, request)?;
+            if !matches!(answer, RewriteResponse::Accepted { .. }) {
+                return Ok(answer);
+            }
+            let mut inner = self.inner.borrow_mut();
+            let Some(next) = inner.next_due(None) else { return Ok(answer) };
+            alarms += 1;
+            if alarms >= MAX_ALARMS {
+                return Err(MemoryError::NotSettling(alarms));
+            }
+            inner.run_alarm(&next)?;
+        }
+    }
+
     /// Append already-decided events to an aggregate (fans out to views and projections, never
     /// to policies).
     pub fn record(
@@ -1849,6 +2183,17 @@ impl Memory {
     /// Remove a segment from the archive, as if it were lost. Returns whether it was there.
     pub fn archive_remove(&self, key: &str) -> bool {
         self.inner.borrow().archive.remove(key)
+    }
+
+    /// The bytes the archive holds at `key`, if any: for tests of what an object wrote there.
+    pub fn archive_get(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.borrow().archive.bytes(key)
+    }
+
+    /// Put `bytes` in the archive at `key`, as another writer would: for tests of what an object
+    /// deletes from the archive and what it leaves alone.
+    pub fn archive_put(&self, key: &str, bytes: Vec<u8>) {
+        self.inner.borrow().archive.insert(key, bytes);
     }
 
     pub fn set_archive_faults(&self, faults: ArchiveFaults) {
@@ -2316,6 +2661,38 @@ impl Memory {
         let run = Address::run(target).ok_or_else(unknown)?;
         let (name, now) = (model.object_name(&run), inner.now);
         inner.slot(&name)?.tx(|db, object| object.begin(db, &plan, &Joiner::Admin, now))
+    }
+
+    /// Start rewrite run `run` of rewrite `rewrite` with `input`, as the admin route does
+    /// ([`Model::rewrite_plan`]): one pass down the aggregate type's directory, each listed
+    /// instance rewriting its history under the run's reserved id. Refused with 404 for a
+    /// rewrite the model lacks (a delete is never a run), 400 for a bad name or input, 409 for
+    /// other input under the same run. Begun again with its input, it changes nothing.
+    pub fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<RunStatus, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let model = inner.model.clone();
+        let target = gesta_core::rewrite_target(rewrite, run);
+        let plan = model
+            .rewrite_plan(rewrite, run, input)?
+            .ok_or_else(|| HostError::UnknownObject(target.clone()))?;
+        let address = Address::run(&target).ok_or(HostError::UnknownObject(target))?;
+        let (name, now) = (model.object_name(&address), inner.now);
+        inner.slot(&name)?.tx(|db, object| object.begin(db, &plan, &Joiner::Admin, now))
+    }
+
+    /// Where rewrite run `run` of rewrite `rewrite` stands.
+    pub fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, HostError> {
+        let target = gesta_core::rewrite_target(rewrite, run);
+        if self.inner.borrow().model.rewrite(rewrite).is_none() {
+            return Err(HostError::UnknownObject(target));
+        }
+        gesta_core::check_run(run)?;
+        self.backfill_status(&target)
     }
 
     /// Where the backfill run of `target` stands.

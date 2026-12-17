@@ -12,15 +12,16 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DecisionTag,
-    DefinitionError, Effects, Envelope, Event, EventMeta, HandleInput, Handled, Handles, Json,
-    Keys, KitError, Mark, Message, ObjectKind, Outgoing, Path, Plan, Policy, PolicyOf, Projection,
-    ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder, SendMeta, Sql, StoredEvent,
-    StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
+    Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DELETE_REWRITE,
+    DecisionTag, DefinitionError, Effects, Envelope, Event, EventMeta, HandleInput, Handled,
+    Handles, Json, Keys, KitError, Mark, Message, ObjectKind, Outgoing, Path, Plan, Policy,
+    PolicyOf, Projection, ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder, SendMeta,
+    Sql, StoredEvent, StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
     bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
     decision::{Decision, DecisionBuilder, DecisionKit, DecisionKitImpl},
     domain::{PendingTimer, SelfTimers},
     json::reserved_id,
+    rewrite::{ProjectRewriteFn, Rewrite, RewriteKit, RewriteKitImpl, RewriteOf, RewriteSql},
     saga::SagaKit,
 };
 
@@ -139,6 +140,10 @@ impl Subscription {
         event: &StoredEvent,
         outbox: &mut Vec<Outgoing>,
     ) -> Result<(), KitError> {
+        // A dropped event's keys are unknown: it reaches only where its delivery was staged.
+        if event.is_dropped() {
+            return Ok(());
+        }
         for key in (self.keys)(stream, event)?.iter() {
             if self.keyed_by_source && key != stream.id {
                 return Err(KitError::KeyedBySource {
@@ -168,6 +173,8 @@ struct ProjectionSub {
     name: &'static str,
     database: &'static str,
     project: ProjectFn,
+    /// Its [`RewriteOf`] handler, if it declared one ([`ProjectionBuilder::rewrites`]).
+    rewrite: Option<ProjectRewriteFn>,
     /// Declared [`ProjectionBuilder::unordered`]: commits make no marks for it.
     unordered: bool,
 }
@@ -180,6 +187,9 @@ impl ProjectionSub {
         event: &StoredEvent,
         outbox: &mut Vec<Outgoing>,
     ) -> Result<(), KitError> {
+        if event.is_dropped() {
+            return Ok(());
+        }
         let sql = (self.project)(stream, event)?;
         if let Some(error) = sql.error {
             return Err(KitError::Projection { projection: self.name.into(), error });
@@ -193,6 +203,7 @@ impl ProjectionSub {
                     seq: event.seq,
                     statements: sql.statements,
                     marks: Vec::new(),
+                    rewritten: Vec::new(),
                 },
             });
         }
@@ -252,9 +263,19 @@ type CommandFn<A> = Box<
 /// Registers the commands an aggregate handles. See [`ModelBuilder::aggregate`].
 pub struct AggregateBuilder<A: Aggregate> {
     commands: Vec<(&'static str, CommandFn<A>)>,
+    deletable: bool,
 }
 
 impl<A: Aggregate> AggregateBuilder<A> {
+    /// Allow an instance to be deleted: every event dropped, its state back to `initial()`,
+    /// its receipts and timers removed and its own subject forgotten, its version kept. Every
+    /// projection of the aggregate must then declare a rewrite handler
+    /// ([`ProjectionBuilder::rewrites`]).
+    pub fn deletable(mut self) -> Self {
+        self.deletable = true;
+        self
+    }
+
     /// Route command `C` to `<A as Handles<C>>::decide`.
     pub fn handles<C>(mut self) -> Self
     where
@@ -288,6 +309,7 @@ struct AggregateKitImpl<A: Aggregate> {
     commands: BTreeMap<&'static str, CommandFn<A>>,
     subscriptions: Vec<Subscription>,
     projections: Vec<ProjectionSub>,
+    deletable: bool,
     _marker: PhantomData<fn() -> A>,
 }
 
@@ -577,7 +599,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
 
     fn fold(&self, state: Json, events: &[StoredEvent]) -> Result<Json, KitError> {
         let mut state = self.state(Some(&state))?;
-        for stored in events {
+        for stored in events.iter().filter(|stored| !stored.is_dropped()) {
             let event = decode_stored::<A>(&stored.kind, stored.rev, &stored.payload)?;
             A::evolve(&mut state, &event);
         }
@@ -585,6 +607,9 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
     }
 
     fn upcast(&self, mut event: StoredEvent) -> Result<StoredEvent, KitError> {
+        if event.is_dropped() {
+            return Ok(event);
+        }
         let upcasters = <A::Event as Event>::upcasters();
         let (rev, payload) =
             crate::upcast::upcast(upcasters, A::NAME, &event.kind, event.rev, &event.payload)?;
@@ -628,6 +653,55 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
             }
         }
         Ok(outbox)
+    }
+
+    fn deletable(&self) -> bool {
+        self.deletable
+    }
+
+    fn view_keys(&self, id: &str, event: &StoredEvent) -> Result<Vec<String>, KitError> {
+        let stream = StreamId::new(A::NAME, id);
+        let mut outbox = Vec::new();
+        for subscription in self.subscriptions.iter().filter(|s| s.kind == ObjectKind::View) {
+            subscription.deliver(&stream, event, &mut outbox)?;
+        }
+        let keys: BTreeSet<String> = outbox
+            .iter()
+            .filter_map(|out| out.target.object())
+            .map(|address| Mark::view_target(&address.name, &address.key))
+            .collect();
+        Ok(keys.into_iter().collect())
+    }
+
+    fn rewrite_projections(
+        &self,
+        id: &str,
+        old: &StoredEvent,
+        new: Option<&StoredEvent>,
+    ) -> Result<Vec<RewriteSql>, KitError> {
+        if old.is_dropped() {
+            return Ok(Vec::new());
+        }
+        let stream = StreamId::new(A::NAME, id);
+        let mut fixes = Vec::new();
+        for projection in &self.projections {
+            let rewrite = projection.rewrite.as_ref().ok_or_else(|| KitError::Projection {
+                projection: projection.name.into(),
+                error: format!("declares no rewrite handler for {}", A::NAME),
+            })?;
+            let sql = rewrite(&stream, old, new)?;
+            if let Some(error) = sql.error {
+                return Err(KitError::Projection { projection: projection.name.into(), error });
+            }
+            if !sql.statements.is_empty() {
+                fixes.push(RewriteSql {
+                    projection: projection.name.into(),
+                    database: projection.database.into(),
+                    statements: sql.statements,
+                });
+            }
+        }
+        Ok(fixes)
     }
 }
 
@@ -724,6 +798,9 @@ impl<V: View> ConsumerKit for ViewKit<V> {
                 consumer: V::NAME.into(),
                 aggregate: source.aggregate.clone(),
             })?;
+        if event.is_dropped() {
+            return Ok(Reaction::default());
+        }
         apply(state, source, event)?;
         Ok(Reaction::default())
     }
@@ -741,6 +818,7 @@ pub struct PolicyBuilder<P: Policy> {
     sources: Vec<(&'static str, KeysFn, ReactFn)>,
     sends: Vec<(&'static str, &'static str)>,
     decides: Vec<&'static str>,
+    rewrites: Vec<(&'static str, &'static str)>,
     queues: Vec<&'static str>,
     _marker: PhantomData<fn() -> P>,
 }
@@ -778,6 +856,20 @@ impl<P: Policy> PolicyBuilder<P> {
         self
     }
 
+    /// Declare that this policy rewrites `R::Of`'s instances with `R` ([`Effects::rewrite`]).
+    /// The model must register `R` ([`ModelBuilder::rewrite`]).
+    pub fn rewrites<R: Rewrite>(mut self) -> Self {
+        self.rewrites.push((<R::Of as Aggregate>::NAME, R::NAME));
+        self
+    }
+
+    /// Declare that this policy deletes `A`'s instances ([`Effects::delete`]). `A` must be
+    /// declared `.deletable()`.
+    pub fn deletes<A: Aggregate>(mut self) -> Self {
+        self.rewrites.push((A::NAME, DELETE_REWRITE));
+        self
+    }
+
     /// Declare that this policy enqueues to `queue` (which the Worker must bind; see
     /// [`Model::bindings`]).
     pub fn enqueues<M: 'static>(mut self, queue: Binding<Queue<M>>) -> Self {
@@ -790,6 +882,7 @@ struct PolicyKit<P: Policy> {
     sources: BTreeMap<&'static str, ReactFn>,
     sends: BTreeSet<(&'static str, &'static str)>,
     decides: BTreeSet<&'static str>,
+    rewrites: BTreeSet<(&'static str, &'static str)>,
     queues: BTreeSet<&'static str>,
     _marker: PhantomData<fn() -> P>,
 }
@@ -828,6 +921,9 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
                 consumer: P::NAME.into(),
                 aggregate: source.aggregate.clone(),
             })?;
+        if event.is_dropped() {
+            return Ok(Reaction::default());
+        }
         let mut effects = Effects::default();
         react(source, event, &mut effects)?;
         if let Some(error) = effects.error {
@@ -855,6 +951,11 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
                 marks: marks.to_vec(),
             };
             outgoing.push(decide.outgoing(P::NAME, &self.decides, meta)?);
+        }
+        for (index, rewrite) in effects.rewrites.into_iter().enumerate() {
+            let index = index.to_string();
+            let id = reserved_id(&["policy", P::NAME, key, &source_name, &seq, "rewrite", &index]);
+            outgoing.push(rewrite.outgoing(P::NAME, &self.rewrites, id)?);
         }
         let mut timers = Vec::with_capacity(effects.timers.len());
         for timer in effects.timers {
@@ -941,6 +1042,7 @@ impl<P: Policy> PolicyKit<P> {
 /// Registers the aggregates a projection reads. See [`ModelBuilder::projection`].
 pub struct ProjectionBuilder<P: Projection> {
     sources: Vec<(&'static str, ProjectFn)>,
+    rewrites: Vec<(&'static str, ProjectRewriteFn)>,
     unordered: bool,
     _marker: PhantomData<fn() -> P>,
 }
@@ -968,6 +1070,18 @@ impl<P: Projection> ProjectionBuilder<P> {
         self.sources.push((A::NAME, project));
         self
     }
+
+    /// Fix what this projection made of `A`'s events when an instance of `A` is rewritten or
+    /// deleted, with `<P as RewriteOf<A>>::rewrite`. It must also read `A` ([`Self::of`]). The
+    /// model refuses a projection of an aggregate that can be rewritten without it.
+    pub fn rewrites<A>(mut self) -> Self
+    where
+        A: Aggregate,
+        P: RewriteOf<A>,
+    {
+        self.rewrites.push((A::NAME, crate::rewrite::project_rewrite::<P, A>()));
+        self
+    }
 }
 
 struct DecisionReg {
@@ -981,6 +1095,13 @@ struct ProjectionReg {
     database: &'static str,
     unordered: bool,
     sources: Vec<(&'static str, ProjectFn)>,
+    rewrites: Vec<(&'static str, ProjectRewriteFn)>,
+}
+
+struct RewriteReg {
+    name: &'static str,
+    aggregate: &'static str,
+    kit: Arc<dyn RewriteKit>,
 }
 
 type MakeAggregate =
@@ -989,6 +1110,7 @@ type MakeAggregate =
 struct AggregateReg {
     name: &'static str,
     commands: Vec<&'static str>,
+    deletable: bool,
     make: MakeAggregate,
 }
 
@@ -1000,6 +1122,8 @@ struct ConsumerReg {
     sources: Vec<(&'static str, KeysFn)>,
     sends: Vec<(&'static str, &'static str)>,
     decides: Vec<&'static str>,
+    /// `(aggregate, rewrite)` pairs it sends, a delete's rewrite [`DELETE_REWRITE`].
+    rewrites: Vec<(&'static str, &'static str)>,
     kit: Arc<dyn ConsumerKit>,
 }
 
@@ -1012,6 +1136,7 @@ pub struct ModelBuilder {
     consumers: Vec<ConsumerReg>,
     projections: Vec<ProjectionReg>,
     decisions: Vec<DecisionReg>,
+    rewrites: Vec<RewriteReg>,
     /// Bindings objects use: (name, kind, what uses it).
     bindings: Vec<(&'static str, BindingKind, String)>,
     archive: Option<&'static str>,
@@ -1059,7 +1184,8 @@ impl ModelBuilder {
         mut self,
         configure: impl FnOnce(AggregateBuilder<A>) -> AggregateBuilder<A>,
     ) -> Self {
-        let builder = configure(AggregateBuilder { commands: Vec::new() });
+        let builder = configure(AggregateBuilder { commands: Vec::new(), deletable: false });
+        let deletable = builder.deletable;
         let mut commands = BTreeMap::new();
         let mut names = Vec::new();
         for (name, handler) in builder.commands {
@@ -1094,11 +1220,13 @@ impl ModelBuilder {
         self.aggregates.push(AggregateReg {
             name: A::NAME,
             commands: names,
+            deletable,
             make: Box::new(move |subscriptions, projections| {
                 Arc::new(AggregateKitImpl::<A> {
                     commands,
                     subscriptions,
                     projections,
+                    deletable,
                     _marker: PhantomData,
                 })
             }),
@@ -1144,6 +1272,7 @@ impl ModelBuilder {
             sources,
             sends: Vec::new(),
             decides: Vec::new(),
+            rewrites: Vec::new(),
             kit: Arc::new(ViewKit::<V> { sources: applies, _marker: PhantomData }),
         });
         self
@@ -1157,6 +1286,7 @@ impl ModelBuilder {
             sources: Vec::new(),
             sends: Vec::new(),
             decides: Vec::new(),
+            rewrites: Vec::new(),
             queues: Vec::new(),
             _marker: PhantomData,
         });
@@ -1184,10 +1314,12 @@ impl ModelBuilder {
             sources,
             sends: builder.sends.clone(),
             decides: builder.decides.clone(),
+            rewrites: builder.rewrites.clone(),
             kit: Arc::new(PolicyKit::<P> {
                 sources: reacts,
                 sends: builder.sends.into_iter().collect(),
                 decides: builder.decides.into_iter().collect(),
+                rewrites: builder.rewrites.into_iter().collect(),
                 queues: builder.queues.into_iter().collect(),
                 _marker: PhantomData,
             }),
@@ -1219,13 +1351,18 @@ impl ModelBuilder {
         let mut outcomes = BTreeMap::new();
         for (aggregate, command, outcome) in builder.sends {
             sends.push((aggregate, command));
-            outcomes.insert(command, outcome);
+            outcomes.insert(command.to_string(), outcome);
         }
         // A decision's outcome is heard by its command's handler, as a send's is.
         let mut decides = Vec::new();
         for (decision, command, outcome) in builder.decides {
             decides.push(decision);
-            outcomes.insert(command, outcome);
+            outcomes.insert(command.to_string(), outcome);
+        }
+        let mut rewrites = Vec::new();
+        for (aggregate, rewrite, outcome) in builder.rewrites {
+            rewrites.push((aggregate, rewrite));
+            outcomes.insert(crate::outcome_name(aggregate, rewrite), outcome);
         }
         self.consumers.push(ConsumerReg {
             kind: ObjectKind::Saga,
@@ -1235,10 +1372,12 @@ impl ModelBuilder {
             sources,
             sends: sends.clone(),
             decides: decides.clone(),
+            rewrites: rewrites.clone(),
             kit: Arc::new(SagaKit::<S> {
                 sources: events,
                 sends: sends.into_iter().collect(),
                 decides: decides.into_iter().collect(),
+                rewrites: rewrites.into_iter().collect(),
                 outcomes,
                 _marker: PhantomData,
             }),
@@ -1253,6 +1392,7 @@ impl ModelBuilder {
     ) -> Self {
         let builder = configure(ProjectionBuilder {
             sources: Vec::new(),
+            rewrites: Vec::new(),
             unordered: false,
             _marker: PhantomData,
         });
@@ -1265,7 +1405,19 @@ impl ModelBuilder {
             name: P::NAME,
             database: P::DATABASE.name(),
             sources: builder.sources,
+            rewrites: builder.rewrites,
             unordered: builder.unordered,
+        });
+        self
+    }
+
+    /// Register rewrite `R` ([`Rewrite`]), which changes stored events of `R::Of`. Every
+    /// projection of `R::Of` must then declare a rewrite handler ([`ProjectionBuilder::rewrites`]).
+    pub fn rewrite<R: Rewrite>(mut self) -> Self {
+        self.rewrites.push(RewriteReg {
+            name: R::NAME,
+            aggregate: <R::Of as Aggregate>::NAME,
+            kit: Arc::new(RewriteKitImpl::<R>::new()),
         });
         self
     }
@@ -1295,6 +1447,7 @@ impl ModelBuilder {
         self.check_consumers(&catalogue, &mut errors);
         self.check_projections(&catalogue, &mut errors);
         self.check_decisions(&catalogue, &mut errors);
+        self.check_rewrites(&catalogue, &mut errors);
         let bindings = self.check_bindings(&mut errors);
         if errors.is_empty() { Ok(self.assemble(bindings)) } else { Err(errors) }
     }
@@ -1360,6 +1513,34 @@ impl ModelBuilder {
                 }
             }
         }
+    }
+
+    /// Check each rewrite's name, that it is registered once, and that it rewrites an aggregate
+    /// the model hosts.
+    fn check_rewrites(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
+        let mut seen = BTreeSet::new();
+        for reg in &self.rewrites {
+            if let Err(reason) = check_name(reg.name) {
+                errors.push(DefinitionError::InvalidRewriteName { name: reg.name.into(), reason });
+            }
+            if !seen.insert(reg.name) {
+                errors.push(DefinitionError::DuplicateRewrite { rewrite: reg.name.into() });
+            }
+            if !catalogue.has(reg.aggregate) {
+                errors.push(DefinitionError::UnknownRewriteAggregate {
+                    rewrite: reg.name.into(),
+                    aggregate: reg.aggregate.into(),
+                });
+            }
+        }
+    }
+
+    /// The aggregates whose history can change after it is stored: those a rewrite rewrites, and
+    /// those declared deletable.
+    fn rewritable(&self) -> BTreeSet<&'static str> {
+        let rewritten = self.rewrites.iter().map(|reg| reg.aggregate);
+        let deletable = self.aggregates.iter().filter(|reg| reg.deletable).map(|reg| reg.name);
+        rewritten.chain(deletable).collect()
     }
 
     /// Check each aggregate's name, that it handles something and that it is registered once.
@@ -1433,10 +1614,36 @@ impl ModelBuilder {
                     });
                 }
             }
+            for &(aggregate, rewrite) in &reg.rewrites {
+                let (name, aggregate_name) = (name.into(), aggregate.into());
+                if rewrite == DELETE_REWRITE {
+                    let deletable =
+                        self.aggregates.iter().any(|reg| reg.name == aggregate && reg.deletable);
+                    if !deletable {
+                        errors.push(DefinitionError::NotDeletable {
+                            kind,
+                            name,
+                            aggregate: aggregate_name,
+                        });
+                    }
+                } else if !self
+                    .rewrites
+                    .iter()
+                    .any(|reg| reg.name == rewrite && reg.aggregate == aggregate)
+                {
+                    errors.push(DefinitionError::UnknownSentRewrite {
+                        kind,
+                        name,
+                        aggregate: aggregate_name,
+                        rewrite: rewrite.into(),
+                    });
+                }
+            }
         }
     }
 
     fn check_projections(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
+        let rewritable = self.rewritable();
         let mut seen = BTreeSet::new();
         for reg in &self.projections {
             let mut problem = |problem: String| {
@@ -1458,6 +1665,23 @@ impl ModelBuilder {
                 }
                 if !catalogue.has(aggregate) {
                     problem(format!("reads {aggregate}, which is not registered in the model"));
+                }
+            }
+            let mut rewrites = BTreeSet::new();
+            for &(aggregate, _) in &reg.rewrites {
+                if !rewrites.insert(aggregate) {
+                    problem(format!("rewrites {aggregate} twice"));
+                }
+                if !sources.contains(aggregate) {
+                    problem(format!("rewrites {aggregate}, which it does not read (add .of())"));
+                }
+            }
+            for aggregate in sources.intersection(&rewritable) {
+                if !rewrites.contains(aggregate) {
+                    problem(format!(
+                        "reads {aggregate}, which can be rewritten, without a rewrite handler \
+                         (implement RewriteOf<{aggregate}> and add .rewrites::<{aggregate}>())"
+                    ));
                 }
             }
         }
@@ -1495,11 +1719,14 @@ impl ModelBuilder {
         let mut projections = Vec::new();
         for reg in self.projections {
             projections.push(reg.name);
+            let mut rewrites: BTreeMap<&'static str, ProjectRewriteFn> =
+                reg.rewrites.into_iter().collect();
             for (aggregate, project) in reg.sources {
                 let sub = ProjectionSub {
                     name: reg.name,
                     database: reg.database,
                     project,
+                    rewrite: rewrites.remove(aggregate),
                     unordered: reg.unordered,
                 };
                 projecting.entry(aggregate).or_default().push(sub);
@@ -1527,6 +1754,7 @@ impl ModelBuilder {
             sagas,
             projections,
             decisions: self.decisions.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
+            rewrites: self.rewrites.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
             bindings,
             archive: self.archive.map(str::to_string),
             vault: self.vault,
@@ -1575,6 +1803,7 @@ pub struct Model {
     sagas: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     projections: Vec<&'static str>,
     decisions: BTreeMap<&'static str, Arc<dyn DecisionKit>>,
+    rewrites: BTreeMap<&'static str, Arc<dyn RewriteKit>>,
     bindings: Vec<RequiredBinding>,
     archive: Option<String>,
     vault: Option<crate::Vault>,
@@ -1590,6 +1819,7 @@ impl Model {
             consumers: Vec::new(),
             projections: Vec::new(),
             decisions: Vec::new(),
+            rewrites: Vec::new(),
             bindings: Vec::new(),
             archive: None,
             vault: None,
@@ -1630,6 +1860,60 @@ impl Model {
         self.aggregates.get(name).map(|kit| kit.as_ref())
     }
 
+    /// Rewrite `name`, if the model has it ([`ModelBuilder::rewrite`]).
+    pub fn rewrite(&self, name: &str) -> Option<&dyn RewriteKit> {
+        self.rewrites.get(name).map(|kit| kit.as_ref())
+    }
+
+    /// Whether aggregate `aggregate` can be rewritten with `rewrite`: a rewrite of it the model
+    /// has, or [`crate::DELETE_REWRITE`] when it is `.deletable()`. Fronts answer `404` to any
+    /// other, before the instance is reached.
+    pub fn can_rewrite(&self, aggregate: &str, rewrite: &str) -> bool {
+        match rewrite {
+            crate::DELETE_REWRITE => self.aggregate(aggregate).is_some_and(|kit| kit.deletable()),
+            name => self.rewrite(name).is_some_and(|kit| kit.aggregate() == aggregate),
+        }
+    }
+
+    /// The rewrites the model has, by name.
+    pub fn rewrites(&self) -> Vec<&'static str> {
+        self.rewrites.keys().copied().collect()
+    }
+
+    /// What rewrite `name` makes of `event` of instance `id`, as stored: `None` to keep it, or
+    /// the row to store in its place, a dropped event or a replacement at its kind's current
+    /// revision (its sealed values still plain). A replacement that reaches other view keys than
+    /// the event fails with [`KitError::RewriteMovesEvent`].
+    pub fn rewrite_event(
+        &self,
+        name: &str,
+        id: &str,
+        input: &Json,
+        event: &StoredEvent,
+    ) -> Result<Option<StoredEvent>, KitError> {
+        let rewrite =
+            self.rewrite(name).ok_or_else(|| KitError::UnknownRewrite { rewrite: name.into() })?;
+        let Some(new) = rewrite.rewrite(input, event)? else {
+            return Ok(None);
+        };
+        if !new.is_dropped() {
+            let aggregate = self
+                .aggregate(rewrite.aggregate())
+                .ok_or_else(|| KitError::UnknownRewrite { rewrite: name.into() })?;
+            let (from, to) = (aggregate.view_keys(id, event)?, aggregate.view_keys(id, &new)?);
+            if from != to {
+                return Err(KitError::RewriteMovesEvent {
+                    rewrite: name.into(),
+                    stream: StreamId::new(rewrite.aggregate(), id).to_string(),
+                    seq: event.seq,
+                    from,
+                    to,
+                });
+            }
+        }
+        Ok(Some(new))
+    }
+
     pub fn consumer(&self, kind: ObjectKind, name: &str) -> Option<&dyn ConsumerKit> {
         match kind {
             ObjectKind::View => self.views.get(name),
@@ -1643,14 +1927,20 @@ impl Model {
     }
 
     /// Whether `address` names something this model hosts: an aggregate, a consumer, an
-    /// aggregate type's directory node, or the run of a view or projection.
+    /// aggregate type's directory node, the run of a view or projection, or a run of one of its
+    /// rewrites.
     pub fn contains(&self, address: &Address) -> bool {
         match address.kind {
             ObjectKind::Aggregate | ObjectKind::Directory => {
                 self.aggregates.contains_key(address.name.as_str())
             }
             ObjectKind::Run => {
-                address.run_target().is_some_and(|target| self.plan(&target).is_some())
+                address.run_target().is_some_and(|target| match crate::rewrite_of_target(&target) {
+                    Some((rewrite, run)) => {
+                        self.rewrite(rewrite).is_some() && crate::check_run(run).is_ok()
+                    }
+                    None => self.plan(&target).is_some(),
+                })
             }
             ObjectKind::Key => {
                 self.vault.is_some()
@@ -1673,10 +1963,33 @@ impl Model {
                 target: route.target.clone(),
                 path: route.path,
                 aggregates: Vec::new(),
+                input: Json::Null,
             });
             plan.aggregates.push((*name).to_string());
         }
         plan
+    }
+
+    /// What rewrite run `run` of rewrite `rewrite` walks: the directory of the aggregate type it
+    /// rewrites, carrying `input` to every instance. `Ok(None)` if the model has no such rewrite:
+    /// a delete ([`crate::DELETE_REWRITE`]) is never a run. Refused with [`KitError::BadRun`]
+    /// for a name outside 1 to 64 of `[a-z0-9-]`, and a decode error for input the rewrite
+    /// cannot read.
+    pub fn rewrite_plan(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<Option<Plan>, KitError> {
+        let Some(kit) = self.rewrite(rewrite) else { return Ok(None) };
+        crate::rewrite::check_run(run)?;
+        kit.check_input(input)?;
+        Ok(Some(Plan {
+            target: crate::rewrite_target(rewrite, run),
+            path: Path::Stream,
+            aggregates: vec![kit.aggregate().to_string()],
+            input: input.clone(),
+        }))
     }
 
     /// Whether route target `target` (`view:Name` or `projection:Name`) is applied in causal

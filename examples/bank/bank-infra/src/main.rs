@@ -38,6 +38,8 @@
 //! revisions bumped, so it refolds every account and summary from its (archived) history.
 //! `BANK_FEATURES=late-consumers` adds consumers that backfill fills from the accounts' history
 //! (`bank_domain::late_consumers`); `backfill status` follows their runs.
+//! `BANK_FEATURES=late-consumers,sealed-notes` seals deposits' notes and adds the `SealNotes`
+//! rewrite, which `rewrite start SealNotes --wait` runs over every account the base build wrote.
 //!
 //! For testing watches: `BANK_WATCH_MAX_AGE_MS` closes sockets sooner than the hour of
 //! `GESTA_WATCH_MAX_AGE_MS` (at least 1,000), and `BANK_WATCH_MAX_SOCKETS` lowers the cap of

@@ -43,16 +43,29 @@ impl SealPlan {
 /// never wrote to, where a view's reveal hook could open it for a caller it trusts. A box moves
 /// only where the model's own code (a policy, a saga) carries it.
 pub fn plan(value: &Json, max_subjects: usize) -> Result<SealPlan, HostError> {
+    plan_with(value, max_subjects, false)
+}
+
+/// [`plan`] for a value bound for stored history from inside the model: a rewrite's replacement
+/// ([`gesta_core::Rewrite`]). Its boxes stay as they are, under any subject, since a replacement
+/// may carry them over from the events it reads. Its plain values are as a client's.
+pub fn plan_stored(value: &Json, max_subjects: usize) -> Result<SealPlan, HostError> {
+    plan_with(value, max_subjects, true)
+}
+
+fn plan_with(value: &Json, max_subjects: usize, boxes: bool) -> Result<SealPlan, HostError> {
     let mut plan = SealPlan::default();
     sealed::visit(value, &mut |json: &Json| -> Result<(), HostError> {
         let found = read(json)?;
-        if let Subject::Object(_) = Subject::parse(found.to)? {
+        let object = matches!(Subject::parse(found.to)?, Subject::Object(_));
+        if object && !(boxes && matches!(found.form, Form::Box(_))) {
             return Err(SealedError::Malformed("`o:` subjects are written by the object").into());
         }
         match found.form {
             Form::Forgotten => {
                 Err(SealedError::Malformed("a forgotten value is only ever read").into())
             }
+            Form::Box(_) if boxes && found.to != "own" => Ok(()),
             Form::Box(_) => Err(SealedError::Malformed(
                 "a box is written by the object: send the value as `plain`",
             )
@@ -83,18 +96,35 @@ fn read(json: &Json) -> Result<Sentinel<'_>, HostError> {
 /// The plan of a value that seals nothing: a command from inside the model.
 pub(crate) static NO_PLAN: SealPlan = SealPlan { named: BTreeSet::new(), own: false };
 
-/// The data keys a command seals under, by its `to`: `s:{subject}` or `own`.
+/// The data keys a command seals under, by its `to`: `s:{subject}` or `own`. For a rewrite, also
+/// the named subjects found forgotten: a value sealed under one gets a key made for it alone.
 #[derive(Clone, Default)]
 pub struct SealKeys {
     keys: BTreeMap<String, DataKey>,
+    forgotten: BTreeSet<String>,
 }
 
 /// No keys: what a command that seals nothing, or only under its own subject, is handed.
-pub(crate) static NO_KEYS: SealKeys = SealKeys { keys: BTreeMap::new() };
+pub(crate) static NO_KEYS: SealKeys =
+    SealKeys { keys: BTreeMap::new(), forgotten: BTreeSet::new() };
 
 impl SealKeys {
     pub fn insert(&mut self, to: impl Into<String>, key: DataKey) {
         self.keys.insert(to.into(), key);
+    }
+
+    /// Record that `to`'s key object answered it forgotten.
+    pub fn forgotten(&mut self, to: impl Into<String>) {
+        self.forgotten.insert(to.into());
+    }
+
+    /// Whether `to`'s key, or that it was forgotten, is in hand.
+    pub fn has(&self, to: &str) -> bool {
+        self.keys.contains_key(to) || self.forgotten.contains(to)
+    }
+
+    pub(crate) fn is_forgotten(&self, to: &str) -> bool {
+        self.forgotten.contains(to) && !self.keys.contains_key(to)
     }
 
     fn get(&self, to: &str) -> Result<&DataKey, HostError> {
@@ -227,6 +257,47 @@ mod tests {
         assert!(planned.own());
         assert!(planned.seals());
         assert!(!plan(&json!({"n": 1}), 16).unwrap().seals());
+    }
+
+    /// A rewrite's replacement may carry boxes over from stored history, under any subject.
+    /// Its plain values are planned as a client's are.
+    #[test]
+    fn a_stored_values_plan_lets_its_boxes_through_and_lists_its_plain_values() {
+        let doc = json!({
+            "kept": {"$gesta:sealed": {"to": "s:z", "box": "v1.A.A"}},
+            "own": {"$gesta:sealed": {"to": "o:Bank.agg:Account/a-2", "box": "v1.A.A"}},
+            "new": [plain("own", json!(1)), plain("s:y", json!(2))],
+        });
+        let planned = plan_stored(&doc, 16).unwrap();
+        assert_eq!(planned.named().collect::<Vec<_>>(), ["s:y"]);
+        assert!(planned.own());
+        assert!(
+            !plan_stored(&json!({"$gesta:sealed": {"to": "s:z", "box": "v1.A.A"}}), 16)
+                .unwrap()
+                .seals()
+        );
+        let refused = [
+            json!([{"$gesta:sealed": {"to": "o:Bank.agg:Account/a-2", "plain": "secret"}}]),
+            json!({"$gesta:sealed": {"to": "own", "box": "v1.secret.secret"}}),
+            json!({"$gesta:sealed": {"to": "s:x", "forgotten": true}}),
+        ];
+        for doc in refused {
+            let error = plan_stored(&doc, 16).unwrap_err();
+            assert_eq!(error.status(), 400, "{doc}: {error}");
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+    }
+
+    /// A key made to seal under a forgotten subject is not the key that was forgotten, even
+    /// where bytes come from labels.
+    #[test]
+    fn a_discarded_key_is_never_the_subjects_own() {
+        let discarded = DataKey::discarded("Bank", "s:x", "here", &Labelled).unwrap();
+        let other = DataKey::discarded("Bank", "s:x", "there", &Labelled).unwrap();
+        let boxed = discarded.seal("Bank", "s:x", b"\"v\"", &Labelled, "site").unwrap();
+        assert!(key("s:x").open("Bank", "s:x", &boxed).is_err());
+        assert!(other.open("Bank", "s:x", &boxed).is_err());
+        assert!(discarded.open("Bank", "s:x", &boxed).is_ok());
     }
 
     #[test]

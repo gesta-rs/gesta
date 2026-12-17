@@ -47,6 +47,9 @@ pub(crate) const PREPARE: &str = "/prepare";
 /// A participant asks the primary what became of an attempt
 /// ([`gesta_host::Object::decision_outcome`]).
 pub(crate) const OUTCOME: &str = "/outcome";
+/// Rewrite an aggregate instance's history ([`gesta_host::Object::rewrite`]): answered as
+/// [`gesta_host::RewriteResponse`].
+pub(crate) const REWRITE: &str = "/rewrite";
 /// Most object ids one touch request takes.
 pub const MAX_TOUCH_IDS: usize = 100;
 

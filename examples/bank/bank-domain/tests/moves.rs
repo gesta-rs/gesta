@@ -28,7 +28,7 @@ fn move_money(from: &str, to: &str, amount: u64) -> MoveMoney {
 #[test]
 fn a_move_records_on_both_accounts_at_once() {
     bank()
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("bob.1", [opened("bob")])
         .decide::<Move>(move_money("ann.1", "bob.1", 30))
         .then_reply(Moved { from: 70, to: 30 })
@@ -43,9 +43,9 @@ fn a_move_records_on_both_accounts_at_once() {
 #[test]
 fn a_move_is_refused_whole_for_each_reason() {
     bank()
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("bob.1", [opened("bob")])
-        .given::<Account>("gone.1", [opened("gone"), Deposited { amount: 5 }, Erased])
+        .given::<Account>("gone.1", [opened("gone"), Deposited { amount: 5, note: None }, Erased])
         .decide::<Move>(move_money("ann.1", "bob.1", 0))
         .then_rejected(Rejection::InvalidAmount)
         .decide::<Move>(move_money("ann.1", "ann.1", 5))
@@ -63,7 +63,7 @@ fn a_move_is_refused_whole_for_each_reason() {
 #[test]
 fn a_move_to_an_account_never_opened_is_refused() {
     bank()
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .decide::<Move>(move_money("ann.1", "nobody.1", 5))
         .then_rejected(Rejection::NotOpen)
         .then_events::<Account>("ann.1", [])
@@ -73,7 +73,7 @@ fn a_move_to_an_account_never_opened_is_refused() {
 #[test]
 fn a_resent_move_answers_its_receipt() {
     bank()
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("bob.1", [opened("bob")])
         .decide_as::<Move>("move-1", move_money("ann.1", "bob.1", 30))
         .then_reply(Moved { from: 70, to: 30 })
@@ -94,7 +94,7 @@ fn a_resent_move_answers_its_receipt() {
 fn an_owners_balance_is_the_same_after_a_move_a_transfer_and_a_payment_between_their_accounts() {
     let payment = derive_id(&["pay-1", "payment"]);
     bank()
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("ann.2", [opened("ann")])
         .decide::<Move>(move_money("ann.1", "ann.2", 10))
         .then_reply(Moved { from: 90, to: 10 })
@@ -217,7 +217,7 @@ fn an_owners_balance_never_shows_part_of_a_move() {
 fn a_move_reaches_the_late_consumers_as_a_transfer_does() {
     let then = Story::new(definition_with_late_consumers().unwrap())
         .with_database(LEDGER, MIGRATIONS)
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("bob.1", [opened("bob")])
         .decide::<Move>(move_money("ann.1", "bob.1", 30))
         .then_reply(Moved { from: 70, to: 30 })

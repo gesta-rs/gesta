@@ -32,7 +32,9 @@ An event is a fact. `#[derive(Event)]` names each variant's kind after it (`Open
 revision 1. The four after them are the steps of a payment, which [Sagas](/tutorial/sagas/) adds.
 `Opened`'s `holder` and the `Erased` event hold and erase personal data, which
 [Personal data](/tutorial/personal-data/) adds. `TransferredOut`'s `moved` marks a move, which
-[Decisions](/tutorial/decisions/) adds. Every event is stored forever with its kind and
+[Decisions](/tutorial/decisions/) adds. `Deposited`'s `note` is a depositor's note, stored as plain
+text by mistake: [Retrofitting sealing](/guides/retrofitting-sealing/) seals it, in a new revision
+and in the history already stored. Every event is stored forever with its kind and
 revision, so its serialised form is a contract. `#[serde(tag = "type")]` puts the variant's name in the payload:
 `{"type": "Deposited", "amount": 100}`.
 
@@ -62,7 +64,7 @@ with personal data.
 A command is a request with a typed reply and a typed rejection. `#[derive(Command)]` reads both
 from `#[command(reply = …, rejection = …)]`. Each defaults to `()`, so `Open` replies with nothing.
 The command's wire name is its type's name: `Open`, `Deposit`, `Withdraw`, `Transfer`,
-`ReceiveTransfer`, `Erase`.
+`ReceiveTransfer`, `Erase`. `Deposit`'s `note` is optional, so a deposit sent without one decodes.
 
 ## Evolve
 

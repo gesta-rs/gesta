@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, fmt::Debug};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Decision, Json, KitError, StreamId,
+    DELETE_REWRITE, Decision, Json, KitError, Rewrite, StreamId,
     bindings::{Binding, Queue},
     decision::PendingDecide,
     json::derive_id,
@@ -279,12 +279,13 @@ pub trait PolicyOf<A: Aggregate>: Policy {
 }
 
 /// What a policy wants done: commands to send (each declared with `PolicyBuilder::sends`),
-/// messages to enqueue (each queue declared with `PolicyBuilder::enqueues`), and timers to
-/// schedule or cancel.
+/// decisions, rewrites and deletes to send, messages to enqueue (each queue declared with
+/// `PolicyBuilder::enqueues`), and timers to schedule or cancel.
 #[derive(Debug, Default)]
 pub struct Effects {
     pub(crate) sends: Vec<PendingSend>,
     pub(crate) decides: Vec<PendingDecide>,
+    pub(crate) rewrites: Vec<PendingRewrite>,
     pub(crate) enqueues: Vec<(&'static str, Json)>,
     pub(crate) timers: Vec<PendingTimer>,
     pub(crate) forgets: Vec<String>,
@@ -297,6 +298,57 @@ pub(crate) struct PendingSend {
     pub id: String,
     pub command: &'static str,
     pub payload: Json,
+}
+
+/// A rewrite or delete a policy or saga sends ([`Effects::rewrite`], [`Effects::delete`]).
+#[derive(Debug)]
+pub(crate) struct PendingRewrite {
+    pub aggregate: &'static str,
+    pub id: String,
+    /// The rewrite's name, or [`DELETE_REWRITE`].
+    pub rewrite: &'static str,
+    pub input: Json,
+}
+
+impl PendingRewrite {
+    pub(crate) fn new<R: Rewrite>(
+        id: impl Into<String>,
+        input: &R::Input,
+    ) -> Result<Self, KitError> {
+        let input =
+            serde_json::to_value(input).map_err(|error| KitError::encode(R::NAME, error))?;
+        let aggregate = <R::Of as crate::Aggregate>::NAME;
+        Ok(Self { aggregate, id: id.into(), rewrite: R::NAME, input })
+    }
+
+    pub(crate) fn delete<A: crate::Aggregate>(id: impl Into<String>) -> Self {
+        Self { aggregate: A::NAME, id: id.into(), rewrite: DELETE_REWRITE, input: Json::Null }
+    }
+
+    /// The message to the instance, sent as `id`, if `consumer` declared the rewrite (a pair
+    /// of the aggregate and the rewrite's name, [`DELETE_REWRITE`] for a delete).
+    pub(crate) fn outgoing(
+        self,
+        consumer: &str,
+        declared: &std::collections::BTreeSet<(&'static str, &'static str)>,
+        id: String,
+    ) -> Result<crate::Outgoing, KitError> {
+        if !declared.contains(&(self.aggregate, self.rewrite)) {
+            return Err(KitError::UndeclaredRewrite {
+                consumer: consumer.into(),
+                aggregate: self.aggregate.into(),
+                rewrite: self.rewrite.into(),
+            });
+        }
+        Ok(crate::Outgoing {
+            target: crate::Address::aggregate(self.aggregate, self.id).into(),
+            message: crate::Message::Rewrite {
+                rewrite: self.rewrite.into(),
+                input: self.input,
+                id,
+            },
+        })
+    }
 }
 
 /// A timer a policy scheduled or cancelled ([`Effects::schedule`], [`Effects::cancel`]).
@@ -346,6 +398,26 @@ impl Effects {
                 self.error.get_or_insert(error);
             }
         }
+    }
+
+    /// Rewrite `R`'s aggregate instance `id` with `input` ([`crate::Rewrite`]); declare it with
+    /// `PolicyBuilder::rewrites`. It is sent from the outbox in the instance's lane, under an
+    /// id derived from the event as a send's is, so a redelivered event rewrites once. It waits
+    /// in the lane, counting no attempt, while the rewrite runs in the background or another
+    /// holds the instance: what follows it in the lane reaches the instance once it is done.
+    pub fn rewrite<R: Rewrite>(&mut self, id: impl Into<String>, input: &R::Input) {
+        match PendingRewrite::new::<R>(id, input) {
+            Ok(rewrite) => self.rewrites.push(rewrite),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+    }
+
+    /// Delete aggregate `A`'s instance `id` ([`crate::DELETE_REWRITE`]); declare it with
+    /// `PolicyBuilder::deletes`. Sent, and waited for, as [`Effects::rewrite`] is.
+    pub fn delete<A: crate::Aggregate>(&mut self, id: impl Into<String>) {
+        self.rewrites.push(PendingRewrite::delete::<A>(id));
     }
 
     /// Send `command` to aggregate `A` instance `id` at `when`, unless the timer `key` is
@@ -422,6 +494,7 @@ impl Effects {
     pub fn is_empty(&self) -> bool {
         self.sends.is_empty()
             && self.decides.is_empty()
+            && self.rewrites.is_empty()
             && self.enqueues.is_empty()
             && self.timers.is_empty()
             && self.forgets.is_empty()

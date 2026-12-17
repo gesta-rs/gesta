@@ -1011,7 +1011,7 @@ fn a_watch_resumes_from_its_cursor() {
     let mut watcher = memory.watch(&summary, Mode::State, None, None).unwrap();
     watcher.next_frame().unwrap();
     let cursor = watcher.cursor();
-    assert_eq!(cursor, Some(Cursor::State { rev: 1, version: 0 }));
+    assert_eq!(cursor, Some(Cursor::State { rev: 1, version: 0, rewrites: 0 }));
     drop(watcher);
     send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
     memory.settle().unwrap();

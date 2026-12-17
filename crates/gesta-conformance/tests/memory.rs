@@ -62,6 +62,14 @@ impl Domain for InMemory {
     async fn forget(&self, subject: &str) -> Result<(), MemoryError> {
         Domain::forget(&self.memory, subject).await
     }
+
+    async fn rewrite_history(
+        &self,
+        target: &Address,
+        request: &gesta_host::RewriteRequest,
+    ) -> Result<gesta_host::RewriteResponse, MemoryError> {
+        Domain::rewrite_history(&self.memory, target, request).await
+    }
 }
 
 impl Watch for InMemory {
@@ -151,7 +159,7 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 35);
+    assert_eq!(report.results.len(), 41);
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

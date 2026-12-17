@@ -343,6 +343,7 @@ fn a_merge_pulls_what_was_not_pushed_and_keeps_an_answer_only_from_where_it_aske
         events,
         reached,
         done: reached >= 5,
+        rewrites: 0,
     };
     // An answer from a later position: dropped, and the key asks again.
     let late = answer(3, vec![stored(5, 30, 7)], 5);

@@ -68,7 +68,9 @@ nothing lost or stored twice ([Archive and refold](/how-it-works/archive-and-ref
 A segment's key is `{model}/{hash}/{log}-{first}-{last}.jsonl`. The hash is the first 32 hex
 characters of the SHA-256 of the object's name, the log is `events` or `inbox`, and the positions are
 zero-padded to 20 digits so keys sort in order. A segment's first line says which object and range it
-holds, so it cannot be read for another.
+holds, so it cannot be read for another. A [rewrite](/concepts/rewriting-history/) never changes a
+segment in place: it writes the next generation under a new key (`….g1.jsonl`) and deletes the old
+one once nothing reads it.
 
 ## Reading history back
 

@@ -1,9 +1,10 @@
-use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use gesta_core::{
-    Address, AggregateKit, ConsumerKit, EventMeta, HandleInput, Handled, Json, MAX_OBJECT_NAME_LEN,
-    Message, Millis, Model, ObjectKind, Outcome, Outgoing, Queued, RecordInput, SagaRecord,
-    SendMeta, StoredEvent, StreamId, TimerOp, check_command_id, directory::Shape, fingerprint, hlc,
+    Address, AggregateKit, ConsumerKit, Control, EventMeta, HandleInput, Handled, Json,
+    MAX_OBJECT_NAME_LEN, Message, Millis, Model, ObjectKind, Outcome, Outgoing, Queued,
+    RecordInput, SagaRecord, SendMeta, StoredEvent, StreamId, TimerOp, check_command_id,
+    directory::Shape, fingerprint, hlc,
 };
 
 use crate::KeyAnswer;
@@ -14,13 +15,17 @@ use crate::vault::{DataKey, Unlocked, Wrapped};
 mod control;
 mod decide;
 mod discover;
+mod garbage;
 mod keys;
 mod merge;
 mod park;
+mod rewrite;
+mod rewritten;
 mod watch;
 
 pub use discover::{Cursor, DiscoverStep};
 pub use merge::{MergeStep, PullStep};
+pub use rewrite::{RewriteStep, SegmentPut};
 
 use crate::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary, HostError,
@@ -579,6 +584,7 @@ impl Object {
                 return Ok(Applied::new(response));
             }
             self.refuse_if_held(conn)?;
+            self.refuse_if_rewriting(conn)?;
             self.check_storage(conn)?;
             let sealed = match sealing.seal(self, &all, &meta.command_id)? {
                 Cow::Owned(Json::Array(sealed)) => Cow::Owned(sealed),
@@ -623,8 +629,9 @@ impl Object {
         if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
             return Ok(Applied::new(response));
         }
-        // Held by a decision: refused at once, retryable.
+        // Held by a decision, or rewriting its history: refused at once, retryable.
         self.refuse_if_held(conn)?;
+        self.refuse_if_rewriting(conn)?;
         self.check_storage(conn)?;
         // Sealed once, here: `decide` and everything after it see boxes only.
         let payload = sealing.seal(self, ingressing.payload, &meta.command_id)?;
@@ -905,6 +912,12 @@ impl Object {
             (ObjectKind::Aggregate, Message::Decided { tx, committed }) => {
                 self.decided(conn, tx, *committed, now)
             }
+            (ObjectKind::Aggregate, Message::Rewrite { rewrite, input, id }) => {
+                self.rewrite_delivered(conn, rewrite, input, id, now)
+            }
+            (_, Message::Rewrite { .. }) => {
+                Err(HostError::WrongMessage { object: self.name.clone(), message: "a rewrite" })
+            }
             (_, Message::Decided { .. }) => Err(HostError::WrongMessage {
                 object: self.name.clone(),
                 message: "a decision's outcome",
@@ -940,11 +953,31 @@ impl Object {
                 object: self.name.clone(),
                 message: "a queue message",
             }),
-            (_, Message::Project { .. }) => Err(HostError::WrongMessage {
-                object: self.name.clone(),
-                message: "projection statements",
-            }),
+            (_, Message::Project { .. } | Message::RewriteProject { .. }) => {
+                Err(HostError::WrongMessage {
+                    object: self.name.clone(),
+                    message: "projection statements",
+                })
+            }
             (_, Message::Control { control }) => self.control(conn, control, now),
+            (
+                ObjectKind::View,
+                Message::Rewritten { source, rewrite, ordinal, entries, dropped_through, done },
+            ) => {
+                let notice = rewritten::Notice {
+                    source,
+                    rewrite,
+                    ordinal: *ordinal,
+                    entries,
+                    dropped_through: *dropped_through,
+                    done: *done,
+                };
+                self.rewritten(conn, &notice, now)
+            }
+            (_, Message::Rewritten { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a rewrite's notice",
+            }),
         })
     }
 
@@ -1085,7 +1118,7 @@ impl Object {
     }
 
     /// Make the drain job due at `at`, or earlier if it already is.
-    fn schedule_drain(&self, conn: &dyn SqlConn, at: Millis) -> Result<(), HostError> {
+    pub(super) fn schedule_drain(&self, conn: &dyn SqlConn, at: Millis) -> Result<(), HostError> {
         conn.exec(
             "INSERT INTO gesta_jobs (name, due_at) VALUES (?1, ?2)
              ON CONFLICT (name) DO UPDATE SET due_at = MIN(due_at, excluded.due_at)",
@@ -1096,6 +1129,10 @@ impl Object {
 
     /// Re-arm the drain job for the earliest lane head, local lanes and timers included (or
     /// drop it when the outbox is empty). Returns how many rows the outbox holds.
+    ///
+    /// While the instance rewrites, lanes the drain holds back count for nothing: the rewrite's
+    /// end makes the job due again. Otherwise a Worker's alarm would wake for them at once, plan
+    /// nothing and wake again.
     fn rearm_drain(&self, conn: &dyn SqlConn, now: Millis) -> Result<u64, HostError> {
         let next = conn.query(
             "SELECT MIN(o.next_at), (SELECT COUNT(*) FROM gesta_outbox) FROM gesta_outbox o
@@ -1104,20 +1141,39 @@ impl Object {
         )?;
         let row = next.first().ok_or_else(|| HostError::corrupt("outbox summary"))?;
         let cols = Cols::new(row, "outbox summary");
-        match cols.get(0)? {
-            SqlValue::Null => {
-                conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DRAIN_JOB.into()])?
-            }
-            value => {
-                let due = value.as_u64().ok_or_else(|| HostError::corrupt("outbox next_at"))?;
-                conn.exec(
-                    "INSERT INTO gesta_jobs (name, due_at) VALUES (?1, ?2)
-                     ON CONFLICT (name) DO UPDATE SET due_at = excluded.due_at",
-                    &[DRAIN_JOB.into(), SqlValue::int(due.max(now))],
-                )?;
-            }
+        let due = match cols.get(0)? {
+            SqlValue::Null => None,
+            _ if self.rewriting(conn)?.is_some() => self.next_unheld(conn)?,
+            value => Some(value.as_u64().ok_or_else(|| HostError::corrupt("outbox next_at"))?),
+        };
+        match due {
+            None => conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DRAIN_JOB.into()])?,
+            Some(due) => conn.exec(
+                "INSERT INTO gesta_jobs (name, due_at) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET due_at = excluded.due_at",
+                &[DRAIN_JOB.into(), SqlValue::int(due.max(now))],
+            )?,
         }
         cols.u64(1)
+    }
+
+    /// When the earliest lane the drain does not hold back is due, while the instance rewrites.
+    fn next_unheld(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
+        let heads = conn.query(
+            "SELECT o.lane, o.next_at FROM gesta_outbox o
+             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)",
+            &[],
+        )?;
+        let mut next: Option<Millis> = None;
+        for head in &heads {
+            let cols = Cols::new(head, "outbox head");
+            if self.held_back(conn, cols.str(0)?)? {
+                continue;
+            }
+            let at = cols.u64(1)?;
+            next = Some(next.map_or(at, |next| next.min(at)));
+        }
+        Ok(next)
     }
 
     /// Outbox row `id` (to `target`, carrying `body`) was dead-lettered. If others may wait on
@@ -1270,6 +1326,13 @@ impl Object {
             }
             self.prepare(conn)?;
             let discovering = self.check_routes(conn, now)?;
+            // While the instance rewrites, lanes it holds back are skipped, so every head is
+            // read: the held ones must not take the places of lanes that may go.
+            let hold = self.rewriting(conn)?.is_some();
+            let limit = match hold {
+                true => SqlValue::Integer(-1),
+                false => SqlValue::int(self.limits.lanes as u64),
+            };
             // A lane is due when its *head* is due: later rows never overtake a backed-off head.
             // Local lanes are the object's own to run ([`Object::run_local`]).
             let heads = conn.query(
@@ -1277,13 +1340,16 @@ impl Object {
                  WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
                    AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
                  ORDER BY o.id LIMIT ?2",
-                &[SqlValue::int(now), SqlValue::int(self.limits.lanes as u64)],
+                &[SqlValue::int(now), limit],
             )?;
             let mut plan = DrainPlan::default();
             for head in &heads {
                 let target = Cols::new(head, "outbox head").str(0)?;
-                if let Some(lane) = self.lane(conn, target)? {
+                if let Some(lane) = self.lane(conn, target, hold)? {
                     plan.lanes.push(lane);
+                }
+                if plan.lanes.len() >= self.limits.lanes {
+                    break;
                 }
             }
             let alarm = if discovering { self.next_alarm(conn)? } else { None };
@@ -1316,14 +1382,30 @@ impl Object {
                 None => false,
             };
             let due = due && !target.starts_with(LOCAL);
-            let lane = if due { self.lane(conn, target)? } else { None };
+            let hold = self.rewriting(conn)?.is_some();
+            let lane = if due { self.lane(conn, target, hold)? } else { None };
             Ok(Applied { value: lane, alarm })
         })
     }
 
+    /// Whether the head of lane `lane` carries this instance's history ([`carries_history`]),
+    /// which the drain holds back while the instance rewrites.
+    fn held_back(&self, conn: &dyn SqlConn, lane: &str) -> Result<bool, HostError> {
+        let rows = conn.query(
+            "SELECT body FROM gesta_outbox WHERE lane = ?1 ORDER BY id LIMIT 1",
+            &[lane.into()],
+        )?;
+        match rows.first() {
+            Some(row) => Ok(carries_history(&Cols::new(row, "outbox head").decode(0)?)),
+            None => Ok(false),
+        }
+    }
+
     /// Up to `rows_per_lane` messages of lane `lane`, in order, cut at `lane_bytes`. The lane's
     /// target is its rows': a delivery's lane is named by it, a decision's outcomes' lane is not.
-    fn lane(&self, conn: &dyn SqlConn, lane: &str) -> Result<Option<Lane>, HostError> {
+    /// While the instance rewrites (`hold`), the lane ends before the first message that carries
+    /// its history.
+    fn lane(&self, conn: &dyn SqlConn, lane: &str, hold: bool) -> Result<Option<Lane>, HostError> {
         // Sizes first, so a lane of large messages is cut at `lane_bytes` without loading the
         // messages past the cut.
         let sizes = conn.query(
@@ -1348,8 +1430,15 @@ impl Object {
         let mut target = lane.to_string();
         for row in &rows {
             let cols = Cols::new(row, "outbox row");
-            items.push(DeliverItem { id: cols.i64(0)?, message: cols.decode(1)? });
+            let message: Message = cols.decode(1)?;
+            if hold && carries_history(&message) {
+                break;
+            }
+            items.push(DeliverItem { id: cols.i64(0)?, message });
             target = cols.str(2)?.to_string();
+        }
+        if items.is_empty() {
+            return Ok(None);
         }
         Ok(Some(Lane { target, items }))
     }
@@ -1369,9 +1458,14 @@ impl Object {
                 &[],
             )?;
             let mut work = Work::default();
+            let hold = self.rewriting(conn)?.is_some();
             for head in &heads {
                 let cols = Cols::new(head, "outbox head");
                 let (lane, at) = (cols.str(0)?.to_string(), cols.u64(1)?);
+                if hold && self.held_back(conn, &lane)? {
+                    // Due once the rewrite is done: its job is the work to do.
+                    continue;
+                }
                 if lane.starts_with(TIMER) && cols.u64(2)? == 0 {
                     work.timers.push((lane, at));
                 } else if at > now {
@@ -1417,7 +1511,7 @@ impl Object {
             for report in reports {
                 for id in &report.delivered {
                     let deleted = conn.query(
-                        "DELETE FROM gesta_outbox WHERE id = ?1 RETURNING body, lane",
+                        "DELETE FROM gesta_outbox WHERE id = ?1 RETURNING body, lane, target",
                         &[(*id).into()],
                     )?;
                     let Some(row) = deleted.first() else { continue };
@@ -1432,8 +1526,8 @@ impl Object {
                         && let Some((_, outcome)) =
                             report.outcomes.iter().find(|(answered, _)| answered == id)
                     {
-                        let sent: Message = Cols::new(row, "outbox row").decode(0)?;
-                        self.stage_outcome(conn, sent, outcome.clone(), now)?;
+                        let sent: Message = cols.decode(0)?;
+                        self.stage_outcome(conn, sent, cols.str(2)?, outcome.clone(), now)?;
                     }
                     // The receiver's answers (a backfill report, a `Settled`), applied once: with
                     // the row.
@@ -1489,6 +1583,7 @@ impl Object {
         &self,
         conn: &dyn SqlConn,
         sent: Message,
+        target: &str,
         outcome: Outcome,
         now: Millis,
     ) -> Result<(), HostError> {
@@ -1498,6 +1593,15 @@ impl Object {
             Message::Decide { decision, payload, .. } => match self.model.decision(&decision) {
                 Some(kit) => (kit.command().to_string(), payload),
                 None => return Ok(()),
+            },
+            // Heard by the handler of the rewrite, or of the aggregate's delete, given the
+            // instance and the input.
+            Message::Rewrite { rewrite, input, .. } => match self.model.parse_target(target) {
+                Some(gesta_core::Target::Object(address)) => (
+                    gesta_core::outcome_name(&address.name, &rewrite),
+                    serde_json::json!({ "id": address.key, "input": input }),
+                ),
+                _ => return Ok(()),
             },
             _ => return Ok(()),
         };
@@ -1743,8 +1847,9 @@ impl Object {
         })
     }
 
-    /// If the prune job is due: delete receipts past the retention window (a batch at a time),
-    /// then schedule the job for when the oldest remaining one expires.
+    /// If the prune job is due: delete receipts and finished rewrites past the retention window
+    /// (a batch of each at a time), then schedule the job for when the oldest remaining one
+    /// expires.
     fn prune_receipts(&self, conn: &dyn SqlConn, now: Millis) -> Result<u64, HostError> {
         let job =
             conn.query("SELECT due_at FROM gesta_jobs WHERE name = ?1", &[PRUNE_JOB.into()])?;
@@ -1759,7 +1864,31 @@ impl Object {
              ) RETURNING command_id",
             &[SqlValue::int(now.saturating_sub(retention)), SqlValue::int(PRUNE_BATCH)],
         )?;
-        let oldest = conn.query("SELECT MIN(at) FROM gesta_receipts", &[])?;
+        let expired = [SqlValue::int(now.saturating_sub(retention)), SqlValue::int(PRUNE_BATCH)];
+        match self.address.kind {
+            ObjectKind::Aggregate => conn.exec(
+                "DELETE FROM gesta_rewrites WHERE id IN (
+                     SELECT id FROM gesta_rewrites WHERE finished <= ?1 ORDER BY finished LIMIT ?2
+                 )",
+                &expired,
+            )?,
+            ObjectKind::View => conn.exec(
+                "DELETE FROM gesta_rewritten_at WHERE rowid IN (
+                     SELECT rowid FROM gesta_rewritten_at WHERE at <= ?1 ORDER BY at LIMIT ?2
+                 )",
+                &expired,
+            )?,
+            _ => {}
+        }
+        // One `MIN` per subquery: each is an index seek or a small table's scan.
+        let oldest = conn.query(
+            "SELECT MIN(at) FROM (
+                 SELECT MIN(at) AS at FROM gesta_receipts
+                 UNION ALL SELECT MIN(finished) FROM gesta_rewrites
+                 UNION ALL SELECT MIN(at) FROM gesta_rewritten_at
+             )",
+            &[],
+        )?;
         match oldest.first().and_then(|row| row.first()) {
             None | Some(SqlValue::Null) => {
                 conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[PRUNE_JOB.into()])?;
@@ -1814,6 +1943,13 @@ impl Object {
             return Ok(None);
         };
         let (min, max) = (cols.u64(0)?, cols.u64(1)?);
+        // A rewrite running over local rows may change any row past its cursor: a segment
+        // planned from one could not be rebuilt to the bytes it recorded.
+        let max = match self.rewrite_passed(conn)? {
+            Some(passed) if passed < min => return Ok(None),
+            Some(passed) => max.min(passed),
+            None => max,
+        };
         let pressed = conn.database_size()? >= self.limits.soft_mark();
         // Above the soft mark the kept tail goes too: it only spares reads a trip to the
         // archive, and a tail too large for the budget would otherwise fill the object for good.
@@ -1826,7 +1962,11 @@ impl Object {
     }
 
     /// After a write: schedule the archive job now if archiving is due. Returns whether it did.
-    fn schedule_archive(&self, conn: &dyn SqlConn, now: Millis) -> Result<bool, HostError> {
+    pub(super) fn schedule_archive(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+    ) -> Result<bool, HostError> {
         let Some(log) = self.log() else { return Ok(false) };
         if self.archive_range(conn, log)?.is_none() {
             return Ok(false);
@@ -1976,8 +2116,37 @@ impl Object {
                     SqlValue::int(segment.bytes),
                 ],
             )?;
+            if log == Log::Inbox {
+                self.index_sources(conn, first, &rows)?;
+            }
             Ok(Applied::new(Some(SegmentPlan { segment, bytes })))
         })
+    }
+
+    /// Record the sources an inbox segment holds, each with its lowest and highest seq, so a
+    /// rewrite of one source reads only the segments that may hold its events.
+    fn index_sources(&self, conn: &dyn SqlConn, first: u64, rows: &[Row]) -> Result<(), HostError> {
+        let mut held: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for row in rows {
+            let cols = Cols::new(row, "inbox");
+            let seq = cols.u64(2)?;
+            let (low, high) = held.entry(cols.str(1)?).or_insert((seq, seq));
+            (*low, *high) = ((*low).min(seq), (*high).max(seq));
+        }
+        for (source, (low, high)) in held {
+            conn.exec(
+                "INSERT INTO gesta_segment_sources (log, first, source, low, high)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+                &[
+                    Log::Inbox.as_str().into(),
+                    SqlValue::int(first),
+                    source.into(),
+                    SqlValue::int(low),
+                    SqlValue::int(high),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Archiving, step 3 of 3: `segment` is in the archive. Mark it sealed and delete its rows,
@@ -2058,6 +2227,18 @@ impl Object {
             }
             self.prepare(conn)?;
             let next = after.saturating_add(1);
+            // A delete left nothing at or below the floor: each position reads as dropped.
+            let floor = self.floor(conn)?;
+            if log == Log::Events && after < floor {
+                let own = self.stream()?;
+                let last = floor.min(after.saturating_add(limit.max(1) as u64));
+                let entries = (next..=last).map(|seq| HistoryEntry {
+                    position: seq,
+                    source: own.clone(),
+                    event: deleted_event(seq),
+                });
+                return Ok(HistoryPage::Local(entries.collect()));
+            }
             let sealed = conn.query(
                 "SELECT log, first, last, count, key, sha256, bytes FROM gesta_segments
                  WHERE log = ?1 AND sealed = 1 AND first <= ?2 AND last >= ?2",
@@ -2329,11 +2510,21 @@ impl Object {
                 return Ok(false);
             }
             let marks = token.marks_for(&self.address);
-            if marks.is_empty() {
+            let rewrites = token.rewrites_for(&self.address);
+            if marks.is_empty() && rewrites.is_empty() {
                 return Ok(true);
             }
             if !self.exists(conn)? {
                 return Ok(false);
+            }
+            for (source, rewrite) in rewrites {
+                let covered = conn.query(
+                    "SELECT 1 FROM gesta_rewritten_at WHERE source = ?1 AND rewrite = ?2",
+                    &[source.to_string().into(), rewrite.into()],
+                )?;
+                if covered.is_empty() {
+                    return Ok(false);
+                }
             }
             for (source, seq) in marks {
                 let rows = conn.query(
@@ -2771,4 +2962,33 @@ impl Sealing<'_> {
             None => Ok(()),
         }
     }
+}
+
+/// Whether `message` carries an aggregate's history: one of its events, what a projection made
+/// of one, or backfill's feed of one. While the aggregate rewrites its history, the drain holds
+/// these back, so the copies step can rewrite them before they are sent.
+/// Event `seq` of an instance whose history a delete removed: dropped, its meta gone with it.
+fn deleted_event(seq: u64) -> StoredEvent {
+    StoredEvent {
+        seq,
+        kind: gesta_core::DROPPED_KIND.to_string(),
+        rev: 0,
+        payload: Json::Null,
+        meta: EventMeta {
+            command_id: String::new(),
+            correlation_id: String::new(),
+            at: 0,
+            hlc: 0,
+            decision: None,
+        },
+    }
+}
+
+fn carries_history(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Event { .. }
+            | Message::Project { .. }
+            | Message::Control { control: Control::Feed { .. } }
+    )
 }

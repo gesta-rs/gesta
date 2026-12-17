@@ -91,7 +91,10 @@ impl Object {
         })
     }
 
-    fn read_cursors(&self, conn: &dyn SqlConn) -> Result<BTreeMap<String, Cursor>, HostError> {
+    pub(super) fn read_cursors(
+        &self,
+        conn: &dyn SqlConn,
+    ) -> Result<BTreeMap<String, Cursor>, HostError> {
         let rows = conn.query("SELECT target, state, seq, through FROM gesta_routed", &[])?;
         let mut cursors = BTreeMap::new();
         for row in &rows {
@@ -242,7 +245,7 @@ impl Object {
             &[target.into()],
         )?;
         let keys = keys.first().map(|row| Cols::new(row, "fed").u64(0)).transpose()?.unwrap_or(0);
-        Ok(Some(Counts { sources: 1, events: cols.u64(2)?, keys }))
+        Ok(Some(Counts { sources: 1, events: cols.u64(2)?, keys, ..Counts::default() }))
     }
 
     /// Messages still in the outbox on `route`'s lane (every lane, for a merge route, whose

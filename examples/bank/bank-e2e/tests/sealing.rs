@@ -200,7 +200,9 @@ async fn erasing_an_account_forgets_its_memos_and_closes_it() {
     let forgotten = memos(&timeline);
     assert_eq!(forgotten.len(), 2, "{timeline}");
     assert!(forgotten.iter().all(|m| m["$gesta:sealed"]["forgotten"] == true), "{timeline}");
-    let refused = bank.send::<Account, Deposit>(&payer, &Deposit { amount: 1 }, fresh("dep")).await;
+    let refused = bank
+        .send::<Account, Deposit>(&payer, &Deposit { amount: 1, note: None }, fresh("dep"))
+        .await;
     assert!(
         matches!(refused, Ok(Sent::Rejected(ref rejection)) if *rejection == Rejection::Erased),
         "{refused:?}"

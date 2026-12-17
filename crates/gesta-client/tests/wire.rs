@@ -2,8 +2,10 @@
 //! request and answers it as told.
 
 use gesta_client::{AFTER, Domain, DomainError, DomainExt, Error, Http, Sent};
-use gesta_core::{Address, Aggregate, Command, Context, Cx, Event, Handles, StreamId};
-use gesta_host::{Mark, Token};
+use gesta_core::{
+    Address, Aggregate, Command, Context, Cx, Event, Handles, Rewrite, Rewritten, Stored, StreamId,
+};
+use gesta_host::{Mark, RewriteProgress, RewriteResponse, RunState, Token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
@@ -53,6 +55,19 @@ impl Handles<Open> for Account {
     }
 }
 
+/// Keeps every event: enough to name a rewrite of `Account`.
+struct Scrub;
+
+impl Rewrite for Scrub {
+    const NAME: &'static str = "Scrub";
+    type Of = Account;
+    type Input = String;
+
+    fn rewrite(_: &Stored<'_, Account>, _: &String) -> Rewritten<Opened> {
+        Rewritten::Keep
+    }
+}
+
 /// A request as the server read it: its head (request line and headers, lowercased names) and
 /// body.
 struct Recorded {
@@ -75,14 +90,32 @@ impl Recorded {
 
 /// Serve one request with `status` and `body`; the handle yields what was asked.
 async fn serve_once(status: u16, body: &str) -> (Http, JoinHandle<Recorded>) {
+    let (http, handle) = serve(vec![(status, body.to_string())]).await;
+    (http, tokio::spawn(async move { handle.await.unwrap().remove(0) }))
+}
+
+/// Serve one request per answer, in order, each on its own connection; the handle yields what
+/// was asked.
+async fn serve(answers: Vec<(u16, String)>) -> (Http, JoinHandle<Vec<Recorded>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let mut asked = Vec::new();
+        for (status, body) in answers {
+            asked.push(answer_one(&listener, status, &body).await);
+        }
+        asked
+    });
+    (Http::new(url), handle)
+}
+
+async fn answer_one(listener: &TcpListener, status: u16, body: &str) -> Recorded {
     let answer = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
          connection: close\r\n\r\n{body}",
         body.len()
     );
-    let handle = tokio::spawn(async move {
+    {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut read = Vec::new();
         let mut buffer = [0u8; 4096];
@@ -110,8 +143,7 @@ async fn serve_once(status: u16, body: &str) -> (Http, JoinHandle<Recorded>) {
         let body = String::from_utf8_lossy(&read[head.len() + 4..]).to_string();
         socket.write_all(answer.as_bytes()).await.unwrap();
         Recorded { head, body }
-    });
-    (Http::new(url), handle)
+    }
 }
 
 #[tokio::test]
@@ -203,4 +235,80 @@ async fn a_context_is_refused_before_sending() {
     let error =
         http.send::<Account, Open>("a", &open, "open-1").context(context).await.unwrap_err();
     assert!(matches!(error, Error::Request(_)), "{error:?}");
+}
+
+fn accepted() -> String {
+    let progress = RewriteProgress {
+        rewrite_id: "scrub-1".into(),
+        state: "running".into(),
+        cursor: 4,
+        through: 9,
+        changed: 2,
+    };
+    serde_json::to_string(&RewriteResponse::Accepted { progress }).unwrap()
+}
+
+/// A rewrite still running answers `202`; the typed call sends the same request again until
+/// the rewrite is done.
+#[tokio::test]
+async fn a_rewrite_is_sent_again_with_its_id_until_it_is_done() {
+    let done = r#"{"outcome":"done","receipt":{"stream":{"aggregate":"Account","id":"acc/1"},
+        "rewrite_id":"scrub-1","changed":2}}"#;
+    let (http, server) = serve(vec![(202, accepted()), (200, done.into())]).await;
+    let answer = http.rewrite::<Scrub>("acc/1", &"ann".to_string(), "scrub-1").await.unwrap();
+    assert!(matches!(answer, RewriteResponse::Done { ref receipt } if receipt.changed == 2));
+    let asked = server.await.unwrap();
+    assert_eq!(asked.len(), 2);
+    for request in &asked {
+        assert_eq!(request.line(), "POST /rewrite/Account/acc%2F1/Scrub HTTP/1.1");
+        assert_eq!(request.header("idempotency-key").as_deref(), Some("scrub-1"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&request.body).unwrap(), json!("ann"));
+    }
+}
+
+/// `no_wait` answers what the first request answered.
+#[tokio::test]
+async fn a_rewrite_sent_without_waiting_answers_its_progress() {
+    let (http, server) = serve(vec![(202, accepted())]).await;
+    let answer =
+        http.rewrite::<Scrub>("acc/1", &"ann".to_string(), "scrub-1").no_wait().await.unwrap();
+    assert!(matches!(answer, RewriteResponse::Accepted { ref progress } if progress.cursor == 4));
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+/// A delete names no rewrite and sends no input; a failed rewrite answers `422` with its
+/// error, and a reused id `409`.
+#[tokio::test]
+async fn a_delete_and_the_outcomes_a_rewrite_can_end_with() {
+    let failed = r#"{"outcome":"failed","error":"no key","changed":1}"#;
+    let reused = r#"{"outcome":"rewrite_id_reused","id":"d-1"}"#;
+    let (http, server) = serve(vec![(422, failed.into()), (409, reused.into())]).await;
+    let answer = http.delete::<Account>("acc/1", "d-1").await.unwrap();
+    assert_eq!(answer, RewriteResponse::Failed { error: "no key".into(), changed: 1 });
+    let answer = http.delete::<Account>("acc/1", "d-1").await.unwrap();
+    assert_eq!(answer, RewriteResponse::RewriteIdReused { id: "d-1".into() });
+    let asked = server.await.unwrap();
+    assert_eq!(asked[0].line(), "POST /delete/Account/acc%2F1 HTTP/1.1");
+    assert_eq!(asked[0].header("idempotency-key").as_deref(), Some("d-1"));
+}
+
+/// A rewrite run starts with its input as the body and is read back, both named by `?run=`. A
+/// run name outside 1 to 64 of `[a-z0-9-]` is refused before anything is sent.
+#[tokio::test]
+async fn a_rewrite_run_starts_with_its_input_and_is_read_by_its_name() {
+    let status = r#"{"target":"rewrite:Scrub.r-1","state":"rewriting","plan":null,"began":5,
+        "finished":null,"passes":[],"late":0,"joined":{"sources":0,"events":0}}"#;
+    let (http, server) = serve(vec![(202, status.into()), (200, status.into())]).await;
+    let started = http.rewrite_run("Scrub", "r-1", &json!("ann")).await.unwrap();
+    assert_eq!(started.state, RunState::Rewriting);
+    assert_eq!(http.rewrite_run_status("Scrub", "r-1").await.unwrap(), started);
+    for run in ["a&b=c", "R1", ""] {
+        let refused = http.rewrite_run("Scrub", run, &json!("ann")).await.unwrap_err();
+        assert!(matches!(refused, Error::Request(_)), "{run:?}: {refused:?}");
+    }
+    let asked = server.await.unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].line(), "POST /_gesta/rewrite/Scrub?run=r-1 HTTP/1.1");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&asked[0].body).unwrap(), json!("ann"));
+    assert_eq!(asked[1].line(), "GET /_gesta/rewrite/Scrub?run=r-1 HTTP/1.1");
 }

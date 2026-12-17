@@ -18,6 +18,10 @@ pub struct ArchiveFaults {
     pub fail_get: f64,
     /// Probability that a read returns the bytes with one digit changed (still valid JSON).
     pub corrupt_get: f64,
+    /// Probability that a delete fails before removing anything.
+    pub fail_delete: f64,
+    /// Probability that a delete removes the key but its answer is lost (so it is retried).
+    pub lose_delete: f64,
     pub seed: u64,
 }
 
@@ -49,6 +53,16 @@ impl MemoryArchive {
 
     pub(crate) fn remove(&self, key: &str) -> bool {
         self.segments.borrow_mut().remove(key).is_some()
+    }
+
+    /// The bytes at `key`, read directly, with no fault.
+    pub(crate) fn bytes(&self, key: &str) -> Option<Vec<u8>> {
+        self.segments.borrow().get(key).cloned()
+    }
+
+    /// Store `bytes` at `key` directly, with no fault and no write counted.
+    pub(crate) fn insert(&self, key: &str, bytes: Vec<u8>) {
+        self.segments.borrow_mut().insert(key.to_string(), bytes);
     }
 
     pub(crate) fn writes(&self) -> u64 {
@@ -101,5 +115,56 @@ impl Archive for MemoryArchive {
             *byte = if *byte == b'9' { b'0' } else { *byte + 1 };
         }
         Ok(bytes)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), ArchiveError> {
+        let faults = self.faults.get();
+        if self.roll(faults.fail_delete) {
+            return Err(ArchiveError("injected fault: delete failed".into()));
+        }
+        self.segments.borrow_mut().remove(key);
+        if self.roll(faults.lose_delete) {
+            return Err(ArchiveError("injected fault: delete's answer lost".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gesta_host::{Archive, archive::sha256, projections::ready};
+
+    use super::*;
+
+    fn put(archive: &MemoryArchive, key: &str) {
+        let bytes = key.as_bytes().to_vec();
+        let checksum = sha256(&bytes);
+        ready(archive.put(key, bytes, checksum)).unwrap().unwrap();
+    }
+
+    /// As R2's: a delete of a key that is not there succeeds, so a retried delete converges.
+    #[test]
+    fn a_delete_removes_the_key_and_a_key_already_gone_is_success() {
+        let archive = MemoryArchive::default();
+        put(&archive, "a");
+        put(&archive, "b");
+        ready(archive.delete("a")).unwrap().unwrap();
+        assert_eq!(archive.keys(), ["b"]);
+        ready(archive.delete("a")).unwrap().unwrap();
+        ready(archive.delete("never")).unwrap().unwrap();
+        assert_eq!(archive.keys(), ["b"]);
+    }
+
+    #[test]
+    fn a_delete_fails_before_it_takes_effect_or_loses_its_answer_after() {
+        let archive = MemoryArchive::default();
+        put(&archive, "a");
+        put(&archive, "b");
+        archive.set_faults(ArchiveFaults { fail_delete: 1.0, ..ArchiveFaults::default() });
+        assert!(ready(archive.delete("a")).unwrap().is_err());
+        assert_eq!(archive.keys(), ["a", "b"]);
+        archive.set_faults(ArchiveFaults { lose_delete: 1.0, ..ArchiveFaults::default() });
+        assert!(ready(archive.delete("a")).unwrap().is_err());
+        assert_eq!(archive.keys(), ["b"]);
     }
 }

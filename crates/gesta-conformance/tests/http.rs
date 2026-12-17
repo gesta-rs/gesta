@@ -123,6 +123,14 @@ impl Domain for Worker {
     async fn forget(&self, subject: &str) -> Result<(), Error> {
         self.http.forget(subject).await
     }
+
+    async fn rewrite_history(
+        &self,
+        target: &Address,
+        request: &gesta_host::RewriteRequest,
+    ) -> Result<gesta_host::RewriteResponse, Error> {
+        self.http.rewrite_history(target, request).await
+    }
 }
 
 /// How long a watch frame may take: a delivery under injected faults backs off for a while.
@@ -394,6 +402,76 @@ async fn a_flagged_token_answers_reads_at_once_and_orders_commands() {
     assert!(second.hlc > first.hlc, "{second:?}");
 }
 
+/// What the Router serves of rewrites, behind its `rewrites` hook (the conformance Worker allows
+/// every rewrite and delete of a ledger or a profile, but none of an id ending `:refused`): a
+/// rewrite and a delete run to the end, the typed calls waiting; the hook's refusal is `403`, a
+/// rewrite the aggregate does not have and a delete of one not deletable `404`, and a request
+/// without its key or with a reserved one `400`. The admin routes take no hook.
+#[tokio::test]
+#[ignore = "needs the conformance Worker running (see the module docs)"]
+async fn the_router_serves_rewrites_its_hook_allows() {
+    use gesta_conformance::fixture::{ClearMemos, Ledger, profile::Profile};
+    use gesta_core::SendMeta;
+    use gesta_host::RewriteResponse;
+
+    let worker = Worker::from_env();
+    let ledger = format!("{}-router-rewrite:l", worker.run);
+    let bulk = CommandRequest {
+        command: "Bulk".into(),
+        payload: serde_json::json!({ "count": 3, "memo_bytes": 16 }),
+        meta: SendMeta { command_id: "bulk-1".into(), ..SendMeta::default() },
+    };
+    worker.command(&Address::aggregate("Ledger", &ledger), &bulk).await.unwrap();
+    let ended = worker.http.rewrite::<ClearMemos>(&ledger, &(), "clear-1").await.unwrap();
+    assert!(matches!(ended, RewriteResponse::Done { ref receipt } if receipt.changed == 3));
+    let again = worker.http.rewrite::<ClearMemos>(&ledger, &(), "clear-1").await.unwrap();
+    assert_eq!(again, ended, "a resend answers the same receipt");
+
+    let profile = format!("{}-router-rewrite:p", worker.run);
+    let name = CommandRequest {
+        command: "Name".into(),
+        payload: serde_json::json!({ "name": { "$gesta:sealed": { "to": "own", "plain": "Ann" } } }),
+        meta: SendMeta { command_id: "name-1".into(), ..SendMeta::default() },
+    };
+    worker.command(&Address::aggregate("Profile", &profile), &name).await.unwrap();
+    let deleted = worker.http.delete::<Profile>(&profile, "delete-1").await.unwrap();
+    assert!(matches!(deleted, RewriteResponse::Done { ref receipt } if receipt.changed == 1));
+
+    let refused = format!("{}-router-rewrite:refused", worker.run);
+    let refused = worker.http.rewrite::<ClearMemos>(&refused, &(), "clear-2").await.unwrap_err();
+    assert_eq!(refused.status(), 403, "{refused}");
+    let undeletable = worker.http.delete::<Ledger>(&ledger, "delete-2").await.unwrap_err();
+    assert_eq!(undeletable.status(), 404, "{undeletable}");
+    let path = format!("/rewrite/Ledger/{}/Nowhere", segment(&ledger));
+    assert_eq!(post_raw(&path, &[("idempotency-key", "n-1")]).0, 404);
+    assert_eq!(post_raw(&path.replace("Nowhere", "ClearMemos"), &[]).0, 400);
+    let reserved = worker.http.rewrite::<ClearMemos>(&ledger, &(), "~mine").await.unwrap_err();
+    assert_eq!(reserved.status(), 400, "{reserved}");
+
+    // The admin routes take no hook. A ledger is not deletable: the model lacks its delete.
+    let admin = format!("/_gesta/delete/Ledger/{}", segment(&ledger));
+    assert_eq!(post_raw(&admin, &[("idempotency-key", "a-1")]).0, 404);
+    let admin = format!("/_gesta/rewrite/Ledger/{}/ClearMemos", segment(&ledger));
+    let (status, answer) = post_raw(&admin, &[("idempotency-key", "clear-1")]);
+    assert_eq!((status, &answer["outcome"]), (200, &serde_json::json!("done")));
+}
+
+/// `POST path` to the conformance Worker with `headers` and no body: the status and the body as
+/// JSON. For what the typed client never sends.
+fn post_raw(path: &str, headers: &[(&str, &str)]) -> (u16, serde_json::Value) {
+    let base = std::env::var("GESTA_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into());
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let mut request = agent.post(&format!("{}{path}", base.trim_end_matches('/')));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut response = request.send_empty().unwrap();
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
+}
+
 /// What the Router refuses before a watch reaches its object: no upgrade (`426`), an aggregate
 /// its hook refuses (`403`), a bad query (`400`), and a view the model does not have (`404`).
 /// A watch typed through `WatchExt` decodes its frames.
@@ -419,7 +497,7 @@ async fn the_router_refuses_watches_it_cannot_serve() {
     assert_eq!(refused.status(), 403, "{refused}");
 
     let target = Address::view("Totals", &ledger);
-    let bad = Cursor::State { rev: 1, version: 1 };
+    let bad = Cursor::State { rev: 1, version: 1, rewrites: 0 };
     let refused = Watch::watch(&worker.http, &target, Mode::Events, Some(bad), None).await;
     assert_eq!(refused.unwrap_err().status(), 400);
 

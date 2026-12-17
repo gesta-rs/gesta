@@ -92,6 +92,11 @@ move to R2 as old events do ([History and storage](/concepts/history-and-storage
 A view registered after history exists is filled from that history by
 [backfill](/concepts/backfill/), then kept live.
 
+A [rewrite](/concepts/rewriting-history/) of a source reaches each key its events reached: the key
+patches its inbox, parked and buffered rows and dead letters, rewrites its archived inbox segments,
+and refolds. Until the new state is swapped in, reads answer the old one. A replacement must reach
+the same keys as the event it replaces, so a rewrite never moves an event between keys.
+
 ## Causes before effects
 
 Events from one stream reach a key in `seq` order. An event from another stream may arrive before

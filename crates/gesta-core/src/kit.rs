@@ -67,6 +67,26 @@ pub struct StoredEvent {
     pub meta: EventMeta,
 }
 
+impl StoredEvent {
+    /// This event dropped by a rewrite ([`crate::Rewritten::Drop`]): its `seq` and meta kept, its
+    /// kind [`crate::DROPPED_KIND`], its revision 0 and its payload `null`. It keeps its place, so
+    /// versions, marks, groups and archive ranges still hold, and every reader skips it.
+    pub fn dropped(&self) -> StoredEvent {
+        StoredEvent {
+            seq: self.seq,
+            kind: crate::DROPPED_KIND.to_string(),
+            rev: 0,
+            payload: Json::Null,
+            meta: self.meta.clone(),
+        }
+    }
+
+    /// Whether a rewrite dropped this event ([`Self::dropped`]).
+    pub fn is_dropped(&self) -> bool {
+        self.kind == crate::DROPPED_KIND
+    }
+}
+
 /// Most marks a message carries ([`Mark::merge`]).
 pub const MAX_MARKS: usize = 512;
 
@@ -201,6 +221,25 @@ pub enum Message {
         statements: Vec<Statement>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         marks: Vec<Mark>,
+        /// The rewrites this batch was projected again for, from the event's new version, while
+        /// it waited at the source: applying it writes their fence rows too, so their
+        /// [`Message::RewriteProject`] batches are dropped.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rewritten: Vec<String>,
+    },
+    /// Rewrite the target instance's history with rewrite `rewrite` and `input`, or delete it
+    /// (`$delete`), as `id`: sent by a policy or saga ([`crate::Effects::rewrite`]). Answered
+    /// done or failed; while the rewrite runs it stays in its lane, counting no attempt.
+    Rewrite { rewrite: String, input: Json, id: String },
+    /// What a projection's [`crate::RewriteOf`] handler runs to fix what it made of event `seq`
+    /// of `source`, which rewrite `rewrite` changed or dropped, for its database. Applied once,
+    /// fenced by `(projection, source, seq, rewrite)`.
+    RewriteProject {
+        projection: String,
+        source: StreamId,
+        seq: u64,
+        rewrite: String,
+        statements: Vec<Statement>,
     },
     /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
     /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
@@ -222,6 +261,25 @@ pub enum Message {
     /// The outcome of decision attempt `tx`, from its primary to a participant
     /// ([`crate::Decision`]): apply the part it prepared, or let it go.
     Decided { tx: String, committed: bool },
+    /// Rewrite `rewrite` of `source` changed events this view key was sent ([`crate::Rewrite`]):
+    /// the key patches its copies of them and refolds. Sent with each step that changed some,
+    /// then once more with `done` when the rewrite has no more to say to the key.
+    Rewritten {
+        source: StreamId,
+        /// The rewrite's id.
+        rewrite: String,
+        /// One more than the source's rewrites before this one: history the source answered
+        /// with a smaller count predates the rewrite.
+        ordinal: u64,
+        /// The new versions of the changed events, dropped events included.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entries: Vec<StoredEvent>,
+        /// A delete: every event of `source` up to here is dropped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dropped_through: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        done: bool,
+    },
 }
 
 /// How the aggregate answered a command a saga sent ([`Message::Outcome`]).
@@ -259,12 +317,20 @@ pub enum Control {
     },
     /// Pass `pass` of `target`'s run, sent down the directory to every instance; `from` is
     /// where to report. A `go` pass follows a merge target's discovery: the barrier has passed.
+    /// A rewrite run's pass carries the rewrite's `input` ([`Plan::input`]).
     Pass {
         target: String,
         pass: u64,
         from: String,
         #[serde(default, skip_serializing_if = "is_false")]
         go: bool,
+        #[serde(default, skip_serializing_if = "Json::is_null")]
+        input: Json,
+        /// Set only when a leaf pokes an instance listed after it served the pass: when it
+        /// served it. A rewrite run skips an instance whose history all came later (by more than
+        /// the clock-drift allowance): it holds nothing from before the run.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        served: u64,
     },
     /// A pass done at and below `from`, sent up.
     Report { report: Report },
@@ -312,6 +378,21 @@ pub struct Report {
     /// The object reporting.
     pub from: String,
     pub counts: Counts,
+    /// A rewrite run's failed instances at and below `from`, the first
+    /// [`MAX_RUN_FAILURES`] by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<RunFailure>,
+}
+
+/// The most failures a report carries, and a rewrite run's status lists.
+pub const MAX_RUN_FAILURES: usize = 20;
+
+/// An instance whose rewrite failed during a run, and why ([`Report::failures`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RunFailure {
+    /// The instance's id.
+    pub id: String,
+    pub error: String,
 }
 
 /// A pass's counts, summed up the directory.
@@ -319,11 +400,15 @@ pub struct Report {
 pub struct Counts {
     /// Instances that reported.
     pub sources: u64,
-    /// Events their discovery routed to the target.
+    /// Events their discovery routed to the target; for a rewrite run, the events their
+    /// rewrites changed.
     pub events: u64,
     /// Keys of a merge target their discovery fed.
     #[serde(default)]
     pub keys: u64,
+    /// For a rewrite run, the instances whose rewrite failed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: u64,
 }
 
 impl Counts {
@@ -331,17 +416,22 @@ impl Counts {
         self.sources = self.sources.saturating_add(other.sources);
         self.events = self.events.saturating_add(other.events);
         self.keys = self.keys.saturating_add(other.keys);
+        self.failed = self.failed.saturating_add(other.failed);
     }
 }
 
-/// What a run backfills: a route target, its path, and the aggregate types that feed it
-/// ([`crate::Model::plan`]). A run refuses a `Begin` with another plan: the consumer changed
-/// under the same name, and must be renamed.
+/// What a run walks the directory for: a route target, its path, and the aggregate types that
+/// feed it ([`crate::Model::plan`]); or a rewrite of one aggregate type, with its input
+/// ([`crate::Model::rewrite_plan`]). A run refuses a `Begin` with another plan: the consumer
+/// changed under the same name and must be renamed, or the rewrite was given other input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub target: String,
     pub path: Path,
     pub aggregates: Vec<String>,
+    /// A rewrite run's input, the same for every instance.
+    #[serde(default, skip_serializing_if = "Json::is_null")]
+    pub input: Json,
 }
 
 /// Where an outbox message goes: an object of the model, or one of the Worker's bindings.
@@ -579,6 +669,20 @@ pub trait AggregateKit: Send + Sync {
     /// Backfill routes history with it.
     fn route(&self, target: &str, id: &str, event: &StoredEvent)
     -> Result<Vec<Outgoing>, KitError>;
+    /// Whether an instance may be deleted ([`crate::AggregateBuilder::deletable`]).
+    fn deletable(&self) -> bool;
+    /// The view keys `event` of instance `id` reaches, as mark targets (`view:{View}/{key}`),
+    /// sorted: those of every view of the aggregate, ordered or not. None for a dropped event.
+    fn view_keys(&self, id: &str, event: &StoredEvent) -> Result<Vec<String>, KitError>;
+    /// What each projection of the aggregate runs to fix what it projected of `old`, now `new`
+    /// (`None`, or a dropped event: dropped or deleted), by its [`crate::RewriteOf`] handler.
+    /// Nothing for an `old` already dropped, and nothing from a handler that adds no statements.
+    fn rewrite_projections(
+        &self,
+        id: &str,
+        old: &StoredEvent,
+        new: Option<&StoredEvent>,
+    ) -> Result<Vec<crate::RewriteSql>, KitError>;
 }
 
 /// A view, a policy or a saga, erased to JSON.

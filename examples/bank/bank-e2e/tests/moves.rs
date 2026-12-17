@@ -49,7 +49,7 @@ async fn accounts(bank: &Http, n: usize, deposit: u64) -> (String, Vec<String>) 
         let sent = bank.send::<Account, Open>(id, &open, fresh("open")).await.unwrap();
         assert!(matches!(sent, Sent::Accepted { .. }), "open {id}: {sent:?}");
         if deposit > 0 {
-            let deposit = Deposit { amount: deposit };
+            let deposit = Deposit { amount: deposit, note: None };
             let sent = bank.send::<Account, Deposit>(id, &deposit, fresh("dep")).await;
             assert!(matches!(sent, Ok(Sent::Accepted { .. })), "deposit {id}: {sent:?}");
         }

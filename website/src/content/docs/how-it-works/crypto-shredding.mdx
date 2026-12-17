@@ -136,6 +136,17 @@ included. A forget is final for the application at once, and for the account's a
 after 30 days. Rotating the root key, so an old root can be retired, would close that window; it
 is not built yet.
 
+## Rewrites seal as ingress does
+
+A [rewrite](/how-it-works/rewriting/) may replace an event with one that holds a plain sealed value,
+to seal what was stored plain. The object seals it exactly as at ingress: named subjects' keys are
+fetched before the step's transaction, the own key is made in it if missing, and the backstop
+refuses anything still plain. A value sealed under a subject already forgotten gets a fresh key that
+is discarded at once, so its box never opens and a reveal answers forgotten.
+
+A delete tombstones the aggregate's own subject in its last transaction, even when no key was ever
+made, so nothing sealed under it later opens either.
+
 ## How it is tested
 
 - **Unit tests** in `gesta-host`: a box round-trips; the associated data binds the model and the

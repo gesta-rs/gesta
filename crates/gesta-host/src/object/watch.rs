@@ -169,11 +169,13 @@ impl Object {
     fn watch_meta(&self, conn: &dyn SqlConn) -> Result<(Point, Option<Meta>), HostError> {
         self.check_watchable()?;
         if !self.exists(conn)? {
-            return Ok((Point { rev: self.state_rev()?, version: 0 }, None));
+            return Ok((Point { rev: self.state_rev()?, version: 0, rewrites: 0 }, None));
         }
         self.prepare(conn)?;
         let meta = self.load(conn)?;
-        Ok((Point { rev: meta.state_rev, version: meta.version }, Some(meta)))
+        let point =
+            Point { rev: meta.state_rev, version: meta.version, rewrites: self.rewrites(conn)? };
+        Ok((point, Some(meta)))
     }
 
     fn state_push(
@@ -184,7 +186,7 @@ impl Object {
         meta: Option<&Meta>,
         current: &mut Option<Option<(Json, bool)>>,
     ) -> Result<Push, HostError> {
-        let at = Cursor::State { rev: point.rev, version: point.version };
+        let at = Cursor::State { rev: point.rev, version: point.version, rewrites: point.rewrites };
         if socket.cursor == Some(at) && socket.caught_up.is_none() {
             return Ok(Push::Idle);
         }
@@ -197,6 +199,7 @@ impl Object {
         let frame = Frame::State {
             rev: point.rev,
             version: point.version,
+            rewrites: point.rewrites,
             state: state.clone(),
             merging: *merging,
             caught_up: socket.caught_up,

@@ -21,3 +21,5 @@ serde_json = { workspace = true }
 [features]
 # Bump `REVISION` (see the crate docs).
 rev2 = []
+# Seal deposits' notes under the account, and add the `SealNotes` rewrite (see the crate docs).
+sealed-notes = []

@@ -94,6 +94,9 @@ A token covers the view keys the command's own events reached, and nothing else:
 A command whose events reach no view key still gets a token. It holds the command's causal stamp
 and no marks.
 
+A [rewrite](/concepts/rewriting-history/)'s receipt carries a token too. A read after it, at a key
+the rewrite reached, waits until the key has swapped in the rewritten state.
+
 :::caution
 A token lists at most 512 marks and 16 KiB encoded. A command whose events reach more view keys
 than fit gets a token holding its stamp alone, and its receipt says `"token_overflowed": true`. With

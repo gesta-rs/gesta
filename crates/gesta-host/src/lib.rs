@@ -45,16 +45,17 @@ pub use decision::{
     InstanceRead, PlannedPart, Prepare, PrepareAnswer, ReadAnswer, Sender, Verdict,
 };
 pub use domain::{
-    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, Sent,
-    Versioned,
+    CodecError, Domain, DomainError, DomainExt, SagaState, SendCommand, SendDecision, SendRewrite,
+    Sent, Versioned,
 };
 pub use error::{
-    BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, STORAGE_FULL_RETRY, WATCH_RETRY,
+    BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, REWRITING_RETRY, STORAGE_FULL_RETRY,
+    WATCH_RETRY,
 };
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{
     Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,
-    MergeStep, Object, PullStep, RefoldStep, SegmentPlan, Warnings, Work,
+    MergeStep, Object, PullStep, RefoldStep, RewriteStep, SegmentPlan, SegmentPut, Warnings, Work,
 };
 pub use reveal::{RevealError, Revealed};
 pub use schema::SCHEMA_VERSION;
@@ -64,5 +65,6 @@ pub use wire::{
     CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
     DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneFailure, LaneReport, Note,
     Part, PassStatus, PullAnswer, PullRequest, ReadAfter, Receipt, RevealRequest, RevealResponse,
-    RunState, RunStatus, Snapshot, Touched,
+    RewriteProgress, RewriteReceipt, RewriteRequest, RewriteResponse, RunState, RunStatus,
+    Snapshot, Touched,
 };

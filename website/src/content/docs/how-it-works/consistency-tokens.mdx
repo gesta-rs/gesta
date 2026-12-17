@@ -39,6 +39,11 @@ decision routes, from every instance, computed at the primary's hold. A read aft
 the decision reached waits for all of the decision's events there
 ([Two-phase commit](/how-it-works/two-phase-commit/#groups)).
 
+A [rewrite](/how-it-works/rewriting/#tokens-and-watchers)'s receipt carries a token of rewrite
+marks, `(view, key, source, rewrite)`: each view key the rewrite reached must have swapped in a
+state that folds the rewrite. A key records each rewrite it folded in `gesta_rewritten_at`, kept for
+the receipt retention window.
+
 A token covers the command's own events and nothing else. It has no marks for policies or queues.
 It also does not follow reactions: a read after the token of an `Open` waits for `Opened`, not for
 the `Deposited` that the `WelcomeBonus` policy sends in response.
@@ -52,7 +57,8 @@ A token travels as text: `ct2.` followed by the unpadded base64url of a JSON obj
 ```
 
 `h` is the stamp; `m` lists the marks as `[view, key, source, seq]`; `p`, left out when empty,
-lists the projections as `[projection, source, seq]`. A decoder that predates `p` ignores it. A
+lists the projections as `[projection, source, seq]`; `w`, left out when empty, lists rewrite marks
+as `[view, key, source, rewrite]`. A decoder that predates `p` or `w` ignores it. A
 command whose events reach no view key or projection has an empty token, encoded as the empty
 string. Tokens of the first format, `ct1.`, hold marks only; they are still read, with a stamp of
 0.
@@ -69,7 +75,7 @@ overflowed if either side is.
 A token comes from the client, so it is untrusted. `Token::decode` refuses:
 
 - text longer than 16 KiB (`MAX_TOKEN_LEN`), which is also the longest URL Cloudflare accepts;
-- more than 512 marks (`MAX_MARKS`), view keys and projections together;
+- more than 512 marks (`MAX_MARKS`), view keys, projections and rewrites together;
 - anything without a known prefix, valid base64url, or the expected JSON.
 
 The router answers a refused token with 400. The marks cap bounds the work a forged token can cause:
@@ -89,7 +95,8 @@ the read answers 202 with the state at once. Otherwise:
 
 1. **No marks for this key.** The command sent it nothing, so there is nothing to wait for: 200 at
    once.
-2. **Every checkpoint at or past its mark.** Caught up: 200 with the state.
+2. **Every checkpoint at or past its mark**, and every rewrite mark folded. Caught up: 200 with the
+   state.
 3. **Otherwise** the read waits. Each delivery the object applies wakes it to check again.
 
 When the wait runs out first, the read answers 202 with the state so far. The wait is

@@ -1,0 +1,137 @@
+---
+title: Retrofitting sealing
+description: Seal a field that history already holds in plain text, as the bank seals its deposits' notes, with a new revision, a rewrite run over every instance, and a check that no stored row holds it any more.
+sidebar:
+  order: 12
+---
+
+This guide seals a field that was stored in plain text by mistake, in history that already
+exists. The bank's deposits carry a note, which can name a person, and its first build stored it
+plain. The `sealed-notes` build seals new notes, and a rewrite run seals the old ones in every
+account's history, archived segments and every copy included. The concepts are in
+[Rewriting history](/concepts/rewriting-history/) and [Sealed values](/concepts/sealed-values/).
+
+## Seal the field at a new revision
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#note-text"
+```
+
+The field becomes `Sealed<T>`, at the next revision of the event that holds it. From this build
+on, a client sends the value plain, `Sealed::own(text)` or `Sealed::to(subject, text)`, and the
+object seals it at ingress. The bank seals a note under the account's own subject, so a delete of
+the account, or `forget_self`, erases it.
+
+## Leave the plain value out of the typed event
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#note-upcaster"
+```
+
+A plain string cannot be read as a box, so the upcaster from the old revision drops it. Folds,
+views and policies see the old events without the field until they are rewritten.
+
+## Write the rewrite
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#seal-notes"
+```
+
+The handler reads the value from the payload as stored, which still holds it, and replaces the
+event with the same event, its value sealed. It answers `Keep` for everything else: events of other
+kinds, and events already at the new revision. A second run changes nothing.
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#register-rewrites"
+```
+
+## Fix what copied the value
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#movements-rewrite"
+```
+
+A projection that wrote the value into D1 declares a handler. The bank's `Movements` replaces each
+rewritten deposit's row with what `project` makes of the new version: the box, as JSON.
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#owner-activity"
+```
+
+A view whose state holds the field must bump its `REV`. Its state was folded with the plain value,
+which the new build cannot read, so it refolds from its inbox. The rewrite then patches the inbox,
+and the key refolds again with the boxes. Views that only read the field need nothing.
+
+## Specify it with a story
+
+```rust snippet="examples/bank/bank-domain/tests/rewrites.rs#seal-notes-story"
+```
+
+`given_stored` writes history as the old build stored it. The stand-in migration writes the plain
+rows the old build's projection made. After the rewrite, `then_history` shows every note sealed,
+`find` finds no plain note anywhere, and each ledger row's box opens to its note.
+
+```rust snippet="examples/bank/bank-domain/tests/rewrites.rs#seal-notes-search"
+```
+
+The explorer runs the rewrite run against deposits under every schedule within its bounds, and
+checks that nothing plain is left and that the ledger and views equal the rewritten history.
+
+## Deploy, then run the rewrite
+
+Deploy the new build. Then make sure every instance is listed in the directory, and run the rewrite
+over all of them:
+
+```bash
+cargo run -p bank-infra -- deploy --stage prod
+cargo run -p bank-infra -- directory seed --stage prod
+cargo run -p bank-infra -- rewrite start SealNotes --stage prod --wait
+```
+
+Instances list themselves when first touched by a build with a directory. `directory seed` touches
+every object that has stored data, so instances written before then are listed too. The run reports
+the instances it reached, the events it changed and the instances that failed. A complete run with
+failures exits with status 1. Fix what failed, and start a new run.
+
+For a minute after the run passes a directory node, an instance first written there is rewritten
+too, and can answer its first commands with a retryable `503 Rewriting` while it is. Clients send
+again, as they do for any 503.
+
+The same run from code:
+
+```rust snippet="examples/bank/bank-e2e/tests/rewrites.rs#run-seal-notes"
+```
+
+A run is complete when every instance has rewritten its own history. View keys and projections may
+still be applying their notices: give them a moment before you scan.
+
+## Check that nothing plain is left
+
+The bank's two-phase suite writes marked notes with the base build, then checks through the API
+that no account's history holds a plain note and that each ledger row holds a box that opens to
+the note written (`examples/bank/bank-e2e/tests/rewrites.rs`).
+
+Under `dev`, every Durable Object and D1 database is a SQLite file under `.gesta/dev/{stage}/`, and
+every R2 object is a file. Stop `dev`, copy the stage, and search every database's rows and the R2
+files in the copy. Opening a copy replays its write-ahead log without touching the stage:
+
+```bash
+check=$(mktemp -d) && cp -R .gesta/dev/m18 "$check"
+find "$check" -name '*.sqlite' | while read -r db; do
+  sqlite3 "$db" .dump | grep -q note-marker && echo "$db"
+done
+grep -r -a -l note-marker "$check"/m18/state/v3/r2
+```
+
+Neither should print anything. Search the same way for a value stored in plain text, such as an
+account id, to be sure the search reads the files.
+
+A `grep` of the database files themselves still finds the notes. SQLite leaves the bytes of a
+deleted or replaced row in the file's unused space until it reuses that space, and Durable
+Objects refuse `PRAGMA secure_delete` and `VACUUM`, so nothing can zero them. No query returns
+them.
+
+## What a rewrite cannot reach
+
+- Queue messages already sent.
+- Receipts' replies, until their retention window ends (30 days by default).
+- Policies' and sagas' state, and commands they built from the value: rewrite those aggregates too.
+- Durable Object point-in-time recovery and D1 Time Travel, which can restore a database to a
+  moment before the rewrite for up to 30 days.
+- The bytes of deleted and replaced rows in each SQLite file's unused space.
+- Ids, keys and subjects. A rewrite cannot move an event to other view keys, so personal data in a
+  key stays there: keep it out of every id.

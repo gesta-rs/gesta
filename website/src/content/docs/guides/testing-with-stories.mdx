@@ -140,6 +140,18 @@ When the savings account does not exist, its `Deposit` is rejected, and the stor
 
 A rejection is an answer, not a failure: it is not retried and not dead-lettered.
 
+## Rewrites and deletes
+
+```rust snippet="examples/bank/bank-domain/tests/rewrites.rs#delete-story"
+```
+
+`Story::rewrite::<R>(id, &input)` and `Story::delete::<A>(id)` run a
+[rewrite](/concepts/rewriting-history/) to its end, however long it runs in the background, then
+settle. A rewrite that fails or is refused fails the story. `then_history` asserts an instance's
+whole stored history, archived segments included: each event's payload as stored, sealed values
+opened as `then_events` opens them, and `None` for a dropped event. An event stored at an older
+revision matches only if its stored payload equals the expected event's.
+
 ## Time
 
 Stories run on a virtual clock that starts at `gesta_memory::EPOCH`, 2026-01-01 00:00 UTC.

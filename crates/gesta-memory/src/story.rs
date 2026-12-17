@@ -7,13 +7,14 @@
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 
 use gesta_core::{
-    Address, Aggregate, Command, Decision, Handles, Json, Migration, Millis, Model, SendMeta,
-    StreamId, View,
+    Address, Aggregate, Command, DELETE_REWRITE, Decision, Handles, Json, Migration, Millis, Model,
+    Rewrite, SendMeta, StreamId, View,
     bindings::{Binding, D1, Queue},
     sealed::{self, SEALED},
 };
 use gesta_host::{
-    CommandRequest, CommandResponse, DecideRequest, Limits, Revealed, reveal,
+    CommandRequest, CommandResponse, DecideRequest, Limits, Revealed, RewriteRequest,
+    RewriteResponse, reveal,
     watch::{Frame, Mode},
 };
 use serde::Serialize;
@@ -66,6 +67,9 @@ fn opened(memory: &Memory, mut actual: Json) -> Json {
     });
     actual
 }
+
+/// How [`Then::then_history`] shows a dropped event.
+const DROPPED: &str = "(dropped)";
 
 fn describe(events: &[Json]) -> String {
     let parts: Vec<String> = events.iter().map(Json::to_string).collect();
@@ -208,6 +212,43 @@ impl Story {
     pub fn forget(self, subject: &str) -> Self {
         self.memory.forget(subject).unwrap_or_else(|e| panic!("story: forget {subject}: {e}"));
         self.settle("forget");
+        self
+    }
+
+    /// Rewrite `R::Of`'s instance `id` with `input`, as a client does, waiting until it is done
+    /// however long it runs in the background ([`Memory::rewrite_waiting`]); then settle. A
+    /// rewrite that fails, or is refused, fails the story. Assert what is stored with
+    /// [`Then::then_history`].
+    pub fn rewrite<R: Rewrite>(mut self, id: &str, input: &R::Input) -> Self {
+        self.sent += 1;
+        let aggregate = <R::Of as Aggregate>::NAME;
+        let request = RewriteRequest {
+            rewrite: R::NAME.to_string(),
+            input: json(input),
+            id: format!("story-rewrite-{}", self.sent),
+        };
+        let what = format!("rewrite {} of {aggregate}/{id}", R::NAME);
+        self.rewrite_as(&Address::aggregate(aggregate, id), &request, &what)
+    }
+
+    /// Delete `A`'s instance `id` ([`DELETE_REWRITE`]), as [`Story::rewrite`] rewrites one.
+    pub fn delete<A: Aggregate>(mut self, id: &str) -> Self {
+        self.sent += 1;
+        let request = RewriteRequest {
+            rewrite: DELETE_REWRITE.to_string(),
+            input: Json::Null,
+            id: format!("story-rewrite-{}", self.sent),
+        };
+        let what = format!("delete of {}/{id}", A::NAME);
+        self.rewrite_as(&Address::aggregate(A::NAME, id), &request, &what)
+    }
+
+    fn rewrite_as(self, target: &Address, request: &RewriteRequest, what: &str) -> Self {
+        match self.memory.rewrite_waiting(target, request) {
+            Ok(RewriteResponse::Done { .. }) => {}
+            other => panic!("story: {what}: {other:?}"),
+        }
+        self.settle(what);
         self
     }
 
@@ -617,6 +658,38 @@ impl<C: Command> Then<C> {
         if actual != expected {
             panic!(
                 "story: then_rows {database} `{sql}`:\n  expected {}\n  actual   {}",
+                describe(&expected),
+                describe(&actual)
+            );
+        }
+        self
+    }
+
+    /// `A/id`'s whole history is stored as exactly these entries, archived ones included:
+    /// each event's payload as stored, with sealed values opened as [`Then::then_events`] opens
+    /// them, or `None` for a dropped event in its place ([`Story::rewrite`], [`Story::delete`]).
+    /// An event stored at an older revision matches only if its stored payload equals the
+    /// expected event's.
+    pub fn then_history<A: Aggregate>(
+        mut self,
+        id: &str,
+        entries: impl IntoIterator<Item = Option<A::Event>>,
+    ) -> Self {
+        let stream = StreamId::new(A::NAME, id);
+        let shown = |entry: Option<Json>| entry.unwrap_or_else(|| Json::from(DROPPED));
+        let expected: Vec<Json> =
+            entries.into_iter().map(|entry| shown(entry.map(|e| json(&e)))).collect();
+        let memory = &self.window().story.memory;
+        let stored = memory
+            .events(&stream)
+            .unwrap_or_else(|e| panic!("story: then_history {stream}: reading history: {e}"));
+        let actual: Vec<Json> = stored
+            .into_iter()
+            .map(|event| shown((!event.is_dropped()).then(|| opened(memory, event.payload))))
+            .collect();
+        if actual != expected {
+            panic!(
+                "story: then_history {stream}:\n  expected {}\n  actual   {}",
                 describe(&expected),
                 describe(&actual)
             );

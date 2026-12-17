@@ -227,8 +227,8 @@ fn rows(n: u64) -> String {
 
 // ---- choosing a store outside gesta_iac's command line --------------------------------
 
-/// The store a command of this crate reads (`dev`, `directory seed`, `backfill`): `flag`
-/// (`--state`), else `GESTA_STATE` from the secret sources, else `default`.
+/// The store a command of this crate reads (`dev`, `directory seed`, `backfill`, `rewrite`):
+/// `flag` (`--state`), else `GESTA_STATE` from the secret sources, else `default`.
 pub(crate) async fn selected_store(
     flag: Option<&str>,
     secrets: &Secrets,

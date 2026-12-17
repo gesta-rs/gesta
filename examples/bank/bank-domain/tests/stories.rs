@@ -56,7 +56,7 @@ fn the_model_is_valid() {
 #[test]
 fn a_large_withdrawal_raises_an_alert() {
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: LARGE_WITHDRAWAL - 1 })
         .then_reply(Balance { balance: 5_000 - LARGE_WITHDRAWAL + 1 })
         .then_events::<Account>("a-1", [Withdrew { amount: LARGE_WITHDRAWAL - 1 }])
@@ -72,7 +72,7 @@ fn a_large_withdrawal_raises_an_alert() {
 #[should_panic(expected = "queue ALERTS received")]
 fn an_unasserted_alert_fails_the_story() {
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_000 })
         .then_reply(Balance { balance: 3_000 })
         .then_events::<Account>("a-1", [Withdrew { amount: 2_000 }]);
@@ -88,7 +88,7 @@ fn alerts_are_enqueued_once_per_withdrawal_under_faults() {
         let story = bank()
             .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
-            .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000 }]);
+            .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000, note: None }]);
         let then = story
             .when::<Account, Withdraw>("a-1", Withdraw { amount: 3_000 })
             .then_reply(Balance { balance: 7_000 })
@@ -108,7 +108,10 @@ fn opening_an_account_pays_the_welcome_bonus() {
     bank()
         .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
-        .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+        .then_events::<Account>(
+            "a-1",
+            [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+        )
         .then_view::<AccountSummary>(
             "a-1",
             Summary { owner: Some("ann".into()), balance: WELCOME_BONUS, transactions: 1 },
@@ -121,10 +124,10 @@ fn opening_an_account_pays_the_welcome_bonus() {
 fn history_does_not_retrigger_the_bonus() {
     // `given` events reach views but never policies: no second bonus, nothing to assert.
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100, note: None }])
+        .when::<Account, Deposit>("a-1", Deposit { amount: 5, note: None })
         .then_reply(Balance { balance: 105 })
-        .then_events::<Account>("a-1", [Deposited { amount: 5 }])
+        .then_events::<Account>("a-1", [Deposited { amount: 5, note: None }])
         .then_view::<AccountSummary>(
             "a-1",
             Summary { owner: Some("ann".into()), balance: 105, transactions: 2 },
@@ -136,7 +139,7 @@ fn history_does_not_retrigger_the_bonus() {
 #[test]
 fn withdrawing_more_than_the_balance_is_rejected() {
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 500 })
         .then_rejected(Rejection::InsufficientFunds { balance: 100, requested: 500 })
         .then_events::<Account>("a-1", []);
@@ -147,7 +150,7 @@ fn withdrawing_more_than_the_balance_is_rejected() {
 #[test]
 fn a_transfer_moves_money_to_the_other_account() {
     bank()
-        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100 }])
+        .given::<Account>("ann.1", [opened("ann"), Deposited { amount: 100, note: None }])
         .given::<Account>("bob.1", [opened("bob")])
         .when::<Account, Transfer>("ann.1", Transfer { to: "bob.1".into(), amount: 30 })
         .then_reply(Balance { balance: 70 })
@@ -165,7 +168,7 @@ fn a_transfer_moves_money_to_the_other_account() {
 #[test]
 fn commands_to_an_unopened_account_are_rejected() {
     bank()
-        .when::<Account, Deposit>("nobody", Deposit { amount: 5 })
+        .when::<Account, Deposit>("nobody", Deposit { amount: 5, note: None })
         .then_rejected(Rejection::NotOpen);
 }
 
@@ -174,8 +177,8 @@ fn commands_to_an_unopened_account_are_rejected() {
 fn stories_chain_whens() {
     bank()
         .given::<Account>("a-1", [opened("ann")])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 50 })
-        .then_events::<Account>("a-1", [Deposited { amount: 50 }])
+        .when::<Account, Deposit>("a-1", Deposit { amount: 50, note: None })
+        .then_events::<Account>("a-1", [Deposited { amount: 50, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 20 })
         .then_reply(Balance { balance: 30 })
         .then_events::<Account>("a-1", [Withdrew { amount: 20 }]);
@@ -187,8 +190,8 @@ fn stories_chain_whens() {
 fn resending_a_command_returns_the_original_receipt() {
     bank()
         .given::<Account>("a-1", [opened("ann")])
-        .given_command_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
-        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
+        .given_command_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50, note: None })
+        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50, note: None })
         .then_duplicate()
         .then_reply(Balance { balance: 50 })
         .then_events::<Account>("a-1", [])
@@ -207,8 +210,8 @@ fn resending_a_command_returns_the_original_receipt() {
 fn reusing_a_command_id_for_a_different_command_is_refused() {
     bank()
         .given::<Account>("a-1", [opened("ann")])
-        .given_command_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50 })
-        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 60 })
+        .given_command_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 50, note: None })
+        .when_as::<Account, Deposit>("dep-1", "a-1", Deposit { amount: 60, note: None })
         .then_command_id_reused()
         .then_events::<Account>("a-1", []);
 }
@@ -219,7 +222,7 @@ fn reusing_a_command_id_for_a_different_command_is_refused() {
 fn an_unasserted_event_fails_the_story() {
     let _ = bank()
         .given::<Account>("a-1", [opened("ann")])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 5 });
+        .when::<Account, Deposit>("a-1", Deposit { amount: 5, note: None });
 }
 // ANCHOR_END: unasserted-event
 
@@ -252,8 +255,8 @@ fn an_unasserted_rejection_fails_the_story() {
 fn wrong_events_fail_the_story() {
     let _ = bank()
         .given::<Account>("a-1", [opened("ann")])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
-        .then_events::<Account>("a-1", [Deposited { amount: 6 }]);
+        .when::<Account, Deposit>("a-1", Deposit { amount: 5, note: None })
+        .then_events::<Account>("a-1", [Deposited { amount: 6, note: None }]);
 }
 
 // ANCHOR: bonus-under-faults
@@ -266,7 +269,10 @@ fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
             .with_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
-            .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+            .then_events::<Account>(
+                "a-1",
+                [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+            )
             .then_view::<AccountSummary>(
                 "a-1",
                 Summary { owner: Some("ann".into()), balance: WELCOME_BONUS, transactions: 1 },
@@ -287,10 +293,16 @@ fn the_accounts_projection_lists_every_account() {
     bank()
         .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
         .then_reply(())
-        .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }])
+        .then_events::<Account>(
+            "a-1",
+            [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+        )
         .when::<Account, Open>("b-2", Open { owner: "bob".into(), holder: None })
         .then_reply(())
-        .then_events::<Account>("b-2", [opened("bob"), Deposited { amount: WELCOME_BONUS }])
+        .then_events::<Account>(
+            "b-2",
+            [opened("bob"), Deposited { amount: WELCOME_BONUS, note: None }],
+        )
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 4 })
         .then_reply(Balance { balance: 6 })
         .then_events::<Account>("a-1", [Withdrew { amount: 4 }])
@@ -308,10 +320,10 @@ fn the_accounts_projection_lists_every_account() {
 #[test]
 fn history_reaches_projections() {
     bank()
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100 }])
-        .when::<Account, Deposit>("a-1", Deposit { amount: 5 })
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 100, note: None }])
+        .when::<Account, Deposit>("a-1", Deposit { amount: 5, note: None })
         .then_reply(Balance { balance: 105 })
-        .then_events::<Account>("a-1", [Deposited { amount: 5 }])
+        .then_events::<Account>("a-1", [Deposited { amount: 5, note: None }])
         .then_rows(
             LEDGER,
             ACCOUNTS,
@@ -320,9 +332,9 @@ fn history_reaches_projections() {
 }
 
 fn deposit<C: gesta_core::Command>(then: Then<C>, amount: u64, balance: u64) -> Then<Deposit> {
-    then.when::<Account, Deposit>("a-1", Deposit { amount })
+    then.when::<Account, Deposit>("a-1", Deposit { amount, note: None })
         .then_reply(Balance { balance })
-        .then_events::<Account>("a-1", [Deposited { amount }])
+        .then_events::<Account>("a-1", [Deposited { amount, note: None }])
 }
 
 #[test]
@@ -335,7 +347,10 @@ fn projections_apply_each_event_exactly_once_despite_faults() {
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_reply(())
-            .then_events::<Account>("a-1", [opened("ann"), Deposited { amount: WELCOME_BONUS }]);
+            .then_events::<Account>(
+                "a-1",
+                [opened("ann"), Deposited { amount: WELCOME_BONUS, note: None }],
+            );
         let mut story = deposit(opened, 1, WELCOME_BONUS + 1);
         for amount in 2..=5 {
             story = deposit(story, amount, WELCOME_BONUS + amount * (amount + 1) / 2);
@@ -353,7 +368,7 @@ fn the_consumer_records_each_alert_once() {
     let then = bank()
         .with_faults(Faults { seed: 3, fail_delivery: 0.2, lose_ack: 0.5 })
         .with_limits(Limits { max_attempts: 100, ..Limits::default() })
-        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000 }])
+        .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_500 })
         .then_reply(Balance { balance: 7_500 })
         .then_events::<Account>("a-1", [Withdrew { amount: 2_500 }])

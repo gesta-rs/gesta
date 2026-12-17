@@ -66,6 +66,20 @@ From domain code, a policy forgets with `effects.forget(subject)` and a saga wit
 `cx.forget_self()` forgets the aggregate's own subject in the commit that records `Erased`. The
 command and the shredding succeed or fail together.
 
+## Delete an aggregate instance
+
+```rust snippet="examples/bank/bank-e2e/tests/rewrites.rs#delete-e2e"
+```
+
+A [delete](/concepts/rewriting-history/#delete) removes an instance's history and forgets its own
+subject in one operation: its events become dropped events, its state goes back to `initial()`, and
+the views and projections its events reached drop them too. Declare the aggregate `.deletable()`,
+and give each projection of it a handler that removes its rows. The bank's Worker allows deletes of
+accounts:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#rewrites-hook"
+```
+
 ## Show people their data
 
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#holder"
@@ -130,5 +144,6 @@ to be sure the search reads them. The bank's suite does both
 
 ## What stays in plain text
 
-Ids, keys and subjects; anything a view routes on; and anything stored before the field was sealed.
+Ids, keys and subjects, and anything a view routes on. Anything stored before its field was sealed
+stays plain until a rewrite seals it: see [Retrofitting sealing](/guides/retrofitting-sealing/).
 Seal fields before you store data in them, and keep personal data out of every id.

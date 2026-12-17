@@ -1,0 +1,184 @@
+---
+title: Rewriting history
+description: A declared rewrite keeps, replaces or drops each stored event of an aggregate instance, archived history and every copy included. A delete empties an instance. Both exist to erase data, never to change a shape.
+sidebar:
+  order: 18
+---
+
+A **rewrite** changes an aggregate instance's stored history: for each event, a pure handler keeps
+it, replaces it or drops it. The instance rewrites its own rows and archived segments, then every
+copy the events reached: view inboxes, parked and buffered rows, dead letters, D1 rows and the
+outbox. A **delete** empties an instance.
+
+Both exist to erase data stored by mistake: a field that should have been sealed, a value that
+should never have been kept. Shape changes go through [revisions and
+upcasters](/concepts/revisions-and-upcasters/), which leave history as it is.
+
+## Define a rewrite
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#seal-notes"
+```
+
+A rewrite names the aggregate it rewrites (`Of`) and what it is given (`Input`, `()` for nothing).
+`rewrite` is called once per stored event, in order, and answers:
+
+| Answer | Effect |
+|---|---|
+| `Rewritten::Keep` | the row stays as it is |
+| `Rewritten::Replace(event)` | the row holds `event`, at its kind's current revision |
+| `Rewritten::Drop` | the row becomes a [dropped event](#dropped-events) |
+
+The handler is pure, like `decide`: no clock, no randomness, no I/O, no panics. `Stored` gives it
+the event's `seq`, `kind`, `rev` and meta, the payload exactly as stored (`payload()`), and the
+event decoded through the upcasters (`event()`). The raw payload is for a field the current type
+no longer reads: the bank's `SealNotes` reads a note stored as plain text, which the current
+`Deposited` holds as a `Sealed<String>`.
+
+A replacement that holds a sealed value in its plain form is sealed as a command's is at ingress,
+under a named subject or the aggregate's own. A replacement equal to the stored row leaves it
+untouched, so running a rewrite twice changes nothing the second time.
+
+## Register it
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#register-rewrites"
+```
+
+`ModelBuilder::rewrite::<R>()` registers a rewrite. The model refuses to build when two rewrites
+share a name or when `R::Of` is not hosted.
+
+## Dropped events
+
+A dropped event keeps its `seq` and meta. Its kind is `$gesta:dropped`, its revision 0 and its
+payload `null`. Every fold and consumer skips it, and checkpoints move past it. Versions, the marks
+and groups that name it, and archived segments' ranges stay as they were.
+
+## Keys stay put
+
+A replacement must reach the same view keys as the event it replaces. Otherwise the rewrite fails
+at that event with `RewriteMovesEvent`: moving an event would put old history into a key out of
+order. Keys are plain ids, so erasing data never needs to change them.
+
+## Delete
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#deletable"
+```
+
+`.deletable()` allows deletes of an aggregate. A delete drops every event below a **floor** (no
+rows, no segments), resets the state to `initial()`, removes receipts and timers, and forgets the
+aggregate's [own subject](/concepts/sealed-values/), so every box it sealed stops opening. The
+version stays: a later command starts from `initial()` at that version.
+
+```rust snippet="examples/bank/bank-domain/tests/rewrites.rs#delete-story"
+```
+
+The deleted account opens again, from `initial()`, its version going on from 3. Its view and its
+rows in the ledger start over.
+
+## Projections declare a handler
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#projection-rewrites"
+```
+
+A projection of an aggregate that has a rewrite, or is deletable, must declare a handler with
+`.rewrites::<A>()`, or the model does not build:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#movements-rewrite"
+```
+
+`RewriteOf::rewrite` gets each changed event's old and new versions (`None`: dropped or deleted) and
+adds the statements that turn what `project` made of the old one into what it would make of the
+new. It is pure, like `project`. It runs only on rows `project` made of the old version, exactly
+once, so it may apply a difference:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#accounts-rewrite"
+```
+
+## While an instance rewrites
+
+From the moment it accepts a rewrite until it ends, an instance:
+
+- refuses commands, decisions and records with `503 Rewriting`, `Retry-After: 5`. A delivery to
+  it, such as a policy's command, waits without counting an attempt;
+- sends nothing about its events from its outbox: those deliveries wait until their copies are
+  rewritten;
+- answers reads with the state it had, until the new state is swapped in.
+
+A short history is rewritten inside the request. A longer one runs in steps on the alarm, each a
+transaction or one archive call.
+
+## Every copy
+
+Each view key the changed events reached gets a notice in its lane. It patches its inbox, parked
+and buffered rows and dead letters, rewrites its archived inbox segments, and refolds, serving its
+old state until the new one is swapped in. Each projection gets its handler's statements, applied
+exactly once (a D1 fence, like `project`'s).
+
+A rewrite's receipt carries a [consistency token](/concepts/consistency-tokens/). A read after it
+waits until each key it reached has swapped its new state in. A [watcher](/concepts/live-views/)
+of the instance or a key gets one new state frame after the swap, though the version did not
+change.
+
+Out of reach:
+
+- policies and sagas: what they did has happened, and a saga's state needs a rewrite of its own;
+- queue messages already sent;
+- receipts' replies, until their retention window ends (a delete removes them at once);
+- Durable Object point-in-time recovery and D1 Time Travel, which can restore a database to a
+  moment before the rewrite for up to 30 days;
+- the bytes of deleted and replaced rows, which SQLite leaves in a file's unused space until it
+  reuses it. A query never returns them; only a reader of the raw file sees them. A value sealed
+  at ingress never reaches a file in plain text.
+
+## Send one
+
+```rust snippet="examples/bank/bank-e2e/tests/rewrites.rs#delete-e2e"
+```
+
+`DomainExt::rewrite::<R>(id, &input, rewrite_id)` and `DomainExt::delete::<A>(id, rewrite_id)` send
+one. Awaited, they send the same rewrite id again until the rewrite has ended and return its
+answer: `Done` with the receipt (`changed` counts the events it changed), or `Failed`.
+`.no_wait()` returns as soon as the instance has accepted it. A rewrite id
+is an idempotency key, like a command id. Reusing one for another rewrite or input is refused with
+`409`.
+
+Policies send them with `Effects::rewrite` and `Effects::delete`, declared with `.rewrites::<R>()`
+and `.deletes::<A>()`. Sagas send them with `Steps::rewrite` and `Steps::delete`, and hear each
+outcome once: `#[reply(rewrite = R)]`, `#[rejected(rewrite = R)]` and `#[reply(delete = A)]`.
+
+Over HTTP, `POST /rewrite/{aggregate}/{id}/{rewrite}` and `POST /delete/{aggregate}/{id}` are off
+until the Worker's router allows them:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#rewrites-hook"
+```
+
+## Over every instance: a run
+
+A **rewrite run** rewrites every instance of a type, through the aggregate's
+[directory](/concepts/backfill/): `rewrite start SealNotes --wait`, or
+`POST /_gesta/rewrite/{rewrite}?run={run}` with the input as the body. Each instance rewrites under
+the run, and the run counts what each changed and lists up to 20 that failed. A run's input is the
+same for every instance, so it never names a person: erasing one person's data is a rewrite of
+their instances. Runs carry rewrites, never deletes.
+
+An instance listed after the run passed its directory node is rewritten too, unless all its
+history came later than that, by more than the 60 s clock-drift allowance. Such an instance was
+written after the run began and holds nothing from before it, so it is reported done without
+being held. One first written within those 60 s is rewritten, and can answer its first commands
+with a retryable `503 Rewriting` while it is.
+
+## When a rewrite fails
+
+A replacement that moves an event to other keys, or one over the value cap, ends the rewrite
+failed: `422 RewriteFailed { error, changed }`. So does a handler that panics in a background step;
+inside the request, a panic answers `500` and records nothing. The events a failed rewrite already
+rewrote stay rewritten; each page is valid on its own. Fix the code and send the rewrite again
+under a new id: it changes only what is still wrong.
+
+## Specify it with a story
+
+```rust snippet="examples/bank/bank-domain/tests/rewrites.rs#seal-notes-story"
+```
+
+`Story::rewrite::<R>(id, &input)` and `Story::delete::<A>(id)` run one to its end between steps.
+`Then::then_history` asserts an instance's whole stored history, archived segments included: each
+event as stored, with sealed values opened, and `None` for a dropped event.

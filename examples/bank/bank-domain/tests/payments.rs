@@ -44,7 +44,7 @@ fn a_payment_debits_the_payer_and_credits_the_payee() {
     let then = bank()
         .given::<Account>(
             "ann.1",
-            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100, note: None }],
         )
         .given::<Account>("bob.1", [Opened { owner: "bob".into(), holder: None }])
         .when_as::<Account, Pay>(
@@ -84,7 +84,7 @@ fn a_payment_the_payer_cannot_afford_fails() {
     let then = bank()
         .given::<Account>(
             "ann.1",
-            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100, note: None }],
         )
         .given::<Account>("bob.1", [Opened { owner: "bob".into(), holder: None }])
         .when_as::<Account, Pay>(
@@ -131,7 +131,7 @@ fn a_payee_opened_late_is_paid_on_a_retry() {
     let then = bank()
         .given::<Account>(
             "ann.1",
-            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100, note: None }],
         )
         .when_as::<Account, Pay>(
             "pay-1",
@@ -156,7 +156,10 @@ fn a_payee_opened_late_is_paid_on_a_retry() {
         .then_reply(())
         .then_events::<Account>(
             "cy.1",
-            [Opened { owner: "cy".into(), holder: None }, Deposited { amount: WELCOME_BONUS }],
+            [
+                Opened { owner: "cy".into(), holder: None },
+                Deposited { amount: WELCOME_BONUS, note: None },
+            ],
         )
         // The retry is due: the credit goes through.
         .wait(PAYMENT_RETRY)
@@ -173,7 +176,7 @@ fn a_payee_never_opened_is_refunded_at_the_deadline() {
     let mut then = bank()
         .given::<Account>(
             "ann.1",
-            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100 }],
+            [Opened { owner: "ann".into(), holder: None }, Deposited { amount: 100, note: None }],
         )
         .when_as::<Account, Pay>(
             "pay-1",

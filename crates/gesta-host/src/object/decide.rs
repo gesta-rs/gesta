@@ -48,6 +48,7 @@ impl Object {
             if self.is_held(conn)? {
                 return Ok(Applied::new(ReadAnswer::Held));
             }
+            self.refuse_if_rewriting(conn)?;
             let current = self.load_aggregate(conn, kit)?;
             Ok(Applied::new(ReadAnswer::Read {
                 state: Some(current.state),
@@ -114,6 +115,7 @@ impl Object {
             if !pending.is_empty() {
                 return Ok(Applied::new(Hold::Pending));
             }
+            self.refuse_if_rewriting(conn)?;
             let reads = match reads {
                 Some(reads) if !self.is_held(conn)? => reads,
                 _ => return Ok(Applied::new(Hold::Held)),
@@ -299,6 +301,7 @@ impl Object {
             if self.is_held(conn)? {
                 return Ok(Applied::new(PrepareAnswer::Held));
             }
+            self.refuse_if_rewriting(conn)?;
             let current = self.load_aggregate(conn, kit)?;
             if current.version != prepare.part.version {
                 return Ok(Applied::new(PrepareAnswer::Conflict { version: current.version }));

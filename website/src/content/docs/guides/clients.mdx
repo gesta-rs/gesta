@@ -95,6 +95,17 @@ subject for good. `Http` sends both through the admin routes (`POST /_gesta/reve
 through `GET /view/{view}/{key}?reveal=1`, which the Worker serves only behind its
 `Router::reveal_views` hook. See [Sealed values](/concepts/sealed-values/#reveal).
 
+## Rewrite and delete
+
+`rewrite::<R>(id, &input, rewrite_id)` sends a [rewrite](/concepts/rewriting-history/) to one
+instance, and `delete::<A>(id, rewrite_id)` deletes one. Awaited, each sends its rewrite id again
+until the instance has finished, honouring `503 Rewriting`'s `Retry-After`, and answers
+`RewriteResponse::Done` with the receipt or `Failed` with the error; `.no_wait()` answers once the
+instance has accepted it. A rewrite id is an idempotency key: another rewrite or input under it is
+`RewriteIdReused`. `rewrite_history(&request)` is the untyped call. `Http` sends them to
+`POST /rewrite/…` and `POST /delete/…`, which a Worker serves only behind its `Router::rewrites`
+hook.
+
 ## Watch
 
 `gesta_host::Watch` sits beside `Domain`: `watch(&address, mode, cursor, after)` opens a watch of
@@ -115,5 +126,7 @@ are listed on [Status codes](/reference/status-codes/#from-a-native-client-gesta
 `Http` also calls a Worker's `/_gesta/*` routes, which a Worker exposes with `Router::admin`; the
 bank sets `GESTA_ADMIN`. `manifest`, `dead_letters`, `pending`, `storage` and `events` read an
 object's internals. `backfill` and `backfill_status` start and follow a
-[backfill](/concepts/backfill/) run. `touch` wakes objects by their Durable Object ids. The
+[backfill](/concepts/backfill/) run, and `rewrite_run` and `rewrite_run_status` a
+[rewrite run](/concepts/rewriting-history/#over-every-instance-a-run). `touch` wakes objects by their
+Durable Object ids. The
 [HTTP API](/reference/http-api/) lists every route.

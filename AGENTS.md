@@ -70,12 +70,12 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 - **Watch**: a WebSocket to a view key or an aggregate instance, held by its object. It sends
   **frames**: `state` (the target's state after a change), `events` (a page of its log, archived
   segments included) and `live` (the replay reached the end). Its **cursor** is what the watcher has
-  received (`{rev}.{version}`, or a position); a watch opened from it resumes without a gap. Frames
-  are at least once, and every watcher drops the ones its cursor covers. The **push pass** runs after
-  every committed transaction that wrote: it plans each socket's frames from the object's **point**
-  (`rev`, `version`) and its attachment, which holds the cursor, so a watch writes no rows and
-  survives hibernation. A socket closes with `4001` at `GESTA_WATCH_MAX_AGE_MS`, and the client
-  resumes. `Watch` and `Watcher` sit beside `Domain`, implemented by `Memory` and `Http`. Over
+  received (`{rev}.{version}.{rewrites}`, or a position); a watch opened from it resumes without a
+  gap. Frames are at least once, and every watcher drops the ones its cursor covers. The **push
+  pass** runs after every committed transaction that wrote: it plans each socket's frames from the
+  object's **point** (`rev`, `version`, `rewrites`) and its attachment, which holds the cursor, so
+  a watch writes no rows and survives hibernation. A socket closes with `4001` at
+  `GESTA_WATCH_MAX_AGE_MS`, and the client resumes. `Watch` and `Watcher` sit beside `Domain`, implemented by `Memory` and `Http`. Over
   HTTP, an aggregate's watch needs the router's `watch_aggregates` hook and a view key's events
   watch its `watch_view_events` hook; a view key's state watch needs none.
 - **Sealed value**: personal data in a `Sealed<T>` field. A client sends it `plain`; the aggregate's
@@ -90,6 +90,25 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   `Effects::forget`, `Cx::forget_self`). Every box stays where it is and no longer opens; sealing
   under the subject again is refused with 410. **Reveal**: open boxes outside domain code, always
   asking the key's holder.
+- **Rewrite**: a declared, pure handler (`Rewrite`) that keeps, replaces or drops each stored event
+  of one aggregate instance, to erase data, never to change a shape. The instance rewrites its rows
+  and archived segments, then every copy its events reached: outbox and held rows, dead letters,
+  view keys' inboxes, parked and merge rows, and D1 rows through each projection's `RewriteOf`
+  handler. Until it ends, the instance refuses commands and decisions with 503 `Rewriting` and
+  answers reads with its old state. Policies and sagas are not told. A replacement must reach the
+  same view keys as its event (`RewriteMovesEvent`).
+- **Dropped event**: what a rewrite's `Drop` leaves: the row keeps its `seq` and meta, with kind
+  `$gesta:dropped`, revision 0 and a `null` payload. Folds and consumers skip it, so versions,
+  marks, groups and segment ranges hold.
+- **Delete**: the built-in rewrite `$delete` of a `.deletable()` aggregate. It drops every event at
+  or below a **floor** (no rows, no segments), resets the state to `initial()`, removes receipts
+  and timers and forgets the own subject; the version stays.
+- **Rewrite run**: one rewrite of every instance of a type, a pass down the directory
+  (`{Model}.run:rewrite/{Rewrite}.{run}`), started by `POST /_gesta/rewrite/{rewrite}?run=` or
+  `rewrite start`. Each instance rewrites under the reserved id `~run:{Rewrite}.{run}`.
+- **Generation**: an archived segment is never changed in place. A rewrite writes the next
+  generation's key (`….g{n}.jsonl`), swaps it into `gesta_segments`, and queues the old key in
+  `gesta_garbage`, deleted once R2 confirms.
 
 **Infrastructure** (`gesta-iac`, `gesta-iac-cloudflare`):
 
@@ -146,7 +165,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 |---|---|---|
 | `crates/gesta-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
 | `crates/gesta-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
-| `crates/gesta-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys. |
+| `crates/gesta-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys, rewrites and deletes. |
 | `crates/gesta-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
 | `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker, and watches over WebSockets (`HttpWatcher`, on tokio-tungstenite). |
 | `crates/gesta-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
@@ -189,8 +208,10 @@ stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a run
 - **Everything a client sends is untrusted**: command ids (the `~` prefix is reserved for policies),
   tokens (capped at 16 KiB and 512 marks), stamps (refused beyond `max_drift`), sizes and counts.
   Validate in shared code (`gesta-host`), never in one platform.
-- **Stored history is never rewritten.** Shape changes go through revisions and upcasters; object
-  schema changes bump `SCHEMA_VERSION` and upgrade in place on first touch, refusing newer schemas.
+- **Stored history is rewritten only by a declared rewrite or a delete, never to change a shape.**
+  Shape changes go through revisions and upcasters; object schema changes bump `SCHEMA_VERSION` and
+  upgrade in place on first touch, refusing newer schemas. A rewrite writes a new generation of an
+  archived segment, never over the old one.
 - **Behaviour that could differ by platform belongs in the conformance suite**, which runs in memory
   and over HTTP against the conformance Worker.
 - **Caps fail cleanly before the platform does**: values, messages, commits and storage are checked
@@ -250,8 +271,10 @@ cargo test --workspace
 ```
 
 CI (`.github/workflows/ci.yml`) runs this rung on every push to `main` and every pull request. It
-also clippies `bank-worker` with `late-consumers`, checks that `core`, `host`, `state` and the bank's
-domain bring no tokio, mio or getrandom into wasm, and builds the site. The tests run in three jobs:
+also clippies `bank-worker` with `late-consumers`, and the bank with `sealed-notes`, whose rewrite
+stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites`); checks that
+`core`, `host`, `state` and the bank's domain bring no tokio, mio or getrandom into wasm; and builds
+the site. The tests run in three jobs:
 `gesta-memory`, `gesta-docs` and the rest. A push to `main` whose jobs all pass publishes the site to
 https://nrf110.github.io/gesta/. The other two rungs stay manual.
 

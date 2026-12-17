@@ -504,7 +504,8 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 
 /// The command line for a Cloudflare stack: [`gesta_iac::Runner`]'s commands with this
 /// crate's providers, plus `dev`, which looks secrets up through the same sources, and
-/// `directory seed` and `backfill start|status`, which reach a deployed model's admin routes.
+/// `directory seed`, `backfill start|status` and `rewrite start|status`, which reach a deployed
+/// model's admin routes.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
@@ -556,9 +557,9 @@ impl Runner {
         self
     }
 
-    /// The secret whose value `directory seed` and `backfill` send as `Authorization: Bearer`,
-    /// for a Worker that guards its admin routes with a key. Looked up through the secret
-    /// sources; when none holds it, the commands send no key.
+    /// The secret whose value `directory seed`, `backfill` and `rewrite` send as
+    /// `Authorization: Bearer`, for a Worker that guards its admin routes with a key. Looked up
+    /// through the secret sources; when none holds it, the commands send no key.
     pub fn admin_key(mut self, secret: impl Into<String>) -> Self {
         self.admin_key = Some(secret.into());
         self

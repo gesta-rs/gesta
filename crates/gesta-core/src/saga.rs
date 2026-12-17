@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     Address, Aggregate, Command, Decision, Envelope, Handles, Json, Keys, KitError, Millis,
-    ObjectKind, StreamId, When,
+    ObjectKind, Rewrite, RewriteDone, RewriteFailure, StreamId, When,
     decision::PendingDecide,
-    domain::{PendingSend, check_timer_key},
+    domain::{PendingRewrite, PendingSend, check_timer_key},
     json::reserved_id,
     kit::{
         ConsumerKit, Mark, Message, Outcome, Outgoing, Reaction, SendMeta, StoredEvent, Timer,
@@ -80,12 +80,40 @@ pub trait SagaSends<C: Command>: Saga {
     );
 }
 
+/// What a saga does with the outcome of rewrite `R`, which it sends with [`Steps::rewrite`] to
+/// instance `id` of `R::Of` with `input`. Each is answered once, finished: by exactly one of the
+/// two, in the order the saga hears them. A rewrite still running is not an outcome.
+pub trait SagaRewrites<R: Rewrite>: Saga {
+    fn on_rewritten(
+        state: &mut Self::State,
+        id: &str,
+        input: &R::Input,
+        done: &RewriteDone,
+        steps: &mut Steps,
+    );
+
+    fn on_rewrite_failed(
+        state: &mut Self::State,
+        id: &str,
+        input: &R::Input,
+        failure: &RewriteFailure,
+        steps: &mut Steps,
+    );
+}
+
+/// What a saga does once a delete of aggregate `A`'s instance `id`, which it sent with
+/// [`Steps::delete`], is done. A delete does not fail.
+pub trait SagaDeletes<A: Aggregate>: Saga {
+    fn on_deleted(state: &mut Self::State, id: &str, done: &RewriteDone, steps: &mut Steps);
+}
+
 /// What a saga's step wants done: commands to send, timers to set or cancel, and whether the saga
 /// is finished. Staged in the same transaction as the step's new state.
 #[derive(Debug, Default)]
 pub struct Steps {
     sends: Vec<PendingSend>,
     decides: Vec<PendingDecide>,
+    rewrites: Vec<PendingRewrite>,
     timers: Vec<StepTimer>,
     forgets: Vec<String>,
     finished: bool,
@@ -131,6 +159,25 @@ impl Steps {
                 self.error.get_or_insert(error);
             }
         }
+    }
+
+    /// Rewrite `R::Of`'s instance `id` with `input` ([`crate::Rewrite`]; declare it with
+    /// [`SagaBuilder::rewrites`]). Its id is numbered as a send's is. It waits in the instance's
+    /// lane while the rewrite runs, and its outcome comes back through [`SagaRewrites`] once it
+    /// is done or failed.
+    pub fn rewrite<R: Rewrite>(&mut self, id: impl Into<String>, input: &R::Input) {
+        match PendingRewrite::new::<R>(id, input) {
+            Ok(rewrite) => self.rewrites.push(rewrite),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+    }
+
+    /// Delete aggregate `A`'s instance `id` ([`crate::DELETE_REWRITE`]; declare it with
+    /// [`SagaBuilder::deletes`]), heard through [`SagaDeletes`] once it is done.
+    pub fn delete<A: Aggregate>(&mut self, id: impl Into<String>) {
+        self.rewrites.push(PendingRewrite::delete::<A>(id));
     }
 
     /// Fire [`Saga::on_timeout`] with `key` at `when`, unless it is cancelled first. Scheduling a
@@ -245,11 +292,13 @@ pub struct SagaBuilder<S: Saga> {
     pub(crate) sends: Vec<(&'static str, &'static str, OutcomeFn<S>)>,
     /// (decision, its command, the command's outcome).
     pub(crate) decides: Vec<(&'static str, &'static str, OutcomeFn<S>)>,
+    /// (aggregate, rewrite or [`crate::DELETE_REWRITE`], the outcome).
+    pub(crate) rewrites: Vec<(&'static str, &'static str, OutcomeFn<S>)>,
 }
 
 impl<S: Saga> SagaBuilder<S> {
     pub(crate) fn new() -> Self {
-        Self { sources: Vec::new(), sends: Vec::new(), decides: Vec::new() }
+        Self { sources: Vec::new(), sends: Vec::new(), decides: Vec::new(), rewrites: Vec::new() }
     }
 
     /// Read events of aggregate `A` with `<S as SagaOf<A>>`.
@@ -296,6 +345,98 @@ impl<S: Saga> SagaBuilder<S> {
         self.decides.push((D::NAME, command, outcome::<S, D::Command>()));
         self
     }
+
+    /// Declare that this saga rewrites `R::Of`'s instances with `R` ([`Steps::rewrite`]), and
+    /// hears each outcome with `<S as SagaRewrites<R>>`. The model must register `R`.
+    pub fn rewrites<R>(mut self) -> Self
+    where
+        R: Rewrite,
+        S: SagaRewrites<R>,
+    {
+        self.rewrites.push((<R::Of as Aggregate>::NAME, R::NAME, rewrite_outcome::<S, R>()));
+        self
+    }
+
+    /// Declare that this saga deletes `A`'s instances ([`Steps::delete`]), and hears each with
+    /// `<S as SagaDeletes<A>>`. `A` must be declared `.deletable()`.
+    pub fn deletes<A>(mut self) -> Self
+    where
+        A: Aggregate,
+        S: SagaDeletes<A>,
+    {
+        self.rewrites.push((A::NAME, crate::DELETE_REWRITE, delete_outcome::<S, A>()));
+        self
+    }
+}
+
+/// The instance a saga's rewrite went to, and its input: the payload of its outcome.
+#[derive(serde::Deserialize)]
+struct SentRewrite<I> {
+    id: String,
+    input: I,
+}
+
+fn decode_sent<I: DeserializeOwned>(
+    name: &str,
+    payload: &Json,
+) -> Result<SentRewrite<I>, KitError> {
+    serde_json::from_value(payload.clone()).map_err(|error| KitError::decode(name, error))
+}
+
+fn decode_done(name: &str, reply: &Json) -> Result<RewriteDone, KitError> {
+    serde_json::from_value(reply.clone())
+        .map_err(|error| KitError::decode(format!("{name} receipt"), error))
+}
+
+/// How saga `S` hears the outcome of rewrite `R`.
+fn rewrite_outcome<S, R>() -> OutcomeFn<S>
+where
+    S: SagaRewrites<R>,
+    R: Rewrite,
+{
+    Box::new(|state, payload, outcome, steps| {
+        let sent: SentRewrite<R::Input> = decode_sent(R::NAME, payload)?;
+        match outcome {
+            Outcome::Accepted { reply, .. } => {
+                let done = decode_done(R::NAME, reply)?;
+                <S as SagaRewrites<R>>::on_rewritten(state, &sent.id, &sent.input, &done, steps);
+            }
+            Outcome::Rejected { rejection } => {
+                let failure: RewriteFailure = serde_json::from_value(rejection.clone())
+                    .map_err(|error| KitError::decode(format!("{} failure", R::NAME), error))?;
+                <S as SagaRewrites<R>>::on_rewrite_failed(
+                    state,
+                    &sent.id,
+                    &sent.input,
+                    &failure,
+                    steps,
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// How saga `S` hears that a delete of an instance of `A` is done.
+fn delete_outcome<S, A>() -> OutcomeFn<S>
+where
+    S: SagaDeletes<A>,
+    A: Aggregate,
+{
+    Box::new(|state, payload, outcome, steps| {
+        let sent: SentRewrite<Json> = decode_sent(crate::DELETE_REWRITE, payload)?;
+        match outcome {
+            Outcome::Accepted { reply, .. } => {
+                let done = decode_done(crate::DELETE_REWRITE, reply)?;
+                <S as SagaDeletes<A>>::on_deleted(state, &sent.id, &done, steps);
+                Ok(())
+            }
+            Outcome::Rejected { .. } => Err(KitError::UnknownOutcome {
+                saga: S::NAME.into(),
+                command: crate::outcome_name(A::NAME, "a failed delete"),
+            }),
+        }
+    })
 }
 
 /// How saga `S` hears the outcome of command `C`.
@@ -329,8 +470,10 @@ pub(crate) struct SagaKit<S: Saga> {
     pub(crate) sends: BTreeSet<(&'static str, &'static str)>,
     /// Declared decisions.
     pub(crate) decides: BTreeSet<&'static str>,
-    /// Outcome handlers, by command name.
-    pub(crate) outcomes: BTreeMap<&'static str, OutcomeFn<S>>,
+    /// Declared rewrites and deletes: (aggregate, rewrite or [`crate::DELETE_REWRITE`]).
+    pub(crate) rewrites: BTreeSet<(&'static str, &'static str)>,
+    /// Outcome handlers, by command name, or [`crate::outcome_name`] for a rewrite's.
+    pub(crate) outcomes: BTreeMap<String, OutcomeFn<S>>,
     pub(crate) _marker: PhantomData<fn() -> S>,
 }
 
@@ -396,6 +539,11 @@ impl<S: Saga> SagaKit<S> {
                 ..SendMeta::default()
             };
             reaction.outbox.push(decide.outgoing(S::NAME, &self.decides, meta)?);
+        }
+        for rewrite in steps.rewrites {
+            let id = reserved_id(&["saga", S::NAME, key, &record.sent.to_string()]);
+            record.sent = record.sent.saturating_add(1);
+            reaction.outbox.push(rewrite.outgoing(S::NAME, &self.rewrites, id)?);
         }
         for subject in steps.forgets {
             reaction.outbox.push(Outgoing {
@@ -488,7 +636,7 @@ impl<S: Saga> ConsumerKit for SagaKit<S> {
                 aggregate: source.aggregate.clone(),
             })?;
         let mut record = SagaRecord::decode(stored)?;
-        if record.finished {
+        if record.finished || event.is_dropped() {
             return Ok(Reaction::default());
         }
         let mut state = Self::state(&record)?;

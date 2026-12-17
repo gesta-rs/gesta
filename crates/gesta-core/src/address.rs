@@ -135,13 +135,16 @@ impl Address {
         Self::new(ObjectKind::Key, "s", subject)
     }
 
-    /// The backfill run of a route target (`view:Name` or `projection:Name`): `run:view/Name`.
+    /// The run of a route target (`view:Name` or `projection:Name`): `run:view/Name`; or of a
+    /// rewrite run's target (`rewrite:{Rewrite}.{run}`): `run:rewrite/{Rewrite}.{run}`.
     pub fn run(target: &str) -> Option<Self> {
         let (kind, name) = target.split_once(':')?;
-        matches!(kind, "view" | "projection").then(|| Self::new(ObjectKind::Run, kind, name))
+        matches!(kind, "view" | "projection" | "rewrite")
+            .then(|| Self::new(ObjectKind::Run, kind, name))
     }
 
-    /// The route target of a run's address: `view:Name` or `projection:Name`.
+    /// The target of a run's address: `view:Name`, `projection:Name` or, for a rewrite run,
+    /// `rewrite:{Rewrite}.{run}` ([`crate::rewrite_target`]).
     pub fn run_target(&self) -> Option<String> {
         (self.kind == ObjectKind::Run).then(|| format!("{}:{}", self.name, self.key))
     }

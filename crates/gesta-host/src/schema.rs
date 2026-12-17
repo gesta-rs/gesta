@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `gesta_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -41,11 +41,26 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
             "ALTER TABLE gesta_events ADD COLUMN decision TEXT",
         ],
     ),
+    // Rewriting history: nine new tables, created above, an aggregate's floor (a delete's) and a
+    // count of the rewrites the state has folded in. `gesta_meta` is the only table old enough
+    // to alter: it is as old as schema 1.
+    (
+        8,
+        &[
+            "ALTER TABLE gesta_meta ADD COLUMN floor INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE gesta_meta ADD COLUMN rewrites INTEGER NOT NULL DEFAULT 0",
+        ],
+    ),
 ];
 
 /// Run after [`STATEMENTS`] and any upgrade, on every object: what needs the newest columns.
-pub(crate) const INDEXES: &[&str] =
-    &["CREATE INDEX IF NOT EXISTS gesta_outbox_lane ON gesta_outbox (lane, id)"];
+pub(crate) const INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS gesta_outbox_lane ON gesta_outbox (lane, id)",
+    // The rewrite in progress, asked by every command and drain: partial, so it holds one row at
+    // most. A query uses it only if it repeats this `WHERE` word for word.
+    "CREATE INDEX IF NOT EXISTS gesta_rewrites_active ON gesta_rewrites (id)
+     WHERE state NOT IN ('done', 'failed')",
+];
 
 /// Run one at a time (Durable Objects bind parameters only to the last statement of a batch).
 pub(crate) const STATEMENTS: &[&str] = &[
@@ -61,7 +76,9 @@ pub(crate) const STATEMENTS: &[&str] = &[
         state TEXT NOT NULL,
         state_rev INTEGER NOT NULL,
         hlc INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0
+        attempts INTEGER NOT NULL DEFAULT 0,
+        floor INTEGER NOT NULL DEFAULT 0,
+        rewrites INTEGER NOT NULL DEFAULT 0
     )",
     // Aggregates: the event log. `seq` is the stream position, starting at 1.
     "CREATE TABLE IF NOT EXISTS gesta_events (
@@ -304,6 +321,21 @@ pub(crate) const STATEMENTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS gesta_late (
         source TEXT PRIMARY KEY
     )",
+    // Directory nodes: a rewrite run's input, kept for instances listed after its pass.
+    "CREATE TABLE IF NOT EXISTS gesta_run_input (
+        target TEXT PRIMARY KEY,
+        input TEXT NOT NULL
+    )",
+    // Directory nodes and runs: a rewrite run's failures, per child that reported any: how many,
+    // and the first ones (JSON).
+    "CREATE TABLE IF NOT EXISTS gesta_run_failed (
+        target TEXT NOT NULL,
+        pass INTEGER NOT NULL,
+        child TEXT NOT NULL,
+        failed INTEGER NOT NULL,
+        failures TEXT NOT NULL,
+        PRIMARY KEY (target, pass, child)
+    )",
     // Aggregates and key objects: the data keys of sealed values, by subject (`o:{object}` or
     // `s:{subject}`), each wrapped by the root key `root` names. A forgotten key keeps its subject
     // and `forgotten_at`, and nothing else: a tombstone, kept for good.
@@ -345,6 +377,100 @@ pub(crate) const STATEMENTS: &[&str] = &[
         tx TEXT NOT NULL,
         grp TEXT NOT NULL,
         PRIMARY KEY (source, seq)
+    )",
+    // Aggregates: rewrites of this instance's history, each kept for the receipt retention window
+    // so a resend of its id gets the same answer. The input is blanked once it is done or failed.
+    "CREATE TABLE IF NOT EXISTS gesta_rewrites (
+        id TEXT PRIMARY KEY,
+        rewrite TEXT NOT NULL,
+        input TEXT,
+        fingerprint TEXT,
+        state TEXT NOT NULL,
+        through INTEGER NOT NULL,
+        cursor INTEGER NOT NULL,
+        changed INTEGER NOT NULL,
+        copying TEXT,
+        pending_key TEXT,
+        state_json TEXT,
+        error TEXT,
+        token TEXT,
+        at INTEGER NOT NULL,
+        finished INTEGER
+    )",
+    // Aggregates: the new row of each event the running rewrite changed, by seq, so its copies
+    // (outbox, held and dead rows) are rewritten to the very row stored. Cleared when it ends.
+    "CREATE TABLE IF NOT EXISTS gesta_rewrite_changes (
+        seq INTEGER PRIMARY KEY,
+        event TEXT NOT NULL
+    )",
+    // Aggregates: each view key the running rewrite sent a notice of what it changed, told once
+    // more when the rewrite has no more to say. Cleared when it ends.
+    "CREATE TABLE IF NOT EXISTS gesta_rewrite_reached (
+        id INTEGER PRIMARY KEY,
+        target TEXT NOT NULL UNIQUE
+    )",
+    // Objects with an archive: keys of segment generations nothing refers to any more, deleted
+    // by the `garbage` job. A row goes only once the archive confirms the delete.
+    "CREATE TABLE IF NOT EXISTS gesta_garbage (
+        key TEXT PRIMARY KEY,
+        at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0
+    )",
+    // View keys: the sources each archived inbox segment holds, with their lowest and highest
+    // seq, written when the segment is planned. A segment with no rows predates schema 8.
+    "CREATE TABLE IF NOT EXISTS gesta_segment_sources (
+        log TEXT NOT NULL,
+        first INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        low INTEGER NOT NULL,
+        high INTEGER NOT NULL,
+        PRIMARY KEY (log, first, source)
+    )",
+    // View keys: a source's rewritten event (`low` = `high`, `event` its new version) or dropped
+    // range (`event` NULL) that archived inbox segment `segment` (its `first`) may hold, until
+    // the key's pass rewrites that segment into its next generation.
+    "CREATE TABLE IF NOT EXISTS gesta_rewrite_pending (
+        segment INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        low INTEGER NOT NULL,
+        high INTEGER NOT NULL,
+        event TEXT,
+        PRIMARY KEY (segment, source, low, high)
+    )",
+    // View keys: the rewrites of each source the key heard of: how many notices with something
+    // to patch it heard, how many of those a swapped pass folded, whether it heard the last
+    // (`done`), and, for a delete, the seq through which it has dropped the source's events.
+    // A rewrite folded whole moves to `gesta_rewritten_at`.
+    "CREATE TABLE IF NOT EXISTS gesta_rewrite_heard (
+        source TEXT NOT NULL,
+        rewrite TEXT NOT NULL,
+        heard INTEGER NOT NULL,
+        folded INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0,
+        dropped INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (source, rewrite)
+    )",
+    // Merging view keys: the highest ordinal of a rewrite each feed's source sent a notice of.
+    // A pull answer from fewer rewrites was read before it, and is dropped. Cleared with the
+    // feeds when the merge finishes.
+    "CREATE TABLE IF NOT EXISTS gesta_feed_rewrites (
+        source TEXT PRIMARY KEY,
+        ordinal INTEGER NOT NULL
+    )",
+    // View keys: the refold of a rewrite pass, staged while reads keep the old state.
+    "CREATE TABLE IF NOT EXISTS gesta_rewrite_pass (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        through INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        rewrites TEXT NOT NULL
+    )",
+    // View keys: each rewrite a swapped pass covered, for tokens that wait on it, pruned after
+    // the receipt retention window.
+    "CREATE TABLE IF NOT EXISTS gesta_rewritten_at (
+        source TEXT NOT NULL,
+        rewrite TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (source, rewrite)
     )",
     // Everyone: messages that could not be delivered.
     "CREATE TABLE IF NOT EXISTS gesta_dead (

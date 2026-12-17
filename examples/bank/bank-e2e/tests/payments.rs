@@ -50,7 +50,8 @@ async fn open(bank: &Http, id: &str) {
 }
 
 async fn deposit(bank: &Http, id: &str, amount: u64) {
-    let sent = bank.send::<Account, Deposit>(id, &Deposit { amount }, fresh("dep")).await;
+    let sent =
+        bank.send::<Account, Deposit>(id, &Deposit { amount, note: None }, fresh("dep")).await;
     assert!(matches!(sent, Ok(Sent::Accepted { .. })), "deposit {id}: {sent:?}");
 }
 

@@ -57,7 +57,8 @@ async fn open(bank: &Http, id: &str, owner: &str) {
 }
 
 async fn deposit(bank: &Http, id: &str, amount: u64) {
-    let sent = bank.send::<Account, Deposit>(id, &Deposit { amount }, fresh("dep")).await;
+    let sent =
+        bank.send::<Account, Deposit>(id, &Deposit { amount, note: None }, fresh("dep")).await;
     assert!(matches!(sent, Ok(Sent::Accepted { .. })), "deposit {id}: {sent:?}");
 }
 
@@ -180,7 +181,7 @@ async fn an_accounts_events_replay_across_archived_segments_then_follow() {
     let (followed, _, _) = events_until(&mut watcher, |events, _| !events.is_empty()).await;
     assert_eq!(followed.len(), 1, "{followed:?}");
     assert_eq!(followed[0].0, last + 1);
-    assert!(matches!(followed[0].1, AccountEvent::Deposited { amount: 7 }), "{followed:?}");
+    assert!(matches!(followed[0].1, AccountEvent::Deposited { amount: 7, .. }), "{followed:?}");
 }
 
 #[tokio::test]

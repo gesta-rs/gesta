@@ -63,6 +63,58 @@ pub struct Receipt {
     pub parts: Vec<Part>,
 }
 
+/// A rewrite of one aggregate instance's stored history ([`gesta_core::Rewrite`]), or its
+/// delete ([`gesta_core::DELETE_REWRITE`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RewriteRequest {
+    /// The rewrite's name, or `$delete`.
+    pub rewrite: String,
+    /// What the rewrite is given (`null` for a delete). Blanked once the rewrite ends.
+    pub input: Json,
+    /// The rewrite's id: resending it answers what it answered. Callers may not use `~`.
+    pub id: String,
+}
+
+/// How an instance answered a [`RewriteRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RewriteResponse {
+    /// Every event, copy and the state are rewritten. `200`.
+    Done { receipt: RewriteReceipt },
+    /// Recorded, and running in the background: send the id again for the outcome. `202`.
+    Accepted { progress: RewriteProgress },
+    /// Stopped at an event it could not rewrite. Events already rewritten stay rewritten; a
+    /// fixed rewrite under a new id converges. `422`.
+    Failed { error: String, changed: u64 },
+    /// The id was already used with another rewrite or input. `409`.
+    RewriteIdReused { id: String },
+}
+
+/// Proof that a rewrite is done. Resending its id returns the same receipt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RewriteReceipt {
+    pub stream: StreamId,
+    pub rewrite_id: String,
+    /// How many events it replaced or dropped.
+    pub changed: u64,
+    /// Consistency token ([`crate::Token`], encoded).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+}
+
+/// How far a rewrite running in the background has come ([`RewriteResponse::Accepted`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RewriteProgress {
+    pub rewrite_id: String,
+    /// `waiting`, `running`, `copies` or `refold`.
+    pub state: String,
+    /// The last position handled, of the history or of the refold.
+    pub cursor: u64,
+    /// The version the instance had when the rewrite was accepted: it rewrites up to here.
+    pub through: u64,
+    pub changed: u64,
+}
+
 /// What a decision recorded on one instance ([`Receipt::parts`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
@@ -124,7 +176,10 @@ pub enum RunState {
     Discovering,
     /// A merge target's go pass: its barrier has passed, and keys merge what was fed to them.
     Merging,
-    /// Every source has caught up.
+    /// A rewrite run's pass is walking the directory: instances are rewriting their history.
+    Rewriting,
+    /// Every source has caught up, or every instance a rewrite run reached has rewritten its
+    /// history and staged its notices.
     Complete,
 }
 
@@ -157,6 +212,10 @@ pub struct RunStatus {
     /// key (by day, region or hash) and sum the parts on read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot: Vec<HotKey>,
+    /// A rewrite run's failed instances, the first 20 by id. Each pass's `counts.failed` counts
+    /// them all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<gesta_core::RunFailure>,
 }
 
 /// What waking many objects found ([`crate::Object::touch`] on each): how many exist and were
@@ -197,6 +256,10 @@ pub struct PullAnswer {
     pub events: Vec<StoredEvent>,
     pub reached: u64,
     pub done: bool,
+    /// How many rewrites of its history the source had folded when it answered: a key that
+    /// has heard of a later one drops the answer and pulls again.
+    #[serde(default)]
+    pub rewrites: u64,
 }
 
 /// One outbox row on the wire. `id` is only meaningful to the sender.
@@ -240,6 +303,22 @@ impl ItemOutcome {
         ItemOutcome::Failed { error: error.into(), retryable, defer: None }
     }
 
+    /// What a delivery that committed answers: delivered, or, for a rewrite still running
+    /// ([`Note::Running`]), sent again later without counting an attempt.
+    pub fn from_note(note: Note) -> Self {
+        match note {
+            Note::Running { progress } => ItemOutcome::Failed {
+                error: format!(
+                    "rewrite {} is {}, {} of {} events changed",
+                    progress.rewrite_id, progress.state, progress.changed, progress.through
+                ),
+                retryable: true,
+                defer: Some(crate::REWRITING_RETRY),
+            },
+            note => ItemOutcome::Delivered { note },
+        }
+    }
+
     pub fn from_error(error: &HostError) -> Self {
         ItemOutcome::Failed {
             error: error.to_string(),
@@ -270,6 +349,15 @@ pub enum Note {
     /// instance that answers a pass at once (`Report`), a leaf that knows a listed instance's
     /// barrier has passed (`Settled`).
     Answered { answers: Vec<Control> },
+    /// An aggregate finished the rewrite a policy or saga sent ([`Message::Rewrite`]).
+    Rewrote { receipt: RewriteReceipt },
+    /// An aggregate's rewrite stopped at an event it could not rewrite. Delivered all the same:
+    /// a failure is the rewrite's outcome, as a rejection is a command's.
+    RewriteFailed { rewrite: String, error: String, changed: u64 },
+    /// An aggregate accepted the rewrite and runs it in the background: the delivery is
+    /// committed, and sent again after [`crate::REWRITING_RETRY`] without counting an attempt
+    /// ([`ItemOutcome::from_note`]).
+    Running { progress: RewriteProgress },
 }
 
 impl DeliverResponse {
@@ -280,12 +368,14 @@ impl DeliverResponse {
     ) -> Self {
         let mut outcomes = Vec::with_capacity(items.len());
         for item in items {
-            match each(&item.message) {
-                Ok(note) => outcomes.push(ItemOutcome::Delivered { note }),
-                Err(error) => {
-                    outcomes.push(ItemOutcome::from_error(&error));
-                    break;
-                }
+            let outcome = match each(&item.message) {
+                Ok(note) => ItemOutcome::from_note(note),
+                Err(error) => ItemOutcome::from_error(&error),
+            };
+            let failed = matches!(outcome, ItemOutcome::Failed { .. });
+            outcomes.push(outcome);
+            if failed {
+                break;
             }
         }
         Self { outcomes }
@@ -367,7 +457,27 @@ impl LaneReport {
                         Note::Rejected { rejection, .. } => report
                             .outcomes
                             .push((item.id, Outcome::Rejected { rejection: rejection.clone() })),
-                        Note::Applied | Note::Duplicate | Note::Parked | Note::Sent => {}
+                        Note::Rewrote { receipt } => report.outcomes.push((
+                            item.id,
+                            Outcome::Accepted {
+                                reply: serde_json::to_value(receipt).unwrap_or_default(),
+                                hlc: 0,
+                                marks: crate::Token::decode(&receipt.token)
+                                    .map(|token| token.causes())
+                                    .unwrap_or_default(),
+                            },
+                        )),
+                        Note::RewriteFailed { error, changed, .. } => report.outcomes.push((
+                            item.id,
+                            Outcome::Rejected {
+                                rejection: serde_json::json!({ "error": error, "changed": changed }),
+                            },
+                        )),
+                        Note::Applied
+                        | Note::Duplicate
+                        | Note::Parked
+                        | Note::Sent
+                        | Note::Running { .. } => {}
                     }
                 }
                 ItemOutcome::Failed { error, retryable, defer } => {

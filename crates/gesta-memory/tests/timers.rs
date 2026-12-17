@@ -492,9 +492,11 @@ fn an_outbox_from_schema_4_keeps_its_messages() {
     let placed = object.handle(&db, &request("place", &Place { expires_in: 5_000 }), 1_000);
     accepted(placed.unwrap().value);
 
-    // What schema 4 wrote: an outbox without lanes, indexed by target (and no timers or
-    // decisions yet).
+    // What schema 4 wrote: an outbox without lanes, indexed by target (and no timers,
+    // decisions or rewrites yet).
     for statement in [
+        "ALTER TABLE gesta_meta DROP COLUMN floor",
+        "ALTER TABLE gesta_meta DROP COLUMN rewrites",
         "ALTER TABLE gesta_meta DROP COLUMN attempts",
         "ALTER TABLE gesta_events DROP COLUMN decision",
         "ALTER TABLE gesta_receipts DROP COLUMN parts",
@@ -518,7 +520,7 @@ fn an_outbox_from_schema_4_keeps_its_messages() {
     assert!(lanes.iter().all(|(lane, _)| !lane.starts_with('~')), "{lanes:?}");
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     let index =
         db.query("SELECT 1 FROM sqlite_master WHERE name = 'gesta_outbox_target'", &[]).unwrap();
     assert!(index.is_empty(), "the old index is dropped");

@@ -7,7 +7,7 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** M1–M14 and M17 are complete: the domain kernel and in-memory runtime, the
+> **Status: pre-alpha.** M1–M14, M17 and M18 are complete: the domain kernel and in-memory runtime, the
 > Durable Object runtime, the IaC engine and its Cloudflare providers, macros, D1 projections,
 > queues, consistency tokens, history at scale (storage guards, upcasters, bounded refold, the R2
 > archive, causal stamps), secrets (colour, secret sources including Infisical, sealed IaC state,
@@ -17,12 +17,13 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 > `Domain` client and `gesta-client`), operations (drift, adoption, retain and nuke),
 > crypto-shredding (sealed values, forget and reveal), multi-aggregate decisions (two-phase commit,
 > with views that show a decision whole), live views (watches over hibernatable WebSockets that
-> resume from a cursor), and Durable Object classes (renames, deletes and transfers, a step per
-> deploy).
+> resume from a cursor), Durable Object classes (renames, deletes and transfers, a step per
+> deploy), and rewriting history (sealing or dropping stored events, archives included, and
+> deleting an instance).
 > M1–M7 and M11–M13 are verified on a real Cloudflare account, and so is M10's payment suite, which
-> M12's and M13's runs included. M8–M10, M14 and M17 are verified in memory and under `wrangler dev`:
-> M8's real-account run is M16, and M9's, M14's and M17's wait for a day with Durable Object quota to
-> spare. M15, M16 and M18 are planned: see [`docs/PLAN.md`](docs/PLAN.md).
+> M12's and M13's runs included. M8–M10, M14, M17 and M18 are verified in memory and under
+> `wrangler dev`: M8's real-account run is M16, and M9's, M14's, M17's and M18's wait for a day with
+> Durable Object quota to spare. M15 and M16 are planned: see [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Documentation
 

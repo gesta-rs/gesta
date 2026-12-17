@@ -10,7 +10,11 @@
 //!   on request, or `{"forgotten": true}` once the owner is forgotten;
 //! - `GET /alerts`: what this Worker's queue consumer recorded;
 //! - `GET /movements?account={id}`: one account's rows of the [`bank_domain::Movements`]
-//!   projection, which the `late-consumers` build keeps.
+//!   projection, which the `late-consumers` build keeps. A deposit's `note` is as the account
+//!   stored it: plain in the base build, a box in the `sealed-notes` build;
+//! - `POST /delete/Account/{id}`: delete an account, its history and its ledger rows
+//!   ([`Router::rewrites`]). No other rewrite is served here: `SealNotes` runs over every
+//!   account from the admin route, `rewrite start SealNotes`.
 //!
 //! Deployed (see `bank-infra`), every request must carry `Authorization: Bearer {key}`, where the
 //! key is what the deployment binds as [`ACCESS_KEY`] (a Worker secret, or a Secrets Store
@@ -76,7 +80,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             )),
             (Some(sql), _) => Some(Statement::new(sql, [])),
             (None, "/movements") => Some(Statement::new(
-                "SELECT account, seq, kind, amount, counterparty FROM movements
+                "SELECT account, seq, kind, amount, counterparty, note FROM movements
                  WHERE account = ?1 ORDER BY seq",
                 [param("account").unwrap_or_default().into()],
             )),
@@ -110,6 +114,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // An account's events can be watched; no other aggregate's.
         .watch_aggregates(|_, aggregate, _| aggregate == bank_domain::Account::NAME)
         // ANCHOR_END: watch-aggregates
+        // ANCHOR: rewrites-hook
+        // An account can be deleted; nothing is rewritten through the router.
+        .rewrites(|_, aggregate, _, rewrite| {
+            aggregate == bank_domain::Account::NAME && rewrite == gesta_core::DELETE_REWRITE
+        })
+        // ANCHOR_END: rewrites-hook
         .serve(req)
         .await
     // ANCHOR_END: router

@@ -220,7 +220,7 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
                 AccountEvent::Opened { .. }
                 | AccountEvent::PaymentRequested { .. }
                 | AccountEvent::Erased => (None, Value::Null),
-                AccountEvent::Deposited { amount }
+                AccountEvent::Deposited { amount, .. }
                 | AccountEvent::Withdrew { amount }
                 | AccountEvent::Debited { amount, .. }
                 | AccountEvent::Refunded { amount, .. } => (Some(*amount), Value::Null),

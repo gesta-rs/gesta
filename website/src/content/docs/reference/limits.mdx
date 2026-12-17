@@ -176,6 +176,24 @@ An instance is held from the hold, or its prepare, until its outcome. Nothing ti
 only the primary decides, and a participant whose outcome is late asks it.
 [Two-phase commit](/how-it-works/two-phase-commit/) explains each limit.
 
+## Rewrites
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| rewrite id (`Idempotency-Key`) | as a command id: 1 to 128 bytes of printable ASCII, no spaces, not starting with `~` | fixed | `400` |
+| how long a rewriting instance asks a sender to wait | 5 s | fixed ([`REWRITING_RETRY`](/api/gesta_host/constant.REWRITING_RETRY.html)) | `503` (`Rewriting`), `Retry-After: 5` |
+| local rows one step rewrites | 10,000 | `Limits::segment_rows` (var `GESTA_SEGMENT_ROWS`) | the next step takes the next page |
+| how long a rewrite's record is kept, after it ends | the receipt retention window, 30 days by default | var `GESTA_RECEIPT_RETENTION_MS` | pruned with receipts; a resend after that is a new rewrite, which changes nothing that is already right |
+| a rewrite run's name | 1 to 64 of `[a-z0-9-]` | fixed ([`MAX_RUN_LEN`](/api/gesta_core/constant.MAX_RUN_LEN.html)) | `400` |
+| failures a run's status lists | 20, with the count of all | fixed ([`MAX_RUN_FAILURES`](/api/gesta_core/constant.MAX_RUN_FAILURES.html)) | the rest are counted, not listed |
+| a view key's notice | `max_message_bytes`, 7 MB | `Limits::max_message_bytes` | split into several notices |
+| a failed archive delete of an old generation | retried every 30 s | fixed | the key stays queued as garbage until R2 confirms |
+
+A rewrite runs inside its request when the instance's history is all local and fits one page, and
+its copies still at the source fit one page too; otherwise it runs on the alarm, one step a
+transaction or archive call. A rewrite's marks count toward a token's 512.
+[Rewriting](/how-it-works/rewriting/) explains each limit.
+
 ## Watches
 
 | limit | value | set by | at the limit |

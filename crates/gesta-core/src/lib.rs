@@ -34,6 +34,7 @@ mod json;
 mod kit;
 mod model;
 mod projection;
+mod rewrite;
 mod saga;
 pub mod sealed;
 pub mod upcast;
@@ -60,8 +61,9 @@ pub use json::{
 };
 pub use kit::{
     AggregateKit, Commit, ConsumerKit, Control, Counts, DecisionTag, EventMeta, Group, HandleInput,
-    Handled, Joiner, MAX_MARKS, Mark, Member, Message, Outcome, Outgoing, Path, Plan, Queued,
-    Reaction, RecordInput, Report, Route, SendMeta, Span, StoredEvent, Target, Timer, TimerOp,
+    Handled, Joiner, MAX_MARKS, MAX_RUN_FAILURES, Mark, Member, Message, Outcome, Outgoing, Path,
+    Plan, Queued, Reaction, RecordInput, Report, Route, RunFailure, SendMeta, Span, StoredEvent,
+    Target, Timer, TimerOp,
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,
@@ -71,7 +73,14 @@ pub use projection::{
     MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,
     Statement, check_migration_name, migration_sql,
 };
-pub use saga::{Saga, SagaBuilder, SagaOf, SagaRecord, SagaSends, Steps};
+pub use rewrite::{
+    DELETE_REWRITE, DROPPED_KIND, MAX_RUN_LEN, Rewrite, RewriteDone, RewriteFailure, RewriteKit,
+    RewriteOf, RewriteSql, Rewritten, Stored, check_run, outcome_name, rewrite_of_target,
+    rewrite_target, run_rewrite_id,
+};
+pub use saga::{
+    Saga, SagaBuilder, SagaDeletes, SagaOf, SagaRecord, SagaRewrites, SagaSends, Steps,
+};
 pub use sealed::{Sealed, SealedError, Subject, Vault};
 pub use upcast::Upcaster;
 

@@ -115,6 +115,10 @@ routes:
 usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
        <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
                  [--url URL] [--state STORE] [--wait] [--color WHEN]
+       <program> rewrite start NAME [--run ID] [--input JSON|@FILE] [--stage STAGE]
+                 [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
+       <program> rewrite status NAME [--run ID] [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
 
 directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
 Worker's classes through the Cloudflare API and posts their ids to /_gesta/touch, 100 at a
@@ -126,6 +130,14 @@ often as needed. Objects touched again later need no seed.
 backfill start begins a run for a view or projection and prints its status; a run already under
 way or complete is left as it is. backfill status prints where the run stands. --wait polls until
 the run is complete, printing each change of state.
+
+rewrite start begins run ID (1 to 64 of a-z, 0-9 and -; default "default") of the model's
+rewrite NAME, which rewrites the history of every instance of its aggregate type that the
+directory lists, and prints its status. Its input is --input, JSON or @FILE to read it from a
+file, and null without one; every instance gets the same. Begun again with the same input, a run
+changes nothing; other input under the same run is refused, so a new input needs a new --run.
+rewrite status prints where the run stands. --wait polls until it is complete. A complete run
+that lists failed instances exits 1.
 
 The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
 from the store --state or GESTA_STATE names, as deploy does; --worker picks one of several by

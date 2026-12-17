@@ -5,9 +5,10 @@ sidebar:
   order: 6
 ---
 
-Events are stored forever and never rewritten. What changes is the code that reads them: how an
-aggregate folds its state, how a view builds its own, and the shape of the events themselves.
-Gesta handles each with a revision.
+Events are stored forever and never rewritten to change their shape. What changes is the code
+that reads them: how an aggregate folds its state, how a view builds its own, and the shape of the
+events themselves. Gesta handles each with a revision. (A [rewrite](/concepts/rewriting-history/)
+changes stored events, but only to erase data.)
 
 ## When to bump a revision
 

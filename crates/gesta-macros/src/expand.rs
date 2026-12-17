@@ -426,6 +426,11 @@ struct SagaParts {
     keys: Vec<(Path, Ident)>,
     start: Vec<(Path, Ident)>,
     on: Vec<(Path, Ident)>,
+    /// (rewrite, function) for `#[reply(rewrite = R)]` and `#[rejected(rewrite = R)]`, and
+    /// (aggregate, function) for `#[reply(delete = A)]`.
+    rewritten: Vec<(Path, Ident)>,
+    rewrite_failed: Vec<(Path, Ident)>,
+    deleted: Vec<(Path, Ident)>,
     /// (what the command goes to, command, function) for `#[reply(..)]` and `#[rejected(..)]`.
     reply: Vec<(Named, Type, Ident)>,
     rejected: Vec<(Named, Type, Ident)>,
@@ -433,39 +438,47 @@ struct SagaParts {
     retention: bool,
 }
 
-/// What a saga role's attribute names: an aggregate (`#[reply(Account)]`), or a decision
-/// (`#[reply(decision = Move)]`), which only outcome handlers may name.
+/// What a saga role's attribute names: an aggregate (`#[reply(Account)]`), a decision
+/// (`#[reply(decision = Move)]`), a rewrite (`#[reply(rewrite = SealNotes)]`) or a delete
+/// (`#[reply(delete = Account)]`). Only outcome handlers may name the last three.
 #[derive(Clone)]
 enum Named {
     Aggregate(Path),
     Decision(Path),
+    Rewrite(Path),
+    Delete(Path),
 }
 
 impl Named {
     fn parse(tokens: TokenStream) -> Result<Self> {
         if let Ok(pair) = syn::parse2::<syn::MetaNameValue>(tokens.clone()) {
-            if pair.path.is_ident("decision") {
-                return Ok(Named::Decision(as_path(&pair.value)?));
-            }
-            return Err(Error::new(
-                pair.path.span(),
-                "expected an aggregate, or `decision = YourDecision`",
-            ));
+            let path = as_path(&pair.value)?;
+            return match pair.path.get_ident().map(ToString::to_string).as_deref() {
+                Some("decision") => Ok(Named::Decision(path)),
+                Some("rewrite") => Ok(Named::Rewrite(path)),
+                Some("delete") => Ok(Named::Delete(path)),
+                _ => Err(Error::new(
+                    pair.path.span(),
+                    "expected an aggregate, `decision = YourDecision`, `rewrite = YourRewrite` \
+                     or `delete = YourAggregate`",
+                )),
+            };
         }
         Ok(Named::Aggregate(syn::parse2::<Path>(tokens)?))
     }
 
     fn path(&self) -> &Path {
         match self {
-            Named::Aggregate(path) | Named::Decision(path) => path,
+            Named::Aggregate(path)
+            | Named::Decision(path)
+            | Named::Rewrite(path)
+            | Named::Delete(path) => path,
         }
     }
 
     fn same(&self, other: &Named) -> bool {
-        matches!(
-            (self, other),
-            (Named::Aggregate(_), Named::Aggregate(_)) | (Named::Decision(_), Named::Decision(_))
-        ) && same(self.path(), other.path())
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && same(self.path(), other.path())
     }
 }
 
@@ -538,6 +551,25 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         let target = |named: Option<Named>| named.ok_or_else(aggregate_needed);
         let outcome = "an outcome handler is `fn(state: &mut State, command: &Command, \
                        reply_or_rejection: &R, steps: &mut Steps)`";
+        // A rewrite's and a delete's handlers are keyed by what they name, not by a command.
+        let named = match (role.as_str(), named) {
+            ("reply", Some(Named::Rewrite(rewrite))) => {
+                parts.rewritten.push((rewrite, ident));
+                continue;
+            }
+            ("rejected", Some(Named::Rewrite(rewrite))) => {
+                parts.rewrite_failed.push((rewrite, ident));
+                continue;
+            }
+            ("reply", Some(Named::Delete(aggregate))) => {
+                parts.deleted.push((aggregate, ident));
+                continue;
+            }
+            ("rejected", Some(Named::Delete(_))) => {
+                return Err(Error::new(span, "a delete does not fail: it has no `#[rejected]`"));
+            }
+            (_, named) => named,
+        };
         match role.as_str() {
             "keys" => parts.keys.push((needs(named)?, ident)),
             "start" => parts.start.push((needs(named)?, ident)),
@@ -676,6 +708,67 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         });
     }
 
+    // One `SagaRewrites<R>` per rewrite sent, and one `SagaDeletes<A>` per aggregate deleted.
+    let mut rewrites: Vec<Path> = Vec::new();
+    for (rewrite, _) in parts.rewritten.iter().chain(&parts.rewrite_failed) {
+        if !rewrites.iter().any(|seen| same(seen, rewrite)) {
+            rewrites.push(rewrite.clone());
+        }
+    }
+    let mut rewrite_impls = Vec::new();
+    for rewrite in &rewrites {
+        let on_done =
+            find(&parts.rewritten, rewrite).map(|f| quote!(#ty::#f(state, id, input, done, steps)));
+        let on_failed = find(&parts.rewrite_failed, rewrite)
+            .map(|f| quote!(#ty::#f(state, id, input, failure, steps)));
+        let input = quote!(<#rewrite as ::gesta_core::Rewrite>::Input);
+        rewrite_impls.push(quote! {
+            impl ::gesta_core::SagaRewrites<#rewrite> for #ty {
+                #[allow(unused_variables)]
+                fn on_rewritten(
+                    state: &mut #state,
+                    id: &str,
+                    input: &#input,
+                    done: &::gesta_core::RewriteDone,
+                    steps: &mut ::gesta_core::Steps,
+                ) {
+                    #on_done
+                }
+
+                #[allow(unused_variables)]
+                fn on_rewrite_failed(
+                    state: &mut #state,
+                    id: &str,
+                    input: &#input,
+                    failure: &::gesta_core::RewriteFailure,
+                    steps: &mut ::gesta_core::Steps,
+                ) {
+                    #on_failed
+                }
+            }
+        });
+    }
+    let mut deleted: Vec<Path> = Vec::new();
+    let mut delete_impls = Vec::new();
+    for (aggregate, f) in &parts.deleted {
+        if deleted.iter().any(|seen| same(seen, aggregate)) {
+            return Err(Error::new(aggregate.span(), "a delete's handler appears twice"));
+        }
+        deleted.push(aggregate.clone());
+        delete_impls.push(quote! {
+            impl ::gesta_core::SagaDeletes<#aggregate> for #ty {
+                fn on_deleted(
+                    state: &mut #state,
+                    id: &str,
+                    done: &::gesta_core::RewriteDone,
+                    steps: &mut ::gesta_core::Steps,
+                ) {
+                    #ty::#f(state, id, done, steps)
+                }
+            }
+        });
+    }
+
     let on_timeout = parts.timeout.map(|f| {
         quote! {
             fn on_timeout(state: &mut #state, key: &str, steps: &mut ::gesta_core::Steps) {
@@ -692,8 +785,11 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     });
     let reads = aggregates.iter();
     let sent = commands.iter().map(|(named, command)| match named {
-        Named::Aggregate(aggregate) => quote!(.sends::<#aggregate, #command>()),
         Named::Decision(decision) => quote!(.decides::<#decision>()),
+        // Only aggregates and decisions reach the command handlers.
+        Named::Aggregate(aggregate) | Named::Rewrite(aggregate) | Named::Delete(aggregate) => {
+            quote!(.sends::<#aggregate, #command>())
+        }
     });
     Ok(quote! {
         #block
@@ -709,12 +805,20 @@ pub fn saga(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
 
         #(#sends)*
 
+        #(#rewrite_impls)*
+
+        #(#delete_impls)*
+
         impl #ty {
             /// Registers what this saga reads and sends: `.saga::<S>(S::wire)`.
             pub fn wire(
                 builder: ::gesta_core::SagaBuilder<#ty>,
             ) -> ::gesta_core::SagaBuilder<#ty> {
-                builder #(.of::<#reads>())* #(#sent)*
+                builder
+                    #(.of::<#reads>())*
+                    #(#sent)*
+                    #(.rewrites::<#rewrites>())*
+                    #(.deletes::<#deleted>())*
             }
         }
     })
@@ -993,5 +1097,56 @@ mod tests {
             }
         };
         assert!(error(other).contains("`decision = YourDecision`"));
+    }
+
+    #[test]
+    fn a_sagas_outcome_handlers_may_name_a_rewrite_or_a_delete() {
+        let out = saga(
+            quote!(state = S),
+            quote! {
+                impl Sweep {
+                    #[keys(Account)]
+                    fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                    #[start(Account)]
+                    fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                    #[reply(rewrite = SealNotes)]
+                    fn sealed(s: &mut S, id: &str, i: &(), d: &RewriteDone, steps: &mut Steps) {}
+                    #[rejected(rewrite = SealNotes)]
+                    fn failed(s: &mut S, id: &str, i: &(), f: &RewriteFailure, steps: &mut Steps) {}
+                    #[reply(delete = Account)]
+                    fn deleted(s: &mut S, id: &str, d: &RewriteDone, steps: &mut Steps) {}
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert_eq!(out.matches(". rewrites :: < SealNotes > ()").count(), 1, "{out}");
+        assert_eq!(out.matches(". deletes :: < Account > ()").count(), 1, "{out}");
+        assert_eq!(out.matches("SagaRewrites < SealNotes >").count(), 1, "{out}");
+        assert_eq!(out.matches("SagaDeletes < Account >").count(), 1, "{out}");
+        assert_eq!(out.matches(". sends ::").count(), 0, "{out}");
+    }
+
+    #[test]
+    fn a_delete_has_no_rejected_handler_and_a_rewrite_names_only_outcomes() {
+        let error = |item: TokenStream| saga(quote!(state = S), item).unwrap_err().to_string();
+        let rejected = quote! {
+            impl Sweep {
+                #[keys(Account)]
+                fn key(e: &Envelope<E>) -> Keys { Keys::none() }
+                #[start(Account)]
+                fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+                #[rejected(delete = Account)]
+                fn failed(s: &mut S, id: &str, f: &RewriteFailure, steps: &mut Steps) {}
+            }
+        };
+        assert!(error(rejected).contains("a delete does not fail"));
+        let started = quote! {
+            impl Sweep {
+                #[start(rewrite = SealNotes)]
+                fn start(e: &Envelope<E>, steps: &mut Steps) -> Option<S> { None }
+            }
+        };
+        assert!(error(started).contains("`#[start(YourAggregate)]`"));
     }
 }

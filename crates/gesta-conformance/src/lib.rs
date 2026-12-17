@@ -177,6 +177,12 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         an_aggregate_is_watched_in_both_modes,
         a_state_watch_after_a_token_starts_caught_up,
         a_watch_answers_ping_and_refuses_what_it_cannot_serve,
+        a_rewrite_clears_a_field_in_history_and_a_resend_answers_its_receipt,
+        a_rewrite_the_aggregate_lacks_is_not_found,
+        a_rewrite_drops_events_and_the_view_they_reached_refolds,
+        a_delete_empties_an_instance_and_forgets_its_own_subject,
+        a_policy_deletes_through_the_outbox,
+        a_saga_rewrites_then_deletes_and_hears_each_outcome,
     );
     report
         .results

@@ -10,8 +10,9 @@ the key of a **subject**: a person, a tenant, or the aggregate itself. Every cop
 **box**: in events, state, view inboxes, outbox messages, D1 rows, queue bodies and archived history.
 
 Forgetting the subject deletes its key and leaves a tombstone. The boxes stay where they are, byte
-for byte, and never open again. This is crypto-shredding: history is never rewritten, yet the data
-is gone.
+for byte, and never open again. This is crypto-shredding: no history is rewritten, yet the data is
+gone. Data stored before its field was sealed can be sealed afterwards by a
+[rewrite](/concepts/rewriting-history/).
 
 ## A sealed field
 
@@ -168,7 +169,10 @@ A command with a sealed value, sent to a model without a vault, is refused with 
   account's administrators after 30 days.
 - **Rejected commands still create keys.** The key is fetched before `decide`, so a rejected
   command creates its named subjects' key objects.
-- **History written before sealing** stays as it was stored. Rewriting it is planned.
+- **History written before sealing** stays as it was stored until a
+  [rewrite](/concepts/rewriting-history/) seals it. Afterwards, the plain bytes can stay in the
+  database files' unused space, where no query reaches them.
 
-How each part works: [Crypto-shredding](/how-it-works/crypto-shredding/). A walk-through:
-[Erasing personal data](/guides/erasing-personal-data/).
+How each part works: [Crypto-shredding](/how-it-works/crypto-shredding/). Walk-throughs:
+[Erasing personal data](/guides/erasing-personal-data/) and
+[Retrofitting sealing](/guides/retrofitting-sealing/).

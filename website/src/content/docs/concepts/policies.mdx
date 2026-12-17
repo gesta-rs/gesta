@@ -79,7 +79,12 @@ history: `SkuSummary` counts the order, and `Fulfilment` does not reserve stock 
 tests, so old events never re-run side effects.
 
 A policy registered after history exists acts on new events only. Unlike views and projections,
-policies are never [backfilled](/concepts/backfill/).
+policies are never [backfilled](/concepts/backfill/), and never told of a
+[rewrite](/concepts/rewriting-history/): what a policy did has happened.
+
+A policy can send rewrites and deletes itself, with `effects.rewrite::<R>(id, &input)` and
+`effects.delete::<A>(id)`, declared with `.rewrites::<R>()` and `.deletes::<A>()`. Each travels in
+the target instance's lane and waits, without counting an attempt, while the instance is busy.
 
 ## Decisions reach a policy in parts
 

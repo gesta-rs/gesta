@@ -5,12 +5,15 @@ sidebar:
   order: 9
 ---
 
-Stored history is never rewritten. Two tools change how it is read instead:
+Stored history is never rewritten to change a shape. Two tools change how it is read instead:
 
 - a **revision**, an aggregate's `STATE_REV` or a view's `REV`, says the state's shape or the code
   that folds it changed. The state is rebuilt from history: a **refold**.
 - an **upcaster** turns an event stored in an older shape into the current one, every time it is
   read.
+
+Only a declared [rewrite or a delete](/concepts/rewriting-history/) changes stored events, and only
+to erase data.
 
 ## `STATE_REV`
 

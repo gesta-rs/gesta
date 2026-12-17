@@ -63,7 +63,9 @@ Writing to R2 is I/O, so it cannot happen inside a transaction. Archiving a segm
 steps, and each one is safe to repeat:
 
 1. **Plan** (a transaction). Record the segment as pending in `gesta_segments`: its range, key,
-   SHA-256 and size.
+   SHA-256 and size. An inbox segment also records, in `gesta_segment_sources`, the range of each
+   source's events it holds, so a [rewrite](/how-it-works/rewriting/) finds the segments that hold
+   a source's copies.
 2. **Write** (no transaction). Put the bytes at the key, with their SHA-256. R2 refuses bytes that
    do not match it.
 3. **Seal** (a transaction). If the segment is still the pending one, mark it sealed and delete its
@@ -83,6 +85,15 @@ and bytes are fixed by the plan, so no crash leaves a second copy. If a pending 
 bytes ever hashed differently, the object would stop with `Corrupt` (500) rather than seal
 something that does not match.
 
+## Generations
+
+A segment's bytes change only through a rewrite, and never in place. The rewritten segment is
+written under the next generation's key, `….g1.jsonl`, then `….g2.jsonl`, and swapped into
+`gesta_segments` in one transaction that queues the old key in `gesta_garbage`. The `garbage` job
+deletes a queued key from R2 and removes its row once R2 confirms; a key already gone counts as
+deleted, and a failed delete is retried 30 s later. [Rewriting](/how-it-works/rewriting/#generations)
+has the steps.
+
 ## Reading history back
 
 History is read a page at a time. For the next position, if a sealed segment covers it, the reader
@@ -92,7 +103,8 @@ Every fetched segment is checked before use:
 
 - its SHA-256 matches the one recorded when it was planned;
 - its header names this object, this log and this range;
-- its rows are exactly `first` to `last`, with no gap.
+- its rows are exactly `first` to `last`, with no gap. A dropped event keeps its row, as
+  `$gesta:dropped`.
 
 A segment that is missing or fails a check is an error that is retried (`HostError::Archive`, 503).
 It is never skipped, so a read either returns the history as committed or fails. The admin route
