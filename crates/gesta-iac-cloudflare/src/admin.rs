@@ -1,4 +1,4 @@
-//! `directory seed`, `backfill start|status`, `rewrite start|status` and
+//! `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status` and
 //! `projection status|replay|skip`: commands that reach a deployed model's admin routes
 //! (`/_gesta/touch`, `/_gesta/backfill/...`, `/_gesta/rewrite/...` and
 //! `/_gesta/projection/...`, which `GESTA_ADMIN` turns on).
@@ -8,6 +8,7 @@
 //! workers.dev URL names the account's subdomain, so nothing here prints it, and errors from the
 //! HTTP client are stripped of it.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
@@ -21,6 +22,12 @@ use crate::{Api, Request, WorkerScript, WorkerScriptAttrs, providers};
 
 const USAGE: &str = "\
 usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
+       <program> vault inventory [--authoritative FILE] [--stage STAGE] [--worker FQN]
+                 [--state STORE] [--color WHEN]
+       <program> vault rotate start --run ID --epoch N --target ROOT_ID [--stage STAGE]
+                 [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
+       <program> vault rotate status [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
        <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
                  [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite start NAME [--run ID] [--input JSON|@FILE] [--stage STAGE]
@@ -38,6 +45,15 @@ time: an aggregate written before the directory existed lists itself and catches
 consumers it feeds. Run it after deploying the first version with backfill. Cloudflare's listing
 trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
 often as needed. Objects touched again later need no seed.
+
+vault inventory registers the holders Cloudflare lists. Drain pre-index writers first. A listing
+can miss objects and cannot certify coverage. --authoritative FILE also imports a complete JSON
+inventory of pre-index holders (model, namespace from status, and ids, an array of object ids).
+Only supply it from an independent source. Run a new rotation after importing holders.
+
+vault rotate start pins a run to the current epoch and the active root id shown by status.
+Repeat with the same arguments to resume. --wait polls until completion or a failure. A complete
+run with inventory_unverified still needs the older roots. No command removes a root.
 
 backfill start begins a run for a view or projection and prints its status; a run already under
 way or complete is left as it is. backfill status prints where the run stands. --wait polls until
@@ -77,6 +93,7 @@ const LIST_LIMIT: u32 = 10_000;
 const WAIT_EVERY: Duration = Duration::from_secs(2);
 /// The state of a finished run.
 const COMPLETE: &str = "complete";
+pub(crate) const ROTATION_STATUS: &str = "/_gesta/vault/rotate/status";
 /// Attempts at one admin call before giving up (network errors and 5xx answers are retried).
 const ATTEMPTS: u32 = 5;
 
@@ -86,6 +103,15 @@ const DEFAULT_RUN: &str = "default";
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Seed,
+    Inventory {
+        authoritative: Option<String>,
+    },
+    Rotate {
+        run: String,
+        epoch: u64,
+        target: String,
+    },
+    RotationStatus,
     Start(String),
     Status(String),
     /// `input` as given: inline JSON, or `@FILE`.
@@ -127,10 +153,9 @@ struct Args {
     color: ColorChoice,
 }
 
-/// Whether `command` is one of this module's: `directory`, `backfill`, `rewrite` or
-/// `projection`.
+/// Whether `command` reaches a model's admin routes.
 pub(crate) fn handles(command: &str) -> bool {
-    matches!(command, "directory" | "backfill" | "rewrite" | "projection")
+    matches!(command, "directory" | "vault" | "backfill" | "rewrite" | "projection")
 }
 
 /// Whether `name` can be a definition's name (a projection's, a rewrite's).
@@ -143,6 +168,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let (mut stage, mut worker, mut url, mut wait) = (None, None, None, false);
     let (mut store, mut run, mut input) = (None, None, None);
     let (mut stream, mut all) = (None, false);
+    let (mut epoch, mut target, mut authoritative) = (None, None, None);
     let mut color = ColorChoice::Auto;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -154,6 +180,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--url" => url = Some(value("--url")?),
             "--wait" => wait = true,
             "--run" => run = Some(value("--run")?),
+            "--epoch" => epoch = Some(value("--epoch")?),
+            "--target" => target = Some(value("--target")?),
+            "--authoritative" => authoritative = Some(value("--authoritative")?),
             "--input" => input = Some(value("--input")?),
             "--stream" => stream = Some(value("--stream")?),
             "--all" => all = true,
@@ -167,6 +196,29 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     let command = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["directory", "seed"] => Command::Seed,
+        ["vault", "inventory"] => {
+            if wait || url.is_some() {
+                return Err(
+                    "vault inventory needs the stage's state and takes no --url or --wait".into()
+                );
+            }
+            Command::Inventory { authoritative: authoritative.take() }
+        }
+        ["vault", "rotate", "status"] => Command::RotationStatus,
+        ["vault", "rotate", "start"] => {
+            let run = run.take().ok_or("vault rotate start needs --run ID")?;
+            gesta_core::check_run(&run).map_err(|e| e.to_string())?;
+            let epoch = epoch
+                .take()
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n < (1 << 53))
+                .ok_or("vault rotate start needs --epoch N")?;
+            let target = target
+                .take()
+                .filter(|s| root_id(s))
+                .ok_or("vault rotate start needs --target ROOT_ID (16 lowercase hex digits)")?;
+            Command::Rotate { run, epoch, target }
+        }
         ["backfill", "start", target] => Command::Start(target_path(target)?),
         ["backfill", "status", target] => Command::Status(target_path(target)?),
         ["backfill", "start" | "status"] => {
@@ -219,7 +271,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
         return Err("directory seed takes neither --url nor --wait".into());
     }
     if run.is_some() {
-        return Err("only rewrite start and rewrite status take --run".into());
+        return Err("only rewrite start|status and vault rotate start take --run".into());
+    }
+    if epoch.is_some() || target.is_some() {
+        return Err("only vault rotate start takes --epoch and --target".into());
+    }
+    if authoritative.is_some() {
+        return Err("only vault inventory takes --authoritative".into());
     }
     if input.is_some() {
         return Err("only rewrite start takes --input".into());
@@ -360,6 +418,20 @@ async fn command(
             Ok(())
         }
         (Command::Seed, None) => Err("directory seed needs the stage's state".into()),
+        (Command::Inventory { authoritative }, Some(attrs)) => {
+            inventory(&api, &admin, attrs, authoritative.as_deref()).await
+        }
+        (Command::Inventory { .. }, None) => Err("vault inventory needs the stage's state".into()),
+        (Command::Rotate { run, epoch, target }, _) => {
+            let body = json!({ "run": run, "epoch": epoch, "target": target });
+            let status =
+                admin.call(reqwest::Method::POST, "/_gesta/vault/rotate/start", Some(body)).await?;
+            follow_rotation(&admin, status, args.wait).await
+        }
+        (Command::RotationStatus, _) => {
+            let status = admin.call(reqwest::Method::GET, ROTATION_STATUS, None).await?;
+            follow_rotation(&admin, status, args.wait).await
+        }
         (Command::Start(target), _) => {
             let path = backfill(target);
             let status = admin.call(reqwest::Method::POST, &path, None).await?;
@@ -396,6 +468,149 @@ async fn command(
             resume_all(&admin, projection, action).await
         }
     }
+}
+
+pub(crate) fn root_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+async fn follow_rotation(admin: &Admin, mut status: Json, wait: bool) -> Result<(), String> {
+    let run = status.get("run").and_then(Json::as_str).ok_or("missing vault run")?.to_owned();
+    let mut last = None;
+    loop {
+        if status.get("run").and_then(Json::as_str) != Some(&run) {
+            return Err("another vault rotation started".into());
+        }
+        let complete =
+            status.get("complete").and_then(Json::as_bool).ok_or("missing vault rotation state")?;
+        let failed = status.get("failure").is_some_and(|value| !value.is_null());
+        if !wait || run.is_empty() || complete || failed {
+            println!("{}", serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?);
+            if failed {
+                return Err("vault rotation blocked; fix the cause and repeat start".into());
+            }
+            return Ok(());
+        }
+        let count = |key: &str| status.get(key).and_then(Json::as_u64).unwrap_or(0);
+        let progress = (count("advanced"), count("scanned"));
+        if last != Some(progress) {
+            eprintln!("{run}: {} shards advanced, {} scanned", progress.0, progress.1);
+            last = Some(progress);
+        }
+        tokio::time::sleep(WAIT_EVERY).await;
+        status = admin.call(reqwest::Method::GET, ROTATION_STATUS, None).await?;
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    model: String,
+    namespace: String,
+    ids: Vec<String>,
+}
+
+fn object_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+async fn inventory(
+    api: &Api,
+    admin: &Admin,
+    worker: &WorkerScriptAttrs,
+    authoritative: Option<&str>,
+) -> Result<(), String> {
+    let status = admin.call(reqwest::Method::GET, ROTATION_STATUS, None).await?;
+    let namespace = worker.vault_namespace.as_deref().ok_or("no vault namespace in state")?;
+    let model = worker.vault_model.as_deref().ok_or("no vault model in state")?;
+    let binding = worker
+        .bindings
+        .iter()
+        .find(|b| b.name == "GESTA_VAULT_NAMESPACE")
+        .and_then(|b| b.target.as_deref())
+        .ok_or("no vault provisioning id in state")?;
+    if status.get("model").and_then(Json::as_str) != Some(model)
+        || status.get("namespace").and_then(Json::as_str) != Some(binding)
+    {
+        return Err("vault status does not match the deployed namespace and model".into());
+    }
+    let manifest = authoritative
+        .map(|path| {
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let manifest: Inventory = serde_json::from_reader(std::io::BufReader::new(file))
+                .map_err(|_| "invalid authoritative inventory")?;
+            if manifest.namespace != binding
+                || manifest.model != model
+                || !manifest.ids.iter().all(|id| object_id(id))
+            {
+                return Err("inventory needs the deployed model, namespace and opaque holder ids"
+                    .to_owned());
+            }
+            Ok(manifest)
+        })
+        .transpose()?;
+    let settings = api
+        .call(&Request::get(format!("/workers/scripts/{}/settings", worker.name)))
+        .await
+        .map_err(|_| "cannot verify the deployed vault namespace")?;
+    let matches = settings.get("bindings").and_then(Json::as_array).is_some_and(|bindings| {
+        bindings.iter().any(|b| {
+            b.get("namespace_id").and_then(Json::as_str) == Some(namespace)
+                && b.get("class_name")
+                    .and_then(Json::as_str)
+                    .is_some_and(|class| worker.durable_object_classes.iter().any(|c| c == class))
+        })
+    });
+    if !matches {
+        return Err("the deployed vault namespace changed; re-establish coverage".into());
+    }
+    let count = import(api, namespace, model, binding, manifest, |body| {
+        admin.call(reqwest::Method::POST, "/_gesta/vault/bootstrap", Some(body))
+    })
+    .await?;
+    println!("Registered {count} listed holders. Run vault rotate status to check coverage.");
+    Ok(())
+}
+
+async fn import<F, Fut>(
+    api: &Api,
+    namespace: &str,
+    model: &str,
+    binding: &str,
+    manifest: Option<Inventory>,
+    mut post: F,
+) -> Result<u64, String>
+where
+    F: FnMut(Json) -> Fut,
+    Fut: Future<Output = Result<Json, String>>,
+{
+    let mut bootstrap = |ids: &[String], authoritative: bool, verify: bool| {
+        let response = post(json!({ "model": model, "namespace": binding, "ids": ids,
+            "authoritative": authoritative, "verify": verify }));
+        let sent = ids.len() as u64;
+        async move {
+            response
+                .await?
+                .get("registered")
+                .and_then(Json::as_u64)
+                .filter(|n| *n <= sent && (!authoritative || *n == sent))
+                .ok_or_else(|| "invalid inventory acknowledgement".to_owned())
+        }
+    };
+    let mut pages = Pages::default();
+    let mut count = 0;
+    while let Some((ids, _)) = pages.next(api, namespace).await? {
+        for batch in ids.chunks(TOUCH_BATCH) {
+            count += bootstrap(batch, false, false).await?;
+        }
+    }
+    if let Some(manifest) = manifest {
+        for batch in manifest.ids.chunks(TOUCH_BATCH) {
+            bootstrap(batch, true, false).await?;
+        }
+        bootstrap(&[], false, true).await?;
+    }
+    Ok(count)
 }
 
 fn status_path(projection: &str) -> String {
@@ -565,6 +780,60 @@ pub(crate) struct Touched {
     pub empty: u64,
 }
 
+/// A truncated or looping listing must never look like a successful inventory.
+#[derive(Default)]
+struct Pages {
+    cursor: Option<String>,
+    seen: BTreeSet<String>,
+    done: bool,
+}
+
+impl Pages {
+    async fn next(
+        &mut self,
+        api: &Api,
+        namespace: &str,
+    ) -> Result<Option<(Vec<String>, u64)>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut request =
+            Request::get(format!("/workers/durable_objects/namespaces/{namespace}/objects"))
+                .query("limit", LIST_LIMIT);
+        if let Some(cursor) = &self.cursor {
+            request = request.query("cursor", cursor);
+        }
+        let body = api.send(&request).await.map_err(|_| "could not list the namespace")?;
+        let malformed = "malformed Durable Object listing";
+        let listed = body.get("result").and_then(Json::as_array).ok_or(malformed)?;
+        let info = body.get("result_info").and_then(Json::as_object).ok_or(malformed)?;
+        if info.get("count").is_some_and(|n| n.as_u64() != Some(listed.len() as u64)) {
+            return Err(malformed.into());
+        }
+        let mut ids = Vec::new();
+        let mut empty = 0;
+        for object in listed {
+            let id = object.get("id").and_then(Json::as_str).ok_or(malformed)?;
+            match object.get("hasStoredData").and_then(Json::as_bool) {
+                Some(false) => empty += 1,
+                Some(true) if object_id(id) => ids.push(id.to_owned()),
+                _ => return Err(malformed.into()),
+            }
+        }
+        match info.get("cursor") {
+            Some(Json::String(next)) if !next.is_empty() => {
+                if listed.is_empty() || !self.seen.insert(next.clone()) {
+                    return Err("empty page or repeated Durable Object cursor".into());
+                }
+                self.cursor = Some(next.clone());
+            }
+            Some(Json::Null | Json::String(_)) => self.done = true,
+            _ => return Err(malformed.into()),
+        }
+        Ok(Some((ids, empty)))
+    }
+}
+
 /// Touch every stored object of `worker`'s classes: list each namespace's objects a page at a
 /// time, and hand their ids to `touch` in batches of [`TOUCH_BATCH`], a few at once.
 async fn seed<F, Fut>(api: &Api, worker: &WorkerScriptAttrs, touch: F) -> Result<Touched, String>
@@ -591,25 +860,9 @@ where
     }
     let mut sum = Touched::default();
     for namespace in ours {
-        let mut cursor: Option<String> = None;
-        loop {
-            let mut request =
-                Request::get(format!("/workers/durable_objects/namespaces/{namespace}/objects"))
-                    .query("limit", LIST_LIMIT);
-            if let Some(cursor) = &cursor {
-                request = request.query("cursor", cursor);
-            }
-            let body = api.send(&request).await.map_err(|e| e.to_string())?;
-            let listed = body.get("result").and_then(Json::as_array).cloned().unwrap_or_default();
-            // An object that never stored anything holds no gesta object.
-            let (ids, empty): (Vec<&Json>, Vec<&Json>) = listed
-                .iter()
-                .partition(|o| o.get("hasStoredData").and_then(Json::as_bool) != Some(false));
-            sum.empty += empty.len() as u64;
-            let ids: Vec<String> = ids
-                .into_iter()
-                .filter_map(|o| o.get("id").and_then(Json::as_str).map(str::to_owned))
-                .collect();
+        let mut pages = Pages::default();
+        while let Some((ids, empty)) = pages.next(api, &namespace).await? {
+            sum.empty += empty;
             let batches: Vec<Vec<String>> = ids.chunks(TOUCH_BATCH).map(<[_]>::to_vec).collect();
             let mut answers =
                 stream::iter(batches.into_iter().map(&touch)).buffer_unordered(TOUCH_CONCURRENCY);
@@ -618,19 +871,17 @@ where
                 sum.touched += answer.touched;
                 sum.missing += answer.missing;
             }
-            let next = body
-                .get("result_info")
-                .and_then(|i| i.get("cursor"))
-                .and_then(Json::as_str)
-                .filter(|c| !c.is_empty())
-                .map(str::to_owned);
-            if next.is_none() || next == cursor {
-                break;
-            }
-            cursor = next;
         }
     }
     Ok(sum)
+}
+
+/// Fetch directly from the running Worker on every retirement attempt, including resumes.
+pub(crate) async fn rotation_status(url: &str, key: String) -> Result<Json, String> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "cannot request fresh vault status")?;
+    let path = format!("{ROTATION_STATUS}?nonce={:032x}", u128::from_be_bytes(nonce));
+    Admin::new(url.to_owned(), Some(key)).call(reqwest::Method::GET, &path, None).await
 }
 
 /// A model Worker's admin routes over HTTPS, with the admin key as a bearer token.
@@ -785,6 +1036,29 @@ mod tests {
             "backfill status view/A --force",
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn a_rotation_needs_both_fences_and_inventory_needs_state() {
+        let start =
+            parse(&args("vault rotate start --run v2 --epoch 0 --target abcdef0123456789 --wait"))
+                .unwrap();
+        assert!(start.wait);
+        assert_eq!(
+            start.command,
+            Command::Rotate { run: "v2".into(), epoch: 0, target: "abcdef0123456789".into() }
+        );
+        for bad in [
+            "vault rotate start --run v2 --epoch 0",
+            "vault rotate start --run v2 --target abcdef0123456789",
+            "vault rotate start --run v2 --epoch 0 --target not-a-root",
+            "vault rotate start --run v2 --epoch 9007199254740992 --target abcdef0123456789",
+            "vault rotate status --run v2",
+            "vault inventory --url http://x",
+            "vault rotate start --run v2 --epoch 0 --target abcdef0123456789 --authoritative x",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
         }
     }
 
@@ -998,6 +1272,77 @@ mod tests {
         assert_eq!(touched, Touched { touched: 247, missing: 3, empty: 1 });
         let paths: Vec<String> = seen.borrow().iter().map(|r| r.path.clone()).collect();
         assert!(!paths.iter().any(|p| p.contains("ns-other")), "another script's namespace");
+    }
+
+    #[test]
+    fn only_a_fully_acknowledged_manifest_covers_a_holder_hidden_from_the_listing() {
+        let api = Api::new(Listing { seen: Rc::default() });
+        let hidden = format!("{:064x}", 900);
+        for (supply, accept) in [(false, false), (true, false), (true, true)] {
+            let manifest = supply.then(|| Inventory {
+                model: "Bank".into(),
+                namespace: "bank".into(),
+                ids: vec![hidden.clone()],
+            });
+            let mut imported = false;
+            let mut certified = false;
+            let result =
+                pollster::block_on(import(&api, "ns-ours", "Bank", "bank", manifest, |body| {
+                    let ids = body["ids"].as_array().unwrap();
+                    let mut registered = ids.len();
+                    if body["authoritative"] == true {
+                        assert_eq!(ids.as_slice(), [json!(hidden)]);
+                        imported = true;
+                        if !accept {
+                            registered = 0;
+                        }
+                    } else if body["verify"] == true {
+                        assert!(imported);
+                        certified = true;
+                    } else {
+                        assert!(!ids.contains(&json!(hidden)));
+                    }
+                    async move { Ok(json!({"registered": registered})) }
+                }));
+            assert_eq!(result.is_ok(), !supply || accept);
+            assert_eq!(certified, supply && accept);
+        }
+    }
+
+    #[test]
+    fn an_omitted_page_or_repeated_cursor_blocks_inventory() {
+        struct Broken(Json);
+        impl Transport for Broken {
+            fn send<'a>(
+                &'a self,
+                request: &'a Request,
+            ) -> LocalBoxFuture<'a, Result<Response, String>> {
+                let page = json!({
+                    "result": [{"id": "a".repeat(64), "hasStoredData": true}],
+                    "result_info": {"cursor": "again", "count": 1},
+                });
+                let later = request.query.iter().any(|(name, _)| name == "cursor");
+                let body = if later && !self.0.is_null() { self.0.clone() } else { page };
+                Box::pin(async move { Ok(Response { status: 200, body, retry_after: None }) })
+            }
+
+            fn sleep(&self, _: Duration) -> LocalBoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        for second in [
+            Json::Null,
+            json!({"result_info":{"cursor":""}}),
+            json!({"result":[],"result_info":{"cursor":"","count":1}}),
+            json!({"result":[{"id":"unknown"}],"result_info":{"cursor":""}}),
+        ] {
+            let mut pages = Pages::default();
+            let api = Api::new(Broken(second));
+            pollster::block_on(async {
+                assert!(pages.next(&api, "ns").await.unwrap().is_some());
+                assert!(pages.next(&api, "ns").await.is_err());
+            });
+        }
     }
 
     #[test]

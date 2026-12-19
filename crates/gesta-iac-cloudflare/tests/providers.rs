@@ -449,12 +449,117 @@ const ROOT_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const ROOT_B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
 #[test]
+fn a_domain_without_a_vault_needs_a_signer_and_can_retire_an_older_key() {
+    let dir = BuildDir::new("signed as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    let program = |active: Option<&'static str>, older: Option<&'static str>| {
+        let bundle = bundle.clone();
+        move |stack: &mut Stack| {
+            let ledger = stack.add("ledger", D1Database::default());
+            let mut worker =
+                DomainWorker::from_bundle(manifest(), bundle.clone()).d1(LEDGER, &ledger);
+            if let Some(key) = active {
+                worker = worker.secret("GESTA_TOKEN_KEY", Secret::new("ACTIVE", key));
+            }
+            if let Some(keys) = older {
+                worker = worker.secret("GESTA_TOKEN_OLDER", Secret::new("OLDER", keys));
+            }
+            worker.add(stack, "api");
+        }
+    };
+    for (active, older, binding) in [
+        (None, Some(TOKEN_KEY), "GESTA_TOKEN_KEY"),
+        (Some("too-short"), None, "GESTA_TOKEN_KEY"),
+        // Non-canonical trailing bits in a 32-byte key.
+        (Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"), None, "GESTA_TOKEN_KEY"),
+        (Some(TOKEN_KEY), Some(TOKEN_KEY), "GESTA_TOKEN_OLDER"),
+        (Some(TOKEN_KEY), Some("invalid"), "GESTA_TOKEN_OLDER"),
+    ] {
+        let error = run(&world.engine(), Some(&program(active, older))).unwrap_err().to_string();
+        assert!(error.contains(binding), "{error}");
+        assert!(!error.contains(TOKEN_KEY) && !error.contains(ROOT_B));
+    }
+    assert!(world.cloud.shape().is_empty());
+
+    let older = concat!(
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,",
+        "lqji9ALgBg5kuWfHO6py1qV5ZtrRMGV29qytcvhQVtI"
+    );
+    let (plan, report) =
+        run(&world.engine(), Some(&program(Some(TOKEN_KEY), Some(older)))).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let shown = format!("{plan} {report:?}");
+    assert!(!shown.contains(TOKEN_KEY) && !shown.contains(ROOT_A));
+    let secrets = || world.cloud.scripts.borrow().values().next().unwrap().secrets.clone();
+    assert!(secrets().contains("GESTA_TOKEN_OLDER"));
+    let (_, report) = run(&world.engine(), Some(&program(Some(TOKEN_KEY), None))).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(secrets().contains("GESTA_TOKEN_KEY") && !secrets().contains("GESTA_TOKEN_OLDER"));
+}
+
+#[test]
+fn a_signing_key_cannot_be_plain_text_or_reuse_a_vault_root() {
+    let dir = BuildDir::new("independent as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    for plain in [true, false] {
+        let program = |stack: &mut Stack| {
+            let worker = DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone())
+                .secret("VAULT_ROOT", Secret::new("VAULT_ROOT", ROOT_A));
+            let worker = if plain {
+                worker.var("GESTA_TOKEN_KEY", TOKEN_KEY)
+            } else {
+                worker.secret("GESTA_TOKEN_KEY", Secret::new("OTHER_NAME", ROOT_A))
+            };
+            worker.add(stack, "api");
+        };
+        let error = run(&world.engine(), Some(&program)).unwrap_err().to_string();
+        assert!(error.contains("GESTA_TOKEN_KEY"), "{error}");
+        assert!(!error.contains(TOKEN_KEY) && !error.contains(ROOT_A));
+    }
+    assert!(world.cloud.shape().is_empty());
+}
+
+#[test]
+fn a_store_secret_cannot_supply_the_signer_or_share_its_value_with_a_signing_key() {
+    let dir = BuildDir::new("stored as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    for as_root in [false, true] {
+        let program = |stack: &mut Stack| {
+            let store = stack.add("store", gesta_iac_cloudflare::SecretsStore::default());
+            let stored =
+                stack.add("key", gesta_iac_cloudflare::StoreSecret::new(&store, token_key()));
+            let worker = DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone());
+            let worker = if as_root {
+                worker
+                    .store_secret("VAULT_ROOT", &stored)
+                    .secret("GESTA_TOKEN_KEY", Secret::new("ACTIVE", ROOT_A))
+                    .secret("GESTA_TOKEN_OLDER", token_key())
+            } else {
+                worker
+                    .secret("VAULT_ROOT", Secret::new("ROOT", ROOT_A))
+                    .store_secret("GESTA_TOKEN_KEY", &stored)
+            };
+            worker.add(stack, "api");
+        };
+        let error = run(&world.engine(), Some(&program)).unwrap_err().to_string();
+        assert!(error.contains("GESTA_TOKEN_KEY"), "{error}");
+        assert!(!error.contains(TOKEN_KEY));
+    }
+    assert!(world.cloud.shape().is_empty());
+}
+
+#[test]
 fn a_vault_root_is_bound_as_a_worker_secret_or_refused_at_plan_time() {
     let dir = BuildDir::new("bound as TestDomain");
     let bundle = Bundle::read(&dir.0).unwrap();
     let world = World::default();
     let unbound = |stack: &mut Stack| {
-        DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone()).add(stack, "api");
+        DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone())
+            .secret("GESTA_TOKEN_KEY", token_key())
+            .add(stack, "api");
     };
     let error = run(&world.engine(), Some(&unbound)).unwrap_err().to_string();
     assert!(
@@ -467,6 +572,7 @@ fn a_vault_root_is_bound_as_a_worker_secret_or_refused_at_plan_time() {
     let bound = |stack: &mut Stack| {
         DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone())
             .secret("VAULT_ROOT", Secret::new("VAULT_ROOT", ROOT_A))
+            .secret("GESTA_TOKEN_KEY", token_key())
             .add(stack, "api");
     };
     let (_, report) = run(&world.engine(), Some(&bound)).unwrap();
@@ -481,7 +587,8 @@ fn a_new_vault_root_is_refused_unless_the_old_one_stays_bound_as_an_older_root()
     let roots = |older: &'static [&'static str], bound: &'static [(&'static str, &'static str)]| {
         let bundle = bundle.clone();
         move |stack: &mut Stack| {
-            let mut worker = DomainWorker::from_bundle(vault_manifest(older), bundle.clone());
+            let mut worker = DomainWorker::from_bundle(vault_manifest(older), bundle.clone())
+                .secret("GESTA_TOKEN_KEY", token_key());
             for (name, value) in bound {
                 worker = worker.secret(*name, Secret::new(*name, *value));
             }
@@ -511,6 +618,131 @@ fn a_new_vault_root_is_refused_unless_the_old_one_stays_bound_as_an_older_root()
     assert!(report.succeeded(), "{report:#?}");
     assert_ne!(world.cloud.scripts.borrow().values().next().unwrap().etag, first.etag);
 }
+
+#[test]
+fn retiring_a_root_rechecks_live_coverage_after_an_interrupted_upload() {
+    use serde_json::json;
+    let dir = BuildDir::new("retirement as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    let api = world.api();
+    api.set_admin_key(Secret::new("admin", "fake-admin"));
+    let engine = world.engine_on(&world.store, &api);
+    let worker = |older: &[&str]| {
+        DomainWorker::from_bundle(vault_manifest(older), bundle.clone())
+            .workers_dev(true)
+            .secret("GESTA_TOKEN_KEY", token_key())
+            .secret("VAULT_ROOT", Secret::new("VAULT_ROOT", ROOT_A))
+    };
+    let both = |stack: &mut Stack| {
+        worker(&["OLD"]).secret("OLD", Secret::new("OLD", ROOT_B)).add(stack, "api");
+    };
+    assert!(run(&engine, Some(&both)).unwrap().1.succeeded());
+    let name = world.cloud.script_named("app-test-api");
+    let deployed = || world.cloud.scripts.borrow()[&name].clone();
+    let initial = deployed();
+    let binding =
+        |name: &str| initial.bindings.iter().find(|b| b["name"] == name).unwrap()["text"].clone();
+    assert_eq!(binding("GESTA_VAULT_FRESH"), "1");
+    let namespace = binding("GESTA_VAULT_NAMESPACE");
+    let unpinned = |stack: &mut Stack| {
+        worker(&[]).add(stack, "api");
+    };
+    assert!(run(&engine, Some(&unpinned)).unwrap_err().to_string().contains("retire_roots"));
+    let target = "ab92136dd6eabb84"; // Root id of 32 zero bytes.
+    let retire = |stack: &mut Stack| {
+        worker(&[]).retire_roots("switch", 1, target).add(stack, "api");
+    };
+    let complete = json!({
+        "namespace": namespace, "model": "Test", "run": "switch", "epoch": 1,
+        "active": target, "source": "aaaaaaaaaaaaaaaa", "target": target,
+        "roots": {"VAULT_ROOT": target, "OLD": "aaaaaaaaaaaaaaaa"},
+        "advanced": 64, "scanned": 64, "complete": true, "inventory_unverified": false,
+    });
+    let answer = |status| world.cloud.rotations.borrow_mut().push_back(status);
+    for (field, wrong) in [
+        ("namespace", json!("restored")),
+        ("model", json!("other")),
+        ("run", json!("previous")),
+        ("epoch", json!(2)),
+        ("inventory_unverified", json!(true)),
+        ("complete", json!(false)),
+        ("target", json!("aaaaaaaaaaaaaaaa")),
+        ("active", json!("aaaaaaaaaaaaaaaa")),
+        ("scanned", json!(63)),
+        ("failure", json!("missing_root")),
+    ] {
+        let mut status = complete.clone();
+        status[field] = wrong;
+        answer(status);
+        assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded(), "{field}");
+        assert_eq!(deployed().etag, initial.etag);
+    }
+    // A successful upload is followed by a separate deletion of omitted Worker secrets.
+    // Lose access to status in between: no deletion until a fresh check on resume.
+    answer(complete.clone());
+    assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded());
+    let interrupted = deployed();
+    assert_ne!(interrupted.etag, initial.etag);
+    assert!(interrupted.secrets.contains("OLD"));
+    let mut stale = complete.clone();
+    stale["epoch"] = json!(2);
+    answer(stale);
+    assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded());
+    assert_eq!(deployed().etag, interrupted.etag);
+    assert!(deployed().secrets.contains("OLD"));
+    answer(complete.clone());
+    answer(complete);
+    let (_, report) = run(&engine, Some(&retire)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(!deployed().secrets.contains("OLD"));
+    assert!(run(&engine, Some(&both)).unwrap().1.succeeded());
+    assert!(run(&engine, Some(&retire)).unwrap_err().to_string().contains("stale"));
+
+    // A restored copy needs its own inventory even when it contains a complete coordinator.
+    world.cloud.namespaces.borrow_mut().drop_script(&name);
+    world.cloud.add_namespace(&name, "TestDomain");
+    let restored = |stack: &mut Stack| {
+        worker(&["OLD"])
+            .secret("OLD", Secret::new("OLD", ROOT_B))
+            .var("RESTORED", "1")
+            .add(stack, "api");
+    };
+    assert!(run(&engine, Some(&restored)).unwrap().1.succeeded());
+    let restored = deployed();
+    assert!(!restored.bindings.iter().any(|b| b["name"] == "GESTA_VAULT_FRESH"));
+    let generation =
+        restored.bindings.iter().find(|b| b["name"] == "GESTA_VAULT_NAMESPACE").unwrap();
+    assert_ne!(generation["text"], namespace);
+}
+
+#[test]
+fn a_secrets_store_vault_root_cannot_be_rotated_in_place() {
+    use gesta_iac_cloudflare::{SecretsStore, StoreSecret};
+    let dir = BuildDir::new("immutable as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let world = World::default();
+    let program = |value: &'static str, immutable: bool| {
+        let bundle = bundle.clone();
+        move |stack: &mut Stack| {
+            let store = stack.add("store", SecretsStore::default());
+            let key = StoreSecret::new(&store, Secret::new("ROOT", value));
+            let root = stack.add("root", if immutable { key.immutable() } else { key });
+            DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone())
+                .secret("GESTA_TOKEN_KEY", token_key())
+                .store_secret("VAULT_ROOT", &root)
+                .add(stack, "api");
+        }
+    };
+    let mutable = run(&world.engine(), Some(&program(ROOT_A, false))).unwrap_err();
+    assert!(mutable.to_string().contains("StoreSecret::immutable"));
+    let (_, report) = run(&world.engine(), Some(&program(ROOT_A, true))).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let error = run(&world.engine(), Some(&program(ROOT_B, true))).unwrap_err();
+    assert!(error.to_string().contains("immutable store secret"));
+    assert_eq!(world.cloud.store_secrets.borrow().values().next().unwrap().value, ROOT_A);
+}
+
 const LEDGER_AS_QUEUE: Binding<QueueOf<String>> = Binding::new("LEDGER");
 
 /// A fake worker-build output directory, removed when dropped.
@@ -579,7 +811,10 @@ fn a_domain_worker_needs_a_hyperdrive_config_for_the_models_postgres_projections
     let bound = |stack: &mut Stack| {
         let url = Secret::new("PG_URL", "postgres://app:pw-0123@db.example.com/ledger");
         let pg = stack.add("pg", Hyperdrive::from_url(&url).unwrap());
-        DomainWorker::from_bundle(manifest(), bundle.clone()).hyperdrive(PG, &pg).add(stack, "api");
+        DomainWorker::from_bundle(manifest(), bundle.clone())
+            .hyperdrive(PG, &pg)
+            .secret("GESTA_TOKEN_KEY", token_key())
+            .add(stack, "api");
     };
     let (_, report) = run(&world.engine(), Some(&bound)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
@@ -624,6 +859,7 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
         let ledger = stack.add("ledger", D1Database::default());
         DomainWorker::from_bundle(manifest(), bundle.clone())
             .d1(LEDGER, &ledger)
+            .secret("GESTA_TOKEN_KEY", token_key())
             .var("MODE", "test")
             .add(stack, "api");
     };
@@ -655,6 +891,7 @@ fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {
         let ledger = stack.add("ledger", D1Database::default());
         DomainWorker::from_bundle(manifest(), Bundle::read(&dir.0).unwrap())
             .d1(LEDGER, &ledger)
+            .secret("GESTA_TOKEN_KEY", token_key())
             .var("MODE", "two")
             .add(stack, "api");
     };

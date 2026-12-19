@@ -55,6 +55,13 @@ other request gets 401. A key that is bound but cannot be read answers 500, so n
 unchecked. The comparison does not reveal, through its timing, how much of a guess was right. The
 admin routes are behind the key too.
 
+## The token signing key
+
+The bank binds `BANK_TOKEN_KEY` as `GESTA_TOKEN_KEY`. A stage with sealed state generates
+one if you omit it. Otherwise supply 32 random bytes as unpadded base64url from a secret
+source. Keep this key separate from the access key and the vault root. `BANK_TOKEN_OLDER`
+supplies extra verification keys during a [signer change](/reference/providers/domain-worker/#signing-keys).
+
 ## The vault's root
 
 ```rust snippet="examples/bank/bank-infra/src/main.rs#vault-root-source"

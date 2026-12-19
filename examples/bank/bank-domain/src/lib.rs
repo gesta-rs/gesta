@@ -1261,6 +1261,16 @@ pub const ACCESS_KEY: Binding<StoreSecret> = Binding::new("BANK_ACCESS_KEY");
 /// The vault's root key: 32 bytes of base64url, from a Worker secret or Secrets Store. It wraps
 /// the data key of every owner and account that seals a value.
 pub const VAULT_ROOT: Binding<StoreSecret> = Binding::new("BANK_VAULT_ROOT");
+/// The other root during the two deployments that switch the active key.
+#[cfg(feature = "vault-overlap")]
+pub const VAULT_OLDER: Binding<StoreSecret> = Binding::new("BANK_VAULT_OLDER");
+
+fn vault() -> Vault {
+    let vault = Vault::root(VAULT_ROOT);
+    #[cfg(feature = "vault-overlap")]
+    let vault = vault.older([VAULT_OLDER]);
+    vault
+}
 // ANCHOR_END: vault-root
 
 // ANCHOR: model
@@ -1269,7 +1279,7 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
     let bank = Model::builder("Bank")
         .archive(ARCHIVE)
         // ANCHOR: vault
-        .vault(Vault::root(VAULT_ROOT))
+        .vault(vault())
         // ANCHOR_END: vault
         // ANCHOR: deletable
         .aggregate::<Account>(|a| Account::handles_all(a).deletable())
@@ -1320,7 +1330,7 @@ pub fn definition_with_late_consumers() -> Result<Model, Vec<DefinitionError>> {
 pub fn builder() -> ModelBuilder {
     let bank = Model::builder("Bank")
         .archive(ARCHIVE)
-        .vault(Vault::root(VAULT_ROOT))
+        .vault(vault())
         .aggregate::<Account>(|a| Account::handles_all(a).deletable())
         .view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use gesta_client::{DomainError, Frame, Http, Mode, Watch, Watcher};
 use gesta_core::{Address, StreamId};
-use gesta_host::{Mark, Token};
+use gesta_host::{RewriteReceipt, RewriteResponse, Token, TokenKeys};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -165,9 +165,15 @@ async fn a_watch_resumes_from_its_cursor_after_4001_and_a_dropped_socket_and_dro
         Step::Serve(vec![state(4)], Some(1000)),
     ])
     .await;
-    let mut token = Token::default();
-    let source = StreamId::new("Ledger", "a/b");
-    token.add(Mark { view: "Totals".into(), key: "a/b".into(), source, seq: 1 });
+    let stream = StreamId::new("Ledger", "a/b");
+    let mut claims = Token::new();
+    claims.add_rewrite("Totals", "a/b", &stream, "scrub");
+    let receipt =
+        RewriteReceipt { stream, rewrite_id: "scrub".into(), changed: 1, token: claims.encode() };
+    let response =
+        TokenKeys::for_tests().sign_rewrite("Bank", RewriteResponse::Done { receipt }).unwrap();
+    let RewriteResponse::Done { receipt } = response else { unreachable!() };
+    let token = Token::decode(&receipt.token).unwrap();
     let target = Address::view("Totals", "a/b");
     let mut watcher = http.watch(&target, Mode::State, None, Some(&token)).await.unwrap();
     let mut seen = Vec::new();
@@ -182,7 +188,7 @@ async fn a_watch_resumes_from_its_cursor_after_4001_and_a_dropped_socket_and_dro
 
     let asked = server.await.unwrap();
     let uris: Vec<&str> = asked.iter().map(|asked| asked.uri.as_str()).collect();
-    let after = format!("&after={}", token.encode());
+    let after = format!("&after={}", receipt.token);
     assert_eq!(
         uris,
         vec![

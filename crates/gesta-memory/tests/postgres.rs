@@ -505,6 +505,22 @@ fn tagged_in(memory: &Memory, tag: &str) -> Result<Vec<String>, String> {
 }
 
 #[test]
+fn postgres_waits_for_a_cause_carried_only_by_the_clients_receipt() {
+    let _server = server();
+    let memory = Memory::new(chain());
+    let CommandResponse::Accepted { receipt } = memory.send(&cell("a"), &put("t", &[])).unwrap()
+    else {
+        panic!("a was not accepted");
+    };
+    let mut next = put("t", &[]);
+    next.meta.after = receipt.token;
+    memory.send(&cell("b"), &next).unwrap();
+    memory.alarm(&cell("b")).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(tagged_in(&memory, "t").unwrap(), ["a", "b"]);
+}
+
+#[test]
 fn a_chain_reaches_postgres_in_causal_order_under_faults_aimed_at_its_lanes() {
     let _server = server();
     for seed in 0..6 {

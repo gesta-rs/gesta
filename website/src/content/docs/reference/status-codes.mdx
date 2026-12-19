@@ -65,6 +65,9 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `Kit(Decode)` | the body does not decode as the command; or stored state or events do not decode as the current types (a shape change without a revision bump) | no |
 | `400` | `Kit(UnknownCommand)` | the aggregate does not handle a command of that name, or the model has no decision of that name | no |
 | `400` | `TooManyParticipants` | the decision's command involves more than 16 instances | no |
+| `400` | `InvalidToken` | a nonempty token is unsigned, invalid or signed by an unknown key, or the client supplied raw causes | no |
+| `409` | `RotationConflict` | a different run, epoch or target root conflicts with the current rotation | no |
+| `503` | `RegistrationRequired` | a holder needs a current registration before it can create a key | yes |
 | `400` | `ClockDrift` | the stamp of the command's `gesta-after` token is more than 60 s ahead of the object's clock | no |
 | `400` | `TooManyMarks` | the command's `gesta-after` token carries more than 512 marks | no |
 | `400` | `Sealed` | a sealed value in the command is malformed, names a subject that is not 1 to 128 bytes of `[A-Za-z0-9._:-]`, or takes a form only the object writes: a `box`, an `o:` subject or `forgotten`. Clients send `plain`. A decision's command may not seal with `Sealed::own`: a decision has no one instance to own a value. No message quotes a value | no |

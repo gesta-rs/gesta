@@ -2,17 +2,52 @@
 //! or its tombstone once the subject is forgotten. An aggregate keeps its own subject's key in a
 //! row of the same table.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gesta_core::{Millis, ObjectKind};
 
 use crate::reveal::{self, Answer};
+use crate::rotation::Registration;
 
 use super::{Applied, Cols, Object};
 use crate::vault::{DataKey, Unlocked, Wrapped};
 use crate::{HostError, KeyAnswer, SqlConn, SqlValue};
 
 impl Object {
+    /// Release an orphaned object's old root keys when the platform replaces its vault.
+    pub fn unload_vault(&mut self) {
+        self.vault = None;
+    }
+
+    /// The root to request from this holder's shard after [`HostError::RegistrationRequired`].
+    pub fn active_root(&self) -> Result<&str, HostError> {
+        self.vault.as_ref().map(|vault| vault.roots().active_id()).ok_or_else(|| {
+            HostError::VaultUnavailable("the vault's root keys are not loaded".into())
+        })
+    }
+
+    /// Retry one transaction with the shard's permission for this platform object id.
+    /// The insertion consumes the permission. Discard it even on rollback, panic or if another
+    /// request made the key while the platform was registering.
+    pub fn with_registration<T>(
+        &self,
+        id: &str,
+        permission: Registration,
+        f: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        struct Clear<'a>(&'a Cell<Option<Registration>>);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+
+        permission.check(id, self.active_root()?)?;
+        self.registration.set(Some(permission));
+        let _clear = Clear(&self.registration);
+        f()
+    }
+
     /// The subject this key object holds, as sealed values name it: `s:{subject}`.
     fn key_subject(&self) -> Result<String, HostError> {
         if self.address.kind != ObjectKind::Key {
@@ -102,6 +137,8 @@ impl Object {
         to: &str,
         wrapped: &Wrapped,
     ) -> Result<(), HostError> {
+        let permission = self.registration.take().ok_or(HostError::RegistrationRequired)?;
+        permission.admit(conn, self.model.name(), &wrapped.root)?;
         conn.exec(
             "INSERT INTO gesta_keys (subject, root, wrapped) VALUES (?1, ?2, ?3)",
             &[to.into(), wrapped.root.as_str().into(), wrapped.wrapped.as_str().into()],

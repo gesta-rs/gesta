@@ -237,7 +237,7 @@ fn a_token_names_the_view_keys_a_command_reached() {
     // ANCHOR: token
     let open = request("open-a-1", "Open", json!({ "owner": "ann" }));
     let receipt = accepted(memory.send(&account("a-1"), &open).unwrap());
-    assert!(receipt.token.starts_with("ct2."));
+    assert!(receipt.token.starts_with("ct3."));
 
     let token = Token::decode(&receipt.token).unwrap();
     let marks: Vec<Mark> = token.marks().collect();
@@ -297,14 +297,15 @@ fn a_command_sent_after_a_receipt_is_stamped_after_it() {
 
     // The client sends its next command with the first receipt's stamp.
     let mut next = request("open-a-2", "Open", json!({ "owner": "ann" }));
-    next.meta.hlc = Token::decode(&first.token).unwrap().hlc();
+    next.meta.after = first.token;
     let second = accepted(memory.send(&account("a-2"), &next).unwrap());
     assert!(second.hlc > first.hlc);
 
     // A stamp more than a minute ahead of the object's wall clock is refused.
-    let mut forged = request("open-a-3", "Open", json!({ "owner": "eve" }));
-    forged.meta.hlc = hlc::from_millis(memory.now() + 120_000);
-    let error = memory.send(&account("a-3"), &forged).unwrap_err();
+    memory.set_skew(&account("a-3"), -90_000);
+    let mut late = request("open-a-3", "Open", json!({ "owner": "eve" }));
+    late.meta.after = second.token;
+    let error = memory.send(&account("a-3"), &late).unwrap_err();
     assert!(matches!(error, HostError::ClockDrift { .. }), "{error:?}");
     // ANCHOR_END: stamp-order
 

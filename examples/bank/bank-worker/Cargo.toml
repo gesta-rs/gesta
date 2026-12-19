@@ -20,6 +20,7 @@ worker = { workspace = true }
 
 [features]
 rev2 = ["bank-domain/rev2"]
+vault-overlap = ["bank-domain/vault-overlap"]
 # Deploy `bank_domain::definition_with_late_consumers` (`BANK_FEATURES=late-consumers`).
 late-consumers = []
 # Seal deposits' notes, with the `SealNotes` rewrite (`BANK_FEATURES=late-consumers,sealed-notes`).

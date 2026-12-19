@@ -29,6 +29,9 @@ use gesta_core::{Address, Message, ObjectKind, Outgoing, StreamId};
 use crate::HostError;
 use serde::{Deserialize, Serialize};
 
+mod signing;
+pub use signing::TokenKeys;
+
 /// Prefix of encoded tokens (also their format version): marks and a causal stamp.
 const PREFIX: &str = "ct2.";
 /// The first format, marks only. Still read.
@@ -40,12 +43,12 @@ const PREFIX_V1: &str = "ct1.";
 pub const MAX_TOKEN_LEN: usize = 16 * 1024;
 
 /// The most marks [`Token::decode`] accepts. A read checks the marks for its key each time the
-/// key applies a delivery, so a forged token must not make that check arbitrarily long. A token
+/// key applies a delivery, so a merge must not make that check arbitrarily long. A token
 /// with more is encoded [overflowed](Token::overflowed).
 pub const MAX_MARKS: usize = 512;
 
 /// The most streams one read of a projection after a token asks ([`Token::projection_read`]).
-/// Each is a call to the stream's object, and a token is the client's to forge. A merge of more
+/// Each is a call to the stream's object, even for a valid credential. A merge of more
 /// receipts than this is read in parts.
 pub const MAX_PROJECTED_STREAMS: usize = 32;
 
@@ -69,9 +72,11 @@ pub struct Mark {
 }
 
 /// What view keys must have applied to reflect one or more commands. Opaque to clients when
-/// encoded ([`Token::encode`]); merge tokens to wait for several commands at once.
+/// encoded ([`Token::encode`]). Use [`crate::Domain::merge_tokens`] to wait for several
+/// commands at once. Editing claims discards the signature.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Token {
+    credential: Option<String>,
     /// (view, key, source) → seq. Always empty when `overflowed`.
     marks: BTreeMap<(String, String, StreamId), u64>,
     /// (projection, source) → seq: what each projection's database was sent. Always empty when
@@ -115,7 +120,7 @@ impl Token {
     /// No marks, no stamp, not overflowed: reading after it never waits, sending with it orders
     /// nothing.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0 && self.hlc == 0 && !self.overflowed
+        self.credential.is_none() && self.len() == 0 && self.hlc == 0 && !self.overflowed
     }
 
     /// How many marks it lists, of view keys, projections and rewrites together: what
@@ -139,6 +144,7 @@ impl Token {
 
     /// The same marks, reflecting a command stamped `hlc` too.
     pub fn with_hlc(mut self, hlc: u64) -> Self {
+        self.credential = None;
         self.hlc = self.hlc.max(hlc);
         self
     }
@@ -200,6 +206,7 @@ impl Token {
     /// Also order what follows after event `seq` of `source` reached `projection`'s database.
     /// Does nothing to an [overflowed](Token::overflowed) token.
     pub fn add_projection(&mut self, projection: &str, source: &StreamId, seq: u64) {
+        self.credential = None;
         if self.overflowed {
             return;
         }
@@ -210,6 +217,7 @@ impl Token {
     /// Also wait for `mark`. Does nothing to an [overflowed](Token::overflowed) token. A token
     /// may hold more marks than fit an encoded one: [`Token::encode`] flags it.
     pub fn add(&mut self, mark: Mark) {
+        self.credential = None;
         if self.overflowed {
             return;
         }
@@ -220,14 +228,16 @@ impl Token {
     /// Also wait until the view key `view`/`key` has folded rewrite `rewrite` of `source`.
     /// Does nothing to an [overflowed](Token::overflowed) token.
     pub fn add_rewrite(&mut self, view: &str, key: &str, source: &StreamId, rewrite: &str) {
+        self.credential = None;
         if self.overflowed {
             return;
         }
         self.rewrites.insert((view.into(), key.into(), source.clone(), rewrite.into()));
     }
 
-    /// Wait for both. Overflowed if either is; its stamp is the later of the two.
-    pub fn merge(&mut self, other: &Token) {
+    /// Combine internal claims. Clients use [`crate::Domain::merge_tokens`] instead.
+    pub(crate) fn merge(&mut self, other: &Token) {
+        self.credential = None;
         if other.overflowed {
             self.overflowed = true;
             self.marks.clear();
@@ -266,28 +276,6 @@ impl Token {
             .collect()
     }
 
-    /// The token a command's stamp and causes came from ([`Token::causes`]): how a client that
-    /// speaks HTTP passes them on, as `gesta-after`. Causes addressed to anything but a view
-    /// key or a projection are left out; tokens carry no others.
-    pub fn from_causes(hlc: u64, causes: &[gesta_core::Mark]) -> Self {
-        let mut token = Self::new().with_hlc(hlc);
-        for cause in causes {
-            if let Some(projection) = cause.target.strip_prefix("projection:") {
-                token.add_projection(projection, &cause.source, cause.seq);
-            } else if let Some((view, key)) =
-                cause.target.strip_prefix("view:").and_then(|rest| rest.split_once('/'))
-            {
-                token.add(Mark {
-                    view: view.to_string(),
-                    key: key.to_string(),
-                    source: cause.source.clone(),
-                    seq: cause.seq,
-                });
-            }
-        }
-        token
-    }
-
     /// Its view-key marks. Its projection marks are only ever passed on, as
     /// [causes](Token::causes).
     pub fn marks(&self) -> impl Iterator<Item = Mark> + '_ {
@@ -324,15 +312,21 @@ impl Token {
             .collect()
     }
 
+    /// Forward the original credential. Locally constructed claims encode for storage
+    /// only and cannot be used as a credential.
+    pub fn encode(&self) -> String {
+        self.credential.clone().unwrap_or_else(|| self.encode_claims(MAX_TOKEN_LEN).0)
+    }
+
     /// `ct2.` + base64url of `{"h": stamp, "m": [[view, key, source, seq], …], "p":
     /// [[projection, source, seq], …], "w": [[view, key, source, rewrite], …]}`; empty for an
     /// empty token. Never what [`Token::decode`]
     /// refuses: when the marks do not fit ([`MAX_MARKS`] of both kinds together,
     /// [`MAX_TOKEN_LEN`]), it encodes `{"h": stamp, "m": [], "o": true}`, which decodes
     /// [overflowed](Token::overflowed).
-    pub fn encode(&self) -> String {
+    fn encode_claims(&self, limit: usize) -> (String, bool) {
         if self.is_empty() {
-            return String::new();
+            return (String::new(), false);
         }
         if !self.overflowed && self.len() <= MAX_MARKS {
             let marks = self
@@ -361,17 +355,20 @@ impl Token {
                 rewrites,
                 overflowed: false,
             });
-            if text.len() <= MAX_TOKEN_LEN {
-                return text;
+            if text.len() <= limit {
+                return (text, false);
             }
         }
-        Self::write(&Encoded {
-            hlc: self.hlc,
-            marks: Vec::new(),
-            projections: Vec::new(),
-            rewrites: Vec::new(),
-            overflowed: true,
-        })
+        (
+            Self::write(&Encoded {
+                hlc: self.hlc,
+                marks: Vec::new(),
+                projections: Vec::new(),
+                rewrites: Vec::new(),
+                overflowed: true,
+            }),
+            true,
+        )
     }
 
     fn write(encoded: &Encoded) -> String {
@@ -380,9 +377,33 @@ impl Token {
         format!("{PREFIX}{}", base64url::encode(&json))
     }
 
-    /// Read an encoded token. Refuses one longer than [`MAX_TOKEN_LEN`] or with more than
-    /// [`MAX_MARKS`] marks: [`Token::encode`] never makes one, so it is forged or damaged.
+    /// Retain untrusted wire bytes without parsing claims. Only for forwarding to
+    /// [`TokenKeys::verify`]. Use [`Self::decode`] to inspect a receipt.
+    pub fn credential(text: &str) -> Result<Self, TokenError> {
+        if text.len() > MAX_TOKEN_LEN {
+            return Err(TokenError("too long"));
+        }
+        Ok(Self { credential: (!text.is_empty()).then(|| text.to_owned()), ..Self::new() })
+    }
+
+    /// Inspect a receipt, preserving its exact bytes. This does not authenticate it.
     pub fn decode(text: &str) -> Result<Self, TokenError> {
+        if text.starts_with("ct3.") {
+            let envelope =
+                signing::Envelope::parse(text).map_err(|_| TokenError("invalid credential"))?;
+            let mut token = Self::decode_body(envelope.body, false)?;
+            token.credential = Some(text.to_owned());
+            return Ok(token);
+        }
+        let token = Self::stored(text)?;
+        // A nonempty unsigned envelope must not normalize to the no-dependency sentinel.
+        if !text.is_empty() && token.is_empty() {
+            return Self::credential(text);
+        }
+        Ok(token)
+    }
+
+    fn stored(text: &str) -> Result<Self, TokenError> {
         if text.is_empty() {
             return Ok(Self::new());
         }
@@ -394,6 +415,10 @@ impl Token {
             (None, Some(body)) => (body, true),
             (None, None) => return Err(TokenError("unknown format")),
         };
+        Self::decode_body(body, v1)
+    }
+
+    fn decode_body(body: &str, v1: bool) -> Result<Self, TokenError> {
         let json = base64url::decode(body).ok_or(TokenError("not base64url"))?;
         let encoded = if v1 {
             let marks =
@@ -463,7 +488,7 @@ pub(crate) mod base64url {
             }
         }
         // Leftover bits must be zero padding (and fewer than a byte).
-        (acc == 0).then_some(out)
+        (bits < 6 && acc == 0).then_some(out)
     }
 
     #[cfg(test)]
@@ -653,7 +678,6 @@ mod tests {
             hlc: 7,
         };
         assert_eq!(causes, [cause("view:Summary/a/1", 3), cause("projection:Accounts", 2)]);
-        assert_eq!(Token::from_causes(7, &causes), decoded, "causes pass on as the same token");
 
         let mut merged = Token::new();
         merged.add_projection("Accounts", &source, 5);

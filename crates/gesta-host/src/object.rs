@@ -138,9 +138,8 @@ pub struct Limits {
     /// Feeds above which a merge key tells its run it is hot. Platforms keep the default.
     pub hot_feeds: u64,
     /// How long a view key keeps an event parked for a cause that neither arrives nor is
-    /// skipped: a mark forged into a client's token, or a cause lost. It is then applied out of
-    /// order, and platforms log it. Longer than the retry window, so that a genuine cause is
-    /// delivered or skipped first.
+    /// skipped. It is then applied out of order, and platforms log it. Longer than the
+    /// retry window to allow for redelivery.
     pub park_timeout: Millis,
     /// The backfill directory's shape. Platforms keep the default: changing it once nodes exist
     /// would strand every listing. Tests shrink it.
@@ -367,6 +366,7 @@ pub struct Object {
     limits: Limits,
     /// The model's vault, its roots loaded: `None` until the platform supplies it.
     vault: Option<Rc<Unlocked>>,
+    registration: Cell<Option<crate::rotation::Registration>>,
     ready: Cell<bool>,
     /// What to warn of since [`Object::take_warnings`] last asked.
     warnings: Cell<Warnings>,
@@ -427,6 +427,7 @@ impl Object {
             name,
             limits: Limits::default(),
             vault: None,
+            registration: Cell::new(None),
             ready: Cell::new(false),
             warnings: Cell::new(Warnings::default()),
         })
@@ -551,10 +552,10 @@ impl Object {
         keys: &SealKeys,
         now: Millis,
     ) -> Result<Applied<CommandResponse>, HostError> {
-        let meta = self.admit(&request.meta, now)?;
+        self.admit(&request.meta, now)?;
         let plan = self.plan(&request.payload)?;
         let command = Ingressing { payload: &request.payload, plan: &plan, keys };
-        self.guard(|| self.handle_parts(conn, &request.command, command, &meta, now))
+        self.guard(|| self.handle_parts(conn, &request.command, command, &request.meta, now))
     }
 
     /// Append already-decided events (imports, story `given`). Idempotent by `meta.command_id`.
@@ -1487,7 +1488,7 @@ impl Object {
     /// Whether `projection` has every event of this stream up to `through`: nothing of it at or
     /// below `through` waits in the outbox, and backfill has routed that far. With it, the
     /// events at or below `through` that were dead-lettered on their way, and whether the lane is
-    /// stopped. A stream never written is caught up: nothing of it waits. A read.
+    /// stopped. A decision's participant must have installed the marked events first.
     pub fn projected(
         &self,
         conn: &dyn SqlConn,
@@ -1501,12 +1502,13 @@ impl Object {
                     self.address.name
                 )));
             };
-            // A stream never written holds nothing at or below any seq. Answering so, rather than
-            // "not yet", keeps a forged token from telling written streams from the rest.
             if !self.exists(conn)? {
-                return Ok(Projected { caught_up: true, ..Projected::default() });
+                return Ok(Projected { caught_up: through == 0, ..Projected::default() });
             }
             self.prepare(conn)?;
+            if self.version(conn)? < through {
+                return Ok(Projected::default());
+            }
             // A delivery's seq: a batch's, or a handler entry's event's.
             let seq = "CASE json_extract(body, '$.type') WHEN 'project' THEN json_extract(body, '$.seq')
                          WHEN 'sink' THEN json_extract(body, '$.event.seq') END";

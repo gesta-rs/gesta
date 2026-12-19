@@ -3,9 +3,13 @@
 
 use gesta_client::{AFTER, Domain, DomainError, DomainExt, Error, Http, Sent};
 use gesta_core::{
-    Address, Aggregate, Command, Context, Cx, Event, Handles, Rewrite, Rewritten, Stored, StreamId,
+    Address, Aggregate, Command, Context, Cx, Event, Handles, Rewrite, Rewritten, SendMeta, Stored,
+    StreamId,
 };
-use gesta_host::{Mark, RewriteProgress, RewriteResponse, RunState, Token};
+use gesta_host::{
+    CommandRequest, DecideRequest, RewriteProgress, RewriteReceipt, RewriteResponse, RunState,
+    Token, TokenKeys,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
@@ -146,17 +150,28 @@ async fn answer_one(listener: &TcpListener, status: u16, body: &str) -> Recorded
     }
 }
 
+/// A rewrite mark would be lost if the client rebuilt the token from command causes.
+fn signed(rewrite_id: &str) -> Token {
+    let stream = StreamId::new("Account", "acc/0");
+    let mut claims = Token::new().with_hlc(77);
+    claims.add_rewrite("Summary", "acc/1", &stream, rewrite_id);
+    let receipt = RewriteReceipt {
+        stream,
+        rewrite_id: rewrite_id.into(),
+        changed: 1,
+        token: claims.encode(),
+    };
+    let response =
+        TokenKeys::for_tests().sign_rewrite("Bank", RewriteResponse::Done { receipt }).unwrap();
+    let RewriteResponse::Done { receipt } = response else { unreachable!() };
+    Token::decode(&receipt.token).unwrap()
+}
+
 #[tokio::test]
 async fn a_command_sends_its_ids_and_the_token_it_follows() {
     let (http, server) =
         serve_once(422, r#"{"outcome":"rejected","rejection":"already open"}"#).await;
-    let mut token = Token::new().with_hlc(77);
-    token.add(Mark {
-        view: "Summary".into(),
-        key: "acc/1".into(),
-        source: StreamId::new("Account", "acc/0"),
-        seq: 3,
-    });
+    let token = signed("scrub-1");
     let open = Open { owner: "ann".into() };
     let sent = http
         .send::<Account, Open>("acc/1", &open, "open-1")
@@ -170,13 +185,101 @@ async fn a_command_sends_its_ids_and_the_token_it_follows() {
     assert_eq!(asked.line(), "POST /cmd/Account/acc%2F1/Open HTTP/1.1");
     assert_eq!(asked.header("idempotency-key").as_deref(), Some("open-1"));
     assert_eq!(asked.header("x-correlation-id").as_deref(), Some("signup-9"));
-    let after = Token::decode(&asked.header(AFTER).unwrap()).unwrap();
-    assert_eq!(after.hlc(), 77);
-    assert_eq!(after.marks().collect::<Vec<_>>(), token.marks().collect::<Vec<_>>());
+    assert_eq!(asked.header(AFTER).unwrap(), token.encode());
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&asked.body).unwrap(),
         json!({"owner": "ann"})
     );
+}
+
+#[tokio::test]
+async fn repeated_after_uses_the_authenticated_merge_result() {
+    let left = signed("one");
+    let right = signed("two");
+    let merged = TokenKeys::for_tests().merge("Bank", &left, &right).unwrap();
+    let (http, server) = serve(vec![
+        (200, json!({ "token": merged.encode() }).to_string()),
+        (422, r#"{"outcome":"rejected","rejection":"already open"}"#.into()),
+    ])
+    .await;
+    let open = Open { owner: "ann".into() };
+    http.bearer("client")
+        .send::<Account, Open>("a", &open, "open-1")
+        .after(&left)
+        .after(&right)
+        .await
+        .unwrap();
+    let asked = server.await.unwrap();
+    assert_eq!(asked[0].line(), "POST /_gesta/tokens/merge HTTP/1.1");
+    assert_eq!(asked[0].header("authorization").as_deref(), Some("Bearer client"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&asked[0].body).unwrap(),
+        json!({ "left": left.encode(), "right": right.encode() })
+    );
+    assert_eq!(asked[1].header(AFTER).unwrap(), merged.encode());
+}
+
+#[tokio::test]
+async fn a_failed_merge_does_not_send_the_command() {
+    let (http, server) = serve_once(400, r#"{"error":"invalid token"}"#).await;
+    let open = Open { owner: "ann".into() };
+    let error = http
+        .send::<Account, Open>("a", &open, "open-1")
+        .after(&signed("one"))
+        .after(&signed("two"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), 400);
+    assert_eq!(server.await.unwrap().line(), "POST /_gesta/tokens/merge HTTP/1.1");
+}
+
+#[tokio::test]
+async fn raw_causes_cannot_be_sent_or_silently_dropped() {
+    let http = Http::new("http://127.0.0.1:9");
+    let mut meta = SendMeta {
+        command_id: "id".into(),
+        after: signed("one").encode(),
+        hlc: 7,
+        ..SendMeta::default()
+    };
+    let request = CommandRequest { command: "Open".into(), payload: json!({}), meta: meta.clone() };
+    let error = http.command(&Address::aggregate("Account", "a"), &request).await.unwrap_err();
+    assert!(matches!(error, Error::Request(_)));
+    meta.hlc = 0;
+    meta.marks.push(gesta_core::Mark {
+        target: "projection:Feed".into(),
+        source: StreamId::new("Account", "acc/0"),
+        seq: 7,
+        hlc: 7,
+    });
+    let request = DecideRequest { decision: "Move".into(), payload: json!({}), meta };
+    let error = http.decision(&request).await.unwrap_err();
+    assert!(matches!(error, Error::Request(_)));
+}
+
+#[tokio::test]
+async fn a_credential_cannot_disappear_into_a_url_fragment_or_whitespace() {
+    let http = Http::new("http://127.0.0.1:9");
+    let token = Token::credential("#fragment").unwrap();
+    let error = http.read_after(&Address::view("Summary", "a"), &token).await.unwrap_err();
+    assert!(matches!(error, Error::Request(_)));
+    let request = DecideRequest {
+        decision: "Move".into(),
+        payload: json!({}),
+        meta: SendMeta { command_id: "id".into(), after: " ".into(), ..SendMeta::default() },
+    };
+    let error = http.decision(&request).await.unwrap_err();
+    assert!(matches!(error, Error::Request(_)));
+}
+
+#[tokio::test]
+async fn a_refused_read_does_not_print_the_token() {
+    let (http, server) = serve_once(400, r#"{"error":"invalid token"}"#).await;
+    let token = signed("private");
+    let error = http.projected("Feed", &token).await.unwrap_err();
+    assert_eq!(error.status(), 400);
+    assert!(!error.to_string().contains("ct3."));
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -209,7 +312,7 @@ async fn an_error_answer_keeps_its_status_and_when_to_retry() {
 #[tokio::test]
 async fn a_read_after_a_token_that_ran_out_is_not_caught_up() {
     let (http, server) = serve_once(202, r#"{"version":4,"state":{"n":4}}"#).await;
-    let token = Token::new().with_hlc(5);
+    let token = signed("scrub-1");
     let read = http.read_after(&Address::view("Summary", "a b"), &token).await.unwrap();
     assert!(!read.caught_up);
     assert_eq!(read.snapshot.state, json!({"n": 4}));
@@ -325,7 +428,7 @@ async fn a_projection_read_after_a_token_answers_whether_it_caught_up() {
         (202, r#"{"caught_up":false,"stopped":[{"aggregate":"Account","id":"b"}]}"#.into()),
     ];
     let (http, server) = serve(answers).await;
-    let token = Token::new().with_hlc(5);
+    let token = signed("scrub-1");
     let done = http.projected("Feed", &token).await.unwrap();
     assert!(done.caught_up);
     assert_eq!((done.skipped[0].stream.to_string(), done.skipped[0].seq), ("Account/a".into(), 2));

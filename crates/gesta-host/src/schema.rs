@@ -1,5 +1,14 @@
 /// Version of the per-object table layout, stored in `gesta_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
+
+/// May predate the object itself. A rotation fences even an unused registration before
+/// acknowledging it. Initialising the object's tables must preserve that fence.
+pub(crate) const KEY_FLOOR: &str = "CREATE TABLE IF NOT EXISTS gesta_key_floor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    model TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    root TEXT NOT NULL
+)";
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -336,6 +345,7 @@ pub(crate) const STATEMENTS: &[&str] = &[
         failures TEXT NOT NULL,
         PRIMARY KEY (target, pass, child)
     )",
+    KEY_FLOOR,
     // Aggregates and key objects: the data keys of sealed values, by subject (`o:{object}` or
     // `s:{subject}`), each wrapped by the root key `root` names. A forgotten key keeps its subject
     // and `forgotten_at`, and nothing else: a tombstone, kept for good.

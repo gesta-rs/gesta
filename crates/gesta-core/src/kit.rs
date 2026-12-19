@@ -150,6 +150,10 @@ pub struct SendMeta {
     pub correlation_id: String,
     #[serde(default, skip_serializing_if = "Context::is_empty")]
     pub context: Context,
+    /// Client credential. The front verifies it and replaces it with `hlc` and `marks`
+    /// before dispatch. Internal messages never carry a credential.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub after: String,
     /// The causal stamp of what caused this command (an event a policy reacted to, a receipt a
     /// client passes back): the events it records are stamped after it. Not part of the
     /// idempotency fingerprint.

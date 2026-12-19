@@ -33,6 +33,8 @@ archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAUL
 | `resends_return_the_original_receipt` | a resend gets the first receipt, flagged `duplicate`, and commits nothing |
 | `reused_command_ids_are_refused` | the same id with a different command is refused |
 | `untouched_objects_read_as_initial` | an aggregate or view never written reads as its initial state, version 0 |
+| `a_forged_token_never_reaches_an_object` | invalid credentials cannot create a key, admit a command, open a watch, start a read or enter a merge |
+| `only_verified_tokens_order_commands_and_decisions` | repeated dependencies order both kinds of send and raw causes are refused |
 | `views_converge_across_streams` | a view fed by several streams applies each event once |
 | `deliveries_keep_per_source_order` | a view sees each stream's events in order |
 | `policy_effects_apply_once` | a policy's command takes effect once, and a resend does not trigger it again |

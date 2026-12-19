@@ -48,6 +48,13 @@ use serde_json::{Value as Json, json};
 
 pub use exports::{Namespace, Namespaces};
 
+/// A signing key for fake-account deployments, independent of the vault fixtures.
+pub const TOKEN_KEY: &str = "avmCGh1uVCoP4zswYCnaCZGK2SWyyo_3XiL8_cCR76Y";
+
+pub fn token_key() -> gesta_iac::Secret {
+    gesta_iac::Secret::new("GESTA_TOKEN_KEY", TOKEN_KEY)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
     pub main: String,
@@ -136,6 +143,8 @@ pub enum When {
 #[derive(Debug, Default)]
 pub struct Cloudflare {
     pub scripts: RefCell<BTreeMap<String, Script>>,
+    /// Successive authenticated answers of the deployed model's rotation route.
+    pub rotations: RefCell<std::collections::VecDeque<Json>>,
     /// Durable Object namespaces, and transfers pending and committed.
     pub namespaces: RefCell<Namespaces>,
     /// id → (name, location hint)
@@ -1257,6 +1266,26 @@ fn paged(request: &Request, items: Vec<Json>) -> Json {
 pub struct Fake(pub std::rc::Rc<Cloudflare>);
 
 impl Transport for Fake {
+    fn vault_status<'a>(
+        &'a self,
+        url: &'a str,
+        key: &'a gesta_iac::Secret,
+    ) -> LocalBoxFuture<'a, Result<Json, String>> {
+        Box::pin(async move {
+            assert!(
+                self.0
+                    .scripts
+                    .borrow()
+                    .keys()
+                    .any(|name| { url == format!("https://{name}.acme.workers.dev") })
+            );
+            if key.reveal().unwrap() != "fake-admin" {
+                return Err("unauthorized".into());
+            }
+            self.0.rotations.borrow_mut().pop_front().ok_or_else(|| "offline".into())
+        })
+    }
+
     fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
         let cloud = &self.0;
         let index = cloud.request_count();

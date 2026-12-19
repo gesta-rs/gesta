@@ -44,6 +44,7 @@ use crate::{
 };
 
 mod decide;
+mod rotate;
 mod watch;
 
 /// After a failed drain (storage error, not a delivery failure), try again this much later.
@@ -55,9 +56,9 @@ const UPGRADE_REQUIRED: &str = "a watch needs a websocket upgrade (Upgrade: webs
 /// all of one class per model. Use it through [`crate::export_model!`].
 ///
 /// The object learns its identity from `state.id().name()`, so it is addressed by name
-/// (`namespace.get_by_name`), which is what [`crate::Client`] does. The one exception is
-/// [`crate::Client::touch`], which reaches objects by id: such an instance reads its identity from
-/// its own database, and one with nothing stored answers `touched: false` and stays empty.
+/// (`namespace.get_by_name`), which is what [`crate::Client`] does. [`crate::Client::touch`]
+/// and vault maintenance reach objects by id and read their stored identity. A touch or a vault
+/// probe of a missing object leaves it empty. A rotation visit fences even an unused registration.
 pub struct Host {
     state: State,
     env: Env,
@@ -68,6 +69,8 @@ pub struct Host {
     object: RefCell<Option<Rc<Object>>>,
     /// The model's vault once its roots loaded ([`crate::vault::load`]).
     vault: OnceCell<Option<Rc<Unlocked>>>,
+    /// Only a holder-index shard uses this. The coordinator's original root id never changes.
+    origin: OnceCell<Rc<str>>,
     /// Named subjects' keys fetched for sealing, for `GESTA_KEY_CACHE_MS`.
     keys: RefCell<KeyCache>,
     draining: Cell<bool>,
@@ -180,6 +183,7 @@ impl Host {
             config,
             object: RefCell::new(None),
             vault: OnceCell::new(),
+            origin: OnceCell::new(),
             keys: RefCell::new(keys),
             draining: Cell::new(false),
             again: Cell::new(false),
@@ -217,12 +221,16 @@ impl Host {
             let _lease = DrainLease(&self.draining);
             self.load_vault().await;
             let started = now();
-            match self.drain().await {
-                Ok(()) => match self.background().await {
-                    Ok(()) => self.watch_step(started).await,
+            match self.is_coordinator() {
+                Ok(true) => self.rotation_alarm(started).await,
+                Ok(false) => match self.drain().await {
+                    Ok(()) => match self.background().await {
+                        Ok(()) => self.watch_step(started).await,
+                        failed => failed,
+                    },
                     failed => failed,
                 },
-                failed => failed,
+                Err(error) => Err(error),
             }
         };
         if let Err(failure) = outcome {
@@ -250,20 +258,28 @@ impl Host {
         let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
         let now = now();
         match (req.method(), url.path()) {
+            (Method::Post, protocol::VAULT_ADMIN) => self.vault_admin(body(req).await?).await,
+            (Method::Post, protocol::VAULT_RPC) => self.vault_rpc(req).await,
             (Method::Post, protocol::COMMAND) => {
                 let request: CommandRequest = body(req).await?;
-                let keys = self.fetch_keys(&request.payload).await?;
-                ok(&self.tx(move |db, object| object.handle_with_keys(db, &request, &keys, now))?)
+                let (keys, own) = self.fetch_keys(&request.payload).await?;
+                ok(&self
+                    .key_tx(own, move |db, object| {
+                        object.handle_with_keys(db, &request, &keys, now)
+                    })
+                    .await?)
             }
             (Method::Post, protocol::RECORD) => {
                 let request: RecordRequest = body(req).await?;
-                let keys = self.fetch_keys(&Json::Array(request.events.clone())).await?;
-                ok(&self.tx(move |db, object| {
-                    object.record_with_keys(db, &request.events, &[], &request.meta, &keys, now)
-                })?)
+                let (keys, own) = self.fetch_keys(&Json::Array(request.events.clone())).await?;
+                ok(&self
+                    .key_tx(own, move |db, object| {
+                        object.record_with_keys(db, &request.events, &[], &request.meta, &keys, now)
+                    })
+                    .await?)
             }
             (Method::Post, protocol::KEY) => {
-                ok(&self.tx(move |db, object| object.key_get(db, now))?)
+                ok(&self.key_tx(true, move |db, object| object.key_get(db, now)).await?)
             }
             (Method::Post, protocol::REWRITE) => {
                 let request: RewriteRequest = body(req).await?;
@@ -497,7 +513,8 @@ impl Host {
             let written = self.deliveries.next();
             let (sent, keys) = (request.clone(), keys.clone());
             let at = now();
-            let answer = self.tx(move |db, object| object.rewrite(db, &sent, &keys, at))?;
+            let answer =
+                self.key_tx(true, move |db, object| object.rewrite(db, &sent, &keys, at)).await?;
             let remaining = deadline.saturating_sub(now());
             if !matches!(answer, RewriteResponse::Accepted { .. }) || remaining == 0 {
                 return Ok(answer);
@@ -869,10 +886,13 @@ impl Host {
             let mut asked = false;
             loop {
                 let (at, page, given) = (now(), fetched.clone(), keys.clone());
-                let step = self.tx(move |db, object| {
-                    let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                    object.rewrite_step(db, page, &given, at)
-                });
+                let step = self
+                    .key_tx(true, move |db, object| {
+                        let page =
+                            page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                        object.rewrite_step(db, page, &given, at)
+                    })
+                    .await;
                 let step = match step {
                     Ok(step) => step,
                     Err(Failure::Host(HostError::Archive(problem))) => {
@@ -1141,6 +1161,12 @@ impl Host {
         }
         let model = self.model()?;
         let object = match self.state.id().name() {
+            // A namespace listing also includes the vault coordinator and index shards.
+            Some(name)
+                if name.strip_prefix(model.name()).is_some_and(|s| s.starts_with(".vault:")) =>
+            {
+                return Ok(None);
+            }
             Some(name) => Object::from_name(model, &name)?,
             None => match Object::stored(model, &DoSql::new(self.state.storage().sql()))? {
                 Some(object) => object,
@@ -1184,10 +1210,11 @@ impl Host {
 
     /// The keys of the named subjects `payload` seals under, before the transaction: each from
     /// the cache, or from its key object, unwrapped here. A subject forgotten answers 410.
-    async fn fetch_keys(&self, payload: &Json) -> Result<SealKeys, Failure> {
+    /// The flag says whether the transaction may also need to create an own key.
+    async fn fetch_keys(&self, payload: &Json) -> Result<(SealKeys, bool), Failure> {
         let plan = self.object()?.plan(payload)?;
         let named: Vec<String> = plan.named().map(str::to_owned).collect();
-        self.fetch_named(&named, false).await
+        Ok((self.fetch_named(&named, false).await?, plan.own()))
     }
 
     /// The keys of named subjects `named` (`s:{subject}`), as [`Host::fetch_keys`] fetches

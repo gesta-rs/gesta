@@ -121,8 +121,43 @@ it where you keep your other production secrets, outside the account.
 
 A deploy that changes the root's value is refused, because the keys the old root wrapped would stop
 opening. To change it, bind the new value as the root and the old one as an older root
-(`.older([VAULT_ROOT_1])`) in the same deploy. Rewrapping every key, so an old root can be retired,
-is not built yet.
+(`.older([VAULT_ROOT_1])`) in the same deploy.
+
+## Rotate the vault
+
+Keep both roots available to readers before enabling writes with a new root. Drain versions
+that predate holder registration. Do not overwrite a Secrets Store secret in place.
+
+For an existing namespace, inventory its holders before retirement. Cloudflare's listing can
+omit objects. A completed listing is not proof that it found every key. Without a complete
+independent inventory of pre-registration holders, keep the old root.
+
+For the bank, deploy with `--features vault-overlap` and `BANK_VAULT_OLDER` holding the
+next root. After that deploy reaches every reader, swap `BANK_VAULT_ROOT` and
+`BANK_VAULT_OLDER` and deploy again with the feature. Existing keys still work. New key
+creation can return 503 until its shard has switched roots.
+
+```bash
+cargo run -p bank-infra -- vault rotate status --stage staging
+cargo run -p bank-infra -- vault rotate start --stage staging \
+  --run rotate-1 --epoch "$EPOCH" --target "$ACTIVE" --wait
+```
+
+Use `epoch` and `active` from status, never the secret value. Repeat a failed start with the
+same arguments. A completed pass and a verified inventory are separate requirements.
+For a legacy vault, `vault inventory --authoritative FILE` takes a JSON object with `model`,
+`namespace` and `ids`. Supply the namespace from status and the complete array of holder ids.
+Importing invalidates prior coverage. Run a new pass afterwards.
+
+After `complete: true` and `inventory_unverified: false`, use `run`, the **completed** `epoch`
+and `target` from status to set `BANK_VAULT_RETIRE=RUN:EPOCH:TARGET`. Deploy without
+`vault-overlap` only after the old readers drain. In other stacks, use
+`DomainWorker::retire_roots` with the same three values. Keep the authenticated admin route
+available to the provider. See the [CLI reference](/reference/cli/) and
+[how rotation works](/how-it-works/crypto-shredding/#rotating-the-root).
+
+Keep recovery material separately if you must restore old backups. A rotation cannot undo
+disclosure of a data key.
 
 Cloudflare can restore a Durable Object's storage to any point in the last 30 days. Until then, an
 account administrator could bring a forgotten key back. Tell people a forget is final at once in

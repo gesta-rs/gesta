@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use crate::{Answer, Error, Http, failed, header, segment, shorten};
+use crate::{Answer, Error, Http, failed, header, query_token, segment, shorten};
 
 /// How often a watch sends `ping` while it waits for frames.
 const PING_EVERY: Duration = Duration::from_secs(30);
@@ -52,7 +52,7 @@ impl Watch for Http {
         let mut watcher = HttpWatcher {
             url: format!("{base}/watch/{path}/{name}/{key}?mode={mode}"),
             authorization: self.authorization.clone(),
-            after: after.map(Token::encode),
+            after: after.map(query_token).transpose()?,
             reader: Reader::new(cursor),
             socket: None,
             backoff: BACKOFF_MIN,

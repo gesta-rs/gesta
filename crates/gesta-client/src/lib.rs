@@ -26,6 +26,8 @@
 //! | call | route |
 //! |---|---|
 //! | [`Domain::command`] | `POST /cmd/{aggregate}/{id}/{command}`, with `Idempotency-Key`, `X-Correlation-Id` and, for a command sent after a token, `Gesta-After` |
+//! | [`Domain::decision`] | `POST /decide/{decision}`, with the same headers as a command |
+//! | [`Domain::merge_tokens`] | `POST /_gesta/tokens/merge`, `{"left":"…","right":"…"}` |
 //! | [`Domain::read`] | `GET /view/{view}/{key}` for a view key; `GET /_gesta/read/{kind}/{name}/{key}` (admin) for anything else |
 //! | [`Domain::read_after`] | `GET /view/{view}/{key}?after={token}`: `200` caught up, `202` not |
 //! | [`Domain::projected`] | `GET /projection/{name}?after={token}`: `200` caught up, `202` not |
@@ -37,6 +39,9 @@
 //!
 //! Ids and keys are percent-encoded as path segments. A command's context cannot be sent: the
 //! Worker's `Router` sets it from the request's credentials.
+//!
+//! Only the Worker verifies and signs consistency tokens. This client forwards each token
+//! unchanged. Repeated `after` calls merge through the Worker before sending the command.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
@@ -301,7 +306,7 @@ impl Http {
         &self,
         method: Method,
         path: &str,
-        headers: &[(&'static str, String)],
+        headers: &[(&'static str, &str)],
         body: Option<String>,
     ) -> Result<Answer, Error> {
         let url = format!("{}{path}", self.base);
@@ -315,15 +320,12 @@ impl Http {
         if let Some(body) = body {
             request = request.header("content-type", "application/json").body(body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| Error::Transport(format!("{method} {}: {e}", shorten(&url))))?;
+        let transport = |error: reqwest::Error| {
+            Error::Transport(format!("{method} {}: {}", error_path(path), error.without_url()))
+        };
+        let response = request.send().await.map_err(transport)?;
         let status = response.status().as_u16();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| Error::Transport(format!("{method} {}: {e}", shorten(&url))))?;
+        let text = response.text().await.map_err(transport)?;
         Ok(Answer { status, text })
     }
 }
@@ -336,17 +338,24 @@ impl Http {
         meta: &SendMeta,
         payload: &Json,
     ) -> Result<CommandResponse, Error> {
-        let mut headers = vec![(IDEMPOTENCY_KEY, meta.command_id.clone())];
-        if !meta.correlation_id.is_empty() {
-            headers.push((CORRELATION_ID, meta.correlation_id.clone()));
+        if meta.hlc != 0 || !meta.marks.is_empty() {
+            return Err(Error::Request(gesta_host::HostError::InvalidToken.to_string()));
         }
-        let after = Token::from_causes(meta.hlc, &meta.marks);
-        if !after.is_empty() {
-            headers.push((AFTER, after.encode()));
+        let mut headers = Vec::with_capacity(3);
+        headers.push((IDEMPOTENCY_KEY, meta.command_id.as_str()));
+        if !meta.correlation_id.is_empty() {
+            headers.push((CORRELATION_ID, meta.correlation_id.as_str()));
+        }
+        if !meta.after.is_empty() {
+            check_transport(&meta.after)?;
+            headers.push((AFTER, meta.after.as_str()));
         }
         let answer = self.call(Method::POST, path, &headers, Some(payload.to_string())).await?;
+        if answer.status == 200 {
+            return expect(answer, &[200], path);
+        }
         // 409 is a reused command id (a command response) or a version conflict (an error).
-        if matches!(answer.status, 200 | 409 | 422)
+        if matches!(answer.status, 409 | 422)
             && let Ok(response) = serde_json::from_str::<CommandResponse>(&answer.text)
         {
             return Ok(response);
@@ -380,6 +389,26 @@ impl Domain for Http {
         self.send_command(&path, &request.meta, &request.payload).await
     }
 
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, Error> {
+        #[derive(serde::Serialize)]
+        struct Pair {
+            left: String,
+            right: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Merged {
+            token: String,
+        }
+
+        let path = "/_gesta/tokens/merge";
+        let pair = Pair { left: left.encode(), right: right.encode() };
+        let body = serde_json::to_string(&pair).map_err(|e| Error::Request(e.to_string()))?;
+        let answer = self.call(Method::POST, path, &[], Some(body)).await?;
+        let merged: Merged = expect(answer, &[200], path)?;
+        Token::decode(&merged.token)
+            .map_err(|_| Error::Transport("invalid token in merge response".into()))
+    }
+
     /// `POST /decide/{decision}`, answered as a command is.
     async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, Error> {
         if !request.meta.context.is_empty() {
@@ -404,12 +433,11 @@ impl Domain for Http {
         if target.kind != ObjectKind::View {
             return Err(Error::Request(format!("{target} is not a view key")));
         }
-        // Encoded tokens are URL-safe.
         let path = format!(
             "/view/{}/{}?after={}",
             segment(&target.name),
             segment(&target.key),
-            token.encode()
+            query_token(token)?
         );
         let answer = self.call(Method::GET, &path, &[], None).await?;
         let caught_up = answer.status == 200;
@@ -418,8 +446,7 @@ impl Domain for Http {
     }
 
     async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, Error> {
-        // Encoded tokens are URL-safe.
-        let path = format!("/projection/{}?after={}", segment(projection), token.encode());
+        let path = format!("/projection/{}?after={}", segment(projection), query_token(token)?);
         let answer = self.call(Method::GET, &path, &[], None).await?;
         expect(answer, &[200, 202], &path)
     }
@@ -457,9 +484,12 @@ impl Domain for Http {
                 (format!("/rewrite/{at}/{}", segment(rewrite)), Some(request.input.to_string()))
             }
         };
-        let headers = [(IDEMPOTENCY_KEY, request.id.clone())];
+        let headers = [(IDEMPOTENCY_KEY, request.id.as_str())];
         let answer = self.call(Method::POST, &path, &headers, body).await?;
-        if matches!(answer.status, 200 | 202 | 409 | 422)
+        if matches!(answer.status, 200 | 202) {
+            return expect(answer, &[200, 202], &path);
+        }
+        if matches!(answer.status, 409 | 422)
             && let Ok(response) = serde_json::from_str::<RewriteResponse>(&answer.text)
         {
             return Ok(response);
@@ -468,9 +498,32 @@ impl Domain for Http {
     }
 }
 
+/// An opaque credential must survive a URL or header verbatim. In particular, a fragment,
+/// a second query parameter or trimmed whitespace must not turn one into an empty dependency.
+fn check_transport(text: &str) -> Result<(), Error> {
+    if text.len() > gesta_host::MAX_TOKEN_LEN
+        || !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(Error::Request(gesta_host::HostError::InvalidToken.to_string()));
+    }
+    Ok(())
+}
+
+fn query_token(token: &Token) -> Result<String, Error> {
+    let text = token.encode();
+    check_transport(&text)?;
+    Ok(text)
+}
+
 fn header(value: &str) -> Result<HeaderValue, Error> {
-    HeaderValue::from_str(value)
-        .map_err(|_| Error::Request(format!("not a valid header value: {}", shorten(value))))
+    HeaderValue::from_str(value).map_err(|_| Error::Request("not a valid header value".into()))
+}
+
+fn error_path(path: &str) -> String {
+    match path.split_once('?') {
+        Some((base, query)) if query.contains("after=") => shorten(base),
+        _ => shorten(path),
+    }
 }
 
 /// The body of an answer with one of `ok`, as JSON; any other status is an error.
@@ -478,9 +531,8 @@ fn expect<T: DeserializeOwned>(answer: Answer, ok: &[u16], path: &str) -> Result
     if !ok.contains(&answer.status) {
         return Err(failed(answer, path));
     }
-    serde_json::from_str(&answer.text).map_err(|e| {
-        Error::Transport(format!("{}: {} {e}: {}", shorten(path), answer.status, answer.text))
-    })
+    serde_json::from_str(&answer.text)
+        .map_err(|e| Error::Transport(format!("{}: {} {e}", error_path(path), answer.status)))
 }
 
 /// An error answer: the router's error JSON (`{error, retryable, defer}`), or the whole body.
@@ -491,7 +543,7 @@ fn failed(answer: Answer, path: &str) -> Error {
         field("error").and_then(|error| error.as_str().map(str::to_string)).unwrap_or(answer.text);
     Error::Status {
         status: answer.status,
-        error: format!("{}: {error}", shorten(path)),
+        error: format!("{}: {error}", error_path(path)),
         retryable: field("retryable").and_then(|r| r.as_bool()).unwrap_or(false),
         defer: field("defer").and_then(|d| d.as_u64()),
     }

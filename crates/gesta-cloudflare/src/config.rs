@@ -3,10 +3,14 @@ use std::{str::FromStr, time::Duration};
 use gesta_host::{Limits, watch::MAX_AGE_RANGE};
 use worker::Env;
 
-/// Runtime settings, read from the Worker's vars. Every var is optional.
+/// Runtime settings. Token keys are Worker secrets read by the front. Other settings are optional vars.
 ///
 /// | var | default | what it sets |
 /// |---|---|---|
+/// | `GESTA_TOKEN_KEY` | required | Worker secret: 32 random bytes as unpadded base64url, unique to this deployment, for signing consistency tokens |
+/// | `GESTA_TOKEN_OLDER` | none | Worker secret: comma-separated additional verification keys in the same format, for rolling a signer |
+/// | `GESTA_VAULT_NAMESPACE` | coordinator id | namespace generation for rotation evidence, set by provisioning |
+/// | `GESTA_VAULT_FRESH` | unset | `1` only when provisioning a new namespace with holder indexing from its first key. Never set this on an existing namespace |
 /// | `GESTA_CALL_TIMEOUT_MS` | 10000 | per call to an object (front → object, object → object) |
 /// | `GESTA_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
 /// | `GESTA_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |

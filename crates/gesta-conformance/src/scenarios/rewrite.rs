@@ -8,8 +8,8 @@ use serde_json::json;
 
 use super::watch::{frames_until, watch};
 use super::{
-    Outcome, accepted, at, ensure, field, ids, ledger, name, note, profile, read, read_after,
-    request, reveal, send, view,
+    Outcome, accepted, at, decode, ensure, field, ids, ledger, name, note, profile, read,
+    read_after, request, reveal, send, view,
 };
 use crate::fixture::profile::{Closure, DropNotes, Profile};
 use crate::fixture::{ClearMemos, Totals};
@@ -95,7 +95,7 @@ pub(crate) async fn a_rewrite_drops_events_and_the_view_they_reached_refolds<H: 
     let target = profile(&key);
     accepted(send(harness, &target, &name(&id("c1"), "Dee")).await?)?;
     accepted(send(harness, &target, &note(&id("c2"), &id("owner"), "one")).await?)?;
-    accepted(send(harness, &target, &note(&id("c3"), &id("owner"), "two")).await?)?;
+    let last = accepted(send(harness, &target, &note(&id("c3"), &id("owner"), "two")).await?)?;
 
     let receipt = done(harness.rewrite::<DropNotes>(&key, &(), id("r1")).await.map_err(failure)?)?;
     ensure(receipt.changed == 2, || format!("two notes dropped: {receipt:?}"))?;
@@ -103,7 +103,16 @@ pub(crate) async fn a_rewrite_drops_events_and_the_view_they_reached_refolds<H: 
     ensure(at(&card, "/notes") == json!([]) && card.version == 3, || {
         format!("the profile keeps its name and version: {card:?}")
     })?;
-    let shown = read_after(harness, &view("Profiles", &key), &receipt.token).await?;
+    let profiles = view("Profiles", &key);
+    let write = decode(&last.token)?;
+    let rewrite = decode(&receipt.token)?;
+    let merged = harness.merge_tokens(&write, &rewrite).await.map_err(failure)?;
+    ensure(
+        merged.marks_for(&profiles) == [(last.stream.clone(), last.version)]
+            && merged.rewrites_for(&profiles) == [(last.stream, id("r1"))],
+        || "a merge must keep the event and rewrite marks".into(),
+    )?;
+    let shown = read_after(harness, &profiles, &merged.encode()).await?;
     ensure(at(&shown, "/notes") == json!([]) && field(&shown, "name") != Json::Null, || {
         format!("the view refolded without the notes: {shown:?}")
     })

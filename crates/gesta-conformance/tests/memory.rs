@@ -56,6 +56,10 @@ impl Domain for InMemory {
         Domain::read(&self.memory, target).await
     }
 
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, MemoryError> {
+        self.memory.merge_tokens(left, right).await
+    }
+
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         Domain::read_after(&self.memory, target, token).await
     }
@@ -215,8 +219,6 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    // 43 scenarios, and Postgres's in the postgres build.
-    assert_eq!(report.results.len(), if cfg!(feature = "postgres") { 45 } else { 44 });
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

@@ -81,10 +81,12 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   one transaction.
 - **A watch writes no rows** (M14). A WebSocket's cursor lives in its hibernatable attachment, and a
   push pass after each writing transaction plans its frames.
-- **What a client sends is untrusted** (M5, M10, M15). It is validated in `gesta-host`, never in one
-  platform. Tokens are unsigned, so a caller's projection marks are dropped, a view key gives up on a
-  cause after 15 minutes, and HTTP projection reads need a hook and ask at most 32 streams. Signed
-  tokens are M19.
+- **What a client sends is untrusted** (M5, M10, M15, M19). `gesta-host` verifies each nonempty
+  consistency token under a separate signing key before dispatch. A merge verifies both operands
+  and signs the result. HTTP projection reads still need a hook and ask at most 32 streams.
+- **Root retirement requires coverage** (M19). A holder registers before its first wrap commits.
+  A rotation fences old writers, then visits every registered holder. An existing vault without
+  proven coverage needs an authoritative inventory before retirement.
 - **History is rewritten only by a declared rewrite or a delete** (M18), never to change a shape.
   Shapes change through revisions and upcasters. A rewrite writes a new generation of an archived
   segment, never over the old one.
@@ -243,6 +245,10 @@ Renames, deletes and transfers through the `exports` map, recorded references an
 Rewrites and deletes of an instance's history, archives and copies included, and rewrite runs.
 [Record](milestones/m18-rewriting-history.md).
 
+**M19: Signed tokens and root-key rotation** — ✅ done 2026-12-19.
+Authenticated projection dependencies, signed merges and a fenced pass over vault key holders.
+[Record](milestones/m19-signed-tokens-root-rotation.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -280,19 +286,6 @@ never ran there. Each run was planned as one large day.
   - each run's measured and observed rows are recorded;
   - every stage is destroyed, and nothing with its prefix remains in scripts, D1 databases, queues,
     R2 buckets, Hyperdrive configs or Durable Object namespaces.
-
-**M19: Signed tokens and root-key rotation** — planned.
-
-*Why.* Consistency tokens are unsigned, so the runtime trusts nothing a client's token names. And a
-vault root cannot be retired while any data key it wrapped remains.
-
-- **Signed tokens.** A token carries a MAC under a key the Worker holds, so a front can trust the
-  streams a token names and a projection's batch a caller's marks. The spec settles merging (a merge is
-  signed again), keys and their rotation, the format, and the move from unsigned tokens.
-- **Root rotation.** Every data key is rewrapped under the active root, so an older root can leave the
-  vault. The spec settles how a run reaches every key object and aggregate that holds a key.
-- Verification: forged and altered tokens refused in memory and over HTTP; a rotation crashed before
-  and after every step converges; a rotation on the real account.
 
 **M20: Runtime loose ends** — planned.
 
@@ -398,7 +391,8 @@ Research:
    only, and workerd has differed from production before (M8's listing, M10's alarms). M16.
 2. **Panics.** Worker builds take `--panic-unwind` from a floating nightly, so a nightly regression can
    break them. An abort build still traps the instance.
-3. **Unsigned tokens.** The runtime drops or caps what a client's token names (M19).
+3. **Legacy vaults.** Cloudflare's listing can omit holders. Without an authoritative inventory,
+   keep the old roots (M19).
 4. **Hot keys.** One object bounds a hot view key's writes and watchers (M22).
 5. **The free plan's quota.** At about 36 rows a command, a busy day spends 100,000 rows, and writes
    are then refused until the next day.

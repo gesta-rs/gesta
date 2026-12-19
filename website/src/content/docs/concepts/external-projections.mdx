@@ -110,11 +110,10 @@ ends first, with the stopped stream if one is why. The router serves it only wit
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#projection-reads"
 ```
 
-A token is the client's to forge, and the answer tells, for each stream it names, whether its lane
-is behind or stopped. The bank's callers already hold its access key; an app whose users may see
-only their own data checks the streams. A read asks at most 32 streams (400 past that), so merge
-fewer receipts per read. A stream never written is caught up, and an overflowed token cannot tell:
-it answers 202 at once.
+A signature proves the Worker issued the token, not that the caller may inspect its streams.
+Check access in the hook. A read asks at most 32 streams (400 past that), so merge fewer
+receipts per read. A decision's participants must commit their parts before the read can
+report success. An overflowed token answers 202 at once.
 
 ## Order, history and sealed values
 

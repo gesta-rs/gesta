@@ -501,6 +501,7 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
         "DROP TABLE gesta_segments",
         "DROP TABLE gesta_refold",
         "DROP TABLE gesta_routed",
+        "DROP TABLE gesta_key_floor",
         "UPDATE gesta_meta SET schema = 1",
     ] {
         db.exec(statement, &[]).unwrap();
@@ -516,7 +517,8 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 9);
+    // A pre-index object has not been visited by a rotation yet.
+    assert!(db.query("SELECT * FROM gesta_key_floor", &[]).unwrap().is_empty());
     // v6: the keys of sealed values.
     let keys = db.query("SELECT COUNT(*) FROM gesta_keys", &[]).unwrap();
     assert_eq!(keys[0][0], SqlValue::int(0));
@@ -679,19 +681,65 @@ fn a_client_passing_its_receipt_orders_its_next_command_after_it() {
 
     // 50 s ahead of the second counter's clock, which is within the drift allowed.
     let mut next = add("second", 1);
-    next.meta.hlc = first.hlc;
+    next.meta.after = first.token;
     let second = accepted(memory.send(&counter("behind"), &next).unwrap());
     assert!(second.hlc > first.hlc);
-    // The same, through the token a client would actually hold.
-    let token = gesta_host::Token::decode(&first.token).unwrap();
-    assert_eq!(token.hlc(), first.hlc);
+    // Even a real stamp cannot be supplied outside its envelope.
+    next.meta.hlc = first.hlc;
+    assert_eq!(memory.send(&counter("behind"), &next), Err(HostError::InvalidToken));
+    next.meta.after.clear();
+    assert_eq!(memory.send(&counter("behind"), &next), Err(HostError::InvalidToken));
 
-    // A stamp further ahead than that is refused, so a forged one cannot drag clocks forward.
-    let mut forged = add("forged", 1);
-    forged.meta.hlc = hlc::from_millis(memory.now() + 120_000);
-    let error = memory.send(&counter("behind"), &forged).unwrap_err();
+    // A genuine token from too far ahead cannot drag the clock forward either.
+    memory.set_skew(&counter("fast"), 120_000);
+    let fast = accepted(memory.send(&counter("fast"), &add("fast", 1)).unwrap());
+    let mut late = add("late", 1);
+    late.meta.after = fast.token;
+    let error = memory.send(&counter("behind"), &late).unwrap_err();
     assert!(matches!(error, HostError::ClockDrift { .. }), "{error:?}");
     assert_eq!(memory.read(&counter("behind")).unwrap().version, 1, "nothing written");
+}
+
+#[test]
+fn rotating_the_signer_reissues_old_receipts_without_trusting_the_resends_token() {
+    use gesta_host::{Domain, Token, TokenKeys};
+    use gesta_memory::MemoryError;
+
+    let a = "A".repeat(43);
+    let b = "B".repeat(42) + "A";
+    let memory = Memory::new(v1()).with_token_keys(TokenKeys::new(&a, &[&b]).unwrap());
+    let sum = Address::view("Sum", "all");
+    let accepted = |response: CommandResponse| match response {
+        CommandResponse::Accepted { receipt } => receipt,
+        other => panic!("{other:?}"),
+    };
+    let first = accepted(memory.send(&counter("a"), &add("one", 1)).unwrap());
+    let old = Token::decode(&first.token).unwrap();
+    memory.set_token_keys(TokenKeys::new(&b, &[&a]).unwrap());
+    let second = accepted(memory.send(&counter("b"), &add("two", 2)).unwrap());
+    let current = Token::decode(&second.token).unwrap();
+    let merged = pollster::block_on(memory.merge_tokens(&old, &current)).unwrap();
+
+    memory.set_token_keys(TokenKeys::new(&b, &[]).unwrap());
+    let pending = memory.pending().unwrap();
+    assert!(matches!(
+        memory.read_after(&sum, &old),
+        Err(MemoryError::Host(HostError::InvalidToken))
+    ));
+    assert_eq!(memory.pending().unwrap(), pending);
+    let mut resend = add("one", 1);
+    resend.meta.after = second.token;
+    let again = accepted(memory.send(&counter("a"), &resend).unwrap());
+    assert!(again.duplicate);
+    assert_ne!(again.token, first.token);
+    let fresh = Token::decode(&again.token).unwrap();
+    assert_eq!(fresh.marks_for(&sum), old.marks_for(&sum));
+    assert_eq!(fresh.hlc(), first.hlc);
+    assert!(memory.read_after(&sum, &fresh).unwrap().caught_up);
+    let read = memory.read_after(&sum, &merged).unwrap();
+    assert!(read.caught_up);
+    assert_eq!(read.snapshot.state, json!(3));
+    assert_eq!(memory.read(&counter("a")).unwrap().version, 1);
 }
 
 /// One key per event: a commit of many events reaches as many view keys.
@@ -763,7 +811,7 @@ fn a_commit_reaching_more_view_keys_than_a_token_lists_gets_a_flagged_token() {
 
     // Its stamp still orders the next command after it, on a clock 20 s behind.
     let mut next = add("next", 1);
-    next.meta.hlc = token.hlc();
+    next.meta.after = over.token;
     let next = accepted(memory.send(&counter("behind"), &next).unwrap());
     assert!(next.hlc > over.hlc);
 }

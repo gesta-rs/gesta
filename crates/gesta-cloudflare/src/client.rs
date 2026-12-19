@@ -8,12 +8,14 @@ use gesta_host::{
     CaughtUp, CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain,
     DomainError, HostError, LaneChange, Limits, Projected, ProjectionRead, ProjectionStatus,
     ReadAfter, Resume, RevealError, RewriteRequest, RewriteResponse, RunStatus, Snapshot, Token,
-    Touched, decision,
+    TokenKeys, Touched, decision,
     reveal::{self, Answer},
     watch::{Cursor, Mode},
 };
 use serde::de::DeserializeOwned;
-use worker::{Env, Method, ObjectNamespace, Request, Response, Stub};
+use worker::{
+    Env, Method, ObjectNamespace, Request, Response, Stub, js_sys, wasm_bindgen::JsValue,
+};
 
 use crate::{
     CallError, Config, ModelFn, load_model,
@@ -30,6 +32,7 @@ use crate::{
 pub struct Client {
     model: Arc<Model>,
     namespace: ObjectNamespace,
+    tokens: TokenKeys,
     timeout: Duration,
     read_wait: Duration,
     limits: Limits,
@@ -132,17 +135,44 @@ impl ClientError {
     }
 }
 
+/// A missing optional binding is distinct from one bound to something other than secret text.
+fn signing_secret(env: &Env, name: &str) -> Result<Option<String>, ClientError> {
+    let invalid = || ClientError::Binding(format!("{name} must be a Worker secret"));
+    let value = js_sys::Reflect::get(env, &JsValue::from_str(name)).map_err(|_| invalid())?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    value.as_string().map(Some).ok_or_else(invalid)
+}
+
+fn token_keys(active: Option<&str>, older: Option<&str>) -> Result<TokenKeys, ClientError> {
+    let active =
+        active.ok_or_else(|| ClientError::Binding("GESTA_TOKEN_KEY is required".into()))?;
+    let older: Vec<_> = older.into_iter().flat_map(|keys| keys.split(',')).collect();
+    TokenKeys::new(active, &older)
+        .map_err(|_| ClientError::Binding("invalid GESTA_TOKEN_KEY or GESTA_TOKEN_OLDER".into()))
+}
+
 impl Client {
     /// A client for `model`'s objects, through the namespace binding its manifest names.
+    ///
+    /// `GESTA_TOKEN_KEY` must hold a 32-byte signing key as unpadded base64url. The optional
+    /// `GESTA_TOKEN_OLDER` holds comma-separated verification keys in the same format. Set them
+    /// as Worker secrets, independent of the vault. Missing, invalid or duplicate keys fail
+    /// construction. Use separate keys for each deployment.
     pub fn new(env: &Env, model: ModelFn) -> Result<Self, ClientError> {
         install_panic_hook();
         let model = load_model(model).map_err(ClientError::Model)?;
         let namespace = env
             .durable_object(model.binding())
             .map_err(|e| ClientError::Binding(format!("{}: {e}", model.binding())))?;
+        let tokens = token_keys(
+            signing_secret(env, "GESTA_TOKEN_KEY")?.as_deref(),
+            signing_secret(env, "GESTA_TOKEN_OLDER")?.as_deref(),
+        )?;
         let config = Config::from_env(env);
         let (timeout, read_wait, limits) = (config.call_timeout, config.read_wait, config.limits);
-        Ok(Self { model, namespace, timeout, read_wait, limits })
+        Ok(Self { model, namespace, tokens, timeout, read_wait, limits })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -157,7 +187,8 @@ impl Client {
     // -----------------------------------------------------------------------------------------
     // Untyped (and see the `Domain` impl)
 
-    /// Append already-decided events to a stream (imports). Idempotent by `meta.command_id`.
+    /// Append already-decided events to a stream (trusted imports). Idempotent by `meta.command_id`.
+    /// Never expose this call to clients: imports may supply their own stamp and marks.
     pub async fn record(
         &self,
         stream: &StreamId,
@@ -165,9 +196,25 @@ impl Client {
         meta: SendMeta,
     ) -> Result<CommandResponse, ClientError> {
         check_command_id(&meta.command_id)?;
+        let meta = if meta.after.is_empty() {
+            meta
+        } else {
+            self.tokens.admit(self.model.name(), &meta)?
+        };
         let stub = self.stub(&Address::aggregate(&stream.aggregate, &stream.id), None)?;
         let request = RecordRequest { events, meta };
-        Ok(call(&stub, Method::Post, protocol::RECORD, Some(&request), self.timeout).await?)
+        self.submit(&stub, protocol::RECORD, &request).await
+    }
+
+    /// Only object responses carry claims the front can sign, including on a duplicate.
+    async fn submit(
+        &self,
+        stub: &Stub,
+        path: &str,
+        request: &impl serde::Serialize,
+    ) -> Result<CommandResponse, ClientError> {
+        let response = call(stub, Method::Post, path, Some(request), self.timeout).await?;
+        Ok(self.tokens.sign_response(self.model.name(), response)?)
     }
 
     pub async fn events(
@@ -254,6 +301,7 @@ impl Client {
         if !matches!(target.kind, ObjectKind::View | ObjectKind::Aggregate) {
             return Err(HostError::NotWatchable(self.model.object_name(target)).into());
         }
+        let after = after.map(|token| self.tokens.verify(self.model.name(), token)).transpose()?;
         let stub = self.stub(target, None)?;
         let mut path = format!("{}?mode={mode}", protocol::WATCH);
         if let Some(cursor) = cursor {
@@ -346,6 +394,26 @@ impl Client {
         Ok(id.to_string())
     }
 
+    /// Only the admin router may forward these requests. A holder id is never a subject name.
+    pub(crate) async fn vault_admin(
+        &self,
+        request: &protocol::VaultAdmin,
+    ) -> Result<Json, ClientError> {
+        if self.model.vault().is_none() {
+            return Err(ClientError::NoVault);
+        }
+        if let protocol::VaultAdmin::Bootstrap(page) = request
+            && page.ids.len() > MAX_TOUCH_IDS
+        {
+            return Err(ClientError::TooMany { what: "object ids", limit: MAX_TOUCH_IDS });
+        }
+        let stub = self
+            .namespace
+            .get_by_name(&protocol::coordinator(self.model.name()))
+            .map_err(|e| ClientError::Binding(e.to_string()))?;
+        Ok(call(&stub, Method::Post, protocol::VAULT_ADMIN, Some(request), self.timeout).await?)
+    }
+
     /// Wake objects by their Durable Object ids (at most [`MAX_TOUCH_IDS`]): each that exists
     /// upgrades, an aggregate lists itself in the backfill directory and starts any discovery it
     /// needs. An id with no object behind it creates none and counts as missing.
@@ -405,59 +473,40 @@ impl Domain for Client {
         request: &CommandRequest,
     ) -> Result<CommandResponse, ClientError> {
         check_command_id(&request.meta.command_id)?;
+        let request = self.tokens.command(self.model.name(), request)?;
         let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
-        Ok(call(&stub, Method::Post, protocol::COMMAND, Some(request), self.timeout).await?)
+        self.submit(&stub, protocol::COMMAND, request.as_ref()).await
     }
 
     /// Sent to the primary, the instance the command involves whose object name sorts first,
     /// which drives every attempt.
     async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, ClientError> {
         check_command_id(&request.meta.command_id)?;
-        let names = decision::involved(&self.model, &self.limits, request)?;
+        let request = self.tokens.decision(self.model.name(), request)?;
+        let names = decision::involved(&self.model, &self.limits, &request)?;
         let primary = names.first().and_then(|name| self.model.parse_object_name(name));
         let primary =
             primary.ok_or_else(|| ClientError::UnknownObject(request.decision.clone()))?;
         let stub = self.stub(&primary, Some(ObjectKind::Aggregate))?;
-        Ok(call(&stub, Method::Post, protocol::DECIDE, Some(request), self.timeout).await?)
+        self.submit(&stub, protocol::DECIDE, request.as_ref()).await
+    }
+
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, ClientError> {
+        Ok(self.tokens.merge(self.model.name(), left, right)?)
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {
         self.get(target, protocol::READ).await
     }
 
-    /// Its object waits, up to the configured `GESTA_READ_WAIT_MS`, until it has applied
-    /// what the token lists.
-    /// Each stream the token lists for `projection` is asked at its source, all at once; each
-    /// waits up to the read wait for its lane to deliver.
-    /// A token naming more than [`gesta_host::MAX_PROJECTED_STREAMS`] of its streams is refused
-    /// before any is asked; an overflowed one answers at once, not caught up.
     async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, ClientError> {
-        self.check_projection(projection)?;
-        let streams = match token.projection_read(projection)? {
-            ProjectionRead::Ask(streams) => streams,
-            ProjectionRead::Overflowed => return Ok(CaughtUp::default()),
-        };
-        let wait = self.read_wait.as_millis();
-        let asks = streams.into_iter().map(|(source, seq)| async move {
-            let address = Address::aggregate(&source.aggregate, &source.id);
-            let stub = self.stub(&address, Some(ObjectKind::Aggregate))?;
-            let path =
-                format!("{}?projection={projection}&seq={seq}&wait={wait}", protocol::PROJECTED);
-            let answer = call::<(), Projected>(
-                &stub,
-                Method::Get,
-                &path,
-                None,
-                self.timeout + self.read_wait,
-            )
-            .await?;
-            Ok::<_, ClientError>((source, answer))
-        });
-        let answers = futures_util::future::join_all(asks).await;
-        Ok(CaughtUp::of(answers.into_iter().collect::<Result<Vec<_>, _>>()?))
+        self.projected_if(projection, token, |_| true).await
     }
 
+    /// Its object waits, up to the configured `GESTA_READ_WAIT_MS`, until it has applied
+    /// what the token lists.
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, ClientError> {
+        let token = self.tokens.verify(self.model.name(), token)?;
         let stub = self.stub(target, Some(ObjectKind::View))?;
         let wait = self.read_wait;
         // Encoded tokens are URL-safe.
@@ -512,6 +561,69 @@ impl Domain for Client {
         }
         let wait = self.read_wait;
         let path = format!("{}?wait={}", protocol::REWRITE, wait.as_millis());
-        Ok(call(&stub, Method::Post, &path, Some(request), self.timeout + wait).await?)
+        let response = call(&stub, Method::Post, &path, Some(request), self.timeout + wait).await?;
+        Ok(self.tokens.sign_rewrite(self.model.name(), response)?)
+    }
+}
+
+impl Client {
+    /// Verify and cap the stream list before the hook sees it. Ask only those streams, in
+    /// parallel, once the hook allows the read.
+    pub(crate) async fn projected_if(
+        &self,
+        projection: &str,
+        token: &Token,
+        allow: impl FnOnce(&ProjectionRead) -> bool,
+    ) -> Result<CaughtUp, ClientError> {
+        let token = self.tokens.verify(self.model.name(), token)?;
+        let read = token.projection_read(projection)?;
+        if !allow(&read) {
+            return Err(ClientError::Refused {
+                status: 403,
+                error: format!("cannot read projection {projection} after this token"),
+            });
+        }
+        self.check_projection(projection)?;
+        let ProjectionRead::Ask(streams) = read else { return Ok(CaughtUp::default()) };
+        let wait = self.read_wait.as_millis();
+        let asks = streams.into_iter().map(|(source, seq)| async move {
+            let address = Address::aggregate(&source.aggregate, &source.id);
+            let stub = self.stub(&address, Some(ObjectKind::Aggregate))?;
+            let path =
+                format!("{}?projection={projection}&seq={seq}&wait={wait}", protocol::PROJECTED);
+            let answer = call::<(), Projected>(
+                &stub,
+                Method::Get,
+                &path,
+                None,
+                self.timeout + self.read_wait,
+            )
+            .await?;
+            Ok::<_, ClientError>((source, answer))
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        Ok(CaughtUp::of(answers.into_iter().collect::<Result<Vec<_>, _>>()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_keys;
+
+    #[test]
+    fn signing_configuration_fails_closed_without_showing_the_keys() {
+        let key = "A".repeat(43);
+        let duplicate = format!("{key},{key}");
+        for (active, older) in [
+            (None, None),
+            (Some("bad-secret"), None),
+            (Some(key.as_str()), Some("bad-secret")),
+            (Some(key.as_str()), Some(duplicate.as_str())),
+        ] {
+            let error = token_keys(active, older).unwrap_err();
+            assert_eq!(error.status(), 500);
+            assert!(!error.to_string().contains(&key));
+            assert!(!error.to_string().contains("bad-secret"));
+        }
     }
 }

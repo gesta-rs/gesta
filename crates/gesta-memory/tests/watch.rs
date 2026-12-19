@@ -262,6 +262,23 @@ fn a_watch_after_a_token_says_in_its_first_frame_whether_the_key_caught_up() {
 }
 
 #[test]
+fn a_watch_refuses_a_retired_token_before_running_any_alarms() {
+    let memory = watching();
+    let token = fill_token(&memory, "a", 10);
+    let pending = memory.pending().unwrap();
+    let now = memory.now();
+    memory.set_token_keys(gesta_host::TokenKeys::new(&"Q".repeat(43), &[]).unwrap());
+    let error = memory.watch(&total(), Mode::State, None, Some(&token)).err();
+    assert!(matches!(
+        error,
+        Some(gesta_memory::MemoryError::Host(gesta_host::HostError::InvalidToken))
+    ));
+    assert_eq!(memory.pending().unwrap(), pending);
+    assert_eq!(memory.now(), now);
+    assert_eq!(memory.read(&total()).unwrap().version, 0);
+}
+
+#[test]
 fn a_bad_cursor_is_refused_with_400_and_what_is_not_a_view_or_aggregate_with_404() {
     let memory = watching();
     fill(&memory, "a", 1);

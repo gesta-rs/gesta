@@ -469,6 +469,7 @@ impl<A: Aggregate> AggregateKitImpl<A> {
                         command: command.to_string(),
                         payload,
                         meta: SendMeta {
+                            after: String::new(),
                             command_id,
                             correlation_id: meta.correlation_id.clone(),
                             context: meta.context.clone(),
@@ -981,6 +982,7 @@ impl<P: Policy> ConsumerKit for PolicyKit<P> {
             let command_id =
                 reserved_id(&["policy", P::NAME, key, &source_name, &seq, "decide", &index]);
             let meta = SendMeta {
+                after: String::new(),
                 command_id,
                 correlation_id: event.meta.correlation_id.clone(),
                 context: Context::new(),
@@ -1061,6 +1063,7 @@ impl<P: Policy> PolicyKit<P> {
                 command: send.command.to_string(),
                 payload: send.payload,
                 meta: SendMeta {
+                    after: String::new(),
                     command_id,
                     correlation_id: event.meta.correlation_id.clone(),
                     context: Context::new(),
@@ -1573,7 +1576,11 @@ impl ModelBuilder {
     fn check_bindings(&self, errors: &mut Vec<DefinitionError>) -> Vec<RequiredBinding> {
         let mut merged: BTreeMap<&str, RequiredBinding> = BTreeMap::new();
         for (name, kind, used_by) in &self.bindings {
-            if let Err(reason) = check_binding_name(name) {
+            let valid = match *name {
+                "GESTA_TOKEN_KEY" | "GESTA_TOKEN_OLDER" => Err("reserved for consistency tokens"),
+                _ => check_binding_name(name),
+            };
+            if let Err(reason) = valid {
                 errors.push(DefinitionError::InvalidBindingName {
                     name: (*name).into(),
                     used_by: used_by.clone(),
@@ -2205,6 +2212,16 @@ impl Model {
 
     /// What the infrastructure layer needs to know to deploy this model.
     pub fn manifest(&self) -> Manifest {
+        let mut bindings = self.bindings.clone();
+        let position = bindings.partition_point(|b| b.name.as_str() < "GESTA_TOKEN_KEY");
+        bindings.insert(
+            position,
+            RequiredBinding {
+                name: "GESTA_TOKEN_KEY".into(),
+                kind: BindingKind::StoreSecret,
+                used_by: vec!["consistency tokens".into()],
+            },
+        );
         Manifest {
             model: self.name.clone(),
             class_name: self.class_name.clone(),
@@ -2222,7 +2239,7 @@ impl Model {
             views: self.views.keys().map(|n| n.to_string()).collect(),
             policies: self.policies.keys().map(|n| n.to_string()).collect(),
             projections: self.projections.iter().map(|n| n.to_string()).collect(),
-            bindings: self.bindings.clone(),
+            bindings,
             vault: self.vault.as_ref().map(|vault| VaultManifest {
                 root: vault.root_binding().to_string(),
                 older: vault.older_bindings().iter().map(|name| name.to_string()).collect(),
@@ -2891,7 +2908,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(
-            model.manifest().bindings,
+            model.bindings(),
             [RequiredBinding {
                 name: "ALERTS".into(),
                 kind: BindingKind::Queue,
@@ -2945,6 +2962,25 @@ mod tests {
             errors.iter().any(|e| matches!(e, DefinitionError::InvalidBindingName { name, .. } if name == "no-dashes")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn signing_bindings_are_independent_of_the_vault() {
+        use crate::{Vault, bindings::StoreSecret};
+        let manifest = model().manifest();
+        assert!(
+            manifest.bindings.iter().any(|binding| binding.kind == BindingKind::StoreSecret
+                && binding.name == "GESTA_TOKEN_KEY")
+        );
+        for name in ["GESTA_TOKEN_KEY", "GESTA_TOKEN_OLDER"] {
+            let errors = Model::builder("Test")
+                .aggregate::<Counter>(|a| a.handles::<Add>())
+                .vault(Vault::root(Binding::<StoreSecret>::new(name)))
+                .build()
+                .unwrap_err();
+            assert!(errors.iter().any(|error| matches!(error,
+                DefinitionError::InvalidBindingName { name: bad, .. } if bad == name)));
+        }
     }
 
     #[test]

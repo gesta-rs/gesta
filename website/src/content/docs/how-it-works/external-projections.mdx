@@ -106,10 +106,11 @@ below the mark waits in its outbox, or when its wait (`GESTA_READ_WAIT_MS`) ends
 the authority: gesta cannot read a handler's store, and stops are known only there. A wait that
 ends first answers 202, naming the stream whose lane stopped, if one did.
 
-Tokens are not signed, so the router trusts none of this to a caller it has not asked about. It
-serves the route only with `Router::projection_reads`, whose hook sees the projection and every
+The front checks the signature before authorising a read. The router serves the route only
+with `Router::projection_reads`, whose hook sees the projection and every
 stream the token names, and refuses with 403 what the hook refuses. A token naming more than
 `MAX_PROJECTED_STREAMS` (32) of the projection's streams is refused with 400 before any source is
-asked, on every platform (`Token::projection_read`): each stream is a call to its object. A source
-never written answers caught up without creating storage, so a forged token cannot tell written
-streams from the rest. An overflowed token names no stream, and answers 202 at once.
+asked, on every platform (`Token::projection_read`): each stream is a call to its object.
+An empty outbox alone cannot prove delivery. A decision's primary can issue a token before
+a participant commits. Each source must have committed through the marked position.
+An overflowed token names no stream and answers 202 at once.

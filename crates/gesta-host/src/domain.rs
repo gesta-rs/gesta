@@ -69,6 +69,9 @@ pub trait Domain {
     /// answers the same receipt, whose `parts` name each instance's events.
     async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, Self::Error>;
 
+    /// Verify both credentials and sign the union with the current key.
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, Self::Error>;
+
     /// The object's version and state now. An object never written reads as its initial state.
     async fn read(&self, target: &Address) -> Result<Snapshot, Self::Error>;
 
@@ -174,7 +177,7 @@ pub trait DomainExt: Domain {
         let command_id = command_id.into();
         let meta =
             SendMeta { correlation_id: command_id.clone(), command_id, ..SendMeta::default() };
-        SendCommand { domain: self, id, command, meta, aggregate: PhantomData }
+        SendCommand { domain: self, id, command, meta, after: Vec::new(), aggregate: PhantomData }
     }
 
     /// Send `command` to decision `D`, as `command_id`: decided against every instance it
@@ -192,7 +195,7 @@ pub trait DomainExt: Domain {
         let command_id = command_id.into();
         let meta =
             SendMeta { correlation_id: command_id.clone(), command_id, ..SendMeta::default() };
-        SendDecision { domain: self, command, meta, decision: PhantomData }
+        SendDecision { domain: self, command, meta, after: Vec::new(), decision: PhantomData }
     }
 
     /// Rewrite `R`'s aggregate instance `id` with `input`, as `rewrite_id`: the caller's
@@ -319,10 +322,11 @@ pub struct SendCommand<'a, D: ?Sized, A, C> {
     id: &'a str,
     command: &'a C,
     meta: SendMeta,
+    after: Vec<&'a Token>,
     aggregate: PhantomData<fn() -> A>,
 }
 
-impl<D: ?Sized, A, C> SendCommand<'_, D, A, C> {
+impl<'a, D: ?Sized, A, C> SendCommand<'a, D, A, C> {
     /// Tie the command to the work that caused it; the command id by default.
     pub fn correlation(mut self, correlation_id: impl Into<String>) -> Self {
         self.meta.correlation_id = correlation_id.into();
@@ -340,15 +344,19 @@ impl<D: ?Sized, A, C> SendCommand<'_, D, A, C> {
     /// Send the command after the commands whose receipts carried `token`: its events are
     /// stamped after theirs, and its deliveries to the view keys `token` lists wait there until
     /// theirs are applied. Repeat to send after several.
-    pub fn after(mut self, token: &Token) -> Self {
-        after(&mut self.meta, token);
+    pub fn after(mut self, token: &'a Token) -> Self {
+        self.after.push(token);
         self
     }
 }
 
-fn after(meta: &mut SendMeta, token: &Token) {
-    meta.hlc = meta.hlc.max(token.hlc());
-    gesta_core::Mark::merge(&mut meta.marks, token.causes());
+async fn after<D: Domain + ?Sized>(domain: &D, tokens: &[&Token]) -> Result<String, D::Error> {
+    let Some((first, rest)) = tokens.split_first() else { return Ok(String::new()) };
+    let mut merged = std::borrow::Cow::Borrowed(*first);
+    for next in rest {
+        merged = std::borrow::Cow::Owned(domain.merge_tokens(&merged, next).await?);
+    }
+    Ok(merged.encode())
 }
 
 fn sent<C: Command>(response: CommandResponse) -> Result<Sent<C>, CodecError> {
@@ -375,7 +383,8 @@ where
         Box::pin(async move {
             let payload = serde_json::to_value(self.command)
                 .map_err(|e| CodecError::Encode(format!("{}: {e}", C::NAME)))?;
-            let request = CommandRequest { command: C::NAME.to_string(), payload, meta: self.meta };
+            let meta = SendMeta { after: after(self.domain, &self.after).await?, ..self.meta };
+            let request = CommandRequest { command: C::NAME.to_string(), payload, meta };
             let target = Address::aggregate(A::NAME, self.id);
             Ok(sent(self.domain.command(&target, &request).await?)?)
         })
@@ -431,10 +440,11 @@ pub struct SendDecision<'a, D: ?Sized, X: Decision> {
     domain: &'a D,
     command: &'a X::Command,
     meta: SendMeta,
+    after: Vec<&'a Token>,
     decision: PhantomData<fn() -> X>,
 }
 
-impl<D: ?Sized, X: Decision> SendDecision<'_, D, X> {
+impl<'a, D: ?Sized, X: Decision> SendDecision<'a, D, X> {
     /// Tie the decision to the work that caused it; the command id by default.
     pub fn correlation(mut self, correlation_id: impl Into<String>) -> Self {
         self.meta.correlation_id = correlation_id.into();
@@ -449,8 +459,8 @@ impl<D: ?Sized, X: Decision> SendDecision<'_, D, X> {
 
     /// Send the decision after the commands whose receipts carried `token`, as for
     /// [`SendCommand::after`].
-    pub fn after(mut self, token: &Token) -> Self {
-        after(&mut self.meta, token);
+    pub fn after(mut self, token: &'a Token) -> Self {
+        self.after.push(token);
         self
     }
 }
@@ -468,7 +478,8 @@ where
             let name = <X::Command as Command>::NAME;
             let payload = serde_json::to_value(self.command)
                 .map_err(|e| CodecError::Encode(format!("{name}: {e}")))?;
-            let request = DecideRequest { decision: X::NAME.to_string(), payload, meta: self.meta };
+            let meta = SendMeta { after: after(self.domain, &self.after).await?, ..self.meta };
+            let request = DecideRequest { decision: X::NAME.to_string(), payload, meta };
             Ok(sent(self.domain.decision(&request).await?)?)
         })
     }

@@ -181,6 +181,8 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         deliveries_keep_per_source_order,
         policy_effects_apply_once,
         reads_after_a_token_see_the_write,
+        a_forged_token_never_reaches_an_object,
+        only_verified_tokens_order_commands_and_decisions,
         a_token_too_large_to_list_is_flagged,
         object_names_over_1024_bytes_are_refused,
         merge_views_backfill_by_themselves,

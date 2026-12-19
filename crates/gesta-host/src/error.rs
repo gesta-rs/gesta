@@ -39,6 +39,14 @@ pub enum HostError {
     SchemaTooNew { found: u32, supported: u32 },
     #[error("version conflict: expected version {expected}")]
     Conflict { expected: u64 },
+    #[error("invalid consistency token")]
+    InvalidToken,
+    #[error("invalid consistency token key configuration")]
+    TokenConfiguration,
+    #[error("the holder must register before creating a key")]
+    RegistrationRequired,
+    #[error("vault rotation conflicts with the current run or root")]
+    RotationConflict,
     #[error("invalid command id: {0}")]
     InvalidCommandId(#[from] CommandIdError),
     #[error("command id {command_id} was already used for a different command")]
@@ -157,7 +165,8 @@ impl HostError {
     pub fn status(&self) -> u16 {
         match self {
             HostError::Answered { status, .. } => *status,
-            HostError::InvalidCommandId(_)
+            HostError::InvalidToken
+            | HostError::InvalidCommandId(_)
             | HostError::ObjectNameTooLong(_)
             | HostError::ClockDrift { .. }
             | HostError::TooManyMarks { .. }
@@ -177,12 +186,14 @@ impl HostError {
             HostError::UnknownObject(_) | HostError::NotWatchable(_) => 404,
             HostError::Forgotten { .. } => 410,
             HostError::Conflict { .. }
+            | HostError::RotationConflict
             | HostError::CommandIdReused { .. }
             | HostError::PlanChanged { .. }
             | HostError::NotStopped { .. } => 409,
             HostError::TooLarge { .. } => 413,
             HostError::StorageFull { .. } => 507,
             HostError::Sql(_)
+            | HostError::RegistrationRequired
             | HostError::Archive(_)
             | HostError::Refolding { .. }
             | HostError::UnknownTarget { .. }
@@ -194,6 +205,7 @@ impl HostError {
             | HostError::TooManyWatchers { .. }
             | HostError::Unreachable { .. } => 503,
             HostError::Kit(_)
+            | HostError::TokenConfiguration
             | HostError::Identity { .. }
             | HostError::SchemaTooNew { .. }
             | HostError::Corrupt(_)
@@ -227,7 +239,7 @@ impl HostError {
             HostError::StorageFull { .. } => Some(STORAGE_FULL_RETRY),
             HostError::Refolding { .. } => Some(REFOLDING_RETRY),
             HostError::Rewriting { .. } => Some(REWRITING_RETRY),
-            HostError::UnknownTarget { .. } => Some(BUILD_RETRY),
+            HostError::UnknownTarget { .. } | HostError::RegistrationRequired => Some(BUILD_RETRY),
             HostError::Held { .. } | HostError::Pending { .. } => Some(HELD_RETRY),
             HostError::TooManyWatchers { .. } => Some(WATCH_RETRY),
             HostError::Answered { defer, .. } => *defer,

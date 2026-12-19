@@ -373,6 +373,7 @@ fn a_store_secret_is_replaced_by_a_new_name_or_store_and_updated_by_a_new_value(
         name: None,
         value: Secret::new("KEY", "one"),
         scopes: vec!["workers".into()],
+        immutable: false,
     };
     let diff = |news: &StoreSecret| provider.diff(news, &current, None);
     let rotated = StoreSecret { value: Secret::new("KEY", "two"), ..current.clone() };
@@ -404,6 +405,8 @@ fn the_banks_worker_from_its_manifest() {
     let stack = declare(|stack| {
         // A test value: 32 bytes of base64url.
         let root = Secret::new("BANK_VAULT_ROOT", "dGVzdC1yb290LXRlc3Qtcm9vdC10ZXN0LXJvb3QtdGU");
+        let signing_key =
+            Secret::new("BANK_TOKEN_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         // ANCHOR: domain-worker
         let model = bank_domain::model();
         let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
@@ -414,6 +417,7 @@ fn the_banks_worker_from_its_manifest() {
             .queue(ALERTS, &alerts)
             .r2(ARCHIVE, &archive)
             .secret(VAULT_ROOT.name(), root)
+            .secret("GESTA_TOKEN_KEY", signing_key)
             .var("GESTA_READ_WAIT_MS", "2000")
             .workers_dev(true)
             .add(stack, "api");
@@ -444,7 +448,15 @@ fn the_banks_worker_from_its_manifest() {
     let names: Vec<&str> = api.bindings.iter().map(Binding::name).collect();
     assert_eq!(
         names,
-        ["DOMAIN", "LEDGER", "ALERTS", "ARCHIVE", "BANK_VAULT_ROOT", "GESTA_READ_WAIT_MS"]
+        [
+            "DOMAIN",
+            "LEDGER",
+            "ALERTS",
+            "ARCHIVE",
+            "BANK_VAULT_ROOT",
+            "GESTA_TOKEN_KEY",
+            "GESTA_READ_WAIT_MS"
+        ]
     );
     // The vault is recorded, so a later deploy can refuse a changed root.
     assert_eq!(api.vault.as_ref().map(|v| v.root.as_str()), Some("BANK_VAULT_ROOT"));

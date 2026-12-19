@@ -114,6 +114,12 @@ routes:
 
 ```text
 usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
+       <program> vault inventory [--authoritative FILE] [--stage STAGE] [--worker FQN]
+                 [--state STORE] [--color WHEN]
+       <program> vault rotate start --run ID --epoch N --target ROOT_ID [--stage STAGE]
+                 [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
+       <program> vault rotate status [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
        <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
                  [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite start NAME [--run ID] [--input JSON|@FILE] [--stage STAGE]
@@ -131,6 +137,15 @@ time: an aggregate written before the directory existed lists itself and catches
 consumers it feeds. Run it after deploying the first version with backfill. Cloudflare's listing
 trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
 often as needed. Objects touched again later need no seed.
+
+vault inventory registers the holders Cloudflare lists. Drain pre-index writers first. A listing
+can miss objects and cannot certify coverage. --authoritative FILE also imports a complete JSON
+inventory of pre-index holders (model, namespace from status, and ids, an array of object ids).
+Only supply it from an independent source. Run a new rotation after importing holders.
+
+vault rotate start pins a run to the current epoch and the active root id shown by status.
+Repeat with the same arguments to resume. --wait polls until completion or a failure. A complete
+run with inventory_unverified still needs the older roots. No command removes a root.
 
 backfill start begins a run for a view or projection and prints its status; a run already under
 way or complete is left as it is. backfill status prints where the run stands. --wait polls until

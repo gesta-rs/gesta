@@ -92,8 +92,8 @@ HTTP, that is the receipt's token in the `gesta-after` header
 ([Consistency tokens](/concepts/consistency-tokens/)). The new command's events are stamped after
 the receipt's, on any aggregate.
 
-The token carries its marks too. The new command's events wait at each view key the earlier
-command reached until that key has applied the earlier command's events. From Rust,
+The token carries its marks too. The new command's events wait at each ordered view key and
+SQL projection both commands reached until the earlier events have been applied. From Rust,
 `domain.send::<A, C>(id, &command, command_id).after(&token).await` sends both.
 
 A stamp too far ahead is refused. A command whose stamp is more than 60,000 ms ahead of the

@@ -159,6 +159,9 @@ key. Losing it loses every sealed value, so `DomainWorker` refuses a deploy that
 the old value stays bound as an older root, `.older([..])`. Under `dev`, a stage without a root gets
 a local one ([Local development](/infrastructure/local-dev/#a-local-vault-root)).
 
+A [vault rotation](/guides/erasing-personal-data/#rotate-the-vault) rewraps the same data
+keys under a new root. It changes no box and never creates a key for a forgotten subject.
+
 A command with a sealed value, sent to a model without a vault, is refused with `400`.
 
 ## What sealing does not cover

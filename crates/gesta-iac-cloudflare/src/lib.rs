@@ -46,6 +46,7 @@ mod r2;
 mod remote;
 mod secrets_store;
 mod state;
+mod vault;
 mod worker;
 
 pub use api::{
@@ -78,6 +79,7 @@ pub use secrets_store::{
     StoreSecret, StoreSecretAttrs, StoreSecrets,
 };
 pub use state::{Connect, DEFAULT_TTL, DurableStateStore, HttpTransport, StateTransport};
+pub use vault::Retirement;
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type,

@@ -630,16 +630,14 @@ impl World<'_> {
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, HostError> {
+        let request = self.memory.admit_command(request)?;
         let action = format!("sends {} to {}", request.command, self.name(target));
         // A command that seals under named subjects fetches their keys first, as a Worker does
         // before the transaction: a step of its own, so anything may happen in between.
         let named = gesta_host::ingress::plan(&request.payload, usize::MAX)
             .is_ok_and(|plan| plan.named().next().is_some());
-        if !named {
-            return self.act(&action, || self.memory.send(target, request));
-        }
-        let keys = self.fetch_keys(target, &request.payload)?;
-        self.act(&action, || self.memory.send_with_keys(target, request, &keys))
+        let keys = if named { Some(self.fetch_keys(target, &request.payload)?) } else { None };
+        self.act(&action, || self.memory.send_admitted(target, &request, keys.as_ref()))
     }
 
     /// The first half of a command that seals under named subjects: fetch their keys, as a
@@ -656,16 +654,18 @@ impl World<'_> {
         request: &CommandRequest,
         keys: &SealKeys,
     ) -> Result<CommandResponse, HostError> {
+        let request = self.memory.admit_command(request)?;
         let action = format!("sends {} to {}", request.command, self.name(target));
-        self.act(&action, || self.memory.send_with_keys(target, request, keys))
+        self.act(&action, || self.memory.send_admitted(target, &request, Some(keys)))
     }
 
     /// Send a decision until it is answered, as a client honouring `Retry-After` does: each
     /// request is a [`World::decide_once`], and a request answered [`HostError::Pending`] is
     /// sent again once other steps have run. Answers the receipt or the rejection.
     pub fn decide(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
+        let request = self.memory.admit_decision(request)?;
         let action = format!("decides {} ({})", request.decision, request.meta.command_id);
-        self.act_while(&action, |_| true, || self.memory.decide_hold(request))
+        self.act_while(&action, |_| true, || self.memory.decide_admitted(&request, true))
     }
 
     /// Send a decision once: read every participant, then decide and hold at the primary, as
@@ -674,8 +674,9 @@ impl World<'_> {
     /// resend answers the receipt once the attempt has committed. Retried only while an
     /// instance is held.
     pub fn decide_once(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
+        let request = self.memory.admit_decision(request)?;
         let action = format!("decides {} once ({})", request.decision, request.meta.command_id);
-        self.act(&action, || self.memory.decide_hold(request))
+        self.act(&action, || self.memory.decide_admitted(&request, true))
     }
 
     /// Forget named subject `subject` ([`Memory::forget`]).
@@ -695,8 +696,9 @@ impl World<'_> {
         events: &[Json],
         meta: &SendMeta,
     ) -> Result<CommandResponse, HostError> {
+        let meta = self.memory.admit_record(meta)?;
         let action = format!("records {} events on {stream}", events.len());
-        self.act(&action, || self.memory.record(stream, events, meta))
+        self.act(&action, || self.memory.record(stream, events, &meta))
     }
 
     /// Read an object's state now.
@@ -709,8 +711,9 @@ impl World<'_> {
     /// applied what the token says it was sent. A key that can never catch up fails the
     /// schedule, unless something was dead-lettered or the token overflowed.
     pub fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, HostError> {
+        let token = self.memory.verify_token(token)?;
         let name = self.name(target);
-        while !token.overflowed() && !self.memory.caught_up(target, token)? {
+        while !token.overflowed() && !self.memory.caught_up(target, &token)? {
             if matches!(self.next(false), Next::Quiet) {
                 if self.memory.dead_letter_count()? == 0 {
                     self.abort(Stop::Failed(format!(
@@ -723,7 +726,7 @@ impl World<'_> {
         }
         let action = format!("reads {name} after a token");
         let snapshot = self.act(&action, || self.memory.read(target))?;
-        let caught_up = self.memory.caught_up(target, token)?;
+        let caught_up = self.memory.caught_up(target, &token)?;
         Ok(ReadAfter { snapshot, caught_up })
     }
 

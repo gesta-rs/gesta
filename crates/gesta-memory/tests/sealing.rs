@@ -64,6 +64,33 @@ fn every_later_command_seals_under_the_key_its_aggregate_made_first() {
 }
 
 #[test]
+fn an_invalid_token_is_refused_before_fetching_named_keys_even_in_the_explorer() {
+    let issuer = Memory::new(model());
+    let mut forged = request("c-1", &note_for("owner-1", "secret"));
+    let mut token = accepted(send(&issuer, "source", "join", &join("Ada"))).token;
+    let tag = token.rfind('.').unwrap() + 1;
+    let replacement = if token.as_bytes()[tag] == b'A' { "B" } else { "A" };
+    token.replace_range(tag..tag + 1, replacement);
+    forged.meta.after = token;
+    gesta_memory::Explorer::new(model())
+        .explore(|world| {
+            let memory = world.memory();
+            let target = member("m-1");
+            assert_eq!(memory.send(&target, &forged), Err(HostError::InvalidToken));
+            assert_eq!(world.send(&target, &forged), Err(HostError::InvalidToken));
+            let keys = gesta_host::SealKeys::default();
+            assert_eq!(
+                memory.send_with_keys(&target, &forged, &keys),
+                Err(HostError::InvalidToken)
+            );
+            assert_eq!(world.send_with_keys(&target, &forged, &keys), Err(HostError::InvalidToken));
+            assert!(memory.find("s:owner-1").unwrap().is_empty());
+            assert!(memory.journal().is_empty());
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_rejected_command_creates_no_key() {
     let memory = Memory::new(model());
     let refused = send(&memory, "m-1", "c-1", &Note { text: Sealed::own("orphan".into()) });

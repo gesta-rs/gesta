@@ -12,3 +12,6 @@ bank-domain = { workspace = true }
 gesta-iac = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
+
+[features]
+vault-overlap = ["bank-domain/vault-overlap"]

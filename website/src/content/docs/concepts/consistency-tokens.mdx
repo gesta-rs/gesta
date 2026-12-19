@@ -42,7 +42,7 @@ content-type: application/json
     "reply": { "available": 5 },
     "at": 1767258000000,
     "duplicate": false,
-    "token": "ct2.…",
+    "token": "ct3.…",
     "hlc": 1809672192000000
   }
 }
@@ -51,7 +51,7 @@ content-type: application/json
 A read passes it back as `after`:
 
 ```http
-GET /view/SkuSummary/sku-1?after=ct2.…
+GET /view/SkuSummary/sku-1?after=ct3.…
 ```
 
 The read answers 200 with `{version, state}` once the key has applied the command. The wait happens
@@ -72,8 +72,12 @@ calls, which a Worker's `Client`, the in-memory platform and the HTTP client `Ht
 ```rust snippet="website/snippets/tests/concepts.rs#merge-tokens"
 ```
 
-`Token::merge` combines tokens. A read after the merged token waits for every command in it. To a
-client, a token is an opaque string: `ct2.` followed by base64url.
+`Domain::merge_tokens` asks the front to verify both tokens and sign their union. Over HTTP,
+send `{"left":"ct3.…","right":"ct3.…"}` to `POST /_gesta/tokens/merge` and keep the `token`
+from the response. A read after it waits for both commands.
+
+Pass the exact token back. A changed token, an unsigned token or one signed by a retired key
+gets 400. A signature does not hide the contents or grant access to a stream.
 
 ## Watch after a token
 
@@ -118,7 +122,7 @@ aggregate, whatever its clock says:
 ```http
 POST /cmd/Item/sku-2/Receive
 idempotency-key: receive-2
-gesta-after: ct2.…
+gesta-after: ct3.…
 content-type: application/json
 
 {"quantity": 1}
@@ -130,8 +134,8 @@ command reached, they wait there until the key has applied the earlier command's
 the second without the first.
 
 From Rust, `domain.send::<Item, Receive>("sku-2", &receive, "receive-2").after(&token).await` does
-the same. Call `after` once per token to send after several commands. A command may carry at most
-512 marks: more is refused with 400.
+the same. Call `after` once per token to send after several commands. The client merges them
+before sending. Ordered SQL projections also wait for causes from the token.
 
 [Ordering](/concepts/ordering/) explains stamps, and
 [how tokens work](/how-it-works/consistency-tokens/) describes the marks and the wait.

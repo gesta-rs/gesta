@@ -3,9 +3,9 @@
 //! after a token reports the lane behind meanwhile.
 
 use gesta_core::StreamId;
-use gesta_host::{DomainExt, MAX_MARKS, Token};
+use gesta_host::{DomainExt, MAX_PROJECTED_STREAMS, Token};
 
-use super::{Outcome, accepted, credit, ensure, ids, ledger, send};
+use super::{Outcome, accepted, credit, decode, ensure, ids, ledger, send};
 use crate::fixture::{Ledger, Recorded, recorded_key};
 use crate::{Harness, failure};
 
@@ -119,31 +119,24 @@ pub(crate) async fn a_refused_entry_stops_its_lane_until_replayed_or_skipped<H: 
     ensure(dead.len() == 1, || format!("a skip keeps the dead letter: {dead:?}"))
 }
 
-/// A read of a projection after a token asks each stream the token names for it, and a token is
-/// the client's to forge: a read naming more than 32 streams is refused before any is asked. A
-/// stream never written holds nothing to wait for. An overflowed token names no stream, so a read
-/// after it cannot tell, and answers not caught up.
+/// A valid merged credential can still name too many streams for a single read.
 pub(crate) async fn a_projection_read_asks_at_most_32_streams<H: Harness>(harness: &H) -> Outcome {
-    let id = ids(harness, "forged");
+    let id = ids(harness, "fan");
     let name = <Recorded as gesta_core::Handler>::NAME;
-    let forged = |streams: usize, seq: u64| {
-        let mut token = Token::new();
-        for i in 0..streams {
-            token.add_projection(name, &stream(&id(&format!("s{i}"))), seq);
-        }
-        token
-    };
-    match harness.projected(name, &forged(33, 5)).await.map_err(failure) {
-        Err(refused) if refused.status == 400 => {}
-        other => return Err(format!("a read naming 33 streams must answer 400, got {other:?}")),
+    let mut token = Token::new();
+    for i in 0..MAX_PROJECTED_STREAMS {
+        let next = credits(harness, &id(&i.to_string()), 1).await?;
+        token = harness.merge_tokens(&token, &decode(&next)?).await.map_err(failure)?;
     }
-    let read = harness.projected(name, &forged(32, 5)).await.map_err(failure)?;
+    let read = harness.projected(name, &token).await.map_err(failure)?;
     ensure(read.caught_up && read.stopped.is_empty() && read.skipped.is_empty(), || {
-        format!("32 streams never written hold nothing to wait for: {read:?}")
+        format!("the read at the fan-out cap must catch up: {read:?}")
     })?;
-    let overflowed =
-        Token::decode(&forged(MAX_MARKS + 1, 5).encode()).map_err(|e| format!("token: {e}"))?;
-    ensure(overflowed.overflowed(), || "a token of 513 marks encodes overflowed".into())?;
-    let read = harness.projected(name, &overflowed).await.map_err(failure)?;
-    ensure(!read.caught_up, || format!("an overflowed token cannot tell: {read:?}"))
+    let extra = decode(&credits(harness, &id("extra"), 1).await?)?;
+    let too_many = harness.merge_tokens(&token, &extra).await.map_err(failure)?;
+    ensure(!too_many.overflowed(), || "the extra stream must fit the token".into())?;
+    match harness.projected(name, &too_many).await.map_err(failure) {
+        Err(refused) if refused.status == 400 => Ok(()),
+        other => Err(format!("a read naming 33 streams must answer 400, got {other:?}")),
+    }
 }
