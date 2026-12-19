@@ -23,9 +23,9 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 > any store through a handler, at least once and in order per stream).
 > M1–M7 and M11–M13 are verified on a real Cloudflare account, and so is M10's payment suite, which
 > M12's and M13's runs included. M8–M10, M14, M15, M17 and M18 are verified in memory and under
-> `wrangler dev`: M8's real-account run is M16, M9's, M14's, M17's and M18's wait for a day with
-> Durable Object quota to spare, and M15's for a hosted Postgres as well. M16 is planned: see
-> [`docs/PLAN.md`](docs/PLAN.md).
+> `wrangler dev`. M16 runs each on the real account, a day of the free plan at a time. What comes
+> next is in [`docs/PLAN.md`](docs/PLAN.md), and each finished milestone's record in
+> [`docs/milestones/`](docs/milestones/).
 
 ## Documentation
 
@@ -60,7 +60,8 @@ for the Postgres suites) is on the site's Install page (`website/src/content/doc
 | `crates/` | The framework: `gesta-core`, `-macros`, `-host`, `-memory`, `-conformance`, `-cloudflare`, `-iac`, `-iac-cloudflare` |
 | `examples/bank` | The reference app: domain and stories, Worker, infra program, end-to-end tests |
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
-| `docs/PLAN.md` | The roadmap, and every milestone's decisions and results |
+| `docs/PLAN.md` | The decisions that shape gesta, platform facts, and the milestones to come |
+| `docs/milestones/` | Each finished milestone's record: what shipped, results, decisions, findings |
 | `.github/workflows/ci.yml` | CI: fmt, clippy and the tests on every push and pull request; publishes the site |
 | `spikes/` | Experiments (Phase 0, and M14's hibernatable WebSockets); findings in `spikes/FINDINGS.md` |
 

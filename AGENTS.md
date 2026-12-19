@@ -9,7 +9,8 @@ design we borrow from where it fits and depart from where Rust or our guarantees
 The same object protocol runs on Durable Object SQLite in production and on rusqlite in tests, so
 stories and conformance tests exercise the exact SQL production runs.
 
-Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`website/`](website/).
+Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's record:
+[`docs/milestones/`](docs/milestones/). User docs: the site in [`website/`](website/).
 
 # Concepts
 
@@ -242,7 +243,7 @@ stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a run
   provider call before and after it takes effect. Each run must converge to the uncrashed result,
   with nothing duplicated or leaked. A new multi-step operation adds its steps to this machinery.
 - **Mutation-check new safety mechanisms**: break the mechanism on purpose, confirm a named test
-  fails, restore it, and record the result in the milestone's done section.
+  fails, restore it, and write the result into the milestone's record.
 
 ## Infrastructure providers
 
@@ -356,6 +357,9 @@ Footguns:
 - **Leave nothing behind**: destroy every stage a run deployed, then list scripts, D1 databases,
   queues and R2 buckets through the REST API and confirm none with the prefix remains.
 - Run against the real account only as part of an agreed milestone step.
+- **The account is on the free plan**: 100,000 Durable Object rows written a day, account-wide, and
+  writes are refused for the rest of the day past it. Measure a run under `wrangler dev` first; it
+  must fit one day with room to spare (under 50,000 rows). Work that needs more waits for a paid plan.
 - Never commit `.env`, `.dev.vars`, access keys or `.gesta/` state.
 
 # Keeping docs current
@@ -367,7 +371,8 @@ Footguns:
 | API (types, functions, their contracts) | rustdoc in the crates | Published on the site under `/api/` |
 | Using gesta: tutorial, concepts, guides, reference, how it works | `website/src/content/docs/` | Starlight pages, `.mdx` |
 | Configuration vars, HTTP routes and headers, CLI usage | the code's own docs (`Config`, `Router`, `USAGE`) | Rendered into the reference pages by `gesta-docs` |
-| Roadmap, decisions, milestone results | `docs/PLAN.md` | Rendered into the site at build time |
+| Decisions, platform facts, the milestones to come | `docs/PLAN.md` | Rendered into the site at build time |
+| A finished milestone: what shipped, results, decisions, findings, known limits | its record, `docs/milestones/m<N>-<slug>.md` | Rendered into the site at build time |
 | Phase 0 findings | `spikes/FINDINGS.md` | Rendered into the site at build time |
 | The front door: pitch, status, quick commands | `README.md` | Links into the site; holds no depth of its own |
 
@@ -387,10 +392,10 @@ Never keep a second copy of anything in this table. Link to it, include it, or g
 | Code a page includes by anchor | keep the anchor; if the code's meaning changed, reread the page around it |
 | The toolchain or setup | `start/install.mdx` and the README |
 | A command of the offline rung | `.github/workflows/ci.yml`, which runs it |
-| A finished milestone | PLAN.md's done section (results with numbers, decisions and deviations), the README's status line |
+| A finished milestone | its record (results with numbers, decisions and deviations, findings, known limits); its PLAN.md entry, moved to "Milestones done" as two lines that link the record; PLAN.md's decisions, if it made a lasting one; the README's status line |
 
-The roadmap page is generated from PLAN.md's milestone lines (`**M7: Title** — planned.`); keep that
-format.
+The roadmap page is generated from PLAN.md's milestone lines (`**M7: Title** — planned.`), and links
+a finished one to the record its entry links as `[Record](milestones/m7-slug.md)`; keep both formats.
 
 ## Rules for pages
 
@@ -400,7 +405,8 @@ format.
   `website/snippets/tests/<section>.rs`, as tests. Inline Rust is only for fragments that cannot
   compile alone, such as a `diff` of one change.
 - **Never edit a generated region** (`{/* generated:begin NAME */}` … `{/* generated:end NAME */}`) or a
-  rendered page (`project/plan.md`, `project/roadmap.md`, `project/findings.md`). Change the source.
+  rendered page (`project/plan.md`, `project/roadmap.md`, `project/findings.md`, `project/milestones/`).
+  Change the source.
 - **Link with absolute paths**: `/concepts/views/`, `/reference/limits/#storage`. The build fails on a
   broken link or anchor. The published site lives under `/gesta/`, and `plugins/base-links.mjs` adds
   that base at build time, so pages still link from the root.
@@ -421,10 +427,10 @@ and checks the links there; set the same variable to build it that way locally.
 
 # Writing standard
 
-For the docs site, rustdoc, PLAN.md and commit messages alike:
+For the docs site, rustdoc, PLAN.md, the milestone records and commit messages alike:
 
 - **Short, declarative sentences.** One idea per paragraph. Say what is true now; history belongs in
-  PLAN.md.
+  the milestone records.
 - **Concrete over abstract**: names, numbers, defaults, status codes. "Refused with 507 until
   archiving makes room", not "handles storage pressure gracefully".
 - **No marketing**: no "powerful", "seamless", "blazing". Cut any sentence that restates the code
@@ -437,8 +443,10 @@ For the docs site, rustdoc, PLAN.md and commit messages alike:
 
 # Milestones and commits
 
-- A milestone is planned in PLAN.md first (scope and verification), built on a branch named
-  `m<N>-<slug>`, verified up the ladder, and closed with a "done" section in PLAN.md before merging.
+- A milestone is planned in PLAN.md first (why, scope and verification), designed in a spec under
+  `docs/superpowers/specs/`, built on a branch named `m<N>-<slug>`, verified up the ladder, and closed
+  before merging with its record, `docs/milestones/m<N>-<slug>.md`. PLAN.md keeps the decisions and
+  what comes next, never a milestone's results.
 - `main` moves by fast-forward and is pushed to `origin`, the public repository
   `github.com/nrf110/gesta`. Never force-push it. Other branches stay local unless asked.
 - Commit and push only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are

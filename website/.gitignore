@@ -3,7 +3,8 @@ dist/
 .astro/
 # rustdoc, built by `npm run api`
 public/api/
-# rendered from docs/PLAN.md and spikes/FINDINGS.md by `npm run sync`
+# rendered from docs/PLAN.md, docs/milestones/ and spikes/FINDINGS.md by `npm run sync`
 src/content/docs/project/plan.md
+src/content/docs/project/milestones/
 src/content/docs/project/findings.md
 src/content/docs/project/roadmap.md
