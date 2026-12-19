@@ -15,6 +15,17 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+postgres = { workspace = true, optional = true }
+testcontainers-modules = { workspace = true, optional = true }
+
+[features]
+# SQL projections on Postgres: one Postgres 17 container per test process (Docker), or the
+# server `GESTA_TEST_POSTGRES` names.
+postgres = ["dep:postgres", "dep:testcontainers-modules"]
 
 [dev-dependencies]
 pollster = { workspace = true }
+
+[[test]]
+name = "postgres"
+required-features = ["postgres"]

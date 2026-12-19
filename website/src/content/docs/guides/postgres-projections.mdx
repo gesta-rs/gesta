@@ -1,0 +1,86 @@
+---
+title: Postgres projections
+description: Project events to Postgres through Hyperdrive, exactly once, and run them locally and in tests against a real Postgres.
+sidebar:
+  order: 14
+---
+
+This guide projects the bank's accounts to Postgres, beside the D1 ledger. The bank builds it with
+its `postgres` feature.
+
+## Write the projection
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#pg-accounts"
+```
+
+- `type Database = Postgres` and a `Binding<Postgres>` make it a Postgres projection. Its SQL uses
+  `$1`, `$2`, … placeholders.
+- `SETUP` creates the table. Gesta runs it only when a batch finds the table missing, so the
+  statements must be idempotent (`IF NOT EXISTS`). The schema is the app's; migrations are not
+  gesta's job.
+- Parameters are sent as text with no declared type. Postgres reads each as its place needs: `$3 /
+  1000.0` reads the event's milliseconds as a number for `to_timestamp`, and the holder's box as
+  `jsonb`.
+- `RewriteOf` keeps the table right when an account is deleted or rewritten, as for D1
+  ([Rewriting history](/concepts/rewriting-history/)).
+
+Each event is applied once, in order per account, behind the same fence as D1's. The statements
+need not be idempotent: `balance = balance + $2` is fine.
+
+## Bind a database
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#postgres"
+```
+
+`BANK_POSTGRES_URL` is a connection string from any secret source: the environment, `.env`, or
+another [source](/infrastructure/secrets/). `Hyperdrive::from_url` keeps its password a secret,
+so state holds only a hash. The deploy creates the Hyperdrive config, and Cloudflare connects to
+the database to check it: a wrong password fails the deploy and makes nothing.
+
+The database must accept connections from Cloudflare: a hosted Postgres such as Neon, or one
+behind Cloudflare Tunnel. Hyperdrive's caching is off, so a read through the same config never
+lags a `caught_up` ([Hyperdrive](/reference/providers/hyperdrive/)).
+
+## Read it back
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#pg-account"
+```
+
+`gesta_cloudflare::postgres_query` runs one statement through the binding (the `postgres` feature
+of `gesta-cloudflare`). To read your own write, wait first:
+`caught_up::<PgAccounts>(&receipt.token)`.
+
+## Run it locally
+
+```bash
+docker run -d --name bank-pg -p 5432:5432 -e POSTGRES_PASSWORD=dev postgres:17-alpine
+echo 'BANK_POSTGRES_LOCAL=postgres://postgres:dev@127.0.0.1:5432/postgres' >> .env
+cargo run -p bank-infra -- dev --port 8788
+```
+
+Under `dev`, `BANK_POSTGRES_LOCAL` is the config's local connection string. `dev` passes it to
+`wrangler dev` in its environment, so it never touches disk ([Local dev](/infrastructure/local-dev/)).
+
+## Test it
+
+```rust snippet="examples/bank/bank-domain/tests/postgres.rs#postgres-story"
+```
+
+Memory runs Postgres projections on a real Postgres: one `postgres:17-alpine` container per test
+process, started through testcontainers, with a database per `Memory`. It needs Docker, and
+`gesta-memory`'s `postgres` feature:
+
+```bash
+cargo test -p bank-domain --features postgres,gesta-memory/postgres --test postgres
+```
+
+`GESTA_TEST_POSTGRES` names another server instead (a connection string), for machines without
+Docker.
+
+## When Postgres is down
+
+A database that does not answer is not an event's fault. Its lane waits, 1 s doubling to 5 min,
+counting no attempt, and the events wait in the accounts' outboxes. When it comes back, the lane
+catches up in order. A database that refuses an event dead-letters it after 10 attempts and skips
+it; three in a row open the lane's breaker, so a broken schema cannot dead-letter a whole stream
+([Failures](/concepts/external-projections/#failures)).

@@ -1056,6 +1056,7 @@ impl Object {
             ObjectKind::Run if exists => serde_json::to_value(self.read_run(conn)?),
             ObjectKind::Run => serde_json::to_value(self.idle_run()?),
             ObjectKind::Key => Ok(gesta_core::Json::Null),
+            ObjectKind::Projection => serde_json::to_value(self.projection_status(conn)?),
             _ if !exists => Ok(serde_json::json!({ "split": false, "listed": 0 })),
             _ => {
                 let count = conn.query("SELECT COUNT(*) FROM gesta_dir", &[])?;

@@ -44,18 +44,35 @@
 //! For testing watches: `BANK_WATCH_MAX_AGE_MS` closes sockets sooner than the hour of
 //! `GESTA_WATCH_MAX_AGE_MS` (at least 1,000), and `BANK_WATCH_MAX_SOCKETS` lowers the cap of
 //! `GESTA_WATCH_MAX_SOCKETS` (1,000 per object).
+//!
+//! The stack also holds the recorder (`recorder/index.js`), a JavaScript Worker with one
+//! Durable Object that keeps what `Feed` posts, behind the same access key. The bank's Worker
+//! reaches it through `BANK_RECORDER_URL`. Under `dev` the bank is the Worker `dev` runs; run
+//! the recorder beside it with `dev --worker recorder --port 8789` (`BANK_RECORDER_URL` says
+//! where it listens, `http://127.0.0.1:8789` by default).
+//!
+//! `BANK_POSTGRES_URL` (a connection string, from any secret source) adds the `pg` Hyperdrive
+//! config, binds it as `PG` and builds the Worker with `postgres`, which projects accounts to it
+//! (`bank_domain::PgAccounts`). Under `dev`, `BANK_POSTGRES_LOCAL` does the same with a local
+//! database.
 
 use std::process::ExitCode;
 
 use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
 use gesta_iac::secrets::DotEnv;
-use gesta_iac::{GeneratedSecret, Secret, Stack};
+use gesta_iac::{GeneratedSecret, Input, Secret, Stack};
 use gesta_iac_cloudflare::{
-    BuildOptions, ConsumerSettings, D1Database, DomainWorker, Queue, QueueConsumer, R2Bucket,
-    Runner, SecretsStore, StoreSecret,
+    BuildOptions, COMPATIBILITY_DATE, ConsumerSettings, D1Database, DomainWorker, Hyperdrive,
+    Module, Queue, QueueConsumer, R2Bucket, Runner, SecretsStore, StoreSecret, WorkerScript,
 };
 
 const WORKER_CRATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../bank-worker");
+
+/// Where `Feed` posts: see `recorder/index.js`.
+const RECORDER_JS: &str = include_str!("../recorder/index.js");
+
+/// Where the recorder listens under `dev --worker recorder --port 8789`.
+const LOCAL_RECORDER: &str = "http://127.0.0.1:8789";
 
 fn bank(stack: &mut Stack) {
     let model = match bank_domain::definition() {
@@ -77,10 +94,44 @@ fn bank(stack: &mut Stack) {
     let archive = stack.add("archive", R2Bucket::default().force_destroy(disposable));
     stack.protect(&archive);
     // ANCHOR_END: archive-bucket
+    let key = access_key(stack);
+    // ANCHOR: recorder
+    // Feed's store, behind the bank's access key.
+    let mut recorder = WorkerScript::new(Module::text("index.js", RECORDER_JS), COMPATIBILITY_DATE)
+        .durable_object("RECORDER", "Recorder")
+        .workers_dev(true);
+    if let Some(key) = &key {
+        recorder = recorder.secret("RECORDER_KEY", key.clone());
+    }
+    let recorder = stack.add("recorder", recorder);
+    let recorder_url: Input<String> = match stack.is_dev() {
+        true => std::env::var("BANK_RECORDER_URL").unwrap_or_else(|_| LOCAL_RECORDER.into()).into(),
+        false => recorder.output::<String>("url"),
+    };
+    stack.output("recorder_url", recorder.output::<String>("url"));
+    // ANCHOR_END: recorder
+    // ANCHOR: postgres
+    // A Postgres database to project accounts to: the Worker gets the `postgres` build.
+    let postgres = match stack.is_dev() {
+        true => stack.secret("BANK_POSTGRES_LOCAL").ok().map(|url| (url.clone(), Some(url))),
+        false => stack.secret("BANK_POSTGRES_URL").ok().map(|url| (url, None)),
+    };
+    let pg = postgres.and_then(|(url, local)| match Hyperdrive::from_url(&url) {
+        Ok(config) => Some(stack.add("pg", local.into_iter().fold(config, Hyperdrive::local))),
+        Err(e) => {
+            stack.error(format!("the bank's Postgres database: {e}"));
+            None
+        }
+    });
+    // ANCHOR_END: postgres
     // ANCHOR: build-features
     // ANCHOR: worker
     let features = std::env::var("BANK_FEATURES").unwrap_or_default();
-    let features = features.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
+    let mut features: Vec<String> =
+        features.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
+    if pg.is_some() && !features.iter().any(|f| f == "postgres") {
+        features.push("postgres".into());
+    }
     let mut worker = DomainWorker::build(model.manifest(), WORKER_CRATE)
         .build_options(BuildOptions { features, ..BuildOptions::default() })
         // ANCHOR_END: build-features
@@ -89,10 +140,22 @@ fn bank(stack: &mut Stack) {
         .r2(ARCHIVE, &archive)
         // The admin routes (event streams, dead letters) are behind the access key too.
         .var("GESTA_ADMIN", "1")
+        .var("BANK_RECORDER_URL", recorder_url)
         .workers_dev(true);
     // ANCHOR_END: worker
+    if let Some(pg) = &pg {
+        worker = worker.hyperdrive(bank_domain::PG, pg);
+    }
+    if !stack.is_dev() {
+        // Its posts to the recorder, another Worker on the same workers.dev subdomain, go out
+        // through the public front door; without this they fail with 1042.
+        worker = worker.compatibility_flag("global_fetch_strictly_public");
+    }
+    if let Some(key) = &key {
+        worker = worker.secret("BANK_RECORDER_KEY", key.clone());
+    }
     // ANCHOR: access-key
-    if let Some(key) = access_key(stack) {
+    if let Some(key) = key {
         worker = if std::env::var("BANK_SECRETS_STORE").is_ok_and(|v| v == "1") {
             let store = stack.add("secrets", SecretsStore::default());
             let secret = stack.add("access-key-secret", StoreSecret::new(&store, key));
@@ -197,6 +260,8 @@ fn vault_root(stack: &mut Stack) -> Option<Secret> {
 async fn main() -> ExitCode {
     Runner::new("bank")
         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
+        // `dev` and the admin commands address the bank, not its recorder, unless `--worker`.
+        .worker("api")
         // `directory seed` and `backfill` send it to the admin routes, which it guards.
         .admin_key("BANK_ACCESS_KEY")
         .run(bank)

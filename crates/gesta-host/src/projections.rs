@@ -1,9 +1,10 @@
-//! Applying projections' statements to their database (D1 on Cloudflare, SQLite in memory).
+//! Applying projections' statements to their database: D1 (SQLite in memory), or Postgres
+//! through Hyperdrive.
 //!
 //! An aggregate's outbox holds one row per event a projection turned into SQL; the lane
-//! `d1:NAME` is drained in order by that aggregate alone, so each `(projection, stream)` has a
-//! single writer. A delivery runs, in one transaction (a D1 batch): the checkpoint table's
-//! `CREATE TABLE IF NOT EXISTS`, then for each event a **fence** and the event's statements.
+//! `d1:NAME` or `pg:NAME` is drained in order by that aggregate alone, so each
+//! `(projection, stream)` has a single writer. A delivery runs, in one transaction: for each
+//! event a **fence** and the event's statements.
 //!
 //! The fence advances the checkpoint for `(projection, stream)` to the event's seq, and fails
 //! the transaction if the checkpoint is already there or past it. So when a delivery's answer
@@ -13,6 +14,13 @@
 //! applies the rest one event at a time, so one bad statement holds back its own event (and the
 //! ones after it, to keep order) but not those before it.
 //!
+//! Gesta's own tables, and each projection's [`gesta_core::Projection::SETUP`], are created
+//! when a batch finds a table missing, in one transaction (on Postgres, under an advisory lock,
+//! so two first deliveries never race each other's `CREATE TABLE`); then the batch runs again.
+//!
+//! A database that cannot be reached ([`DbErrorKind::Unreachable`]) is not the item's fault: the
+//! lane fails [`ItemOutcome::Unavailable`], which counts no attempt.
+//!
 //! A rewrite of an event's history sends its projections' handler batches
 //! ([`Message::RewriteProject`]), fenced by a row of `gesta_rewritten` per
 //! `(projection, stream, seq, rewrite)`. A batch projected again from the new version while it
@@ -21,17 +29,18 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
 };
 
-use gesta_core::{Json, Mark, Message, Millis, SqlArg, Statement, StreamId};
+use gesta_core::{Dialect, Json, Mark, Message, Millis, SqlArg, Statement, StreamId};
 
 use crate::{ItemOutcome, Lane, LaneReport, Note};
 
-/// The checkpoint table, created by every delivery (it costs nothing once it exists).
-pub const SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_projections (
+/// The checkpoint table.
+const SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_projections (
     projection TEXT NOT NULL,
     stream TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -40,7 +49,7 @@ pub const SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_projections (
 
 /// The rewrites' fence: one row per handler batch applied, or per batch projected again for a
 /// rewrite. A second row is refused by the primary key, failing its transaction.
-pub const REWRITTEN_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_rewritten (
+const REWRITTEN_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_rewritten (
     projection TEXT NOT NULL,
     stream TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -52,28 +61,53 @@ pub const REWRITTEN_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_rewritten (
 const REWRITTEN: &str =
     "INSERT INTO gesta_rewritten (projection, stream, seq, rewrite) VALUES (?1, ?2, ?3, ?4)";
 
-/// What the rewrites' fence's refusal says (SQLite: `UNIQUE constraint failed:
-/// gesta_rewritten.projection, ...`).
-fn is_rewritten_refusal(error: &str) -> bool {
-    error.contains("gesta_rewritten.")
-}
-
 /// Guards (one row each would fail the batch): `waiting` while a cause is not applied, `dead`
 /// once a cause was dead-lettered.
-pub const GUARD_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_guard (
+const GUARD_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_guard (
     waiting INTEGER NOT NULL,
     dead INTEGER NOT NULL
 )";
 
 /// Per projection, the events dead-lettered on their way here, and why. Applying one (a later
 /// backfill round can) deletes its row.
-pub const SKIPPED_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_skipped (
+const SKIPPED_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_skipped (
     projection TEXT NOT NULL,
     stream TEXT NOT NULL,
     seq INTEGER NOT NULL,
     error TEXT NOT NULL,
     PRIMARY KEY (projection, stream, seq)
 )";
+
+/// Gesta's tables on Postgres, whose integers are 32 bits unless declared `BIGINT`.
+const PG_SETUP: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS gesta_projections (
+    projection TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    PRIMARY KEY (projection, stream)
+)",
+    "CREATE TABLE IF NOT EXISTS gesta_guard (
+    waiting INTEGER NOT NULL,
+    dead INTEGER NOT NULL
+)",
+    "CREATE TABLE IF NOT EXISTS gesta_skipped (
+    projection TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    error TEXT NOT NULL,
+    PRIMARY KEY (projection, stream, seq)
+)",
+    "CREATE TABLE IF NOT EXISTS gesta_rewritten (
+    projection TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    rewrite TEXT NOT NULL,
+    PRIMARY KEY (projection, stream, seq, rewrite)
+)",
+];
+
+/// Taken first by a setup transaction on Postgres: two deliveries setting up at once take turns.
+const PG_SETUP_LOCK: &str = "SELECT pg_advisory_xact_lock(7378541045285221706)";
 
 /// Fail for good if the cause (`?1` projection, `?2` stream, `?3` seq) was dead-lettered: that
 /// event, not merely one before or after it.
@@ -102,26 +136,96 @@ const FENCE: &str = "INSERT INTO gesta_projections (projection, stream, seq) VAL
     ON CONFLICT (projection, stream) DO UPDATE
     SET seq = CASE WHEN excluded.seq > gesta_projections.seq THEN excluded.seq END";
 
-/// What a fence's refusal says (SQLite: `NOT NULL constraint failed: gesta_projections.seq`).
-fn is_fence_refusal(error: &str) -> bool {
-    error.contains("gesta_projections.seq")
+/// What a failed batch means for the lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbErrorKind {
+    /// The database did not answer: no connection, a lost one, a timeout. No attempt is counted.
+    Unreachable,
+    /// The fence refused an event already applied.
+    Fence,
+    /// The rewrites' fence refused a fix already applied.
+    RewriteFence,
+    /// A guard: a cause is not applied yet.
+    Waiting,
+    /// A guard: a cause was dead-lettered.
+    DeadCause,
+    /// A table does not exist: the setup runs, then the batch again.
+    MissingTable,
+    /// The database refused something in the batch. Counts an attempt.
+    Refused,
 }
 
-/// A guard's refusal: a cause is not applied yet.
-fn is_waiting(error: &str) -> bool {
-    error.contains("gesta_guard.waiting")
+/// Why a batch failed, classified ([`DbErrorKind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbError {
+    pub kind: DbErrorKind,
+    pub message: String,
 }
 
-/// A guard's refusal: a cause was dead-lettered.
-fn is_dead_cause(error: &str) -> bool {
-    error.contains("gesta_guard.dead")
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
-fn setup() -> Vec<Statement> {
-    [SETUP, GUARD_SETUP, SKIPPED_SETUP, REWRITTEN_SETUP]
-        .into_iter()
-        .map(|sql| Statement::new(sql, []))
-        .collect()
+impl DbError {
+    pub fn new(kind: DbErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    pub fn unreachable(message: impl Into<String>) -> Self {
+        Self::new(DbErrorKind::Unreachable, message)
+    }
+
+    /// A D1 or SQLite error, classified by its text: SQLite names the table and column of a
+    /// failed constraint (`NOT NULL constraint failed: gesta_projections.seq`).
+    pub fn sqlite(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let kind = if message.contains("gesta_projections.seq") {
+            DbErrorKind::Fence
+        } else if message.contains("gesta_rewritten.") {
+            DbErrorKind::RewriteFence
+        } else if message.contains("gesta_guard.waiting") {
+            DbErrorKind::Waiting
+        } else if message.contains("gesta_guard.dead") {
+            DbErrorKind::DeadCause
+        } else if message.contains("no such table") {
+            DbErrorKind::MissingTable
+        } else if ["Network connection lost", "overloaded"].iter().any(|t| message.contains(t)) {
+            DbErrorKind::Unreachable
+        } else {
+            DbErrorKind::Refused
+        };
+        Self { kind, message }
+    }
+
+    /// A Postgres error, classified by its SQLSTATE (`code`) and the table and column the server
+    /// names. No code: the error did not come from the server (the connection failed or was
+    /// lost), so it is unreachable.
+    pub fn postgres(
+        code: Option<&str>,
+        table: Option<&str>,
+        column: Option<&str>,
+        message: impl Into<String>,
+    ) -> Self {
+        let kind = match (code, table, column) {
+            (None, _, _) => DbErrorKind::Unreachable,
+            // Connection exceptions, the server shutting down, too many connections.
+            (Some(code), _, _)
+                if code.starts_with("08")
+                    || matches!(code, "57P01" | "57P02" | "57P03" | "53300") =>
+            {
+                DbErrorKind::Unreachable
+            }
+            (Some("23502"), Some("gesta_projections"), Some("seq")) => DbErrorKind::Fence,
+            (Some("23505"), Some("gesta_rewritten"), _) => DbErrorKind::RewriteFence,
+            (Some("23502"), Some("gesta_guard"), Some("waiting")) => DbErrorKind::Waiting,
+            (Some("23502"), Some("gesta_guard"), Some("dead")) => DbErrorKind::DeadCause,
+            (Some("42P01"), _, _) => DbErrorKind::MissingTable,
+            _ => DbErrorKind::Refused,
+        };
+        Self { kind, message: message.into() }
+    }
 }
 
 /// A database that runs statements in one transaction.
@@ -130,7 +234,64 @@ pub trait Database {
     fn batch(
         &self,
         statements: Vec<Statement>,
-    ) -> impl Future<Output = Result<Vec<Vec<Json>>, String>>;
+    ) -> impl Future<Output = Result<Vec<Vec<Json>>, DbError>>;
+}
+
+/// What a lane's database speaks, and what creates its tables.
+#[derive(Debug, Clone, Copy)]
+pub struct Schema<'a> {
+    pub dialect: Dialect,
+    /// The projections' [`gesta_core::Projection::SETUP`] statements for this database
+    /// ([`gesta_core::Model::setup`]).
+    pub setup: &'a [&'static str],
+}
+
+impl Schema<'_> {
+    /// Gesta's own statement `sql`, written with `?N` placeholders, in this dialect.
+    fn own(&self, sql: &str, params: impl IntoIterator<Item = SqlArg>) -> Statement {
+        match self.dialect {
+            Dialect::Sqlite => Statement::new(sql, params),
+            Dialect::Postgres => Statement::new(sql.replace('?', "$"), params),
+        }
+    }
+
+    /// The setup transaction: gesta's tables, then the projections'.
+    fn setup_statements(&self) -> Vec<Statement> {
+        let own: &[&str] = match self.dialect {
+            Dialect::Sqlite => &[SETUP, GUARD_SETUP, SKIPPED_SETUP, REWRITTEN_SETUP],
+            Dialect::Postgres => PG_SETUP,
+        };
+        let lock = (self.dialect == Dialect::Postgres).then_some(PG_SETUP_LOCK);
+        lock.into_iter()
+            .chain(own.iter().copied())
+            .chain(self.setup.iter().copied())
+            .map(|sql| Statement::new(sql, []))
+            .collect()
+    }
+}
+
+/// Run `statements` in one transaction; if a table is missing, set the database up (gesta's
+/// tables, then the projections' [`Schema::setup`], in one transaction that Postgres runs under an
+/// advisory lock) and run them again. A setup that fails is [`DbErrorKind::Refused`] (or
+/// unreachable), and so is a table still missing after it.
+pub async fn run<D: Database>(
+    db: &D,
+    schema: &Schema<'_>,
+    statements: Vec<Statement>,
+) -> Result<Vec<Vec<Json>>, DbError> {
+    match db.batch(statements.clone()).await {
+        Err(error) if error.kind == DbErrorKind::MissingTable => {
+            db.batch(schema.setup_statements()).await.map_err(|setup| match setup.kind {
+                DbErrorKind::Unreachable => setup,
+                _ => DbError::new(DbErrorKind::Refused, format!("{error}; setting up: {setup}")),
+            })?;
+            db.batch(statements).await.map_err(|again| match again.kind {
+                DbErrorKind::MissingTable => DbError::new(DbErrorKind::Refused, again.message),
+                _ => again,
+            })
+        }
+        other => other,
+    }
 }
 
 struct Item<'a> {
@@ -151,14 +312,14 @@ enum ItemKind<'a> {
 }
 
 impl Item<'_> {
-    fn statements(&self) -> Vec<Statement> {
+    fn statements(&self, schema: &Schema<'_>) -> Vec<Statement> {
         match &self.kind {
             ItemKind::Project { statements, marks, rewritten } => {
                 let target = Mark::projection_target(self.projection);
                 let mut out = Vec::with_capacity(statements.len() + 2 + 2 * marks.len());
                 for mark in marks.iter().filter(|mark| mark.target == target) {
                     for guard in [GUARD_DEAD, GUARD_WAITING] {
-                        out.push(Statement::new(
+                        out.push(schema.own(
                             guard,
                             [
                                 self.projection.into(),
@@ -169,21 +330,21 @@ impl Item<'_> {
                     }
                 }
                 let at = [self.projection.into(), self.source.to_string().into(), self.seq.into()];
-                out.push(Statement::new(FENCE, at.clone()));
-                out.push(Statement::new(UNSKIP, at));
+                out.push(schema.own(FENCE, at.clone()));
+                out.push(schema.own(UNSKIP, at));
                 for rewrite in *rewritten {
-                    out.push(self.rewritten(rewrite));
+                    out.push(self.rewritten(schema, rewrite));
                 }
                 out.extend(statements.iter().cloned());
                 out
             }
             ItemKind::Rewrite { rewrite, statements } => {
                 let mut out = Vec::with_capacity(statements.len() + 1);
-                out.push(self.rewritten(rewrite));
+                out.push(self.rewritten(schema, rewrite));
                 out.extend(statements.iter().cloned());
                 out
             }
-            ItemKind::Skipped { error } => vec![Statement::new(
+            ItemKind::Skipped { error } => vec![schema.own(
                 SKIP,
                 [
                     self.projection.into(),
@@ -197,8 +358,8 @@ impl Item<'_> {
 }
 
 impl Item<'_> {
-    fn rewritten(&self, rewrite: &str) -> Statement {
-        Statement::new(
+    fn rewritten(&self, schema: &Schema<'_>, rewrite: &str) -> Statement {
+        schema.own(
             REWRITTEN,
             [
                 self.projection.into(),
@@ -210,16 +371,15 @@ impl Item<'_> {
     }
 }
 
-fn transaction<'a>(items: impl IntoIterator<Item = &'a Item<'a>>) -> Vec<Statement> {
-    let mut statements = setup();
-    for item in items {
-        statements.extend(item.statements());
-    }
-    statements
+fn transaction<'a>(
+    schema: &Schema<'_>,
+    items: impl IntoIterator<Item = &'a Item<'a>>,
+) -> Vec<Statement> {
+    items.into_iter().flat_map(|item| item.statements(schema)).collect()
 }
 
-/// Apply a `d1:` lane's items to `db`, in order.
-pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
+/// Apply a `d1:` or `pg:` lane's items to `db`, in order.
+pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
     let mut items = Vec::with_capacity(lane.items.len());
     for item in &lane.items {
         items.push(match &item.message {
@@ -248,20 +408,20 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
         });
     }
     let applied = |n: usize| (0..n).map(|_| ItemOutcome::Delivered { note: Note::Applied });
-    let first = match db.batch(transaction(&items)).await {
+    let first = match run(db, schema, transaction(schema, &items)).await {
         Ok(_) => return LaneReport::from_outcomes(lane, &applied(items.len()).collect::<Vec<_>>()),
+        Err(error) if error.kind == DbErrorKind::Unreachable => {
+            return LaneReport::unavailable(lane, error.message);
+        }
         Err(error) => error,
     };
 
     // Something in the batch failed: find what was applied already, then go one event at a time.
-    let checkpoints = match checkpoints(db, &items).await {
+    // A database that answered the batch but not this is unreachable after all.
+    let checkpoints = match checkpoints(db, schema, &items).await {
         Ok(checkpoints) => checkpoints,
         Err(error) => {
-            return LaneReport::failed(
-                lane,
-                format!("{first}; reading checkpoints: {error}"),
-                true,
-            );
+            return LaneReport::unavailable(lane, format!("{first}; reading checkpoints: {error}"));
         }
     };
     let mut outcomes = Vec::with_capacity(items.len());
@@ -272,25 +432,28 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
             outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             continue;
         }
-        match db.batch(transaction([item])).await {
+        match run(db, schema, transaction(schema, [item])).await {
             Ok(_) => outcomes.push(ItemOutcome::Delivered { note: Note::Applied }),
             // Applied already: the event's batch, or the rewrite's (by its handler, or by the
             // event's batch projected again).
-            Err(error) if is_fence_refusal(&error) || is_rewritten_refusal(&error) => {
+            Err(error) if matches!(error.kind, DbErrorKind::Fence | DbErrorKind::RewriteFence) => {
                 outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             }
             Err(error) => {
                 let what = format!("{} event {} of {}", item.projection, item.seq, item.source);
-                outcomes.push(if is_waiting(&error) {
-                    ItemOutcome::Failed {
+                outcomes.push(match error.kind {
+                    DbErrorKind::Waiting => ItemOutcome::Failed {
                         error: format!("{what}: waiting for a cause"),
                         retryable: true,
                         defer: Some(CAUSE_WAIT),
+                    },
+                    DbErrorKind::DeadCause => {
+                        ItemOutcome::failed(format!("{what}: a cause was dead-lettered"), false)
                     }
-                } else if is_dead_cause(&error) {
-                    ItemOutcome::failed(format!("{what}: a cause was dead-lettered"), false)
-                } else {
-                    ItemOutcome::failed(format!("{what}: {error}"), true)
+                    DbErrorKind::Unreachable => {
+                        ItemOutcome::Unavailable { error: format!("{what}: {error}") }
+                    }
+                    _ => ItemOutcome::failed(format!("{what}: {error}"), true),
                 });
                 break;
             }
@@ -301,24 +464,24 @@ pub async fn apply_lane<D: Database>(db: &D, lane: &Lane) -> LaneReport {
 
 async fn checkpoints<'a, D: Database>(
     db: &D,
+    schema: &Schema<'_>,
     items: &[Item<'a>],
-) -> Result<BTreeMap<(&'a str, String), u64>, String> {
+) -> Result<BTreeMap<(&'a str, String), u64>, DbError> {
     let mut streams: Vec<String> = items.iter().map(|item| item.source.to_string()).collect();
     streams.sort();
     streams.dedup();
     let placeholders: Vec<String> = (1..=streams.len()).map(|n| format!("?{n}")).collect();
-    let query = Statement::new(
-        format!(
+    let query = schema.own(
+        &format!(
             "SELECT projection, stream, seq FROM gesta_projections WHERE stream IN ({})",
             placeholders.join(", ")
         ),
         streams.into_iter().map(SqlArg::Text),
     );
-    let mut statements = setup();
-    let at = statements.len();
-    statements.push(query);
-    let results = db.batch(statements).await?;
-    let rows = results.get(at).ok_or("no rows for the checkpoint query")?;
+    let results = run(db, schema, vec![query]).await?;
+    let malformed = |what: String| DbError::new(DbErrorKind::Refused, what);
+    let rows =
+        results.first().ok_or_else(|| malformed("no rows for the checkpoint query".into()))?;
     let mut checkpoints = BTreeMap::new();
     for row in rows {
         let (Some(projection), Some(stream), Some(seq)) = (
@@ -326,7 +489,7 @@ async fn checkpoints<'a, D: Database>(
             row.get("stream").and_then(Json::as_str),
             row.get("seq").and_then(Json::as_u64),
         ) else {
-            return Err(format!("malformed checkpoint row {row}"));
+            return Err(malformed(format!("malformed checkpoint row {row}")));
         };
         // Only projections this lane carries matter; borrow their names from the items.
         if let Some(item) = items.iter().find(|item| item.projection == projection) {
@@ -342,5 +505,63 @@ pub fn ready<F: Future>(future: F) -> Option<F::Output> {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_errors_are_classified_by_the_table_and_column_they_name() {
+        let kind = |text: &str| DbError::sqlite(text).kind;
+        assert_eq!(kind("NOT NULL constraint failed: gesta_projections.seq"), DbErrorKind::Fence);
+        assert_eq!(
+            kind("UNIQUE constraint failed: gesta_rewritten.projection, gesta_rewritten.stream"),
+            DbErrorKind::RewriteFence
+        );
+        assert_eq!(kind("NOT NULL constraint failed: gesta_guard.waiting"), DbErrorKind::Waiting);
+        assert_eq!(kind("NOT NULL constraint failed: gesta_guard.dead"), DbErrorKind::DeadCause);
+        assert_eq!(kind("no such table: ledger"), DbErrorKind::MissingTable);
+        assert_eq!(kind("D1_ERROR: Network connection lost."), DbErrorKind::Unreachable);
+        assert_eq!(kind("CHECK constraint failed: n >= 0"), DbErrorKind::Refused);
+    }
+
+    #[test]
+    fn postgres_errors_are_classified_by_sqlstate_table_and_column() {
+        let kind = |code, table, column| DbError::postgres(code, table, column, "x").kind;
+        assert_eq!(kind(None, None, None), DbErrorKind::Unreachable);
+        assert_eq!(kind(Some("08006"), None, None), DbErrorKind::Unreachable);
+        assert_eq!(kind(Some("57P01"), None, None), DbErrorKind::Unreachable);
+        assert_eq!(kind(Some("53300"), None, None), DbErrorKind::Unreachable);
+        let fence = kind(Some("23502"), Some("gesta_projections"), Some("seq"));
+        assert_eq!(fence, DbErrorKind::Fence);
+        let rewritten = kind(Some("23505"), Some("gesta_rewritten"), None);
+        assert_eq!(rewritten, DbErrorKind::RewriteFence);
+        let waiting = kind(Some("23502"), Some("gesta_guard"), Some("waiting"));
+        assert_eq!(waiting, DbErrorKind::Waiting);
+        let dead = kind(Some("23502"), Some("gesta_guard"), Some("dead"));
+        assert_eq!(dead, DbErrorKind::DeadCause);
+        assert_eq!(kind(Some("42P01"), None, None), DbErrorKind::MissingTable);
+        // An app's own NOT NULL or duplicate is the app's refusal, not a fence.
+        let own = kind(Some("23502"), Some("ledger"), Some("seq"));
+        assert_eq!(own, DbErrorKind::Refused);
+        assert_eq!(kind(Some("23505"), Some("ledger"), None), DbErrorKind::Refused);
+        assert_eq!(kind(Some("22003"), None, None), DbErrorKind::Refused);
+    }
+
+    #[test]
+    fn gesta_speaks_postgres_with_numbered_dollars_and_bigint_positions() {
+        let schema = Schema { dialect: Dialect::Postgres, setup: &["CREATE TABLE app (x INT)"] };
+        let fence = schema.own(FENCE, []);
+        assert!(fence.sql.contains("VALUES ($1, $2, $3)"), "{}", fence.sql);
+        assert!(!fence.sql.contains('?'));
+        let setup: Vec<String> = schema.setup_statements().into_iter().map(|s| s.sql).collect();
+        assert_eq!(setup.first().map(String::as_str), Some(PG_SETUP_LOCK));
+        assert_eq!(setup.last().map(String::as_str), Some("CREATE TABLE app (x INT)"));
+        assert!(setup.iter().all(|sql| !sql.contains("seq INTEGER")));
+        let sqlite = Schema { dialect: Dialect::Sqlite, setup: &[] };
+        assert_eq!(sqlite.own(FENCE, []).sql, FENCE);
+        assert!(sqlite.setup_statements().iter().all(|s| !s.sql.contains("advisory")));
     }
 }

@@ -1,0 +1,94 @@
+---
+title: Hyperdrive
+description: A Hyperdrive config, a Worker's pooled connection to a Postgres database.
+sidebar:
+  order: 9
+---
+
+`Hyperdrive` creates a Hyperdrive config in front of a Postgres database. It registers as
+`Cloudflare.Hyperdrive`. A Worker binds it, and a projection on a `Binding<Postgres>` reaches the
+database through it ([External projections](/concepts/external-projections/)).
+
+## Declaring one
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#postgres"
+```
+
+`Hyperdrive::from_url(&secret)` splits a connection string kept in a secret source
+(`postgres://user:password@host:port/database`); the password stays a `Secret`, so state and plans
+hold only its hash. `Hyperdrive::new(Origin { .. })` takes the parts instead.
+`.hyperdrive(PG, &config)` binds it to a `DomainWorker` or a `WorkerScript` under the model's typed
+binding name, by its id. The manifest lists every `Binding<Postgres>` a projection uses, so a
+Worker without it fails at plan time.
+
+`.local(secret)` is the connection string [`dev`](/infrastructure/local-dev/) gives `wrangler dev`
+in this config's place. A deploy ignores it.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `name` | `Option<String>` | derived from stack, stage and id | replace, the new config first |
+| `origin` | `Origin`: `scheme`, `host`, `port`, `database`, `user`, `password` | none | update |
+| `caching` | `Caching`: `disabled`, `max_age`, `stale_while_revalidate` | off | update |
+| `local` | `Option<Secret>` | none | nothing: `dev` only |
+
+A new password is an update in place: its hash changes the props.
+
+:::caution
+**Caching is off by default.** Hyperdrive caches reads for 60 s when caching is on, so an app that
+reads its projection through the config could read rows older than a `caught_up` it was just
+given. `Caching::on()` turns it on, with Cloudflare's defaults (60 s, and 15 s stale while
+revalidating) unless set.
+:::
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | yes | the config's id, which Worker bindings name |
+| `name` | `String` | yes | the config's name |
+| `origin` | `OriginAttrs` | no | the origin as Cloudflare reports it, without the password |
+| `caching` | `Caching` | no | as Cloudflare holds it: every value when on |
+| `password_sha256` | `String` | no | the hash of the password last sent; unobserved |
+
+The API never returns the password, so drift cannot see it change.
+
+## Read and ownership
+
+The provider reads the config by the id recorded in state, then by name. A config carries no
+marker: it is the stage's when found by its recorded id or under a derived name, and `Unmarked`
+under a fixed name with no row, so taking it over needs [`--adopt`](/infrastructure/adopting/).
+
+## Reconcile
+
+The provider reads the config first and claims what it finds. It creates the config when the read
+finds none, and updates it otherwise. Cloudflare connects to the origin when it creates or updates
+a config, so a wrong host, user or password fails the step and nothing is made or changed. A
+create whose answer was lost is recovered by finding the config by name.
+
+## Delete
+
+The config is deleted by its recorded id, or found by name. A config that is already gone is
+success. The database behind it is untouched.
+
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) finds the stage's configs by the derived name's shape. They rank 3,
+deleted after the Workers that bind them.
+
+## Cloudflare API
+
+All paths are under `/accounts/{account_id}`.
+
+| call | when |
+|---|---|
+| `GET /hyperdrive/configs/{id}` | read by recorded id |
+| `GET /hyperdrive/configs` (every page) | read by name; nuke |
+| `POST /hyperdrive/configs` | create |
+| `PUT /hyperdrive/configs/{id}` | update |
+| `DELETE /hyperdrive/configs/{id}` | delete |
+
+Rustdoc: [`Hyperdrive`](/api/gesta_iac_cloudflare/struct.Hyperdrive.html),
+[`Origin`](/api/gesta_iac_cloudflare/struct.Origin.html),
+[`Caching`](/api/gesta_iac_cloudflare/struct.Caching.html).

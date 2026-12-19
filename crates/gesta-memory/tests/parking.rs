@@ -172,6 +172,7 @@ struct Tagged;
 
 impl Projection for Tagged {
     const NAME: &'static str = "Tagged";
+    type Database = D1;
     const DATABASE: Binding<D1> = DB;
 }
 

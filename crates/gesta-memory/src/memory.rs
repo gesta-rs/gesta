@@ -8,15 +8,19 @@ use std::{
 };
 
 use gesta_core::{
-    Address, BindingKind, Joiner, Json, Message, Migration, Millis, Model, ObjectKind, Queued,
-    SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
+    Address, BindingKind, Dialect, Joiner, Json, Message, Migration, Millis, Model, ObjectKind,
+    Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
 };
 use gesta_host::{
-    Applied, Archive, ArchiveError, CommandRequest, CommandResponse, Cursor, DeadLetter,
+    Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, Cursor, DeadLetter,
     DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport,
-    Limits, LocalStep, MergeStep, Note, Object, PullAnswer, PullRequest, PullStep, ReadAfter,
-    Receipt, RefoldStep, RevealError, RewriteRequest, RewriteResponse, RewriteStep, RunStatus,
-    SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token, Work, projections,
+    Limits, LocalStep, MergeStep, Note, Object, ProjectionStatus, PullAnswer, PullRequest,
+    PullStep, ReadAfter, Receipt, RefoldStep, Resume, RevealError, RewriteRequest, RewriteResponse,
+    RewriteStep, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token,
+    Work,
+    handlers::{self, Handlers},
+    projections,
+    projections::Schema,
     reveal::Answer,
     vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
 };
@@ -89,6 +93,17 @@ impl Entropy for LabelledEntropy {
 /// Upper bound on alarms per `settle`, to turn a policy loop into an error instead of a hang.
 const MAX_ALARMS: usize = 100_000;
 
+/// A Postgres binding's database: its connection, then (dropped after it) the database.
+#[cfg(feature = "postgres")]
+struct PgStore {
+    db: crate::postgres::PgDatabase,
+    _database: crate::postgres::TestDatabase,
+}
+
+/// How long [`Memory::projected`] waits, in virtual time: the platforms' default read wait
+/// (`GESTA_READ_WAIT_MS`).
+pub const READ_WAIT: Millis = 5_000;
+
 /// Seeded fault injection for deliveries.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Faults {
@@ -97,6 +112,18 @@ pub struct Faults {
     /// Probability that the receiver commits but the sender never hears back (so it redelivers).
     pub lose_ack: f64,
     pub seed: u64,
+}
+
+/// One entry memory keeps for a handler projection given no handler ([`Memory::sink`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinkEntry {
+    /// `{projection}/{stream}/{seq}`, as a handler hears it.
+    pub key: String,
+    pub stream: StreamId,
+    pub seq: u64,
+    pub kind: String,
+    /// The event, upcast to its current revision.
+    pub event: Json,
 }
 
 /// Where an injected crash strikes a background step ([`Memory::crash_at`]).
@@ -233,6 +260,10 @@ impl gesta_host::Domain for Memory {
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         Memory::read_after(self, target, token)
+    }
+
+    async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, MemoryError> {
+        Memory::projected(self, projection, token)
     }
 
     async fn reveal(&self, sealed: &[Json]) -> Result<Vec<Answer>, MemoryError> {
@@ -549,6 +580,14 @@ impl Slot {
 
 struct Inner {
     model: Arc<Model>,
+    /// The handler projections' implementations ([`Memory::with_handlers`]); without them,
+    /// memory keeps what each is sent ([`Memory::sink`]).
+    handlers: Option<Rc<Handlers>>,
+    /// What each handler projection was sent, when no handlers were given: its entries by key,
+    /// with the order each first arrived in.
+    sinks: BTreeMap<String, BTreeMap<String, (u64, SinkEntry)>>,
+    /// The order of the next entry to arrive in `sinks`.
+    next_sink: u64,
     objects: BTreeMap<String, Slot>,
     /// Objects the running build no longer hosts, storage and all, as Cloudflare keeps an
     /// orphaned Durable Object's: a later build that hosts them again finds them as they were.
@@ -564,6 +603,9 @@ struct Inner {
     queues: BTreeMap<String, Vec<Queued>>,
     /// Stand-ins for D1 databases, by binding name, created on first use.
     databases: BTreeMap<String, FakeD1>,
+    /// A database of the test Postgres server for each Postgres binding, made on first use.
+    #[cfg(feature = "postgres")]
+    postgres: BTreeMap<String, PgStore>,
     /// How far each object's clock is from `now` (ms; negative is behind), by object name.
     skew: BTreeMap<String, i64>,
     /// The stand-in for the model's archive bucket (one per model, as on Cloudflare).
@@ -1695,8 +1737,14 @@ impl Inner {
                 self.deliver_to_queue(from, &name, lane)
             }
             Some(Target::Binding { kind: BindingKind::D1, name }) => {
-                self.deliver_to_d1(&name, lane)
+                let schema = Schema { dialect: Dialect::Sqlite, setup: model.setup(&name) };
+                self.deliver_to_d1(&name, &schema, lane)
             }
+            Some(Target::Binding { kind: BindingKind::Hyperdrive, name }) => {
+                let schema = Schema { dialect: Dialect::Postgres, setup: model.setup(&name) };
+                self.deliver_to_postgres(&name, &schema, lane)
+            }
+            Some(Target::Sink(_)) => self.deliver_to_sink(&model, lane),
             _ => LaneReport::failed(lane, format!("unknown target {}", lane.target), false),
         }
     }
@@ -1713,20 +1761,157 @@ impl Inner {
     }
 
     /// The same code the Durable Object host runs, against an in-memory SQLite database.
-    fn deliver_to_d1(&mut self, name: &str, lane: &Lane) -> LaneReport {
+    fn deliver_to_d1(&mut self, name: &str, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
         if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let report = match self.database(name) {
-            Ok(db) => projections::ready(projections::apply_lane(db, lane)).unwrap_or_else(|| {
-                LaneReport::failed(lane, "the in-memory database cannot wait", false)
-            }),
+            Ok(db) => {
+                projections::ready(projections::apply_lane(db, schema, lane)).unwrap_or_else(|| {
+                    LaneReport::failed(lane, "the in-memory database cannot wait", false)
+                })
+            }
             Err(error) => LaneReport::failed(lane, error.to_string(), true),
         };
         if report.failure.is_none() && self.loses_ack(&lane.target) {
             return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
         }
         report
+    }
+
+    /// The same code the Worker runs over Hyperdrive, against a database of the test Postgres
+    /// server (the `postgres` feature).
+    fn deliver_to_postgres(&mut self, name: &str, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
+        if self.fails(&lane.target) {
+            return LaneReport::failed(lane, "injected fault: delivery failed", true);
+        }
+        #[cfg(feature = "postgres")]
+        let report = match self.postgres(name) {
+            Ok(db) => {
+                projections::ready(projections::apply_lane(db, schema, lane)).unwrap_or_else(|| {
+                    LaneReport::failed(lane, "the Postgres connection cannot wait", false)
+                })
+            }
+            Err(error) => LaneReport::failed(lane, error.to_string(), false),
+        };
+        #[cfg(not(feature = "postgres"))]
+        let report = {
+            let _ = (name, schema);
+            let error =
+                "memory runs Postgres projections only with gesta-memory's `postgres` feature";
+            LaneReport::failed(lane, error, false)
+        };
+        if report.failure.is_none() && self.loses_ack(&lane.target) {
+            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+        }
+        report
+    }
+
+    #[cfg(feature = "postgres")]
+    fn postgres(&mut self, name: &str) -> Result<&crate::postgres::PgDatabase, MemoryError> {
+        let store = match self.postgres.entry(name.to_string()) {
+            btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            btree_map::Entry::Vacant(entry) => {
+                let made = crate::postgres::TestDatabase::new()
+                    .and_then(|database| {
+                        Ok(PgStore { db: database.connect()?, _database: database })
+                    })
+                    .map_err(|error| MemoryError::Database { database: name.into(), error })?;
+                entry.insert(made)
+            }
+        };
+        Ok(&store.db)
+    }
+
+    /// Whether binding `name` is a Postgres database (a Hyperdrive config).
+    fn is_postgres(&self, name: &str) -> bool {
+        self.model.bindings().iter().any(|b| b.name == name && b.kind == BindingKind::Hyperdrive)
+    }
+
+    /// A handler projection's lane, to the handlers [`Memory::with_handlers`] gave, or into
+    /// memory's own record of it. A handler must finish without waiting on anything memory does
+    /// not drive.
+    fn deliver_to_sink(&mut self, model: &Model, lane: &Lane) -> LaneReport {
+        if self.fails(&lane.target) {
+            return LaneReport::failed(lane, "injected fault: delivery failed", true);
+        }
+        let Some(handlers) = self.handlers.clone() else {
+            let report = self.record_sink(model, lane);
+            if report.failure.is_none() && self.loses_ack(&lane.target) {
+                return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+            }
+            return report;
+        };
+        let Some(report) = projections::ready(handlers::deliver(&handlers, model, lane)) else {
+            let error = "the handler waited on something memory does not drive";
+            return LaneReport::failed(lane, error, true);
+        };
+        if report.failure.is_none() && self.loses_ack(&lane.target) {
+            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+        }
+        report
+    }
+
+    /// Keep a handler projection's lane in `sinks`, as a store that dedupes by key would: an
+    /// entry once, a rewrite replacing or removing it. Events arrive upcast, as a handler's do.
+    fn record_sink(&mut self, model: &Model, lane: &Lane) -> LaneReport {
+        let mut outcomes = Vec::with_capacity(lane.items.len());
+        for item in &lane.items {
+            let (projection, source, event, removed) = match &item.message {
+                Message::Sink { event, .. } if event.kind == gesta_core::DROPPED_KIND => {
+                    outcomes.push(ItemOutcome::Delivered { note: Note::Applied });
+                    continue;
+                }
+                Message::Sink { projection, source, event } => (projection, source, event, false),
+                Message::RewriteSink { projection, source, old, new, .. } => {
+                    (projection, source, new.as_ref().unwrap_or(old), new.is_none())
+                }
+                _ => {
+                    let error = format!("a {} lane holds a message it cannot send", lane.target);
+                    outcomes.push(ItemOutcome::failed(error, false));
+                    break;
+                }
+            };
+            let key = format!("{projection}/{source}/{}", event.seq);
+            let entries = self.sinks.entry(projection.clone()).or_default();
+            if removed {
+                entries.remove(&key);
+                outcomes.push(ItemOutcome::Delivered { note: Note::Applied });
+                continue;
+            }
+            let upcast = model
+                .aggregate(source.aggregate.as_str())
+                .map(|kit| kit.upcast(event.clone()).map_err(|error| error.to_string()))
+                .unwrap_or_else(|| Err(format!("no aggregate {}", source.aggregate)));
+            let event = match upcast {
+                Ok(event) => event,
+                Err(error) => {
+                    let error = format!("event {} of {source} does not decode: {error}", event.seq);
+                    outcomes.push(ItemOutcome::failed(error, true));
+                    break;
+                }
+            };
+            let entry = SinkEntry {
+                key: key.clone(),
+                stream: source.clone(),
+                seq: event.seq,
+                kind: event.kind,
+                event: event.payload,
+            };
+            let rewrite = matches!(item.message, Message::RewriteSink { .. });
+            match entries.entry(key) {
+                btree_map::Entry::Occupied(mut held) if rewrite => held.get_mut().1 = entry,
+                btree_map::Entry::Occupied(_) => {}
+                // A rewrite of an entry never written writes nothing: the store never held it.
+                btree_map::Entry::Vacant(_) if rewrite => {}
+                btree_map::Entry::Vacant(slot) => {
+                    slot.insert((self.next_sink, entry));
+                    self.next_sink += 1;
+                }
+            }
+            outcomes.push(ItemOutcome::Delivered { note: Note::Applied });
+        }
+        LaneReport::from_outcomes(lane, &outcomes)
     }
 
     /// Queues accept a batch whole: like `sendBatch`, all of it or (a fault) none of it.
@@ -1835,7 +2020,7 @@ impl Inner {
                 break;
             }
             let outcome = ItemOutcome::from_note(note);
-            let running = matches!(outcome, ItemOutcome::Failed { .. });
+            let running = !matches!(outcome, ItemOutcome::Delivered { .. });
             outcomes.push(outcome);
             if running {
                 break;
@@ -1896,6 +2081,8 @@ impl Memory {
                 journal: Vec::new(),
                 queues: BTreeMap::new(),
                 databases: BTreeMap::new(),
+                #[cfg(feature = "postgres")]
+                postgres: BTreeMap::new(),
                 skew: BTreeMap::new(),
                 archive: MemoryArchive::default(),
                 steps: 0,
@@ -1908,9 +2095,61 @@ impl Memory {
                 decision_causes: BTreeMap::new(),
                 next_socket: 0,
                 held: Vec::new(),
+                handlers: None,
+                sinks: BTreeMap::new(),
+                next_sink: 0,
                 model,
             }),
         }
+    }
+
+    /// Hand memory the model's handler projections' implementations. Refused when the set misses
+    /// a `(projection, aggregate)` the model declares.
+    pub fn with_handlers(self, handlers: Handlers) -> Result<Self, String> {
+        handlers.check(&self.model())?;
+        self.inner.borrow_mut().handlers = Some(Rc::new(handlers));
+        Ok(self)
+    }
+
+    /// What handler projection `projection` holds, when memory was given no handlers
+    /// ([`Memory::with_handlers`]): each entry once, by its key, in the order it first arrived.
+    /// A rewrite replaced its entry's event, or removed the entry when it dropped or deleted it.
+    /// Memory accepts every call, failing only where [`Faults`] say.
+    pub fn sink(&self, projection: &str) -> Vec<SinkEntry> {
+        let inner = self.inner.borrow();
+        let mut entries: Vec<(u64, SinkEntry)> =
+            inner.sinks.get(projection).into_iter().flat_map(|e| e.values().cloned()).collect();
+        entries.sort_by_key(|(order, _)| *order);
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    /// Give the entry that stopped `projection`'s lane at `stream` fresh attempts, and drop its
+    /// dead letter. [`HostError::NotStopped`] if the lane is not stopped.
+    pub fn replay(&self, projection: &str, stream: &StreamId) -> Result<(), HostError> {
+        self.resume(projection, stream, Resume::Replay)
+    }
+
+    /// Drop the entry that stopped `projection`'s lane at `stream` (its dead letter stays), and
+    /// carry on with the next. [`HostError::NotStopped`] if the lane is not stopped.
+    pub fn skip(&self, projection: &str, stream: &StreamId) -> Result<(), HostError> {
+        self.resume(projection, stream, Resume::Skip)
+    }
+
+    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
+    /// and those whose breaker is open.
+    pub fn projection_status(&self, name: &str) -> Result<ProjectionStatus, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let object = inner.model.object_name(&Address::projection(name));
+        inner.slot(&object)?.tx(|db, object| object.projection_status(db).map(Applied::new))
+    }
+
+    fn resume(&self, projection: &str, stream: &StreamId, resume: Resume) -> Result<(), HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let address = Address::aggregate(stream.aggregate.as_str(), stream.id.as_str());
+        let name = inner.model.object_name(&address);
+        let (now, lane) = (inner.now, format!("sink:{projection}"));
+        inner.slot(&name)?.tx(|db, object| object.resume_lane(db, &lane, resume, now))?;
+        Ok(())
     }
 
     /// Run decisions as the explorer does: a delivered decision holds and is answered
@@ -2149,6 +2388,40 @@ impl Memory {
         Ok(ReadAfter { snapshot, caught_up })
     }
 
+    /// Whether `projection` has delivered what `token` lists for it
+    /// ([`gesta_host::Domain::projected`]). Runs the objects' due work for up to 5 s of virtual
+    /// time, as a platform's read waits: a store that stays down, or a lane that stays stopped,
+    /// answers `caught_up: false`.
+    pub fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, MemoryError> {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.model.projections().any(|name| name == projection) {
+            return Err(HostError::UnknownObject(format!("projection {projection}")).into());
+        }
+        let deadline = inner.now.saturating_add(READ_WAIT);
+        let mut alarms = 0;
+        loop {
+            let mut answers = Vec::new();
+            for (source, seq) in token.projections_for(projection) {
+                let name =
+                    inner.model.object_name(&Address::aggregate(&source.aggregate, &source.id));
+                let answer = inner
+                    .slot(&name)?
+                    .tx(|db, object| object.projected(db, projection, seq).map(Applied::new))?;
+                answers.push((source, answer));
+            }
+            let answer = CaughtUp::of(answers);
+            if answer.caught_up || token.overflowed() {
+                return Ok(answer);
+            }
+            let Some(next) = inner.next_due(Some(deadline)) else { return Ok(answer) };
+            alarms += 1;
+            if alarms >= MAX_ALARMS {
+                return Err(MemoryError::NotSettling(alarms));
+            }
+            inner.run_alarm(&next)?;
+        }
+    }
+
     /// Every event of a stream as stored, archived ones included.
     pub fn events(&self, stream: &StreamId) -> Result<Vec<StoredEvent>, HostError> {
         let target = Address::aggregate(&stream.aggregate, &stream.id);
@@ -2370,6 +2643,16 @@ impl Memory {
                 found.push(format!("d1 {name}"));
             }
         }
+        #[cfg(feature = "postgres")]
+        for (name, store) in &inner.postgres {
+            let dump = store
+                .db
+                .dump()
+                .map_err(|error| MemoryError::Database { database: name.clone(), error })?;
+            if dump.to_string().contains(needle) {
+                found.push(format!("postgres {name}"));
+            }
+        }
         for (name, messages) in &inner.queues {
             let text =
                 serde_json::to_string(messages).map_err(|e| HostError::Corrupt(e.to_string()))?;
@@ -2411,7 +2694,44 @@ impl Memory {
             .map_err(|error| MemoryError::Database { database: name.into(), error })
     }
 
-    /// Query the stand-in for D1 database `name`; rows come back as JSON objects.
+    /// Take database `name` down: every batch a lane sends it fails as unreachable, until
+    /// [`Memory::bring_up`]. [`Memory::query`] still reaches it.
+    pub fn take_down(&self, name: &str) {
+        self.set_down(name, true);
+    }
+
+    fn set_down(&self, name: &str, down: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.is_postgres(name) {
+            #[cfg(feature = "postgres")]
+            if let Ok(db) = inner.postgres(name) {
+                db.down.set(down);
+            }
+        } else if let Ok(db) = inner.database(name) {
+            db.down.set(down);
+        }
+    }
+
+    /// Bring database `name` back after [`Memory::take_down`].
+    pub fn bring_up(&self, name: &str) {
+        self.set_down(name, false);
+    }
+
+    /// How many batches lanes sent database `name`, answered or not.
+    pub fn database_calls(&self, name: &str) -> u64 {
+        let mut inner = self.inner.borrow_mut();
+        if inner.is_postgres(name) {
+            #[cfg(feature = "postgres")]
+            return inner.postgres(name).map_or(0, |db| db.calls.get());
+            #[cfg(not(feature = "postgres"))]
+            return 0;
+        }
+        inner.database(name).map_or(0, |db| db.calls.get())
+    }
+
+    /// Query database `name`, rows as JSON objects: the stand-in for a D1 database (`?N`
+    /// parameters), or with the `postgres` feature a Postgres binding's database (`$N`; a read,
+    /// each row as `to_jsonb` makes it).
     pub fn query(
         &self,
         name: &str,
@@ -2419,6 +2739,19 @@ impl Memory {
         params: impl IntoIterator<Item = SqlArg>,
     ) -> Result<Vec<Json>, MemoryError> {
         let mut inner = self.inner.borrow_mut();
+        if inner.is_postgres(name) {
+            let failed = |error| MemoryError::Database { database: name.into(), error };
+            #[cfg(feature = "postgres")]
+            {
+                let params: Vec<SqlArg> = params.into_iter().collect();
+                return inner.postgres(name)?.query(sql, &params).map_err(failed);
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = (sql, params.into_iter().count());
+                return Err(failed("Postgres needs gesta-memory's `postgres` feature".into()));
+            }
+        }
         let db = inner.database(name)?;
         let mut results = db
             .transaction(&[Statement::new(sql, params)])
@@ -2480,6 +2813,14 @@ impl Memory {
         let mut databases = serde_json::Map::new();
         for (name, db) in &inner.databases {
             let dump = db
+                .dump()
+                .map_err(|error| MemoryError::Database { database: name.clone(), error })?;
+            databases.insert(name.clone(), dump);
+        }
+        #[cfg(feature = "postgres")]
+        for (name, store) in &inner.postgres {
+            let dump = store
+                .db
                 .dump()
                 .map_err(|error| MemoryError::Database { database: name.clone(), error })?;
             databases.insert(name.clone(), dump);

@@ -1,5 +1,6 @@
-//! Projections: read models kept in a SQL database (Cloudflare D1) that a Worker queries directly,
-//! for the questions views answer badly (lists, filters, joins across streams).
+//! Projections: read models kept in a SQL database (Cloudflare D1, or Postgres through
+//! Hyperdrive) that a Worker queries directly, for the questions views answer badly (lists,
+//! filters, joins across streams).
 //!
 //! A projection is pure, like a view: [`ProjectionOf::project`] turns an event into SQL
 //! statements, and the framework applies them. Statements are computed when the aggregate
@@ -7,9 +8,15 @@
 //! statements together with a checkpoint for `(projection, stream)` in one transaction. So each
 //! event's statements take effect exactly once, in stream order, even when a delivery's answer is
 //! lost and it is sent again: statements need not be idempotent (`balance = balance + ?` is fine).
+//! Statements are in the database's own dialect ([`Dialect`]): `?N` placeholders on D1, `$N` on
+//! Postgres.
 //!
-//! The database's tables come from migrations ([`Migration`]) the deployment applies before the
-//! Worker runs. A projection that is added later sees only events committed after it.
+//! A D1 database's tables come from migrations ([`Migration`]) the deployment applies before the
+//! Worker runs. A projection may also list [`Projection::SETUP`] statements, run when a batch
+//! finds a table missing. A projection added after history exists is filled by backfill.
+//!
+//! A projection into any other store is a [`Handler`]: the Worker writes each event to the store
+//! itself, at least once and in order per stream.
 //!
 //! ```
 //! use gesta_core::{Binding, Envelope, Projection, ProjectionOf, Sql, bindings::D1};
@@ -31,6 +38,7 @@
 //!
 //! impl Projection for Accounts {
 //!     const NAME: &'static str = "Accounts";
+//!     type Database = D1;
 //!     const DATABASE: Binding<D1> = LEDGER;
 //! }
 //!
@@ -46,7 +54,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Aggregate, Envelope,
-    bindings::{Binding, D1},
+    bindings::{Binding, Dialect, SqlDatabase},
 };
 
 /// A read model in a SQL database. Implement it on a marker type, then [`ProjectionOf`] for each
@@ -54,8 +62,24 @@ use crate::{
 pub trait Projection: 'static {
     /// Stable name: part of every checkpoint the projection writes.
     const NAME: &'static str;
+    /// The kind of database: [`crate::bindings::D1`] or [`crate::bindings::Postgres`].
+    type Database: SqlDatabase;
     /// The database the projection writes to. The Worker must bind it.
-    const DATABASE: Binding<D1>;
+    const DATABASE: Binding<Self::Database>;
+    /// Statements that create what the projection writes to, in its database's dialect. They
+    /// must be idempotent (`CREATE TABLE IF NOT EXISTS`): they run, with gesta's own tables, in
+    /// one transaction whenever a batch finds a table missing. Empty by default, for a database
+    /// whose schema comes from migrations.
+    const SETUP: &'static [&'static str] = &[];
+}
+
+/// A projection into a store gesta does not write SQL to: a search index, a warehouse, an HTTP
+/// API. Implement it on a marker type and register it with `ModelBuilder::handler`; the Worker
+/// supplies the code that writes to the store (`gesta_host::HandlerOf`). Each stream's events
+/// reach it in order, at least once, each with a key that is the same on every delivery.
+pub trait Handler: 'static {
+    /// Stable name: part of every entry's key, and of the projection's route.
+    const NAME: &'static str;
 }
 
 /// How projection `Self` turns events of aggregate `A` into SQL.
@@ -76,6 +100,21 @@ pub enum SqlArg {
     Text(String),
 }
 
+impl SqlArg {
+    /// The value in Postgres's text format, `None` for `NULL`. Gesta sends Postgres every
+    /// parameter as text with no declared type, so the server reads it as whatever its place in
+    /// the statement needs: `5` into a `bigint` or a `numeric`, `1` into a `boolean`, a string
+    /// into `text`, `jsonb` or `timestamptz`.
+    pub fn to_text(&self) -> Option<String> {
+        match self {
+            Self::Null => None,
+            Self::Integer(n) => Some(n.to_string()),
+            Self::Real(x) => Some(x.to_string()),
+            Self::Text(text) => Some(text.clone()),
+        }
+    }
+}
+
 /// Integers JavaScript numbers hold exactly.
 pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
@@ -85,6 +124,10 @@ pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 pub const D1_MAX_SQL_BYTES: usize = 100_000;
 pub const D1_MAX_PARAMS: usize = 100;
 pub const D1_MAX_VALUE_BYTES: usize = 2_000_000;
+
+/// The most parameters one Postgres statement binds. Postgres has no limit of its own on SQL
+/// text or values that a projection reaches first: the outbox's message cap bounds them.
+pub const PG_MAX_PARAMS: usize = 65_535;
 
 impl From<&str> for SqlArg {
     fn from(value: &str) -> Self {
@@ -161,40 +204,38 @@ impl Statement {
     }
 }
 
-/// The statements a projection adds for one event.
-#[derive(Debug, Default)]
+/// The statements a projection adds for one event, in its database's [`Dialect`]. Each is
+/// checked against the dialect's limits as it is added.
+#[derive(Debug)]
 pub struct Sql {
+    pub(crate) dialect: Dialect,
     pub(crate) statements: Vec<Statement>,
     pub(crate) error: Option<String>,
 }
 
+impl Default for Sql {
+    /// Statements for D1.
+    fn default() -> Self {
+        Self::new(Dialect::Sqlite)
+    }
+}
+
 impl Sql {
-    /// Add a statement, with values for its `?1`, `?2`, … parameters.
+    pub fn new(dialect: Dialect) -> Self {
+        Self { dialect, statements: Vec::new(), error: None }
+    }
+
+    /// The dialect the statements are in: `?N` placeholders for SQLite (D1), `$N` for Postgres.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    /// Add a statement, with values for its `?1`, `?2`, … parameters (`$1`, `$2`, … on Postgres).
     pub fn exec(&mut self, sql: impl Into<String>, params: impl IntoIterator<Item = SqlArg>) {
         let statement = Statement::new(sql, params);
-        let out_of_range = statement.params.iter().any(|param| {
-            matches!(param, SqlArg::Integer(n) if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n))
-                || matches!(param, SqlArg::Real(x) if !x.is_finite())
-        });
-        let problem = if out_of_range {
-            Some("a parameter is out of range (integers within ±(2^53 - 1), finite reals)".into())
-        } else if statement.sql.len() > D1_MAX_SQL_BYTES {
-            Some(format!("its SQL is {} bytes (D1 allows {D1_MAX_SQL_BYTES})", statement.sql.len()))
-        } else if statement.params.len() > D1_MAX_PARAMS {
-            Some(format!(
-                "it has {} parameters (D1 allows {D1_MAX_PARAMS})",
-                statement.params.len()
-            ))
-        } else {
-            statement.params.iter().find_map(|param| {
-                let bytes = match param {
-                    SqlArg::Text(text) => text.len(),
-                    _ => 0,
-                };
-                (bytes > D1_MAX_VALUE_BYTES).then(|| {
-                    format!("a parameter is {bytes} bytes (D1 allows {D1_MAX_VALUE_BYTES})")
-                })
-            })
+        let problem = match self.dialect {
+            Dialect::Sqlite => sqlite_problem(&statement),
+            Dialect::Postgres => postgres_problem(&statement),
         };
         if let (Some(problem), None) = (problem, &self.error) {
             let sql: String = statement.sql.chars().take(80).collect();
@@ -206,6 +247,50 @@ impl Sql {
     pub fn statements(&self) -> &[Statement] {
         &self.statements
     }
+}
+
+/// What D1 would refuse in `statement`.
+fn sqlite_problem(statement: &Statement) -> Option<String> {
+    let out_of_range = statement.params.iter().any(|param| {
+        matches!(param, SqlArg::Integer(n) if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n))
+            || matches!(param, SqlArg::Real(x) if !x.is_finite())
+    });
+    if out_of_range {
+        Some("a parameter is out of range (integers within ±(2^53 - 1), finite reals)".into())
+    } else if statement.sql.len() > D1_MAX_SQL_BYTES {
+        Some(format!("its SQL is {} bytes (D1 allows {D1_MAX_SQL_BYTES})", statement.sql.len()))
+    } else if statement.params.len() > D1_MAX_PARAMS {
+        Some(format!("it has {} parameters (D1 allows {D1_MAX_PARAMS})", statement.params.len()))
+    } else {
+        statement.params.iter().find_map(|param| {
+            let bytes = match param {
+                SqlArg::Text(text) => text.len(),
+                _ => 0,
+            };
+            (bytes > D1_MAX_VALUE_BYTES)
+                .then(|| format!("a parameter is {bytes} bytes (D1 allows {D1_MAX_VALUE_BYTES})"))
+        })
+    }
+}
+
+/// What Postgres would refuse in `statement`: more than [`PG_MAX_PARAMS`] parameters, a real
+/// that is not finite (JSON cannot carry it), or text holding NUL, which Postgres cannot store.
+fn postgres_problem(statement: &Statement) -> Option<String> {
+    if statement.params.len() > PG_MAX_PARAMS {
+        return Some(format!(
+            "it has {} parameters (Postgres allows {PG_MAX_PARAMS})",
+            statement.params.len()
+        ));
+    }
+    statement.params.iter().find_map(|param| match param {
+        SqlArg::Real(x) if !x.is_finite() => {
+            Some("a parameter is out of range (finite reals)".to_string())
+        }
+        SqlArg::Text(text) if text.contains('\0') => {
+            Some("a text parameter holds NUL, which Postgres cannot store".to_string())
+        }
+        _ => None,
+    })
 }
 
 /// A schema migration for a projection database: a file of SQL, applied once, in name order.
@@ -299,5 +384,27 @@ mod tests {
         assert!(long.contains("D1 allows 100000"), "{long}");
         let many = error("SELECT 1", (0..=D1_MAX_PARAMS as i64).map(SqlArg::from).collect());
         assert!(many.contains("101 parameters"), "{many}");
+        assert_eq!(Sql::default().dialect(), Dialect::Sqlite);
+    }
+
+    #[test]
+    fn postgres_takes_any_integer_and_its_own_parameter_cap_but_no_nul() {
+        let error = |sql: &str, params: Vec<SqlArg>| {
+            let mut out = Sql::new(Dialect::Postgres);
+            out.exec(sql, params);
+            out.error.unwrap_or_default()
+        };
+        assert_eq!(error("SELECT $1, $2", vec![i64::MAX.into(), i64::MIN.into()]), "");
+        let most = (0..PG_MAX_PARAMS as i64).map(SqlArg::from).collect();
+        assert_eq!(error("SELECT 1", most), "");
+        let many = error("SELECT 1", (0..=PG_MAX_PARAMS as i64).map(SqlArg::from).collect());
+        assert!(many.contains("65536 parameters (Postgres allows 65535)"), "{many}");
+        let nul = error("SELECT $1", vec!["a\0b".into()]);
+        assert!(nul.contains("NUL"), "{nul}");
+        let nan = error("SELECT $1", vec![f64::NAN.into()]);
+        assert!(nan.contains("out of range"), "{nan}");
+        // The outbox's message cap bounds Postgres statements and values, not D1's limits.
+        let long = format!("SELECT '{}', $1", "x".repeat(D1_MAX_SQL_BYTES));
+        assert_eq!(error(&long, vec!["x".repeat(D1_MAX_VALUE_BYTES + 1).into()]), "");
     }
 }

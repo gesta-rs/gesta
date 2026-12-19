@@ -17,14 +17,14 @@ use std::{
 };
 
 use gesta_core::{
-    Address, Aggregate, Command, Context, DELETE_REWRITE, Decision, Handles, Json, Millis,
-    ObjectKind, Rewrite, Saga, SendMeta, View,
+    Address, Aggregate, Command, Context, DELETE_REWRITE, Decision, Handler, Handles, Json, Millis,
+    ObjectKind, Projection, Rewrite, Saga, SendMeta, View,
 };
 use serde::de::DeserializeOwned;
 
 use crate::reveal::{Answer, RevealError, Revealed};
 use crate::{
-    CommandRequest, CommandResponse, DecideRequest, ReadAfter, Receipt, RewriteRequest,
+    CaughtUp, CommandRequest, CommandResponse, DecideRequest, ReadAfter, Receipt, RewriteRequest,
     RewriteResponse, Snapshot, Token,
 };
 
@@ -75,6 +75,13 @@ pub trait Domain {
     /// View key `target` once it has applied what `token` lists, or, if the platform's wait
     /// runs out first, as it is then with `caught_up: false`.
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, Self::Error>;
+
+    /// Whether projection `projection` (SQL or handler) has delivered every event `token` lists
+    /// for it, waiting up to the platform's read wait: each listed stream's source answers.
+    /// An event dead-lettered on its way counts as delivered and is named in `skipped`; a
+    /// stream whose lane to a handler is stopped is named in `stopped`. The untyped call behind
+    /// [`DomainExt::caught_up`] and [`DomainExt::handled`].
+    async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, Self::Error>;
 
     /// What each sealed value in `sealed` holds (each in its wire form), in order. Each subject's
     /// holder is asked once, and never through a cache: a forget is seen at once. The outer
@@ -268,6 +275,16 @@ pub trait DomainExt: Domain {
         let read = self.read_after(&Address::view(V::NAME, key), token).await?;
         let state = decode(V::NAME, read.snapshot.state)?;
         Ok(Versioned { version: read.snapshot.version, state, caught_up: read.caught_up })
+    }
+
+    /// Whether SQL projection `P`'s database holds what `token` lists ([`Domain::projected`]).
+    async fn caught_up<P: Projection>(&self, token: &Token) -> Result<CaughtUp, Self::Error> {
+        self.projected(P::NAME, token).await
+    }
+
+    /// Whether handler `H` has written what `token` lists to its store ([`Domain::projected`]).
+    async fn handled<H: Handler>(&self, token: &Token) -> Result<CaughtUp, Self::Error> {
+        self.projected(H::NAME, token).await
     }
 
     /// Aggregate `A`'s state for instance `id`.

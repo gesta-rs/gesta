@@ -61,10 +61,11 @@ are ES modules, `.wasm` is WebAssembly.
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
 script is created before the old one is deleted. Every other change uploads the script again.
 
-A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `PlainText` or `SecretText`. A
-`DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
-The `.d1`, `.queue` and `.r2` builders accept the model's typed constants (`Binding<D1>`,
-`Binding<Queue<M>>`, `Binding<R2>`) or a plain string, so a queue's binding cannot bind a database.
+A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `Hyperdrive`, `PlainText` or
+`SecretText`. A `DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
+The `.d1`, `.queue`, `.r2` and `.hyperdrive` builders accept the model's typed constants
+(`Binding<D1>`, `Binding<Queue<M>>`, `Binding<R2>`, `Binding<Postgres>`) or a plain string, so a
+queue's binding cannot bind a database.
 
 ## Attributes
 

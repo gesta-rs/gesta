@@ -7,7 +7,8 @@ use gesta_core::bindings::{Binding, D1, Queue as QueueOf};
 use gesta_core::{BindingKind, Manifest, Migration, RequiredBinding, VaultManifest};
 use gesta_iac::{Action, Secret, Stack, StepResult};
 use gesta_iac_cloudflare::{
-    Api, Bundle, D1Database, DomainWorker, Module, Queue, QueueConsumer, R2Bucket, WorkerScript,
+    Api, Bundle, D1Database, DomainWorker, Hyperdrive, Module, Queue, QueueConsumer, R2Bucket,
+    WorkerScript,
 };
 use pollster::FutureExt as _;
 use support::*;
@@ -190,6 +191,20 @@ fn a_class_transfer_recovers_from_every_failed_request() {
 #[test]
 fn a_class_transfer_recovers_from_every_crash_point() {
     crash_sweep(&TRANSFER, World::default);
+}
+
+#[test]
+fn a_hyperdrive_config_recovers_from_every_failed_request() {
+    let faulted = fault_sweep(&POSTGRES, World::default, Pacing::Exact);
+    // Among them the update that sends a new password, and the create a replace begins with.
+    assert!(faulted.iter().any(|r| r.starts_with("PUT /hyperdrive/configs/")), "{faulted:#?}");
+    assert!(faulted.iter().any(|r| r == "POST /hyperdrive/configs"), "{faulted:#?}");
+}
+
+#[test]
+fn a_hyperdrive_config_recovers_from_every_crash_point() {
+    let writes = crash_sweep(&POSTGRES, World::sealed);
+    assert!(writes > 10, "{writes}");
 }
 
 /// How closely a faulted script must follow an unfaulted one.
@@ -502,9 +517,13 @@ const LEDGER_AS_QUEUE: Binding<QueueOf<String>> = Binding::new("LEDGER");
 struct BuildDir(std::path::PathBuf);
 
 impl BuildDir {
+    /// A build directory of its own, even when tests running at once export the same names: each
+    /// removes its directory when dropped.
     fn new(exports: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("gesta-bundle-{}-{exports}", std::process::id()));
+            std::env::temp_dir().join(format!("gesta-bundle-{}-{n}-{exports}", std::process::id()));
         std::fs::create_dir_all(dir.join("worker")).unwrap();
         std::fs::write(
             dir.join("index.js"),
@@ -523,6 +542,52 @@ impl Drop for BuildDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// A model projecting into Postgres needs its Hyperdrive config bound under the projection's
+/// binding: refused at plan time without it, or with another kind under that name.
+#[test]
+fn a_domain_worker_needs_a_hyperdrive_config_for_the_models_postgres_projections() {
+    let dir = BuildDir::new("a as TestDomain,b as default");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let manifest = || Manifest {
+        bindings: vec![RequiredBinding {
+            name: "PG".into(),
+            kind: BindingKind::Hyperdrive,
+            used_by: vec!["projection Ledger".into()],
+        }],
+        ..manifest()
+    };
+    let world = World::default();
+    let unbound = |stack: &mut Stack| {
+        DomainWorker::from_bundle(manifest(), bundle.clone()).add(stack, "api");
+    };
+    let error = run(&world.engine(), Some(&unbound)).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "needs Hyperdrive config binding PG (projection Ledger); bind it with .hyperdrive(..)"
+        ),
+        "{error}"
+    );
+    let as_d1 = |stack: &mut Stack| {
+        let db = stack.add("db", D1Database::default());
+        DomainWorker::from_bundle(manifest(), bundle.clone()).d1("PG", &db).add(stack, "api");
+    };
+    let error = run(&world.engine(), Some(&as_d1)).unwrap_err().to_string();
+    assert!(error.contains("binding PG must be a Hyperdrive config"), "{error}");
+    assert!(world.cloud.shape().is_empty());
+
+    let bound = |stack: &mut Stack| {
+        let url = Secret::new("PG_URL", "postgres://app:pw-0123@db.example.com/ledger");
+        let pg = stack.add("pg", Hyperdrive::from_url(&url).unwrap());
+        DomainWorker::from_bundle(manifest(), bundle.clone()).hyperdrive(PG, &pg).add(stack, "api");
+    };
+    let (_, report) = run(&world.engine(), Some(&bound)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let shape = world.cloud.shape();
+    assert!(shape.iter().any(|s| s.contains("\"PG->hyperdrive app-test-pg\"")), "{shape:#?}");
+}
+
+const PG: Binding<gesta_core::bindings::Postgres> = Binding::new("PG");
 
 #[test]
 fn a_domain_worker_declares_the_models_class_and_binding_from_its_manifest() {

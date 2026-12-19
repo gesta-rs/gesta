@@ -107,6 +107,23 @@ pub struct StoreSecret {
     pub comment: String,
 }
 
+/// A Hyperdrive config: its name, its origin as sent (the password included, which the API
+/// never returns) and its caching as Cloudflare holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HyperdriveConfig {
+    pub name: String,
+    pub origin: Json,
+    pub caching: Json,
+}
+
+/// A Postgres database the fake's Hyperdrive reaches, with the only credentials it accepts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PgOrigin {
+    pub user: String,
+    pub password: String,
+    pub database: String,
+}
+
 /// The real account's limit while Secrets Store is in beta.
 pub const MAX_STORE_SECRETS: usize = 100;
 
@@ -141,6 +158,11 @@ pub struct Cloudflare {
     pub stores: RefCell<BTreeMap<String, String>>,
     /// Secret id → secret.
     pub store_secrets: RefCell<BTreeMap<String, StoreSecret>>,
+    /// Hyperdrive config id → config.
+    pub hyperdrives: RefCell<BTreeMap<String, HyperdriveConfig>>,
+    /// Hosts whose credentials the fake checks when a config is made or updated. Any other host
+    /// takes any credentials, except one ending `.invalid`, which does not resolve.
+    pub pg_origins: RefCell<BTreeMap<String, PgOrigin>>,
     next_id: Cell<u32>,
     /// Requests received, in order: `"PUT /workers/scripts/x"`.
     pub requests: RefCell<Vec<String>>,
@@ -248,6 +270,37 @@ impl Cloudflare {
         id
     }
 
+    /// The id of the Hyperdrive config whose name without its instance suffix is `base`.
+    pub fn hyperdrive_named(&self, base_name: &str) -> String {
+        let configs = self.hyperdrives.borrow();
+        configs.iter().find(|(_, c)| base(&c.name) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// A Postgres database at `host` that accepts only these credentials.
+    pub fn add_pg_origin(&self, host: &str, user: &str, password: &str, database: &str) {
+        self.pg_origins.borrow_mut().insert(
+            host.into(),
+            PgOrigin { user: user.into(), password: password.into(), database: database.into() },
+        );
+    }
+
+    /// What Hyperdrive's test connection to `origin` answers: one of its documented codes.
+    fn connect(&self, origin: &Json) -> Result<(), Refusal> {
+        let text = |key: &str| origin[key].as_str().unwrap_or_default().to_owned();
+        let host = text("host");
+        if host.ends_with(".invalid") {
+            return Err(refusal(400, 2008, "Bad hostname"));
+        }
+        let Some(known) = self.pg_origins.borrow().get(&host).cloned() else { return Ok(()) };
+        if text("user") != known.user || text("password") != known.password {
+            return Err(refusal(400, 2013, "Invalid database credentials"));
+        }
+        if text("database") != known.database {
+            return Err(refusal(400, 2014, "The specified database name does not exist"));
+        }
+        Ok(())
+    }
+
     /// A bucket made outside gesta, holding no objects.
     pub fn add_bucket(&self, name: &str) {
         self.buckets.borrow_mut().insert(name.into(), BTreeSet::new());
@@ -339,6 +392,14 @@ impl Cloudflare {
                             "{name}->store-secret {}",
                             base(b["secret_name"].as_str().unwrap_or_default())
                         ),
+                        "hyperdrive" => {
+                            let id = b["id"].as_str().unwrap_or_default();
+                            let configs = self.hyperdrives.borrow();
+                            format!(
+                                "{name}->hyperdrive {}",
+                                configs.get(id).map_or("?".into(), |c| base(&c.name))
+                            )
+                        }
                         other => format!("{name}:{other}"),
                     }
                 })
@@ -400,6 +461,14 @@ impl Cloudflare {
                 secret.scopes,
                 secret.value,
                 secret.comment
+            ));
+        }
+        for config in self.hyperdrives.borrow().values() {
+            shape.push(format!(
+                "hyperdrive {} origin={} caching={}",
+                base(&config.name),
+                config.origin,
+                config.caching
             ));
         }
         for consumer in self.consumers.borrow().values() {
@@ -484,6 +553,51 @@ impl Cloudflare {
                 if !script.secrets.remove(*secret) {
                     return not_found(10056, "secret");
                 }
+                Ok(Json::Null)
+            }
+            (Method::Get, ["hyperdrive", "configs"]) => Ok(Json::Array(
+                self.hyperdrives.borrow().iter().map(|(id, c)| hyperdrive_json(id, c)).collect(),
+            )),
+            (Method::Post, ["hyperdrive", "configs"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                if self.hyperdrives.borrow().values().any(|c| c.name == name) {
+                    return bad(2017, "a Hyperdrive config with that name already exists");
+                }
+                let config = hyperdrive_of(&name, &body);
+                self.connect(&config.origin)?;
+                let id = self.id("hd");
+                let answer = hyperdrive_json(&id, &config);
+                self.hyperdrives.borrow_mut().insert(id, config);
+                Ok(answer)
+            }
+            (Method::Get, ["hyperdrive", "configs", id]) => {
+                match self.hyperdrives.borrow().get(*id) {
+                    Some(config) => Ok(hyperdrive_json(id, config)),
+                    None => not_found(2007, "Hyperdrive config"),
+                }
+            }
+            (Method::Put, ["hyperdrive", "configs", id]) => {
+                if !self.hyperdrives.borrow().contains_key(*id) {
+                    return not_found(2007, "Hyperdrive config");
+                }
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                if self.hyperdrives.borrow().iter().any(|(other, c)| other != id && c.name == name) {
+                    return bad(2017, "a Hyperdrive config with that name already exists");
+                }
+                let config = hyperdrive_of(&name, &body);
+                self.connect(&config.origin)?;
+                let answer = hyperdrive_json(id, &config);
+                self.hyperdrives.borrow_mut().insert((*id).to_owned(), config);
+                Ok(answer)
+            }
+            (Method::Delete, ["hyperdrive", "configs", id]) => {
+                if !self.hyperdrives.borrow().contains_key(*id) {
+                    return not_found(2007, "Hyperdrive config");
+                }
+                if self.bound(|b| b["type"] == "hyperdrive" && b["id"] == *id) {
+                    return bad(2018, "the Hyperdrive config is bound to a Worker");
+                }
+                self.hyperdrives.borrow_mut().remove(*id);
                 Ok(Json::Null)
             }
             (Method::Get, ["d1", "database"]) => {
@@ -914,6 +1028,14 @@ impl Cloudflare {
                 "secret_text" => {
                     secrets.insert(binding["name"].as_str().unwrap_or_default().to_owned());
                 }
+                "hyperdrive"
+                    if !self
+                        .hyperdrives
+                        .borrow()
+                        .contains_key(binding["id"].as_str().unwrap_or_default()) =>
+                {
+                    return bad(10181, "Hyperdrive binding: config not found");
+                }
                 "secrets_store_secret"
                     if !self.store_secrets.borrow().values().any(|s| {
                         binding["store_id"] == s.store.as_str()
@@ -1052,6 +1174,38 @@ fn settings_json(name: &str, script: &Script, namespaces: &Namespaces) -> Json {
         "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
         "usage_model": "standard",
         "logpush": false,
+    })
+}
+
+/// A config as a create or update body describes it. Caching is held as Cloudflare holds it:
+/// off carries nothing, on carries its defaults where the body left them out.
+fn hyperdrive_of(name: &str, body: &Json) -> HyperdriveConfig {
+    let caching = &body["caching"];
+    let caching = if caching["disabled"].as_bool().unwrap_or(false) {
+        json!({ "disabled": true })
+    } else {
+        json!({
+            "disabled": false,
+            "max_age": caching["max_age"].as_u64().unwrap_or(60),
+            "stale_while_revalidate": caching["stale_while_revalidate"].as_u64().unwrap_or(15),
+        })
+    };
+    HyperdriveConfig { name: name.into(), origin: body["origin"].clone(), caching }
+}
+
+/// A config as the API reports it: never its password.
+fn hyperdrive_json(id: &str, config: &HyperdriveConfig) -> Json {
+    let mut origin = config.origin.clone();
+    if let Some(origin) = origin.as_object_mut() {
+        origin.remove("password");
+    }
+    json!({
+        "id": id,
+        "name": config.name,
+        "origin": origin,
+        "caching": config.caching,
+        "created_on": "2026-12-18T00:00:00Z",
+        "modified_on": "2026-12-18T00:00:00Z",
     })
 }
 

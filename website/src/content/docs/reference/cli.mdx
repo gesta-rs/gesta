@@ -95,7 +95,8 @@ usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
 buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
-.gesta/dev/STAGE/ and touches nothing in the account. A stack that references other stages
+.gesta/dev/STAGE/ (another Worker than the default: .gesta/dev/STAGE/workers/FQN/) and touches
+nothing in the account. A stack that references other stages
 reads their outputs from the store --state or GESTA_STATE names, as deploy does.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.
 ```
@@ -119,6 +120,10 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
                  [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite status NAME [--run ID] [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--wait] [--color WHEN]
+       <program> projection status NAME [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--color WHEN]
+       <program> projection replay|skip NAME --stream AGGREGATE/ID|--all [--stage STAGE]
+                 [--worker FQN] [--url URL] [--state STORE] [--color WHEN]
 
 directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
 Worker's classes through the Cloudflare API and posts their ids to /_gesta/touch, 100 at a
@@ -140,6 +145,14 @@ The directory's nodes keep the input for instances listed late, and the status n
 put no personal data in it.
 rewrite status prints where the run stands. --wait polls until it is complete. A complete run
 that lists failed instances exits 1.
+
+projection status prints projection NAME's stopped lanes and open breakers: how many, and the
+first 1,000, oldest first, each with its stream, lane, entry, error and since when.
+projection replay gives the entry a stream's lane to handler projection NAME stopped behind
+fresh attempts, and drops its dead letter: refused again, it is dead-lettered again.
+projection skip drops the entry, keeps its dead letter, and the lane carries on. --stream names
+one stream (Account/a-1); --all walks the status until no stopped lane is left that it has not
+resumed. A lane that is no longer stopped is passed over.
 
 The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
 from the store --state or GESTA_STATE names, as deploy does; --worker picks one of several by

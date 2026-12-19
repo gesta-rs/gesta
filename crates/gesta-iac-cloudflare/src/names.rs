@@ -1,6 +1,6 @@
 //! Binding names: the model's typed [`Binding`] constants, or plain strings.
 
-use gesta_core::bindings::{Binding, D1, Queue, R2, StoreSecret};
+use gesta_core::bindings::{Binding, D1, Postgres, Queue, R2, StoreSecret};
 
 /// A queue of any message type: what [`WorkerScript::queue`](crate::WorkerScript::queue) binds.
 pub enum AnyQueue {}
@@ -12,6 +12,12 @@ pub trait BindingName<F> {
 }
 
 impl BindingName<D1> for Binding<D1> {
+    fn into_name(self) -> String {
+        self.name().to_owned()
+    }
+}
+
+impl BindingName<Postgres> for Binding<Postgres> {
     fn into_name(self) -> String {
         self.name().to_owned()
     }

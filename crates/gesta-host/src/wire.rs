@@ -296,6 +296,12 @@ pub enum ItemOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         defer: Option<Millis>,
     },
+    /// The target's store did not answer, or asked to wait: no fault of the item, so no attempt
+    /// is counted. The lane backs off, doubling to [`crate::Limits::max_backoff`], for as long
+    /// as the store is away.
+    Unavailable {
+        error: String,
+    },
 }
 
 impl ItemOutcome {
@@ -372,7 +378,7 @@ impl DeliverResponse {
                 Ok(note) => ItemOutcome::from_note(note),
                 Err(error) => ItemOutcome::from_error(&error),
             };
-            let failed = matches!(outcome, ItemOutcome::Failed { .. });
+            let failed = !matches!(outcome, ItemOutcome::Delivered { .. });
             outcomes.push(outcome);
             if failed {
                 break;
@@ -388,6 +394,10 @@ pub struct Lane {
     /// Target object name.
     pub target: String,
     pub items: Vec<DeliverItem>,
+    /// A `sink:` lane whose head was refused: send one entry a call, so the entry at fault is
+    /// the one that fails ([`crate::handlers`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub narrow: bool,
 }
 
 /// What an alarm should deliver now.
@@ -424,6 +434,10 @@ pub struct LaneFailure {
     /// Retry after this many ms without counting an attempt ([`ItemOutcome::Failed::defer`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defer: Option<Millis>,
+    /// The store was away ([`ItemOutcome::Unavailable`]): no attempt is counted, and the lane
+    /// backs off for as long as it stays away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
 }
 
 impl LaneReport {
@@ -486,6 +500,17 @@ impl LaneReport {
                         error: error.clone(),
                         retryable: *retryable,
                         defer: *defer,
+                        unavailable: false,
+                    });
+                    break;
+                }
+                ItemOutcome::Unavailable { error } => {
+                    report.failure = Some(LaneFailure {
+                        id: item.id,
+                        error: error.clone(),
+                        retryable: true,
+                        defer: None,
+                        unavailable: true,
                     });
                     break;
                 }
@@ -506,8 +531,18 @@ impl LaneReport {
                 error: error.into(),
                 retryable,
                 defer: None,
+                unavailable: false,
             }),
         }
+    }
+
+    /// The whole lane's store was away ([`ItemOutcome::Unavailable`]).
+    pub fn unavailable(lane: &Lane, error: impl Into<String>) -> Self {
+        let mut report = Self::failed(lane, error, true);
+        if let Some(failure) = &mut report.failure {
+            failure.unavailable = true;
+        }
+        report
     }
 
     /// The whole lane was refused for now (the receiver answered "not yet" for all of it).
@@ -535,11 +570,100 @@ pub struct DrainSummary {
     pub retrying: usize,
     /// Failures that were "not yet" ([`LaneFailure::defer`]): retried later, no attempt counted.
     pub deferred: usize,
+    /// Failures because the target was away ([`ItemOutcome::Unavailable`]): no attempt counted.
+    pub unavailable: usize,
+    /// Refusals held while their lane's breaker is open: no attempt counted.
+    pub held: usize,
+    /// Lanes whose breaker opened or closed in this drain. The Worker logs each.
+    pub changes: Vec<LaneChange>,
     pub dead: Vec<DeadLetter>,
     /// Rows still queued after this drain.
     pub remaining: u64,
     /// Receipts deleted because they outlived the retention window.
     pub pruned: u64,
+}
+
+/// What a source answers of one projection's progress on its stream
+/// ([`crate::Object::projected`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Projected {
+    /// Nothing of the projection at or below the asked seq waits here, and backfill has staged
+    /// it.
+    pub caught_up: bool,
+    /// The lane to the projection is stopped behind an entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// Events at or below the asked seq dead-lettered on their way (a SQL tier's skips, a
+    /// handler's skipped stops).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<u64>,
+}
+
+/// Whether a projection has delivered what a token lists ([`crate::Domain::projected`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaughtUp {
+    /// Every event the token lists for the projection is delivered: applied, or skipped.
+    pub caught_up: bool,
+    /// The token's events that were dead-lettered on their way instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skip>,
+    /// Streams whose lane to the projection is stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<StreamId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skip {
+    pub stream: StreamId,
+    pub seq: u64,
+}
+
+impl CaughtUp {
+    /// The answer for a token from each source's: caught up when every source is.
+    pub fn of(answers: impl IntoIterator<Item = (StreamId, Projected)>) -> Self {
+        let mut all = CaughtUp { caught_up: true, ..CaughtUp::default() };
+        for (stream, answer) in answers {
+            all.caught_up &= answer.caught_up;
+            if answer.stopped {
+                all.stopped.push(stream.clone());
+            }
+            all.skipped
+                .extend(answer.skipped.into_iter().map(|seq| Skip { stream: stream.clone(), seq }));
+        }
+        all
+    }
+}
+
+/// A lane whose state changed in a drain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneChange {
+    pub lane: String,
+    pub change: Change,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    /// [`crate::Limits::breaker_dead`] dead letters in a row: nothing more is dead-lettered.
+    BreakerOpened,
+    /// A batch applied.
+    BreakerClosed,
+    /// A `sink:` lane's head ran out of attempts: dead-lettered, it stays, and nothing more is
+    /// sent until it is replayed or skipped.
+    Stopped,
+    /// A stopped lane was replayed or skipped.
+    Resumed,
+}
+
+/// What to do with a stopped `sink:` lane's entry ([`crate::Object::resume_lane`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resume {
+    /// Fresh attempts for the entry. Its dead letter goes: refused again, it is dead-lettered
+    /// again.
+    Replay,
+    /// Drop the entry (its dead letter stays) and carry on with the next.
+    Skip,
 }
 
 /// A key's state: what a key object answers ([`crate::Object::key_get`]), and what a reveal

@@ -24,14 +24,22 @@
 //! `sealed-notes` build seals new notes under the account's own subject, and its `SealNotes`
 //! rewrite seals the notes stored before. Accounts are deletable: a delete drops an account's
 //! history, and its rows in the ledger.
+//!
+//! [`Feed`] posts every account event to a store outside Gesta, at least once and in order per
+//! account; the Worker gives it a writer with [`feed`]. The `postgres` feature also projects
+//! accounts to Postgres ([`PgAccounts`]), exactly once.
 
 use gesta_core::{
-    Command, Cx, Decision, DecisionCx, DefinitionError, Effects, Envelope, Event, Involves, Keys,
-    Migration, Millis, Model, ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, Queued,
-    Reads, Records, RewriteOf, Sealed, Sql, SqlArg, Statement, Steps, Subject, Vault, View, ViewOf,
-    When, aggregate,
+    Command, Cx, Decision, DecisionCx, DefinitionError, Effects, Envelope, Event, Handler,
+    Involves, Keys, Migration, Millis, Model, ModelBuilder, Policy, PolicyOf, Projection,
+    ProjectionOf, Queued, Reads, Records, RewriteOf, Sealed, Sql, SqlArg, Statement, Steps,
+    Subject, Vault, View, ViewOf, When, aggregate,
     bindings::{Binding, D1, Queue, R2, StoreSecret},
     saga,
+};
+use gesta_host::{
+    fetch::{Fetch, HttpHandler},
+    handlers::Handlers,
 };
 use serde::{Deserialize, Serialize};
 
@@ -810,6 +818,7 @@ pub struct Accounts;
 
 impl Projection for Accounts {
     const NAME: &'static str = "Accounts";
+    type Database = D1;
     const DATABASE: Binding<D1> = LEDGER;
 }
 
@@ -899,6 +908,139 @@ fn boxed(value: &Option<Sealed<String>>) -> SqlArg {
     }
 }
 // ANCHOR_END: accounts-projection
+
+// ---------------------------------------------------------------------------------------------
+// Outside Gesta: a feed of every account event, and accounts in Postgres
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: feed
+/// Every account event, posted to a store outside Gesta: a handler projection, so each account's
+/// events arrive in order and at least once. A deleted account's events reach the store as
+/// rewrites, each with no new version, so the store can drop them. The Worker gives it a writer with [`feed`]; in a
+/// story, memory keeps what it was sent.
+pub struct Feed;
+
+impl Handler for Feed {
+    const NAME: &'static str = "Feed";
+}
+
+/// The most events of one account a call to [`Feed`]'s writer carries.
+pub const FEED_BATCH: usize = 10;
+
+/// [`Feed`]'s writer: the built-in HTTP handler, posting each batch as JSON to `url` through
+/// `fetch`, with `key` as a bearer token when there is one. The store dedupes by each entry's
+/// `key`.
+pub fn feed<F: Fetch>(fetch: F, url: &str, key: Option<&str>) -> Handlers {
+    let handler = HttpHandler::<_, Feed>::new(fetch, url);
+    let handler = match key {
+        Some(key) => handler.bearer(key),
+        None => handler,
+    };
+    Handlers::new().with::<Account, _>(handler)
+}
+// ANCHOR_END: feed
+
+/// Every account event again, as an audit trail the bank adds once accounts have history: a
+/// handler projection among the [`late_consumers`], filled from each account's whole history,
+/// archived segments included, then live, in order.
+pub struct Audit;
+
+impl Handler for Audit {
+    const NAME: &'static str = "Audit";
+}
+
+/// `handlers` with [`Audit`]'s writer: the built-in HTTP handler, posting to `url` as [`feed`]'s
+/// does.
+pub fn audit<F: Fetch>(handlers: Handlers, fetch: F, url: &str, key: Option<&str>) -> Handlers {
+    let handler = HttpHandler::<_, Audit>::new(fetch, url);
+    let handler = match key {
+        Some(key) => handler.bearer(key),
+        None => handler,
+    };
+    handlers.with::<Account, _>(handler)
+}
+
+// ANCHOR: pg-accounts
+/// The bank's Postgres database, through Hyperdrive. Only the `postgres` build projects to it
+/// ([`PgAccounts`]); the infrastructure binds it when a database is configured.
+pub const PG: Binding<gesta_core::bindings::Postgres> = Binding::new("PG");
+
+/// Every account in Postgres: [`Accounts`]'s rows, applied exactly once through the same fence
+/// as D1. Its table is made the first time a batch finds it missing.
+#[cfg(feature = "postgres")]
+pub struct PgAccounts;
+
+#[cfg(feature = "postgres")]
+impl Projection for PgAccounts {
+    const NAME: &'static str = "PgAccounts";
+    type Database = gesta_core::bindings::Postgres;
+    const DATABASE: Binding<gesta_core::bindings::Postgres> = PG;
+    const SETUP: &'static [&'static str] =
+        &["CREATE TABLE IF NOT EXISTS pg_accounts (id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+           opened_at TIMESTAMPTZ NOT NULL, holder JSONB,
+           balance BIGINT NOT NULL DEFAULT 0, transactions BIGINT NOT NULL DEFAULT 0)"];
+}
+
+#[cfg(feature = "postgres")]
+impl ProjectionOf<Account> for PgAccounts {
+    fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
+        let id = e.stream.id.as_str();
+        match &e.event {
+            AccountEvent::Opened { owner, holder } => sql.exec(
+                "INSERT INTO pg_accounts (id, owner, opened_at, holder)
+                 VALUES ($1, $2, to_timestamp($3 / 1000.0), $4)",
+                [id.into(), owner.into(), e.at.into(), boxed(holder)],
+            ),
+            event => {
+                let (amount, count) = moved(event);
+                if count != 0 {
+                    sql.exec(
+                        "UPDATE pg_accounts SET balance = balance + $2,
+                         transactions = transactions + $3 WHERE id = $1",
+                        [id.into(), amount.into(), count.into()],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// As [`Accounts`]'s: a deleted opening takes the row; any other event moves the row by what
+/// its new version moves less what the old one did.
+#[cfg(feature = "postgres")]
+impl RewriteOf<Account> for PgAccounts {
+    fn rewrite(old: &Envelope<AccountEvent>, new: Option<&Envelope<AccountEvent>>, sql: &mut Sql) {
+        let id = old.stream.id.as_str();
+        match (&old.event, new.map(|new| &new.event)) {
+            (AccountEvent::Opened { .. }, None) => {
+                sql.exec("DELETE FROM pg_accounts WHERE id = $1", [id.into()]);
+            }
+            (AccountEvent::Opened { .. }, Some(AccountEvent::Opened { owner, holder })) => sql
+                .exec(
+                    "UPDATE pg_accounts SET owner = $2, holder = $3 WHERE id = $1",
+                    [id.into(), owner.into(), boxed(holder)],
+                ),
+            (old, new) => {
+                let (before, after) = (moved(old), new.map_or((0, 0), moved));
+                if before != after {
+                    sql.exec(
+                        "UPDATE pg_accounts SET balance = balance + $2,
+                         transactions = transactions + $3 WHERE id = $1",
+                        [id.into(), (after.0 - before.0).into(), (after.1 - before.1).into()],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A bank with [`PgAccounts`] (the `postgres` feature), or the bank as it is.
+pub fn postgres(bank: ModelBuilder) -> ModelBuilder {
+    #[cfg(feature = "postgres")]
+    let bank = bank.projection::<PgAccounts>(|p| p.of::<Account>().rewrites::<Account>());
+    bank
+}
+// ANCHOR_END: pg-accounts
 
 // ---------------------------------------------------------------------------------------------
 // Payment saga
@@ -1143,9 +1285,12 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         .view::<Payments>(|v| v.of::<Account>())
         // ANCHOR: register-move
         .decision::<Move>(|d| d.reads::<Account>())
-        .view::<OwnerBalance>(|v| v.of::<Account>());
-    // ANCHOR_END: register-move
-    rewrites(bank).build()
+        .view::<OwnerBalance>(|v| v.of::<Account>())
+        // ANCHOR_END: register-move
+        // ANCHOR: register-feed
+        .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH));
+    // ANCHOR_END: register-feed
+    postgres(rewrites(bank)).build()
 }
 // ANCHOR_END: model
 
@@ -1161,6 +1306,7 @@ pub fn late_consumers(bank: ModelBuilder) -> ModelBuilder {
     bank.view::<OwnerActivity>(|v| v.of::<Account>())
         .view::<AccountTotals>(|v| v.of::<Account>().keyed_by_source())
         .projection::<Movements>(|p| p.of::<Account>().rewrites::<Account>())
+        .handler::<Audit>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH))
 }
 // ANCHOR_END: late-consumers
 
@@ -1184,8 +1330,9 @@ pub fn builder() -> ModelBuilder {
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
         .decision::<Move>(|d| d.reads::<Account>())
-        .view::<OwnerBalance>(|v| v.of::<Account>());
-    rewrites(bank)
+        .view::<OwnerBalance>(|v| v.of::<Account>())
+        .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH));
+    postgres(rewrites(bank))
 }
 
 /// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
@@ -1282,6 +1429,7 @@ pub struct Movements;
 
 impl Projection for Movements {
     const NAME: &'static str = "Movements";
+    type Database = D1;
     const DATABASE: Binding<D1> = LEDGER;
 }
 

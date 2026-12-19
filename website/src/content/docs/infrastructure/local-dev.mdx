@@ -85,6 +85,13 @@ Every D1 database the Worker binds is local, named after the resource. If the da
 migrations, `dev` rewrites them under `migrations/{id}/` on each run and applies the ones the local
 database has not seen yet. Wrangler records what it applied, as it does in the account.
 
+Every [Hyperdrive](/reference/providers/hyperdrive/) config the Worker binds connects to the
+database its `.local(secret)` names, typically a Postgres in Docker. `dev` passes the connection
+string to `wrangler dev` in its environment, as
+`CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_{BINDING}`, so it is never written to a file. A
+config without one fails the render with `{fqn} has no local connection string for dev`. Gesta's
+tables and the projection's `SETUP` are created on the first delivery, as in the account.
+
 ## Queues and buckets
 
 Every queue the Worker sends to is a local producer. Every `QueueConsumer` of this Worker becomes a
@@ -164,7 +171,7 @@ directory, and so its own state.
 | flag | default | effect |
 |---|---|---|
 | `--stage NAME` | `$GESTA_STAGE`, else `$USER` | which stage to render; it names the local resources |
-| `--worker ID` | the only Worker | which Worker to run, when the stack declares several |
+| `--worker ID` | the program's `Runner::worker`, else the only Worker | which Worker to run, when the stack declares several |
 | `--port PORT` | `8787` | the port `wrangler dev` listens on |
 | `--render-only` | off | write the files and stop, without running wrangler |
 | `-- ARGS` | none | passed to `wrangler dev` after its own arguments |
@@ -173,7 +180,18 @@ directory, and so its own state.
 `--port`, not after `--`: `dev` already passes one to wrangler.
 
 A stack with no Worker fails with `the stack declares no Worker`. A stack with several fails with
-`the stack declares several Workers (…); pick one with --worker`.
+`the stack declares several Workers (…); pick one with --worker`. `Runner::worker(fqn)` names the default, so
+a stack that declares a model Worker beside others runs it without the flag. The bank names its
+`api` and runs its recorder in a second process:
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+cargo run -p bank-infra -- dev --worker recorder --port 8789
+```
+
+The default Worker renders into `.gesta/dev/STAGE/`. Any other gets a directory of its own,
+`.gesta/dev/STAGE/workers/ID/`, with its own config, `.dev.vars` and `state`, so the two processes
+never write over each other.
 
 :::tip
 Set `X_LOCAL_OBSERVABILITY=false` for long or large runs. Wrangler's local trace store otherwise

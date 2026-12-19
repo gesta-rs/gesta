@@ -270,9 +270,9 @@ fn the_platform_underneath_a_story() {
     };
     assert_eq!((receipt.version, receipt.events), (1, 1));
 
-    // `Opened` waits in the outbox for the view, the three policies and the projection, beside
-    // the account's listing in the backfill directory.
-    assert_eq!(memory.pending().unwrap(), 6);
+    // `Opened` waits in the outbox for the view, the three policies, the projection and the
+    // `Feed` handler, beside the account's listing in the backfill directory.
+    assert_eq!(memory.pending().unwrap(), 7);
     let settled = memory.settle().unwrap();
     assert!(settled.delivered > 0);
     assert_eq!(memory.read(&account).unwrap().state, json!({ "owner": "ann", "balance": 10 }));
@@ -638,4 +638,106 @@ async fn a_function_over_domain_runs_in_memory() {
     let refused = deposit_and_read(&bank, "b-1", 50, "dep-b-1").await.unwrap();
     assert_eq!(refused, None);
     // ANCHOR_END: domain-in-memory
+}
+
+// ---- writing a handler ------------------------------------------------------------------------
+
+mod handler {
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    use bank_domain::{Account, AccountEvent, Deposit, LEDGER, MIGRATIONS, Open, feed};
+    use gesta_core::{Address, Command, Handler, Json, Model, SendMeta};
+    use gesta_host::{
+        CommandRequest, CommandResponse,
+        handlers::{Entry, HandlerOf, RewriteEntry, SinkError},
+    };
+    use gesta_memory::{FakeEndpoint, Faults, Memory};
+    use serde_json::json;
+
+    // ANCHOR: searchable
+    /// Accounts in a search index: a handler projection the model declares.
+    pub struct Searchable;
+
+    impl Handler for Searchable {
+        const NAME: &'static str = "Searchable";
+    }
+
+    fn model() -> Model {
+        bank_domain::builder()
+            .handler::<Searchable>(|h| h.of::<Account>().rewrites::<Account>().batch(50))
+            .build()
+            .unwrap_or_else(|errors| panic!("{errors:?}"))
+    }
+    // ANCHOR_END: searchable
+
+    // ANCHOR: index-handler
+    /// A search index that keeps one document per account, versioned by the `seq` of the last
+    /// event it applied: an entry at or below the document's version was applied already, so a
+    /// batch sent again changes nothing.
+    #[derive(Clone, Default)]
+    pub struct Index(Rc<RefCell<BTreeMap<String, (u64, Json)>>>);
+
+    impl HandlerOf<Account> for Index {
+        type For = Searchable;
+
+        async fn write(&self, batch: &[Entry<AccountEvent>]) -> Result<(), SinkError> {
+            let mut documents = self.0.borrow_mut();
+            for entry in batch {
+                let account = entry.envelope.stream.id.to_string();
+                let (version, document) = documents.entry(account).or_insert((0, json!({})));
+                if entry.envelope.seq <= *version {
+                    continue;
+                }
+                match &entry.envelope.event {
+                    AccountEvent::Opened { owner, .. } => document["owner"] = json!(owner),
+                    AccountEvent::Deposited { amount, .. } => {
+                        let balance = document["balance"].as_u64().unwrap_or(0);
+                        document["balance"] = json!(balance + amount);
+                    }
+                    _ => {}
+                }
+                *version = entry.envelope.seq;
+            }
+            Ok(())
+        }
+
+        async fn rewrite(&self, batch: &[RewriteEntry<AccountEvent>]) -> Result<(), SinkError> {
+            // The bank rewrites only by deleting: a deleted account leaves the index.
+            for entry in batch.iter().filter(|entry| entry.new.is_none()) {
+                self.0.borrow_mut().remove(entry.old.stream.id.as_str());
+            }
+            Ok(())
+        }
+    }
+    // ANCHOR_END: index-handler
+
+    fn send(memory: &Memory, id: &str, command: &str, payload: Json) {
+        let meta = SendMeta { command_id: format!("{command}-{id}"), ..SendMeta::default() };
+        let request = CommandRequest { command: command.into(), payload, meta };
+        let response = memory.send(&Address::aggregate("Account", id), &request).unwrap();
+        assert!(matches!(response, CommandResponse::Accepted { .. }), "{response:?}");
+    }
+
+    // ANCHOR: index-story
+    #[test]
+    fn the_index_holds_each_account_once_whatever_deliveries_fail_or_lose_their_answer() {
+        let index = Index::default();
+        // The bank's own `Feed` needs a writer too: every declared pair must have one.
+        let handlers = feed(FakeEndpoint::new(), "https://feed.invalid/", None)
+            .with::<Account, _>(index.clone());
+        let memory = Memory::new(model()).with_handlers(handlers).unwrap();
+        memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
+        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7 });
+
+        send(&memory, "ann.1", Open::NAME, json!({ "owner": "ann" }));
+        send(&memory, "ann.1", Deposit::NAME, json!({ "amount": 40 }));
+        memory.settle().unwrap();
+
+        let documents = index.0.borrow();
+        let (version, document) = &documents["ann.1"];
+        // Opened, the deposit, and the welcome bonus: each applied once.
+        assert_eq!(*version, 3);
+        assert_eq!(document, &json!({ "owner": "ann", "balance": 50 }));
+    }
+    // ANCHOR_END: index-story
 }

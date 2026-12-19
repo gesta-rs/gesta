@@ -19,6 +19,10 @@
 //! [`settle`]'s decision debits one ledger and credits another at once; a policy and a saga send
 //! it too.
 //!
+//! [`Recorded`], a handler projection, posts every ledger event to a recorder at
+//! [`RECORDER_URL`] (memory: an endpoint in memory; the conformance Worker: its `Recorder`
+//! Durable Object), which keeps each entry once, by key.
+//!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
 //! so a Worker rebuilt with it refolds both from their history.
@@ -29,8 +33,8 @@ pub mod settle;
 pub use profile::VAULT_ROOT;
 
 use gesta_core::{
-    Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Model, ObjectKind,
-    Policy, PolicyOf, Rewrite, Rewritten, Steps, Stored, Vault, View, ViewOf, When,
+    Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handler, Handles, Keys, Model,
+    ObjectKind, Policy, PolicyOf, Rewrite, Rewritten, Steps, Stored, Vault, View, ViewOf, When,
     bindings::{Binding, R2},
     saga,
 };
@@ -40,6 +44,100 @@ pub const MODEL: &str = "Conformance";
 
 /// Where old history goes.
 pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+
+/// The handler projection of every ledger event: the platform's `HttpHandler` posts each
+/// batch of [`RECORDED_BATCH`] entries at most to [`RECORDER_URL`].
+pub struct Recorded;
+
+impl Handler for Recorded {
+    const NAME: &'static str = "Recorded";
+}
+
+/// Where [`Recorded`]'s handler posts. The conformance Worker routes it to its `Recorder`
+/// Durable Object; it never leaves the Worker.
+pub const RECORDER_URL: &str = "https://recorder.conformance.invalid/entries";
+
+/// The most entries of one stream a call to [`Recorded`]'s handler carries.
+pub const RECORDED_BATCH: usize = 4;
+
+/// The key [`Recorded`]'s handler gives event `seq` of ledger `id`: what the recorder refuses
+/// by.
+pub fn recorded_key(id: &str, seq: u64) -> String {
+    format!("{}/{}/{id}/{seq}", Recorded::NAME, <Ledger as Aggregate>::NAME)
+}
+
+/// The Postgres database, through Hyperdrive, that the `postgres` build projects to
+/// (`Balances`).
+pub const PG: Binding<gesta_core::bindings::Postgres> = Binding::new("PG");
+
+/// Each ledger's credits and debits in Postgres (the `postgres` feature). Its SQL adds to what
+/// the row holds, so an event applied twice, or not at all, shows in the totals.
+#[cfg(feature = "postgres")]
+pub struct Balances;
+
+/// The table `Balances` (the `postgres` feature) writes, made the first time a batch finds it
+/// missing.
+pub const BALANCES_TABLE: &str = "conformance_balances";
+
+#[cfg(feature = "postgres")]
+impl gesta_core::Projection for Balances {
+    const NAME: &'static str = "Balances";
+    type Database = gesta_core::bindings::Postgres;
+    const DATABASE: Binding<gesta_core::bindings::Postgres> = PG;
+    const SETUP: &'static [&'static str] = &["CREATE TABLE IF NOT EXISTS conformance_balances (
+        ledger TEXT PRIMARY KEY, credited BIGINT NOT NULL DEFAULT 0,
+        debited BIGINT NOT NULL DEFAULT 0, entries BIGINT NOT NULL DEFAULT 0)"];
+}
+
+/// What `event` moves: (credited, debited, entries).
+#[cfg(feature = "postgres")]
+fn moved(event: &LedgerEvent) -> (i64, i64, i64) {
+    let amount = |n: &u64| i64::try_from(*n).unwrap_or(i64::MAX);
+    match event {
+        LedgerEvent::Credited { amount: n, .. } => (amount(n), 0, 1),
+        LedgerEvent::Debited { amount: n } => (0, amount(n), 1),
+        _ => (0, 0, 0),
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn add(ledger: &str, (credited, debited, entries): (i64, i64, i64), sql: &mut gesta_core::Sql) {
+    sql.exec(
+        "INSERT INTO conformance_balances (ledger, credited, debited, entries)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (ledger) DO UPDATE SET
+           credited = conformance_balances.credited + EXCLUDED.credited,
+           debited = conformance_balances.debited + EXCLUDED.debited,
+           entries = conformance_balances.entries + EXCLUDED.entries",
+        [ledger.into(), credited.into(), debited.into(), entries.into()],
+    );
+}
+
+#[cfg(feature = "postgres")]
+impl gesta_core::ProjectionOf<Ledger> for Balances {
+    fn project(e: &Envelope<LedgerEvent>, sql: &mut gesta_core::Sql) {
+        let moves = moved(&e.event);
+        if moves != (0, 0, 0) {
+            add(e.stream.id.as_str(), moves, sql);
+        }
+    }
+}
+
+/// A rewritten event moves the row by what its new version moves less what the old one did.
+#[cfg(feature = "postgres")]
+impl gesta_core::RewriteOf<Ledger> for Balances {
+    fn rewrite(
+        old: &Envelope<LedgerEvent>,
+        new: Option<&Envelope<LedgerEvent>>,
+        sql: &mut gesta_core::Sql,
+    ) {
+        let (before, after) = (moved(&old.event), new.map_or((0, 0, 0), |new| moved(&new.event)));
+        if before != after {
+            let delta = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
+            add(old.stream.id.as_str(), delta, sql);
+        }
+    }
+}
 
 /// The revision `rev2` builds bump to.
 const FIXTURE_REV: u32 = if cfg!(feature = "rev2") { 2 } else { 1 };
@@ -603,7 +701,7 @@ pub fn saga(key: &str) -> Address {
 }
 
 pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
-    Model::builder(MODEL)
+    let fixture = Model::builder(MODEL)
         .archive(ARCHIVE)
         .aggregate::<Ledger>(|a| {
             a.handles::<Credit>()
@@ -621,6 +719,7 @@ pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
         .decision::<settle::Settle>(|d| d.reads::<Ledger>())
         .policy::<settle::Settler>(|p| p.of::<Ledger>().decides::<settle::Settle>())
         .saga::<settle::Escrow>(settle::Escrow::wire)
+        .handler::<Recorded>(|h| h.of::<Ledger>().rewrites::<Ledger>().batch(RECORDED_BATCH))
         .vault(Vault::root(VAULT_ROOT))
         .rewrite::<ClearMemos>()
         .aggregate::<profile::Profile>(|a| {
@@ -635,6 +734,9 @@ pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
         .view::<profile::Profiles>(|v| v.of::<profile::Profile>().keyed_by_source())
         .policy::<profile::Shredder>(|p| p.of::<profile::Profile>())
         .policy::<profile::Closer>(|p| p.of::<profile::Profile>().deletes::<profile::Profile>())
-        .saga::<profile::Closure>(profile::Closure::wire)
-        .build()
+        .saga::<profile::Closure>(profile::Closure::wire);
+    // The postgres build projects ledgers to Postgres as well.
+    #[cfg(feature = "postgres")]
+    let fixture = fixture.projection::<Balances>(|p| p.of::<Ledger>().rewrites::<Ledger>());
+    fixture.build()
 }

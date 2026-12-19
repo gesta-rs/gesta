@@ -26,19 +26,23 @@ fn the_model_is_valid() {
     assert_eq!(manifest.views, vec!["AccountSummary", "OwnerBalance", "Payments"]);
     assert_eq!(manifest.policies, vec!["LargeWithdrawals", "Transfers", "WelcomeBonus"]);
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
-    assert_eq!(
-        bindings,
-        [
-            ("ALERTS", gesta_core::BindingKind::Queue),
-            ("ARCHIVE", gesta_core::BindingKind::R2),
-            ("BANK_VAULT_ROOT", gesta_core::BindingKind::StoreSecret),
-            ("LEDGER", gesta_core::BindingKind::D1)
-        ]
-    );
+    let mut expected = vec![
+        ("ALERTS", gesta_core::BindingKind::Queue),
+        ("ARCHIVE", gesta_core::BindingKind::R2),
+        ("BANK_VAULT_ROOT", gesta_core::BindingKind::StoreSecret),
+        ("LEDGER", gesta_core::BindingKind::D1),
+    ];
+    // The postgres build projects to `PG`, so a deployment must bind a Hyperdrive config there.
+    if cfg!(feature = "postgres") {
+        expected.push(("PG", gesta_core::BindingKind::Hyperdrive));
+    }
+    assert_eq!(bindings, expected);
     // The vault's root is declared, so a deployment that leaves it unbound fails at plan time.
     let vault = manifest.vault.as_ref().expect("the bank seals personal data");
     assert_eq!((vault.root.as_str(), vault.older.len()), ("BANK_VAULT_ROOT", 0));
-    assert_eq!(manifest.projections, vec!["Accounts"]);
+    // SQL and handler projections alike; `PgAccounts` with the `postgres` feature.
+    let pg = if cfg!(feature = "postgres") { vec!["PgAccounts"] } else { vec![] };
+    assert_eq!(manifest.projections, [vec!["Accounts", "Feed"], pg.clone()].concat());
 
     assert_eq!(bank_domain::builder().build().unwrap().manifest(), manifest);
     // The bank with its late consumers is the same bank, plus them.
@@ -47,7 +51,7 @@ fn the_model_is_valid() {
         late.views,
         vec!["AccountSummary", "AccountTotals", "OwnerActivity", "OwnerBalance", "Payments"]
     );
-    assert_eq!(late.projections, vec!["Accounts", "Movements"]);
+    assert_eq!(late.projections, [vec!["Accounts", "Audit", "Feed", "Movements"], pg].concat());
     let late_bindings: Vec<_> = late.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!((late.policies, late_bindings), (manifest.policies, bindings));
 }

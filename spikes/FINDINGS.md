@@ -151,3 +151,67 @@ Consequences for M14:
 5. A state up to 4 MB goes in one frame.
 6. For the real account: how soon an object is evicted, whether a deploy closes with 1001 or drops with 1006, and
    how long a server close takes to reach a browser.
+
+## M15: tokio-postgres through Hyperdrive from a Rust Durable Object ✅ (local)
+
+Run on 2026-12-18 with `worker` 0.9.0 (feature `tokio-postgres`), `tokio-postgres` 0.7.19 (no default features,
+`js`), wrangler 4.176.0 (`wrangler dev`, local workerd), compatibility date 2026-11-01, and Postgres 17.12 in Docker, which
+requires `scram-sha-256` for every host connection. The Worker is `spikes/hyperdrive-pg`. The local connection
+string reaches wrangler only through `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG` in its environment.
+
+```bash
+docker run -d --name gesta-spike-pg -e POSTGRES_USER=spike -e POSTGRES_DB=spike \
+  -e POSTGRES_PASSWORD=... -p 127.0.0.1:55432:5432 postgres:17
+cd hyperdrive-pg && CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG=postgres://spike:...@127.0.0.1:55432/spike \
+  npx wrangler@4 dev --port 8810
+curl localhost:8810/obj/a/run                                   # every check, from fetch
+curl localhost:8810/obj/b/alarm; curl localhost:8810/obj/b/result  # the same, from an alarm
+curl localhost:8810/obj/c/ping                                  # connect and SELECT 1 (stop Postgres first)
+curl 'localhost:8810/obj/d/many?n=12'                           # n connections held at once
+```
+
+- **It builds for wasm with no flags.** `tokio-postgres`'s `js` feature brings getrandom 0.4.4's JavaScript
+  backend for SCRAM's nonce; no `RUSTFLAGS` or `--cfg` is needed.
+- **Connecting.** `env.hyperdrive("PG")?.connect()` returns the socket, and `Config` parsed from
+  `connection_string()` with `connect_raw(socket, PassthroughTls)` signs in. The binding's string has
+  `sslmode=disable`. Postgres logged `connection authenticated: identity="spike" method=scram-sha-256`. A
+  connection took 8 to 37 ms locally.
+- **From an alarm** every check gave the same result as from `fetch`.
+- **Untyped text parameters work.** A `ToSql` that returns `Format::Text` and accepts any type, sent through
+  `query_typed` with type OID 0 (or 705, `unknown`), put `"1"`, `"42"`, `{"a": 1}`, `2026-12-18T00:00:00Z`,
+  `9007199254740993`, `"1.5"` and `"hello"` into `integer`, `integer`, `jsonb`, `timestamptz`, `bigint`,
+  `double precision` and `text` columns, and read back exactly. A `NULL` went in as `IsNull::Yes`. Declared as
+  `TEXT`, the same insert failed with 42804 (`column "id" is of type integer but expression is of type text`).
+  An integer too large for its column failed with 22003.
+- **Errors carry what classification needs.**
+
+  | Case | SQLSTATE | `table` | `column` | `constraint` |
+  |---|---|---|---|---|
+  | the fence (`ON CONFLICT … SET seq = CASE … END` into `NOT NULL`) | 23502 | `spike_fence` | `seq` | — |
+  | a duplicate primary key | 23505 | `spike_t` | — | `spike_t_pkey` |
+  | a missing table | 42P01 | — (named in the message) | — | — |
+  | any statement after an error in the transaction | 25P02 | — | — | — |
+
+- **Transactions.** `BEGIN`, statements through `query_typed`, `COMMIT` committed. After an error, `ROLLBACK`
+  left none of the transaction's rows. Ten inserts one after another in one transaction took 4 ms.
+- **An origin that is down.** With Postgres stopped, `connect_raw` failed within 1 ms with `error communicating
+  with the server`, which is not a database error (`as_db_error()` is `None`). Once Postgres was back, the next
+  connection worked at once.
+- **Twelve connections at once** from one object, each running `pg_sleep(0.3)` together, all connected and
+  finished in 372 ms. Local workerd does not apply the 6 simultaneous connections Cloudflare allows an invocation.
+- **Size.** The spike's wasm (opt-level `z`, LTO) is 407,281 bytes without the client and 845,293 with it:
+  438 KB more, 181 KB more gzipped (158,485 → 339,092).
+
+Consequences for M15:
+
+1. The design holds: one connection per `pg:` lane delivery through `hyperdrive.connect()`, `BEGIN`/`COMMIT`
+   with `query_typed`, untyped text parameters (OID 0) so Postgres infers each type.
+2. Classify by SQLSTATE plus `table` and `column` (23502 on `gesta_projections.seq`, 23505 on `gesta_rewritten`);
+   42P01 by code alone, since it names no table.
+3. Any failure before the connection is established is `Unreachable`, whatever its kind: locally it is not a
+   database error at all, and on the real account Hyperdrive may answer with one. A connection lost mid-batch
+   (`is_closed()`, or not a database error) is `Unreachable` too.
+4. After an error, a transaction must be rolled back before the connection is used again (25P02).
+5. The bank Worker grows by about 440 KB.
+6. For the real account: what Hyperdrive answers when the origin is down, whether connections past 6 wait,
+   and SCRAM against Neon through Hyperdrive.

@@ -3,29 +3,37 @@
 use std::sync::Arc;
 
 use gesta_conformance::{Failure, Harness, WatchReply, failure, fixture, run_all};
-use gesta_core::{Address, Millis};
+use gesta_core::{Address, Json, Millis, StreamId};
 use gesta_host::{
-    CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, ReadAfter, RunStatus,
-    Snapshot, Token, Touched,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, ProjectionStatus,
+    ReadAfter, RunStatus, Snapshot, Token, Touched,
+    fetch::HttpHandler,
+    handlers::Handlers,
     watch::{Cursor, Mode, Watch},
 };
-use gesta_memory::{Faults, JournalEntry, Limits, Memory, MemoryError, Watcher};
+use gesta_memory::{FakeEndpoint, Faults, JournalEntry, Limits, Memory, MemoryError, Watcher};
 
 struct InMemory {
     memory: Memory,
+    /// The recorder `Recorded`'s handler posts to.
+    recorder: FakeEndpoint,
 }
 
 impl InMemory {
     fn new(faults: Faults) -> Self {
         let model = fixture::model().unwrap_or_else(|errors| panic!("invalid fixture: {errors:?}"));
-        let memory = Memory::shared(Arc::new(model));
+        let recorder = FakeEndpoint::new();
+        let handler =
+            HttpHandler::<_, fixture::Recorded>::new(recorder.clone(), fixture::RECORDER_URL);
+        let handlers = Handlers::new().with::<fixture::Ledger, _>(handler);
+        let memory = Memory::shared(Arc::new(model)).with_handlers(handlers).unwrap();
         memory.set_faults(faults);
         // The conformance Worker's limits (`worker/wrangler.toml`): retries come quickly, so
         // the clock a settle moves through backoff stays well inside the sagas' deadlines.
         let limits =
             Limits { max_attempts: 50, base_backoff: 20, max_backoff: 500, ..Limits::default() };
         memory.set_limits(limits).unwrap();
-        Self { memory }
+        Self { memory, recorder }
     }
 }
 
@@ -50,6 +58,14 @@ impl Domain for InMemory {
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
         Domain::read_after(&self.memory, target, token).await
+    }
+
+    async fn projected(
+        &self,
+        projection: &str,
+        token: &Token,
+    ) -> Result<gesta_host::CaughtUp, MemoryError> {
+        Domain::projected(&self.memory, projection, token).await
     }
 
     async fn reveal(
@@ -103,6 +119,46 @@ impl Harness for InMemory {
 
     async fn settle(&self) -> Result<(), String> {
         self.memory.settle().map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    async fn recorded(&self, stream: &StreamId) -> Result<Vec<u64>, Failure> {
+        Ok(self.recorder.held(&stream.to_string()))
+    }
+
+    async fn refuse(&self, key: &str, refused: bool) -> Result<(), Failure> {
+        if refused {
+            self.recorder.refuse(key);
+        } else {
+            self.recorder.accept(key);
+        }
+        Ok(())
+    }
+
+    async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure> {
+        self.memory.projection_status(projection).map_err(|e| failure(MemoryError::from(e)))
+    }
+
+    async fn balances(&self, ledger: &str) -> Result<Option<Json>, Failure> {
+        let sql = format!(
+            "SELECT credited, debited, entries FROM {} WHERE ledger = $1",
+            fixture::BALANCES_TABLE
+        );
+        let rows = self.memory.query(fixture::PG.name(), &sql, [ledger.into()]).map_err(failure)?;
+        Ok(rows.into_iter().next())
+    }
+
+    async fn resume(
+        &self,
+        projection: &str,
+        stream: &StreamId,
+        replay: bool,
+    ) -> Result<(), Failure> {
+        let resumed = if replay {
+            self.memory.replay(projection, stream)
+        } else {
+            self.memory.skip(projection, stream)
+        };
+        resumed.map_err(|e| failure(MemoryError::from(e)))
     }
 
     async fn wait(&self, millis: Millis) -> Result<(), String> {
@@ -159,17 +215,35 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    assert_eq!(report.results.len(), 41);
+    // 43 scenarios, and Postgres's in the postgres build.
+    assert_eq!(report.results.len(), if cfg!(feature = "postgres") { 44 } else { 43 });
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
+}
+
+/// The postgres build's test server, held for the test (Docker).
+#[cfg(feature = "postgres")]
+fn server() -> gesta_memory::postgres::Held {
+    gesta_memory::postgres::hold().unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Without the postgres build, no server to hold.
+#[cfg(not(feature = "postgres"))]
+struct NoServer;
+
+#[cfg(not(feature = "postgres"))]
+fn server() -> NoServer {
+    NoServer
 }
 
 #[test]
 fn memory_conforms() {
+    let _server = server();
     check(&InMemory::new(Faults::default()));
 }
 
 #[test]
 fn memory_conforms_under_faults() {
+    let _server = server();
     for seed in [1, 2, 3, 99] {
         check(&InMemory::new(Faults { fail_delivery: 0.35, lose_ack: 0.35, seed }));
     }

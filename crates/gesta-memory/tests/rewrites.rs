@@ -14,7 +14,7 @@ use gesta_host::{
     ReadAnswer, Revealed, RewriteRequest, RewriteResponse, RewriteStep, RunState, RunStatus,
     SealKeys, Sender, reveal::Answer,
 };
-use gesta_host::{HistoryEntry, Object, SqlConn};
+use gesta_host::{HistoryEntry, Object, SCHEMA_VERSION, SqlConn};
 use gesta_memory::{
     ArchiveFaults, Bounds, Crash, Explorer, Faults, Limits, Memory, SqliteConn, Story,
 };
@@ -60,7 +60,7 @@ fn the_schema_8_upgrade_adds_the_floor_the_rewrite_count_and_the_rewrite_tables(
     let object = Object::from_name(model, &name).unwrap();
     object.handle(&db, &note("2", "two"), 2_000).unwrap();
     let meta = db.query("SELECT schema, version, floor, rewrites FROM gesta_meta", &[]).unwrap();
-    assert_eq!(rows(meta), [[json!(8), json!(2), json!(0), json!(0)]]);
+    assert_eq!(rows(meta), [[json!(SCHEMA_VERSION), json!(2), json!(0), json!(0)]]);
     let tables = db
         .query(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gesta_rewrites',

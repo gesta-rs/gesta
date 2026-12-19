@@ -5,9 +5,9 @@ use gesta_core::{
     StreamId, check_command_id,
 };
 use gesta_host::{
-    CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, DomainError,
-    HostError, Limits, ReadAfter, RevealError, RewriteRequest, RewriteResponse, RunStatus,
-    Snapshot, Token, Touched, decision,
+    CaughtUp, CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain,
+    DomainError, HostError, LaneChange, Limits, Projected, ProjectionStatus, ReadAfter, Resume,
+    RevealError, RewriteRequest, RewriteResponse, RunStatus, Snapshot, Token, Touched, decision,
     reveal::{self, Answer},
     watch::{Cursor, Mode},
 };
@@ -177,6 +177,46 @@ impl Client {
     ) -> Result<Vec<StoredEvent>, ClientError> {
         let target = Address::aggregate(&stream.aggregate, &stream.id);
         self.get(&target, &format!("{}?after={after}&limit={limit}", protocol::EVENTS)).await
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Projections
+
+    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
+    /// and those whose breaker is open. `404` for a projection the model lacks.
+    pub async fn projection_status(&self, name: &str) -> Result<ProjectionStatus, ClientError> {
+        self.check_projection(name)?;
+        let snapshot: Snapshot = self.get(&Address::projection(name), protocol::READ).await?;
+        Ok(serde_json::from_value(snapshot.state)
+            .map_err(|e| CodecError::Decode(format!("projection {name}'s status: {e}")))?)
+    }
+
+    /// Replay or skip the entry `stream`'s lane to handler projection `name` stopped behind.
+    /// `409` `NotStopped` when the lane is not stopped.
+    pub async fn resume(
+        &self,
+        name: &str,
+        stream: &StreamId,
+        resume: Resume,
+    ) -> Result<LaneChange, ClientError> {
+        self.check_projection(name)?;
+        let source = Address::aggregate(&stream.aggregate, &stream.id);
+        let stub = self.stub(&source, Some(ObjectKind::Aggregate))?;
+        let action = match resume {
+            Resume::Replay => "replay",
+            Resume::Skip => "skip",
+        };
+        // Projection names are ASCII letters, digits, `_` and `-`: nothing to encode.
+        let path = format!("{}?projection={name}&action={action}", protocol::RESUME);
+        Ok(call::<(), LaneChange>(&stub, Method::Post, &path, None, self.timeout).await?)
+    }
+
+    fn check_projection(&self, name: &str) -> Result<(), ClientError> {
+        if self.model.projections().any(|known| known == name) {
+            Ok(())
+        } else {
+            Err(ClientError::UnknownObject(format!("projection {name}")))
+        }
     }
 
     /// Messages `target` gave up delivering, oldest first.
@@ -386,6 +426,30 @@ impl Domain for Client {
 
     /// Its object waits, up to the configured `GESTA_READ_WAIT_MS`, until it has applied
     /// what the token lists.
+    /// Each stream the token lists for `projection` is asked at its source, all at once; each
+    /// waits up to the read wait for its lane to deliver.
+    async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, ClientError> {
+        self.check_projection(projection)?;
+        let wait = self.read_wait.as_millis();
+        let asks = token.projections_for(projection).into_iter().map(|(source, seq)| async move {
+            let address = Address::aggregate(&source.aggregate, &source.id);
+            let stub = self.stub(&address, Some(ObjectKind::Aggregate))?;
+            let path =
+                format!("{}?projection={projection}&seq={seq}&wait={wait}", protocol::PROJECTED);
+            let answer = call::<(), Projected>(
+                &stub,
+                Method::Get,
+                &path,
+                None,
+                self.timeout + self.read_wait,
+            )
+            .await?;
+            Ok::<_, ClientError>((source, answer))
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        Ok(CaughtUp::of(answers.into_iter().collect::<Result<Vec<_>, _>>()?))
+    }
+
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, ClientError> {
         let stub = self.stub(target, Some(ObjectKind::View))?;
         let wait = self.read_wait;

@@ -1,0 +1,22 @@
+[package]
+name = "spike-hyperdrive-pg"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "M15 spike: tokio-postgres through Hyperdrive from a Rust Durable Object's fetch and alarm"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg"]
+# Off: the same Worker without the Postgres client, to measure what it adds to the wasm.
+pg = ["dep:tokio-postgres", "dep:bytes", "dep:futures-util", "worker/tokio-postgres"]
+
+[dependencies]
+worker = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio-postgres = { version = "0.7", default-features = false, features = ["js"], optional = true }
+bytes = { version = "1", optional = true }
+futures-util = { workspace = true, optional = true }

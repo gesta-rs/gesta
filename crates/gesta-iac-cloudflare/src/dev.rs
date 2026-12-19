@@ -2,14 +2,17 @@
 //!
 //! The stack program runs as for a deploy (so a [`DomainWorker`](crate::DomainWorker) is built),
 //! on a stack that says [`Stack::is_dev`]. From what it declares, `dev` renders
-//! `.gesta/dev/{stage}/wrangler.jsonc`: the Worker's main module, its Durable Object classes,
+//! `wrangler.jsonc` into the Worker's directory ([`dev_dir`]: `.gesta/dev/{stage}/` for the
+//! default Worker, `.gesta/dev/{stage}/workers/{fqn}/` for another): the Worker's main module, its Durable Object classes,
 //! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
-//! stack's consumers of those queues, R2 buckets, Secrets Store secrets and vars; Worker secrets
-//! that have a value go to `.dev.vars`. A model's vault root the program leaves unbound gets a
+//! stack's consumers of those queues, R2 buckets, Secrets Store secrets, Hyperdrive bindings and
+//! vars; Worker secrets that have a value go to `.dev.vars`. A Hyperdrive config's local
+//! connection string ([`Hyperdrive::local`](crate::Hyperdrive::local)) goes to wrangler in its
+//! environment, never to a file. A model's vault root the program leaves unbound gets a
 //! local root, made once into `vault-root` and kept. It then applies the migrations to the local databases,
 //! puts each Secrets Store secret's value in the local store (`wrangler secrets-store secret
-//! create`, the value on stdin) and runs `wrangler dev`. Local state lives in
-//! `.gesta/dev/{stage}/state`. Nothing in the account is touched.
+//! create`, the value on stdin) and runs `wrangler dev`. Local state lives in the Worker's
+//! directory, under `state`. Nothing in the account is touched.
 
 use std::{
     io::{IsTerminal, Write as _},
@@ -26,8 +29,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, MigrationFile, Opener, Queue, QueueConsumer, R2Bucket, SecretsStore,
-    Source, StoreSecret, WorkerScript, api::set, providers,
+    Api, Binding, D1Database, Hyperdrive, MigrationFile, Opener, Queue, QueueConsumer, R2Bucket,
+    SecretsStore, Source, StoreSecret, WorkerScript, api::set, providers,
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -54,6 +57,14 @@ pub struct DevConfig {
     /// made once into `vault-root` under the stage's directory and kept, so local sealed data
     /// survives restarts.
     pub local_root: Option<String>,
+    /// Per Hyperdrive binding, its local connection string: `wrangler dev` gets it in its
+    /// environment ([`local_connection_env`]), so it never touches disk.
+    pub hyperdrive: Vec<(String, Secret)>,
+}
+
+/// The variable `wrangler dev` reads a Hyperdrive binding's local connection string from.
+pub fn local_connection_env(binding: &str) -> String {
+    format!("CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_{binding}")
 }
 
 /// A Secrets Store secret for the local store.
@@ -194,6 +205,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     let (mut objects, mut databases, mut producers) = (Vec::new(), Vec::new(), Vec::new());
     let (mut buckets, mut store_bindings, mut store_secrets) = (Vec::new(), Vec::new(), Vec::new());
     let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
+    let (mut hyperdrives, mut hyperdrive) = (Vec::new(), Vec::new());
     for binding in &script.bindings {
         match binding {
             Binding::DurableObjectNamespace { name, class_name, script_name } => {
@@ -239,6 +251,27 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
             Binding::R2 { name, bucket_name: bucket } => {
                 buckets
                     .push(json!({ "binding": name, "bucket_name": bucket_name(stack, bucket)? }));
+            }
+            // Wrangler wants an id, which only a deploy knows; locally it connects to the
+            // string in its environment instead.
+            Binding::Hyperdrive { name, id } => {
+                let Some(target) = referenced::<Hyperdrive>(stack, id)? else {
+                    return Err(format!(
+                        "{name} is bound to a Hyperdrive config by id; dev needs a declared \
+                         Hyperdrive with a local connection string"
+                    ));
+                };
+                let config: Hyperdrive = props(target)?;
+                let local = config.local.ok_or_else(|| {
+                    format!(
+                        "{} has no local connection string for dev: pass one to \
+                         Hyperdrive::local, from a secret source",
+                        target.fqn
+                    )
+                })?;
+                let id = config.name.unwrap_or_else(|| local_name(stage, &target.fqn));
+                hyperdrives.push(json!({ "binding": name, "id": id }));
+                hyperdrive.push((name.clone(), local));
             }
             Binding::PlainText { name, text } => {
                 vars.insert(name.clone(), json!(known(name, text)?));
@@ -332,6 +365,9 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     if !buckets.is_empty() {
         set(&mut config, "r2_buckets", json!(buckets));
     }
+    if !hyperdrives.is_empty() {
+        set(&mut config, "hyperdrive", json!(hyperdrives));
+    }
     if !store_bindings.is_empty() {
         set(&mut config, "secrets_store_secrets", json!(store_bindings));
     }
@@ -343,7 +379,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
         .as_ref()
         .map(|vault| vault.root.clone())
         .filter(|root| !script.bindings.iter().any(|binding| binding.name() == root));
-    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets, local_root })
+    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets, local_root, hyperdrive })
 }
 
 /// The stage's local vault root: read from `{dir}/vault-root`, or made there once (32 random bytes
@@ -381,6 +417,29 @@ fn local_root(dir: &Path) -> Result<String, String> {
 fn dotenv_quote(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
     format!("\"{escaped}\"")
+}
+
+/// Where `dev` renders `worker` and keeps its local state, under `cwd`: `.gesta/dev/{stage}/`
+/// for the default Worker (`default`, the program's [`Runner::worker`], or the stack's only
+/// Worker), and `.gesta/dev/{stage}/workers/{fqn}/` (`/` written `.`) for any other, so two
+/// `dev` processes of one stage never share a config, vars or local state.
+pub fn dev_dir(cwd: &Path, stack: &Stack, worker: Option<&str>, default: Option<&str>) -> PathBuf {
+    let stage = cwd.join(DEV_DIR).join(stack.stage().stage());
+    let only = || {
+        let mut scripts =
+            stack.resources().iter().filter(|d| d.resource_type == WorkerScript::TYPE);
+        match (scripts.next(), scripts.next()) {
+            (Some(only), None) => Some(only.fqn.clone()),
+            _ => None,
+        }
+    };
+    let default = default.map(str::to_string).or_else(only);
+    match worker {
+        Some(fqn) if default.as_deref() != Some(fqn) => {
+            stage.join("workers").join(fqn.replace('/', "."))
+        }
+        _ => stage,
+    }
 }
 
 /// Write `rendered` under `dir`; returns the path of `wrangler.jsonc`.
@@ -446,7 +505,8 @@ usage: <program> dev [--stage STAGE] [--worker FQN] [--port PORT] [--render-only
 
 Run the stack's Worker locally under wrangler dev, with the D1 databases (migrated), queues, R2
 buckets, Secrets Store secrets (put in the local store) and vars the stack declares. Writes
-.gesta/dev/STAGE/ and touches nothing in the account. A stack that references other stages
+.gesta/dev/STAGE/ (another Worker than the default: .gesta/dev/STAGE/workers/FQN/) and touches
+nothing in the account. A stack that references other stages
 reads their outputs from the store --state or GESTA_STATE names, as deploy does.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.";
 
@@ -504,8 +564,8 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 
 /// The command line for a Cloudflare stack: [`gesta_iac::Runner`]'s commands with this
 /// crate's providers, plus `dev`, which looks secrets up through the same sources, and
-/// `directory seed`, `backfill start|status` and `rewrite start|status`, which reach a deployed
-/// model's admin routes.
+/// `directory seed`, `backfill start|status`, `rewrite start|status` and
+/// `projection status|replay|skip`, which reach a deployed model's admin routes.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
@@ -522,6 +582,7 @@ pub struct Runner {
     env_source: bool,
     admin_key: Option<String>,
     state: StoreChoice,
+    worker: Option<String>,
 }
 
 impl Runner {
@@ -532,7 +593,15 @@ impl Runner {
             env_source: true,
             admin_key: None,
             state: StoreChoice::Local,
+            worker: None,
         }
+    }
+
+    /// The Worker `dev` runs and the admin commands address when `--worker` does not name one:
+    /// for a stack that declares a model Worker beside others (a recorder, a front end).
+    pub fn worker(mut self, fqn: impl Into<String>) -> Self {
+        self.worker = Some(fqn.into());
+        self
     }
 
     /// Where state lives when neither `--state` nor `GESTA_STATE` says: `local` unless set.
@@ -576,7 +645,9 @@ impl Runner {
         if args.first().is_some_and(|command| crate::admin::handles(command)) {
             let env = self.env_source.then(Env::process);
             let (sources, key) = (self.sources.as_deref(), self.admin_key.as_deref());
-            return crate::admin::run(&self.stack, &args, env, sources, key, &self.state).await;
+            let worker = self.worker.as_deref();
+            return crate::admin::run(&self.stack, &args, env, sources, key, &self.state, worker)
+                .await;
         }
         if args.first().map(String::as_str) != Some("dev") {
             let mut runner = gesta_iac::Runner::new(self.stack, providers(&Api::from_env()))
@@ -590,18 +661,24 @@ impl Runner {
             }
             return runner.run(program).await;
         }
-        let args = match parse(args.get(1..).unwrap_or_default()) {
+        let mut args = match parse(args.get(1..).unwrap_or_default()) {
             Ok(args) => args,
             Err(e) => {
                 eprintln!("{e}\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         };
+        // `--worker` wins over the program's default.
+        if args.worker.is_none() {
+            args.worker = self.worker.clone();
+        }
+        let default_worker = self.worker.as_deref();
         style::set_children(args.color);
         let env = |name: &str| std::env::var(name).ok();
         let stderr = Styles::new(args.color.enabled(&env, std::io::stderr().is_terminal()));
         let env = self.env_source.then(Env::process);
-        match dev(&self.stack, args, &program, env, self.sources.as_deref(), &self.state).await {
+        let sources = self.sources.as_deref();
+        match dev(&self.stack, args, default_worker, &program, env, sources, &self.state).await {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -614,6 +691,7 @@ impl Runner {
 async fn dev(
     stack_name: &str,
     args: DevArgs,
+    default_worker: Option<&str>,
     program: &dyn Fn(&mut Stack),
     env: Option<Env>,
     sources: Option<&SourcesFn>,
@@ -645,7 +723,7 @@ async fn dev(
         }
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let dir = cwd.join(DEV_DIR).join(stage.stage());
+    let dir = dev_dir(&cwd, &stack, args.worker.as_deref(), default_worker);
     let rendered = render(&stack, args.worker.as_deref(), &dir)?;
     let config = write(&rendered, &stage, &dir)?;
     println!("Rendered {}", config.display());
@@ -674,8 +752,14 @@ async fn dev(
     for secret in &rendered.store_secrets {
         seed(wrangler(&[]), secret)?;
     }
+    let mut connections = Vec::new();
+    for (binding, url) in &rendered.hyperdrive {
+        let url = url.reveal().map_err(|e| format!("{binding}'s local connection string: {e}"))?;
+        connections.push((local_connection_env(binding), url));
+    }
     let status = wrangler(&["dev", "--port", &args.port])
         .args(&args.wrangler)
+        .envs(connections)
         .status()
         .map_err(|e| format!("cannot run npx: {e}"))?;
     Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
@@ -795,6 +879,45 @@ mod tests {
         assert_eq!(dotenv_quote("s3cr\"et\n"), "\"s3cr\\\"et\\n\"");
         assert_eq!(rendered.migrations[0].1, "migrations/ledger");
         assert_eq!(rendered.modules, [("index.js".to_owned(), "export default {}".to_owned())]);
+    }
+
+    /// A Hyperdrive binding renders with a placeholder id, and its local connection string goes
+    /// to wrangler in its environment: never into the config, `.dev.vars` or `Debug`.
+    #[test]
+    fn a_hyperdrive_binding_takes_its_local_connection_string_from_the_environment() {
+        let stage = StageId::new("app", "dev").unwrap();
+        let mut stack = Stack::for_dev(stage);
+        let origin = crate::Origin::from_url(&Secret::new(
+            "PG_URL",
+            "postgres://u:cloud-pw@db.example.com/l",
+        ))
+        .unwrap();
+        let local = Secret::new("PG_LOCAL", "postgres://u:local-pw@127.0.0.1:5432/l");
+        let pg = stack.add("pg", crate::Hyperdrive::new(origin).local(local.clone()));
+        let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+            .hyperdrive("PG", &pg);
+        stack.add("api", script);
+        let rendered = render(&stack, None, Path::new("/tmp/dev")).unwrap();
+        assert_eq!(rendered.config["hyperdrive"], json!([{ "binding": "PG", "id": "app-dev-pg" }]));
+        assert_eq!(rendered.hyperdrive, [("PG".to_owned(), local)]);
+        assert!(rendered.dev_vars.is_empty());
+        let shown = format!("{rendered:?}");
+        assert!(!shown.contains("local-pw") && !shown.contains("cloud-pw"), "{shown}");
+        assert_eq!(local_connection_env("PG"), "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG");
+    }
+
+    #[test]
+    fn a_hyperdrive_config_without_a_local_connection_string_is_a_dev_error() {
+        let mut stack = Stack::for_dev(StageId::new("app", "dev").unwrap());
+        let origin =
+            crate::Origin::from_url(&Secret::new("PG_URL", "postgres://u:pw@db.example.com/l"))
+                .unwrap();
+        let pg = stack.add("pg", crate::Hyperdrive::new(origin));
+        let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+            .hyperdrive("PG", &pg);
+        stack.add("api", script);
+        let error = render(&stack, None, Path::new("/tmp/dev")).unwrap_err();
+        assert!(error.contains("pg") && error.contains("Hyperdrive::local"), "{error}");
     }
 
     /// A model that seals under `VAULT_ROOT`, as a Worker built for `dev`.
@@ -920,6 +1043,27 @@ mod tests {
         }
         assert!(render(&stack, None, dir).unwrap_err().contains("several Workers (a, b)"));
         assert_eq!(render(&stack, Some("b"), dir).unwrap().config["name"], "app-dev-b");
+    }
+
+    #[test]
+    fn each_worker_but_the_default_renders_and_keeps_its_state_in_a_directory_of_its_own() {
+        let mut stack = Stack::for_dev(StageId::new("app", "dev").unwrap());
+        let cwd = Path::new("/work");
+        let stage = cwd.join(".gesta/dev/dev");
+        stack.add("api", WorkerScript::new(Module::text("index.js", ""), "2026-11-01"));
+        // A stack's only Worker is its default, named or not.
+        assert_eq!(dev_dir(cwd, &stack, None, None), stage);
+        assert_eq!(dev_dir(cwd, &stack, Some("api"), None), stage);
+        stack.add("recorder", WorkerScript::new(Module::text("index.js", ""), "2026-11-01"));
+        // The program's default keeps the stage's directory; any other Worker gets its own, so
+        // two `dev` processes of one stage share no config, vars or state.
+        assert_eq!(dev_dir(cwd, &stack, Some("api"), Some("api")), stage);
+        assert_eq!(
+            dev_dir(cwd, &stack, Some("recorder"), Some("api")),
+            stage.join("workers").join("recorder")
+        );
+        assert_eq!(dev_dir(cwd, &stack, Some("recorder"), None), stage.join("workers/recorder"));
+        assert_eq!(dev_dir(cwd, &stack, Some("a/b"), None), stage.join("workers/a.b"));
     }
 
     #[test]

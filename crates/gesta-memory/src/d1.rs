@@ -1,12 +1,18 @@
 //! A stand-in for a D1 database: an in-memory SQLite connection that runs batches in a
 //! transaction, as D1 does.
 
+use std::cell::Cell;
+
 use gesta_core::{Json, MIGRATIONS_TABLE, Migration, SqlArg, Statement};
-use gesta_host::projections::Database;
+use gesta_host::projections::{Database, DbError};
 use rusqlite::types::{Value, ValueRef};
 
 pub(crate) struct FakeD1 {
     conn: rusqlite::Connection,
+    /// Taken down ([`crate::Memory::take_down`]): every batch fails as unreachable.
+    pub(crate) down: Cell<bool>,
+    /// Batches asked of it, answered or not.
+    pub(crate) calls: Cell<u64>,
 }
 
 fn value(arg: &SqlArg) -> Value {
@@ -30,7 +36,11 @@ fn json(value: ValueRef<'_>) -> Json {
 
 impl FakeD1 {
     pub(crate) fn new() -> Result<Self, String> {
-        Ok(Self { conn: crate::sqlite::open_in_memory().map_err(|e| e.to_string())? })
+        Ok(Self {
+            conn: crate::sqlite::open_in_memory().map_err(|e| e.to_string())?,
+            down: Cell::new(false),
+            calls: Cell::new(0),
+        })
     }
 
     /// Apply the migrations not yet recorded in `d1_migrations`, in order, as wrangler does.
@@ -117,7 +127,11 @@ impl FakeD1 {
 }
 
 impl Database for FakeD1 {
-    async fn batch(&self, statements: Vec<Statement>) -> Result<Vec<Vec<Json>>, String> {
-        self.transaction(&statements)
+    async fn batch(&self, statements: Vec<Statement>) -> Result<Vec<Vec<Json>>, DbError> {
+        self.calls.set(self.calls.get().saturating_add(1));
+        if self.down.get() {
+            return Err(DbError::unreachable("injected outage: the database is down"));
+        }
+        self.transaction(&statements).map_err(DbError::sqlite)
     }
 }

@@ -516,7 +516,7 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     // v6: the keys of sealed values.
     let keys = db.query("SELECT COUNT(*) FROM gesta_keys", &[]).unwrap();
     assert_eq!(keys[0][0], SqlValue::int(0));

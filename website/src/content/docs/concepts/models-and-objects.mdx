@@ -25,7 +25,8 @@ example is a test in `website/snippets/tests/concepts.rs`.
 | `aggregate::<A>(…)` | an aggregate and the commands it handles ([Aggregates](/concepts/aggregates/)) |
 | `view::<V>(…)` | a view, with one `of::<A>()` per aggregate it reads ([Views](/concepts/views/)) |
 | `policy::<P>(…)` | a policy, what it reads, the commands it sends and the queues it enqueues to ([Policies](/concepts/policies/)) |
-| `projection::<P>(…)` | a D1 projection and the aggregates it reads ([Projections](/concepts/projections/)) |
+| `projection::<P>(…)` | a D1 or Postgres projection and the aggregates it reads ([Projections](/concepts/projections/)) |
+| `handler::<H>(…)` | a handler projection, the aggregates it reads and its batch size ([External projections](/concepts/external-projections/)) |
 | `archive(BUCKET)` | the R2 bucket old history moves to ([History and storage](/concepts/history-and-storage/)) |
 
 `build` checks the whole model and returns it, or every problem it found. Hosts load a model

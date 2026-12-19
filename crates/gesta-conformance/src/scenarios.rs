@@ -16,8 +16,14 @@ use crate::{
     },
 };
 
+mod handlers;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod rewrite;
 mod watch;
+pub(crate) use handlers::*;
+#[cfg(feature = "postgres")]
+pub(crate) use postgres::*;
 pub(crate) use rewrite::*;
 pub(crate) use watch::*;
 
@@ -293,12 +299,14 @@ pub(crate) async fn policy_effects_apply_once<H: Harness>(harness: &H) -> Outcom
 
 /// Runs last: a correct platform never gives up on a scenario's message (a redelivery that the
 /// receiver refuses, for example, retries until it is dead-lettered). The stuck cause's scenario
-/// dead-letters on purpose, and checks its own.
+/// dead-letters on purpose, and checks its own; so does the stopped handler lanes' (a skip
+/// keeps its entry's dead letter).
 pub(crate) async fn nothing_was_dead_lettered<H: Harness>(harness: &H) -> Outcome {
     harness.settle().await?;
     let stuck = format!("{}-stuck", harness.run_id());
+    let stopped = format!("{}-stopped", harness.run_id());
     let mut dead = harness.dead_letters().await?;
-    dead.retain(|entry| !entry.contains(&stuck));
+    dead.retain(|entry| !entry.contains(&stuck) && !entry.contains(&stopped));
     ensure(dead.is_empty(), || {
         format!("{} dead letter(s):\n    {}", dead.len(), dead.join("\n    "))
     })

@@ -25,9 +25,22 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
   reply and rejection. A rejection is never stored.
 - **View**: state built from events, keyed by `keys`. It keeps an **inbox** of what it applied, so it
   can be rebuilt. **Policy**: reacts to events by sending commands or enqueuing messages.
-- **Projection**: SQL computed at commit (pure, like `decide`) and applied to D1 exactly once.
-- **Binding**: a typed name (`Binding<D1>`, `Binding<Queue<M>>`, `Binding<R2>`) shared by the domain,
-  the Worker and the deployment.
+- **Projection**: SQL computed at commit (pure, like `decide`) and applied exactly once to D1, or to
+  Postgres through Hyperdrive (`type Database = Postgres`, `SETUP` run when a table is missing).
+- **Handler projection**: a projection the model declares (`.handler::<H>()`, its sources and
+  `batch`) and the platform writes, through an async `HandlerOf<A>` (`write`, `rewrite`) handed to
+  `export_model!` or `Memory::with_handlers`. At least once, in order per stream, each entry keyed
+  `{projection}/{stream}/{seq}`. `HttpHandler` posts batches over `Fetch`.
+- **Sink lane**: a handler projection's lane, `sink:{name}`, beside `d1:` and `pg:` lanes. A
+  refusal narrows it to one entry per call; after `max_attempts` the entry is dead-lettered and
+  the lane **stops** until a replay (fresh attempts, dead letter dropped) or a skip (dead letter
+  kept). An unavailable store or database counts no attempt.
+- **Breaker**: a `d1:` or `pg:` lane's guard: three dead letters in a row open it, and it
+  dead-letters nothing more until a batch applies. `gesta_lanes` keeps it and a lane's stop.
+- **Status object**: `{Model}.proj:{Name}/status`, the stopped lanes and open breakers of one
+  projection, reported by sources through their outboxes; `projection status|replay|skip`.
+- **Binding**: a typed name (`Binding<D1>`, `Binding<Postgres>`, `Binding<Queue<M>>`, `Binding<R2>`)
+  shared by the domain, the Worker and the deployment.
 - **Receipt**: what an accepted command returns; resending a command id returns the same receipt.
   **Consistency token**: carried by a receipt; a read after it waits until the views it reached
   caught up.
@@ -166,7 +179,7 @@ Status and roadmap: [`docs/PLAN.md`](docs/PLAN.md). User docs: the site in [`web
 | `crates/gesta-core` | wasm + native | Domain traits, `Model` builder, bindings, upcasters, stamps. No I/O, no async. |
 | `crates/gesta-macros` | native (proc macro) | `#[derive(Event)]`, `#[derive(Command)]`, `#[aggregate]`, re-exported by core. |
 | `crates/gesta-host` | wasm + native | The object protocol over a sync `SqlConn`: commits, receipts, outbox, delivery, archive, refold, tokens, sealing and keys, rewrites and deletes. |
-| `crates/gesta-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer. |
+| `crates/gesta-memory` | native | rusqlite `SqlConn`, a deterministic scheduler with faults and crashes, the Story DSL, the explorer, `FakeEndpoint`, and Postgres through testcontainers (feature `postgres`). |
 | `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker, and watches over WebSockets (`HttpWatcher`, on tokio-tungstenite). |
 | `crates/gesta-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
@@ -270,9 +283,18 @@ cargo clippy -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker \
 cargo test --workspace
 ```
 
+Postgres projections' suites need Docker (testcontainers starts `postgres:17-alpine`):
+
+```bash
+cargo test -p gesta-memory --features postgres --test postgres
+cargo test -p bank-domain --features postgres,gesta-memory/postgres --test postgres
+cargo test -p gesta-conformance --features postgres --test memory
+```
+
 CI (`.github/workflows/ci.yml`) runs this rung on every push to `main` and every pull request. It
-also clippies `bank-worker` with `late-consumers`, and the bank with `sealed-notes`, whose rewrite
-stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites`); checks that
+also clippies `bank-worker` with `late-consumers`, the bank with `sealed-notes`, whose rewrite
+stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites`), and the
+Postgres features, whose suites it runs; checks that
 `core`, `host`, `state` and the bank's domain bring no tokio, mio or getrandom into wasm; and builds
 the site. The tests run in three jobs:
 `gesta-memory`, `gesta-docs` and the rest. A push to `main` whose jobs all pass publishes the site to
@@ -285,6 +307,7 @@ https://nrf110.github.io/gesta/. The other two rungs stay manual.
 cargo test -p gesta-conformance --test http -- --ignored
 
 cargo run -p bank-infra -- dev --port 8788
+cargo run -p bank-infra -- dev --worker recorder --port 8789   # the Feed's recorder
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 
 (cd crates/gesta-state-worker && npx wrangler@4 dev --port 8797 \
@@ -292,6 +315,12 @@ BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-iac-cloudflare --test store \
   -- --ignored --test-threads 1
 ```
+
+Postgres: start one in Docker and set `BANK_POSTGRES_LOCAL` to its connection string before
+`bank-infra dev`, which then builds the bank with its `postgres` feature and binds `PG` through
+Hyperdrive; run `bank-e2e` with `--features postgres` to include its Postgres test. The
+conformance Worker's Postgres build runs from `wrangler.postgres.toml` (its comments give the
+commands), and its suite with `--features postgres`.
 
 Chaos: add `--var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to `wrangler dev` (after
 `--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/gesta-conformance/tests/scale.rs`

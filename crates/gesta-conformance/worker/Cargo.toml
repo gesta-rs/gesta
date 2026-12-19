@@ -14,8 +14,11 @@ crate-type = ["cdylib", "rlib"]
 gesta-cloudflare = { workspace = true }
 gesta-conformance = { workspace = true }
 gesta-core = { workspace = true }
+gesta-host = { workspace = true }
 serde_json = { workspace = true }
 worker = { workspace = true }
 
 [features]
 rev2 = ["gesta-conformance/rev2"]
+# Project ledgers to Postgres through Hyperdrive (`wrangler.postgres.toml`).
+postgres = ["gesta-conformance/postgres", "gesta-cloudflare/postgres"]

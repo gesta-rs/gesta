@@ -520,7 +520,7 @@ fn an_outbox_from_schema_4_keeps_its_messages() {
     assert!(lanes.iter().all(|(lane, _)| !lane.starts_with('~')), "{lanes:?}");
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     let index =
         db.query("SELECT 1 FROM sqlite_master WHERE name = 'gesta_outbox_target'", &[]).unwrap();
     assert!(index.is_empty(), "the old index is dropped");

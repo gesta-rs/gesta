@@ -9,7 +9,7 @@ use gesta_core::{
 };
 use gesta_host::{
     Lane, LaneReport,
-    projections::{self, Database},
+    projections::{self, Database, DbError, Schema},
 };
 use worker::{D1Database, Delay, Env, wasm_bindgen::JsValue};
 
@@ -61,26 +61,28 @@ struct Db {
 }
 
 impl Database for Db {
-    async fn batch(&self, statements: Vec<Statement>) -> Result<Vec<Vec<Json>>, String> {
+    async fn batch(&self, statements: Vec<Statement>) -> Result<Vec<Vec<Json>>, DbError> {
+        let failed = |error| DbError::sqlite(error_text(error));
         let mut prepared = Vec::with_capacity(statements.len());
         for statement in &statements {
             let params: Vec<JsValue> = statement.params.iter().map(arg).collect();
-            let bound = self.db.prepare(&statement.sql).bind(&params).map_err(error_text)?;
+            let bound = self.db.prepare(&statement.sql).bind(&params).map_err(failed)?;
             prepared.push(bound);
         }
         let batch = self.db.batch(prepared);
         let results = match select(pin!(batch), pin!(Delay::from(self.timeout))).await {
-            Either::Left((results, _)) => results.map_err(error_text)?,
+            Either::Left((results, _)) => results.map_err(failed)?,
             Either::Right(((), _)) => {
-                return Err(format!("no answer in {} ms", self.timeout.as_millis()));
+                let waited = self.timeout.as_millis();
+                return Err(DbError::unreachable(format!("no answer in {waited} ms")));
             }
         };
         let mut rows = Vec::with_capacity(results.len());
         for result in &results {
             if let Some(error) = result.error() {
-                return Err(error);
+                return Err(DbError::sqlite(error));
             }
-            rows.push(result.results::<Json>().map_err(error_text)?);
+            rows.push(result.results::<Json>().map_err(failed)?);
         }
         Ok(rows)
     }
@@ -90,11 +92,12 @@ impl Database for Db {
 pub(crate) async fn apply_lane(
     env: &Env,
     name: &str,
+    schema: &Schema<'_>,
     lane: &Lane,
     timeout: Duration,
 ) -> LaneReport {
     match env.d1(name) {
-        Ok(db) => projections::apply_lane(&Db { db, timeout }, lane).await,
+        Ok(db) => projections::apply_lane(&Db { db, timeout }, schema, lane).await,
         // A missing binding is a deployment mistake; retry, so fixing the binding recovers.
         Err(error) => LaneReport::failed(lane, format!("D1 binding {name}: {error}"), true),
     }

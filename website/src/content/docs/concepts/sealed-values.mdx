@@ -59,7 +59,7 @@ copied out of one record cannot be replayed into another command to have it reve
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#open"
 ```
 
-`decide`, `evolve`, views, projections, policies and sagas see only boxes. `Sealed<T>` has no
+`decide`, `evolve`, views, projections, handlers, policies and sagas see only boxes. `Sealed<T>` has no
 accessor for its value. Domain code can read its subject with `subject()`, and copy it into events,
 state, commands and replies. The bank checks that the holder is sealed under the owner's subject,
 so forgetting the owner reaches it.
@@ -68,6 +68,9 @@ Domain code cannot seal. A commit that would store or send a plain value, becaus
 `Sealed::to` itself, fails with `500` and writes nothing. Only commands carry plaintext.
 
 A view key, a policy's routing or a D1 index cannot depend on a sealed value: each sees the box.
+Postgres rows and a handler's store hold the box too
+([External projections](/concepts/external-projections/#order-history-and-sealed-values)), so
+forgetting the subject reaches every copy outside gesta as well.
 
 ## Forget a subject
 

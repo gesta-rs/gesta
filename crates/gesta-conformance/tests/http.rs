@@ -24,8 +24,8 @@ use gesta_conformance::{
 };
 use gesta_core::{Address, Millis, StreamId};
 use gesta_host::{
-    CommandRequest, CommandResponse, DeadLetter, DecideRequest, MAX_MARKS, Mark, ReadAfter,
-    Receipt, RunStatus, Snapshot, Token, Touched,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, MAX_MARKS, Mark, ProjectionStatus,
+    ReadAfter, Receipt, RunStatus, Snapshot, Token, Touched,
 };
 
 struct Worker {
@@ -111,6 +111,14 @@ impl Domain for Worker {
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, Error> {
         self.http.read_after(target, token).await
+    }
+
+    async fn projected(
+        &self,
+        projection: &str,
+        token: &Token,
+    ) -> Result<gesta_client::CaughtUp, Error> {
+        self.http.projected(projection, token).await
     }
 
     async fn reveal(
@@ -220,6 +228,43 @@ impl Harness for Worker {
     async fn settle(&self) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(100)).await;
         Ok(())
+    }
+
+    async fn recorded(&self, stream: &StreamId) -> Result<Vec<u64>, Failure> {
+        let path = format!("/recorder/held?stream={}", segment(&stream.to_string()));
+        self.http.get(&path).await.map_err(failure)
+    }
+
+    async fn refuse(&self, key: &str, refused: bool) -> Result<(), Failure> {
+        let path = format!("/recorder/refuse?key={}&refused={refused}", segment(key));
+        self.http
+            .post::<serde_json::Value>(&path, &serde_json::json!({}), &[200])
+            .await
+            .map_err(failure)?;
+        Ok(())
+    }
+
+    async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure> {
+        self.http.projection_status(projection).await.map_err(failure)
+    }
+
+    async fn balances(&self, ledger: &str) -> Result<Option<serde_json::Value>, Failure> {
+        let path = format!("/pg/balances?ledger={}", segment(ledger));
+        self.http.get(&path).await.map_err(failure)
+    }
+
+    async fn resume(
+        &self,
+        projection: &str,
+        stream: &StreamId,
+        replay: bool,
+    ) -> Result<(), Failure> {
+        let resumed = if replay {
+            self.http.replay(projection, stream).await
+        } else {
+            self.http.skip(projection, stream).await
+        };
+        resumed.map(|_| ()).map_err(failure)
     }
 
     async fn wait(&self, millis: Millis) -> Result<(), String> {
@@ -515,12 +560,19 @@ async fn the_router_refuses_watches_it_cannot_serve() {
     let refused = Watch::watch(&worker.http, &nowhere, Mode::State, None, None).await.unwrap_err();
     assert_eq!(refused.status(), 404, "{refused}");
 
-    // Typed: the key's state as `Totals` holds it.
+    // Typed: the key's state as `Totals` holds it, once the credit reaches it. Under injected
+    // faults its delivery can still be on its way when the watch opens, so the first frame may
+    // show version 0; the next shows the credit.
     let mut watcher = worker.http.watch_view::<Totals>(&ledger).await.unwrap();
-    let first = tokio::time::timeout(FRAME_WITHIN, watcher.next_state::<TotalsState>())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!((first.version, first.state.balance, first.caught_up), (1, 4, true));
+    let credited = loop {
+        let frame = tokio::time::timeout(FRAME_WITHIN, watcher.next_state::<TotalsState>())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if frame.version >= 1 {
+            break frame;
+        }
+    };
+    assert_eq!((credited.version, credited.state.balance, credited.caught_up), (1, 4, true));
 }

@@ -315,6 +315,7 @@ pub struct StockTable;
 
 impl Projection for StockTable {
     const NAME: &'static str = "StockTable";
+    type Database = D1;
     const DATABASE: Binding<D1> = WAREHOUSE;
 }
 

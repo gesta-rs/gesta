@@ -45,8 +45,11 @@ mod archive;
 mod client;
 mod config;
 mod d1;
+mod fetch;
 mod host;
 mod models;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod protocol;
 mod queues;
 mod router;
@@ -59,9 +62,12 @@ mod waiters;
 pub use client::{Client, ClientError};
 pub use config::{Config, Faults};
 pub use d1::{Bindings, error_text, query};
+pub use fetch::{FETCH_TIMEOUT, WorkerFetch};
 pub use gesta_host::{Domain, DomainExt, RevealError, Revealed, SagaState, Sent, Versioned};
 pub use host::Host;
-pub use models::{ModelFn, load_model};
+pub use models::{HandlersFn, ModelFn, load_handlers, load_model};
+#[cfg(feature = "postgres")]
+pub use postgres::query as postgres_query;
 pub use protocol::{CallError, ErrorBody, MAX_TOUCH_IDS};
 pub use queues::consume;
 pub use router::{AFTER, CORRELATION_ID, IDEMPOTENCY_KEY, Router};
@@ -71,10 +77,25 @@ pub use sql::DoSql;
 /// Exports `class` as the Durable Object class hosting `model`'s objects.
 ///
 /// `model` is a `fn() -> Result<Model, Vec<DefinitionError>>`; `class` must equal the model's
-/// [`gesta_core::Model::class_name`] (by default `{Model}Domain`).
+/// [`gesta_core::Model::class_name`] (by default `{Model}Domain`). A model with handler
+/// projections also passes `handlers`, a [`HandlersFn`] that builds their writers from the
+/// Worker's bindings, once per isolate:
+///
+/// ```ignore
+/// gesta_cloudflare::export_model!(
+///     class = BankDomain,
+///     model = bank_domain::definition,
+///     handlers = handlers,
+/// );
+///
+/// fn handlers(env: &Env) -> Result<Handlers, String> {
+///     let url = env.var("FEED_URL").map_err(|e| e.to_string())?.to_string();
+///     Ok(Handlers::new().with::<Account, _>(HttpHandler::<_, Feed>::new(WorkerFetch::new(), url)))
+/// }
+/// ```
 #[macro_export]
 macro_rules! export_model {
-    (class = $class:ident, model = $model:path $(,)?) => {
+    (class = $class:ident, model = $model:path $(, handlers = $handlers:path)? $(,)?) => {
         // An anonymous scope, so the `wasm_bindgen` paths `#[durable_object]` emits resolve
         // without the user crate importing anything. Nothing here is named from Rust: the class is
         // reached through its wasm-bindgen export.
@@ -88,7 +109,9 @@ macro_rules! export_model {
 
             impl ::worker::DurableObject for $class {
                 fn new(state: ::worker::State, env: ::worker::Env) -> Self {
-                    Self { host: $crate::Host::new(state, env, $model) }
+                    let host = $crate::Host::new(state, env, $model);
+                    $(let host = host.with_handlers($handlers);)?
+                    Self { host }
                 }
 
                 async fn fetch(

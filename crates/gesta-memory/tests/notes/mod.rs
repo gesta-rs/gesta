@@ -2,14 +2,19 @@
 //! rewrite that history.
 #![allow(dead_code)]
 
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
 use gesta_core::{
     Address, Aggregate, Binding, Command, Cx, Decision, DecisionCx, Effects, Envelope, Event,
-    Handles, Involves, Json, Keys, Migration, Model, ModelBuilder, Policy, PolicyOf, Projection,
-    ProjectionOf, Reads, Records, Rewrite, RewriteDone, RewriteFailure, RewriteOf, Rewritten,
-    Sealed, SendMeta, Sql, Steps, Stored, StreamId, Vault, View, ViewOf, When,
+    Handler, Handles, Involves, Json, Keys, Migration, Model, ModelBuilder, Policy, PolicyOf,
+    Projection, ProjectionOf, Reads, Records, Rewrite, RewriteDone, RewriteFailure, RewriteOf,
+    Rewritten, Sealed, SendMeta, Sql, Steps, Stored, StreamId, Vault, View, ViewOf, When,
     bindings::{D1, R2, StoreSecret},
 };
-use gesta_host::{CommandRequest, DecideRequest, RewriteReceipt, RewriteRequest, RewriteResponse};
+use gesta_host::{
+    CommandRequest, DecideRequest, RewriteReceipt, RewriteRequest, RewriteResponse,
+    handlers::{Entry, HandlerOf, Handlers, RewriteEntry, SinkError},
+};
 use gesta_memory::{Limits, Memory};
 use serde::{Deserialize, Serialize};
 
@@ -179,6 +184,7 @@ pub struct Texts;
 
 impl Projection for Texts {
     const NAME: &'static str = "Texts";
+    type Database = D1;
     const DATABASE: Binding<D1> = DB;
 }
 
@@ -553,6 +559,108 @@ pub fn heard(memory: &Memory) -> Vec<String> {
 /// The [`Janitor`]'s one key.
 pub fn janitor() -> Address {
     Address::new(gesta_core::ObjectKind::Policy, "Janitor", "janitor")
+}
+
+/// A handler projection of every note: a copy in a store gesta does not write SQL to.
+pub struct Copies;
+
+impl Handler for Copies {
+    const NAME: &'static str = "Copies";
+}
+
+/// [`Copies`]' store: each note by its entry's key, as last written or rewritten (removed when
+/// dropped or deleted), and every call it was sent.
+#[derive(Clone, Default)]
+pub struct CopyStore(pub Rc<RefCell<Copied>>);
+
+#[derive(Default)]
+pub struct Copied {
+    pub held: BTreeMap<String, Json>,
+    /// Each call, `("write" | "rewrite", keys)`, in order.
+    pub calls: Vec<(&'static str, Vec<String>)>,
+    /// Every note text a call it accepted carried, old versions included.
+    pub seen: Vec<Json>,
+    /// Calls fail as unavailable while set.
+    pub down: bool,
+    /// Calls holding one of these keys are refused.
+    pub refuse: Vec<String>,
+}
+
+fn copy_of(event: &Noted) -> Json {
+    match event {
+        Noted::Noted { text } => Json::from(text.as_str()),
+        Noted::Sealed { text } => serde_json::to_value(text).unwrap(),
+    }
+}
+
+impl Copied {
+    fn answer(&mut self, kind: &'static str, keys: Vec<String>) -> Result<(), SinkError> {
+        let refused = keys.iter().any(|key| self.refuse.contains(key));
+        self.calls.push((kind, keys));
+        if self.down {
+            return Err(SinkError::Unavailable("the store is down".into()));
+        }
+        if refused {
+            return Err(SinkError::Refused("that note is refused".into()));
+        }
+        Ok(())
+    }
+}
+
+impl HandlerOf<Ledger> for CopyStore {
+    type For = Copies;
+
+    async fn write(&self, batch: &[Entry<Noted>]) -> Result<(), SinkError> {
+        let mut copied = self.0.borrow_mut();
+        copied.answer("write", batch.iter().map(|entry| entry.key.clone()).collect())?;
+        let texts: Vec<Json> = batch.iter().map(|entry| copy_of(&entry.envelope.event)).collect();
+        copied.seen.extend(texts.iter().cloned());
+        for (entry, text) in batch.iter().zip(texts) {
+            copied.held.insert(entry.key.clone(), text);
+        }
+        Ok(())
+    }
+
+    async fn rewrite(&self, batch: &[RewriteEntry<Noted>]) -> Result<(), SinkError> {
+        let mut copied = self.0.borrow_mut();
+        copied.answer("rewrite", batch.iter().map(|entry| entry.key.clone()).collect())?;
+        for entry in batch {
+            if let Some(new) = &entry.new {
+                copied.seen.push(copy_of(&new.event));
+            }
+            match &entry.new {
+                Some(new) => copied.held.insert(entry.key.clone(), copy_of(&new.event)),
+                None => copied.held.remove(&entry.key),
+            };
+        }
+        Ok(())
+    }
+}
+
+impl CopyStore {
+    pub fn handlers(&self) -> Handlers {
+        Handlers::new().with::<Ledger, _>(self.clone())
+    }
+
+    /// The notes held for ledger `id`, by seq.
+    pub fn held(&self, id: &str) -> Vec<(u64, Json)> {
+        let prefix = format!("Copies/Ledger/{id}/");
+        let copied = self.0.borrow();
+        let mut held: Vec<(u64, Json)> = copied
+            .held
+            .iter()
+            .filter_map(|(key, text)| {
+                Some((key.strip_prefix(&prefix)?.parse().ok()?, text.clone()))
+            })
+            .collect();
+        held.sort_by_key(|(seq, _)| *seq);
+        held
+    }
+}
+
+/// [`model`] (deletable or not), with the [`Copies`] handler, which hears rewrites.
+pub fn model_with_copies(deletable: bool) -> Model {
+    builder(deletable).handler::<Copies>(|h| h.of::<Ledger>().rewrites::<Ledger>()).build().unwrap()
 }
 
 /// [`model`], with ledgers that can be deleted.

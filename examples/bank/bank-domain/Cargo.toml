@@ -10,12 +10,14 @@ publish.workspace = true
 # Platform-neutral: linked by the Worker (wasm32) and by native tests and infra.
 [dependencies]
 gesta-core = { workspace = true }
+# `Feed`'s writer: the built-in HTTP handler, over the platform's `Fetch`.
+gesta-host = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-gesta-host = { workspace = true }
 gesta-memory = { workspace = true }
+pollster = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
@@ -23,3 +25,11 @@ serde_json = { workspace = true }
 rev2 = []
 # Seal deposits' notes under the account, and add the `SealNotes` rewrite (see the crate docs).
 sealed-notes = []
+# Project accounts to Postgres too (`PgAccounts`, through the `PG` Hyperdrive binding). Its
+# stories need Docker and memory's Postgres:
+#   cargo test -p bank-domain --features postgres,gesta-memory/postgres --test postgres
+postgres = []
+
+[[test]]
+name = "postgres"
+required-features = ["postgres"]

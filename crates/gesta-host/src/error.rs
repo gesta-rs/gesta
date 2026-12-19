@@ -75,6 +75,8 @@ pub enum HostError {
     /// changed under the same name. Rename it to rebuild it.
     #[error("the run of {target} has another plan: rename the consumer to rebuild it")]
     PlanChanged { target: String },
+    #[error("lane {lane} is not stopped")]
+    NotStopped { lane: String },
     #[error("corrupt storage: {0}")]
     Corrupt(String),
     #[error("panicked: {0}")]
@@ -169,7 +171,8 @@ impl HostError {
             HostError::Forgotten { .. } => 410,
             HostError::Conflict { .. }
             | HostError::CommandIdReused { .. }
-            | HostError::PlanChanged { .. } => 409,
+            | HostError::PlanChanged { .. }
+            | HostError::NotStopped { .. } => 409,
             HostError::TooLarge { .. } => 413,
             HostError::StorageFull { .. } => 507,
             HostError::Sql(_)

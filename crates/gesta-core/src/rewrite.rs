@@ -183,7 +183,8 @@ pub trait RewriteOf<A: Aggregate>: ProjectionOf<A> {
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct RewriteSql {
     pub projection: String,
-    pub database: String,
+    /// The lane of the projection's database (`d1:` or `pg:`).
+    pub target: crate::Target,
     pub statements: Vec<Statement>,
 }
 
@@ -270,7 +271,7 @@ where
             Some(new) if !new.is_dropped() => Some(envelope::<A>(source, new)?),
             _ => None,
         };
-        let mut sql = Sql::default();
+        let mut sql = Sql::new(<P::Database as crate::SqlDatabase>::DIALECT);
         <P as RewriteOf<A>>::rewrite(&old, new.as_ref(), &mut sql);
         Ok(sql)
     })
@@ -414,6 +415,7 @@ mod tests {
 
     impl Projection for Tally {
         const NAME: &'static str = "Tally";
+        type Database = crate::bindings::D1;
         const DATABASE: Binding<crate::bindings::D1> = Binding::new("DB");
     }
 
@@ -451,6 +453,7 @@ mod tests {
 
     impl Projection for Plain {
         const NAME: &'static str = "Plain";
+        type Database = crate::bindings::D1;
         const DATABASE: Binding<crate::bindings::D1> = Binding::new("DB");
     }
 
@@ -638,7 +641,10 @@ mod tests {
         let replaced = kit.rewrite_projections("l-1", &old, Some(&new)).unwrap();
         assert_eq!(replaced.len(), 1);
         let fix = replaced.first().unwrap();
-        assert_eq!((fix.projection.as_str(), fix.database.as_str()), ("Tally", "DB"));
+        assert_eq!(
+            (fix.projection.as_str(), fix.target.clone()),
+            ("Tally", crate::Target::d1("DB"))
+        );
         let sql: Vec<&str> = fix.statements.iter().map(|s| s.sql.as_str()).collect();
         assert_eq!(sql, ["UPDATE tally SET n = ?2 WHERE seq = ?1"]);
 

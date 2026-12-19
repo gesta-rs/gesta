@@ -56,6 +56,15 @@ jobs:
         run: >-
           cargo clippy --locked -p bank-worker --features late-consumers
           --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: cargo clippy (Postgres projections, native and wasm)
+        run: |
+          cargo clippy --locked -p gesta-memory -p bank-domain -p bank-e2e -p gesta-conformance \
+            --features gesta-memory/postgres,bank-domain/postgres,bank-e2e/postgres \
+            --features gesta-conformance/postgres --all-targets -- -D warnings
+          cargo clippy --locked -p bank-worker --features late-consumers,sealed-notes,postgres \
+            --target wasm32-unknown-unknown --all-targets -- -D warnings
+          cargo clippy --locked -p gesta-conformance-worker --features postgres \
+            --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: cargo clippy (the bank's sealed notes, native and wasm)
         run: |
           cargo clippy --locked -p bank-domain -p bank-e2e --features sealed-notes \
@@ -98,9 +107,17 @@ jobs:
           key: ${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked ${{ matrix.args }}
-      # The bank's sealed-notes build: its rewrite stories and searches.
+      # Postgres projections against postgres:17-alpine, through testcontainers: Ubuntu's runners
+      # have Docker.
+      - if: matrix.shard == 'gesta-memory'
+        run: cargo test --locked -p gesta-memory --features postgres --test postgres
+      # The bank's sealed-notes build: its rewrite stories and searches. Its Postgres stories, and
+      # the conformance suite with Postgres.
       - if: matrix.shard == 'rest'
-        run: cargo test --locked -p bank-domain --features sealed-notes --test rewrites
+        run: |
+          cargo test --locked -p bank-domain --features sealed-notes --test rewrites
+          cargo test --locked -p bank-domain --features postgres,gesta-memory/postgres --test postgres
+          cargo test --locked -p gesta-conformance --features postgres --test memory
 
   site:
     name: docs site

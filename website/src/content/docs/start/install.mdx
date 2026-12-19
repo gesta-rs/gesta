@@ -57,6 +57,14 @@ npx wrangler@4 --version
 
 Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
+## Docker, for Postgres
+
+Only Postgres projections need it. Their tests start a `postgres:17-alpine` container through
+testcontainers, once per test process, and `dev` connects a local Postgres to Hyperdrive
+([Postgres projections](/guides/postgres-projections/)). Any Docker engine works (Docker Desktop,
+OrbStack, Colima). Without one, set `GESTA_TEST_POSTGRES` to a Postgres connection string, or leave
+those suites out: they are behind the `postgres` features.
+
 ## A Cloudflare account
 
 Only deploys need one. You will need an API token and your account id; see

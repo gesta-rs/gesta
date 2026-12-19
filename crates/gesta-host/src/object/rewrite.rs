@@ -998,11 +998,17 @@ impl Object {
     }
 
     /// What to tell of the events a step changed: each view key the old version of a changed
-    /// event reached ([`Message::Rewritten`]), and each projection, its handler's batch
-    /// ([`Message::RewriteProject`]); in both cases only if the route was sent the event (a live
+    /// event reached ([`Message::Rewritten`]), each SQL projection, its handler's batch
+    /// ([`Message::RewriteProject`]), and each handler projection, the old and new versions
+    /// ([`Message::RewriteSink`]); in every case only if the route was sent the event (a live
     /// or holding route everything through its `seq`, a lagging one through its `through`;
-    /// later events are discovered already rewritten). A projection batch dead-lettered here
-    /// never applied, so it gets no handler batch: its dead letter is projected again instead.
+    /// later events are discovered already rewritten). A projection batch or handler entry
+    /// dead-lettered here never reached its store, so it is told nothing: its dead letter is
+    /// rewritten instead, and a replay sends that.
+    ///
+    /// A handler entry still in the outbox is rewritten in place too ([`Self::rewrite_copy`]),
+    /// and may be in flight, sent before the rewrite began: so it is told as well, and a store
+    /// can hear the new version twice. Handlers are at least once.
     /// `olds` are the step's events as they were, `news` the new versions of those that
     /// changed; for a delete, every event drops.
     fn notices(
@@ -1039,13 +1045,31 @@ impl Object {
                     continue;
                 }
                 handlers.push(Outgoing {
-                    target: Target::d1(fix.database),
+                    target: fix.target,
                     message: Message::RewriteProject {
                         projection: fix.projection,
                         source: source.clone(),
                         seq: old.seq,
                         rewrite: active.id.clone(),
                         statements: fix.statements,
+                    },
+                });
+            }
+            for projection in kit.handlers() {
+                if !sent(&Route::projection(projection), old.seq)
+                    || dead.contains(&(projection.to_string(), old.seq))
+                {
+                    continue;
+                }
+                handlers.push(Outgoing {
+                    target: Target::Sink(projection.to_string()),
+                    message: Message::RewriteSink {
+                        projection: projection.to_string(),
+                        source: source.clone(),
+                        seq: old.seq,
+                        rewrite: active.id.clone(),
+                        old: old.clone(),
+                        new: new.copied().filter(|new| !new.is_dropped()).cloned(),
                     },
                 });
             }
@@ -1068,14 +1092,21 @@ impl Object {
         Ok(notices)
     }
 
-    /// The projection batches of this instance's events dead-lettered here, as
-    /// `(projection, seq)`.
+    /// The projection batches and handler entries of this instance's events dead-lettered
+    /// here, on every kind of projection lane (`d1:`, `pg:`, `sink:`), as `(projection, seq)`.
     fn dead_projections(&self, conn: &dyn SqlConn) -> Result<BTreeSet<(String, u64)>, HostError> {
         let mut dead = BTreeSet::new();
-        for row in &conn.query("SELECT body FROM gesta_dead WHERE target LIKE 'd1:%'", &[])? {
-            if let Message::Project { projection, seq, .. } = Cols::new(row, "dead").decode(0)? {
-                dead.insert((projection, seq));
-            }
+        let rows = conn.query(
+            "SELECT body FROM gesta_dead
+             WHERE target LIKE 'd1:%' OR target LIKE 'pg:%' OR target LIKE 'sink:%'",
+            &[],
+        )?;
+        for row in &rows {
+            match Cols::new(row, "dead").decode(0)? {
+                Message::Project { projection, seq, .. } => dead.insert((projection, seq)),
+                Message::Sink { projection, event, .. } => dead.insert((projection, event.seq)),
+                _ => false,
+            };
         }
         Ok(dead)
     }
@@ -1279,7 +1310,11 @@ impl Object {
             return self.project_again(conn, active, projection, *seq, statements, rewritten);
         }
         let event = match message {
-            Message::Event { source, event, .. } if source == stream => event,
+            Message::Event { source, event, .. } | Message::Sink { source, event, .. }
+                if source == stream =>
+            {
+                event
+            }
             Message::Control { control: Control::Feed { source, event } } if source == stream => {
                 event
             }

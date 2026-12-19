@@ -60,7 +60,7 @@ the stage made.
 |---|---|
 | `WorkerScript` | the tags `gesta:stack:{stack}`, `gesta:stage:{stage}`, `gesta:fqn:{id}` and `gesta:instance:{instance}` |
 | `StoreSecret` | the comment `gesta {stack}/{stage} {id}` |
-| `D1Database`, `Queue`, `R2Bucket` | none; a derived name carries the instance id, so only a fixed name needs `--adopt` |
+| `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive` | none; a derived name carries the instance id, so only a fixed name needs `--adopt` |
 | `QueueConsumer` | none; it is the stage's when its queue and script are |
 
 A Worker made before these tags existed carries only the stack and stage tags. It still counts as

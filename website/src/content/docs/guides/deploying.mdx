@@ -96,6 +96,29 @@ Keep the root for as long as the stage lives: every sealed value is lost without
 that changes it is refused ([Erasing personal data](/guides/erasing-personal-data/#keep-the-root)).
 A stage with [sealed state](/infrastructure/encrypted-state/) can generate both instead.
 
+## External stores
+
+The bank's `Feed` [handler projection](/concepts/external-projections/) posts each account's events
+to a recorder, a small JavaScript Worker the stack deploys beside the bank:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#recorder"
+```
+
+The recorder takes the bank's access key, and the bank's Worker reaches it on workers.dev with the
+`global_fetch_strictly_public` compatibility flag. Without it, a Worker's `fetch` to another Worker
+on the same zone fails.
+
+The bank projects its accounts to Postgres too when the program finds a database:
+
+```bash
+export BANK_POSTGRES_URL='postgres://bank:<password>@<host>/bank?sslmode=require'
+```
+
+The deploy then creates a [Hyperdrive config](/reference/providers/hyperdrive/) and builds the
+Worker with its `postgres` feature. Cloudflare connects to the database to check the config, so a
+wrong password fails the deploy and makes nothing. The database is the app's: destroying the stage
+deletes the config, never the database or its rows.
+
 ## Redeploying
 
 Run `deploy` again after any change. With nothing changed the plan says so and there is nothing to

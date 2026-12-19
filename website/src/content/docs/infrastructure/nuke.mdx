@@ -94,7 +94,7 @@ Deletes run one at a time, by rank, then by name, so what uses a resource goes b
 | 0 | `QueueConsumer` |
 | 1 | `WorkerScript` |
 | 2 | `StoreSecret` |
-| 3 | `D1Database`, `Queue`, `R2Bucket` |
+| 3 | `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive` |
 
 A Worker's line notes the Durable Object namespaces deleted with it, such as
 `with Durable Object namespace BankDomain (its data)`.
@@ -111,7 +111,7 @@ tags name the stage.
 |---|---|
 | `WorkerScript` | its `gesta:stack:` and `gesta:stage:` tags name the stage |
 | `StoreSecret` | its comment starts with `gesta {stack}/{stage} `, in every store |
-| `D1Database`, `Queue`, `R2Bucket` | a name of the derived shape: the stage's prefix, a readable part, `-` and an 8-character suffix, at most 63 characters |
+| `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive` | a name of the derived shape: the stage's prefix, a readable part, `-` and an 8-character suffix, at most 63 characters |
 | `QueueConsumer` | on a listed queue: its script is tagged for the stage, or its queue has a derived name |
 | `SecretsStore` | never |
 

@@ -12,6 +12,8 @@
 //! - `GET /movements?account={id}`: one account's rows of the [`bank_domain::Movements`]
 //!   projection, which the `late-consumers` build keeps. A deposit's `note` is as the account
 //!   stored it: plain in the base build, a box in the `sealed-notes` build;
+//! - `GET /pg/accounts?id={id}`: one account's row of [`bank_domain::PgAccounts`] in Postgres,
+//!   in the `postgres` build;
 //! - `POST /delete/Account/{id}`: delete an account, its history and its ledger rows
 //!   ([`Router::rewrites`]). No other rewrite is served here: `SealNotes` runs over every
 //!   account from the admin route, `rewrite start SealNotes`.
@@ -22,12 +24,18 @@
 //! users, pass the actor to [`Router::context`], and reveal a holder or a payment's memos only to
 //! the people they belong to. Here the key stands for all of them: `GET
 //! /view/Payments/{payment}?reveal=1` reveals a payment's memos to anyone who holds it.
+//!
+//! [`bank_domain::Feed`] posts every account event to the recorder at `BANK_RECORDER_URL`
+//! (`{url}/entries`), with `BANK_RECORDER_KEY` as a bearer token when it is bound. Without the
+//! URL the Worker logs that its handlers are missing, and the feed's events wait in the
+//! accounts' outboxes.
 
 use bank_domain::{ACCESS_KEY, Alert, LEDGER, record_alert};
 use gesta_cloudflare::{
     Bindings, Client, Domain, ModelFn, Revealed, Router, SecretError, consume, query, secret,
 };
 use gesta_core::{Aggregate, Json, Queued, Statement, View};
+use gesta_host::handlers::Handlers;
 use serde_json::json;
 use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
 
@@ -39,8 +47,37 @@ const MODEL: ModelFn = bank_domain::definition;
 const MODEL: ModelFn = bank_domain::definition_with_late_consumers;
 
 // ANCHOR: export-model
-gesta_cloudflare::export_model!(class = BankDomain, model = MODEL);
+gesta_cloudflare::export_model!(class = BankDomain, model = MODEL, handlers = model_handlers);
 // ANCHOR_END: export-model
+
+// ANCHOR: handlers
+/// [`bank_domain::Feed`]'s writer: posts to the recorder at `BANK_RECORDER_URL`, with the key
+/// `BANK_RECORDER_KEY` when one is bound.
+fn handlers(env: &Env) -> std::result::Result<Handlers, String> {
+    let url = env
+        .var("BANK_RECORDER_URL")
+        .map_err(|_| "BANK_RECORDER_URL is not set: Feed has nowhere to post".to_string())?
+        .to_string();
+    let url = format!("{}/entries", url.trim_end_matches('/'));
+    let key = env.secret("BANK_RECORDER_KEY").ok().map(|key| key.to_string());
+    Ok(bank_domain::feed(gesta_cloudflare::WorkerFetch::new(), &url, key.as_deref()))
+}
+// ANCHOR_END: handlers
+
+/// The writers this build's model declares: [`handlers`], and with `late-consumers` the audit
+/// trail ([`bank_domain::Audit`]) too, posting to the same recorder.
+fn model_handlers(env: &Env) -> std::result::Result<Handlers, String> {
+    let handlers = handlers(env)?;
+    #[cfg(feature = "late-consumers")]
+    let handlers = {
+        let url = env.var("BANK_RECORDER_URL").map_err(|e| e.to_string())?.to_string();
+        let url = format!("{}/entries", url.trim_end_matches('/'));
+        let key = env.secret("BANK_RECORDER_KEY").ok().map(|key| key.to_string());
+        let fetch = gesta_cloudflare::WorkerFetch::new();
+        bank_domain::audit(handlers, fetch, &url, key.as_deref())
+    };
+    Ok(handlers)
+}
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -96,6 +133,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         if let Some(id) = path.strip_prefix("/accounts/").and_then(|p| p.strip_suffix("/holder")) {
             return holder(&env, id).await;
         }
+        #[cfg(feature = "postgres")]
+        if path == "/pg/accounts" {
+            return pg_account(&env, &param("id").unwrap_or_default()).await;
+        }
     }
     // ANCHOR: router
     let client = match Client::new(&env, MODEL) {
@@ -124,6 +165,21 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .await
     // ANCHOR_END: router
 }
+
+// ANCHOR: pg-account
+/// Account `id`'s row in Postgres ([`bank_domain::PgAccounts`]), read through Hyperdrive.
+#[cfg(feature = "postgres")]
+async fn pg_account(env: &Env, id: &str) -> Result<Response> {
+    let statement = Statement::new(
+        "SELECT id, owner, balance, transactions, holder FROM pg_accounts WHERE id = $1",
+        [id.into()],
+    );
+    match gesta_cloudflare::postgres_query(env, bank_domain::PG.name(), &statement).await {
+        Ok(rows) => Response::from_json(&rows),
+        Err(error) => Response::error(error, 500),
+    }
+}
+// ANCHOR_END: pg-account
 
 // ANCHOR: holder
 /// The holder of account `id`: the box the ledger keeps, opened by its owner's key.

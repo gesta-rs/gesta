@@ -60,6 +60,9 @@ pub enum ObjectKind {
     /// A named subject's key object: its data key, or its tombstone ([`crate::Sealed`]).
     /// Framework code only.
     Key,
+    /// A projection's status object: the source lanes that stopped or whose breaker is open.
+    /// Framework code only.
+    Projection,
 }
 
 impl ObjectKind {
@@ -73,6 +76,7 @@ impl ObjectKind {
             ObjectKind::Run => "run",
             ObjectKind::Saga => "saga",
             ObjectKind::Key => "key",
+            ObjectKind::Projection => "proj",
         }
     }
 
@@ -85,6 +89,7 @@ impl ObjectKind {
             "run" => Some(ObjectKind::Run),
             "saga" => Some(ObjectKind::Saga),
             "key" => Some(ObjectKind::Key),
+            "proj" => Some(ObjectKind::Projection),
             _ => None,
         }
     }
@@ -133,6 +138,11 @@ impl Address {
     /// `key:s/{subject}`.
     pub fn key(subject: impl Into<String>) -> Self {
         Self::new(ObjectKind::Key, "s", subject)
+    }
+
+    /// Projection `name`'s status object: `proj:{name}/status`.
+    pub fn projection(name: impl Into<String>) -> Self {
+        Self::new(ObjectKind::Projection, name, "status")
     }
 
     /// The run of a route target (`view:Name` or `projection:Name`): `run:view/Name`; or of a

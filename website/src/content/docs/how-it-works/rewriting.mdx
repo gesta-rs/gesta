@@ -145,6 +145,13 @@ Exactly one of two things reaches D1 for each changed event:
 A delivery dead-lettered at the source never applied, so it gets no handler batch. Its dead letter
 holds the projected-again batch, which writes the fence row if it is ever replayed.
 
+A Postgres projection's lane does the same, with the same fence on Postgres. A handler projection's
+lane has no fence: the copies step patches a `Sink` row still waiting in the outbox (the new
+version, or the row removed when dropped), and stages `Message::RewriteSink { projection, source,
+seq, rewrite, old, new }` for each event already sent, so the handler's `rewrite` hears the change
+at least once, in order with the stream's writes. Both the patched entry and the `RewriteSink` may
+arrive, when the entry's first send was applied and its answer lost.
+
 ## Tokens and watchers
 
 A rewrite's receipt carries a token with rewrite marks, `(view, key, source, rewrite)`. A read after

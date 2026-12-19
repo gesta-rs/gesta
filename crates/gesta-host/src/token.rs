@@ -144,10 +144,22 @@ impl Token {
                 (_, Message::Project { projection, source, seq, .. }) => {
                     token.add_projection(projection, source, *seq);
                 }
+                (_, Message::Sink { projection, source, event }) => {
+                    token.add_projection(projection, source, event.seq);
+                }
                 _ => {}
             }
         }
         token
+    }
+
+    /// What `projection` must have delivered of each source: the highest seq per stream.
+    pub fn projections_for(&self, projection: &str) -> Vec<(StreamId, u64)> {
+        self.projections
+            .iter()
+            .filter(|((name, _), _)| name == projection)
+            .map(|((_, source), seq)| (source.clone(), *seq))
+            .collect()
     }
 
     /// Also order what follows after event `seq` of `source` reached `projection`'s database.

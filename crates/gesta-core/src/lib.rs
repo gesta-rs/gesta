@@ -40,7 +40,7 @@ pub mod sealed;
 pub mod upcast;
 
 pub use address::{Address, MAX_OBJECT_NAME_LEN, ObjectKind, StreamId};
-pub use bindings::{Binding, BindingKind, RequiredBinding};
+pub use bindings::{Binding, BindingKind, Dialect, RequiredBinding, SqlDatabase};
 pub use decision::{
     DecideInput, Decided, Decision, DecisionBuilder, DecisionCx, DecisionKit, DecisionPart,
     DecisionRead, Involves, Reads, Records,
@@ -61,17 +61,18 @@ pub use json::{
 };
 pub use kit::{
     AggregateKit, Commit, ConsumerKit, Control, Counts, DecisionTag, EventMeta, Group, HandleInput,
-    Handled, Joiner, MAX_MARKS, MAX_RUN_FAILURES, Mark, Member, Message, Outcome, Outgoing, Path,
-    Plan, Queued, Reaction, RecordInput, Report, Route, RunFailure, SendMeta, Span, StoredEvent,
-    Target, Timer, TimerOp,
+    Handled, Joiner, LaneEvent, MAX_MARKS, MAX_RUN_FAILURES, Mark, Member, Message, Outcome,
+    Outgoing, Path, Plan, Queued, Reaction, RecordInput, Report, Route, RunFailure, SendMeta, Span,
+    StoredEvent, Target, Timer, TimerOp,
 };
 pub use model::{
-    AggregateBuilder, AggregateInfo, Manifest, Model, ModelBuilder, PolicyBuilder,
-    ProjectionBuilder, VaultManifest, ViewBuilder, decode_stored,
+    AggregateBuilder, AggregateInfo, DEFAULT_HANDLER_BATCH, HandlerBuilder, HandlerInfo,
+    MAX_HANDLER_BATCH, Manifest, Model, ModelBuilder, PolicyBuilder, ProjectionBuilder,
+    VaultManifest, ViewBuilder, decode_stored, envelope,
 };
 pub use projection::{
-    MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, Projection, ProjectionOf, Sql, SqlArg,
-    Statement, check_migration_name, migration_sql,
+    Handler, MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, PG_MAX_PARAMS, Projection,
+    ProjectionOf, Sql, SqlArg, Statement, check_migration_name, migration_sql,
 };
 pub use rewrite::{
     DELETE_REWRITE, DROPPED_KIND, MAX_RUN_LEN, Rewrite, RewriteDone, RewriteFailure, RewriteKit,

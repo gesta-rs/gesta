@@ -17,9 +17,12 @@ message is written if and only if the commit that produced it is.
 | A command | policy or saga | an aggregate instance | the object's name |
 | A queue message | policy | a queue binding | `queue:NAME` |
 | A projection's statements | aggregate | a D1 binding | `d1:NAME` |
+| A projection's statements | aggregate | a Postgres binding (Hyperdrive) | `pg:NAME` |
+| An event for a handler projection | aggregate | the projection's handler | `sink:NAME` |
 | A timer | aggregate, policy or saga | itself, or the aggregate a policy's timer sends to | the object's name |
 | A saga's outcome | saga | itself | the object's name |
-| `Skipped` | aggregate | a view key or D1 binding, in place of a dead-lettered event | as the event's |
+| `Skipped` | aggregate | a view key, or a D1 or Postgres binding, in place of a dead-lettered event | as the event's |
+| A stop or a breaker's change | aggregate | a projection's status object | the object's name |
 
 Fan-out happens at commit time. An event routed to three view keys is three outbox rows, written
 with the event. Each event and command carries its marks: the causes it must wait for at its
@@ -94,6 +97,8 @@ deduplication decides.
 
 A target can answer "not yet": 507 when its storage is full, or 503 while it refolds its state.
 The message waits (30 s or 5 s) and tries again, but the wait is not counted as an attempt. A
+database or a handler's store that does not answer is "not yet" too: its lane waits 1 s, doubling
+to 5 min, without counting an attempt. A
 message deferred this way never reaches the dead letters, however long the target takes.
 
 A projection's batch whose cause is not applied yet waits the same way, 1 s at a time. A view key
@@ -173,6 +178,11 @@ after it, but not those before.
 
 Only the aggregate that owns a stream sends that stream's projection lanes, so each
 `(projection, stream)` checkpoint has one writer.
+
+A Postgres lane (`pg:{binding}`) runs the same fence in one Postgres transaction. A handler
+projection's lane (`sink:{projection}`) hands each stream's events to its handler, which dedupes
+by each entry's key. [External projections](/how-it-works/external-projections/) has both, with
+the breaker and stopped lanes.
 
 ## One drain at a time
 

@@ -1,0 +1,107 @@
+---
+title: External projections
+description: How pg and sink lanes deliver, how failures are classified, and how the breaker, stops and the status object work.
+sidebar:
+  order: 15
+---
+
+External projections ([concept](/concepts/external-projections/)) are lanes of the source object's
+outbox, like D1's: `pg:{binding}` for a Postgres database, `sink:{projection}` for a handler
+projection. A commit stages `Project` messages (SQL computed by `project`) or `Sink` messages (the
+stored event) in the same transaction as the event. The alarm drains them between transactions,
+in `seq` order per stream.
+
+## A `pg:` delivery
+
+```text
+deliver pg:PG
+ ├─ connect         env.hyperdrive("PG").connect(), then tokio-postgres connect_raw
+ ├─ BEGIN
+ ├─ per event       the fence, the causal guards, the event's statements
+ ├─ COMMIT
+ └─ disconnect      the connection ends with the delivery
+```
+
+Every statement goes through `query_typed`, so nothing is prepared: Hyperdrive's pooling keeps no
+prepared statements between clients. Each parameter is sent as text with no declared type (OID 0),
+and the server reads it as its place needs. Hyperdrive holds the TLS connection to the origin, so
+the Worker's socket to it is plain (`PassthroughTls`).
+
+The fence, the causal guards, skips and the rewrite fence are D1's statements in `$N` form, on
+tables with `BIGINT` positions. A batch sent again is refused whole by the fence, as on D1
+([the projection fence](/how-it-works/outbox-and-delivery/#d1-the-projection-fence)).
+
+A missing table fails the batch with SQLSTATE 42P01. The lane then runs gesta's tables and the
+projection's `SETUP` in one transaction, which first takes `pg_advisory_xact_lock` on a constant,
+so two first deliveries never race each other's `CREATE TABLE`, and runs the batch again.
+
+## Failures are classified
+
+A delivery's error decides what the lane does next:
+
+| Class | D1 (by its text) | Postgres (by SQLSTATE, table, column) | The lane |
+|---|---|---|---|
+| Unreachable | no binding, a timeout | no connection; a lost connection; a timeout; class 08; 57P01–57P03; 53300 | waits, no attempt counted |
+| Fence | `gesta_projections.seq` | 23502 on `gesta_projections.seq` | a duplicate, delivered |
+| Rewrite fence | `gesta_rewritten.` | 23505 on `gesta_rewritten` | a duplicate, delivered |
+| Waiting | `gesta_guard.waiting` | 23502 on `gesta_guard.waiting` | waits 1 s for a cause, no attempt |
+| Dead cause | `gesta_guard.dead` | 23502 on `gesta_guard.dead` | dead-lettered at once |
+| Missing table | `no such table` | 42P01 | setup, then the batch again |
+| Refused | anything else | anything else | counts an attempt |
+
+An app's own `NOT NULL` or unique violation is a refusal: the class reads gesta's tables and
+columns, never the code alone.
+
+An unreachable database waits 1 s, doubling to `max_backoff` (5 min), for as long as it is away.
+Nothing is dead-lettered during an outage, and the events wait in the sources' outboxes, counted
+in their [storage budgets](/reference/limits/#storage).
+
+## The breaker
+
+`gesta_lanes` keeps a row per lane in the source's SQLite (schema v9): dead letters in a row, when
+the breaker opened, and the stopped entry of a `sink:` lane.
+
+Three dead letters in a row in one `d1:` or `pg:` lane, with nothing applied between them
+(`breaker_dead`), open its breaker. While it is open, a refused head counts no attempt and is
+tried again every `max_backoff`. The first batch that applies closes it. Every change is reported
+to the projection's status object and logged.
+
+## A `sink:` delivery
+
+The drain cuts the lane (up to 128 items) into calls of at most the projection's `batch`, each
+holding events of one stream, and calls the handler:
+
+- `Ok`: the call's entries are delivered.
+- `Unavailable`: the lane waits as an unreachable database's does, counting no attempt.
+- `Refused`, or a panic: the call's first entry counts an attempt, and the lane is marked
+  **narrow**: its next delivery sends one entry at a time, so the refusal names one event.
+  Entries before it are sent again, which at least once allows.
+- After `max_attempts`, the entry is dead-lettered and the lane **stops**: `gesta_lanes` records
+  the entry, its row stays in the outbox, and the drain plans nothing from the lane until a
+  replay or a skip.
+
+A dropped event (a rewrite's `Drop`) is delivered without a call. A rewrite's `RewriteSink` items
+go to `rewrite`, in order with the stream's writes.
+
+## The status object
+
+Each projection has a status object, `{Model}.proj:{Name}/status`. A source reports each stop and
+its end, and each breaker opening and closing, through its outbox. The object keeps a row per
+stream, up to 1,000, and answers `GET /_gesta/projection/{name}`.
+
+An outage is not in it, and is not logged: a database or store that does not answer costs nothing
+but time. While it is away, reads after a token answer 202 and its events wait in the sources'
+outboxes, counting toward their [storage budget](/reference/limits/#storage).
+
+`POST /_gesta/projection/{name}/stopped?stream=S&action=replay` reaches the stream's source: the
+stopped entry gets fresh attempts and its dead letter is dropped. `action=skip` keeps the dead
+letter and moves past the entry. A stream whose lane is not stopped answers 409 `NotStopped`.
+
+## Read your write
+
+A commit's token carries a mark `(projection, source, seq)` for every projection it reached,
+handler projections included. `GET /projection/{name}?after=TOKEN` asks each source in the token,
+in parallel, through `/projected`, a read. A source answers once no row of that projection at or
+below the mark waits in its outbox, or when its wait (`GESTA_READ_WAIT_MS`) ends. The source is
+the authority: gesta cannot read a handler's store, and stops are known only there. A wait that
+ends first answers 202, naming the stream whose lane stopped, if one did.

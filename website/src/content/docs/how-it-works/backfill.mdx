@@ -52,9 +52,12 @@ history.
 ## The two paths
 
 On the **stream path** (projections, and views declared `keyed_by_source()`), discovery stages plain
-deliveries into the instance's outbox lane for the target. The lane drains in order, so the
+deliveries into the instance's outbox lane for the target: `d1:` or `pg:` for a SQL projection,
+`sink:` for a handler projection. The lane drains in order, so the
 consumer sees history, then live events, in `seq` order. Checkpoint dedupe and the projection fence
-work unchanged: to the consumer, backfill is a slow live feed. A view that declares
+work unchanged: to the consumer, backfill is a slow live feed. A handler's store gets the history
+through the same `write` calls as live events, with the same keys, so a store refilled under a new
+projection name dedupes as it does live. A view that declares
 `keyed_by_source()` and routes an event to another key fails that commit with `500`, naming the
 view, rather than break ordering silently.
 

@@ -15,9 +15,18 @@ command = "worker-build --release --panic-unwind"
 name = "DOMAIN"
 class_name = "ConformanceDomain"
 
+# The recorder the `Recorded` handler projection posts to.
+[[durable_objects.bindings]]
+name = "RECORDER"
+class_name = "Recorder"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ConformanceDomain"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Recorder"]
 
 [vars]
 # Fail fast in tests: a hung object costs 5 s, and retries are quick and plentiful.

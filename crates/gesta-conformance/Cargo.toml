@@ -29,3 +29,7 @@ ureq = { workspace = true }
 [features]
 # Bump the fixture's `Ledger::STATE_REV` and `Activity::REV` (a refold over existing history).
 rev2 = []
+# Project ledgers to Postgres through the `PG` binding ([`fixture::Balances`]). In memory, on
+# memory's test Postgres (Docker):
+#   cargo test -p gesta-conformance --features postgres --test memory
+postgres = ["gesta-memory/postgres"]

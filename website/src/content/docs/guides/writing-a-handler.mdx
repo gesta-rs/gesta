@@ -1,0 +1,77 @@
+---
+title: Writing a handler
+description: Write a handler projection's events to a store of your own, at least once and in order per stream, and test it in memory.
+sidebar:
+  order: 13
+---
+
+A handler projection sends each stream's events to a store gesta cannot write transactionally: a
+search index, a warehouse, another service's API. This guide writes one for a search index
+([External projections](/concepts/external-projections/) has the model).
+
+## Declare it
+
+```rust snippet="website/snippets/tests/guides.rs#searchable"
+```
+
+The model names the projection, the aggregates it reads, and how many events one call carries
+(`batch`, 1 to 128, 100 by default). An aggregate that can be rewritten or deleted needs
+`.rewrites::<A>()`: the handler must hear what a rewrite changed. The model refuses one without
+it.
+
+## Write it
+
+```rust snippet="website/snippets/tests/guides.rs#index-handler"
+```
+
+Each call carries up to `batch` events of one stream, in order. Every entry has a `key`,
+`{projection}/{stream}/{seq}`, the same at every delivery.
+
+Delivery is at least once. A call whose answer is lost is sent again, and so are the entries
+before a refused one. So the store must dedupe. Two ways:
+
+- Keep the key, and skip one already written.
+- Take `seq` as the document's version, as this index does: a write at or below the version
+  changes nothing. Stores with conditional writes do this natively (Elasticsearch's external
+  versioning, a Postgres `UPDATE … WHERE version < $1`).
+
+`rewrite` hears each event the handler was sent that a rewrite changed, `old` and `new`, in order
+with the stream's writes. `new` is `None` for a dropped event or a deleted instance.
+
+## Answer for the store
+
+| Answer | When | The lane |
+|---|---|---|
+| `Ok(())` | the batch is written | moves on |
+| `SinkError::Unavailable` | the store did not answer, or asked to wait | waits, 1 s doubling to 5 min; no attempt counted |
+| `SinkError::Refused` | the store refused the batch | counts an attempt, then sends one entry at a time |
+
+After 10 attempts at one entry, that entry is dead-lettered and its stream's lane stops until an
+operator replays or skips it ([Failures](/concepts/external-projections/#failures)). A handler
+must not panic: a panic counts as a refusal. Return `Unavailable` for anything that passes on its
+own, such as a timeout or a 503. Return `Refused` only for what will fail again.
+
+## Give it to the platform
+
+A Worker builds its handlers once per isolate and hands them to `export_model!`:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#handlers"
+```
+
+A handler is plain async Rust with no `Send` bound. One that reaches its store over HTTP can use
+`gesta_host::fetch::Fetch`, which the Worker (`WorkerFetch`) and memory (`FakeEndpoint`) both
+implement, so it can live in the domain crate beside the model. The built-in `HttpHandler` is
+one.
+
+## Test it
+
+```rust snippet="website/snippets/tests/guides.rs#index-story"
+```
+
+`Memory::with_handlers` takes the same `Handlers` a Worker builds, and refuses a set that misses a
+pair the model declares. The faults fail deliveries and lose acknowledgements, so entries arrive
+more than once; the index applies each once. `FakeEndpoint` stands in for an HTTP store, with its
+own faults: posts that fail, answers lost, part of a batch applied.
+
+A memory given no handlers keeps what each handler projection is sent, once per key, for tests
+that are not about the handler: `Memory::sink(name)`.

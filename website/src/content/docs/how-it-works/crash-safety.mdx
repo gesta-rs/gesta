@@ -95,6 +95,15 @@ client sends again until it has its receipt. Every run must end in the uncrashed
 no intent or attempt left behind. Outcomes are deliveries, so failed deliveries and lost
 acknowledgements cover them, in the explorer's decision searches.
 
+[External projections](/how-it-works/external-projections/) take no crash steps either. A `pg:`
+delivery is one Postgres transaction and a `sink:` delivery is calls to a handler, both between the
+object's transactions: a crash before is a failed delivery, and a crash after is a lost answer, so
+the batch is sent again. `Faults` aimed at `pg:` and `sink:` lanes (`Memory::set_fault_targets`)
+fail deliveries and lose answers; `FakeEndpoint` also applies part of a batch before failing. The
+fence keeps Postgres exactly once, and a handler's store dedupes by each entry's key. The
+explorer's handler searches reorder sink deliveries, with those faults, against commands, a
+backfill and a rewrite.
+
 ## Crashing the IaC engine
 
 The IaC suites break the engine the same way, against fakes that keep the real cloud's rules:
@@ -128,5 +137,9 @@ result.
 | A refold skipping a segment | 6 tests |
 | The incoming stamp dropped from `hlc::next` | 2 tests |
 | `force_destroy` not emptying a bucket | 4 provider tests |
+| The Postgres fence replaced by a plain upsert | the Postgres suite under failed deliveries and lost acknowledgements |
+| A handler's lane advanced before its call returns | 6 tests |
+| A handler's lane moving past a dead-lettered entry | 4 tests |
+| An outage counting an attempt | the outage test: nothing dead-lettered while a database is away |
 
 Each milestone's done section in the [plan](/project/plan/) records these results.

@@ -1,0 +1,47 @@
+# The conformance Worker built with `postgres`: ledgers are projected to Postgres as well, through
+# the Hyperdrive binding `PG`. Local only. Start a Postgres, then:
+#   docker run -d --name gesta-pg -p 5433:5432 -e POSTGRES_PASSWORD=conformance postgres:17-alpine
+#   CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG=postgres://postgres:conformance@127.0.0.1:5433/postgres \
+#     npx wrangler@4 dev -c wrangler.postgres.toml --port 8787
+#   GESTA_URL=http://127.0.0.1:8787 cargo test -p gesta-conformance --features postgres \
+#     --test http -- --ignored
+# Everything else is `wrangler.toml`'s: keep the two in step.
+name = "gesta-conformance"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release --panic-unwind --features postgres"
+
+[[durable_objects.bindings]]
+name = "DOMAIN"
+class_name = "ConformanceDomain"
+
+[[durable_objects.bindings]]
+name = "RECORDER"
+class_name = "Recorder"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConformanceDomain"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Recorder"]
+
+[vars]
+GESTA_CALL_TIMEOUT_MS = "5000"
+GESTA_MAX_ATTEMPTS = "50"
+GESTA_BASE_BACKOFF_MS = "20"
+GESTA_MAX_BACKOFF_MS = "500"
+VAULT_ROOT = "iOs_h34TthLuyJ-3rqPIzJI1U9nmztYPVdPu_VvUT8Y"
+
+[[r2_buckets]]
+binding = "ARCHIVE"
+bucket_name = "gesta-conformance-archive"
+
+# The connection string comes from CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG; the id is
+# a placeholder `wrangler dev` never looks up.
+[[hyperdrive]]
+binding = "PG"
+id = "00000000000000000000000000000000"

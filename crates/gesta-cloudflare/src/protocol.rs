@@ -50,6 +50,12 @@ pub(crate) const OUTCOME: &str = "/outcome";
 /// Rewrite an aggregate instance's history ([`gesta_host::Object::rewrite`]): answered as
 /// [`gesta_host::RewriteResponse`].
 pub(crate) const REWRITE: &str = "/rewrite";
+/// A source: whether a projection has its events through `?seq=` (`?projection=`, `?wait=`),
+/// answered as [`gesta_host::Projected`] ([`gesta_host::Object::projected`]).
+pub(crate) const PROJECTED: &str = "/projected";
+/// A source: replay or skip the entry its lane to a handler stopped behind (`?projection=`,
+/// `?action=replay|skip`; [`gesta_host::Object::resume_lane`]).
+pub(crate) const RESUME: &str = "/resume";
 /// Most object ids one touch request takes.
 pub const MAX_TOUCH_IDS: usize = 100;
 

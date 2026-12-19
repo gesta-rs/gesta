@@ -4,12 +4,13 @@ use std::path::PathBuf;
 
 use gesta_core::{
     BindingKind, Manifest,
-    bindings::{D1, R2, StoreSecret as StoreSecretKind},
+    bindings::{D1, Postgres, R2, StoreSecret as StoreSecretKind},
 };
 use gesta_iac::{Handle, Input, Secret, Stack};
 
 use crate::bundle::{BuildOptions, Bundle};
 use crate::d1::D1Database;
+use crate::hyperdrive::Hyperdrive;
 use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
 use crate::r2::R2Bucket;
@@ -39,6 +40,7 @@ pub struct DomainWorker {
     manifest: Manifest,
     origin: Origin,
     compatibility_date: String,
+    compatibility_flags: Vec<String>,
     bindings: Vec<Binding>,
     workers_dev: bool,
     renamed_from: Option<String>,
@@ -64,6 +66,7 @@ impl DomainWorker {
             manifest,
             origin,
             compatibility_date: COMPATIBILITY_DATE.into(),
+            compatibility_flags: Vec::new(),
             bindings: Vec::new(),
             workers_dev: false,
             renamed_from: None,
@@ -82,6 +85,14 @@ impl DomainWorker {
     #[must_use]
     pub fn compatibility_date(mut self, date: impl Into<String>) -> Self {
         self.compatibility_date = date.into();
+        self
+    }
+
+    /// Turn on a compatibility flag, such as `global_fetch_strictly_public` for a Worker whose
+    /// handlers post to another Worker on the same workers.dev subdomain.
+    #[must_use]
+    pub fn compatibility_flag(mut self, flag: impl Into<String>) -> Self {
+        self.compatibility_flags.push(flag.into());
         self
     }
 
@@ -121,6 +132,18 @@ impl DomainWorker {
     pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
         self.bindings
             .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
+        self
+    }
+
+    /// Bind a [`Hyperdrive`] config, for the model's projections on this `Binding<Postgres>`.
+    #[must_use]
+    pub fn hyperdrive(
+        mut self,
+        binding: impl BindingName<Postgres>,
+        config: &Handle<Hyperdrive>,
+    ) -> Self {
+        self.bindings
+            .push(Binding::Hyperdrive { name: binding.into_name(), id: config.output("id") });
         self
     }
 
@@ -214,6 +237,7 @@ impl DomainWorker {
                 Binding::D1 { .. } => Some(BindingKind::D1),
                 Binding::Queue { .. } => Some(BindingKind::Queue),
                 Binding::R2 { .. } => Some(BindingKind::R2),
+                Binding::Hyperdrive { .. } => Some(BindingKind::Hyperdrive),
                 // A vault root is read as either kind (`gesta_cloudflare::secret`).
                 Binding::StoreSecret { .. } | Binding::SecretText { .. } => {
                     Some(BindingKind::StoreSecret)
@@ -227,6 +251,7 @@ impl DomainWorker {
                     BindingKind::Queue => ".queue(..)",
                     BindingKind::R2 => ".r2(..)",
                     BindingKind::StoreSecret => ".secret(..) or .store_secret(..)",
+                    BindingKind::Hyperdrive => ".hyperdrive(..)",
                 };
                 stack.error(match bound {
                     None => format!(
@@ -242,6 +267,9 @@ impl DomainWorker {
         script.bindings.extend(self.bindings);
         script.vault = self.manifest.vault.clone();
         script.workers_dev = self.workers_dev;
+        for flag in self.compatibility_flags {
+            script = script.compatibility_flag(flag);
+        }
         stack.add(id, script)
     }
 }

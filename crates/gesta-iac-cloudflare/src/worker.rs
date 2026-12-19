@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gesta_core::VaultManifest;
-use gesta_core::bindings::{D1, R2, StoreSecret as StoreSecretKind};
+use gesta_core::bindings::{D1, Postgres, R2, StoreSecret as StoreSecretKind};
 use gesta_iac::{
     Cx, Detail, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
     ProviderError, Resource, Scope, Secret,
@@ -164,6 +164,11 @@ pub enum Binding {
         store_id: Input<String>,
         secret_name: Input<String>,
     },
+    /// A [`Hyperdrive`](crate::Hyperdrive) config, by id.
+    Hyperdrive {
+        name: String,
+        id: Input<String>,
+    },
 }
 
 impl Binding {
@@ -175,7 +180,8 @@ impl Binding {
             | Self::R2 { name, .. }
             | Self::PlainText { name, .. }
             | Self::SecretText { name, .. }
-            | Self::StoreSecret { name, .. } => name,
+            | Self::StoreSecret { name, .. }
+            | Self::Hyperdrive { name, .. } => name,
         }
     }
 
@@ -221,6 +227,9 @@ impl Binding {
                 "store_id": store_id.get()?,
                 "secret_name": secret_name.get()?,
             }),
+            Self::Hyperdrive { name, id } => {
+                json!({ "type": "hyperdrive", "name": name, "id": id.get()? })
+            }
         })
     }
 }
@@ -339,6 +348,7 @@ impl BindingAttrs {
             "d1" => field("id").or_else(|| field("database_id")),
             "queue" => field("queue_name"),
             "r2_bucket" => field("bucket_name"),
+            "hyperdrive" => field("id"),
             "plain_text" => field("text"),
             "secrets_store_secret" => {
                 field("store_id").zip(field("secret_name")).map(|(s, n)| format!("{s}/{n}"))
@@ -532,6 +542,20 @@ impl WorkerScript {
     pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
         self.bindings
             .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
+        self
+    }
+
+    /// Bind a [`Hyperdrive`](crate::Hyperdrive) config: a projection on a `Binding<Postgres>`
+    /// of this name reaches its database through it. The binding names the config by id, which
+    /// an update never changes, so a new password or caching leaves the Worker alone.
+    #[must_use]
+    pub fn hyperdrive(
+        mut self,
+        binding: impl BindingName<Postgres>,
+        config: &Handle<crate::Hyperdrive>,
+    ) -> Self {
+        self.bindings
+            .push(Binding::Hyperdrive { name: binding.into_name(), id: config.output("id") });
         self
     }
 

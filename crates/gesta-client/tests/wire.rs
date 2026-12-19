@@ -312,3 +312,50 @@ async fn a_rewrite_run_starts_with_its_input_and_is_read_by_its_name() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&asked[0].body).unwrap(), json!("ann"));
     assert_eq!(asked[1].line(), "GET /_gesta/rewrite/Scrub?run=r-1 HTTP/1.1");
 }
+
+/// `202` is a store not caught up: its answer names the stopped streams.
+#[tokio::test]
+async fn a_projection_read_after_a_token_answers_whether_it_caught_up() {
+    let answers = vec![
+        (
+            200,
+            r#"{"caught_up":true,"skipped":[{"stream":{"aggregate":"Account","id":"a"},"seq":2}]}"#
+                .into(),
+        ),
+        (202, r#"{"caught_up":false,"stopped":[{"aggregate":"Account","id":"b"}]}"#.into()),
+    ];
+    let (http, server) = serve(answers).await;
+    let token = Token::new().with_hlc(5);
+    let done = http.projected("Feed", &token).await.unwrap();
+    assert!(done.caught_up);
+    assert_eq!((done.skipped[0].stream.to_string(), done.skipped[0].seq), ("Account/a".into(), 2));
+    let waiting = http.projected("Feed", &token).await.unwrap();
+    assert!(!waiting.caught_up);
+    assert_eq!(waiting.stopped, [StreamId::new("Account", "b")]);
+    let asked = server.await.unwrap();
+    assert_eq!(asked[0].line(), format!("GET /projection/Feed?after={} HTTP/1.1", token.encode()));
+}
+
+#[tokio::test]
+async fn a_projections_status_is_read_and_its_stopped_lanes_replayed_or_skipped() {
+    let status = r#"{"projection":"Feed","stopped":1,"open":0,"lanes":[{"stream":{"aggregate":"Account","id":"a b"},
+        "lane":"sink:Feed","state":"stopped","seq":2,"error":"refused","since":7}]}"#;
+    let resumed = r#"{"lane":"sink:Feed","change":"resumed"}"#;
+    let answers = vec![(200, status.into()), (200, resumed.into()), (200, resumed.into())];
+    let (http, server) = serve(answers).await;
+    let read = http.projection_status("Feed").await.unwrap();
+    assert_eq!((read.stopped, read.lanes[0].seq), (1, Some(2)));
+    let stream = StreamId::new("Account", "a b");
+    http.replay("Feed", &stream).await.unwrap();
+    http.skip("Feed", &stream).await.unwrap();
+    let asked = server.await.unwrap();
+    assert_eq!(asked[0].line(), "GET /_gesta/projection/Feed HTTP/1.1");
+    assert_eq!(
+        asked[1].line(),
+        "POST /_gesta/projection/Feed/stopped?stream=Account%2Fa%20b&action=replay HTTP/1.1"
+    );
+    assert_eq!(
+        asked[2].line(),
+        "POST /_gesta/projection/Feed/stopped?stream=Account%2Fa%20b&action=skip HTTP/1.1"
+    );
+}

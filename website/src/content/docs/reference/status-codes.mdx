@@ -47,6 +47,8 @@ These are answers, not failures.
 | `422` | the rewrite stopped at an event it could not rewrite: a replacement that moves the event to other view keys, one over the value cap, or one still holding a plain value. Events already rewritten stay rewritten | `{"outcome": "failed", "error": …, "changed": …}` |
 | `409` | this instance already took another rewrite or input under the same `Idempotency-Key` | `{"outcome": "rewrite_id_reused", "id": …}` |
 | `202` | `POST /_gesta/rewrite/{rewrite}?run={run}` started the run, or found it under way or complete | the run's status |
+| `200` | `GET /projection/{name}?after=TOKEN`: every source in the token has delivered the projection's entries up to its mark | `{"caught_up": true, "skipped": [{"stream": …, "seq": …}]}`, naming entries dead-lettered on their way |
+| `202` | the same, when the wait (`GESTA_READ_WAIT_MS`) ran out first | `{"caught_up": false, "stopped": [...]}`, naming the streams whose lane to a handler is stopped |
 
 The context is what the Worker passes to `Router::context`, such as the authenticated actor.
 Sending a rejected command again decides it again, against the state at that moment. A resent
@@ -72,10 +74,11 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `BadWatch` | a watch's `mode` is not `state` or `events`, its `cursor` does not parse or is of the other mode, an events cursor is past the end of the log, or `after` is given to an events watch or an aggregate | no |
 | `400` | `ClientError::BadId`, `TooMany` | `POST /_gesta/touch` named a string that is not a Durable Object id of this namespace, or more than 100 ids | no |
 | `400` | `Kit(BadRun)`, `Kit(Decode)` | a rewrite run's name outside 1 to 64 of `[a-z0-9-]`, or input the rewrite cannot read | no |
-| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, a view's events watch (`mode=events`) unless it enables `watch_view_events`, and `/rewrite/…` and `/delete/…` unless it enables `rewrites`. A rewrite the aggregate does not have, a delete of an aggregate not declared `.deletable()`, and a rewrite run of a rewrite the model lacks or of `$delete` | no |
+| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, a view's events watch (`mode=events`) unless it enables `watch_view_events`, and `/rewrite/…` and `/delete/…` unless it enables `rewrites`. A projection the model lacks, in `GET /projection/{name}` and the `/_gesta/projection/` routes. A rewrite the aggregate does not have, a delete of an aggregate not declared `.deletable()`, and a rewrite run of a rewrite the model lacks or of `$delete` | no |
 | `404` | `NotWatchable` | a watch named an object that is not a view key or an aggregate instance | no |
 | `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read, its `watch_aggregates` hook refused an aggregate's watch, its `watch_view_events` hook refused a view key's events watch, or its `rewrites` hook refused a rewrite or a delete | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
+| `409` | `NotStopped` | `POST /_gesta/projection/{name}/stopped` named a stream whose lane to the handler is not stopped | no |
 | `409` | `PlanChanged` | a backfill run was started with another plan than the one it has: the consumer changed what it reads, or its path, under the same name. Rename it to rebuild it. A rewrite run begun again with other input | no |
 | `410` | `Forgotten` | the command seals under a forgotten subject: a named subject after `forget`, or the aggregate's own after `forget_self`. Nothing seals under it again | no |
 | `426` | upgrade required | a `/watch/…` request without `Upgrade: websocket` | no |

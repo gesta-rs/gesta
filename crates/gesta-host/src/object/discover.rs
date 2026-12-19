@@ -380,9 +380,9 @@ impl Object {
         if route.path == Path::Merge {
             return Ok(None);
         }
-        let target = match (route.target.strip_prefix("view:"), route.database) {
+        let target = match (route.target.strip_prefix("view:"), &route.lane) {
             (Some(view), _) => Target::Object(Address::view(view, &self.address.key)),
-            (None, Some(database)) => Target::d1(database),
+            (None, Some(lane)) => lane.clone(),
             (None, None) => return Err(HostError::corrupt(format!("route {}", route.target))),
         };
         Ok(Some(self.model.target_name(&target)))

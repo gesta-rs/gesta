@@ -19,18 +19,22 @@
 
 mod archive;
 mod d1;
+mod endpoint;
 pub mod explore;
 mod memory;
 mod oracle;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 mod sqlite;
 mod story;
 
 /// Re-exported so tests can tune delivery limits without depending on `gesta-host`.
 pub use archive::ArchiveFaults;
+pub use endpoint::{EndpointFaults, FakeEndpoint};
 pub use explore::{Bounds, Explored, Explorer, Failure, Fault, Step, World};
 pub use gesta_host::Limits;
 pub use memory::{
-    Crash, Faults, JournalEntry, Memory, MemoryError, Origin, Settled, WatchId, Watcher,
+    Crash, Faults, JournalEntry, Memory, MemoryError, Origin, Settled, SinkEntry, WatchId, Watcher,
 };
 pub use sqlite::SqliteConn;
 pub use story::{Story, Then};

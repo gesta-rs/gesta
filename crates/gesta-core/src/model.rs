@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     Address, Aggregate, AggregateKit, Command, Commit, ConsumerKit, Context, Cx, DELETE_REWRITE,
     DecisionTag, DefinitionError, Effects, Envelope, Event, EventMeta, HandleInput, Handled,
-    Handles, Json, Keys, KitError, Mark, Message, ObjectKind, Outgoing, Path, Plan, Policy,
-    PolicyOf, Projection, ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder, SendMeta,
-    Sql, StoredEvent, StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
+    Handler, Handles, Json, Keys, KitError, Mark, Message, ObjectKind, Outgoing, Path, Plan,
+    Policy, PolicyOf, Projection, ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder,
+    SendMeta, Sql, StoredEvent, StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
     bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
     decision::{Decision, DecisionBuilder, DecisionKit, DecisionKitImpl},
     domain::{PendingTimer, SelfTimers},
@@ -61,7 +61,9 @@ pub fn decode_stored<A: Aggregate>(
     Ok(event)
 }
 
-pub(crate) fn envelope<A: Aggregate>(
+/// A stored event of `source` as its consumers see it: decoded through `A`'s upcasters, with the
+/// envelope's stamp ([`EventMeta::stamp`]).
+pub fn envelope<A: Aggregate>(
     source: &StreamId,
     event: &StoredEvent,
 ) -> Result<Envelope<A::Event>, KitError> {
@@ -171,16 +173,22 @@ type ProjectFn = Box<dyn Fn(&StreamId, &StoredEvent) -> Result<Sql, KitError> + 
 /// A projection reading an aggregate: evaluated at commit time, like a subscription.
 struct ProjectionSub {
     name: &'static str,
-    database: &'static str,
-    project: ProjectFn,
-    /// Its [`RewriteOf`] handler, if it declared one ([`ProjectionBuilder::rewrites`]).
+    /// Its lane: the database's binding, or the handler projection's store.
+    target: Target,
+    /// How a SQL projection projects an event; `None` for a handler projection, whose lane
+    /// carries the event itself.
+    project: Option<ProjectFn>,
+    /// A SQL projection's [`RewriteOf`] handler, if it declared one
+    /// ([`ProjectionBuilder::rewrites`]).
     rewrite: Option<ProjectRewriteFn>,
-    /// Declared [`ProjectionBuilder::unordered`]: commits make no marks for it.
+    /// Declared [`ProjectionBuilder::unordered`], or a handler projection: commits make no marks
+    /// for it.
     unordered: bool,
 }
 
 impl ProjectionSub {
-    /// The statements `event` of `stream` projects, as one message on the database's lane.
+    /// What `event` of `stream` sends down the projection's lane: the statements it projects, as
+    /// one message, or for a handler projection the event itself.
     fn deliver(
         &self,
         stream: &StreamId,
@@ -190,13 +198,24 @@ impl ProjectionSub {
         if event.is_dropped() {
             return Ok(());
         }
-        let sql = (self.project)(stream, event)?;
+        let Some(project) = &self.project else {
+            outbox.push(Outgoing {
+                target: self.target.clone(),
+                message: Message::Sink {
+                    projection: self.name.to_string(),
+                    source: stream.clone(),
+                    event: event.clone(),
+                },
+            });
+            return Ok(());
+        };
+        let sql = project(stream, event)?;
         if let Some(error) = sql.error {
             return Err(KitError::Projection { projection: self.name.into(), error });
         }
         if !sql.statements.is_empty() {
             outbox.push(Outgoing {
-                target: Target::d1(self.database),
+                target: self.target.clone(),
                 message: Message::Project {
                     projection: self.name.to_string(),
                     source: stream.clone(),
@@ -623,12 +642,12 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
     fn routes(&self) -> Vec<Route> {
         let views = self.subscriptions.iter().filter(|s| s.kind == ObjectKind::View).map(|s| {
             let path = if s.keyed_by_source { Path::Stream } else { Path::Merge };
-            Route { target: Route::view(s.name), path, database: None, ordered: s.ordered() }
+            Route { target: Route::view(s.name), path, lane: None, ordered: s.ordered() }
         });
         let projections = self.projections.iter().map(|p| Route {
             target: Route::projection(p.name),
             path: Path::Stream,
-            database: Some(p.database),
+            lane: Some(p.target.clone()),
             ordered: !p.unordered,
         });
         views.chain(projections).collect()
@@ -684,7 +703,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
         }
         let stream = StreamId::new(A::NAME, id);
         let mut fixes = Vec::new();
-        for projection in &self.projections {
+        for projection in self.projections.iter().filter(|p| p.project.is_some()) {
             let rewrite = projection.rewrite.as_ref().ok_or_else(|| KitError::Projection {
                 projection: projection.name.into(),
                 error: format!("declares no rewrite handler for {}", A::NAME),
@@ -696,12 +715,31 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
             if !sql.statements.is_empty() {
                 fixes.push(RewriteSql {
                     projection: projection.name.into(),
-                    database: projection.database.into(),
+                    target: projection.target.clone(),
                     statements: sql.statements,
                 });
             }
         }
         Ok(fixes)
+    }
+
+    fn handlers(&self) -> Vec<&'static str> {
+        self.projections.iter().filter(|p| p.project.is_none()).map(|p| p.name).collect()
+    }
+
+    fn projection_lane(&self, projection: &str) -> Option<String> {
+        self.projections.iter().find(|p| p.name == projection).map(|p| p.target.to_string())
+    }
+
+    fn lane_projections(&self, lane: &str) -> Vec<&'static str> {
+        let mut names: Vec<_> = self
+            .projections
+            .iter()
+            .filter(|p| p.target.to_string() == lane)
+            .map(|p| p.name)
+            .collect();
+        names.dedup();
+        names
     }
 }
 
@@ -1063,7 +1101,7 @@ impl<P: Projection> ProjectionBuilder<P> {
         P: ProjectionOf<A>,
     {
         let project: ProjectFn = Box::new(|source, event| {
-            let mut sql = Sql::default();
+            let mut sql = Sql::new(<P::Database as crate::SqlDatabase>::DIALECT);
             <P as ProjectionOf<A>>::project(&envelope::<A>(source, event)?, &mut sql);
             Ok(sql)
         });
@@ -1084,6 +1122,56 @@ impl<P: Projection> ProjectionBuilder<P> {
     }
 }
 
+/// The most events one call to a handler carries: a lane's rows.
+pub const MAX_HANDLER_BATCH: usize = 128;
+
+/// The events one call to a handler carries unless its projection says otherwise.
+pub const DEFAULT_HANDLER_BATCH: usize = 100;
+
+/// Registers the aggregates a handler projection reads. See [`ModelBuilder::handler`].
+pub struct HandlerBuilder<H: Handler> {
+    sources: Vec<&'static str>,
+    rewrites: Vec<&'static str>,
+    batch: usize,
+    _marker: PhantomData<fn() -> H>,
+}
+
+impl<H: Handler> HandlerBuilder<H> {
+    /// Send the handler events of aggregate `A`. The Worker's handler set must implement
+    /// `HandlerOf<A>` for this projection.
+    pub fn of<A: Aggregate>(mut self) -> Self {
+        self.sources.push(A::NAME);
+        self
+    }
+
+    /// Tell the handler when an instance of `A` is rewritten or deleted: its `rewrite` hears
+    /// each event it was sent that changed, old and new. It must also read `A` ([`Self::of`]).
+    /// The model refuses a handler projection of an aggregate that can be rewritten without it.
+    pub fn rewrites<A: Aggregate>(mut self) -> Self {
+        self.rewrites.push(A::NAME);
+        self
+    }
+
+    /// The most events one call to the handler carries: 1 to [`MAX_HANDLER_BATCH`], by default
+    /// [`DEFAULT_HANDLER_BATCH`].
+    pub fn batch(mut self, events: usize) -> Self {
+        self.batch = events;
+        self
+    }
+}
+
+/// A handler projection, as the model declares it ([`ModelBuilder::handler`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlerInfo {
+    pub name: String,
+    /// The aggregate types it reads.
+    pub sources: Vec<String>,
+    /// Those whose rewrites it hears.
+    pub rewrites: Vec<String>,
+    /// The most events one call carries.
+    pub batch: usize,
+}
+
 struct DecisionReg {
     name: &'static str,
     reads: Vec<&'static str>,
@@ -1092,10 +1180,16 @@ struct DecisionReg {
 
 struct ProjectionReg {
     name: &'static str,
-    database: &'static str,
+    /// Its lane: `d1:` or `pg:` for a SQL projection, `sink:` for a handler projection.
+    target: Target,
     unordered: bool,
-    sources: Vec<(&'static str, ProjectFn)>,
-    rewrites: Vec<(&'static str, ProjectRewriteFn)>,
+    /// What each aggregate's events project to; `None` for a handler projection.
+    sources: Vec<(&'static str, Option<ProjectFn>)>,
+    rewrites: Vec<(&'static str, Option<ProjectRewriteFn>)>,
+    /// A SQL projection's [`Projection::SETUP`].
+    setup: &'static [&'static str],
+    /// A handler projection's batch.
+    batch: Option<usize>,
 }
 
 struct RewriteReg {
@@ -1396,17 +1490,40 @@ impl ModelBuilder {
             unordered: false,
             _marker: PhantomData,
         });
-        self.bindings.push((
-            P::DATABASE.name(),
-            BindingKind::D1,
-            format!("projection {}", P::NAME),
-        ));
+        let database = P::DATABASE;
+        self.bindings.push((database.name(), database.kind(), format!("projection {}", P::NAME)));
         self.projections.push(ProjectionReg {
             name: P::NAME,
-            database: P::DATABASE.name(),
-            sources: builder.sources,
-            rewrites: builder.rewrites,
+            target: Target::Binding { kind: database.kind(), name: database.name().into() },
+            sources: builder.sources.into_iter().map(|(a, f)| (a, Some(f))).collect(),
+            rewrites: builder.rewrites.into_iter().map(|(a, f)| (a, Some(f))).collect(),
             unordered: builder.unordered,
+            setup: P::SETUP,
+            batch: None,
+        });
+        self
+    }
+
+    /// Keep handler projection `H` in a store the Worker writes to ([`Handler`]): each event of
+    /// the aggregates `configure` names goes down lane `sink:{H::NAME}` to the Worker's handler.
+    pub fn handler<H: Handler>(
+        mut self,
+        configure: impl FnOnce(HandlerBuilder<H>) -> HandlerBuilder<H>,
+    ) -> Self {
+        let builder = configure(HandlerBuilder {
+            sources: Vec::new(),
+            rewrites: Vec::new(),
+            batch: DEFAULT_HANDLER_BATCH,
+            _marker: PhantomData,
+        });
+        self.projections.push(ProjectionReg {
+            name: H::NAME,
+            target: Target::Sink(H::NAME.into()),
+            sources: builder.sources.into_iter().map(|a| (a, None)).collect(),
+            rewrites: builder.rewrites.into_iter().map(|a| (a, None)).collect(),
+            unordered: true,
+            setup: &[],
+            batch: Some(builder.batch),
         });
         self
     }
@@ -1678,11 +1795,21 @@ impl ModelBuilder {
             }
             for aggregate in sources.intersection(&rewritable) {
                 if !rewrites.contains(aggregate) {
-                    problem(format!(
-                        "reads {aggregate}, which can be rewritten, without a rewrite handler \
-                         (implement RewriteOf<{aggregate}> and add .rewrites::<{aggregate}>())"
-                    ));
+                    problem(match reg.batch {
+                        None => format!(
+                            "reads {aggregate}, which can be rewritten, without a rewrite handler \
+                             (implement RewriteOf<{aggregate}> and add .rewrites::<{aggregate}>())"
+                        ),
+                        Some(_) => format!(
+                            "reads {aggregate}, which can be rewritten, without a rewrite handler \
+                             (handle rewrites in its HandlerOf<{aggregate}> and add \
+                             .rewrites::<{aggregate}>())"
+                        ),
+                    });
                 }
+            }
+            if let Some(batch) = reg.batch.filter(|n| !(1..=MAX_HANDLER_BATCH).contains(n)) {
+                problem(format!("batches {batch} events (1 to {MAX_HANDLER_BATCH})"));
             }
         }
     }
@@ -1712,19 +1839,39 @@ impl ModelBuilder {
                 ObjectKind::Aggregate
                 | ObjectKind::Directory
                 | ObjectKind::Run
-                | ObjectKind::Key => None,
+                | ObjectKind::Key
+                | ObjectKind::Projection => None,
             };
         }
         let mut projecting: BTreeMap<&'static str, Vec<ProjectionSub>> = BTreeMap::new();
         let mut projections = Vec::new();
+        let mut handlers = BTreeMap::new();
+        let mut setups: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
         for reg in self.projections {
             projections.push(reg.name);
+            if let Some(batch) = reg.batch {
+                let info = HandlerInfo {
+                    name: reg.name.into(),
+                    sources: reg.sources.iter().map(|(a, _)| a.to_string()).collect(),
+                    rewrites: reg.rewrites.iter().map(|(a, _)| a.to_string()).collect(),
+                    batch,
+                };
+                handlers.insert(reg.name, info);
+            }
+            if let Target::Binding { name, .. } = &reg.target {
+                let setup = setups.entry(name.clone()).or_default();
+                for statement in reg.setup {
+                    if !setup.contains(statement) {
+                        setup.push(statement);
+                    }
+                }
+            }
             let mut rewrites: BTreeMap<&'static str, ProjectRewriteFn> =
-                reg.rewrites.into_iter().collect();
+                reg.rewrites.into_iter().filter_map(|(a, f)| Some((a, f?))).collect();
             for (aggregate, project) in reg.sources {
                 let sub = ProjectionSub {
                     name: reg.name,
-                    database: reg.database,
+                    target: reg.target.clone(),
                     project,
                     rewrite: rewrites.remove(aggregate),
                     unordered: reg.unordered,
@@ -1753,6 +1900,8 @@ impl ModelBuilder {
             policies,
             sagas,
             projections,
+            handlers,
+            setups,
             decisions: self.decisions.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
             rewrites: self.rewrites.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
             bindings,
@@ -1789,6 +1938,7 @@ fn binding_tag(kind: BindingKind) -> &'static str {
         BindingKind::D1 => "d1",
         BindingKind::R2 => "r2",
         BindingKind::StoreSecret => "store_secret",
+        BindingKind::Hyperdrive => "pg",
     }
 }
 
@@ -1802,6 +1952,9 @@ pub struct Model {
     policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     sagas: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     projections: Vec<&'static str>,
+    handlers: BTreeMap<&'static str, HandlerInfo>,
+    /// Each database's [`Projection::SETUP`] statements, by binding.
+    setups: BTreeMap<String, Vec<&'static str>>,
     decisions: BTreeMap<&'static str, Arc<dyn DecisionKit>>,
     rewrites: BTreeMap<&'static str, Arc<dyn RewriteKit>>,
     bindings: Vec<RequiredBinding>,
@@ -1919,9 +2072,11 @@ impl Model {
             ObjectKind::View => self.views.get(name),
             ObjectKind::Policy => self.policies.get(name),
             ObjectKind::Saga => self.sagas.get(name),
-            ObjectKind::Aggregate | ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key => {
-                None
-            }
+            ObjectKind::Aggregate
+            | ObjectKind::Directory
+            | ObjectKind::Run
+            | ObjectKind::Key
+            | ObjectKind::Projection => None,
         }
         .map(|kit| kit.as_ref())
     }
@@ -1946,6 +2101,9 @@ impl Model {
                 self.vault.is_some()
                     && address.name == "s"
                     && crate::sealed::check_subject(&address.key).is_ok()
+            }
+            ObjectKind::Projection => {
+                address.key == "status" && self.projections.iter().any(|p| *p == address.name)
             }
             kind => self.consumer(kind, &address.name).is_some(),
         }
@@ -2022,12 +2180,16 @@ impl Model {
         match target {
             Target::Object(address) => self.object_name(address),
             Target::Binding { kind, name } => format!("{}:{name}", binding_tag(*kind)),
+            Target::Sink(projection) => format!("sink:{projection}"),
         }
     }
 
     /// The target an outbox row names, if this model has it.
     pub fn parse_target(&self, text: &str) -> Option<Target> {
-        for kind in [BindingKind::Queue, BindingKind::D1] {
+        if let Some(projection) = text.strip_prefix("sink:") {
+            return self.handlers.contains_key(projection).then(|| Target::Sink(projection.into()));
+        }
+        for kind in [BindingKind::Queue, BindingKind::D1, BindingKind::Hyperdrive] {
             if let Some(name) =
                 text.strip_prefix(binding_tag(kind)).and_then(|r| r.strip_prefix(':'))
             {
@@ -2072,6 +2234,27 @@ impl Model {
     /// enqueue to), by name.
     pub fn bindings(&self) -> &[RequiredBinding] {
         &self.bindings
+    }
+
+    /// Handler projection `name`, if the model declares it ([`ModelBuilder::handler`]).
+    pub fn handler(&self, name: &str) -> Option<&HandlerInfo> {
+        self.handlers.get(name)
+    }
+
+    /// The name of every projection, SQL and handler alike.
+    pub fn projections(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.projections.iter().copied()
+    }
+
+    /// Every handler projection, by name.
+    pub fn handlers(&self) -> impl Iterator<Item = &HandlerInfo> {
+        self.handlers.values()
+    }
+
+    /// The [`Projection::SETUP`] statements of every projection writing to database `binding`,
+    /// in the order they were registered, each once.
+    pub fn setup(&self, binding: &str) -> &[&'static str] {
+        self.setups.get(binding).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -2304,6 +2487,7 @@ mod tests {
 
     impl Projection for Tally {
         const NAME: &'static str = "Tally";
+        type Database = crate::bindings::D1;
         const DATABASE: Binding<crate::bindings::D1> = Binding::new("DB");
     }
 
@@ -2341,14 +2525,14 @@ mod tests {
             .build()
             .unwrap();
         let kit = model.aggregate("Counter").unwrap();
-        let routes: Vec<(String, Path, Option<&str>)> =
-            kit.routes().into_iter().map(|r| (r.target, r.path, r.database)).collect();
+        let routes: Vec<(String, Path, Option<Target>)> =
+            kit.routes().into_iter().map(|r| (r.target, r.path, r.lane)).collect();
         assert_eq!(
             routes,
             vec![
                 ("view:Total".into(), Path::Merge, None),
                 ("view:Own".into(), Path::Stream, None),
-                ("projection:Tally".into(), Path::Stream, Some("DB")),
+                ("projection:Tally".into(), Path::Stream, Some(Target::d1("DB"))),
             ]
         );
         // Each route gets from `route` exactly the deliveries the commit staged for it; the
@@ -2370,6 +2554,169 @@ mod tests {
             .collect();
         assert_eq!(unrouted, vec!["policy:Echo/c-1"]);
         assert!(kit.route("view:Nope", "c-1", event).unwrap().is_empty());
+    }
+
+    const PG: Binding<crate::bindings::Postgres> = Binding::new("PG");
+
+    /// A projection into Postgres, whose integers need not fit a JavaScript number.
+    struct PgTally;
+
+    impl Projection for PgTally {
+        const NAME: &'static str = "PgTally";
+        type Database = crate::bindings::Postgres;
+        const DATABASE: Binding<crate::bindings::Postgres> = PG;
+        const SETUP: &'static [&'static str] =
+            &["CREATE TABLE IF NOT EXISTS tally (n BIGINT NOT NULL)"];
+    }
+
+    impl ProjectionOf<Counter> for PgTally {
+        fn project(e: &Envelope<CounterEvent>, sql: &mut Sql) {
+            let CounterEvent::Added { n } = e.event;
+            sql.exec("INSERT INTO tally (n) VALUES ($1)", [(i64::from(n) << 54).into()]);
+        }
+    }
+
+    struct Feed;
+
+    impl Handler for Feed {
+        const NAME: &'static str = "Feed";
+    }
+
+    #[test]
+    fn a_postgres_projection_takes_a_pg_lane_and_a_handler_projection_a_sink_lane() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .projection::<PgTally>(|p| p.of::<Counter>())
+            .handler::<Feed>(|h| h.of::<Counter>().batch(10))
+            .build()
+            .unwrap();
+        let kit = model.aggregate("Counter").unwrap();
+        let pg = Target::Binding { kind: BindingKind::Hyperdrive, name: "PG".into() };
+        let sink = Target::Sink("Feed".into());
+        let routes: Vec<(String, Path, Option<Target>, bool)> =
+            kit.routes().into_iter().map(|r| (r.target, r.path, r.lane, r.ordered)).collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("projection:PgTally".into(), Path::Stream, Some(pg.clone()), true),
+                ("projection:Feed".into(), Path::Stream, Some(sink.clone()), false),
+            ]
+        );
+        let commit = add(kit, "c-1", 3).unwrap();
+        let event = commit.events.first().unwrap().clone();
+        let source = StreamId::new("Counter", "c-1");
+        assert_eq!(
+            commit.outbox,
+            vec![
+                Outgoing {
+                    target: pg.clone(),
+                    message: Message::Project {
+                        projection: "PgTally".into(),
+                        source: source.clone(),
+                        seq: 1,
+                        statements: vec![crate::Statement::new(
+                            "INSERT INTO tally (n) VALUES ($1)",
+                            [(3i64 << 54).into()]
+                        )],
+                        marks: Vec::new(),
+                        rewritten: Vec::new(),
+                    },
+                },
+                Outgoing {
+                    target: sink.clone(),
+                    message: Message::Sink {
+                        projection: "Feed".into(),
+                        source,
+                        event: event.clone()
+                    },
+                },
+            ]
+        );
+        for out in &commit.outbox {
+            let route = out.route().unwrap();
+            assert_eq!(kit.route(&route, "c-1", &event).unwrap(), vec![out.clone()], "{route}");
+        }
+        assert_eq!(
+            (model.target_name(&pg), model.target_name(&sink)),
+            ("pg:PG".into(), "sink:Feed".into())
+        );
+        assert_eq!(model.parse_target("pg:PG"), Some(pg));
+        assert_eq!(model.parse_target("sink:Feed"), Some(sink));
+        assert_eq!((model.parse_target("pg:DB"), model.parse_target("sink:Nope")), (None, None));
+        assert_eq!(
+            model.bindings(),
+            [RequiredBinding {
+                name: "PG".into(),
+                kind: BindingKind::Hyperdrive,
+                used_by: vec!["projection PgTally".into()],
+            }]
+        );
+        assert_eq!(model.setup("PG"), ["CREATE TABLE IF NOT EXISTS tally (n BIGINT NOT NULL)"]);
+        assert!(model.setup("DB").is_empty());
+        let feed = model.handler("Feed").unwrap();
+        assert_eq!((feed.sources.as_slice(), feed.batch), (["Counter".to_string()].as_slice(), 10));
+        assert!(model.handler("PgTally").is_none());
+        assert_eq!(kit.handlers(), ["Feed"]);
+        assert_eq!(model.manifest().projections, ["Feed", "PgTally"]);
+        assert_eq!(model.plan("projection:Feed").map(|plan| plan.path), Some(Path::Stream));
+    }
+
+    struct Clash;
+
+    impl Handler for Clash {
+        const NAME: &'static str = "Tally";
+    }
+
+    struct Idle;
+
+    impl Handler for Idle {
+        const NAME: &'static str = "Idle";
+    }
+
+    struct Bulk;
+
+    impl Handler for Bulk {
+        const NAME: &'static str = "Bulk";
+    }
+
+    #[test]
+    fn a_handler_projection_reads_something_alone_under_its_name_and_hears_rewrites() {
+        let errors = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .aggregate::<Other>(|a| a.handles::<Add>().deletable())
+            .projection::<Tally>(|p| p.of::<Counter>())
+            .handler::<Clash>(|h| h.of::<Counter>())
+            .handler::<Feed>(|h| h.of::<Other>().batch(0))
+            .handler::<Idle>(|h| h.rewrites::<Counter>())
+            .handler::<Bulk>(|h| h.of::<Counter>().batch(129))
+            .build()
+            .unwrap_err();
+        let problem = |name: &str, problem: &str| DefinitionError::Projection {
+            name: name.into(),
+            problem: problem.into(),
+        };
+        assert_eq!(
+            errors,
+            vec![
+                problem("Tally", "is registered twice"),
+                problem(
+                    "Feed",
+                    "reads Other, which can be rewritten, without a rewrite handler (handle \
+                     rewrites in its HandlerOf<Other> and add .rewrites::<Other>())"
+                ),
+                problem("Feed", "batches 0 events (1 to 128)"),
+                problem("Idle", "reads no aggregates"),
+                problem("Idle", "rewrites Counter, which it does not read (add .of())"),
+                problem("Bulk", "batches 129 events (1 to 128)"),
+            ]
+        );
+        assert!(
+            Model::builder("Test")
+                .aggregate::<Counter>(|a| a.handles::<Add>().deletable())
+                .handler::<Feed>(|h| h.of::<Counter>().rewrites::<Counter>())
+                .build()
+                .is_ok_and(|model| model.handler("Feed").is_some_and(|feed| feed.batch == 100))
+        );
     }
 
     #[test]

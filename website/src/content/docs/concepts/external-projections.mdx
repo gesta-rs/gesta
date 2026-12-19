@@ -1,0 +1,130 @@
+---
+title: External projections
+description: Project events to Postgres exactly once, or to any other store at least once through a handler, in order per stream.
+sidebar:
+  order: 19
+---
+
+A [projection](/concepts/projections/) writes to D1. An external projection writes to a store
+outside Cloudflare's SQLite. The store decides the guarantee:
+
+| Tier | Store | Guarantee | Lane |
+|---|---|---|---|
+| SQL | Postgres, through Hyperdrive | exactly once, in order per stream | `pg:NAME` |
+| Handler | anything a handler can write: an HTTP API, a search index, a warehouse | at least once, in order per stream | `sink:NAME` |
+
+Both run where D1 projections run: in each source object's outbox, one lane per database or
+handler projection, drained by the object's alarm between transactions.
+
+## Postgres
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#pg-accounts"
+```
+
+A Postgres projection is a projection whose `Database` is `Postgres` and whose `DATABASE` is a
+`Binding<Postgres>`, bound to a Hyperdrive config. `project` is the same pure function, run at
+commit; its SQL uses Postgres's `$1`, `$2`, … placeholders. Gesta never rewrites a projection's
+SQL.
+
+Each delivery is one Postgres transaction: gesta's fence advances the checkpoint of (projection,
+stream) to the event's `seq`, then the event's statements run. A delivery sent again meets the
+fence and is refused whole, so the statements need not be idempotent. The checkpoints live in
+`gesta_projections`, in the projection's own database, as on D1.
+
+The schema is the app's. `SETUP` lists idempotent statements that create what the projection
+writes to. Gesta runs them only when a batch fails because a table is missing, under an advisory
+lock, then runs the batch again. Gesta's own tables are made the same way.
+
+Parameters travel as text with no declared type, so Postgres reads each as its place needs: an
+integer into a `bigint` column, JSON text into `jsonb`, a number into `to_timestamp`.
+
+## Handlers
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#feed"
+```
+
+A handler projection is declared in the model with its sources and its batch size:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#register-feed"
+```
+
+The model names it; the platform supplies what writes it. A `HandlerOf<A>` receives up to `batch`
+events of one stream per call, in order, upcast and typed, each with a key
+`{projection}/{stream}/{seq}` that is the same at every delivery. A store dedupes by the key, or
+takes `seq` as the document's version.
+
+`HttpHandler` is built in: it posts each batch as JSON to a URL, through `Fetch`, which a Worker
+and memory both implement, so the handler can live in the domain crate. Any other store gets a
+handler of its own ([Writing a handler](/guides/writing-a-handler/)).
+
+A Worker hands its handlers to `export_model!`:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#handlers"
+```
+
+A handler answers `Ok`, `SinkError::Unavailable` (the store did not answer, or asked to wait: no
+attempt is counted) or `SinkError::Refused` (counts an attempt). A refused call is sent again one
+entry at a time, so the entry at fault is found. After `max_attempts` (10) that entry is
+dead-lettered and its stream's lane **stops**: nothing more of that stream is sent until an
+operator replays the entry or skips it. The store never sees a gap.
+
+## Failures
+
+A database that does not answer is not an item's fault. Its lane waits, 1 s doubling to 5 min,
+and counts no attempt, for as long as the database is away. A database that refuses an item counts
+an attempt; after 10 the item is dead-lettered and skipped, as on D1.
+
+Three dead letters in a row in one lane, with nothing applied between them, open its **breaker**:
+nothing more is dead-lettered, and the head is retried every 5 min until a batch applies. A run of
+refusals usually means the database, not the events, is wrong.
+
+Each projection has a **status object** that lists the streams whose lanes are stopped and whose
+breakers are open, up to 1,000:
+
+```bash
+cargo run -p bank-infra -- projection status Feed
+cargo run -p bank-infra -- projection replay Feed --stream Account/ann.1
+cargo run -p bank-infra -- projection skip Feed --all
+```
+
+A replay gives the stopped entry fresh attempts and drops its dead letter; a skip keeps the dead
+letter and moves on. Events waiting behind a stopped lane count toward the source's
+[storage budget](/concepts/history-and-storage/).
+
+An outage is not in the status object. A database or store that does not answer shows only as reads
+after a token answering 202, and as events waiting in the sources' outboxes.
+
+## Read your write
+
+A receipt's [token](/concepts/consistency-tokens/) lists the projections its commit reached.
+`caught_up::<P>(&token)` (a SQL projection) and `handled::<H>(&token)` (a handler) wait until every
+source in the token has delivered the projection's entries up to its mark:
+
+```rust snippet="examples/bank/bank-domain/tests/feed.rs#feed-handled"
+```
+
+Over HTTP, `GET /projection/{name}?after=TOKEN` answers 200 once delivered and 202 when the wait
+ends first, with the stopped stream if one is why.
+
+## Order, history and sealed values
+
+- Each stream arrives in order. Unrelated streams arrive in any order. On Postgres, an effect waits
+  for its causes, as on D1 ([Ordering](/concepts/ordering/)); a handler has no such guard.
+- A decision's parts reach an external store one by one, so the store can show part of a
+  decision.
+- A projection added after history exists is filled from it, archived segments included
+  ([Backfill](/concepts/backfill/)). For a handler, clearing the store first is the app's job.
+- A rewrite reaches both tiers: Postgres through the projection's `RewriteOf` handler, a handler
+  through `rewrite`, which hears each event it was sent that changed, old and new
+  ([Rewriting history](/concepts/rewriting-history/)).
+- [Sealed values](/concepts/sealed-values/) leave as boxes, so `forget` makes the store's copy
+  unreadable too.
+
+## Testing
+
+Memory runs both tiers. Postgres projections run on a real Postgres, one container per test
+process through testcontainers (Docker), with a database per `Memory`. Handlers run as the
+platform gives them: `Memory::with_handlers` takes the same `Handlers` a Worker builds, and
+`FakeEndpoint` stands in for an HTTP store, failing, losing answers and applying part of a batch
+on request. A memory given no handlers keeps what each handler projection is sent itself, once per
+key: `Memory::sink(name)`.

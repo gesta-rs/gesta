@@ -482,3 +482,66 @@ fn a_client_cannot_send_a_box_so_boxes_move_only_where_the_model_moves_them() {
     }
     assert_eq!(memory.events(&StreamId::new("Member", "m-2")).unwrap().len(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------------------------
+
+struct Roster;
+
+impl gesta_core::Handler for Roster {
+    const NAME: &'static str = "Roster";
+}
+
+/// Each entry it was sent, as JSON.
+#[derive(Clone, Default)]
+struct Sent(std::rc::Rc<std::cell::RefCell<Vec<Json>>>);
+
+impl gesta_host::handlers::HandlerOf<Member> for Sent {
+    type For = Roster;
+
+    async fn write(
+        &self,
+        batch: &[gesta_host::handlers::Entry<MemberEvent>],
+    ) -> Result<(), gesta_host::handlers::SinkError> {
+        for entry in batch {
+            self.0.borrow_mut().push(serde_json::to_value(&entry.envelope.event).unwrap());
+        }
+        Ok(())
+    }
+
+    async fn rewrite(
+        &self,
+        _: &[gesta_host::handlers::RewriteEntry<MemberEvent>],
+    ) -> Result<(), gesta_host::handlers::SinkError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_handler_is_sent_boxes_that_open_until_the_subject_is_forgotten() {
+    let sent = Sent::default();
+    let model = builder()
+        .vault(gesta_core::Vault::root(ROOT))
+        .handler::<Roster>(|h| h.of::<Member>())
+        .build()
+        .unwrap();
+    let handlers = gesta_host::handlers::Handlers::new().with::<Member, _>(sent.clone());
+    let memory = Memory::new(model).with_handlers(handlers).unwrap();
+    accepted(send(&memory, "m-1", "c-1", &join("Ada Lovelace")));
+    memory.settle().unwrap();
+
+    let entries = sent.0.borrow().clone();
+    assert_eq!(entries.len(), 1);
+    let name = &entries[0]["name"][SEALED];
+    assert!(name["box"].as_str().unwrap().starts_with("v1."), "{}", entries[0]);
+    assert!(!entries[0].to_string().contains("Ada Lovelace"));
+    let boxed: Sealed<String> = serde_json::from_value(entries[0]["name"].clone()).unwrap();
+    let opened = pollster::block_on(gesta_host::DomainExt::reveal_one(&memory, &boxed)).unwrap();
+    assert_eq!(opened, Ok(Revealed::Value("Ada Lovelace".to_string())));
+
+    accepted(send(&memory, "m-1", "c-2", &Erase { reason: None, refuse: false }));
+    memory.settle().unwrap();
+    let opened = pollster::block_on(gesta_host::DomainExt::reveal_one(&memory, &boxed)).unwrap();
+    assert_eq!(opened, Ok(Revealed::Forgotten));
+}

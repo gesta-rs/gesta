@@ -7,6 +7,18 @@
 //! aggregate but `Profile` can be watched, and the events of every view but `Profiles`, so the
 //! suite sees each hook refuse one with `403`. Ledgers and profiles may be rewritten, and
 //! profiles deleted: a ledger's delete is refused.
+//!
+//! The `Recorded` handler projection posts through the built-in `HttpHandler` to the `Recorder`
+//! Durable Object (one object, every stream), never over the network. `GET /recorder/held?stream=`
+//! answers the seqs it holds of a stream, in the order each first arrived, and
+//! `POST /recorder/refuse?key=&refused=true|false` makes it refuse (`422`) every call holding an
+//! entry, or take it again.
+//!
+//! Built with `postgres` (`wrangler.postgres.toml`), the fixture also projects ledgers to
+//! Postgres through the Hyperdrive binding `PG`, and `GET /pg/balances?ledger=` answers the
+//! ledger's row (`null` before it has one).
+
+mod recorder;
 
 use gesta_cloudflare::{Client, Router};
 use gesta_conformance::fixture::{
@@ -16,7 +28,11 @@ use gesta_conformance::fixture::{
 use gesta_core::{Address, Aggregate, ObjectKind, View};
 use worker::{Context, Env, Request, Response, Result, event};
 
-gesta_cloudflare::export_model!(class = ConformanceDomain, model = fixture::model);
+gesta_cloudflare::export_model!(
+    class = ConformanceDomain,
+    model = fixture::model,
+    handlers = recorder::handlers,
+);
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -26,6 +42,13 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     };
     if req.path() == "/id" {
         return object_id(&client, &req);
+    }
+    if req.path().starts_with("/recorder/") {
+        return recorder::forward(&env, req).await;
+    }
+    #[cfg(feature = "postgres")]
+    if req.path() == "/pg/balances" {
+        return balances(&env, &req).await;
     }
     let profile = <Profile as Aggregate>::NAME;
     let profiles = <Profiles as View>::NAME;
@@ -42,6 +65,27 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         })
         .serve(req)
         .await
+}
+
+/// `GET /pg/balances?ledger=`: the ledger's row of [`fixture::Balances`] in Postgres, or `null`.
+#[cfg(feature = "postgres")]
+async fn balances(env: &Env, req: &Request) -> Result<Response> {
+    let url = req.url()?;
+    let Some(ledger) = url.query_pairs().find(|(k, _)| k == "ledger").map(|(_, v)| v.into_owned())
+    else {
+        return Response::error("ledger is required", 400);
+    };
+    let sql = format!(
+        "SELECT credited, debited, entries FROM {} WHERE ledger = $1",
+        fixture::BALANCES_TABLE
+    );
+    let statement = gesta_core::Statement::new(&sql, [ledger.into()]);
+    match gesta_cloudflare::postgres_query(env, fixture::PG.name(), &statement).await {
+        Ok(rows) => Response::from_json(&rows.into_iter().next()),
+        // Before the first delivery made the table, the ledger has no row.
+        Err(error) if error.contains("42P01") => Response::from_json(&serde_json::Value::Null),
+        Err(error) => Response::error(error, 500),
+    }
 }
 
 fn object_id(client: &Client, req: &Request) -> Result<Response> {

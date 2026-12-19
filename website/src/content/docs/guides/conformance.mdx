@@ -20,7 +20,11 @@ moves money between two ledgers within a deadline. A `Profile` aggregate keeps
 [sealed values](/concepts/sealed-values/): a name under its own subject, notes under named
 subjects. A `Shredder` policy forgets a note's owner when they leave, and a `Profiles` view shows
 both. A `Settle` [decision](/concepts/decisions/) moves money between two ledgers at once, sent by
-clients, by a `Settler` policy and by an `Escrow` saga. It archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAULT_ROOT`.
+clients, by a `Settler` policy and by an `Escrow` saga. Ledgers can be rewritten and profiles
+deleted. A `Recorded` [handler projection](/concepts/external-projections/) sends ledgers' events to
+a recorder, in batches of 4. With the crate's `postgres` feature, a `Balances` projection also
+adds each ledger's credits and debits to its row in Postgres, through the binding `PG`. It
+archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAULT_ROOT`.
 
 | scenario | checks |
 |---|---|
@@ -53,6 +57,20 @@ clients, by a `Settler` policy and by an `Escrow` saga. It archives old history 
 | `a_resent_decision_answers_its_receipt_and_a_rejection_writes_nothing` | a resent decision answers its receipt, another decision under its id is refused, and a rejection writes nothing at any ledger |
 | `a_policy_and_a_saga_send_decisions_and_the_saga_hears_each_outcome` | a policy's decision commits once; a saga hears its decision's reply, and its rejection |
 | `racing_decisions_each_commit_whole_or_not_at_all` | decisions and commands racing at one ledger each commit whole or answer 503, and no read shows part of a decision |
+| `a_state_watch_sees_each_change_and_resumes_from_its_cursor` | a view key's watch gets a state frame per change, and one opened from its cursor sends only what came after |
+| `an_events_watch_replays_a_view_keys_inbox_then_follows` | an events watch replays the key's inbox, sends `live`, then follows |
+| `an_aggregate_is_watched_in_both_modes` | an aggregate's state and events watches |
+| `a_state_watch_after_a_token_starts_caught_up` | a watch opened after a token waits for it, and its first frame says `caught_up` |
+| `a_watch_answers_ping_and_refuses_what_it_cannot_serve` | `ping` answers `pong`; a bad mode or cursor, and an object that cannot be watched, are refused |
+| `a_rewrite_clears_a_field_in_history_and_a_resend_answers_its_receipt` | a rewrite changes stored events, and a resend under its id answers the same receipt |
+| `a_rewrite_the_aggregate_lacks_is_not_found` | a rewrite the aggregate lacks, and a delete of one not `.deletable()`, answer 404 |
+| `a_rewrite_drops_events_and_the_view_they_reached_refolds` | a rewrite drops a profile's notes; its state keeps its name and version, and the view refolds without them |
+| `a_delete_empties_an_instance_and_forgets_its_own_subject` | a delete leaves the instance initial, its version kept, its own subject forgotten |
+| `a_policy_deletes_through_the_outbox` | a policy's delete reaches the instance through the outbox |
+| `a_saga_rewrites_then_deletes_and_hears_each_outcome` | a saga's rewrite and delete each answer it once |
+| `a_handler_hears_each_stream_in_order_and_once` | the recorder holds each ledger's events once, in order, and a read after the token waits for them |
+| `a_refused_entry_stops_its_lane_until_replayed_or_skipped` | an entry the recorder refuses stops its ledger's lane, shown in the projection's status, and a read after the token is not caught up; a replay sends it again and drops its dead letter, and a skip moves past it, its dead letter kept |
+| `postgres_applies_each_event_once` | `postgres` builds only: once a read after each ledger's token is caught up, Postgres holds each ledger's credits, debits and entry count exactly, whatever deliveries failed or lost their answer |
 | `nothing_was_dead_lettered` | runs last: no other scenario dead-lettered a message |
 
 Every id a run uses starts with the harness's run id, so runs against a deployment that keeps its
@@ -73,6 +91,9 @@ A platform joins the suite with a client of the fixture model, a
 | `backfill(target)`, `backfill_status(target)` | start a backfill run, and read where it stands |
 | `touch(targets)` | wake objects by their platform id |
 | `read_revealed(target)` | a view key with its sealed values revealed; over HTTP, `GET /view/{view}/{key}?reveal=1` |
+| `recorded(stream)`, `refuse(key, refused)` | the seqs the recorder holds of a stream; make it refuse an entry, or take it again |
+| `projection_status(name)`, `resume(name, stream, replay)` | a projection's [status object](/concepts/external-projections/); replay or skip a stopped lane |
+| `balances(ledger)` | the ledger's row of `Balances` in Postgres; over HTTP, the Worker's `GET /pg/balances?ledger=` |
 | `patience()` | how many settle-and-check rounds an eventual check gets; default 1 |
 | `run_id()` | the prefix for every id this run touches |
 
@@ -93,6 +114,13 @@ must have drained.
 
 ```bash
 cargo test -p gesta-conformance --test memory
+```
+
+With `--features postgres`, `Balances` joins the model and its scenario the run, against a
+Postgres that testcontainers starts in Docker (`postgres:17-alpine`):
+
+```bash
+cargo test -p gesta-conformance --features postgres --test memory
 ```
 
 ## Over HTTP
@@ -128,10 +156,21 @@ after a token through `GET /view/{view}/{key}?after=`. It finds dead letters thr
 `GET /_gesta/dead/...`, asking each ledger and saga that sent messages in the run. `wait` sleeps.
 After the scenarios, it waits for every outbox the run touched to drain.
 
-The same file has three more checks of the Worker. One shows that a panic in `decide` costs one
+The conformance Worker hosts its own recorder: a Durable Object, `Recorder`, that the `Recorded`
+handler reaches through a `Fetch` over its stub. `GET /recorder/held?stream=` and
+`POST /recorder/refuse` serve the harness. In memory, `FakeEndpoint` plays the recorder.
+
+The Worker's Postgres build runs from `wrangler.postgres.toml`, against a Postgres in Docker whose
+connection string wrangler takes from `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG`; the
+file's comments give the commands. Run the suite with `--features postgres` to include the
+Postgres scenario.
+
+The same file has five more checks of the Worker. One shows that a panic in `decide` costs one
 request, answered with 500 or 503 well inside the call timeout, and leaves the object working.
 Another shows that a read after a token waits for the delivery. The third shows that a token too
-large to list its marks answers a read at once and still orders a command sent after it.
+large to list its marks answers a read at once and still orders a command sent after it. The
+last two show the router refusing watches it cannot serve, and serving the rewrites its hook
+allows.
 
 To run the suite under injected faults, see [Chaos runs](/guides/chaos-runs/).
 

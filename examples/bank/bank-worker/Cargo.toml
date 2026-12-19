@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 bank-domain = { workspace = true }
 gesta-cloudflare = { workspace = true }
 gesta-core = { workspace = true }
+gesta-host = { workspace = true }
 serde_json = { workspace = true }
 worker = { workspace = true }
 
@@ -23,3 +24,6 @@ rev2 = ["bank-domain/rev2"]
 late-consumers = []
 # Seal deposits' notes, with the `SealNotes` rewrite (`BANK_FEATURES=late-consumers,sealed-notes`).
 sealed-notes = ["bank-domain/sealed-notes"]
+# Project accounts to Postgres through the `PG` Hyperdrive binding, and serve `/pg/accounts`
+# (`BANK_POSTGRES_URL`, or `BANK_POSTGRES_LOCAL` under `dev`).
+postgres = ["bank-domain/postgres", "gesta-cloudflare/postgres"]

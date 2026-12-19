@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! BANK_ARCHIVE_KEEP=4 BANK_SEGMENT_ROWS=5 cargo run -p bank-infra -- dev --stage m8 --port 8798
+//! BANK_RECORDER_URL=http://127.0.0.1:8789 \
+//!   cargo run -p bank-infra -- dev --stage m8 --worker recorder --port 8789
 //! BANK_URL=http://127.0.0.1:8798 BANK_BACKFILL_RUN=b1 \
 //!   cargo test -p bank-e2e --test backfill -- --ignored write_history
 //! # Restart the Worker with the late consumers, over the same local state:
@@ -20,7 +22,9 @@
 //! starts the runs unless `BANK_BACKFILL_TRAFFIC=false`, when the admin route does;
 //! `BANK_PATIENCE_SECS` (default 1,800) bounds the wait. The check compares every late
 //! consumer's keys with a replay of the history the bank stored, read back through
-//! `/_gesta/events`. Add `-- --var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to
+//! `/_gesta/events`: the handler projection `Audit` too, whose entries the recorder
+//! (`BANK_RECORDER_URL`, default `http://127.0.0.1:8789`, running through both phases) must hold
+//! in each account's order. Add `-- --var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to
 //! the second `dev` for chaos.
 
 use std::{
@@ -33,7 +37,8 @@ use bank_domain::{Account, AccountEvent, AccountTotals, Line, Totals, owner_of};
 use gesta_core::{Envelope, StoredEvent, StreamId, ViewOf};
 use serde_json::{Value, json};
 
-const LATE: [&str; 3] = ["view/OwnerActivity", "view/AccountTotals", "projection/Movements"];
+const LATE: [&str; 4] =
+    ["view/OwnerActivity", "view/AccountTotals", "projection/Movements", "projection/Audit"];
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
@@ -101,6 +106,25 @@ impl Bank {
         let (status, body) = self.call("GET", path, None, None);
         assert_eq!(status, 200, "GET {path}: {body}");
         body
+    }
+
+    /// What the recorder holds of account `id` from `Audit`: (seq, kind), in the order each
+    /// first arrived.
+    fn recorded(&self, id: &str) -> Vec<(u64, String)> {
+        let recorder =
+            std::env::var("BANK_RECORDER_URL").unwrap_or_else(|_| "http://127.0.0.1:8789".into());
+        let url = format!(
+            "{}/entries?stream=Account/{id}&projection=Audit",
+            recorder.trim_end_matches('/')
+        );
+        let mut request = self.agent.get(&url);
+        if let Some(authorization) = &self.authorization {
+            request = request.header("authorization", authorization);
+        }
+        let response = request.call().unwrap_or_else(|e| panic!("the recorder's {id}: {e}"));
+        let rows: Vec<Value> = response.into_body().read_json().unwrap();
+        let kind = |row: &Value| row["kind"].as_str().unwrap_or_default().to_string();
+        rows.iter().map(|row| (row["seq"].as_u64().unwrap_or(0), kind(row))).collect()
     }
 
     /// Every event of `id`, archived segments first, page by page.
@@ -182,6 +206,8 @@ struct Replay {
     totals: BTreeMap<String, Totals>,
     activity: BTreeMap<String, Vec<Line>>,
     movements: BTreeMap<String, Vec<Value>>,
+    /// Each account's events as `Audit` must hold them: (seq, kind), in order.
+    audit: BTreeMap<String, Vec<(u64, String)>>,
     events: usize,
 }
 
@@ -198,11 +224,14 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
         totals: BTreeMap::new(),
         activity: BTreeMap::new(),
         movements: BTreeMap::new(),
+        audit: BTreeMap::new(),
         events: 0,
     };
     for (id, history) in histories {
         let mut totals = Totals::default();
         let mut rows = Vec::new();
+        let audit = history.iter().map(|stored| (stored.seq, stored.kind.clone())).collect();
+        replay.audit.insert(id.clone(), audit);
         for stored in history {
             replay.events += 1;
             let event: AccountEvent = serde_json::from_value(stored.payload.clone()).unwrap();
@@ -231,9 +260,12 @@ fn replay(bank: &Bank, accounts: &[String]) -> Replay {
                 }
             };
             if let Some(amount) = amount {
+                // A deposit's note, as the ledger keeps it: the text, in the builds this suite
+                // runs (not `sealed-notes`), or null.
+                let note = stored.payload.get("note").cloned().unwrap_or(Value::Null);
                 rows.push(json!({
                     "account": id, "seq": stored.seq, "kind": stored.kind, "amount": amount,
-                    "counterparty": counterparty,
+                    "counterparty": counterparty, "note": note,
                 }));
             }
             let line = Line { account: id.clone(), seq: stored.seq, stamp: envelope.hlc, event };
@@ -292,6 +324,18 @@ fn differences(bank: &Bank, replay: &Replay) -> Vec<String> {
                 "movements of {id}: {} rows, replay {}",
                 rows,
                 replay.movements[*id].len()
+            ));
+        }
+    });
+    let audits: Vec<_> = replay.audit.iter().collect();
+    in_parallel(&audits, |_, (id, expected)| {
+        let held = bank.recorded(id);
+        if held != **expected {
+            let first = held.iter().zip(expected.iter()).position(|(a, b)| a != b);
+            note(format!(
+                "Audit of {id}: {} entries, replay {}; first difference at {first:?}",
+                held.len(),
+                expected.len()
             ));
         }
     });

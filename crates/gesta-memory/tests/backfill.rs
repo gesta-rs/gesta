@@ -98,6 +98,7 @@ struct Adds;
 
 impl Projection for Adds {
     const NAME: &'static str = "Adds";
+    type Database = D1;
     const DATABASE: Binding<D1> = DB;
 }
 

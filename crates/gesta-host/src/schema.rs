@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `gesta_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// What brings an object at an older schema up to date: (version reached, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
@@ -471,6 +471,29 @@ pub(crate) const STATEMENTS: &[&str] = &[
         rewrite TEXT NOT NULL,
         at INTEGER NOT NULL,
         PRIMARY KEY (source, rewrite)
+    )",
+    // Sources: a lane in trouble. `unavailable` counts failures in a row while its target was
+    // away (no attempts); `dead_in_row` dead letters in a row with nothing applied between them,
+    // and `open_since` when they opened its breaker (`d1:` and `pg:` lanes). No row: all is well.
+    "CREATE TABLE IF NOT EXISTS gesta_lanes (
+        lane TEXT PRIMARY KEY,
+        dead_in_row INTEGER NOT NULL DEFAULT 0,
+        unavailable INTEGER NOT NULL DEFAULT 0,
+        open_since INTEGER,
+        stopped_id INTEGER,
+        stopped_at INTEGER,
+        stopped_error TEXT
+    )",
+    // Projections' status objects: each source lane in trouble, `stopped` (`seq` its entry) or
+    // `open` (a breaker), as its source reported it.
+    "CREATE TABLE IF NOT EXISTS gesta_status (
+        stream TEXT NOT NULL,
+        lane TEXT NOT NULL,
+        state TEXT NOT NULL,
+        seq INTEGER,
+        error TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        PRIMARY KEY (stream, lane)
     )",
     // Everyone: messages that could not be delivered.
     "CREATE TABLE IF NOT EXISTS gesta_dead (

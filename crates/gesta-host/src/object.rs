@@ -1,7 +1,7 @@
 use std::{borrow::Cow, cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use gesta_core::{
-    Address, AggregateKit, ConsumerKit, Control, EventMeta, HandleInput, Handled, Json,
+    Address, AggregateKit, ConsumerKit, Control, EventMeta, HandleInput, Handled, Json, LaneEvent,
     MAX_OBJECT_NAME_LEN, Message, Millis, Model, ObjectKind, Outcome, Outgoing, Queued,
     RecordInput, SagaRecord, SendMeta, StoredEvent, StreamId, TimerOp, check_command_id,
     directory::Shape, fingerprint, hlc,
@@ -21,15 +21,18 @@ mod merge;
 mod park;
 mod rewrite;
 mod rewritten;
+mod status;
 mod watch;
 
 pub use discover::{Cursor, DiscoverStep};
 pub use merge::{MergeStep, PullStep};
 pub use rewrite::{RewriteStep, SegmentPut};
+pub use status::{LaneStatus, ProjectionStatus, STATUS_ROWS};
 
 use crate::{
-    CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary, HostError,
-    Lane, LaneReport, Note, Receipt, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
+    Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary,
+    HostError, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt, Resume, Row,
+    SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
     schema::{INDEXES, STATEMENTS, UPGRADES},
 };
 
@@ -78,6 +81,10 @@ pub struct Limits {
     /// First retry delay; doubles per attempt up to `max_backoff`.
     pub base_backoff: Millis,
     pub max_backoff: Millis,
+    /// Dead letters in a row, in one `d1:` or `pg:` lane with nothing applied between them, that
+    /// open the lane's breaker. While it is open nothing more is dead-lettered: the head is tried
+    /// every `max_backoff` without counting attempts, until a batch applies.
+    pub breaker_dead: u32,
     /// Largest JSON value (state, event, reply) stored in one row. Durable Object SQLite refuses
     /// strings over 8 MB; this leaves room for a row's other columns and for the outbox message
     /// (and a view's inbox row) that carries an event.
@@ -177,6 +184,7 @@ impl Default for Limits {
             max_attempts: 10,
             base_backoff: 1_000,
             max_backoff: 5 * 60 * 1_000,
+            breaker_dead: 3,
             max_value_bytes: 4_000_000,
             max_message_bytes: 7_000_000,
             lane_bytes: 8_000_000,
@@ -303,8 +311,26 @@ pub enum LocalStep {
 enum Failed {
     /// "Not yet": retried later, no attempt counted.
     Deferred,
+    /// The target was away: backing off, no attempt counted.
+    Unavailable,
     Retrying,
+    /// Refused while the lane's breaker is open: tried again in `max_backoff`, no attempt.
+    Held,
     Dead(DeadLetter),
+}
+
+/// A handler projection's lane prefix ([`crate::handlers`]).
+const SINK: &str = "sink:";
+
+/// A `d1:` or `pg:` lane: one whose breaker counts dead letters.
+fn has_breaker(lane: &str) -> bool {
+    lane.starts_with("d1:") || lane.starts_with("pg:")
+}
+
+/// Whether an outbox body is a [`Message::Skipped`]: a dead letter's stand-in, which applies
+/// nothing. Messages are internally tagged, and serde writes the tag first.
+fn is_skipped(body: &str) -> bool {
+    body.starts_with(r#"{"type":"skipped""#)
 }
 
 /// A method's result plus the alarm the platform must arm in the same transaction.
@@ -959,7 +985,20 @@ impl Object {
                     message: "projection statements",
                 })
             }
+            (_, Message::Sink { .. } | Message::RewriteSink { .. }) => {
+                Err(HostError::WrongMessage {
+                    object: self.name.clone(),
+                    message: "a handler projection's entry",
+                })
+            }
             (_, Message::Control { control }) => self.control(conn, control, now),
+            (ObjectKind::Projection, Message::Lane { source, lane, event, at, .. }) => {
+                self.lane_reported(conn, source, lane, event, *at)
+            }
+            (_, Message::Lane { .. }) => Err(HostError::WrongMessage {
+                object: self.name.clone(),
+                message: "a lane's report to a projection",
+            }),
             (
                 ObjectKind::View,
                 Message::Rewritten { source, rewrite, ordinal, entries, dropped_through, done },
@@ -1136,7 +1175,8 @@ impl Object {
     fn rearm_drain(&self, conn: &dyn SqlConn, now: Millis) -> Result<u64, HostError> {
         let next = conn.query(
             "SELECT MIN(o.next_at), (SELECT COUNT(*) FROM gesta_outbox) FROM gesta_outbox o
-             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)",
+             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
+               AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)",
             &[],
         )?;
         let row = next.first().ok_or_else(|| HostError::corrupt("outbox summary"))?;
@@ -1161,7 +1201,8 @@ impl Object {
     fn next_unheld(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
         let heads = conn.query(
             "SELECT o.lane, o.next_at FROM gesta_outbox o
-             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)",
+             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
+               AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)",
             &[],
         )?;
         let mut next: Option<Millis> = None;
@@ -1226,12 +1267,12 @@ impl Object {
     fn fail_row(
         &self,
         conn: &dyn SqlConn,
-        id: i64,
-        error: &str,
-        retryable: bool,
-        defer: Option<Millis>,
+        failure: &LaneFailure,
         now: Millis,
+        changes: &mut Vec<LaneChange>,
     ) -> Result<Option<Failed>, HostError> {
+        let LaneFailure { id, ref error, retryable, defer, unavailable } = *failure;
+        let error = error.as_str();
         let rows = conn.query(
             "SELECT target, body, attempts, lane FROM gesta_outbox WHERE id = ?1",
             &[id.into()],
@@ -1240,15 +1281,74 @@ impl Object {
         let cols = Cols::new(row, "outbox row");
         // A decision's outcome is never given up on: a participant without it stays held.
         let outcome = cols.str(3)?.starts_with(decide::DECIDED_LANE);
+        let lane = cols.str(3)?.to_string();
         if let Some(wait) = defer {
             // "Not yet" (the target is full, or refolding): wait, but it is no attempt.
-            conn.exec(
-                "UPDATE gesta_outbox SET next_at = ?1, last_error = ?2 WHERE id = ?3",
-                &[SqlValue::int(now.saturating_add(wait)), error.into(), id.into()],
-            )?;
+            self.put_off(conn, id, error, now.saturating_add(wait))?;
             return Ok(Some(Failed::Deferred));
         }
+        if unavailable {
+            // The target was away: no fault of the message. Back off for as long as it stays
+            // away, 1 s doubling to `max_backoff`.
+            let away = conn.query(
+                "INSERT INTO gesta_lanes (lane, unavailable) VALUES (?1, 1)
+                 ON CONFLICT (lane) DO UPDATE SET unavailable = unavailable + 1
+                 RETURNING unavailable",
+                &[lane.as_str().into()],
+            )?;
+            let away = away.first().map(|row| Cols::new(row, "lane").u64(0)).transpose()?;
+            let away = u32::try_from(away.unwrap_or(1)).unwrap_or(u32::MAX);
+            self.put_off(conn, id, error, now.saturating_add(self.limits.backoff(away)))?;
+            return Ok(Some(Failed::Unavailable));
+        }
+        let open = has_breaker(&lane) && self.breaker_open(conn, &lane)?;
+        if open && retryable {
+            // The breaker is open: nothing more is dead-lettered, and the head waits.
+            self.put_off(conn, id, error, now.saturating_add(self.limits.max_backoff))?;
+            return Ok(Some(Failed::Held));
+        }
         let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
+        if lane.starts_with(SINK) && (!retryable || attempts >= self.limits.max_attempts) {
+            // A handler's store never sees a gap: the entry is dead-lettered, but stays, and its
+            // lane stops behind it until it is replayed or skipped.
+            let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
+            conn.exec(
+                "INSERT INTO gesta_dead (target, body, attempts, error, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &[
+                    target.as_str().into(),
+                    body.as_str().into(),
+                    attempts.into(),
+                    error.into(),
+                    SqlValue::int(now),
+                ],
+            )?;
+            conn.exec(
+                "UPDATE gesta_outbox SET attempts = ?1, last_error = ?2 WHERE id = ?3",
+                &[attempts.into(), error.into(), id.into()],
+            )?;
+            conn.exec(
+                "INSERT INTO gesta_lanes (lane, stopped_id, stopped_at, stopped_error)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (lane) DO UPDATE SET stopped_id = excluded.stopped_id,
+                   stopped_at = excluded.stopped_at, stopped_error = excluded.stopped_error",
+                &[lane.as_str().into(), id.into(), SqlValue::int(now), error.into()],
+            )?;
+            let seq = match serde_json::from_str::<Message>(&body) {
+                Ok(Message::Sink { event, .. }) => event.seq,
+                Ok(Message::RewriteSink { seq, .. }) => seq,
+                _ => 0,
+            };
+            let stopped = LaneEvent::Stopped { seq, error: error.to_string() };
+            self.report_lane(conn, &lane, stopped, now)?;
+            changes.push(LaneChange { lane, change: Change::Stopped });
+            return Ok(Some(Failed::Dead(DeadLetter {
+                target,
+                message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
+                attempts,
+                error: error.to_string(),
+            })));
+        }
         if !outcome && (!retryable || attempts >= self.limits.max_attempts) {
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
             conn.exec(
@@ -1264,6 +1364,27 @@ impl Object {
             )?;
             conn.exec("DELETE FROM gesta_outbox WHERE id = ?1", &[id.into()])?;
             self.skip_in_place(conn, id, &target, &body, error, now)?;
+            // A refusal that ran out of attempts counts toward the lane's breaker. A message
+            // refused for good (a cause dead-lettered) is the database answering, not failing.
+            if retryable && has_breaker(&lane) {
+                let row = conn.query(
+                    "INSERT INTO gesta_lanes (lane, dead_in_row) VALUES (?1, 1)
+                     ON CONFLICT (lane) DO UPDATE SET dead_in_row = dead_in_row + 1
+                     RETURNING dead_in_row",
+                    &[lane.as_str().into()],
+                )?;
+                let in_row = row.first().map(|row| Cols::new(row, "lane").u64(0)).transpose()?;
+                if in_row.unwrap_or(0) >= u64::from(self.limits.breaker_dead) {
+                    conn.exec(
+                        "UPDATE gesta_lanes SET open_since = ?2
+                         WHERE lane = ?1 AND open_since IS NULL",
+                        &[lane.as_str().into(), SqlValue::int(now)],
+                    )?;
+                    let opened = LaneEvent::BreakerOpened { error: error.to_string() };
+                    self.report_lane(conn, &lane, opened, now)?;
+                    changes.push(LaneChange { lane: lane.clone(), change: Change::BreakerOpened });
+                }
+            }
             return Ok(Some(Failed::Dead(DeadLetter {
                 target,
                 message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
@@ -1281,6 +1402,192 @@ impl Object {
             ],
         )?;
         Ok(Some(Failed::Retrying))
+    }
+
+    /// Retry outbox row `id` at `at`, without counting an attempt.
+    fn put_off(
+        &self,
+        conn: &dyn SqlConn,
+        id: i64,
+        error: &str,
+        at: Millis,
+    ) -> Result<(), HostError> {
+        conn.exec(
+            "UPDATE gesta_outbox SET next_at = ?1, last_error = ?2 WHERE id = ?3",
+            &[SqlValue::int(at), error.into(), id.into()],
+        )?;
+        Ok(())
+    }
+
+    fn stopped(&self, conn: &dyn SqlConn, lane: &str) -> Result<bool, HostError> {
+        let rows = conn.query(
+            "SELECT 1 FROM gesta_lanes WHERE lane = ?1 AND stopped_id IS NOT NULL",
+            &[lane.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Replay or skip the entry that stopped `sink:` lane `lane` ([`Resume`]), and drain again.
+    /// [`HostError::NotStopped`] if the lane is not stopped.
+    pub fn resume_lane(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        resume: Resume,
+        now: Millis,
+    ) -> Result<Applied<LaneChange>, HostError> {
+        self.guard(|| {
+            let not_stopped = || HostError::NotStopped { lane: lane.to_string() };
+            if !self.exists(conn)? {
+                return Err(not_stopped());
+            }
+            self.prepare(conn)?;
+            let rows = conn.query(
+                "SELECT stopped_id FROM gesta_lanes WHERE lane = ?1 AND stopped_id IS NOT NULL",
+                &[lane.into()],
+            )?;
+            let row = rows.first().ok_or_else(not_stopped)?;
+            let id = Cols::new(row, "lane").i64(0)?;
+            match resume {
+                Resume::Replay => {
+                    // Fresh attempts: refused again, it is dead-lettered again. Its dead letter
+                    // goes, so an entry replayed and then written never reads as skipped.
+                    conn.exec(
+                        "DELETE FROM gesta_dead WHERE id = (SELECT MAX(d.id) FROM gesta_dead d
+                           JOIN gesta_outbox o ON o.id = ?2
+                           WHERE d.target = ?1 AND d.body = o.body)",
+                        &[lane.into(), id.into()],
+                    )?;
+                    conn.exec(
+                        "UPDATE gesta_outbox SET attempts = 0, next_at = ?2 WHERE id = ?1",
+                        &[id.into(), SqlValue::int(now)],
+                    )?
+                }
+                Resume::Skip => {
+                    conn.exec("DELETE FROM gesta_outbox WHERE id = ?1", &[id.into()])?
+                }
+            }
+            conn.exec(
+                "UPDATE gesta_lanes SET stopped_id = NULL, stopped_at = NULL, stopped_error = NULL
+                 WHERE lane = ?1",
+                &[lane.into()],
+            )?;
+            conn.exec(
+                "DELETE FROM gesta_lanes WHERE lane = ?1 AND unavailable = 0 AND dead_in_row = 0
+                   AND open_since IS NULL AND stopped_id IS NULL",
+                &[lane.into()],
+            )?;
+            self.report_lane(conn, lane, LaneEvent::Resumed, now)?;
+            self.schedule_drain(conn, now)?;
+            let change = LaneChange { lane: lane.to_string(), change: Change::Resumed };
+            Ok(Applied { value: change, alarm: self.next_alarm(conn)? })
+        })
+    }
+
+    /// Whether `projection` has every event of this stream up to `through`: nothing of it at or
+    /// below `through` waits in the outbox, and backfill has routed that far. With it, the
+    /// events at or below `through` that were dead-lettered on their way, and whether the lane is
+    /// stopped. A read.
+    pub fn projected(
+        &self,
+        conn: &dyn SqlConn,
+        projection: &str,
+        through: u64,
+    ) -> Result<Projected, HostError> {
+        self.guard(|| {
+            let Some(lane) = self.aggregate_kit()?.projection_lane(projection) else {
+                return Err(HostError::UnknownObject(format!(
+                    "projection {projection} of {}",
+                    self.address.name
+                )));
+            };
+            if !self.exists(conn)? {
+                return Ok(Projected { caught_up: through == 0, ..Projected::default() });
+            }
+            self.prepare(conn)?;
+            // A delivery's seq: a batch's, or a handler entry's event's.
+            let seq = "CASE json_extract(body, '$.type') WHEN 'project' THEN json_extract(body, '$.seq')
+                         WHEN 'sink' THEN json_extract(body, '$.event.seq') END";
+            let mine = format!("json_extract(body, '$.projection') = ?2 AND {seq} <= ?3");
+            let params = [lane.as_str().into(), projection.into(), SqlValue::int(through)];
+            let waiting = conn.query(
+                &format!("SELECT 1 FROM gesta_outbox WHERE lane = ?1 AND {mine} LIMIT 1"),
+                &params,
+            )?;
+            let route = conn.query(
+                "SELECT state, through FROM gesta_routed WHERE target = ?1",
+                &[gesta_core::Mark::projection_target(projection).into()],
+            )?;
+            let lagging = match route.first() {
+                Some(row) => {
+                    let cols = Cols::new(row, "route");
+                    cols.str(0)? != discover::LIVE && cols.u64(1)? < through
+                }
+                None => false,
+            };
+            let mut answer = Projected {
+                caught_up: waiting.is_empty() && !lagging,
+                stopped: self.stopped(conn, &lane)?,
+                skipped: Vec::new(),
+            };
+            if answer.caught_up {
+                let dead = conn.query(
+                    &format!(
+                        "SELECT DISTINCT {seq} FROM gesta_dead WHERE target = ?1 AND {mine} ORDER BY 1"
+                    ),
+                    &params,
+                )?;
+                for row in &dead {
+                    answer.skipped.push(Cols::new(row, "dead letter").u64(0)?);
+                }
+            }
+            Ok(answer)
+        })
+    }
+
+    fn breaker_open(&self, conn: &dyn SqlConn, lane: &str) -> Result<bool, HostError> {
+        let rows = conn.query(
+            "SELECT 1 FROM gesta_lanes WHERE lane = ?1 AND open_since IS NOT NULL",
+            &[lane.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    /// `lane`'s target answered a delivery: it is no longer away. One that `applied` something
+    /// (not a skip) also ends the lane's run of dead letters, and closes its breaker.
+    fn lane_answered(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        applied: bool,
+        now: Millis,
+        changes: &mut Vec<LaneChange>,
+    ) -> Result<(), HostError> {
+        let rows = conn.query(
+            "SELECT open_since IS NOT NULL FROM gesta_lanes WHERE lane = ?1",
+            &[lane.into()],
+        )?;
+        let Some(row) = rows.first() else { return Ok(()) };
+        let was_open = Cols::new(row, "lane").u64(0)? == 1;
+        if applied {
+            conn.exec(
+                "UPDATE gesta_lanes SET unavailable = 0, dead_in_row = 0, open_since = NULL
+                 WHERE lane = ?1",
+                &[lane.into()],
+            )?;
+            if was_open {
+                self.report_lane(conn, lane, LaneEvent::BreakerClosed, now)?;
+                changes.push(LaneChange { lane: lane.to_string(), change: Change::BreakerClosed });
+            }
+        } else {
+            conn.exec("UPDATE gesta_lanes SET unavailable = 0 WHERE lane = ?1", &[lane.into()])?;
+        }
+        conn.exec(
+            "DELETE FROM gesta_lanes WHERE lane = ?1 AND unavailable = 0 AND dead_in_row = 0
+               AND open_since IS NULL AND stopped_id IS NULL",
+            &[lane.into()],
+        )?;
+        Ok(())
     }
 
     /// Refuse to write once storage reaches the budget ([`Limits::storage_budget`]).
@@ -1339,6 +1646,7 @@ impl Object {
                 "SELECT o.lane FROM gesta_outbox o
                  WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
                    AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
+                   AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
                  ORDER BY o.id LIMIT ?2",
                 &[SqlValue::int(now), limit],
             )?;
@@ -1381,7 +1689,7 @@ impl Object {
                 Some(row) => Cols::new(row, "outbox head").u64(0)? <= now,
                 None => false,
             };
-            let due = due && !target.starts_with(LOCAL);
+            let due = due && !target.starts_with(LOCAL) && !self.stopped(conn, target)?;
             let hold = self.rewriting(conn)?.is_some();
             let lane = if due { self.lane(conn, target, hold)? } else { None };
             Ok(Applied { value: lane, alarm })
@@ -1423,11 +1731,17 @@ impl Object {
         }
         let Some(last) = last else { return Ok(None) };
         let rows = conn.query(
-            "SELECT id, body, target FROM gesta_outbox WHERE lane = ?1 AND id <= ?2 ORDER BY id",
+            "SELECT id, body, target, attempts FROM gesta_outbox
+             WHERE lane = ?1 AND id <= ?2 ORDER BY id",
             &[lane.into(), last.into()],
         )?;
         let mut items = Vec::with_capacity(rows.len());
         let mut target = lane.to_string();
+        // A handler refused the head: one entry a call, until it is through.
+        let narrow = match rows.first() {
+            Some(head) => lane.starts_with(SINK) && Cols::new(head, "outbox head").u64(3)? > 0,
+            None => false,
+        };
         for row in &rows {
             let cols = Cols::new(row, "outbox row");
             let message: Message = cols.decode(1)?;
@@ -1440,7 +1754,7 @@ impl Object {
         if items.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Lane { target, items }))
+        Ok(Some(Lane { target, items, narrow }))
     }
 
     /// What this object's alarm would do at `now`, one piece at a time: for schedulers that
@@ -1454,6 +1768,7 @@ impl Object {
             let heads = conn.query(
                 "SELECT o.lane, o.next_at, o.attempts FROM gesta_outbox o
                  WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
+                   AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
                  ORDER BY o.id",
                 &[],
             )?;
@@ -1509,6 +1824,9 @@ impl Object {
             }
             self.prepare(conn)?;
             for report in reports {
+                // Lanes whose target answered, and whether it applied something other than a
+                // skip.
+                let mut answered = BTreeMap::<String, bool>::new();
                 for id in &report.delivered {
                     let deleted = conn.query(
                         "DELETE FROM gesta_outbox WHERE id = ?1 RETURNING body, lane, target",
@@ -1518,6 +1836,8 @@ impl Object {
                     summary.delivered += 1;
                     // A participant has its outcome: the attempt's row goes once all have.
                     let cols = Cols::new(row, "outbox row");
+                    let skip = is_skipped(cols.str(0)?);
+                    *answered.entry(cols.str(1)?.to_string()).or_default() |= !skip;
                     if cols.str(1)?.starts_with(decide::DECIDED_LANE) {
                         self.told(conn, cols.str(0)?)?;
                     }
@@ -1536,18 +1856,15 @@ impl Object {
                         self.control(conn, answer, now)?;
                     }
                 }
+                for (lane, applied) in &answered {
+                    self.lane_answered(conn, lane, *applied, now, &mut summary.changes)?;
+                }
                 let Some(failure) = &report.failure else { continue };
-                let failed = self.fail_row(
-                    conn,
-                    failure.id,
-                    &failure.error,
-                    failure.retryable,
-                    failure.defer,
-                    now,
-                )?;
-                match failed {
+                match self.fail_row(conn, failure, now, &mut summary.changes)? {
                     None => {}
                     Some(Failed::Deferred) => summary.deferred += 1,
+                    Some(Failed::Unavailable) => summary.unavailable += 1,
+                    Some(Failed::Held) => summary.held += 1,
                     Some(Failed::Retrying) => summary.retrying += 1,
                     Some(Failed::Dead(dead)) => summary.dead.push(dead),
                 }
@@ -1836,8 +2153,15 @@ impl Object {
             )?;
             let Some(row) = head.first() else { return Ok(Applied::new(None)) };
             let id = Cols::new(row, "local step").i64(0)?;
-            let text = error.to_string();
-            let failed = self.fail_row(conn, id, &text, error.retryable(), error.defer(), now)?;
+            let failure = LaneFailure {
+                id,
+                error: error.to_string(),
+                retryable: error.retryable(),
+                defer: error.defer(),
+                unavailable: false,
+            };
+            // A local lane has no breaker: nothing changes that a drain would report.
+            let failed = self.fail_row(conn, &failure, now, &mut Vec::new())?;
             self.rearm_drain(conn, now)?;
             let dead = match failed {
                 Some(Failed::Dead(dead)) => Some(dead),
@@ -1917,7 +2241,8 @@ impl Object {
             | ObjectKind::Saga
             | ObjectKind::Directory
             | ObjectKind::Run
-            | ObjectKind::Key => None,
+            | ObjectKind::Key
+            | ObjectKind::Projection => None,
         }
     }
 
@@ -2420,7 +2745,11 @@ impl Object {
                     }
                 }
                 // Sagas and framework objects keep no log, and never refold.
-                ObjectKind::Saga | ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key => {}
+                ObjectKind::Saga
+                | ObjectKind::Directory
+                | ObjectKind::Run
+                | ObjectKind::Key
+                | ObjectKind::Projection => {}
             }
             conn.exec(
                 "INSERT INTO gesta_refold (id, rev, through, state) VALUES (1, ?1, ?2, ?3)
@@ -2480,7 +2809,7 @@ impl Object {
         self.guard(|| {
             if matches!(
                 self.address.kind,
-                ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key
+                ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key | ObjectKind::Projection
             ) {
                 return self.read_framework(conn);
             }
@@ -2655,7 +2984,7 @@ impl Object {
                 self.consumer_kit()?.initial(&self.address.key)?
             }
             ObjectKind::Directory => serde_json::json!({ "split": false }),
-            ObjectKind::Run | ObjectKind::Key => Json::Null,
+            ObjectKind::Run | ObjectKind::Key | ObjectKind::Projection => Json::Null,
         })
     }
 
@@ -2663,7 +2992,7 @@ impl Object {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.state_rev(),
             ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga => self.consumer_kit()?.rev(),
-            ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key => 0,
+            ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key | ObjectKind::Projection => 0,
         })
     }
 
@@ -2989,6 +3318,27 @@ fn carries_history(message: &Message) -> bool {
         message,
         Message::Event { .. }
             | Message::Project { .. }
+            | Message::Sink { .. }
             | Message::Control { control: Control::Feed { .. } }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use gesta_core::{Message, StreamId};
+
+    use super::is_skipped;
+
+    #[test]
+    fn a_skipped_body_is_told_apart_by_its_leading_tag() {
+        let skipped = Message::Skipped {
+            source: StreamId::new("Tally", "a"),
+            seq: 1,
+            error: "refused".into(),
+            projection: Some("Ledger".into()),
+        };
+        assert!(is_skipped(&serde_json::to_string(&skipped).unwrap()));
+        let other = Message::Decided { tx: "t".into(), committed: true };
+        assert!(!is_skipped(&serde_json::to_string(&other).unwrap()));
+    }
 }

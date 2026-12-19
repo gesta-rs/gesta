@@ -10,8 +10,10 @@
 
 use std::fmt;
 
-use gesta_core::{Address, Millis};
-use gesta_host::{DeadLetter, Domain, DomainError, RunStatus, Snapshot, Touched, watch::Watch};
+use gesta_core::{Address, Json, Millis, StreamId};
+use gesta_host::{
+    DeadLetter, Domain, DomainError, ProjectionStatus, RunStatus, Snapshot, Touched, watch::Watch,
+};
 
 pub mod fixture;
 mod scenarios;
@@ -57,6 +59,33 @@ pub trait Harness: Domain + Watch {
     /// Open a state watch of `target`, wait for its first frame, send `text` on the socket as
     /// a client may, and report what came back. Over HTTP: a WebSocket of its own.
     async fn send_on_watch(&self, target: &Address, text: &str) -> Result<WatchReply, Failure>;
+
+    /// What the recorder holds of `stream` for [`fixture::Recorded`]: each seq once, in the
+    /// order it first arrived. In memory: the endpoint's. Over HTTP: the conformance Worker's
+    /// `GET /recorder/held?stream=`.
+    async fn recorded(&self, stream: &StreamId) -> Result<Vec<u64>, Failure>;
+
+    /// Make the recorder refuse every call holding the entry at `key` (`refused`), or take it
+    /// again. Over HTTP: `POST /recorder/refuse?key=&refused=`.
+    async fn refuse(&self, key: &str, refused: bool) -> Result<(), Failure>;
+
+    /// Where `projection`'s lanes stand: its stopped lanes and open breakers. Over HTTP:
+    /// `GET /_gesta/projection/{projection}`.
+    async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure>;
+
+    /// Give the entry that stopped `projection`'s lane at `stream` fresh attempts (`replay`), or
+    /// drop it and carry on. Over HTTP: `POST /_gesta/projection/{projection}/stopped`.
+    async fn resume(
+        &self,
+        projection: &str,
+        stream: &StreamId,
+        replay: bool,
+    ) -> Result<(), Failure>;
+
+    /// `fixture::Balances`' row for `ledger`, `{credited, debited, entries}`, or `None`. In
+    /// memory: a query of memory's Postgres. Over HTTP: the conformance Worker's
+    /// `GET /pg/balances?ledger=`. Only the `postgres` build has the table.
+    async fn balances(&self, ledger: &str) -> Result<Option<Json>, Failure>;
 
     /// How many settle-and-check rounds an eventual check gets before failing.
     fn patience(&self) -> u32 {
@@ -183,7 +212,11 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_delete_empties_an_instance_and_forgets_its_own_subject,
         a_policy_deletes_through_the_outbox,
         a_saga_rewrites_then_deletes_and_hears_each_outcome,
+        a_handler_hears_each_stream_in_order_and_once,
+        a_refused_entry_stops_its_lane_until_replayed_or_skipped,
     );
+    #[cfg(feature = "postgres")]
+    run!(postgres_applies_each_event_once);
     report
         .results
         .push(("nothing_was_dead_lettered", scenarios::nothing_was_dead_lettered(harness).await));

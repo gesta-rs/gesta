@@ -46,6 +46,8 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 | `.d1(binding, &database)` | none | a D1 binding, by the database's id |
 | `.queue(binding, &queue)` | none | a queue producer binding, by the queue's name |
 | `.r2(binding, &bucket)` | none | an R2 binding, by the bucket's name |
+| `.hyperdrive(binding, &config)` | none | a [Hyperdrive](/reference/providers/hyperdrive/) binding, by the config's id, for a projection on a `Binding<Postgres>` |
+| `.compatibility_flag(flag)` | none | a compatibility flag, such as `global_fetch_strictly_public` for a Worker whose handler posts to another workers.dev Worker |
 | `.var(name, text)` | none | a plain-text var |
 | `.secret(name, Secret)` | none | a secret |
 | `.workers_dev(bool)` | `false` | serve the script on workers.dev |

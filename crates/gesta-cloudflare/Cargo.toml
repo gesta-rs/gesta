@@ -15,3 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 worker = { workspace = true }
+tokio-postgres = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+
+[features]
+# `pg:` lanes: Postgres projections through Hyperdrive. Adds about 440 KB to a Worker's wasm.
+postgres = ["dep:tokio-postgres", "dep:bytes", "worker/tokio-postgres"]

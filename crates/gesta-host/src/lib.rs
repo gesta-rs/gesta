@@ -28,6 +28,8 @@ pub mod archive;
 pub mod decision;
 mod domain;
 mod error;
+pub mod fetch;
+pub mod handlers;
 pub mod ingress;
 mod object;
 pub mod projections;
@@ -54,17 +56,18 @@ pub use error::{
 };
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{
-    Applied, Cursor, DiscoverStep, HistoryPage, Limits, LocalStep, MAX_QUEUE_MESSAGE_BYTES,
-    MergeStep, Object, PullStep, RefoldStep, RewriteStep, SegmentPlan, SegmentPut, Warnings, Work,
+    Applied, Cursor, DiscoverStep, HistoryPage, LaneStatus, Limits, LocalStep,
+    MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object, ProjectionStatus, PullStep, RefoldStep,
+    RewriteStep, STATUS_ROWS, SegmentPlan, SegmentPut, Warnings, Work,
 };
 pub use reveal::{RevealError, Revealed};
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
 pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
 pub use wire::{
-    CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest, DeliverResponse,
-    DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneFailure, LaneReport, Note,
-    Part, PassStatus, PullAnswer, PullRequest, ReadAfter, Receipt, RevealRequest, RevealResponse,
-    RewriteProgress, RewriteReceipt, RewriteRequest, RewriteResponse, RunState, RunStatus,
-    Snapshot, Touched,
+    CaughtUp, Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest,
+    DeliverResponse, DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneChange,
+    LaneFailure, LaneReport, Note, Part, PassStatus, Projected, PullAnswer, PullRequest, ReadAfter,
+    Receipt, Resume, RevealRequest, RevealResponse, RewriteProgress, RewriteReceipt,
+    RewriteRequest, RewriteResponse, RunState, RunStatus, Skip, Snapshot, Touched,
 };

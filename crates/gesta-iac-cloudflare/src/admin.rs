@@ -1,6 +1,7 @@
-//! `directory seed`, `backfill start|status` and `rewrite start|status`: commands that reach a
-//! deployed model's admin routes (`/_gesta/touch`, `/_gesta/backfill/...` and
-//! `/_gesta/rewrite/...`, which `GESTA_ADMIN` turns on).
+//! `directory seed`, `backfill start|status`, `rewrite start|status` and
+//! `projection status|replay|skip`: commands that reach a deployed model's admin routes
+//! (`/_gesta/touch`, `/_gesta/backfill/...`, `/_gesta/rewrite/...` and
+//! `/_gesta/projection/...`, which `GESTA_ADMIN` turns on).
 //!
 //! The Worker is found in the stage's state: the one script with Durable Object classes, or the
 //! one `--worker` names. `--url` reaches another, such as one under `wrangler dev`. The
@@ -26,6 +27,10 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
                  [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite status NAME [--run ID] [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--wait] [--color WHEN]
+       <program> projection status NAME [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--color WHEN]
+       <program> projection replay|skip NAME --stream AGGREGATE/ID|--all [--stage STAGE]
+                 [--worker FQN] [--url URL] [--state STORE] [--color WHEN]
 
 directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
 Worker's classes through the Cloudflare API and posts their ids to /_gesta/touch, 100 at a
@@ -47,6 +52,14 @@ The directory's nodes keep the input for instances listed late, and the status n
 put no personal data in it.
 rewrite status prints where the run stands. --wait polls until it is complete. A complete run
 that lists failed instances exits 1.
+
+projection status prints projection NAME's stopped lanes and open breakers: how many, and the
+first 1,000, oldest first, each with its stream, lane, entry, error and since when.
+projection replay gives the entry a stream's lane to handler projection NAME stopped behind
+fresh attempts, and drops its dead letter: refused again, it is dead-lettered again.
+projection skip drops the entry, keeps its dead letter, and the lane carries on. --stream names
+one stream (Account/a-1); --all walks the status until no stopped lane is left that it has not
+resumed. A lane that is no longer stopped is passed over.
 
 The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
 from the store --state or GESTA_STATE names, as deploy does; --worker picks one of several by
@@ -85,6 +98,22 @@ enum Command {
         rewrite: String,
         run: String,
     },
+    ProjectionStatus(String),
+    /// `projection replay|skip`: `action` is `replay` or `skip`.
+    ProjectionResume {
+        projection: String,
+        action: &'static str,
+        streams: Streams,
+    },
+}
+
+/// The streams `projection replay|skip` resumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Streams {
+    /// `--stream AGGREGATE/ID`.
+    One(String),
+    /// `--all`: every stopped lane the status lists.
+    All,
 }
 
 #[derive(Debug)]
@@ -98,15 +127,22 @@ struct Args {
     color: ColorChoice,
 }
 
-/// Whether `command` is one of this module's: `directory`, `backfill` or `rewrite`.
+/// Whether `command` is one of this module's: `directory`, `backfill`, `rewrite` or
+/// `projection`.
 pub(crate) fn handles(command: &str) -> bool {
-    matches!(command, "directory" | "backfill" | "rewrite")
+    matches!(command, "directory" | "backfill" | "rewrite" | "projection")
+}
+
+/// Whether `name` can be a definition's name (a projection's, a rewrite's).
+fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut words = Vec::new();
     let (mut stage, mut worker, mut url, mut wait) = (None, None, None, false);
     let (mut store, mut run, mut input) = (None, None, None);
+    let (mut stream, mut all) = (None, false);
     let mut color = ColorChoice::Auto;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -119,6 +155,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--wait" => wait = true,
             "--run" => run = Some(value("--run")?),
             "--input" => input = Some(value("--input")?),
+            "--stream" => stream = Some(value("--stream")?),
+            "--all" => all = true,
             "--color" => color = value("--color")?.parse()?,
             other if other.starts_with("--color=") => {
                 color = other.trim_start_matches("--color=").parse()?;
@@ -148,6 +186,33 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
         }
         ["rewrite", "start" | "status"] => return Err("rewrite needs a rewrite's name".into()),
+        ["projection", "status", name] if is_name(name) => {
+            Command::ProjectionStatus((*name).to_owned())
+        }
+        ["projection", action @ ("replay" | "skip"), name] if is_name(name) => {
+            let streams = match (stream.take(), all) {
+                (Some(stream), false) => {
+                    let valid = stream
+                        .split_once('/')
+                        .is_some_and(|(aggregate, id)| is_name(aggregate) && !id.is_empty());
+                    if !valid {
+                        return Err(format!("{stream} is not a stream: AGGREGATE/ID"));
+                    }
+                    Streams::One(stream)
+                }
+                (None, true) => Streams::All,
+                _ => return Err(format!("projection {action} needs --stream or --all")),
+            };
+            all = false;
+            let action = if *action == "replay" { "replay" } else { "skip" };
+            Command::ProjectionResume { projection: (*name).to_owned(), action, streams }
+        }
+        ["projection", "status" | "replay" | "skip", name] => {
+            return Err(format!("{name} is not a projection's name"));
+        }
+        ["projection", ..] => {
+            return Err("projection status|replay|skip needs a projection's name".into());
+        }
         _ => return Err(format!("unknown command: {}", words.join(" "))),
     };
     if command == Command::Seed && (url.is_some() || wait) {
@@ -158,6 +223,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     if input.is_some() {
         return Err("only rewrite start takes --input".into());
+    }
+    if stream.is_some() || all {
+        return Err("only projection replay and skip take --stream or --all".into());
+    }
+    if wait && matches!(command, Command::ProjectionStatus(_) | Command::ProjectionResume { .. }) {
+        return Err("projection commands take no --wait".into());
     }
     Ok(Args { command, stage, store, worker, url, wait, color })
 }
@@ -211,9 +282,16 @@ pub(crate) async fn run(
     sources: Option<&SourcesFn>,
     admin_key: Option<&str>,
     default: &StoreChoice,
+    worker: Option<&str>,
 ) -> std::process::ExitCode {
     let args = match parse(args) {
-        Ok(args) => args,
+        Ok(mut args) => {
+            // `--worker` wins over the program's default.
+            if args.worker.is_none() {
+                args.worker = worker.map(str::to_owned);
+            }
+            args
+        }
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
             return std::process::ExitCode::from(2);
@@ -303,6 +381,90 @@ async fn command(
             let status = admin.call(reqwest::Method::GET, &path, None).await?;
             finished(&follow(&admin, &label, &path, status, args.wait).await?, &label)
         }
+        (Command::ProjectionStatus(projection), _) => {
+            let status = admin.call(reqwest::Method::GET, &status_path(projection), None).await?;
+            println!("{}", serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        (Command::ProjectionResume { projection, action, streams: Streams::One(stream) }, _) => {
+            let path = resume_path(projection, stream, action);
+            let answer = admin.call(reqwest::Method::POST, &path, None).await?;
+            println!("{}", serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        (Command::ProjectionResume { projection, action, streams: Streams::All }, _) => {
+            resume_all(&admin, projection, action).await
+        }
+    }
+}
+
+fn status_path(projection: &str) -> String {
+    format!("/_gesta/projection/{projection}")
+}
+
+/// The route that resumes `stream`'s stopped lane to `projection` (`replay` or `skip`).
+fn resume_path(projection: &str, stream: &str, action: &str) -> String {
+    format!("/_gesta/projection/{projection}/stopped?stream={}&action={action}", escape(stream))
+}
+
+/// `text` for a query value: everything but unreserved characters percent-encoded, as UTF-8.
+fn escape(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The streams whose lanes a projection's status lists as stopped, oldest first.
+fn stopped_streams(status: &Json) -> Vec<String> {
+    status
+        .get("lanes")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|lane| lane.get("state").and_then(Json::as_str) == Some("stopped"))
+        .filter_map(|lane| lane.get("stream").and_then(Json::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// `--all`: resume every stopped lane the status lists, reading it again until it lists none
+/// this has not tried (it lists 1,000 at most). A lane no longer stopped (`409`) is passed
+/// over; any other failure is reported, and fails the command once the rest are done.
+async fn resume_all(admin: &Admin, projection: &str, action: &str) -> Result<(), String> {
+    let mut tried = std::collections::BTreeSet::new();
+    let (mut resumed, mut passed, mut failed) = (0u64, 0u64, Vec::new());
+    loop {
+        let status = admin.call(reqwest::Method::GET, &status_path(projection), None).await?;
+        let fresh: Vec<String> =
+            stopped_streams(&status).into_iter().filter(|s| !tried.contains(s)).collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for stream in fresh {
+            let path = resume_path(projection, &stream, action);
+            match admin.call(reqwest::Method::POST, &path, None).await {
+                Ok(_) => resumed += 1,
+                Err(e) if e.contains("answered 409") => passed += 1,
+                Err(e) => {
+                    eprintln!("{stream}: {e}");
+                    failed.push(stream.clone());
+                }
+            }
+            tried.insert(stream);
+        }
+    }
+    let verb = if action == "replay" { "Replayed" } else { "Skipped" };
+    println!(
+        "{verb} the stopped entries of {resumed} lanes of {projection}; {passed} were no longer \
+         stopped."
+    );
+    match failed.len() {
+        0 => Ok(()),
+        n => Err(format!("{n} lanes of {projection} could not be resumed")),
     }
 }
 
@@ -662,6 +824,60 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad} parsed");
         }
+    }
+
+    #[test]
+    fn parses_the_projection_commands() {
+        let status = parse(&args("projection status Recorder --stage m15")).unwrap();
+        assert_eq!(status.command, Command::ProjectionStatus("Recorder".into()));
+        let one = parse(&args("projection replay Recorder --stream Account/a-1")).unwrap();
+        let expected = Command::ProjectionResume {
+            projection: "Recorder".into(),
+            action: "replay",
+            streams: Streams::One("Account/a-1".into()),
+        };
+        assert_eq!(one.command, expected);
+        let all = parse(&args("projection skip Recorder --all --url http://x")).unwrap();
+        let expected = Command::ProjectionResume {
+            projection: "Recorder".into(),
+            action: "skip",
+            streams: Streams::All,
+        };
+        assert_eq!(all.command, expected);
+        for bad in [
+            "projection status",
+            "projection status Re.corder",
+            "projection replay Recorder",
+            "projection replay Recorder --stream Account/a --all",
+            "projection replay Recorder --stream nobody",
+            "projection replay Recorder --stream /a",
+            "projection skip Recorder --stream Account/",
+            "projection stop Recorder --all",
+            "projection status Recorder --all",
+            "projection status Recorder --wait",
+            "projection replay Recorder --all --wait",
+            "backfill start view/A --stream Account/a",
+            "rewrite start SealNotes --all",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn the_stopped_streams_come_from_the_status_and_are_escaped_for_the_query() {
+        let status = json!({
+            "projection": "Recorder", "stopped": 2, "open": 1,
+            "lanes": [
+                { "stream": "Account/a 1", "lane": "sink:Recorder", "state": "stopped", "seq": 4, "error": "", "since": 1 },
+                { "stream": "Account/b", "lane": "pg:PG", "state": "open", "error": "", "since": 2 },
+                { "stream": "Account/c&d", "lane": "sink:Recorder", "state": "stopped", "seq": 1, "error": "", "since": 3 },
+            ],
+        });
+        assert_eq!(stopped_streams(&status), ["Account/a 1", "Account/c&d"]);
+        assert_eq!(
+            resume_path("Recorder", "Account/c&d=é", "skip"),
+            "/_gesta/projection/Recorder/stopped?stream=Account%2Fc%26d%3D%C3%A9&action=skip"
+        );
     }
 
     #[test]

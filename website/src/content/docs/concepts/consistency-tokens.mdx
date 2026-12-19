@@ -88,7 +88,9 @@ A token covers the view keys the command's own events reached, and nothing else:
 - **Not reactions.** A read after `Place`'s token waits for `SkuSummary/sku-1` to count the order,
   not for the reservation `Fulfilment` sends in response. That reservation is another command, with
   its own receipt, which the client never sees.
-- **Not projections.** D1 tables are updated after the commit, and no token waits for them.
+- **Not projections, in a read.** A view read never waits for a projection. The token lists the
+  projections the command reached, and `caught_up::<P>(&token)` (or `handled::<H>`) waits for one
+  separately ([Read your write](/concepts/external-projections/#read-your-write)).
 - **Not other keys.** A read of a key the command never reached returns at once.
 
 A command whose events reach no view key still gets a token. It holds the command's causal stamp

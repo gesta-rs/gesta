@@ -241,9 +241,27 @@ pub enum Message {
         rewrite: String,
         statements: Vec<Statement>,
     },
+    /// Event `event` of `source`, as stored, for handler projection `projection`'s store
+    /// ([`crate::Handler`]): its lane hands it to the Worker's handler, at least once, in order.
+    Sink { projection: String, source: StreamId, event: StoredEvent },
+    /// Rewrite `rewrite` changed or dropped event `seq` of `source` after it was sent to handler
+    /// projection `projection`: the handler hears `old` and `new` (`None`: dropped, or deleted),
+    /// in order with the stream's other entries.
+    RewriteSink {
+        projection: String,
+        source: StreamId,
+        seq: u64,
+        rewrite: String,
+        old: StoredEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new: Option<StoredEvent>,
+    },
     /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
     /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
     /// order.
+    /// A source's report to a projection's status object ([`crate::ObjectKind::Projection`]):
+    /// what became of its lane to the projection.
+    Lane { projection: String, source: StreamId, lane: String, event: LaneEvent, at: Millis },
     Skipped {
         source: StreamId,
         seq: u64,
@@ -453,12 +471,18 @@ impl Plan {
     }
 }
 
-/// Where an outbox message goes: an object of the model, or one of the Worker's bindings.
+/// Where an outbox message goes: an object of the model, one of the Worker's bindings, or a
+/// handler projection's store, reached through the Worker's handler.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
     Object(Address),
-    Binding { kind: BindingKind, name: String },
+    Binding {
+        kind: BindingKind,
+        name: String,
+    },
+    /// Handler projection `0`'s store ([`crate::Handler`]): lane `sink:{0}`.
+    Sink(String),
 }
 
 impl Target {
@@ -470,12 +494,25 @@ impl Target {
         Self::Binding { kind: BindingKind::D1, name: name.into() }
     }
 
+    /// A Postgres database's Hyperdrive binding: lane `pg:{name}`.
+    pub fn pg(name: impl Into<String>) -> Self {
+        Self::Binding { kind: BindingKind::Hyperdrive, name: name.into() }
+    }
+
     /// The object, if this is one.
     pub fn object(&self) -> Option<&Address> {
         match self {
             Self::Object(address) => Some(address),
-            Self::Binding { .. } => None,
+            Self::Binding { .. } | Self::Sink(_) => None,
         }
+    }
+
+    /// Whether this is a projection's database or store: a `d1:`, `pg:` or `sink:` lane.
+    pub fn is_projection(&self) -> bool {
+        matches!(
+            self,
+            Self::Sink(_) | Self::Binding { kind: BindingKind::D1 | BindingKind::Hyperdrive, .. }
+        )
     }
 }
 
@@ -489,6 +526,8 @@ impl std::fmt::Display for Target {
             Self::Binding { kind: BindingKind::StoreSecret, name } => {
                 write!(f, "store_secret:{name}")
             }
+            Self::Binding { kind: BindingKind::Hyperdrive, name } => write!(f, "pg:{name}"),
+            Self::Sink(projection) => write!(f, "sink:{projection}"),
         }
     }
 }
@@ -504,6 +543,21 @@ impl From<Address> for Target {
 pub struct Outgoing {
     pub target: Target,
     pub message: Message,
+}
+
+/// What became of a source's lane to a projection ([`Message::Lane`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LaneEvent {
+    /// A handler's entry ran out of attempts: dead-lettered, it stays, and the lane waits behind
+    /// it until it is replayed or skipped.
+    Stopped { seq: u64, error: String },
+    /// A stopped lane was replayed or skipped.
+    Resumed,
+    /// Dead letters in a row opened a `d1:` or `pg:` lane's breaker.
+    BreakerOpened { error: String },
+    /// A batch applied.
+    BreakerClosed,
 }
 
 /// A timer staged in the same transaction as the commit or reaction that scheduled it: at
@@ -537,7 +591,9 @@ impl Outgoing {
     /// `projection:{Name}` for a projection's, `None` for a policy's or a command.
     pub fn route(&self) -> Option<String> {
         match (&self.target, &self.message) {
-            (_, Message::Project { projection, .. }) => Some(Route::projection(projection)),
+            (_, Message::Project { projection, .. } | Message::Sink { projection, .. }) => {
+                Some(Route::projection(projection))
+            }
             (Target::Object(address), Message::Event { .. })
                 if address.kind == crate::ObjectKind::View =>
             {
@@ -568,8 +624,9 @@ pub struct Route {
     /// `view:{Name}` or `projection:{Name}`.
     pub target: String,
     pub path: Path,
-    /// A projection's database binding, whose lane (`d1:{NAME}`) carries its statements.
-    pub database: Option<&'static str>,
+    /// A projection's lane: its database's binding (`d1:{NAME}`, `pg:{NAME}`), or its store
+    /// (`sink:{Name}`).
+    pub lane: Option<Target>,
     /// Whether deliveries to it carry marks and wait for their causes: views and projections
     /// are ordered unless declared `unordered()`; a view keyed by source needs no marks.
     pub ordered: bool,
@@ -702,6 +759,15 @@ pub trait AggregateKit: Send + Sync {
         old: &StoredEvent,
         new: Option<&StoredEvent>,
     ) -> Result<Vec<crate::RewriteSql>, KitError>;
+    /// The handler projections reading this aggregate ([`crate::Handler`]), by name.
+    fn handlers(&self) -> Vec<&'static str>;
+
+    /// The projections reading this aggregate whose lane is `lane` (`d1:NAME`, `pg:NAME` or
+    /// `sink:NAME`).
+    fn lane_projections(&self, lane: &str) -> Vec<&'static str>;
+
+    /// The lane this aggregate's events take to `projection`, if it reads this aggregate.
+    fn projection_lane(&self, projection: &str) -> Option<String>;
 }
 
 /// A view, a policy or a saga, erased to JSON.

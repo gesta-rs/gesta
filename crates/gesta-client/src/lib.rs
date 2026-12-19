@@ -28,6 +28,9 @@
 //! | [`Domain::command`] | `POST /cmd/{aggregate}/{id}/{command}`, with `Idempotency-Key`, `X-Correlation-Id` and, for a command sent after a token, `Gesta-After` |
 //! | [`Domain::read`] | `GET /view/{view}/{key}` for a view key; `GET /_gesta/read/{kind}/{name}/{key}` (admin) for anything else |
 //! | [`Domain::read_after`] | `GET /view/{view}/{key}?after={token}`: `200` caught up, `202` not |
+//! | [`Domain::projected`] | `GET /projection/{name}?after={token}`: `200` caught up, `202` not |
+//! | [`Http::projection_status`] | `GET /_gesta/projection/{name}` (admin) |
+//! | [`Http::replay`], [`Http::skip`] | `POST /_gesta/projection/{name}/stopped?stream={stream}&action=replay\|skip` (admin) |
 //! | [`Domain::reveal`] | `POST /_gesta/reveal` (admin), `{"sealed": [...]}` |
 //! | [`Http::read_revealed`] | `GET /view/{view}/{key}?reveal=1`, where the Worker allows it |
 //! | [`Domain::forget`] | `POST /_gesta/forget/{subject}` (admin) |
@@ -43,9 +46,9 @@ use std::time::Duration;
 
 use gesta_core::{Address, DELETE_REWRITE, Json, ObjectKind, SendMeta, StoredEvent, StreamId};
 pub use gesta_host::{
-    CodecError, Domain, DomainError, DomainExt, RevealError, Revealed, RewriteReceipt,
-    RewriteResponse, RunState, RunStatus, SagaState, SendCommand, SendDecision, SendRewrite, Sent,
-    Versioned,
+    CaughtUp, CodecError, Domain, DomainError, DomainExt, LaneChange, LaneStatus, ProjectionStatus,
+    RevealError, Revealed, RewriteReceipt, RewriteResponse, RunState, RunStatus, SagaState,
+    SendCommand, SendDecision, SendRewrite, Sent, Token, Versioned,
     watch::{Cursor, Frame, Mode, Watch, WatchExt, Watcher, WatcherExt},
 };
 pub use watch::HttpWatcher;
@@ -53,7 +56,7 @@ pub use watch::HttpWatcher;
 mod watch;
 use gesta_host::{
     CommandRequest, CommandResponse, DeadLetter, DecideRequest, ReadAfter, RevealRequest,
-    RevealResponse, RewriteRequest, Snapshot, Token, Touched, reveal,
+    RevealResponse, RewriteRequest, Snapshot, Touched, reveal,
 };
 use reqwest::{Method, header::HeaderValue};
 use serde::de::DeserializeOwned;
@@ -255,6 +258,38 @@ impl Http {
         self.get(&rewrite_run_path(rewrite, run)?).await
     }
 
+    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
+    /// and those whose breaker is open.
+    pub async fn projection_status(&self, name: &str) -> Result<ProjectionStatus, Error> {
+        self.get(&format!("/_gesta/projection/{}", segment(name))).await
+    }
+
+    /// Give the entry `stream`'s lane to handler projection `name` stopped behind fresh
+    /// attempts. `409` when the lane is not stopped.
+    pub async fn replay(&self, name: &str, stream: &StreamId) -> Result<LaneChange, Error> {
+        self.resume(name, stream, "replay").await
+    }
+
+    /// Drop the entry `stream`'s lane to handler projection `name` stopped behind, and carry on
+    /// with the next. Its dead letter stays. `409` when the lane is not stopped.
+    pub async fn skip(&self, name: &str, stream: &StreamId) -> Result<LaneChange, Error> {
+        self.resume(name, stream, "skip").await
+    }
+
+    async fn resume(
+        &self,
+        name: &str,
+        stream: &StreamId,
+        action: &str,
+    ) -> Result<LaneChange, Error> {
+        let path = format!(
+            "/_gesta/projection/{}/stopped?stream={}&action={action}",
+            segment(name),
+            segment(&stream.to_string())
+        );
+        self.post(&path, &Json::Null, &[200]).await
+    }
+
     /// Wake objects by their Durable Object ids, at most 100.
     pub async fn touch(&self, ids: &[String]) -> Result<Touched, Error> {
         self.post("/_gesta/touch", &serde_json::json!({ "ids": ids }), &[200]).await
@@ -380,6 +415,13 @@ impl Domain for Http {
         let caught_up = answer.status == 200;
         let snapshot = expect(answer, &[200, 202], &path)?;
         Ok(ReadAfter { snapshot, caught_up })
+    }
+
+    async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, Error> {
+        // Encoded tokens are URL-safe.
+        let path = format!("/projection/{}?after={}", segment(projection), token.encode());
+        let answer = self.call(Method::GET, &path, &[], None).await?;
+        expect(answer, &[200, 202], &path)
     }
 
     async fn reveal(&self, sealed: &[Json]) -> Result<Vec<reveal::Answer>, Error> {

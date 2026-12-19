@@ -7,7 +7,7 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** M1–M14, M17 and M18 are complete: the domain kernel and in-memory runtime, the
+> **Status: pre-alpha.** M1–M15, M17 and M18 are complete: the domain kernel and in-memory runtime, the
 > Durable Object runtime, the IaC engine and its Cloudflare providers, macros, D1 projections,
 > queues, consistency tokens, history at scale (storage guards, upcasters, bounded refold, the R2
 > archive, causal stamps), secrets (colour, secret sources including Infisical, sealed IaC state,
@@ -18,12 +18,14 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 > crypto-shredding (sealed values, forget and reveal), multi-aggregate decisions (two-phase commit,
 > with views that show a decision whole), live views (watches over hibernatable WebSockets that
 > resume from a cursor), Durable Object classes (renames, deletes and transfers, a step per
-> deploy), and rewriting history (sealing or dropping stored events, archives included, and
-> deleting an instance).
+> deploy), rewriting history (sealing or dropping stored events, archives included, and
+> deleting an instance), and external projections (Postgres through Hyperdrive, exactly once, and
+> any store through a handler, at least once and in order per stream).
 > M1–M7 and M11–M13 are verified on a real Cloudflare account, and so is M10's payment suite, which
-> M12's and M13's runs included. M8–M10, M14, M17 and M18 are verified in memory and under
-> `wrangler dev`: M8's real-account run is M16, and M9's, M14's, M17's and M18's wait for a day with
-> Durable Object quota to spare. M15 and M16 are planned: see [`docs/PLAN.md`](docs/PLAN.md).
+> M12's and M13's runs included. M8–M10, M14, M15, M17 and M18 are verified in memory and under
+> `wrangler dev`: M8's real-account run is M16, M9's, M14's, M17's and M18's wait for a day with
+> Durable Object quota to spare, and M15's for a hosted Postgres as well. M16 is planned: see
+> [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Documentation
 
@@ -43,11 +45,13 @@ Its sources are `website/src/content/docs/`. Start with `start/what-is-gesta.mdx
 ```bash
 cargo test --workspace                                   # every crate, the bank's stories, the docs' code
 cargo run -p bank-infra -- dev --port 8788               # the bank under wrangler dev, no credentials
+cargo run -p bank-infra -- dev --worker recorder --port 8789   # the store the bank's Feed posts to
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
+cargo test -p gesta-memory --features postgres --test postgres # Postgres projections, in Docker
 ```
 
-The toolchain (worker-build 0.9, a nightly with `rust-src` for Worker builds, wrangler) is on the
-site's Install page (`website/src/content/docs/start/install.mdx`).
+The toolchain (worker-build 0.9, a nightly with `rust-src` for Worker builds, wrangler, and Docker
+for the Postgres suites) is on the site's Install page (`website/src/content/docs/start/install.mdx`).
 
 ## Repository
 

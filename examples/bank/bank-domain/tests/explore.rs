@@ -7,7 +7,9 @@ use bank_domain::{
     AccountEvent, LEDGER, Line, MIGRATIONS, PAYMENT_RETRY, PaymentState, Phase, WELCOME_BONUS,
     model,
 };
-use gesta_core::{Address, Event, ObjectKind, SendMeta, StreamId, derive_id, directory::Shape};
+use gesta_core::{
+    Address, Event, Handler, ObjectKind, SendMeta, StreamId, derive_id, directory::Shape,
+};
 use gesta_host::{CommandRequest, CommandResponse, DecideRequest, Limits};
 use gesta_memory::{Bounds, Explorer, Memory, World};
 use serde_json::{Value, json};
@@ -78,6 +80,52 @@ fn a_transfer_moves_money_once_under_every_schedule() {
     assert!(explored.schedules > 10, "{explored}");
 }
 // ANCHOR_END: explore-transfer
+
+/// The seqs memory's feed keeps of account `id`, in the order they first arrived.
+fn fed(memory: &Memory, id: &str) -> Vec<u64> {
+    let entries = memory.sink(bank_domain::Feed::NAME).into_iter();
+    entries.filter(|entry| entry.stream.id == id).map(|entry| entry.seq).collect()
+}
+
+// ANCHOR: explore-feed
+#[test]
+fn the_feed_holds_each_accounts_events_in_order_under_every_schedule() {
+    let accounts = ["ann.1", "bob.1"];
+    let explored = Explorer::new(model())
+        .limits(one_directory_node())
+        .bounds(Bounds { deviations: 1, faults: 1, crashes: 0, depth: 200 })
+        // After every step: what the feed holds of an account is a prefix of its history.
+        .invariant(move |memory| {
+            for id in accounts {
+                let fed = fed(memory, id);
+                if fed.iter().zip(1..).any(|(seq, expected)| *seq != expected) {
+                    return Err(format!("the feed holds {fed:?} of {id}"));
+                }
+            }
+            Ok(())
+        })
+        // At the end: all of it.
+        .check(move |memory| {
+            for id in accounts {
+                let version = memory.read(&account(id)).map_err(|e| e.to_string())?.version;
+                if fed(memory, id) != (1..=version).collect::<Vec<_>>() {
+                    return Err(format!("the feed holds {:?} of {id}", fed(memory, id)));
+                }
+            }
+            Ok(())
+        })
+        .explore(|world| {
+            open(world, &accounts, 100);
+            let deposit = request("Deposit", "bob.1", json!({ "amount": 5 }));
+            accepted(world.send(&account("bob.1"), &deposit).unwrap());
+            let transfer = request("Transfer", "ann.1", json!({ "to": "bob.1", "amount": 30 }));
+            accepted(world.send(&account("ann.1"), &transfer).unwrap());
+        })
+        .unwrap();
+    println!("{explored}");
+    assert!(explored.schedules > 10, "{explored}");
+}
+// ANCHOR_END: explore-feed
 
 // ---------------------------------------------------------------------------------------------
 // Payments

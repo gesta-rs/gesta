@@ -7,6 +7,8 @@
 //!   [`DomainWorker`] declares a Gesta model's Worker from its manifest, building it with
 //!   worker-build.
 //! - [`D1Database`] (with migrations), [`Queue`], [`QueueConsumer`] and [`R2Bucket`].
+//! - [`Hyperdrive`]: a config in front of a Postgres database, for projections on a
+//!   `Binding<Postgres>`.
 //! - [`SecretsStore`] (the account's one store, adopted or created) and [`StoreSecret`] (a value in
 //!   it, bound into Workers with [`WorkerScript::store_secret`]).
 //!
@@ -37,6 +39,7 @@ mod classes;
 mod d1;
 mod dev;
 mod domain;
+mod hyperdrive;
 mod names;
 mod queue;
 mod r2;
@@ -52,9 +55,14 @@ pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
 pub use classes::{ALIAS_MODULE, ClassChange, ClassRecord, Peer};
 pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME, MigrationFile};
 pub use dev::{
-    DEV_DIR, DevConfig, Runner, WRANGLER, render as render_dev, run, write as write_dev,
+    DEV_DIR, DevConfig, Runner, WRANGLER, dev_dir, local_connection_env, render as render_dev, run,
+    write as write_dev,
 };
 pub use domain::{COMPATIBILITY_DATE, DomainWorker};
+pub use hyperdrive::{
+    Caching, DEFAULT_MAX_AGE, DEFAULT_STALE_WHILE_REVALIDATE, Hyperdrive, HyperdriveAttrs,
+    HyperdriveConfigs, MAX_CONFIG_NAME, Origin, OriginAttrs,
+};
 pub use names::{AnyQueue, BindingName};
 pub use queue::{
     ConsumerSettings, MAX_QUEUE_NAME, Queue, QueueAttrs, QueueConsumer, QueueConsumerAttrs,
@@ -85,6 +93,7 @@ pub fn providers(api: &Api) -> Providers {
         .with::<Queue>(Queues { api: api.clone() })
         .with::<QueueConsumer>(QueueConsumers { api: api.clone() })
         .with::<R2Bucket>(R2Buckets { api: api.clone() })
+        .with::<Hyperdrive>(HyperdriveConfigs { api: api.clone() })
         .with::<SecretsStore>(SecretsStores { api: api.clone() })
         .with::<StoreSecret>(StoreSecrets { api: api.clone() })
 }

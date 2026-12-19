@@ -8,12 +8,16 @@ use std::{
 };
 
 use futures_util::future::{join_all, select};
-use gesta_core::{Address, BindingKind, Joiner, Json, Message, Millis, Model, Plan, Target};
+use gesta_core::{
+    Address, BindingKind, Dialect, Joiner, Json, Message, Millis, Model, Plan, Target,
+};
 use gesta_host::{
-    Applied, Archive, CommandRequest, DecideRequest, DeliverItem, DeliverRequest, DeliverResponse,
-    DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, LocalStep,
-    MergeStep, Object, Prepare, PullAnswer, PullRequest, PullStep, ReadAfter, RefoldStep,
-    RewriteRequest, RewriteResponse, RewriteStep, SealKeys, SegmentPlan, SegmentRef, Token,
+    Applied, Archive, Change, CommandRequest, DecideRequest, DeliverItem, DeliverRequest,
+    DeliverResponse, DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane,
+    LaneChange, LaneReport, LocalStep, MergeStep, Object, Prepare, Projected, PullAnswer,
+    PullRequest, PullStep, ReadAfter, RefoldStep, Resume, RewriteRequest, RewriteResponse,
+    RewriteStep, SealKeys, SegmentPlan, SegmentRef, Token, handlers,
+    projections::Schema,
     vault::{KEY_CACHE_CAPACITY, KeyCache, Unlocked},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -23,11 +27,11 @@ use worker::{
 };
 
 use crate::{
-    Config, ModelFn,
+    Config, HandlersFn, ModelFn,
     archive::R2Archive,
     config::MAX_READ_WAIT,
     d1, load_model,
-    models::install_panic_hook,
+    models::{install_panic_hook, load_handlers},
     protocol::{
         self, OutcomeRequest, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer, call,
         error_response, json_response,
@@ -58,6 +62,8 @@ pub struct Host {
     state: State,
     env: Env,
     model: ModelFn,
+    /// Builds the Worker's handlers (`export_model!`'s `handlers =`), if it has any.
+    handlers: Option<HandlersFn>,
     config: Config,
     object: RefCell<Option<Rc<Object>>>,
     /// The model's vault once its roots loaded ([`crate::vault::load`]).
@@ -170,6 +176,7 @@ impl Host {
             state,
             env,
             model,
+            handlers: None,
             config,
             object: RefCell::new(None),
             vault: OnceCell::new(),
@@ -180,6 +187,12 @@ impl Host {
             floor: Cell::new(None),
             armed: Cell::new(None),
         }
+    }
+
+    /// Write handler projections' events with what `handlers` builds, once per isolate.
+    pub fn with_handlers(mut self, handlers: HandlersFn) -> Self {
+        self.handlers = Some(handlers);
+        self
     }
 
     pub async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
@@ -301,6 +314,40 @@ impl Host {
                     ok(&self.read_after(Rc::new(token), wait.min(MAX_READ_WAIT)).await?)
                 }
             },
+            (Method::Get, protocol::PROJECTED) => {
+                let projection = query
+                    .get("projection")
+                    .ok_or_else(|| Failure::BadRequest("no ?projection=".into()))?
+                    .clone();
+                let seq = query.get("seq").map_or(Ok(0), |seq| {
+                    seq.parse().map_err(|_| Failure::BadRequest(format!("bad seq: {seq}")))
+                })?;
+                let wait = match query.get("wait") {
+                    Some(ms) => Duration::from_millis(
+                        ms.parse().map_err(|_| Failure::BadRequest(format!("bad wait: {ms}")))?,
+                    ),
+                    None => self.config.read_wait,
+                };
+                ok(&self
+                    .projected_within(Rc::from(projection), seq, wait.min(MAX_READ_WAIT))
+                    .await?)
+            }
+            (Method::Post, protocol::RESUME) => {
+                let projection = query
+                    .get("projection")
+                    .ok_or_else(|| Failure::BadRequest("no ?projection=".into()))?;
+                let resume = match query.get("action").map(String::as_str) {
+                    Some("replay") => Resume::Replay,
+                    Some("skip") => Resume::Skip,
+                    other => {
+                        return Err(Failure::BadRequest(format!(
+                            "action must be replay or skip, not {other:?}"
+                        )));
+                    }
+                };
+                let lane = format!("sink:{projection}");
+                ok(&self.tx(move |db, object| object.resume_lane(db, &lane, resume, now))?)
+            }
             (Method::Get, protocol::WATCH) => self.open_watch(req, &query).await,
             (Method::Get, protocol::EVENTS) => {
                 let number = |name: &str, default: u64| {
@@ -373,7 +420,7 @@ impl Host {
                 Ok(note) => ItemOutcome::from_note(note),
                 Err(error) => ItemOutcome::from_error(&error),
             };
-            let failed = matches!(outcome, ItemOutcome::Failed { .. });
+            let failed = !matches!(outcome, ItemOutcome::Delivered { .. });
             outcomes.push(outcome);
             if failed {
                 break;
@@ -405,6 +452,29 @@ impl Host {
                 return Ok(caught_up);
             }
             select(pin!(applied), pin!(Delay::from(Duration::from_millis(remaining)))).await;
+        }
+    }
+
+    /// Whether `projection` has this stream's events through `seq` within `wait`. The drain's
+    /// transactions write, so each wakes the wait for a re-check, as a view key's read after a
+    /// token does ([`Host::caught_up_within`]).
+    async fn projected_within(
+        &self,
+        projection: Rc<str>,
+        seq: u64,
+        wait: Duration,
+    ) -> Result<Projected, Failure> {
+        let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        loop {
+            let written = self.deliveries.next();
+            let asked = projection.clone();
+            let answer =
+                self.tx(move |db, object| object.projected(db, &asked, seq).map(Applied::new))?;
+            let remaining = deadline.saturating_sub(now());
+            if answer.caught_up || remaining == 0 {
+                return Ok(answer);
+            }
+            select(pin!(written), pin!(Delay::from(Duration::from_millis(remaining)))).await;
         }
     }
 
@@ -459,11 +529,47 @@ impl Host {
                     dead.error
                 );
             }
+            for LaneChange { lane, change } in &summary.changes {
+                match change {
+                    Change::BreakerOpened => console_error!(
+                        "{from}: lane {lane}'s breaker opened: nothing more is dead-lettered \
+                         until a batch applies"
+                    ),
+                    Change::BreakerClosed => console_warn!("{from}: lane {lane}'s breaker closed"),
+                    Change::Stopped => console_error!(
+                        "{from}: lane {lane} stopped behind a dead-lettered entry: replay or skip it"
+                    ),
+                    Change::Resumed => console_warn!("{from}: lane {lane} resumed"),
+                }
+            }
             let more = summary.remaining > 0 && summary.retrying == 0 && summary.delivered > 0;
             let in_budget = finished.saturating_sub(started) < budget;
             if !(self.again.get() || more && in_budget) {
                 return Ok(());
             }
+        }
+    }
+
+    /// A `pg:` lane, through Hyperdrive binding `name` (the `postgres` feature).
+    async fn deliver_to_postgres(
+        &self,
+        model: Option<&Model>,
+        name: &str,
+        lane: &Lane,
+    ) -> LaneReport {
+        #[cfg(feature = "postgres")]
+        {
+            let setup = model.map_or(&[][..], |model| model.setup(name));
+            let schema = Schema { dialect: Dialect::Postgres, setup };
+            crate::postgres::apply_lane(&self.env, name, &schema, lane, self.config.call_timeout)
+                .await
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            let _ = (model, name);
+            let error = "this Worker was built without gesta-cloudflare's `postgres` feature";
+            console_error!("lane {}: {error}", lane.target);
+            LaneReport::unavailable(lane, error)
         }
     }
 
@@ -476,7 +582,8 @@ impl Host {
         if roll(faults.fail_delivery) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
-        let target = self.model().ok().and_then(|model| model.parse_target(&lane.target));
+        let model = self.model().ok();
+        let target = model.as_ref().and_then(|model| model.parse_target(&lane.target));
         match target {
             Some(Target::Object(_)) => {}
             Some(Target::Binding { kind: BindingKind::Queue, name }) => {
@@ -489,7 +596,43 @@ impl Host {
                 };
             }
             Some(Target::Binding { kind: BindingKind::D1, name }) => {
-                let report = d1::apply_lane(&self.env, &name, lane, self.config.call_timeout).await;
+                let setup = model.as_ref().map_or(&[][..], |model| model.setup(&name));
+                let schema = Schema { dialect: Dialect::Sqlite, setup };
+                let timeout = self.config.call_timeout;
+                let report = d1::apply_lane(&self.env, &name, &schema, lane, timeout).await;
+                return if report.failure.is_none() && roll(faults.lose_ack) {
+                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
+                } else {
+                    report
+                };
+            }
+            Some(Target::Binding { kind: BindingKind::Hyperdrive, name }) => {
+                let report = self.deliver_to_postgres(model.as_deref(), &name, lane).await;
+                return if report.failure.is_none() && roll(faults.lose_ack) {
+                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
+                } else {
+                    report
+                };
+            }
+            Some(Target::Sink(_)) => {
+                let Some(model) = model.as_deref() else {
+                    return LaneReport::unavailable(lane, "the model did not build");
+                };
+                let handlers = match self.handlers.map(|b| load_handlers(b, &self.env, model)) {
+                    Some(Ok(handlers)) => handlers,
+                    // A deployment mistake: no attempt is spent, and a fixed deploy carries on.
+                    Some(Err(error)) => {
+                        console_error!("{from}: lane {}: {error}", lane.target);
+                        return LaneReport::unavailable(lane, error);
+                    }
+                    None => {
+                        let error = "this Worker has no handlers: pass `handlers =` to \
+                                     export_model!";
+                        console_error!("{from}: lane {}: {error}", lane.target);
+                        return LaneReport::unavailable(lane, error);
+                    }
+                };
+                let report = handlers::deliver(&handlers, model, lane).await;
                 return if report.failure.is_none() && roll(faults.lose_ack) {
                     LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
                 } else {

@@ -26,10 +26,15 @@ These are the marks of [causal parking](/how-it-works/causal-parking/#marks), ad
 keys: the token's mark `(view, key, source, seq)` is the cause `view:{view}/{key}`, `source`,
 `seq`.
 
-A token also lists the D1 projections the commit sent statements to, as `(projection, source,
-seq)`. A read never waits for them. They are for a [saga](/concepts/sagas/) that hears the
-command was accepted: its next command carries them on, so its effects reach each database after
-the command's.
+A token also lists the projections the commit reached, as `(projection, source, seq)`: D1 and
+Postgres projections, and handler projections. A view read never waits for them. They serve two
+callers:
+
+- a client that waits for a projection: `GET /projection/{name}?after=TOKEN` asks each source in
+  the token whether it has delivered that projection's entries up to its mark
+  ([External projections](/how-it-works/external-projections/#read-your-write));
+- a [saga](/concepts/sagas/) that hears the command was accepted: its next command carries them on,
+  so its effects reach each database after the command's.
 
 The stamp is the aggregate's causal clock after the commit. A client that sends it back with its
 next command has that command stamped later: see [Causal stamps](/how-it-works/causal-stamps/).

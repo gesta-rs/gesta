@@ -24,6 +24,19 @@ pub enum BindingKind {
     Queue,
     R2,
     StoreSecret,
+    /// A Hyperdrive config in front of a Postgres database ([`Postgres`]).
+    Hyperdrive,
+}
+
+impl BindingKind {
+    /// The SQL dialect a projection writes to a database of this kind in, if it is one.
+    pub fn dialect(self) -> Option<Dialect> {
+        match self {
+            Self::D1 => Some(Dialect::Sqlite),
+            Self::Hyperdrive => Some(Dialect::Postgres),
+            Self::Queue | Self::R2 | Self::StoreSecret => None,
+        }
+    }
 }
 
 impl fmt::Display for BindingKind {
@@ -33,11 +46,13 @@ impl fmt::Display for BindingKind {
             Self::Queue => "queue",
             Self::R2 => "R2 bucket",
             Self::StoreSecret => "Secrets Store secret",
+            Self::Hyperdrive => "Hyperdrive config",
         })
     }
 }
 
-/// A binding kind: [`D1`], [`Queue<M>`], [`R2`] or [`StoreSecret`]. Never instantiated.
+/// A binding kind: [`D1`], [`Postgres`], [`Queue<M>`], [`R2`] or [`StoreSecret`]. Never
+/// instantiated.
 pub trait Kind: 'static {
     const KIND: BindingKind;
 }
@@ -47,6 +62,36 @@ pub enum D1 {}
 
 impl Kind for D1 {
     const KIND: BindingKind = BindingKind::D1;
+}
+
+impl SqlDatabase for D1 {
+    const DIALECT: Dialect = Dialect::Sqlite;
+}
+
+/// A Postgres database, reached through a Hyperdrive config bound to the Worker.
+pub enum Postgres {}
+
+impl Kind for Postgres {
+    const KIND: BindingKind = BindingKind::Hyperdrive;
+}
+
+impl SqlDatabase for Postgres {
+    const DIALECT: Dialect = Dialect::Postgres;
+}
+
+/// A database a [`crate::Projection`] writes SQL to: [`D1`] or [`Postgres`].
+pub trait SqlDatabase: Kind {
+    const DIALECT: Dialect;
+}
+
+/// The SQL a database speaks. A projection writes its database's own: gesta never rewrites it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dialect {
+    /// SQLite, as D1 runs it: `?N` placeholders.
+    Sqlite,
+    /// Postgres: `$N` placeholders.
+    Postgres,
 }
 
 /// An R2 bucket (a model's history archive: [`crate::ModelBuilder::archive`]).
@@ -156,6 +201,19 @@ mod tests {
 
     const LEDGER: Binding<D1> = Binding::new("LEDGER");
     const ALERTS: Binding<Queue<Alert>> = Binding::new("ALERTS");
+    const PG: Binding<Postgres> = Binding::new("PG");
+
+    #[test]
+    fn a_postgres_binding_is_a_hyperdrive_config_speaking_its_own_dialect() {
+        assert_eq!(PG.kind(), BindingKind::Hyperdrive);
+        assert_eq!(BindingKind::Hyperdrive.to_string(), "Hyperdrive config");
+        assert_eq!(<Postgres as SqlDatabase>::DIALECT, Dialect::Postgres);
+        assert_eq!(<D1 as SqlDatabase>::DIALECT, Dialect::Sqlite);
+        assert_eq!(BindingKind::Hyperdrive.dialect(), Some(Dialect::Postgres));
+        assert_eq!(BindingKind::D1.dialect(), Some(Dialect::Sqlite));
+        assert_eq!(BindingKind::Queue.dialect(), None);
+        assert_eq!(serde_json::to_string(&BindingKind::Hyperdrive).unwrap(), r#""hyperdrive""#);
+    }
 
     #[test]
     fn bindings_are_typed_names() {

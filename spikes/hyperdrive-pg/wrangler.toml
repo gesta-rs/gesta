@@ -1,0 +1,20 @@
+name = "gesta-spike-pg"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"
+
+[[durable_objects.bindings]]
+name = "SPIKE"
+class_name = "PgSpike"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PgSpike"]
+
+# The local connection string comes from CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG, so no
+# password is written here.
+[[hyperdrive]]
+binding = "PG"
+id = "00000000000000000000000000000000"

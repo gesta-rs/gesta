@@ -15,10 +15,10 @@ events only.
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#late-consumers"
 ```
 
-The bank's `late-consumers` build adds three consumers to accounts that already have history.
-`AccountTotals` and the `Movements` projection read each account on its own. `OwnerActivity` reads
-every account of one owner into one key. Nothing else changes: deploy the new build, and backfill
-fills the three.
+The bank's `late-consumers` build adds four consumers to accounts that already have history.
+`AccountTotals`, the `Movements` projection and the `Audit` handler projection read each account
+on its own. `OwnerActivity` reads every account of one owner into one key. Nothing else changes:
+deploy the new build, and backfill fills the four.
 
 ## Catch-up cursors
 
@@ -37,7 +37,8 @@ for a merge view (below).
 
 ## Two paths
 
-**The stream path** serves projections and views declared `keyed_by_source()`. Each key of such a
+**The stream path** serves projections (D1, Postgres and handler projections alike) and views
+declared `keyed_by_source()`. Each key of such a
 view is fed by one instance, its own, so the history goes down the instance's outbox lane to the
 key, in order, followed by live events. The consumer sees exactly what live delivery would have
 sent.

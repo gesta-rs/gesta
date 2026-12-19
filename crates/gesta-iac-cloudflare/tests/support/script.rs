@@ -1,12 +1,13 @@
 //! The script the providers' suites deploy: v1, v2 and v3 of a stack using every provider, v4
 //! three times (an aliased rename of a Durable Object class, a step a deploy), v5 (a class
-//! deleted), then a destroy. And [`TRANSFER`]: a class moving between two Workers.
+//! deleted), then a destroy. And [`TRANSFER`]: a class moving between two Workers; and
+//! [`POSTGRES`]: a Hyperdrive config a Worker binds, changed in place, then renamed.
 
 use gesta_core::Migration;
 use gesta_iac::{Secret, Stack};
 use gesta_iac_cloudflare::{
-    ConsumerSettings, D1Database, Module, Queue, QueueConsumer, QueueSettings, R2Bucket,
-    SecretsStore, StoreSecret, WorkerScript,
+    Caching, ConsumerSettings, D1Database, Hyperdrive, Module, Queue, QueueConsumer, QueueSettings,
+    R2Bucket, SecretsStore, StoreSecret, WorkerScript,
 };
 
 use super::{World, run};
@@ -190,6 +191,45 @@ pub fn widget_to_shop(stack: &mut Stack) {
 
 pub const TRANSFER: [Program; 5] =
     [Some(widget_at_api), Some(widget_to_shop), Some(widget_to_shop), Some(widget_to_shop), None];
+
+/// The connection string the Postgres script starts from. Its host is one the fake account
+/// accepts any credentials for.
+pub const PG_URL: &str =
+    "postgres://app:first-password-0123@db.example.com:6543/ledger?sslmode=require";
+
+/// A Hyperdrive config for `url`, and a Worker binding it as `PG`.
+fn ledger_db(stack: &mut Stack, url: &str, config: impl Fn(Hyperdrive) -> Hyperdrive) {
+    let origin = gesta_iac_cloudflare::Origin::from_url(&Secret::new("LEDGER_URL", url)).unwrap();
+    let pg = stack.add("pg", config(Hyperdrive::new(origin)));
+    let api = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+        .hyperdrive("PG", &pg);
+    stack.add("api", api);
+}
+
+/// A config, bound by a Worker.
+pub fn pg_v1(stack: &mut Stack) {
+    ledger_db(stack, PG_URL, |config| config);
+}
+
+/// A new password: the config is updated in place, and the Worker, which binds it by id, is not.
+pub fn pg_v2(stack: &mut Stack) {
+    let url = PG_URL.replace("first-password-0123", "second-password-4567");
+    ledger_db(stack, &url, |config| config);
+}
+
+/// Caching on, with its own `max_age`: an update in place.
+pub fn pg_v3(stack: &mut Stack) {
+    let url = PG_URL.replace("first-password-0123", "second-password-4567");
+    ledger_db(stack, &url, |config| config.caching(Caching::on().max_age(30)));
+}
+
+/// A fixed name: a create-first replace the Worker's binding follows.
+pub fn pg_v4(stack: &mut Stack) {
+    let url = PG_URL.replace("first-password-0123", "second-password-4567");
+    ledger_db(stack, &url, |config| config.caching(Caching::on().max_age(30)).named("ledger-pg"));
+}
+
+pub const POSTGRES: [Program; 5] = [Some(pg_v1), Some(pg_v2), Some(pg_v3), Some(pg_v4), None];
 
 pub fn program(p: &Program) -> Option<&dyn Fn(&mut Stack)> {
     p.as_ref().map(|f| f as &dyn Fn(&mut Stack))

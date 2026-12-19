@@ -54,6 +54,14 @@ serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
+# Postgres for gesta-memory's `postgres` feature: a synchronous client, and one Postgres container
+# per test process (testcontainers, through its modules crate's re-export).
+postgres = { version = "0.19.15", features = ["with-serde_json-1"] }
+testcontainers-modules = { version = "0.16", features = ["postgres", "blocking"] }
+# Postgres from a Worker, through Hyperdrive (gesta-cloudflare's `postgres` feature): `js` gives
+# SCRAM its randomness on wasm.
+tokio-postgres = { version = "0.7", default-features = false, features = ["js", "with-serde_json-1"] }
+bytes = "1"
 pollster = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Cloudflare REST client for the IaC providers (rustls; multipart for Worker uploads).

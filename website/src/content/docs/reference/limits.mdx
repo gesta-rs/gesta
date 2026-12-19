@@ -83,7 +83,8 @@ and segments stay far below that size.
 | receipts pruned per drain | 5,000 | fixed | the work one alarm spends on expired receipts |
 | marks per message | 512 | fixed ([`MAX_MARKS`](/api/gesta_core/constant.MAX_MARKS.html)) | a commit or saga step keeps the newest 512 and logs how many it dropped; each dropped mark weakens [causal order](/how-it-works/causal-parking/) for its target |
 | how long a parked event waits for its cause | 900,000 ms (15 min) | `Limits::park_timeout` | then it is applied without its cause, and logged |
-| wait for a projection's cause | 1,000 ms | fixed | a D1 item whose cause is not applied yet is sent again after it, without counting an attempt |
+| wait for a projection's cause | 1,000 ms | fixed | a D1 or Postgres item whose cause is not applied yet is sent again after it, without counting an attempt |
+| dead letters in a row that open a breaker | 3 | `Limits::breaker_dead` | a `d1:` or `pg:` lane whose head is dead-lettered three times in a row, nothing applied between, stops dead-lettering and retries its head every longest retry delay until a batch applies |
 | how long a finished saga stays readable | 7 days, at least the retry window and an hour | `Saga::retention` | then its object is emptied, and reads as never written |
 
 The delay before attempt `n + 1` is `base × 2^(n−1)`, capped at the longest delay. With the
@@ -226,6 +227,20 @@ The failure is `KitError::Projection` and is not retryable: the projection's cod
 Migration file names use ASCII letters, digits, `_`, `-` and `.`, end in `.sql` and do not start
 with `.` ([`check_migration_name`](/api/gesta_core/fn.check_migration_name.html)). Applied
 migrations are recorded in the `d1_migrations` table, as wrangler records them.
+
+## External projections
+
+| limit | value | at the limit |
+|---|---|---|
+| a handler projection's `batch` | 1 to 128, 100 by default | events of one stream per `write` call; the model refuses another value |
+| one Postgres delivery | `GESTA_CALL_TIMEOUT_MS` (10 s) | the connection, then each statement; past it the lane waits as for an unreachable database |
+| a database or store that does not answer | `GESTA_BASE_BACKOFF_MS` (1 s), doubling to `GESTA_MAX_BACKOFF_MS` (5 min) | the lane waits; no attempt is counted, nothing is dead-lettered |
+| a handler's refused entry | `GESTA_MAX_ATTEMPTS` (10) attempts | dead-lettered, and its stream's lane stops until replayed or skipped |
+| streams a status object lists | 1,000 | the oldest first; counts cover the rest |
+
+A Postgres projection's statements are checked at commit, as D1's are, against what Postgres
+refuses: more than 65,535 parameters, a real that is not finite, text holding NUL. The commit fails
+with `500` and writes nothing.
 
 ## Queues
 
