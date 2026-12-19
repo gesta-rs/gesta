@@ -6,8 +6,9 @@ use gesta_core::{
 };
 use gesta_host::{
     CaughtUp, CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain,
-    DomainError, HostError, LaneChange, Limits, Projected, ProjectionStatus, ReadAfter, Resume,
-    RevealError, RewriteRequest, RewriteResponse, RunStatus, Snapshot, Token, Touched, decision,
+    DomainError, HostError, LaneChange, Limits, Projected, ProjectionRead, ProjectionStatus,
+    ReadAfter, Resume, RevealError, RewriteRequest, RewriteResponse, RunStatus, Snapshot, Token,
+    Touched, decision,
     reveal::{self, Answer},
     watch::{Cursor, Mode},
 };
@@ -428,10 +429,16 @@ impl Domain for Client {
     /// what the token lists.
     /// Each stream the token lists for `projection` is asked at its source, all at once; each
     /// waits up to the read wait for its lane to deliver.
+    /// A token naming more than [`gesta_host::MAX_PROJECTED_STREAMS`] of its streams is refused
+    /// before any is asked; an overflowed one answers at once, not caught up.
     async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, ClientError> {
         self.check_projection(projection)?;
+        let streams = match token.projection_read(projection)? {
+            ProjectionRead::Ask(streams) => streams,
+            ProjectionRead::Overflowed => return Ok(CaughtUp::default()),
+        };
         let wait = self.read_wait.as_millis();
-        let asks = token.projections_for(projection).into_iter().map(|(source, seq)| async move {
+        let asks = streams.into_iter().map(|(source, seq)| async move {
             let address = Address::aggregate(&source.aggregate, &source.id);
             let stub = self.stub(&address, Some(ObjectKind::Aggregate))?;
             let path =

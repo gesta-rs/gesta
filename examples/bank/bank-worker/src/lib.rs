@@ -161,6 +161,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             aggregate == bank_domain::Account::NAME && rewrite == gesta_core::DELETE_REWRITE
         })
         // ANCHOR_END: rewrites-hook
+        // ANCHOR: projection-reads
+        // A read of a projection after a token, for any stream: callers already hold the
+        // access key the front checks above. An app whose users may see only their own data
+        // checks `streams` here.
+        .projection_reads(|_, _, _| true)
+        // ANCHOR_END: projection-reads
         .serve(req)
         .await
     // ANCHOR_END: router

@@ -1487,7 +1487,7 @@ impl Object {
     /// Whether `projection` has every event of this stream up to `through`: nothing of it at or
     /// below `through` waits in the outbox, and backfill has routed that far. With it, the
     /// events at or below `through` that were dead-lettered on their way, and whether the lane is
-    /// stopped. A read.
+    /// stopped. A stream never written is caught up: nothing of it waits. A read.
     pub fn projected(
         &self,
         conn: &dyn SqlConn,
@@ -1501,8 +1501,10 @@ impl Object {
                     self.address.name
                 )));
             };
+            // A stream never written holds nothing at or below any seq. Answering so, rather than
+            // "not yet", keeps a forged token from telling written streams from the rest.
             if !self.exists(conn)? {
-                return Ok(Projected { caught_up: through == 0, ..Projected::default() });
+                return Ok(Projected { caught_up: true, ..Projected::default() });
             }
             self.prepare(conn)?;
             // A delivery's seq: a batch's, or a handler entry's event's.

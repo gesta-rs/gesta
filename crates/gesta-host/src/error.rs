@@ -49,6 +49,12 @@ pub enum HostError {
         "the command's causal stamp is {ahead} ms ahead of this object's clock (at most {limit} ms)"
     )]
     ClockDrift { ahead: u64, limit: u64 },
+    /// A read of a projection after a token that names more of its streams than one read asks
+    /// ([`crate::MAX_PROJECTED_STREAMS`]).
+    #[error(
+        "a read of projection {projection} after this token asks {streams} streams (at most {limit}): read after fewer receipts at a time"
+    )]
+    TooManyStreams { projection: String, streams: usize, limit: usize },
     /// A client's command carries more marks than a token can ([`gesta_core::MAX_MARKS`]).
     #[error("the command carries {marks} marks (at most {limit})")]
     TooManyMarks { marks: usize, limit: usize },
@@ -155,6 +161,7 @@ impl HostError {
             | HostError::ObjectNameTooLong(_)
             | HostError::ClockDrift { .. }
             | HostError::TooManyMarks { .. }
+            | HostError::TooManyStreams { .. }
             | HostError::WrongMessage { .. }
             | HostError::Sealed(_)
             | HostError::TooManySubjects { .. }

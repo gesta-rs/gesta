@@ -1,7 +1,7 @@
 use gesta_core::{Address, Context, DELETE_REWRITE, Json, ObjectKind, SendMeta, StreamId};
 use gesta_host::{
-    CommandRequest, CommandResponse, DecideRequest, Domain, Resume, RevealRequest, RevealResponse,
-    RewriteRequest, RewriteResponse, Snapshot, Token, reveal,
+    CommandRequest, CommandResponse, DecideRequest, Domain, ProjectionRead, Resume, RevealRequest,
+    RevealResponse, RewriteRequest, RewriteResponse, Snapshot, Token, reveal,
     watch::{Cursor, Mode},
 };
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ pub const AFTER: &str = "gesta-after";
 /// | `GET /view/{view}/{key}` | `200` `{version, state}` |
 /// | `GET /view/{view}/{key}?after={token}` | as above once the key reflects the commands whose receipts carried `token` (merged tokens wait for all); `202` with the state so far if `GESTA_READ_WAIT_MS` runs out, or at once for an overflowed token (a receipt's `token_overflowed`) |
 /// | `GET /view/{view}/{key}?reveal=1` (with `after` or without) | as above, each sealed value in the state replaced by its plaintext, or by its `forgotten` form. Only with [`Router::reveal_views`]: `400` without it, `403` when its hook refuses, `502` naming the subject when a value cannot be revealed |
-/// | `GET /projection/{name}?after={token}` | `200` `{caught_up: true, skipped}` once projection `name` (SQL or handler) holds every event `token` lists for it: each stream's source is asked, and waits up to `GESTA_READ_WAIT_MS`. `skipped` names the events dead-lettered on their way instead (`{stream, seq}`). `202` `{caught_up: false, stopped}` if the wait runs out first, `stopped` naming the streams whose lane to a handler is stopped. `400` without a token or for a malformed one, `404` for a projection the model lacks |
+/// | `GET /projection/{name}?after={token}` | `200` `{caught_up: true, skipped}` once projection `name` (SQL or handler) holds every event `token` lists for it: each stream's source is asked, and waits up to `GESTA_READ_WAIT_MS`. `skipped` names the events dead-lettered on their way instead (`{stream, seq}`). A stream never written holds nothing to wait for. `202` `{caught_up: false, stopped}` if the wait runs out first, `stopped` naming the streams whose lane to a handler is stopped, or at once for an overflowed token. `400` without a token, for a malformed one, or for one naming more than [`gesta_host::MAX_PROJECTED_STREAMS`] (32) of the projection's streams; `404` for a projection the model lacks. Only with [`Router::projection_reads`]: `404` without it, `403` when its hook refuses |
 /// | `GET /watch/view/{view}/{key}?mode=&cursor=&after=` + `Upgrade: websocket` | `101` a WebSocket that pushes the key's frames ([`gesta_host::watch::Frame`]) as JSON text. `mode=state` (the default) sends the state after each change; `mode=events` replays the key's inbox, then follows it, only with [`Router::watch_view_events`] (`404` without it, `403` when its hook refuses): an inbox holds its sources' events. `cursor` resumes after the last frame the client holds; `after={token}`, on a state watch only, waits as a read after a token does, and the first frame says whether the key caught up. `400` for a bad mode, cursor or token or a cursor past the log's end; `426` without the upgrade; `503` + `Retry-After` while a refold runs or when the object holds `GESTA_WATCH_MAX_SOCKETS` sockets. The socket accepts only `ping` (answered `pong`; anything else closes it with `1003`) and closes with `4001` at `GESTA_WATCH_MAX_AGE_MS`, or `1011` when a push fails: reconnect with the cursor |
 /// | `GET /watch/aggregate/{aggregate}/{id}?mode=&cursor=` + `Upgrade: websocket` | as above, for an aggregate instance and its event log. Only with [`Router::watch_aggregates`]: `404` without it, `403` when its hook refuses |
 /// | `POST /rewrite/{aggregate}/{id}/{rewrite}` + `Idempotency-Key` (the rewrite's id), body = the rewrite's input JSON | the instance's history rewritten ([`gesta_core::Rewrite`]). `200` done (the receipt), `202` still running after `GESTA_READ_WAIT_MS` (its progress: send it again with the same key), `422` failed (stopped at an event it could not rewrite), `409` the id was used for another rewrite. `404` for a rewrite the aggregate does not have; `503` `Rewriting` while another rewrite runs, or `Held`, with `Retry-After`. Only with [`Router::rewrites`]: `404` without it, `403` when its hook refuses |
@@ -69,7 +69,12 @@ pub struct Router<'a> {
     watch_aggregates: Option<Hook<'a>>,
     watch_view_events: Option<Hook<'a>>,
     rewrites: Option<RewriteHook<'a>>,
+    projection_reads: Option<ProjectionHook<'a>>,
 }
+
+/// Whether a request may read projection `projection` after a token naming `streams`
+/// ([`Router::projection_reads`]).
+type ProjectionHook<'a> = Box<dyn Fn(&Request, &str, &[StreamId]) -> bool + 'a>;
 
 /// Whether a request may rewrite aggregate `aggregate`'s instance `id` with rewrite `rewrite`,
 /// `$delete` for a delete ([`Router::rewrites`]).
@@ -128,7 +133,22 @@ impl<'a> Router<'a> {
             watch_aggregates: None,
             watch_view_events: None,
             rewrites: None,
+            projection_reads: None,
         }
+    }
+
+    /// Serve `GET /projection/{name}?after={token}` to requests `hook(request, projection,
+    /// streams)` allows, and `403` to the rest. Without it, the route answers `404`. `streams`
+    /// are every stream the token names for the projection, at most
+    /// [`gesta_host::MAX_PROJECTED_STREAMS`]: a token is the client's to forge, and the answer
+    /// says, for each, whether its lane is behind, stopped, or dead-lettered an event. Allow only
+    /// callers entitled to know that of those streams.
+    pub fn projection_reads(
+        mut self,
+        hook: impl Fn(&Request, &str, &[StreamId]) -> bool + 'a,
+    ) -> Self {
+        self.projection_reads = Some(Box::new(hook));
+        self
     }
 
     /// Serve `POST /rewrite/{aggregate}/{id}/{rewrite}` and `POST /delete/{aggregate}/{id}` to
@@ -269,6 +289,11 @@ impl<'a> Router<'a> {
                 json_response(&snapshot, status).map_err(|e| Failure::BadRequest(e.to_string()))
             }
             (Method::Get, ["projection", name]) => {
+                let hook = self.projection_reads.as_ref().ok_or_else(|| {
+                    Failure::NotFound(
+                        "projection reads are not enabled (Router::projection_reads)".into(),
+                    )
+                })?;
                 let token = url
                     .query_pairs()
                     .find(|(name, _)| name == "after")
@@ -278,6 +303,18 @@ impl<'a> Router<'a> {
                     .1;
                 let token =
                     Token::decode(&token).map_err(|e| Failure::BadRequest(e.to_string()))?;
+                let streams: Vec<StreamId> =
+                    match token.projection_read(name).map_err(ClientError::from)? {
+                        ProjectionRead::Ask(streams) => {
+                            streams.into_iter().map(|(stream, _)| stream).collect()
+                        }
+                        ProjectionRead::Overflowed => Vec::new(),
+                    };
+                if !hook(&req, name, &streams) {
+                    return Err(Failure::Forbidden(format!(
+                        "cannot read projection {name} after this token"
+                    )));
+                }
                 let answer = self.client.projected(name, &token).await?;
                 let status = if answer.caught_up { 200 } else { 202 };
                 json_response(&answer, status).map_err(|e| Failure::BadRequest(e.to_string()))

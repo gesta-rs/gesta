@@ -30,7 +30,8 @@ instead, which adds consumers that [backfill](/concepts/backfill/) fills from th
 HTTP: `POST /cmd/{aggregate}/{id}/{command}` sends a command and `GET /view/{view}/{key}` reads a
 view. `.admin(…)` adds the `/_gesta/*` routes, which expose every object's state; the bank turns
 them on when its `GESTA_ADMIN` var is `1`. `.reveal_views(…)` comes with
-[Personal data](/tutorial/personal-data/). Before the router, the bank's `fetch` answers
+[Personal data](/tutorial/personal-data/). `.projection_reads(…)` lets a client wait until a
+projection holds its write ([External projections](/concepts/external-projections/#read-your-write)). Before the router, the bank's `fetch` answers
 `GET /accounts`, `GET /alerts` and `GET /movements` from the ledger. Every route is on the
 [HTTP API](/reference/http-api/) page.
 

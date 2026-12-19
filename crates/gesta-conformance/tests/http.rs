@@ -517,6 +517,25 @@ fn post_raw(path: &str, headers: &[(&str, &str)]) -> (u16, serde_json::Value) {
     (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
 }
 
+/// The Router reads a projection after a token only through its `projection_reads` hook, which
+/// is given every stream the token names: the conformance Worker's refuses a ledger whose id
+/// ends in `hidden` (`403`). A stream never written is caught up.
+#[tokio::test]
+#[ignore = "needs the conformance Worker running (see the module docs)"]
+async fn the_router_asks_its_hook_before_a_projection_read() {
+    let worker = Worker::from_env();
+    let name = <fixture::Recorded as gesta_core::Handler>::NAME;
+    let ledger = |id: &str| StreamId::new(<Ledger as gesta_core::Aggregate>::NAME, id);
+    let mut token = Token::new();
+    token.add_projection(name, &ledger(&format!("{}-hook:open", worker.run)), 3);
+    let read = worker.http.projected(name, &token).await.unwrap();
+    assert!(read.caught_up, "{read:?}");
+
+    token.add_projection(name, &ledger(&format!("{}-hook:hidden", worker.run)), 3);
+    let refused = worker.http.projected(name, &token).await.unwrap_err();
+    assert_eq!(refused.status(), 403, "{refused}");
+}
+
 /// What the Router refuses before a watch reaches its object: no upgrade (`426`), an aggregate
 /// its hook refuses (`403`), a bad query (`400`), and a view the model does not have (`404`).
 /// A watch typed through `WatchExt` decodes its frames.

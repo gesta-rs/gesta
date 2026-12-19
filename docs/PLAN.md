@@ -2258,7 +2258,12 @@ What shipped:
 - **Read your write.** Tokens carry handler marks beside projection marks. `Domain::projected(name,
   &token)` answers `CaughtUp { caught_up, skipped, stopped }`; `DomainExt::caught_up::<P>` and
   `handled::<H>`; `GET /projection/{name}?after=TOKEN` answers 200 or, once the wait runs out, 202
-  naming the stopped streams (400 for a bad token, 404 for an unknown projection).
+  naming the stopped streams (400 for a bad token, 404 for an unknown projection). The router serves
+  it only with `Router::projection_reads(hook)`, given the projection and every stream the token
+  names (404 without it, 403 when it refuses). A read asks at most 32 streams
+  (`MAX_PROJECTED_STREAMS`; 400 `TooManyStreams`, checked by `Token::projection_read` on every
+  platform); a stream never written is caught up; an overflowed token answers at once, not caught
+  up.
 - **History.** Backfill fills both tiers through the stream path, archived segments included; a
   rewrite reaches a handler as `RewriteEntry`s (`new: None` for a dropped event) and Postgres through
   `RewriteOf`, fenced. The drain holds a source's sink entries while it rewrites.
@@ -2279,9 +2284,9 @@ What shipped:
   `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_{BINDING}`, never to a file, and renders any Worker
   but the default into `.gesta/dev/{stage}/workers/{fqn}/`.
 - **Conformance.** A `Recorded` handler projection posting to a recorder (a Durable Object in the
-  Worker, `FakeEndpoint` in memory), 2 scenarios; with the `postgres` feature a `Balances`
-  projection and `postgres_applies_each_event_once` (`wrangler.postgres.toml` for the Worker). 43
-  scenarios, 44 with Postgres.
+  Worker, `FakeEndpoint` in memory), 3 scenarios; with the `postgres` feature a `Balances`
+  projection and `postgres_applies_each_event_once` (`wrangler.postgres.toml` for the Worker). 44
+  scenarios, 45 with Postgres. An HTTP test of the router's projection hook.
 - **The bank.** `Feed` posts every account event to a recorder Worker in the stack
   (`bank-infra/recorder`); `PgAccounts` (bank-domain's `postgres` feature, `BANK_POSTGRES_URL` or
   `BANK_POSTGRES_LOCAL`) keeps accounts in Postgres; the `late-consumers` build adds `Audit`, a late
@@ -2304,7 +2309,8 @@ Results:
 - **Offline.** `cargo fmt --check` and clippy (native; wasm for the five wasm crates; bank-worker with
   `late-consumers,sealed-notes,postgres`; the conformance Worker with `postgres`; gesta-memory and
   bank-domain with `postgres`) are clean. `cargo test --workspace`: 1,072 passed, 69 ignored, in 36 min 14 s, the
-  providers suite run again after a fix to its test helper (Findings). The Postgres
+  providers suite run again after a fix to its test helper (Findings); after the projection read's
+  fix (Findings), 1,073 passed, 70 ignored, in 37 min 28 s. The Postgres
   suites (Docker): gesta-memory's 12 tests in 39.9 s, the bank's 2 stories in 3.7 s, and
   conformance with `--features postgres`, calm and under four fault seeds, in 17.2 s. The site
   builds: 98 pages, every internal link valid, rustdoc for 11 crates.
@@ -2325,7 +2331,7 @@ Results:
 
     After every step: what a store holds of a stream is a prefix of it, in order; at the end, all of
     it, rewritten where a rewrite changed it.
-  - Mutation checks, every file restored with a fresh modification time. 56 mutations, all caught:
+  - Mutation checks, every file restored with a fresh modification time. 60 mutations, all caught:
 
     | Area | Mutations | Caught by |
     |---|---|---|
@@ -2338,6 +2344,7 @@ Results:
     | The HTTP handler and memory's store (3) | a 4xx read as unavailable; memory's store ignoring a rewrite, or a removal | 1 test each |
     | Hyperdrive and the Worker (9) | in sync ignoring the password; a refused origin read as a lost answer; the password hash observed; caching on by default; no stable attrs; a lost create answer not found by name; a local string changing the deploy; the local string written into the config; a Hyperdrive binding not counted | 1 test each |
     | `dev` (2) | every Worker rendered into the stage's directory; `Runner::worker`'s default ignored | `each_worker_but_the_default_renders_and_keeps_its_state_in_a_directory_of_its_own` |
+    | Projection reads (4) | the 32-stream cap removed; a stream never written not caught up; an overflowed token read as naming no stream; the router's hook ignored | `a_projection_read_asks_at_most_32_streams` for the first three (and `Token::projection_read`'s unit test for the cap and the overflow); `the_router_asks_its_hook_before_a_projection_read` under `wrangler dev` for the hook |
 
     Four first survived and were caught once a test was strengthened or added: sink rows not held
     during a rewrite (the test now steps the alarms by hand: the lane had backed off while the
@@ -2353,6 +2360,9 @@ Results:
     (97.9 to 101.2 s). The Postgres build: calm, then 3/3 under chaos (100.5 to 103.4 s), Postgres
     holding 511 ledgers and 1,127 entries, one fence row each, nothing skipped. The only dead letter
     was the stop scenario's deliberate one.
+  - After the projection read's fix (Findings), 7 HTTP tests: 94.5 s calm, 103.4 s with 30% failed
+    deliveries and 30% lost acks. The bank's build without Postgres: projections 2/2 in 52.2 s and
+    base 7/7, through `projection_reads`.
   - An outage: Postgres stopped, 15 credits sent; 20 s later the status showed nothing stopped or
     open and a read after a token answered 202; Postgres back at 25.4 s, and every credit landed
     once.
@@ -2412,6 +2422,11 @@ Decisions and deviations:
 - **The late handler projection is `Audit`**, posting to the same recorder, which files entries by
   projection.
 - **`gesta-client` re-exports `Token` and `LaneChange`.**
+- **Projection reads over HTTP need a hook and ask at most 32 streams** (chosen with the user after
+  the security review). The hook decides who may learn what of the streams a token names; the cap
+  bounds what one request costs. A merge of more receipts is read in parts. Signing tokens, which
+  would let a front trust the streams a token names, is deferred: merging, keys, the format and the
+  move from unsigned tokens need their own design.
 
 Findings:
 - **The racing search first failed convergence.** The fixture's `Notes` view merges both ledgers
@@ -2436,6 +2451,17 @@ Findings:
   method, a constant memory does not export, and the conformance fixture's `Balances`, which exists
   only with `postgres`. The stories guide's snippet still counted six outbox rows after a commit;
   `Feed` makes seven.
+- **The commit's security review found `GET /projection/{name}?after=TOKEN` open to forged
+  tokens.** A token is the client's to write, and could name 512 streams: one request asked as many
+  objects, and the answers told which streams were written and whose lanes were stopped or had
+  dead-lettered, past any check the app could make, since the streams are inside the token. The
+  route now needs `Router::projection_reads`, a read asks at most 32 streams, and a stream never
+  written answers caught up, as one with nothing waiting does. `a_projection_read_asks_at_most_32_streams`
+  failed first (33 streams answered, not 400), and `the_router_asks_its_hook_before_a_projection_read`
+  fails with the hook ignored.
+- **An overflowed token read as caught up.** It names no stream, so a projection read asked nothing,
+  and an empty answer is caught up, on both platforms. It now answers at once, not caught up, as a
+  view read after an overflowed token does.
 - **`CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_{BINDING}`** reaches local Hyperdrive in wrangler
   4.176.0, and `json_extract` (the `projected` read) works on Durable Object SQLite.
 
@@ -2840,6 +2866,8 @@ Known limits:
 **Still deferred after M18:**
 - a K2 transport for handler projections, once K2 ships keyed ordering and push consumers (M15's spec);
 - an outage in a projection's status: a store that does not answer is reported nowhere (M15);
+- signing consistency tokens, so a front can trust the streams a token names and a projection's
+  batch a caller's marks (M10, M15);
 - closing a rewrite run: deleting its input at the directory's nodes and ending its late pokes;
 - root-key rotation: rewrapping every data key so an old root can be retired (M12);
 - compaction rollups;

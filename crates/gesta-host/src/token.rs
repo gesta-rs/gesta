@@ -25,6 +25,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gesta_core::{Address, Message, ObjectKind, Outgoing, StreamId};
+
+use crate::HostError;
 use serde::{Deserialize, Serialize};
 
 /// Prefix of encoded tokens (also their format version): marks and a causal stamp.
@@ -41,6 +43,21 @@ pub const MAX_TOKEN_LEN: usize = 16 * 1024;
 /// key applies a delivery, so a forged token must not make that check arbitrarily long. A token
 /// with more is encoded [overflowed](Token::overflowed).
 pub const MAX_MARKS: usize = 512;
+
+/// The most streams one read of a projection after a token asks ([`Token::projection_read`]).
+/// Each is a call to the stream's object, and a token is the client's to forge. A merge of more
+/// receipts than this is read in parts.
+pub const MAX_PROJECTED_STREAMS: usize = 32;
+
+/// What a read of one projection after a token asks ([`Token::projection_read`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionRead {
+    /// Each stream's object: has the projection delivered it through `seq`?
+    Ask(Vec<(StreamId, u64)>),
+    /// The token [overflowed](Token::overflowed): it names no stream, so the read cannot tell
+    /// and answers at once, not caught up.
+    Overflowed,
+}
 
 /// One view key a command reached: it must have applied `source` up to `seq`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -160,6 +177,24 @@ impl Token {
             .filter(|((name, _), _)| name == projection)
             .map(|((_, source), seq)| (source.clone(), *seq))
             .collect()
+    }
+
+    /// What a read of `projection` after this token asks: each stream it names for it, at most
+    /// [`MAX_PROJECTED_STREAMS`] (more is [`HostError::TooManyStreams`], `400`), or nothing it
+    /// can tell, for an overflowed token. Every platform's read starts here.
+    pub fn projection_read(&self, projection: &str) -> Result<ProjectionRead, HostError> {
+        if self.overflowed {
+            return Ok(ProjectionRead::Overflowed);
+        }
+        let streams = self.projections_for(projection);
+        if streams.len() > MAX_PROJECTED_STREAMS {
+            return Err(HostError::TooManyStreams {
+                projection: projection.to_string(),
+                streams: streams.len(),
+                limit: MAX_PROJECTED_STREAMS,
+            });
+        }
+        Ok(ProjectionRead::Ask(streams))
     }
 
     /// Also order what follows after event `seq` of `source` reached `projection`'s database.
@@ -513,6 +548,27 @@ mod tests {
             token.add(Mark { view: String::new(), key: "k".repeat(key_len), source, seq: 1 });
         }
         token
+    }
+
+    #[test]
+    fn a_projection_read_asks_at_most_32_streams_and_none_of_an_overflowed_token() {
+        let projected = |streams: usize| {
+            let mut token = Token::new();
+            for i in 0..streams {
+                token.add_projection("P", &StreamId::new("A", i.to_string()), 1);
+                token.add_projection("Q", &StreamId::new("A", i.to_string()), 1);
+            }
+            token
+        };
+        let most = projected(MAX_PROJECTED_STREAMS).projection_read("P").unwrap();
+        assert!(matches!(most, ProjectionRead::Ask(streams) if streams.len() == 32));
+        let refused = projected(MAX_PROJECTED_STREAMS + 1).projection_read("P").unwrap_err();
+        assert!(matches!(refused, HostError::TooManyStreams { streams: 33, limit: 32, .. }));
+        assert_eq!(refused.status(), 400);
+        // Only the projection read counts: another's streams are not asked.
+        assert_eq!(projected(0).projection_read("P").unwrap(), ProjectionRead::Ask(Vec::new()));
+        let overflowed = Token::decode(&token_of(0..MAX_MARKS + 1, 0).encode()).unwrap();
+        assert_eq!(overflowed.projection_read("P").unwrap(), ProjectionRead::Overflowed);
     }
 
     #[test]

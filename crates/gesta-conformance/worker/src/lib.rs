@@ -63,6 +63,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .rewrites(|_, aggregate, id, _| {
             (aggregate == ledger || aggregate == profile) && !id.ends_with(":refused")
         })
+        // Every projection read but one naming a ledger whose id ends `:hidden` (`403`).
+        .projection_reads(|_, _, streams| streams.iter().all(|s| !s.id.ends_with(":hidden")))
         .serve(req)
         .await
 }

@@ -122,6 +122,7 @@ reach it while it merges. The buffer counts toward its storage budget.
 | reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/gesta_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
 | consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/gesta_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
 | marks in one token | 512 | fixed ([`MAX_MARKS`](/api/gesta_host/constant.MAX_MARKS.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
+| streams one read of a projection after a token asks | 32 | fixed ([`MAX_PROJECTED_STREAMS`](/api/gesta_host/constant.MAX_PROJECTED_STREAMS.html)) | `400` `TooManyStreams`: each stream is a call to its object, so read after fewer receipts at a time |
 | timer key | 1 to 128 bytes | fixed ([`MAX_TIMER_KEY_LEN`](/api/gesta_core/constant.MAX_TIMER_KEY_LEN.html)) | the decision or saga step fails with `500` and writes nothing |
 | read wait after a token | 5,000 ms | var `GESTA_READ_WAIT_MS` | `202` with the state so far |
 | longest read wait | 30,000 ms | fixed | a larger `GESTA_READ_WAIT_MS` is cut to it |

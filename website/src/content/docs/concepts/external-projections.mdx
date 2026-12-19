@@ -104,7 +104,17 @@ source in the token has delivered the projection's entries up to its mark:
 ```
 
 Over HTTP, `GET /projection/{name}?after=TOKEN` answers 200 once delivered and 202 when the wait
-ends first, with the stopped stream if one is why.
+ends first, with the stopped stream if one is why. The router serves it only with a
+`projection_reads` hook, given every stream the token names:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#projection-reads"
+```
+
+A token is the client's to forge, and the answer tells, for each stream it names, whether its lane
+is behind or stopped. The bank's callers already hold its access key; an app whose users may see
+only their own data checks the streams. A read asks at most 32 streams (400 past that), so merge
+fewer receipts per read. A stream never written is caught up, and an overflowed token cannot tell:
+it answers 202 at once.
 
 ## Order, history and sealed values
 

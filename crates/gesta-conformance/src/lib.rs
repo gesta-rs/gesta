@@ -214,6 +214,7 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_saga_rewrites_then_deletes_and_hears_each_outcome,
         a_handler_hears_each_stream_in_order_and_once,
         a_refused_entry_stops_its_lane_until_replayed_or_skipped,
+        a_projection_read_asks_at_most_32_streams,
     );
     #[cfg(feature = "postgres")]
     run!(postgres_applies_each_event_once);

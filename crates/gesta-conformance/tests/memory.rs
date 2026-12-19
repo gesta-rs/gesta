@@ -216,7 +216,7 @@ fn check(driver: &InMemory) {
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
     // 43 scenarios, and Postgres's in the postgres build.
-    assert_eq!(report.results.len(), if cfg!(feature = "postgres") { 44 } else { 43 });
+    assert_eq!(report.results.len(), if cfg!(feature = "postgres") { 45 } else { 44 });
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 

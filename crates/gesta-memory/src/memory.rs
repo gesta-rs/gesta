@@ -14,10 +14,10 @@ use gesta_core::{
 use gesta_host::{
     Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, Cursor, DeadLetter,
     DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport,
-    Limits, LocalStep, MergeStep, Note, Object, ProjectionStatus, PullAnswer, PullRequest,
-    PullStep, ReadAfter, Receipt, RefoldStep, Resume, RevealError, RewriteRequest, RewriteResponse,
-    RewriteStep, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token,
-    Work,
+    Limits, LocalStep, MergeStep, Note, Object, ProjectionRead, ProjectionStatus, PullAnswer,
+    PullRequest, PullStep, ReadAfter, Receipt, RefoldStep, Resume, RevealError, RewriteRequest,
+    RewriteResponse, RewriteStep, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn,
+    SqlValue, Token, Work,
     handlers::{self, Handlers},
     projections,
     projections::Schema,
@@ -2391,17 +2391,22 @@ impl Memory {
     /// Whether `projection` has delivered what `token` lists for it
     /// ([`gesta_host::Domain::projected`]). Runs the objects' due work for up to 5 s of virtual
     /// time, as a platform's read waits: a store that stays down, or a lane that stays stopped,
-    /// answers `caught_up: false`.
+    /// answers `caught_up: false`. A token naming more than [`gesta_host::MAX_PROJECTED_STREAMS`]
+    /// of its streams is refused; an overflowed one answers at once, not caught up.
     pub fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, MemoryError> {
         let mut inner = self.inner.borrow_mut();
         if !inner.model.projections().any(|name| name == projection) {
             return Err(HostError::UnknownObject(format!("projection {projection}")).into());
         }
+        let streams = match token.projection_read(projection)? {
+            ProjectionRead::Ask(streams) => streams,
+            ProjectionRead::Overflowed => return Ok(CaughtUp::default()),
+        };
         let deadline = inner.now.saturating_add(READ_WAIT);
         let mut alarms = 0;
         loop {
             let mut answers = Vec::new();
-            for (source, seq) in token.projections_for(projection) {
+            for (source, seq) in streams.iter().cloned() {
                 let name =
                     inner.model.object_name(&Address::aggregate(&source.aggregate, &source.id));
                 let answer = inner
@@ -2410,7 +2415,7 @@ impl Memory {
                 answers.push((source, answer));
             }
             let answer = CaughtUp::of(answers);
-            if answer.caught_up || token.overflowed() {
+            if answer.caught_up {
                 return Ok(answer);
             }
             let Some(next) = inner.next_due(Some(deadline)) else { return Ok(answer) };

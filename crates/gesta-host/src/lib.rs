@@ -63,7 +63,9 @@ pub use object::{
 pub use reveal::{RevealError, Revealed};
 pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
-pub use token::{MAX_MARKS, MAX_TOKEN_LEN, Mark, Token, TokenError};
+pub use token::{
+    MAX_MARKS, MAX_PROJECTED_STREAMS, MAX_TOKEN_LEN, Mark, ProjectionRead, Token, TokenError,
+};
 pub use wire::{
     CaughtUp, Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest,
     DeliverResponse, DrainPlan, DrainSummary, HotKey, ItemOutcome, KeyAnswer, Lane, LaneChange,
