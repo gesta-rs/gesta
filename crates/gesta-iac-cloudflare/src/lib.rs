@@ -44,8 +44,10 @@ mod names;
 mod queue;
 mod r2;
 mod remote;
+mod rows;
 mod secrets_store;
 mod state;
+mod usage;
 mod worker;
 
 pub use api::{
@@ -73,11 +75,17 @@ pub use remote::{
     DEFAULT_HISTORY_DAYS, Opener, STATE_SCRIPT, STATE_TOKEN, deploy_state_worker, destroy_refusal,
     probe, stage_summaries, state_script_name, state_url, state_worker,
 };
+pub use rows::{Counts, ROWS_FILE, Tally};
 pub use secrets_store::{
     MAX_STORE_SECRET_BYTES, MAX_STORE_SECRET_NAME, SecretsStore, SecretsStoreAttrs, SecretsStores,
     StoreSecret, StoreSecretAttrs, StoreSecrets,
 };
 pub use state::{Connect, DEFAULT_TTL, DurableStateStore, HttpTransport, StateTransport};
+pub use usage::{
+    FREE_D1_ROWS_READ, FREE_D1_ROWS_WRITTEN, FREE_DURABLE_OBJECT_ROWS_READ,
+    FREE_DURABLE_OBJECT_ROWS_WRITTEN, FREE_HYPERDRIVE_QUERIES, Figures, Usage, read_usage,
+    today_utc,
+};
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type,

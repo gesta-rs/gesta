@@ -37,17 +37,52 @@
 //! ```text
 //! cargo test -p gesta-iac-cloudflare --test live operations -- --ignored --nocapture
 //! ```
+//!
+//! `usage_reads_the_day_on_cloudflare` runs `usage`'s query for today, and
+//! `the_analytics_schema_on_cloudflare` prints the Analytics types it relies on. Both read only,
+//! and need the token permission Account Analytics: Read.
+//!
+//! ```text
+//! cargo test -p gesta-iac-cloudflare --test live usage_reads -- --ignored --nocapture
+//! cargo test -p gesta-iac-cloudflare --test live the_analytics_schema -- --ignored --nocapture
+//! ```
+//!
+//! `hyperdrive_configs_on_cloudflare` needs `GESTA_LIVE_POSTGRES_URL` (a database reachable from
+//! Cloudflare) and Hyperdrive edit on the token. It deploys a config and a Worker bound to it, has
+//! the Worker open seven sockets to the config at once, then sends the API a read, an update, a
+//! create under the taken name, a delete while bound, and a read after destroy, printing each
+//! answer's status and codes. Nothing of the connection string prints.
+//!
+//! ```text
+//! GESTA_LIVE_POSTGRES_URL=postgres://… cargo test -p gesta-iac-cloudflare --test live hyperdrive \
+//!   -- --ignored --nocapture
+//! ```
+//!
+//! `nothing_is_left_under_the_prefixes` lists scripts, D1 databases, queues, R2 buckets,
+//! Hyperdrive configs and Durable Object namespaces whose names start with one of
+//! `GESTA_LIVE_PREFIXES` (comma-separated; each must start with `bank-`, `bank-ops-`, `smoke-` or
+//! `gesta-state-`), and fails if any remain. It reads only.
+//!
+//! ```text
+//! GESTA_LIVE_PREFIXES=bank-m16w-,bank-m16pg- cargo test -p gesta-iac-cloudflare --test live \
+//!   nothing_is_left -- --ignored --nocapture
+//! ```
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use futures_util::future::LocalBoxFuture;
+use gesta_iac::Resource;
 use gesta_iac::{
     Action, Engine, MemoryStore, NukeOptions, Plan, PlanOptions, Report, Secret, Stack, StageId,
 };
 use gesta_iac_cloudflare::{
-    Api, ConsumerSettings, D1Database, Module, Queue, QueueConsumer, R2Bucket, Request,
-    SecretsStore, StoreSecret, WorkerScript, providers,
+    Api, ApiError, Body, ConsumerSettings, D1Database, Http, Hyperdrive, Module, Origin, Queue,
+    QueueConsumer, R2Bucket, Request, Response, SecretsStore, StoreSecret, Transport, WorkerScript,
+    providers,
 };
 use serde_json::{Value as Json, json};
 
@@ -181,12 +216,17 @@ fn fetch_until(url: &str, token: &str, version: &str) -> Result<Json, String> {
     Err(format!("the Worker never answered with {version}; last: {last}"))
 }
 
-/// Names under `prefix` that are still in the account: scripts, databases, queues.
+/// Names under `prefix` that are still in the account: scripts, databases, queues, Hyperdrive
+/// configs, and Durable Object namespaces by their script.
 async fn leftovers(api: &Api, prefix: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for (path, key) in
-        [("/workers/scripts", "id"), ("/d1/database", "name"), ("/queues", "queue_name")]
-    {
+    for (path, key) in [
+        ("/workers/scripts", "id"),
+        ("/d1/database", "name"),
+        ("/queues", "queue_name"),
+        ("/hyperdrive/configs", "name"),
+        ("/workers/durable_objects/namespaces", "script"),
+    ] {
         for item in api.list(&Request::get(path)).await.unwrap() {
             if let Some(name) = item[key].as_str().filter(|n| n.starts_with(prefix)) {
                 names.push(format!("{path}: {name}"));
@@ -610,17 +650,54 @@ fn classes_program(phase: u32, access: &Secret) -> impl Fn(&mut Stack) + '_ {
     }
 }
 
+/// Wraps the real transport and keeps what Cloudflare answered to each Worker upload (a
+/// multipart `PUT /workers/scripts/{name}`): its `exports_reconciliation`, or its errors.
+struct Uploads {
+    http: Http,
+    answers: Rc<RefCell<Vec<String>>>,
+}
+
+impl Transport for Uploads {
+    fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
+        Box::pin(async move {
+            let answer = self.http.send(request).await;
+            let upload = matches!(request.body, Body::Multipart(_))
+                && request.path.starts_with("/workers/scripts/")
+                && request.path.matches('/').count() == 3;
+            if let (true, Ok(response)) = (upload, &answer) {
+                let script = request.path.rsplit('/').next().unwrap_or_default();
+                let reconciliation = response.body.pointer("/result/exports_reconciliation");
+                let errors = response.body.get("errors").cloned().unwrap_or(Json::Null);
+                self.answers.borrow_mut().push(format!(
+                    "{script}: HTTP {} exports_reconciliation={} errors={errors}",
+                    response.status,
+                    reconciliation.cloned().unwrap_or(Json::Null),
+                ));
+            }
+            answer
+        })
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
 async fn classes_checks(
     engine: &Engine<&MemoryStore>,
     stage: &StageId,
     access: &Secret,
     token: &str,
+    answers: &RefCell<Vec<String>>,
 ) -> Result<Vec<u64>, String> {
     let mut counts = Vec::new();
     for (phase, deploys) in [(0, 1), (1, 3), (2, 3)] {
         let program = classes_program(phase, access);
-        for _ in 0..deploys {
+        for deploy_number in 1..=deploys {
             let (_, report) = deploy(engine, stage, Some(&program)).await;
+            for answer in answers.borrow_mut().drain(..) {
+                println!("  phase {phase}, deploy {deploy_number}: {answer}");
+            }
             if !report.succeeded() {
                 return Err(format!("phase {phase} failed: {report:#?}"));
             }
@@ -636,6 +713,15 @@ async fn classes_checks(
     Ok(counts)
 }
 
+/// The counter keeps counting through a rename and a transfer. Each upload's answer is printed,
+/// with the phase and deploy, to settle what M17 left to the real API:
+///
+/// - what it answers to a repeated `transferred` tombstone after its commit (stale, or
+///   `transferred_pending_not_found`);
+/// - whether a source may send `transferred` while its code still exports the class;
+/// - whether a binding with `script_name` to the target is accepted in the upload that commits;
+/// - at each deploy, the `removable_entries` it lists, and whether a tombstone is listed while
+///   its class is still in code.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "deploys to a real Cloudflare account"]
 async fn durable_object_classes_keep_their_data() {
@@ -645,11 +731,12 @@ async fn durable_object_classes_keep_their_data() {
     println!("stage {stage} (resource names start with {prefix})");
     let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
     let access = Secret::new("ACCESS", token.clone());
-    let api = Api::from_env();
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    let api = Api::new(Uploads { http: Http::from_env(), answers: answers.clone() });
     let store = MemoryStore::new();
     let engine = Engine::new(&store, providers(&api));
 
-    let outcome = classes_checks(&engine, &stage, &access, &token).await;
+    let outcome = classes_checks(&engine, &stage, &access, &token, &answers).await;
 
     let (_, report) = deploy(&engine, &stage, None).await;
     let left = leftovers(&api, &prefix).await;
@@ -657,4 +744,218 @@ async fn durable_object_classes_keep_their_data() {
     outcome.unwrap();
     assert!(report.succeeded(), "destroy failed: {report:#?}");
     assert!(left.is_empty(), "left behind: {left:#?}");
+}
+
+/// The Analytics API's types for Durable Objects, D1 and Hyperdrive, with their fields and
+/// filter fields: what `usage` may query. Reads only.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "reads a real Cloudflare account's analytics schema"]
+async fn the_analytics_schema_on_cloudflare() {
+    let api = Api::from_env();
+    let all = api.send(&Request::graphql("{ __schema { types { name } } }", json!({}))).await;
+    let all = all.unwrap();
+    if let Some(errors) = all.get("errors").filter(|e| !e.is_null()) {
+        panic!("the schema query failed: {errors}");
+    }
+    let types = all.pointer("/data/__schema/types").and_then(Json::as_array).expect("types");
+    let wanted = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("account")
+            && ["durableobjects", "d1", "hyperdrive"].iter().any(|part| name.contains(part))
+    };
+    let query =
+        "query ($name: String!) { __type(name: $name) { fields { name } inputFields { name } } }";
+    for name in types.iter().filter_map(|t| t["name"].as_str()).filter(|n| wanted(n)) {
+        let found = api.send(&Request::graphql(query, json!({ "name": name }))).await.unwrap();
+        let names = |key: &str| -> Vec<String> {
+            let list = found.pointer(&format!("/data/__type/{key}")).and_then(Json::as_array);
+            list.into_iter()
+                .flatten()
+                .filter_map(|field| field["name"].as_str().map(str::to_owned))
+                .collect()
+        };
+        println!("{name}: {} | {}", names("fields").join(" "), names("inputFields").join(" "));
+    }
+}
+
+/// `usage`'s query against the account: the schema must accept it. Reads only.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "reads a real Cloudflare account's analytics"]
+async fn usage_reads_the_day_on_cloudflare() {
+    let today = gesta_iac_cloudflare::today_utc();
+    let usage = gesta_iac_cloudflare::read_usage(&Api::from_env(), &today).await.unwrap();
+    println!(
+        "{today}: Durable Objects {:?}, D1 {:?}, Hyperdrive {:?}",
+        usage.durable_objects, usage.d1, usage.hyperdrive
+    );
+}
+
+/// A Worker that opens seven sockets at once to its Hyperdrive binding's host, and reports how
+/// each fared after five seconds: Workers allow six open connections a request.
+const SOCKETS_JS: &str = r#"import { connect } from "cloudflare:sockets";
+export default {
+  async fetch(request, env) {
+    const given = new TextEncoder().encode(request.headers.get("authorization") ?? "");
+    const wanted = new TextEncoder().encode(`Bearer ${env.ACCESS}`);
+    if (given.byteLength !== wanted.byteLength || !crypto.subtle.timingSafeEqual(given, wanted)) {
+      return new Response("unauthorized", { status: 401 });
+    }
+    const sockets = [], outcomes = [];
+    for (let i = 0; i < 7; i++) {
+      const socket = connect({ hostname: env.PG.host, port: env.PG.port });
+      sockets.push(socket);
+      outcomes.push(Promise.race([
+        socket.opened.then(() => "opened", (e) => `failed: ${e.message}`),
+        new Promise((done) => setTimeout(() => done("waiting after 5 s"), 5000)),
+      ]));
+    }
+    const seen = await Promise.all(outcomes);
+    await Promise.all(sockets.map((s) => s.close().catch(() => {})));
+    return Response.json({ version: "sockets", seen });
+  },
+};
+"#;
+
+fn sockets_program<'a>(url: &'a Secret, access: &'a Secret) -> impl Fn(&mut Stack) + 'a {
+    move |stack: &mut Stack| {
+        let pg = stack.add("pg", Hyperdrive::from_url(url).unwrap());
+        let worker = WorkerScript::new(Module::text("index.js", SOCKETS_JS), "2026-11-01")
+            .hyperdrive("PG", &pg)
+            .secret("ACCESS", access.clone())
+            .workers_dev(true);
+        let worker = stack.add("hd", worker);
+        stack.output("url", worker.output::<String>("url"));
+    }
+}
+
+/// An answer's status and codes, with the origin's host, user and password taken out.
+fn answer(result: &Result<Json, ApiError>, origin: &Origin) -> String {
+    let text = match result {
+        Ok(body) => format!("ok {}", body.get("result").map_or(Json::Null, |r| r["id"].clone())),
+        Err(e) => {
+            let codes: Vec<String> =
+                e.errors.iter().map(|m| format!("[{}] {}", m.code, m.message)).collect();
+            format!("HTTP {} {}", e.status, codes.join("; "))
+        }
+    };
+    let mut text = text.replace(&origin.host, "<host>").replace(&origin.user, "<user>");
+    if let Ok(password) = origin.password.reveal() {
+        text = text.replace(&password, "<password>");
+    }
+    text
+}
+
+async fn hyperdrive_checks(
+    engine: &Engine<&MemoryStore>,
+    api: &Api,
+    stage: &StageId,
+    url: &Secret,
+    access: &Secret,
+    token: &str,
+) -> Result<(), String> {
+    let origin = Origin::from_url(url)?;
+    let program = sockets_program(url, access);
+    let (_, report) = deploy(engine, stage, Some(&program)).await;
+    if !report.succeeded() {
+        return Err(format!("the deploy failed: {report:#?}"));
+    }
+    let worker = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
+    let seen = fetch_until(&worker, token, "sockets")?;
+    println!("1. seven sockets at once: {}", seen["seen"]);
+    let rows = engine.read(stage).await.map_err(|e| e.to_string())?;
+    let config = rows
+        .iter()
+        .find(|row| row.resource_type == Hyperdrive::TYPE)
+        .and_then(|row| row.attrs.clone())
+        .ok_or("no Hyperdrive config in the state")?;
+    let (id, name) = (config["id"].as_str().unwrap_or_default(), config["name"].clone());
+    let path = format!("/hyperdrive/configs/{id}");
+    println!("2. read: {}", answer(&api.send(&Request::get(&path)).await, &origin));
+    let patch = Request::patch(&path, json!({ "caching": { "disabled": true } }));
+    println!("3. update: {}", answer(&api.send(&patch).await, &origin));
+    let password = origin.password.reveal().map_err(|e| e.to_string())?;
+    let taken = Request::post(
+        "/hyperdrive/configs",
+        json!({ "name": name, "origin": {
+            "scheme": origin.scheme, "host": origin.host, "port": origin.port,
+            "database": origin.database, "user": origin.user, "password": password,
+        } }),
+    );
+    let created = api.send(&taken).await;
+    println!("4. create under the taken name: {}", answer(&created, &origin));
+    if let Ok(body) = &created
+        && let Some(extra) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        // Not expected; if it happened, leave nothing behind.
+        let removed = api.send(&Request::delete(format!("/hyperdrive/configs/{extra}"))).await;
+        println!("   removed the second config: {}", answer(&removed, &origin));
+    }
+    println!(
+        "5. delete while bound: {}",
+        answer(&api.send(&Request::delete(&path)).await, &origin)
+    );
+    let (_, report) = deploy(engine, stage, None).await;
+    println!("6. destroy: {}", if report.succeeded() { "ok" } else { "failed" });
+    println!("7. read after destroy: {}", answer(&api.send(&Request::get(&path)).await, &origin));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "deploys to a real Cloudflare account and connects to GESTA_LIVE_POSTGRES_URL"]
+async fn hyperdrive_configs_on_cloudflare() {
+    let Ok(url) = std::env::var("GESTA_LIVE_POSTGRES_URL") else {
+        println!("skipped: GESTA_LIVE_POSTGRES_URL is not set");
+        return;
+    };
+    let url = Secret::new("GESTA_LIVE_POSTGRES_URL", url);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let stage = StageId::new(STACK, format!("h{now}")).unwrap();
+    let prefix = format!("{STACK}-h{now}-");
+    println!("stage {stage} (resource names start with {prefix})");
+    let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
+    let access = Secret::new("ACCESS", token.clone());
+    let api = Api::from_env();
+    let store = MemoryStore::new();
+    let engine = Engine::new(&store, providers(&api));
+
+    let outcome = hyperdrive_checks(&engine, &api, &stage, &url, &access, &token).await;
+
+    // Destroyed already when the checks ran to the end; a second destroy plans nothing.
+    let (_, report) = deploy(&engine, &stage, None).await;
+    let left = leftovers(&api, &prefix).await;
+    outcome.unwrap();
+    assert!(report.succeeded(), "destroy failed: {report:#?}");
+    assert!(left.is_empty(), "8. left behind: {left:#?}");
+    println!("8. nothing left under {prefix}");
+}
+
+/// The prefixes `nothing_is_left_under_the_prefixes` may look for: gesta's own.
+const OWN_PREFIXES: [&str; 4] = ["bank-", "bank-ops-", "smoke-", "gesta-state-"];
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "reads a real Cloudflare account"]
+async fn nothing_is_left_under_the_prefixes() {
+    let Ok(listed) = std::env::var("GESTA_LIVE_PREFIXES") else {
+        println!("skipped: GESTA_LIVE_PREFIXES is not set");
+        return;
+    };
+    let prefixes: Vec<&str> = listed.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    assert!(!prefixes.is_empty(), "GESTA_LIVE_PREFIXES names no prefix");
+    for prefix in &prefixes {
+        assert!(
+            OWN_PREFIXES.iter().any(|own| prefix.starts_with(own) && prefix.len() > own.len()),
+            "{prefix} is not a stage's prefix under {OWN_PREFIXES:?}"
+        );
+    }
+    let api = Api::from_env();
+    let mut left = Vec::new();
+    for prefix in &prefixes {
+        left.extend(leftovers(&api, prefix).await);
+        left.extend(bucket_leftovers(&api, prefix).await);
+    }
+    for name in &left {
+        println!("left: {name}");
+    }
+    assert!(left.is_empty(), "left behind under {prefixes:?}: {left:#?}");
+    println!("nothing left under {prefixes:?}");
 }

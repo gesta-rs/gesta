@@ -53,6 +53,7 @@ mod postgres;
 mod protocol;
 mod queues;
 mod router;
+mod rows;
 mod secrets;
 mod sql;
 mod tx;

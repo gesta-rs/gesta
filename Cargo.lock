@@ -1194,6 +1194,7 @@ name = "gesta-state-worker"
 version = "0.0.0"
 dependencies = [
  "gesta-state",
+ "serde_json",
  "worker",
 ]
 

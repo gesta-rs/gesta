@@ -27,7 +27,7 @@ use worker::{
 };
 
 use super::{Failure, Host, now};
-use crate::{protocol::upgrades, tx::js_message};
+use crate::{protocol::upgrades, rows::On, tx::js_message};
 
 /// `readyState` of an open socket.
 const OPEN: u16 = 1;
@@ -224,7 +224,7 @@ impl Host {
         message: WebSocketIncomingMessage,
     ) -> worker::Result<()> {
         let ws: &web_sys::WebSocket = ws.as_ref();
-        match message {
+        let answered = match message {
             WebSocketIncomingMessage::String(text) if text == PING => {
                 ws.send_with_str(PONG).map_err(worker::Error::from)
             }
@@ -232,7 +232,9 @@ impl Host {
                 close(ws, UNSUPPORTED, UNSUPPORTED_REASON);
                 Ok(())
             }
-        }
+        };
+        self.log_rows(On::Socket);
+        answered
     }
 
     /// A client closed its socket. The handler answers its close: left unanswered, the client
@@ -255,6 +257,7 @@ impl Host {
                 let _closed = ws.close();
             }
         }
+        self.log_rows(On::Socket);
         Ok(())
     }
 
@@ -264,6 +267,7 @@ impl Host {
         error: worker::Error,
     ) -> worker::Result<()> {
         console_error!("{}: socket error: {error}", self.label());
+        self.log_rows(On::Socket);
         Ok(())
     }
 

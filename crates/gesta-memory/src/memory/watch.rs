@@ -183,11 +183,17 @@ impl Slot {
         match result {
             Ok(value) => {
                 self.db.commit()?;
-                Ok(value)
+                match self.object.take_healed() {
+                    Some(table) => Err(HostError::Healed {
+                        object: self.object.name().to_string(),
+                        table: table.to_string(),
+                    }),
+                    None => Ok(value),
+                }
             }
             Err(error) => {
                 let _ = self.db.rollback();
-                self.object.invalidate();
+                self.object.rolled_back(&error);
                 Err(error)
             }
         }

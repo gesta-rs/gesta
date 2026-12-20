@@ -581,8 +581,9 @@ fn archive_run(memory: &Memory) -> (Json, Vec<StoredEvent>, Vec<String>) {
 fn a_crash_at_any_archive_step_converges() {
     let reference = Memory::new(game(true));
     let expected = archive_run(&reference);
-    // Two segments archived, in 8 background steps: 16 crashed runs.
-    assert_eq!((expected.2.len(), reference.steps()), (2, 8));
+    // Two segments archived, in 8 background steps of the player and 2 of its directory leaf
+    // (each alarm plans archiving once): 20 crashed runs.
+    assert_eq!((expected.2.len(), reference.steps()), (2, 10));
     for step in 0..reference.steps() {
         for crash in [Crash::Before, Crash::After] {
             let memory = Memory::new(game(true));

@@ -6,7 +6,8 @@
 //! cargo run -p bank-infra -- dev --port 8788
 //! cargo run -p bank-infra -- dev --worker recorder --port 8789
 //! BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test projections -- --ignored
-//! # With a local Postgres (BANK_POSTGRES_LOCAL set for the first `dev`), the Postgres test too:
+//! # With a local Postgres (BANK_POSTGRES_LOCAL set for both `dev`s, as `.env` sets it: each
+//! # builds the bank's Worker), the Postgres test too:
 //! BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --features postgres \
 //!   --test projections -- --ignored
 //! ```

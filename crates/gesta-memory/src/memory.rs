@@ -1,7 +1,7 @@
 use std::{
     any::Any,
     cell::RefCell,
-    collections::{BTreeMap, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::Arc,
@@ -464,11 +464,19 @@ impl Slot {
                 }
                 self.record_point();
                 self.push_watches();
-                Ok(applied.value)
+                // Memory is for tests: a group created too late fails the call that healed it,
+                // where a retried delivery would hide it.
+                match self.object.take_healed() {
+                    Some(table) => Err(HostError::Healed {
+                        object: self.object.name().to_string(),
+                        table: table.to_string(),
+                    }),
+                    None => Ok(applied.value),
+                }
             }
             Err(error) => {
                 let _ = self.db.rollback();
-                self.object.invalidate();
+                self.object.rolled_back(&error);
                 Err(error)
             }
         }
@@ -2605,6 +2613,29 @@ impl Memory {
         let name = inner.model.object_name(target);
         let slot = inner.slot(&name)?;
         Ok(slot.db.query(sql, &[])?)
+    }
+
+    /// Create the group that holds `table` at an object, as its first write to the table would:
+    /// for tests that seed the table with [`Memory::object_query`].
+    pub fn ensure_table(&self, target: &Address, table: &str) -> Result<(), HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let slot = inner.slot(&name)?;
+        slot.object.ensure_table(&slot.db, table)
+    }
+
+    /// Each object's tables, by the object's name: for tests of what each kind creates.
+    pub fn tables(&self) -> Result<BTreeMap<String, BTreeSet<String>>, HostError> {
+        let inner = self.inner.borrow();
+        let mut tables = BTreeMap::new();
+        for (name, slot) in &inner.objects {
+            let rows = slot
+                .db
+                .query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", &[])?;
+            let names = rows.iter().filter_map(|row| row.first()?.as_str()).map(str::to_string);
+            tables.insert(name.clone(), names.collect());
+        }
+        Ok(tables)
     }
 
     /// Every place Memory stores `needle` as text, for plaintext scans: each object's tables

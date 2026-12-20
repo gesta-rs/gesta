@@ -22,6 +22,7 @@ use super::{ARCHIVE_RETRY, Applied, Cols, Cursor, Object};
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
 use crate::ingress::{self, SealKeys, SealPlan, Site};
 use crate::object::HistoryPage;
+use crate::schema::TableGroup;
 use crate::token::Token;
 use crate::vault::{DataKey, Wrapped};
 use crate::{
@@ -210,6 +211,7 @@ impl Object {
                 DELETE_REWRITE => Json::Null,
                 _ => request.input.clone(),
             };
+            self.ensure(conn, TableGroup::Rewrites)?;
             conn.exec(
                 "INSERT INTO gesta_rewrites
                      (id, rewrite, input, fingerprint, state, through, cursor, changed, at)
@@ -394,7 +396,9 @@ impl Object {
         rewrite: &str,
         print: Option<&str>,
     ) -> Result<Option<RewriteResponse>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Rewrites,
             "SELECT rewrite, fingerprint, state, through, cursor, changed, error, token
              FROM gesta_rewrites WHERE id = ?1",
             &[id.into()],
@@ -438,7 +442,9 @@ impl Object {
     /// version the rewrite runs through. Asked by every write ([`Object::refuse_if_rewriting`])
     /// and by the drain, which holds back the instance's events meanwhile.
     pub(super) fn rewriting(&self, conn: &dyn SqlConn) -> Result<Option<(u64, u64)>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Rewrites,
             &format!("SELECT changed, through FROM gesta_rewrites WHERE {ACTIVE} LIMIT 1"),
             &[],
         )?;
@@ -461,7 +467,9 @@ impl Object {
     /// While a rewrite has history left to read (`waiting`, `running`), the last position it
     /// has passed: rows after it may still change. `None` otherwise.
     pub(super) fn rewrite_passed(&self, conn: &dyn SqlConn) -> Result<Option<u64>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Rewrites,
             &format!("SELECT state, cursor, rewrite FROM gesta_rewrites WHERE {ACTIVE} LIMIT 1"),
             &[],
         )?;
@@ -476,6 +484,9 @@ impl Object {
     }
 
     fn active_rewrite(&self, conn: &dyn SqlConn) -> Result<Option<Active>, HostError> {
+        if !self.has(conn, TableGroup::Rewrites)? {
+            return Ok(None);
+        }
         let rows = conn.query(
             &format!(
                 "SELECT id, rewrite, input, state, through, cursor, changed, error, state_json,
@@ -530,22 +541,21 @@ impl Object {
     /// Whether the rewrite can run to its end inside the request: the history is all local and
     /// one page, and its copies at the source are one page.
     fn fits_inline(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
+        if self.segment_count(conn, Log::Events)? > 0 {
+            return Ok(false);
+        }
         let rows = conn.query(
-            "SELECT (SELECT COUNT(*) FROM gesta_segments WHERE log = ?1),
-                    (SELECT COUNT(*) FROM gesta_events),
+            "SELECT (SELECT COUNT(*) FROM gesta_events),
                     (SELECT COALESCE(SUM(length(payload)), 0) FROM gesta_events),
                     (SELECT COUNT(*) FROM gesta_outbox) + (SELECT COUNT(*) FROM gesta_held)
                         + (SELECT COUNT(*) FROM gesta_dead)",
-            &[Log::Events.as_str().into()],
+            &[],
         )?;
         let row = rows.first().ok_or_else(|| HostError::corrupt("rewrite size"))?;
         let cols = Cols::new(row, "rewrite size");
         let rows = self.limits.segment_rows;
-        let bytes = usize::try_from(cols.u64(2)?).unwrap_or(usize::MAX);
-        Ok(cols.u64(0)? == 0
-            && cols.u64(1)? <= rows
-            && bytes <= self.limits.segment_bytes
-            && cols.u64(3)? <= rows)
+        let bytes = usize::try_from(cols.u64(1)?).unwrap_or(usize::MAX);
+        Ok(cols.u64(0)? <= rows && bytes <= self.limits.segment_bytes && cols.u64(2)? <= rows)
     }
 
     /// Make the `rewrite` job due at `now`, or keep it due earlier.
@@ -565,7 +575,9 @@ impl Object {
         state: &str,
         cursor: u64,
     ) -> Result<(), HostError> {
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET state = ?2, cursor = ?3 WHERE id = ?1",
             &[active.id.as_str().into(), state.into(), SqlValue::int(cursor)],
         )?;
@@ -709,7 +721,9 @@ impl Object {
             bytes: bytes.len() as u64,
             ..segment.clone()
         };
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET pending_key = ?2 WHERE id = ?1",
             &[active.id.as_str().into(), next.key.as_str().into()],
         )?;
@@ -733,7 +747,9 @@ impl Object {
         changed: u64,
         now: Millis,
     ) -> Result<(), HostError> {
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET cursor = ?2, changed = changed + ?3 WHERE id = ?1",
             &[active.id.as_str().into(), SqlValue::int(last), SqlValue::int(changed)],
         )?;
@@ -753,7 +769,9 @@ impl Object {
         if let Some(key) = &active.pending_key {
             self.queue_garbage(conn, key, now)?;
         }
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET state = ?2, error = ?3, pending_key = NULL, cursor = 0
              WHERE id = ?1",
             &[active.id.as_str().into(), COPIES.into(), error.into()],
@@ -784,7 +802,9 @@ impl Object {
                 return Ok(Applied::new(RewriteStep::More));
             }
             let segment = &put.segment;
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Archive,
                 "SELECT key FROM gesta_segments WHERE log = ?1 AND first = ?2 AND sealed = 1",
                 &[segment.log.as_str().into(), SqlValue::int(segment.first)],
             )?;
@@ -796,7 +816,9 @@ impl Object {
                 let problem = format!("{} is not the next generation of {old}", segment.key);
                 return Err(HostError::corrupt(problem));
             }
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Archive,
                 "UPDATE gesta_segments SET key = ?3, sha256 = ?4, bytes = ?5
                  WHERE log = ?1 AND first = ?2",
                 &[
@@ -812,7 +834,9 @@ impl Object {
                 self.store_change(conn, new)?;
             }
             self.stage_notices(conn, &put.notices, now)?;
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Rewrites,
                 "UPDATE gesta_rewrites SET pending_key = NULL WHERE id = ?1",
                 &[active.id.as_str().into()],
             )?;
@@ -846,7 +870,9 @@ impl Object {
             match active.state.as_str() {
                 WAITING | RUNNING => self.stop_rewrite(conn, &active, &error, now)?,
                 _ => {
-                    conn.exec(
+                    self.change_in(
+                        conn,
+                        TableGroup::Rewrites,
                         "UPDATE gesta_rewrites SET error = ?2 WHERE id = ?1",
                         &[active.id.as_str().into(), error.as_str().into()],
                     )?;
@@ -1185,6 +1211,7 @@ impl Object {
     ) -> Result<(), HostError> {
         for notice in notices {
             if let Target::Object(address) = &notice.target {
+                self.ensure(conn, TableGroup::Rewrites)?;
                 conn.exec(
                     "INSERT INTO gesta_rewrite_reached (target) VALUES (?1)
                      ON CONFLICT (target) DO NOTHING",
@@ -1226,6 +1253,7 @@ impl Object {
             &[SqlValue::int(new.seq), new.kind.as_str().into(), new.rev.into(), payload.into()],
         )?;
         let event = serde_json::to_string(new).map_err(HostError::corrupt)?;
+        self.ensure(conn, TableGroup::Rewrites)?;
         conn.exec(
             "INSERT INTO gesta_rewrite_changes (seq, event) VALUES (?1, ?2)
              ON CONFLICT (seq) DO UPDATE SET event = excluded.event",
@@ -1251,10 +1279,14 @@ impl Object {
         };
         let page = self.page_rows();
         let column = if table == REACHED { "target" } else { "body" };
-        let rows = conn.query(
-            &format!("SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"),
-            &[SqlValue::int(active.cursor), SqlValue::int(page as u64)],
-        )?;
+        // A table the instance never created holds no copies.
+        let rows = match self.holds(conn, table)? {
+            true => conn.query(
+                &format!("SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"),
+                &[SqlValue::int(active.cursor), SqlValue::int(page as u64)],
+            )?,
+            false => Vec::new(),
+        };
         let stream = self.stream()?;
         let mut last = active.cursor;
         let mut done = Vec::new();
@@ -1277,15 +1309,21 @@ impl Object {
         self.stage(conn, &done, now)?;
         let id = active.id.as_str();
         match COPY_TABLES.get(at + 1) {
-            _ if rows.len() >= page => conn.exec(
+            _ if rows.len() >= page => self.change_in(
+                conn,
+                TableGroup::Rewrites,
                 "UPDATE gesta_rewrites SET cursor = ?2 WHERE id = ?1",
                 &[id.into(), SqlValue::int(last)],
             )?,
-            Some(next) => conn.exec(
+            Some(next) => self.change_in(
+                conn,
+                TableGroup::Rewrites,
                 "UPDATE gesta_rewrites SET copying = ?2, cursor = 0 WHERE id = ?1",
                 &[id.into(), (*next).into()],
             )?,
-            None => conn.exec(
+            None => self.change_in(
+                conn,
+                TableGroup::Rewrites,
                 "UPDATE gesta_rewrites SET state = ?2, cursor = ?3, copying = NULL,
                      state_json = NULL
                  WHERE id = ?1",
@@ -1327,7 +1365,9 @@ impl Object {
             *event = event.dropped();
             return Ok(true);
         }
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Rewrites,
             "SELECT event FROM gesta_rewrite_changes WHERE seq = ?1",
             &[SqlValue::int(event.seq)],
         )?;
@@ -1361,7 +1401,9 @@ impl Object {
             }
             None
         } else {
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Rewrites,
                 "SELECT event FROM gesta_rewrite_changes WHERE seq = ?1",
                 &[SqlValue::int(seq)],
             )?;
@@ -1433,7 +1475,9 @@ impl Object {
         let events: Vec<StoredEvent> = entries.into_iter().map(|entry| entry.event).collect();
         let state = kit.fold(state, &events)?;
         let staged = serde_json::json!({ "rev": rev, "state": state });
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET cursor = ?2, state_json = ?3 WHERE id = ?1",
             &[
                 active.id.as_str().into(),
@@ -1458,13 +1502,27 @@ impl Object {
         let through = SqlValue::int(active.through);
         let events = Log::Events.as_str();
         conn.exec("DELETE FROM gesta_events WHERE seq <= ?1", std::slice::from_ref(&through))?;
-        let segments =
-            conn.query("SELECT key FROM gesta_segments WHERE log = ?1", &[events.into()])?;
+        let segments = self.query_in(
+            conn,
+            TableGroup::Archive,
+            "SELECT key FROM gesta_segments WHERE log = ?1",
+            &[events.into()],
+        )?;
         for row in &segments {
             self.queue_garbage(conn, Cols::new(row, "segment").str(0)?, now)?;
         }
-        conn.exec("DELETE FROM gesta_segments WHERE log = ?1", &[events.into()])?;
-        conn.exec("DELETE FROM gesta_segment_sources WHERE log = ?1", &[events.into()])?;
+        self.change_in(
+            conn,
+            TableGroup::Archive,
+            "DELETE FROM gesta_segments WHERE log = ?1",
+            &[events.into()],
+        )?;
+        self.change_in(
+            conn,
+            TableGroup::Archive,
+            "DELETE FROM gesta_segment_sources WHERE log = ?1",
+            &[events.into()],
+        )?;
         conn.exec("DELETE FROM gesta_receipts", &[])?;
         conn.exec(
             "DELETE FROM gesta_outbox WHERE lane LIKE ?1",
@@ -1496,21 +1554,28 @@ impl Object {
         // The receipt's token: a read of a key the rewrite reached waits for the key's pass.
         let mut token = Token::new();
         let stream = self.stream()?;
-        for row in &conn.query("SELECT target FROM gesta_rewrite_reached", &[])? {
+        for row in &self.query_in(
+            conn,
+            TableGroup::Rewrites,
+            "SELECT target FROM gesta_rewrite_reached",
+            &[],
+        )? {
             let target = Cols::new(row, "reached").str(0)?.to_string();
             if let Some((view, key)) = target.strip_prefix("view:").and_then(|t| t.split_once('/'))
             {
                 token.add_rewrite(view, key, &stream, &active.id);
             }
         }
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET state = ?2, input = NULL, fingerprint = NULL,
                  state_json = NULL, finished = ?3, token = ?4
              WHERE id = ?1",
             &[active.id.as_str().into(), state.into(), SqlValue::int(now), token.encode().into()],
         )?;
-        conn.exec("DELETE FROM gesta_rewrite_changes", &[])?;
-        conn.exec("DELETE FROM gesta_rewrite_reached", &[])?;
+        self.change_in(conn, TableGroup::Rewrites, "DELETE FROM gesta_rewrite_changes", &[])?;
+        self.change_in(conn, TableGroup::Rewrites, "DELETE FROM gesta_rewrite_reached", &[])?;
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
         // Kept for the retention window, so a resend gets the same answer; then pruned.
         conn.exec(

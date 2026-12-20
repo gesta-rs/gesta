@@ -71,8 +71,13 @@ Every aggregate instance lists itself once, through its outbox, in a tree of dir
 aggregate type: `Bank.dir:Account/` is the root. A node's path is a prefix of the instance's hash,
 in hex. The root and depth-1 nodes always have 16 children, instances list at depth 2, and a leaf
 that lists more than 256 instances splits into 16 children by the next digit. The shape is fixed, so
-a walk never waits for a node to link itself in: a walk visits 273 nodes per aggregate type, and an
-empty node answers at once without writing anything.
+a walk never waits for a node to link itself in. A walk visits at most 273 nodes per aggregate type,
+and an empty leaf answers at once without writing anything.
+
+A walk skips what a node knows is empty. A node that forwards a pass to no one answers `empty`, and
+its parent skips it in later passes. The first time a node holds something, it announces itself to
+its parent (`Occupied`). The parent then stops skipping it. A pass costs about 4 rows per child it
+reaches, and nothing for a child it skips.
 
 An instance lists itself at its first commit. One written before the directory existed lists itself
 when it upgrades, on first touch. `POST /_gesta/touch` reaches the rest by Durable Object id: an
@@ -94,12 +99,28 @@ A run moves in passes, each sent down every tree and reported back up:
 | `discover` | each node forwards it to its children and listed instances | its cursor is `live` or `holding`, and everything it staged for the target is delivered |
 | `go` (merge views) | each node records that the barrier has passed | it has released what it held, sent `Go` to every key it fed, and each key has answered `Merged` |
 
-A node records the pass, waits for every child and instance, then reports up through its outbox with
-counts (sources, events, keys). The run finishes a pass when every root has reported, then starts
-the next or completes. An instance poked twice reports twice; that is harmless, and a miss is not.
+A node records the pass, waits for every child it reached and every instance, then reports up
+through its outbox with counts (sources, events, keys). It waits for a child node by a bit of
+`gesta_pass.waiting`, and for an instance by a row of `gesta_waits`. A report clears its bit only
+once, so a duplicate counts nothing. The run finishes a pass when every root has reported, then
+starts the next or completes. An instance poked twice reports twice; that is harmless, and a miss is
+not.
+
+A skipped child can come to hold something before its announcement arrives. The parent records each
+pass's skipped children in `gesta_pass.skipped`. When the announcement comes, the parent sends the
+child each pass it skipped, as a leaf does for an instance listed late. It skips the passes the
+child's instances cannot need.
+
+An announcement carries `since`, the first write of the oldest instance below the child, and a
+node announces again whenever an older one lists. The parent sends a skipped pass only if it began
+no earlier than `max_drift` (60 s) before `since`. An instance first written later was written by
+code that knew the pass's target, so the pass holds nothing for it. Its cursor started live, or
+holding with its leaf asking the run.
 
 An instance listed after a pass went by its leaf is **late**: the leaf replays the passes it recorded
-to it, so a run never completes without an instance its tree knows of. A new instance on a merge
+to it. A skipped leaf gets the passes it missed from its parent. So a run never completes for good
+without an instance its tree knows of: one reached late joins the run, which reopens until it
+reports. A new instance on a merge
 view starts `holding`, and its listing names the views it holds for. Its leaf answers `Settled` if it
 has seen the run's `go` pass, and the instance releases what it held and turns live.
 
@@ -145,3 +166,8 @@ alarm resumes from. The same machinery as the rest of the runtime proves it
 deliveries, lost acknowledgements and crashes before and after any step. Each schedule must converge
 to the same state as the default schedule, apply every source's events once and in order, and never
 report a run complete before it is.
+
+The explorer ends by reading every object, as clients eventually do, and a read wakes an instance
+a walk missed. So the replay to a skipped leaf has a test of its own that never reads: it holds a
+leaf's announcement back until the walk has skipped the leaf, and only settles alarms. Without the
+replay, the instance's history never reaches the consumer.

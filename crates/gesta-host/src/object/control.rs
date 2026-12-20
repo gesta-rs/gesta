@@ -6,6 +6,13 @@
 //! - A run sends `Pass` to each root; each node records it, forwards it to its children and the
 //!   instances it lists, and reports up once each has reported. An empty leaf answers at once,
 //!   in the delivery's reply, and writes nothing.
+//! - A node that forwards a pass to no one answers `empty`, and its parent skips it from then
+//!   on. A node announces itself to its parent (`Occupied`) the first time it holds something,
+//!   and again for an instance first written earlier than any it announced. The parent stops
+//!   skipping it and replays to it each pass it skipped that such an instance could need: one
+//!   that began no earlier than `max_drift` before the instance was first written.
+//! - A node waits for its child nodes by bit (`gesta_pass.waiting`) and for its instances by
+//!   row (`gesta_waits`).
 //! - A poked instance brings its cursors up to date (a lagging target starts discovery) and
 //!   reports once the target's history is delivered.
 //! - A merge target's run follows its discovery pass with a `go` pass: the barrier has passed.
@@ -23,10 +30,13 @@ use gesta_core::{
     rewrite_of_target, run_rewrite_id,
 };
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     Applied, Cols, Object,
     discover::{HOLDING, LIVE},
 };
+use crate::schema::TableGroup;
 use crate::{
     HostError, HotKey, Note, PassStatus, RewriteRequest, RunState, RunStatus, SealKeys, SqlConn,
     SqlValue, archive::Log,
@@ -39,6 +49,45 @@ const PASSED: &str = "passed";
 /// Hot keys a run's status lists.
 const HOT_SHOWN: i64 = 20;
 
+/// What a directory node keeps in its `gesta_meta.state`. Child nodes are bits, by their last
+/// hex digit. The masks are only ever set, so their messages may arrive in any order: a child is
+/// skipped while it is `empty` and not `occupied`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct NodeState {
+    /// The node listed more than its leaf size and handed every listing down.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    split: bool,
+    /// Child nodes that answered a pass `empty`.
+    #[serde(skip_serializing_if = "is_none16")]
+    empty: u16,
+    /// Child nodes that announced themselves ([`Control::Occupied`]).
+    #[serde(skip_serializing_if = "is_none16")]
+    occupied: u16,
+    /// The oldest `since` this node has announced to its parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    announced: Option<Millis>,
+}
+
+fn is_none16(mask: &u16) -> bool {
+    *mask == 0
+}
+
+impl NodeState {
+    /// The child nodes a pass skips.
+    fn skips(&self) -> u16 {
+        self.empty & !self.occupied
+    }
+}
+
+/// A child node of a directory node, and its bit in the node's masks.
+struct ChildNode {
+    path: String,
+    target: Target,
+    name: String,
+    bit: u16,
+}
+
 impl Object {
     /// Process a backfill control message ([`Message::Control`]).
     pub(super) fn control(
@@ -48,11 +97,14 @@ impl Object {
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         match (self.address.kind, control) {
-            (ObjectKind::Directory, Control::List { id, moved, holding }) => {
-                self.list(conn, id, *moved, holding, now)
+            (ObjectKind::Directory, Control::List { id, moved, holding, since }) => {
+                self.list(conn, id, *moved, holding, *since, now)
             }
-            (ObjectKind::Directory, Control::Pass { target, pass, from, go, input, .. }) => {
-                self.node_pass(conn, target, *pass, from, *go, input, now)
+            (ObjectKind::Directory, Control::Pass { target, pass, from, go, input, served }) => {
+                self.node_pass(conn, target, *pass, from, *go, input, *served, now)
+            }
+            (ObjectKind::Directory, Control::Occupied { path, since }) => {
+                self.occupied(conn, path, *since, now)
             }
             (ObjectKind::Directory, Control::Settled { target }) => {
                 self.node_settled(conn, target, now)
@@ -63,6 +115,7 @@ impl Object {
             (ObjectKind::Aggregate, Control::Settled { target }) => {
                 self.prepare(conn)?;
                 self.check_routes(conn, now)?;
+                self.ensure(conn, TableGroup::Backfill)?;
                 conn.exec(
                     "INSERT INTO gesta_pokes (target, pass, sender, go) VALUES (?1, 0, '', 1)
                      ON CONFLICT DO NOTHING",
@@ -73,7 +126,9 @@ impl Object {
             }
             (ObjectKind::Aggregate, Control::Merged { target, key }) => {
                 self.prepare(conn)?;
-                conn.exec(
+                self.change_in(
+                    conn,
+                    TableGroup::Backfill,
                     "DELETE FROM gesta_fed WHERE target = ?1 AND key = ?2",
                     &[target.as_str().into(), key.as_str().into()],
                 )?;
@@ -110,7 +165,11 @@ impl Object {
     }
 
     /// A report for this object: from a child or instance it waits for, or (at a run) from a
-    /// source that joined it. Returns the alarm if it reported up in turn.
+    /// source that joined it. A child node's report clears its bit in the pass's `waiting`; an
+    /// instance's deletes its wait row (as does a child's, for a pass begun before the bits). A
+    /// report nothing waits for (a duplicate, or an answer to a replay) counts nothing. A child
+    /// node that answered `empty` is skipped from then on, unless it has announced itself.
+    /// Returns the alarm if it reported up in turn.
     pub(super) fn receive_report(
         &self,
         conn: &dyn SqlConn,
@@ -136,30 +195,64 @@ impl Object {
             }
             return Ok(None);
         }
-        let waited = conn.query(
-            "DELETE FROM gesta_waits WHERE target = ?1 AND pass = ?2 AND child = ?3
-             RETURNING child",
-            &[
-                report.target.as_str().into(),
-                SqlValue::int(report.pass),
-                report.from.as_str().into(),
-            ],
-        )?;
-        // A duplicate, or a late instance's answer that nobody waits for.
-        if waited.is_empty() {
-            return Ok(None);
+        let counts = [
+            SqlValue::int(report.counts.sources),
+            SqlValue::int(report.counts.events),
+            SqlValue::int(report.counts.keys),
+        ];
+        let mut counted = false;
+        if self.address.kind == ObjectKind::Directory {
+            let mut state = self.node_state(conn)?;
+            if let Some(child) =
+                self.child_nodes(&state).into_iter().find(|child| child.name == report.from)
+            {
+                let bit = SqlValue::int(u64::from(child.bit));
+                let [sources, events, keys] = counts.clone();
+                let cleared = conn.query(
+                    "UPDATE gesta_pass SET waiting = waiting & ~?1, sources = sources + ?2,
+                        events = events + ?3, keys = keys + ?4
+                     WHERE target = ?5 AND pass = ?6 AND waiting & ?1 != 0
+                     RETURNING 1",
+                    &[
+                        bit,
+                        sources,
+                        events,
+                        keys,
+                        report.target.as_str().into(),
+                        SqlValue::int(report.pass),
+                    ],
+                )?;
+                counted = !cleared.is_empty();
+                // Occupied wins: an empty answer that arrives after the child announced itself
+                // was given before it held anything.
+                if report.empty && (state.empty | state.occupied) & child.bit == 0 {
+                    state.empty |= child.bit;
+                    self.set_node_state(conn, &state)?;
+                }
+            }
         }
-        conn.exec(
-            "UPDATE gesta_pass SET sources = sources + ?1, events = events + ?2, keys = keys + ?3
-             WHERE target = ?4 AND pass = ?5",
-            &[
-                SqlValue::int(report.counts.sources),
-                SqlValue::int(report.counts.events),
-                SqlValue::int(report.counts.keys),
-                report.target.as_str().into(),
-                SqlValue::int(report.pass),
-            ],
-        )?;
+        if !counted {
+            let waited = conn.query(
+                "DELETE FROM gesta_waits WHERE target = ?1 AND pass = ?2 AND child = ?3
+                 RETURNING child",
+                &[
+                    report.target.as_str().into(),
+                    SqlValue::int(report.pass),
+                    report.from.as_str().into(),
+                ],
+            )?;
+            // A duplicate, or a late instance's answer that nobody waits for.
+            if waited.is_empty() {
+                return Ok(None);
+            }
+            let [sources, events, keys] = counts;
+            conn.exec(
+                "UPDATE gesta_pass SET sources = sources + ?1, events = events + ?2,
+                    keys = keys + ?3
+                 WHERE target = ?4 AND pass = ?5",
+                &[sources, events, keys, report.target.as_str().into(), SqlValue::int(report.pass)],
+            )?;
+        }
         if report.counts.failed > 0 {
             let failures = serde_json::to_string(&report.failures).map_err(HostError::corrupt)?;
             conn.exec(
@@ -219,7 +312,7 @@ impl Object {
         }
         let done = conn.query(
             "UPDATE gesta_pass SET finished = ?1
-             WHERE target = ?2 AND pass = ?3 AND finished IS NULL
+             WHERE target = ?2 AND pass = ?3 AND finished IS NULL AND waiting = 0
              RETURNING parent, sources, events, keys",
             &[SqlValue::int(now), target.into(), SqlValue::int(pass)],
         )?;
@@ -232,8 +325,14 @@ impl Object {
         let (failed, failures) = self.run_failures(conn, target, pass)?;
         let counts =
             Counts { sources: cols.u64(1)?, events: cols.u64(2)?, keys: cols.u64(3)?, failed };
-        let report =
-            Report { target: target.into(), pass, from: self.name.clone(), counts, failures };
+        let report = Report {
+            target: target.into(),
+            pass,
+            from: self.name.clone(),
+            counts,
+            failures,
+            empty: false,
+        };
         self.send_report(conn, parent, report, now)
     }
 
@@ -260,20 +359,63 @@ impl Object {
         &self.address.key
     }
 
-    fn is_split(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
+    fn node_state(&self, conn: &dyn SqlConn) -> Result<NodeState, HostError> {
         let rows = conn.query("SELECT state FROM gesta_meta WHERE id = 1", &[])?;
         let row = rows.first().ok_or_else(|| HostError::corrupt("missing meta row"))?;
         let state: serde_json::Value = Cols::new(row, "meta").decode(0)?;
-        Ok(state.get("split").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        if state.is_null() {
+            return Ok(NodeState::default());
+        }
+        serde_json::from_value(state).map_err(HostError::corrupt)
+    }
+
+    fn set_node_state(&self, conn: &dyn SqlConn, state: &NodeState) -> Result<(), HostError> {
+        let text = serde_json::to_string(state).map_err(HostError::corrupt)?;
+        conn.exec("UPDATE gesta_meta SET state = ?1 WHERE id = 1", &[text.into()])?;
+        Ok(())
+    }
+
+    /// This node's child nodes: all 16 above the listing depth or once split, none otherwise.
+    fn child_nodes(&self, state: &NodeState) -> Vec<ChildNode> {
+        if !self.limits.directory.is_inner(self.path()) && !state.split {
+            return Vec::new();
+        }
+        directory::children(self.path())
+            .zip(0u32..)
+            .map(|(path, digit)| {
+                let target = self.dir_target(path.as_str());
+                let name = self.model.target_name(&target);
+                ChildNode { path, target, name, bit: 1u16.checked_shl(digit).unwrap_or(0) }
+            })
+            .collect()
+    }
+
+    /// The node this one reports to and announces itself to, if it is not the root.
+    fn parent_target(&self) -> Option<Target> {
+        let mut parent = self.path().to_string();
+        parent.pop().map(|_| self.dir_target(parent))
+    }
+
+    /// Announce to the parent that this node holds something first written at `since`, the
+    /// first time and whenever `since` is older than any it announced.
+    fn announce(&self, state: &mut NodeState, since: Millis, outbox: &mut Vec<Outgoing>) {
+        if state.announced.is_some_and(|announced| announced <= since) {
+            return;
+        }
+        state.announced = Some(since);
+        if let Some(parent) = self.parent_target() {
+            let control = Control::Occupied { path: self.path().to_string(), since };
+            outbox.push(Outgoing { target: parent, message: Message::Control { control } });
+        }
     }
 
     fn dir_target(&self, path: impl Into<String>) -> Target {
         Address::directory(self.address.name.as_str(), path).into()
     }
 
-    fn list_message(id: &str, moved: bool, holding: &[Plan]) -> Message {
+    fn list_message(id: &str, moved: bool, holding: &[Plan], since: Millis) -> Message {
         Message::Control {
-            control: Control::List { id: id.into(), moved, holding: holding.to_vec() },
+            control: Control::List { id: id.into(), moved, holding: holding.to_vec(), since },
         }
     }
 
@@ -281,17 +423,23 @@ impl Object {
     /// passes went through (its listing was delayed) is poked with each of them, in order. A new
     /// instance holding for a merge target is answered `Settled` if this node has seen the
     /// target's barrier pass, every time it asks (an answer is lost with its acknowledgement); if
-    /// this node has seen no pass of that run, it asks the run to begin (once). A node over its
-    /// leaf size splits in the same transaction: it hands every row down.
+    /// this node has seen no pass of that run, it asks the run to begin (once). A new listing
+    /// announces this node to its parent if it is the first, or first written earlier than any
+    /// announced ([`Object::announce`]). A node over its leaf size splits in the same
+    /// transaction: it hands every row down, each first written no earlier than it announced.
+    #[allow(clippy::too_many_arguments)]
     fn list(
         &self,
         conn: &dyn SqlConn,
         id: &str,
         moved: bool,
         holding: &[Plan],
+        since: Millis,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         self.prepare(conn)?;
+        let mut state = self.node_state(conn)?;
+        let before = state.clone();
         let hash = directory::hash_of(&self.address.name, id);
         if !hash.starts_with(self.path()) {
             return Err(HostError::corrupt(format!("{id} listed at {}, hash {hash}", self.name)));
@@ -322,12 +470,12 @@ impl Object {
             }
         }
         let value = if answers.is_empty() { Note::Applied } else { Note::Answered { answers } };
-        if self.is_split(conn)? {
+        if state.split {
             let child = directory::child_for(self.path(), &hash)
                 .ok_or_else(|| HostError::corrupt("a full-depth node split"))?;
             outbox.push(Outgoing {
                 target: self.dir_target(child),
-                message: Self::list_message(id, moved, &[]),
+                message: Self::list_message(id, moved, &[], since),
             });
             let alarm = self.enqueue(conn, &outbox, now)?;
             return Ok(Applied { value, alarm });
@@ -341,6 +489,7 @@ impl Object {
             let value = if matches!(value, Note::Applied) { Note::Duplicate } else { value };
             return Ok(Applied { value, alarm });
         }
+        self.announce(&mut state, since, &mut outbox);
         if !moved {
             let passes = conn.query(
                 "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
@@ -374,10 +523,8 @@ impl Object {
         if Cols::new(row, "dir").u64(0)? > self.limits.directory.leaf
             && self.path().len() < MAX_DEPTH
         {
-            conn.exec(
-                "UPDATE gesta_meta SET state = ?1 WHERE id = 1",
-                &[r#"{"split":true}"#.into()],
-            )?;
+            state.split = true;
+            let oldest = state.announced.unwrap_or(0);
             let rows = conn.query("SELECT id FROM gesta_dir ORDER BY id", &[])?;
             for row in &rows {
                 let listed = Cols::new(row, "dir").str(0)?;
@@ -386,30 +533,38 @@ impl Object {
                     .ok_or_else(|| HostError::corrupt("a full-depth node split"))?;
                 outbox.push(Outgoing {
                     target: self.dir_target(child),
-                    message: Self::list_message(listed, true, &[]),
+                    message: Self::list_message(listed, true, &[], oldest),
                 });
             }
             conn.exec("DELETE FROM gesta_dir", &[])?;
+        }
+        if state != before {
+            self.set_node_state(conn, &state)?;
         }
         let alarm = self.enqueue(conn, &outbox, now)?;
         Ok(Applied { value, alarm })
     }
 
-    /// Whether every event this instance stores was committed after `bound`: none is archived,
-    /// and the first one kept here is later (or there is none).
-    fn written_only_after(&self, conn: &dyn SqlConn, bound: Millis) -> Result<bool, HostError> {
-        let archived = conn.query(
+    /// When this instance was first written, as its rows tell: the commit time of the first
+    /// event it keeps, 0 if any is archived (earlier than it can say), none with no events.
+    fn first_written(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
+        let archived = self.query_in(
+            conn,
+            TableGroup::Archive,
             "SELECT 1 FROM gesta_segments WHERE log = ?1 LIMIT 1",
             &[Log::Events.as_str().into()],
         )?;
         if !archived.is_empty() {
-            return Ok(false);
+            return Ok(Some(0));
         }
         let first = conn.query("SELECT at FROM gesta_events ORDER BY seq LIMIT 1", &[])?;
-        match first.first() {
-            Some(row) => Ok(Cols::new(row, "events").u64(0)? > bound),
-            None => Ok(true),
-        }
+        first.first().map(|row| Cols::new(row, "events").u64(0)).transpose()
+    }
+
+    /// Whether every event this instance stores was committed after `bound`: none is archived,
+    /// and the first one kept here is later (or there is none).
+    fn written_only_after(&self, conn: &dyn SqlConn, bound: Millis) -> Result<bool, HostError> {
+        Ok(self.first_written(conn)?.is_none_or(|first| first > bound))
     }
 
     /// What this node knows of `target`'s barrier: `asked`, `passed`, or nothing.
@@ -435,9 +590,12 @@ impl Object {
         Ok(())
     }
 
-    /// A pass reaching this node: record it, and forward it to the children and listed
-    /// instances, each of which it then waits for. An empty leaf answers at once. A rewrite
-    /// run's input is kept, for instances listed later.
+    /// A pass reaching this node: record it, and forward it to the child nodes it does not skip
+    /// and the listed instances, each of which it then waits for: a child node by its bit, an
+    /// instance by its row. A node that forwards it to no one reports `empty` at once: an empty
+    /// leaf in its reply, writing nothing; a node that records the pass, through its outbox. A
+    /// rewrite run's input is kept, for instances listed later. `served`, set on a replayed pass,
+    /// goes on down.
     #[allow(clippy::too_many_arguments)]
     fn node_pass(
         &self,
@@ -447,6 +605,7 @@ impl Object {
         from: &str,
         go: bool,
         input: &Json,
+        served: Millis,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         let shape = self.limits.directory;
@@ -456,6 +615,7 @@ impl Object {
             from: self.name.clone(),
             counts: Counts::default(),
             failures: Vec::new(),
+            empty: true,
         };
         if !shape.is_inner(self.path()) && !self.exists(conn)? {
             // Nothing was ever listed here, and nothing is written now.
@@ -463,11 +623,11 @@ impl Object {
             return Ok(Applied::new(Note::Answered { answers }));
         }
         self.prepare(conn)?;
-        let served = conn.query(
+        let served_here = conn.query(
             "SELECT 1 FROM gesta_pass WHERE target = ?1 AND pass = ?2",
             &[target.into(), SqlValue::int(pass)],
         )?;
-        if !served.is_empty() {
+        if !served_here.is_empty() {
             // A redelivery: the report goes up once the pass is done here.
             return Ok(Applied::new(Note::Duplicate));
         }
@@ -481,52 +641,129 @@ impl Object {
                 &[target.into(), serde_json::to_string(input).map_err(HostError::corrupt)?.into()],
             )?;
         }
-        let mut children: Vec<Target> = Vec::new();
-        if shape.is_inner(self.path()) || self.is_split(conn)? {
-            children.extend(directory::children(self.path()).map(|path| self.dir_target(path)));
-        }
-        let listed = conn.query("SELECT id FROM gesta_dir ORDER BY id", &[])?;
-        for row in &listed {
-            let id = Cols::new(row, "dir").str(0)?;
-            children.push(Address::aggregate(self.address.name.as_str(), id).into());
+        let message = || Message::Control {
+            control: Control::Pass {
+                target: target.into(),
+                pass,
+                from: self.name.clone(),
+                go,
+                input: input.clone(),
+                served,
+            },
+        };
+        let state = self.node_state(conn)?;
+        let skips = state.skips();
+        let (mut waiting, mut skipped) = (0u16, 0u16);
+        let mut outbox = Vec::new();
+        for child in self.child_nodes(&state) {
+            if skips & child.bit != 0 {
+                skipped |= child.bit;
+            } else {
+                waiting |= child.bit;
+                outbox.push(Outgoing { target: child.target, message: message() });
+            }
         }
         conn.exec(
-            "INSERT INTO gesta_pass (target, pass, parent, began, go) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO gesta_pass (target, pass, parent, began, go, waiting, skipped)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             &[
                 target.into(),
                 SqlValue::int(pass),
                 from.into(),
                 SqlValue::int(now),
                 i64::from(go).into(),
+                SqlValue::int(u64::from(waiting)),
+                SqlValue::int(u64::from(skipped)),
             ],
         )?;
-        let mut outbox = Vec::new();
-        for child in children {
+        let listed = conn.query("SELECT id FROM gesta_dir ORDER BY id", &[])?;
+        for row in &listed {
+            let id = Cols::new(row, "dir").str(0)?;
+            let instance: Target = Address::aggregate(self.address.name.as_str(), id).into();
             conn.exec(
                 "INSERT INTO gesta_waits (target, pass, child) VALUES (?1, ?2, ?3)",
-                &[target.into(), SqlValue::int(pass), self.model.target_name(&child).into()],
+                &[target.into(), SqlValue::int(pass), self.model.target_name(&instance).into()],
             )?;
-            outbox.push(Outgoing {
-                target: child,
-                message: Message::Control {
-                    control: Control::Pass {
-                        target: target.into(),
-                        pass,
-                        from: self.name.clone(),
-                        go,
-                        input: input.clone(),
-                        served: 0,
-                    },
-                },
-            });
+            outbox.push(Outgoing { target: instance, message: message() });
         }
         if outbox.is_empty() {
+            // Recorded, so a redelivery is a duplicate: the report goes through the outbox, not
+            // in a reply that a lost acknowledgement would lose.
             conn.exec(
                 "UPDATE gesta_pass SET finished = ?1 WHERE target = ?2 AND pass = ?3",
                 &[SqlValue::int(now), target.into(), SqlValue::int(pass)],
             )?;
-            let answers = vec![Control::Report { report: empty }];
-            return Ok(Applied::new(Note::Answered { answers }));
+            let alarm = self.send_report(conn, from, empty, now)?;
+            return Ok(Applied { value: Note::Applied, alarm });
+        }
+        let alarm = self.enqueue(conn, &outbox, now)?;
+        Ok(Applied { value: Note::Applied, alarm })
+    }
+
+    /// A child node announcing that it holds something first written at `since`. It is not
+    /// skipped again, and each pass that skipped it is sent to it now if an instance first
+    /// written then could need it: the pass began no earlier than `max_drift` before `since`.
+    /// One first written later was written by code that knew the pass's target, so the pass has
+    /// nothing for it. The announcement goes on up if `since` is older than this node announced.
+    /// A node that does not exist has served no pass and skipped nothing: it writes nothing.
+    fn occupied(
+        &self,
+        conn: &dyn SqlConn,
+        path: &str,
+        since: Millis,
+        now: Millis,
+    ) -> Result<Applied<Note>, HostError> {
+        if !self.exists(conn)? {
+            return Ok(Applied::new(Note::Applied));
+        }
+        self.prepare(conn)?;
+        let mut state = self.node_state(conn)?;
+        let before = state.clone();
+        let child =
+            self.child_nodes(&state).into_iter().find(|child| child.path == path).ok_or_else(
+                || HostError::corrupt(format!("{path} announced itself to {}", self.name)),
+            )?;
+        state.occupied |= child.bit;
+        let bit = SqlValue::int(u64::from(child.bit));
+        let (since_value, drift) = (SqlValue::int(since), SqlValue::int(self.limits.max_drift));
+        let missed = conn.query(
+            "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
+             LEFT JOIN gesta_run_input i ON i.target = p.target
+             WHERE p.skipped & ?1 != 0 AND ?2 <= p.began + ?3
+             ORDER BY p.began, p.target, p.pass",
+            &[bit.clone(), since_value.clone(), drift.clone()],
+        )?;
+        let mut outbox = Vec::new();
+        for row in &missed {
+            let cols = Cols::new(row, "pass");
+            let input = match cols.get(3)? {
+                SqlValue::Null => Json::Null,
+                _ => cols.decode(3)?,
+            };
+            outbox.push(Outgoing {
+                target: child.target.clone(),
+                message: Message::Control {
+                    control: Control::Pass {
+                        target: cols.str(0)?.into(),
+                        pass: cols.u64(1)?,
+                        from: self.name.clone(),
+                        go: cols.u64(2)? > 0,
+                        input,
+                        served: cols.u64(4)?,
+                    },
+                },
+            });
+        }
+        if !missed.is_empty() {
+            conn.exec(
+                "UPDATE gesta_pass SET skipped = skipped & ~?1
+                 WHERE skipped & ?1 != 0 AND ?2 <= began + ?3",
+                &[bit, since_value, drift],
+            )?;
+        }
+        self.announce(&mut state, since, &mut outbox);
+        if state != before {
+            self.set_node_state(conn, &state)?;
         }
         let alarm = self.enqueue(conn, &outbox, now)?;
         Ok(Applied { value: Note::Applied, alarm })
@@ -548,7 +785,7 @@ impl Object {
         let settled =
             || Message::Control { control: Control::Settled { target: target.to_string() } };
         let mut outbox = Vec::new();
-        if self.is_split(conn)? {
+        if self.node_state(conn)?.split {
             for path in directory::children(self.path()) {
                 outbox.push(Outgoing { target: self.dir_target(path), message: settled() });
             }
@@ -570,11 +807,13 @@ impl Object {
     // -----------------------------------------------------------------------------------------
 
     /// List this instance in the directory, once: at its first commit or alarm. `holding`: the
-    /// merge targets it holds for.
+    /// merge targets it holds for. `before`: its version before this commit; 0 means it is
+    /// first written now.
     pub(super) fn list_self(
         &self,
         conn: &dyn SqlConn,
         holding: Vec<Plan>,
+        before: u64,
         now: Millis,
     ) -> Result<Vec<Outgoing>, HostError> {
         let listed = conn.query(
@@ -585,10 +824,14 @@ impl Object {
         if listed.is_empty() {
             return Ok(Vec::new());
         }
+        let since = match before {
+            0 => now,
+            _ => self.first_written(conn)?.unwrap_or(now),
+        };
         let hash = directory::hash_of(&self.address.name, &self.address.key);
         Ok(vec![Outgoing {
             target: self.dir_target(self.limits.directory.leaf_path(&hash)),
-            message: Self::list_message(&self.address.key, false, &holding),
+            message: Self::list_message(&self.address.key, false, &holding, since),
         }])
     }
 
@@ -604,6 +847,7 @@ impl Object {
             let (Some(plan), Some(run)) = (self.model.plan(target), Address::run(target)) else {
                 continue;
             };
+            self.ensure(conn, TableGroup::Backfill)?;
             conn.exec(
                 "INSERT INTO gesta_pokes (target, pass, sender) VALUES (?1, 0, ?2)
                  ON CONFLICT DO NOTHING",
@@ -654,6 +898,7 @@ impl Object {
                     from: self.name.clone(),
                     counts,
                     failures,
+                    empty: false,
                 };
                 let answers = vec![Control::Report { report }];
                 return Ok(Applied::new(Note::Answered { answers }));
@@ -668,6 +913,7 @@ impl Object {
                     from: self.name.clone(),
                     counts,
                     failures: Vec::new(),
+                    empty: false,
                 };
                 let answers = vec![Control::Report { report }];
                 return Ok(Applied::new(Note::Answered { answers }));
@@ -684,14 +930,21 @@ impl Object {
             self.check_routes(conn, now)?;
         }
         if let Some((counts, failures)) = self.poke_ready(conn, target, pass, go, now)? {
-            let report =
-                Report { target: target.into(), pass, from: self.name.clone(), counts, failures };
+            let report = Report {
+                target: target.into(),
+                pass,
+                from: self.name.clone(),
+                counts,
+                failures,
+                empty: false,
+            };
             let answers = vec![Control::Report { report }];
             return Ok(Applied {
                 value: Note::Answered { answers },
                 alarm: self.next_alarm(conn)?,
             });
         }
+        self.ensure(conn, TableGroup::Backfill)?;
         conn.exec(
             "INSERT INTO gesta_pokes (target, pass, sender, go) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT DO NOTHING",
@@ -727,7 +980,9 @@ impl Object {
         rewrite: &str,
         run: &str,
     ) -> Result<Option<(Counts, Vec<RunFailure>)>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Rewrites,
             "SELECT state, changed, error FROM gesta_rewrites WHERE id = ?1",
             &[run_rewrite_id(rewrite, run).into()],
         )?;
@@ -773,8 +1028,12 @@ impl Object {
         } else if state.as_deref() != Some(LIVE) {
             return Ok(None);
         }
-        let fed =
-            conn.query("SELECT 1 FROM gesta_fed WHERE target = ?1 LIMIT 1", &[target.into()])?;
+        let fed = self.query_in(
+            conn,
+            TableGroup::Backfill,
+            "SELECT 1 FROM gesta_fed WHERE target = ?1 LIMIT 1",
+            &[target.into()],
+        )?;
         Ok(fed.is_empty().then_some(counts))
     }
 
@@ -782,7 +1041,9 @@ impl Object {
     /// route turns live.
     fn send_go(&self, conn: &dyn SqlConn, target: &str, now: Millis) -> Result<(), HostError> {
         self.release(conn, target, now)?;
-        let keys = conn.query(
+        let keys = self.query_in(
+            conn,
+            TableGroup::Backfill,
             "UPDATE gesta_fed SET go = 1 WHERE target = ?1 AND go = 0 RETURNING key",
             &[target.into()],
         )?;
@@ -814,8 +1075,12 @@ impl Object {
         if self.address.kind != ObjectKind::Aggregate {
             return Ok(false);
         }
-        let pokes =
-            conn.query("SELECT target, pass, sender, go FROM gesta_pokes ORDER BY pass", &[])?;
+        let pokes = self.query_in(
+            conn,
+            TableGroup::Backfill,
+            "SELECT target, pass, sender, go FROM gesta_pokes ORDER BY pass",
+            &[],
+        )?;
         let mut sent = false;
         for row in &pokes {
             let cols = Cols::new(row, "poke");
@@ -824,7 +1089,9 @@ impl Object {
             let Some((counts, failures)) = self.poke_ready(conn, target, pass, go, now)? else {
                 continue;
             };
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Backfill,
                 "DELETE FROM gesta_pokes WHERE target = ?1 AND pass = ?2 AND sender = ?3",
                 &[target.into(), SqlValue::int(pass), sender.into()],
             )?;
@@ -832,8 +1099,14 @@ impl Object {
             if sender.is_empty() {
                 continue;
             }
-            let report =
-                Report { target: target.into(), pass, from: self.name.clone(), counts, failures };
+            let report = Report {
+                target: target.into(),
+                pass,
+                from: self.name.clone(),
+                counts,
+                failures,
+                empty: false,
+            };
             self.send_report(conn, sender, report, now)?;
             sent = true;
         }
@@ -1062,7 +1335,7 @@ impl Object {
                 let count = conn.query("SELECT COUNT(*) FROM gesta_dir", &[])?;
                 let row = count.first().ok_or_else(|| HostError::corrupt("dir count"))?;
                 let listed = Cols::new(row, "dir").u64(0)?;
-                Ok(serde_json::json!({ "split": self.is_split(conn)?, "listed": listed }))
+                Ok(serde_json::json!({ "split": self.node_state(conn)?.split, "listed": listed }))
             }
         }
         .map_err(HostError::corrupt)?;

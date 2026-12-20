@@ -87,6 +87,11 @@ pub enum HostError {
     Corrupt(String),
     #[error("panicked: {0}")]
     Panicked(String),
+    /// The call committed, but only after creating every table: the named table was missing,
+    /// written before its group was created. A bug. gesta-memory answers it; the Durable Object
+    /// host logs it ([`crate::Object::take_healed`]).
+    #[error("{object} created every table: {table} was missing")]
+    Healed { object: String, table: String },
     /// A typed call's command did not encode, or its answer did not decode as the caller's
     /// types ([`crate::DomainExt`]).
     #[error(transparent)]
@@ -200,7 +205,8 @@ impl HostError {
             | HostError::Codec(_)
             | HostError::Unsealed { .. }
             | HostError::Vault(_)
-            | HostError::Panicked(_) => 500,
+            | HostError::Panicked(_)
+            | HostError::Healed { .. } => 500,
         }
     }
 

@@ -1,13 +1,14 @@
 # M16 design: the real account on the free plan
 
-Status: design approved 2026-12-19; spec under review. Roadmap entry: `docs/PLAN.md`, **M16**. This spec refines that
-entry; where they differ, this spec wins and PLAN.md is updated to match.
+Status: approved 2026-12-19. Plan: [`docs/superpowers/plans/2026-12-19-m16-real-account.md`](../plans/2026-12-19-m16-real-account.md).
+Roadmap entry: `docs/PLAN.md`, **M16**. This spec refines that entry; where they differ, this spec wins and
+PLAN.md is updated to match.
 
 ## Decisions
 
 | Question | Decision |
 |---|---|
-| Scope | Measuring the rows a run writes (the host's count, `dev`'s tally), observing them on the account (`usage`), and the six runs PLAN.md lists. No change to how many rows the runtime writes. |
+| Scope | Measuring the rows a run writes (the host's count, `dev`'s tally), observing them on the account (`usage`), and the six runs PLAN.md lists. ~~No change to how many rows the runtime writes.~~ New objects' schema is cut first ([`2026-12-19-m16-lazy-schema-design.md`](2026-12-19-m16-lazy-schema-design.md)), after the base suites measured about 165,000 rows. |
 | How a count leaves an object | One log line per object call, behind `GESTA_ROW_LOG`. No rows, no response headers, no isolate state read from outside. |
 | What counts | Every cursor's `rowsWritten`, committed or rolled back, and one row per `setAlarm`. |
 | Who sums the lines | `dev`. It pipes wrangler's output, passes every line through, and keeps totals in `.gesta/dev/{stage}/rows.json` (approach A). |
@@ -45,6 +46,17 @@ Facts that shaped these (2026-12-19):
 - `dev` runs `wrangler dev` with inherited stdin, stdout and stderr (`dev.rs`).
 - `reference/limits.mdx` already states that a watch writes no rows per frame or connect, and one
   per `setAlarm`.
+
+Found while building (2026-12-19, by introspection: `the_analytics_schema_on_cloudflare`):
+
+- `durableObjectsPeriodicGroups` sums `rowsWritten` and `rowsRead` (and `storageDeletes`,
+  `storageWriteUnits`, `storageReadUnits`), with `namespaceId` and `date` dimensions and filters.
+- `d1AnalyticsAdaptiveGroups` sums `rowsWritten` and `rowsRead`, by `databaseId` and `date`.
+- `hyperdriveQueriesAdaptiveGroups` gives `count`, by `configId` and `date`; it also has `isFree`.
+- The token already had Account Analytics: Read.
+- The account's days before M16: from 2026-12-03 to 12-12 about 8,100 Durable Object rows written
+  a day, account-wide, from whatever ran then; since 12-13, almost none. A day's gate
+  reads `usage` first for that reason.
 
 ## Part 1: measuring
 
@@ -362,8 +374,9 @@ Each is asked for when its run comes up:
 
 - Whether wrangler prefixes a Durable Object's `console.log` lines, and whether its hotkeys
   survive stdout being piped.
-- The Durable Object datasets' rows fields, and whether they group by namespace.
-- Whether Hyperdrive has a queries dataset.
+- ~~The Durable Object datasets' rows fields, and whether they group by namespace.~~ Settled:
+  see the facts found while building.
+- ~~Whether Hyperdrive has a queries dataset.~~ Settled: `hyperdriveQueriesAdaptiveGroups`.
 - Whether the cursor's `rowsWritten` counts index rows and schema statements.
 - Whether Cloudflare bills a rolled-back transaction's rows. This is seen only on the account, by
   comparing measured and observed figures.

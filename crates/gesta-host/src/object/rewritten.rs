@@ -21,6 +21,7 @@ use gesta_core::{Json, Message, Millis, StoredEvent, StreamId};
 use super::rewrite::{REWRITE_JOB, RewriteStep, SegmentPut};
 use super::{Applied, Cols, HistoryPage, Object, REFOLD_JOB};
 use crate::archive::{self, Log, SegmentRef};
+use crate::schema::TableGroup;
 use crate::{HostError, Note, SqlConn, SqlValue};
 
 fn text_or_null(text: Option<&str>) -> SqlValue {
@@ -84,7 +85,10 @@ impl Object {
         self.consumer_kit()?;
         self.prepare(conn)?;
         let text = notice.source.to_string();
-        conn.exec(
+        // Only a merge that feeds from the source keeps the notice: none, if no merge ran.
+        self.change_in(
+            conn,
+            TableGroup::Merge,
             "INSERT INTO gesta_feed_rewrites (source, ordinal)
              SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM gesta_feeds WHERE source = ?1)
              ON CONFLICT (source) DO UPDATE SET ordinal = MAX(ordinal, excluded.ordinal)",
@@ -93,6 +97,9 @@ impl Object {
         for entry in notice.entries {
             let event = serde_json::to_string(entry).map_err(HostError::corrupt)?;
             for table in PATCHED {
+                if !self.holds(conn, table)? {
+                    continue;
+                }
                 conn.exec(
                     &format!("UPDATE {table} SET event = ?3 WHERE source = ?1 AND seq = ?2"),
                     &[text.as_str().into(), SqlValue::int(entry.seq), event.as_str().into()],
@@ -107,7 +114,9 @@ impl Object {
             }
         }
         // A delete's notices come in seq order: each drops what the last one did not reach.
-        let heard = conn.query(
+        let heard = self.query_in(
+            conn,
+            TableGroup::Heard,
             "SELECT dropped FROM gesta_rewrite_heard WHERE source = ?1 AND rewrite = ?2",
             &[text.as_str().into(), notice.rewrite.into()],
         )?;
@@ -120,6 +129,7 @@ impl Object {
         self.patch_dead(conn, notice.source, notice.entries, range)?;
         self.replan_inbox(conn)?;
         let patched = u64::from(!notice.entries.is_empty() || dropping.is_some());
+        self.ensure(conn, TableGroup::Heard)?;
         conn.exec(
             "INSERT INTO gesta_rewrite_heard (source, rewrite, heard, done, dropped)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -154,6 +164,9 @@ impl Object {
         high: u64,
     ) -> Result<(), HostError> {
         for table in PATCHED {
+            if !self.holds(conn, table)? {
+                continue;
+            }
             let rows = conn.query(
                 &format!(
                     "SELECT seq, event FROM {table} WHERE source = ?1 AND seq BETWEEN ?2 AND ?3"
@@ -188,6 +201,11 @@ impl Object {
         high: u64,
         event: Option<&str>,
     ) -> Result<(), HostError> {
+        if !self.has(conn, TableGroup::Archive)? {
+            // Nothing archived: no segment to patch.
+            return Ok(());
+        }
+        self.ensure(conn, TableGroup::Heard)?;
         conn.exec(
             "INSERT INTO gesta_rewrite_pending (segment, source, low, high, event)
              SELECT s.first, ?1, ?2, ?3, ?4 FROM gesta_segments s
@@ -212,7 +230,7 @@ impl Object {
         let bytes = archive::encode(&self.name, Log::Inbox, &rows)?;
         let sha256 = archive::sha256_hex(&bytes);
         if sha256 != segment.sha256 {
-            conn.exec(
+            self.change_in(conn, TableGroup::Archive,
                 "UPDATE gesta_segments SET sha256 = ?2, bytes = ?3 WHERE log = 'inbox' AND first = ?1",
                 &[SqlValue::int(segment.first), sha256.into(), SqlValue::int(bytes.len() as u64)],
             )?;
@@ -229,11 +247,18 @@ impl Object {
         fetched: Option<(&SegmentRef, Option<&[u8]>)>,
     ) -> Result<Option<RewriteStep>, HostError> {
         let segment = loop {
-            let min = conn.query("SELECT MIN(segment) FROM gesta_rewrite_pending", &[])?;
+            let min = self.query_in(
+                conn,
+                TableGroup::Heard,
+                "SELECT MIN(segment) FROM gesta_rewrite_pending",
+                &[],
+            )?;
             let Some(row) = min.first() else { return Ok(None) };
             let SqlValue::Integer(_) = Cols::new(row, "pending").get(0)? else { return Ok(None) };
             let first = Cols::new(row, "pending").u64(0)?;
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Archive,
                 "SELECT log, first, last, count, key, sha256, bytes FROM gesta_segments
                  WHERE log = 'inbox' AND first = ?1 AND sealed = 1",
                 &[SqlValue::int(first)],
@@ -241,7 +266,9 @@ impl Object {
             match rows.first() {
                 Some(row) => break Self::segment_from_row(row)?,
                 // The segment is gone: nothing of it is left to rewrite.
-                None => conn.exec(
+                None => self.change_in(
+                    conn,
+                    TableGroup::Heard,
                     "DELETE FROM gesta_rewrite_pending WHERE segment = ?1",
                     &[SqlValue::int(first)],
                 )?,
@@ -256,7 +283,9 @@ impl Object {
         let entries = self.read_segment(&segment, bytes, 0, usize::MAX)?;
         let bytes = bytes.unwrap_or_default();
         self.index_entries(conn, segment.first, &entries)?;
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Heard,
             "SELECT source, low, high, event FROM gesta_rewrite_pending WHERE segment = ?1",
             &[SqlValue::int(segment.first)],
         )?;
@@ -283,7 +312,9 @@ impl Object {
             Ok(None)
         })?;
         if changed == 0 {
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Heard,
                 "DELETE FROM gesta_rewrite_pending WHERE segment = ?1",
                 &[SqlValue::int(segment.first)],
             )?;
@@ -306,7 +337,9 @@ impl Object {
         first: u64,
         entries: &[crate::HistoryEntry],
     ) -> Result<(), HostError> {
-        let indexed = conn.query(
+        let indexed = self.query_in(
+            conn,
+            TableGroup::Archive,
             "SELECT 1 FROM gesta_segment_sources WHERE log = 'inbox' AND first = ?1 LIMIT 1",
             &[SqlValue::int(first)],
         )?;
@@ -320,6 +353,7 @@ impl Object {
             (*low, *high) = ((*low).min(seq), (*high).max(seq));
         }
         for (source, (low, high)) in held {
+            self.ensure(conn, TableGroup::Archive)?;
             conn.exec(
                 "INSERT INTO gesta_segment_sources (log, first, source, low, high)
                  VALUES ('inbox', ?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
@@ -339,7 +373,9 @@ impl Object {
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         let segment = &put.segment;
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Archive,
             "SELECT key FROM gesta_segments WHERE log = 'inbox' AND first = ?1 AND sealed = 1",
             &[SqlValue::int(segment.first)],
         )?;
@@ -352,7 +388,9 @@ impl Object {
         if archive::next_generation(&old) != segment.key {
             return Ok(RewriteStep::More);
         }
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Archive,
             "UPDATE gesta_segments SET key = ?2, sha256 = ?3, bytes = ?4
              WHERE log = 'inbox' AND first = ?1",
             &[
@@ -364,7 +402,9 @@ impl Object {
         )?;
         self.queue_garbage(conn, &old, now)?;
         for row in put.pending() {
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Heard,
                 "DELETE FROM gesta_rewrite_pending
                  WHERE segment = ?1 AND source = ?2 AND low = ?3 AND high = ?4 AND event IS ?5",
                 &[
@@ -382,8 +422,12 @@ impl Object {
     /// Rewrites heard whole and folded whole are covered: recorded in `gesta_rewritten_at`, for
     /// tokens that wait on them.
     fn record_covered(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
-        let covering = conn
-            .query("SELECT 1 FROM gesta_rewrite_heard WHERE done = 1 AND folded >= heard", &[])?;
+        let covering = self.query_in(
+            conn,
+            TableGroup::Heard,
+            "SELECT 1 FROM gesta_rewrite_heard WHERE done = 1 AND folded >= heard",
+            &[],
+        )?;
         if covering.is_empty() {
             return Ok(());
         }
@@ -393,13 +437,19 @@ impl Object {
              ON CONFLICT (name) DO UPDATE SET due_at = MIN(due_at, excluded.due_at)",
             &[super::PRUNE_JOB.into(), SqlValue::int(now.saturating_add(self.limits.retention()))],
         )?;
+        self.ensure(conn, TableGroup::Heard)?;
         conn.exec(
             "INSERT INTO gesta_rewritten_at (source, rewrite, at)
              SELECT source, rewrite, ?1 FROM gesta_rewrite_heard WHERE done = 1 AND folded >= heard
              ON CONFLICT (source, rewrite) DO NOTHING",
             &[SqlValue::int(now)],
         )?;
-        conn.exec("DELETE FROM gesta_rewrite_heard WHERE done = 1 AND folded >= heard", &[])?;
+        self.change_in(
+            conn,
+            TableGroup::Heard,
+            "DELETE FROM gesta_rewrite_heard WHERE done = 1 AND folded >= heard",
+            &[],
+        )?;
         Ok(())
     }
 
@@ -408,8 +458,13 @@ impl Object {
     /// as folded so the pass does not start again by itself, and leaves the rewrites uncovered,
     /// so a read after their token times out rather than pass. A later notice tries again.
     pub(super) fn give_up_pass(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
-        conn.exec("DELETE FROM gesta_rewrite_pass", &[])?;
-        conn.exec("UPDATE gesta_rewrite_heard SET folded = heard", &[])?;
+        self.change_in(conn, TableGroup::Heard, "DELETE FROM gesta_rewrite_pass", &[])?;
+        self.change_in(
+            conn,
+            TableGroup::Heard,
+            "UPDATE gesta_rewrite_heard SET folded = heard",
+            &[],
+        )?;
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
         Ok(())
     }
@@ -434,39 +489,45 @@ impl Object {
             )?;
             return Ok(RewriteStep::Idle);
         }
-        let staged = conn.query("SELECT through, state, rewrites FROM gesta_rewrite_pass", &[])?;
+        let staged = self.query_in(
+            conn,
+            TableGroup::Heard,
+            "SELECT through, state, rewrites FROM gesta_rewrite_pass",
+            &[],
+        )?;
         if staged.is_empty()
             && let Some(step) = self.pending_stage(conn, fetched)?
         {
             return Ok(step);
         }
-        let (through, mut state, rewrites) = match staged.first() {
-            Some(row) => {
-                let cols = Cols::new(row, "rewrite pass");
-                (cols.u64(0)?, cols.json(1)?, cols.str(2)?.to_string())
-            }
-            None => {
-                let heard = conn.query(
+        let (through, mut state, rewrites) =
+            match staged.first() {
+                Some(row) => {
+                    let cols = Cols::new(row, "rewrite pass");
+                    (cols.u64(0)?, cols.json(1)?, cols.str(2)?.to_string())
+                }
+                None => {
+                    let heard = self.query_in(conn, TableGroup::Heard,
                     "SELECT source, rewrite, heard FROM gesta_rewrite_heard WHERE heard > folded",
                     &[],
                 )?;
-                if heard.is_empty() {
-                    conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
-                    return Ok(RewriteStep::Done);
+                    if heard.is_empty() {
+                        conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
+                        return Ok(RewriteStep::Done);
+                    }
+                    let mut covering = Vec::with_capacity(heard.len());
+                    for row in &heard {
+                        let cols = Cols::new(row, "heard");
+                        covering.push(Json::from(vec![
+                            Json::from(cols.str(0)?),
+                            Json::from(cols.str(1)?),
+                            Json::from(cols.u64(2)?),
+                        ]));
+                    }
+                    let rewrites = serde_json::to_string(&covering).map_err(HostError::corrupt)?;
+                    (0, self.initial_state()?, rewrites)
                 }
-                let mut covering = Vec::with_capacity(heard.len());
-                for row in &heard {
-                    let cols = Cols::new(row, "heard");
-                    covering.push(Json::from(vec![
-                        Json::from(cols.str(0)?),
-                        Json::from(cols.str(1)?),
-                        Json::from(cols.u64(2)?),
-                    ]));
-                }
-                let rewrites = serde_json::to_string(&covering).map_err(HostError::corrupt)?;
-                (0, self.initial_state()?, rewrites)
-            }
-        };
+            };
         let entries = match fetched {
             Some((segment, bytes)) if (segment.first..=segment.last).contains(&(through + 1)) => {
                 self.read_segment(segment, bytes, through, usize::MAX)?
@@ -484,6 +545,7 @@ impl Object {
         }
         let through = entries.last().map_or(through, |entry| entry.position);
         if through < self.load(conn)?.version {
+            self.ensure(conn, TableGroup::Heard)?;
             conn.exec(
                 "INSERT INTO gesta_rewrite_pass (id, through, state, rewrites)
                  VALUES (1, ?1, ?2, ?3)
@@ -501,14 +563,16 @@ impl Object {
         let covering: Vec<(String, String, u64)> =
             serde_json::from_str(&rewrites).map_err(HostError::corrupt)?;
         for (source, rewrite, heard) in covering {
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Heard,
                 "UPDATE gesta_rewrite_heard SET folded = MAX(folded, ?3)
                  WHERE source = ?1 AND rewrite = ?2",
                 &[source.into(), rewrite.into(), SqlValue::int(heard)],
             )?;
         }
         self.record_covered(conn, now)?;
-        conn.exec("DELETE FROM gesta_rewrite_pass", &[])?;
+        self.change_in(conn, TableGroup::Heard, "DELETE FROM gesta_rewrite_pass", &[])?;
         // Notices heard during the pass join the next one.
         Ok(RewriteStep::More)
     }

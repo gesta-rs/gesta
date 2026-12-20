@@ -508,7 +508,7 @@ fn state_of(status: &Json) -> Option<&str> {
 
 /// The stage's rows, opened with `GESTA_STATE_KEY` or `GESTA_STATE_PASSPHRASE` when the
 /// secret sources hold one. Nothing is locked or written.
-async fn read_state(
+pub(crate) async fn read_state(
     stage: &StageId,
     secrets: &Secrets,
     api: &Api,

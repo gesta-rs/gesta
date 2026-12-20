@@ -1,0 +1,80 @@
+---
+title: The free plan
+description: Measure the Durable Object rows a run writes under wrangler dev, make it fit the free plan's daily limit, and read what the account observed with usage.
+sidebar:
+  order: 15
+---
+
+A run on an account on Cloudflare's free plan must fit one day's limits. This guide measures a
+run before it reaches the account, and reads what the account observed after.
+
+## The daily limits
+
+The free plan allows 100,000 Durable Object rows written a day, account-wide. Past that, writes
+answer `503` until 00:00 UTC. D1 and Hyperdrive have daily limits of their own
+([Limits](/reference/limits/#free-plan)). Durable Object rows written are the limit a run meets
+first.
+
+## Measure a run under `dev`
+
+```bash
+cargo run -p bank-infra -- dev --port 8788
+cargo run -p bank-infra -- dev --worker recorder --port 8789
+BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e --test bank -- --ignored
+cat .gesta/dev/$USER/rows.json .gesta/dev/$USER/workers/recorder/rows.json
+```
+
+`dev` turns the row log on, and every object call that writes rows logs what it wrote. The
+totals in `rows.json` are the run's measured rows ([Local dev](/infrastructure/local-dev/#rows-written)).
+Read the files between suites for each suite's share.
+
+A run that measures over 50,000 rows does not fit one day with room to spare. Plan to keep each
+day under that.
+
+## Make a run fit
+
+A run's rows grow with the objects it makes and the commands it sends. A new object's first write
+creates its tables: 27 rows for an aggregate, 20 for a view key, 17 for a policy
+([Limits](/reference/limits/#free-plan)). Opening a bank account makes seven objects and writes
+352 rows; a deposit to it writes 49. Each command writes its event, receipt and outbox rows, and
+each view key and lane it reaches writes more.
+
+Each backfill, merged view and rewrite run walks the directory once per pass. The first pass
+reaches every node, at about 4 rows per child, and learns which leaves are empty. Later passes
+reach only the leaves that list something.
+
+A run that makes fewer instances fits sooner. The suites' size knobs, such as `BANK_PAYMENTS`
+and `BANK_WATCH_DEPOSITS`, shrink a run. Measure again after each change.
+
+## Gate the day with `usage`
+
+```bash
+cargo run -p bank-infra -- usage
+```
+
+`usage` prints the day's Durable Object and D1 rows written and read, and Hyperdrive queries,
+beside the free plan's limits and what is left. The account may already have used part of the
+day. Start a run only when what is left covers its measured rows with room to spare.
+
+## Read what the account observed
+
+```bash
+cargo run -p bank-infra -- usage --stage m16w
+```
+
+Read `usage` before a run and again after; the difference is the run's observed rows. Cloudflare's
+analytics trail by a few minutes, so wait before the second read. `--stage` adds the stage's
+share, from the namespaces, databases and configs its state records.
+
+To see the row log on a deployed stage, deploy it with `BANK_ROW_LOG=1`:
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#row-log"
+```
+
+`wrangler tail --format json` then shows each call's line.
+
+## Why measured and observed differ
+
+The measured figure counts gesta's objects under `wrangler dev`. The observed figure counts
+everything the account billed that day, whatever wrote it. `wrangler tail` may sample a busy
+Worker, so the sum of its lines is a lower bound.

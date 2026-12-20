@@ -47,7 +47,32 @@ needs a Durable Object migration for it. See [Models and objects](/concepts/mode
 
 ## The tables
 
-Every object creates the same tables on its first write; each kind uses the ones it needs.
+An object's tables come in groups. Its first write creates its kind's eager groups. Each lazy
+group is created right before the object first writes to it, in the same transaction. Durable
+Objects bill each `CREATE TABLE` as two or three rows written, so an object pays only for the
+groups it uses: [Limits](/reference/limits/#free-plan) gives each kind's cost.
+
+| Group | Tables | Created |
+|---|---|---|
+| core | `meta`, `outbox`, `jobs`, `lanes`, `dead` | every object, at its first write |
+| log | `events`, `receipts`, `routed`, `held`, `listed` | an aggregate, at its first write |
+| consumer | `checkpoints` | a view key, policy or saga, at its first write |
+| inbox | `inbox` | a view key, at its first write |
+| directory | `dir`, `barrier`, `run_input` | a directory object, at its first write |
+| passes | `pass`, `waits`, `run_failed` | a directory or run object, at its first write |
+| run | `run`, `late`, `hot` | a run object, at its first write |
+| status | `status` | a projection's status object, at its first write |
+| keys | `keys` | a key object at its first write; an aggregate at its first own key |
+| park | `parked`, `skipped`, `grouped` | a view key, policy or saga, when an event first waits |
+| archive | `segments`, `garbage`, `segment_sources` | an aggregate or view key, at its first archive |
+| refold | `refold` | an aggregate or view key, at its first background refold |
+| decisions | `decisions`, `intents` | an aggregate, at its first decision |
+| rewrites | `rewrites`, `rewrite_changes`, `rewrite_reached` | an aggregate, at its first rewrite |
+| backfill | `pokes`, `fed` | an aggregate, when a consumer's run first reaches it |
+| merge | `merging`, `feeds`, `gos`, `merge`, `merge_marks`, `feed_rewrites` | a view key, at its first merge |
+| heard | `rewrite_heard`, `rewrite_pending`, `rewrite_pass`, `rewritten_at` | a view key, when a rewrite first reaches it |
+
+Each name above takes the `gesta_` prefix. The main tables:
 
 | Table | Used by | Holds |
 |---|---|---|
@@ -107,11 +132,20 @@ when it is integral and at most 2^53 − 1, and every integer gesta stores stays
 ## Reads never create storage
 
 A read first checks `sqlite_master` for the object's tables. An object that was never written
-answers its initial state at version 0, and no tables are created.
+answers its initial state at version 0, and no tables are created. A read never creates a group
+either: a read of a group the object does not hold finds what an empty table would.
+
+## A missing table
+
+Every write to a lazy group follows the step that creates it. A write that does not is a bug: it
+fails with `no such table`, and its call rolls back. The object's next call creates every table,
+as objects made before groups did, and goes on. The Durable Object host logs the table it found
+missing. Memory fails the call that healed with `HostError::Healed` (500), so a suite finds the
+write.
 
 ## Schema upgrades in place
 
-The table layout has a version, `SCHEMA_VERSION`, now 8. It is stored in `gesta_meta.schema`.
+The table layout has a version, `SCHEMA_VERSION`, now 10. It is stored in `gesta_meta.schema`.
 An object checks it before the first operation that touches its tables:
 
 - **Same version:** nothing to do.
@@ -130,8 +164,12 @@ An object checks it before the first operation that touches its tables:
 | 6 | keys of sealed values; a saga's cleanup job is renamed `retire` |
 | 7 | decisions: the attempt counter, a receipt's parts, each event's decision, and three tables |
 | 8 | rewrites: a delete's floor and the count of rewrites folded in `gesta_meta`, and twelve tables |
+| 9 | projection lanes: `gesta_lanes`, a source lane's stop and breaker, and `gesta_status` |
+| 10 | a walk that skips empty subtrees: `gesta_pass.waiting` and `gesta_pass.skipped`, a bit per child node; a pass begun before keeps its wait rows |
 
-New tables need no upgrade step: `CREATE TABLE IF NOT EXISTS` runs first.
+New tables need no upgrade step. An object's first touch runs `CREATE TABLE IF NOT EXISTS` for
+every group it holds, so a table added to a held group appears then. An upgrade step runs only on
+a group the object holds: a group created later is created in the current shape.
 
 Upgrades add columns; they never rewrite stored history. A change to an event's shape goes through
 a revision and an upcaster, applied when the event is read. See

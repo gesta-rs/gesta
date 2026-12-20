@@ -8,6 +8,7 @@ use gesta_core::{
 };
 
 use crate::KeyAnswer;
+use crate::SqlError;
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
 use crate::ingress::{self, SealKeys, SealPlan, Site};
 use crate::vault::{DataKey, Unlocked, Wrapped};
@@ -33,7 +34,7 @@ use crate::{
     Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary,
     HostError, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt, Resume, Row,
     SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
-    schema::{INDEXES, STATEMENTS, UPGRADES},
+    schema::{self, INDEXES, STATEMENTS, TableGroup, TableGroups},
 };
 
 const DRAIN_JOB: &str = "drain";
@@ -368,6 +369,15 @@ pub struct Object {
     /// The model's vault, its roots loaded: `None` until the platform supplies it.
     vault: Option<Rc<Unlocked>>,
     ready: Cell<bool>,
+    /// The table groups the database holds ([`schema::groups`]): `None` until read, or once a
+    /// rollback may have changed them.
+    present: Cell<Option<TableGroups>>,
+    /// A table a call that rolled back found missing: the next [`Object::prepare`] creates every
+    /// table.
+    heal: Cell<Option<&'static str>>,
+    /// The table whose absence made a committed call create every table, until the platform asks
+    /// ([`Object::take_healed`]).
+    healed: Cell<Option<&'static str>>,
     /// What to warn of since [`Object::take_warnings`] last asked.
     warnings: Cell<Warnings>,
 }
@@ -428,6 +438,9 @@ impl Object {
             limits: Limits::default(),
             vault: None,
             ready: Cell::new(false),
+            present: Cell::new(None),
+            heal: Cell::new(None),
+            healed: Cell::new(None),
             warnings: Cell::new(Warnings::default()),
         })
     }
@@ -486,7 +499,30 @@ impl Object {
     /// Forget cached knowledge about storage (call after an externally caused rollback).
     pub fn invalidate(&self) {
         self.ready.set(false);
+        self.present.set(None);
         self.warnings.set(Warnings::default());
+    }
+
+    /// Forget cached knowledge about storage after rolling back a call that failed with `error`.
+    /// A missing table (a write no group creation preceded) makes the next call create every
+    /// table, which [`Object::take_healed`] then reports.
+    pub fn rolled_back(&self, error: &HostError) {
+        self.invalidate();
+        // A heal that did not commit is still to do.
+        if let Some(table) = self.healed.take() {
+            self.heal.set(Some(table));
+        }
+        if let HostError::Sql(SqlError(message)) = error
+            && let Some(table) = schema::missing_table(message)
+        {
+            self.heal.set(Some(table));
+        }
+    }
+
+    /// The table whose absence made the last committed call create every table: a group created
+    /// too late, which is a bug. Platforms log it; memory fails the call.
+    pub fn take_healed(&self) -> Option<&'static str> {
+        self.healed.take()
     }
 
     /// What the transactions since the last call have to warn of. Platforms log it after each
@@ -2184,37 +2220,54 @@ impl Object {
             return Ok(0);
         }
         let retention = self.limits.retention();
-        let deleted = conn.query(
-            "DELETE FROM gesta_receipts WHERE command_id IN (
-                 SELECT command_id FROM gesta_receipts WHERE at <= ?1 ORDER BY at LIMIT ?2
-             ) RETURNING command_id",
-            &[SqlValue::int(now.saturating_sub(retention)), SqlValue::int(PRUNE_BATCH)],
-        )?;
         let expired = [SqlValue::int(now.saturating_sub(retention)), SqlValue::int(PRUNE_BATCH)];
-        match self.address.kind {
-            ObjectKind::Aggregate => conn.exec(
+        let deleted = match self.has(conn, TableGroup::Log)? {
+            true => conn.query(
+                "DELETE FROM gesta_receipts WHERE command_id IN (
+                     SELECT command_id FROM gesta_receipts WHERE at <= ?1 ORDER BY at LIMIT ?2
+                 ) RETURNING command_id",
+                &expired,
+            )?,
+            false => Vec::new(),
+        };
+        if self.has(conn, TableGroup::Rewrites)? {
+            self.change_in(
+                conn,
+                TableGroup::Rewrites,
                 "DELETE FROM gesta_rewrites WHERE id IN (
                      SELECT id FROM gesta_rewrites WHERE finished <= ?1 ORDER BY finished LIMIT ?2
                  )",
                 &expired,
-            )?,
-            ObjectKind::View => conn.exec(
+            )?;
+        }
+        if self.has(conn, TableGroup::Heard)? {
+            self.change_in(
+                conn,
+                TableGroup::Heard,
                 "DELETE FROM gesta_rewritten_at WHERE rowid IN (
                      SELECT rowid FROM gesta_rewritten_at WHERE at <= ?1 ORDER BY at LIMIT ?2
                  )",
                 &expired,
-            )?,
-            _ => {}
+            )?;
         }
-        // One `MIN` per subquery: each is an index seek or a small table's scan.
-        let oldest = conn.query(
-            "SELECT MIN(at) FROM (
-                 SELECT MIN(at) AS at FROM gesta_receipts
-                 UNION ALL SELECT MIN(finished) FROM gesta_rewrites
-                 UNION ALL SELECT MIN(at) FROM gesta_rewritten_at
-             )",
-            &[],
-        )?;
+        // One `MIN` per subquery: each is an index seek or a small table's scan. Only the tables
+        // the object holds.
+        let mut oldest = Vec::new();
+        for (group, subquery) in [
+            (TableGroup::Log, "SELECT MIN(at) AS at FROM gesta_receipts"),
+            (TableGroup::Rewrites, "SELECT MIN(finished) AS at FROM gesta_rewrites"),
+            (TableGroup::Heard, "SELECT MIN(at) AS at FROM gesta_rewritten_at"),
+        ] {
+            if self.has(conn, group)? {
+                oldest.push(subquery);
+            }
+        }
+        let oldest = match oldest.is_empty() {
+            true => Vec::new(),
+            false => {
+                conn.query(&format!("SELECT MIN(at) FROM ({})", oldest.join(" UNION ALL ")), &[])?
+            }
+        };
         match oldest.first().and_then(|row| row.first()) {
             None | Some(SqlValue::Null) => {
                 conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[PRUNE_JOB.into()])?;
@@ -2324,7 +2377,9 @@ impl Object {
         conn: &dyn SqlConn,
         log: Log,
     ) -> Result<Option<SegmentRef>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Archive,
             "SELECT log, first, last, count, key, sha256, bytes FROM gesta_segments
              WHERE log = ?1 AND sealed = 0 ORDER BY first LIMIT 1",
             &[log.as_str().into()],
@@ -2430,6 +2485,7 @@ impl Object {
                 sha256: archive::sha256_hex(&bytes),
                 bytes: bytes.len() as u64,
             };
+            self.ensure(conn, TableGroup::Archive)?;
             conn.exec(
                 "INSERT INTO gesta_segments (log, first, last, count, key, sha256, bytes, sealed)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
@@ -2461,6 +2517,7 @@ impl Object {
             (*low, *high) = ((*low).min(seq), (*high).max(seq));
         }
         for (source, (low, high)) in held {
+            self.ensure(conn, TableGroup::Archive)?;
             conn.exec(
                 "INSERT INTO gesta_segment_sources (log, first, source, low, high)
                  VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
@@ -2494,7 +2551,9 @@ impl Object {
                 &format!("DELETE FROM {table} WHERE {position} BETWEEN ?1 AND ?2"),
                 &[SqlValue::int(segment.first), SqlValue::int(segment.last)],
             )?;
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Archive,
                 "UPDATE gesta_segments SET sealed = 1 WHERE log = ?1 AND first = ?2",
                 &[segment.log.as_str().into(), SqlValue::int(segment.first)],
             )?;
@@ -2528,7 +2587,9 @@ impl Object {
                 return Ok(Vec::new());
             }
             self.prepare(conn)?;
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Archive,
                 "SELECT log, first, last, count, key, sha256, bytes FROM gesta_segments
                  WHERE sealed = 1 ORDER BY log, first",
                 &[],
@@ -2566,7 +2627,9 @@ impl Object {
                 });
                 return Ok(HistoryPage::Local(entries.collect()));
             }
-            let sealed = conn.query(
+            let sealed = self.query_in(
+                conn,
+                TableGroup::Archive,
                 "SELECT log, first, last, count, key, sha256, bytes FROM gesta_segments
                  WHERE log = ?1 AND sealed = 1 AND first <= ?2 AND last >= ?2",
                 &[log.as_str().into(), SqlValue::int(next)],
@@ -2621,27 +2684,34 @@ impl Object {
     /// runs in the background, a page per step. Commands, deliveries and reads wait for it.
     fn refold_inline(&self, conn: &dyn SqlConn, log: Log, meta: &Meta) -> Result<(), HostError> {
         let (table, body) = (log.table(), log.body());
+        let segments = self.segment_count(conn, log)?;
+        let staged = self.sum_in(
+            conn,
+            TableGroup::Refold,
+            "(SELECT COALESCE(MAX(through), 0) FROM gesta_refold)",
+        )?;
         let rows = conn.query(
             &format!(
-                "SELECT (SELECT COUNT(*) FROM gesta_segments WHERE log = ?1),
-                        (SELECT COUNT(*) FROM {table}),
+                "SELECT (SELECT COUNT(*) FROM {table}),
                         (SELECT COALESCE(SUM(length({body})), 0) FROM {table}),
-                        (SELECT COALESCE(MAX(through), 0) FROM gesta_refold)"
+                        {staged}"
             ),
-            &[log.as_str().into()],
+            &[],
         )?;
         let row = rows.first().ok_or_else(|| HostError::corrupt("refold size"))?;
         let cols = Cols::new(row, "refold size");
-        let (segments, count, bytes) = (cols.u64(0)?, cols.u64(1)?, cols.u64(2)?);
+        let (count, bytes) = (cols.u64(0)?, cols.u64(1)?);
         let small = count <= self.limits.segment_rows
             && usize::try_from(bytes).is_ok_and(|bytes| bytes <= self.limits.segment_bytes);
         if segments == 0 && small {
             // Anything a background refold left behind (say, before a rollback) is moot now.
-            conn.exec("DELETE FROM gesta_refold", &[])?;
+            if self.has(conn, TableGroup::Refold)? {
+                conn.exec("DELETE FROM gesta_refold", &[])?;
+            }
             conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REFOLD_JOB.into()])?;
             return Ok(());
         }
-        Err(HostError::Refolding { through: cols.u64(3)?, of: meta.version })
+        Err(HostError::Refolding { through: cols.u64(2)?, of: meta.version })
     }
 
     /// After an operation failed with [`HostError::Refolding`] (and rolled back): schedule the
@@ -2696,8 +2766,12 @@ impl Object {
             if meta.state_rev == target {
                 return self.finish_refold(conn);
             }
-            let staged =
-                conn.query("SELECT rev, through, state FROM gesta_refold WHERE id = 1", &[])?;
+            let staged = match self.has(conn, TableGroup::Refold)? {
+                true => {
+                    conn.query("SELECT rev, through, state FROM gesta_refold WHERE id = 1", &[])?
+                }
+                false => Vec::new(),
+            };
             let (mut state, through) = match staged.first() {
                 Some(row) if Cols::new(row, "refold").u64(0)? == u64::from(target) => {
                     let cols = Cols::new(row, "refold");
@@ -2753,6 +2827,7 @@ impl Object {
                 | ObjectKind::Key
                 | ObjectKind::Projection => {}
             }
+            self.ensure(conn, TableGroup::Refold)?;
             conn.exec(
                 "INSERT INTO gesta_refold (id, rev, through, state) VALUES (1, ?1, ?2, ?3)
                  ON CONFLICT (id) DO UPDATE SET rev = excluded.rev, through = excluded.through,
@@ -2776,7 +2851,9 @@ impl Object {
     }
 
     fn finish_refold(&self, conn: &dyn SqlConn) -> Result<Applied<RefoldStep>, HostError> {
-        conn.exec("DELETE FROM gesta_refold", &[])?;
+        if self.has(conn, TableGroup::Refold)? {
+            conn.exec("DELETE FROM gesta_refold", &[])?;
+        }
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REFOLD_JOB.into()])?;
         Ok(Applied { value: RefoldStep::Done, alarm: self.next_alarm(conn)? })
     }
@@ -2848,8 +2925,14 @@ impl Object {
             if !self.exists(conn)? {
                 return Ok(false);
             }
+            // A view key that heard of no rewrite has covered none.
+            if !rewrites.is_empty() && !self.has(conn, TableGroup::Heard)? {
+                return Ok(false);
+            }
             for (source, rewrite) in rewrites {
-                let covered = conn.query(
+                let covered = self.query_in(
+                    conn,
+                    TableGroup::Heard,
                     "SELECT 1 FROM gesta_rewritten_at WHERE source = ?1 AND rewrite = ?2",
                     &[source.to_string().into(), rewrite.into()],
                 )?;
@@ -3023,14 +3106,26 @@ impl Object {
         Ok(!rows.is_empty())
     }
 
-    /// Create tables and the identity row on first touch; check identity afterwards.
+    /// Create the kind's eager groups and the identity row on first touch, and the tables a
+    /// present group lacks (a table a later version added to it); check identity afterwards.
+    /// After a missing table, create every table.
     fn prepare(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
         if self.ready.get() {
             return Ok(());
         }
-        for statement in STATEMENTS {
-            conn.exec(statement, &[])?;
+        let (eager, _) = schema::groups(self.address.kind);
+        let heal = self.heal.get();
+        let create = match heal {
+            Some(_) => TableGroups::all(),
+            None => eager.union(self.stored_groups(conn)?),
+        };
+        for (group, statement) in STATEMENTS {
+            if create.has(*group) {
+                conn.exec(statement, &[])?;
+            }
         }
+        // Before the upgrades: one may create a group of its own ([`Object::ensure`]).
+        self.present.set(Some(create));
         let rows =
             conn.query("SELECT schema, model, kind, name, key FROM gesta_meta WHERE id = 1", &[])?;
         match rows.first() {
@@ -3064,10 +3159,8 @@ impl Object {
                     return Err(HostError::Identity { expected: self.name.clone(), found });
                 }
                 if schema < SCHEMA_VERSION {
-                    for (_, statements) in UPGRADES.iter().filter(|(to, _)| *to > schema) {
-                        for statement in *statements {
-                            conn.exec(statement, &[])?;
-                        }
+                    for statement in schema::upgrades(schema, create) {
+                        conn.exec(statement, &[])?;
                     }
                     if schema < 4 {
                         self.mark_routes_live(conn)?;
@@ -3079,10 +3172,135 @@ impl Object {
                 }
             }
         }
-        for statement in INDEXES {
-            conn.exec(statement, &[])?;
+        for (group, statement) in INDEXES {
+            if create.has(*group) {
+                conn.exec(statement, &[])?;
+            }
+        }
+        if let Some(table) = heal {
+            self.heal.set(None);
+            self.healed.set(Some(table));
         }
         self.ready.set(true);
+        Ok(())
+    }
+
+    /// The groups whose tables the database holds, read from `sqlite_master`: no write.
+    fn stored_groups(&self, conn: &dyn SqlConn) -> Result<TableGroups, HostError> {
+        let rows = conn.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'gesta_%'",
+            &[],
+        )?;
+        rows.iter().try_fold(TableGroups::NONE, |groups, row| {
+            let table = Cols::new(row, "table").str(0)?;
+            Ok(TableGroup::of_table(table).map_or(groups, |group| groups.with(group)))
+        })
+    }
+
+    /// Whether the database holds `group`'s tables. A read of a group that is not there finds
+    /// nothing.
+    pub(crate) fn has(&self, conn: &dyn SqlConn, group: TableGroup) -> Result<bool, HostError> {
+        let present = match self.present.get() {
+            Some(present) => present,
+            None => {
+                let stored = self.stored_groups(conn)?;
+                self.present.set(Some(stored));
+                stored
+            }
+        };
+        Ok(present.has(group))
+    }
+
+    /// `sql`'s rows, or none when the database does not hold `group`: a read of a group that is
+    /// not there finds nothing.
+    pub(crate) fn query_in(
+        &self,
+        conn: &dyn SqlConn,
+        group: TableGroup,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<Vec<Row>, HostError> {
+        if !self.has(conn, group)? {
+            return Ok(Vec::new());
+        }
+        Ok(conn.query(sql, params)?)
+    }
+
+    /// Run `sql`, an update or a delete of `group`'s rows, unless the database does not hold
+    /// `group`: then there is nothing to change.
+    pub(crate) fn change_in(
+        &self,
+        conn: &dyn SqlConn,
+        group: TableGroup,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<(), HostError> {
+        if self.has(conn, group)? {
+            conn.exec(sql, params)?;
+        }
+        Ok(())
+    }
+
+    /// Create the group that holds `table`, as the object's first write to it would: for tests
+    /// that seed a table by hand.
+    #[doc(hidden)]
+    pub fn ensure_table(&self, conn: &dyn SqlConn, table: &str) -> Result<(), HostError> {
+        self.guard(|| {
+            self.prepare(conn)?;
+            let group = TableGroup::of_table(table).ok_or_else(|| {
+                HostError::corrupt(format!("{table} is not a table of the schema"))
+            })?;
+            self.ensure(conn, group)
+        })
+    }
+
+    /// Whether the database holds `table`, one of the schema's tables.
+    pub(crate) fn holds(&self, conn: &dyn SqlConn, table: &str) -> Result<bool, HostError> {
+        match TableGroup::of_table(table) {
+            Some(group) => self.has(conn, group),
+            None => Err(HostError::corrupt(format!("{table} is not a table of the schema"))),
+        }
+    }
+
+    /// `subquery` (a count or a sum, in parentheses), or `0` when the database does not hold
+    /// `group`: for a read that adds up rows across groups.
+    pub(crate) fn sum_in(
+        &self,
+        conn: &dyn SqlConn,
+        group: TableGroup,
+        subquery: &'static str,
+    ) -> Result<&'static str, HostError> {
+        Ok(if self.has(conn, group)? { subquery } else { "0" })
+    }
+
+    /// How many segments `log` has archived: none before its first archive.
+    pub(crate) fn segment_count(&self, conn: &dyn SqlConn, log: Log) -> Result<u64, HostError> {
+        let rows = self.query_in(
+            conn,
+            TableGroup::Archive,
+            "SELECT COUNT(*) FROM gesta_segments WHERE log = ?1",
+            &[log.as_str().into()],
+        )?;
+        rows.first().map_or(Ok(0), |row| Cols::new(row, "segments").u64(0))
+    }
+
+    /// Create `group`'s tables and indexes, unless the database holds them, before a write to
+    /// them. A group outside the object's kind is a bug, refused.
+    pub(crate) fn ensure(&self, conn: &dyn SqlConn, group: TableGroup) -> Result<(), HostError> {
+        if self.has(conn, group)? {
+            return Ok(());
+        }
+        let (eager, lazy) = schema::groups(self.address.kind);
+        if !eager.union(lazy).has(group) {
+            return Err(HostError::corrupt(format!("{} keeps no {group:?} tables", self.name)));
+        }
+        for (owner, statement) in STATEMENTS.iter().chain(INDEXES) {
+            if *owner == group {
+                conn.exec(statement, &[])?;
+            }
+        }
+        let present = self.present.get().unwrap_or(TableGroups::NONE);
+        self.present.set(Some(present.with(group)));
         Ok(())
     }
 

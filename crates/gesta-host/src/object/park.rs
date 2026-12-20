@@ -26,6 +26,7 @@ use gesta_core::{
 };
 
 use super::{Applied, Cols, Meta, Object};
+use crate::schema::TableGroup;
 use crate::{HostError, Note, SqlConn, SqlValue};
 
 /// Job: release parked events a transaction had no room for.
@@ -103,7 +104,9 @@ impl Object {
     ) -> Result<bool, HostError> {
         let mut members = Vec::with_capacity(group.members.len());
         for member in &group.members {
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Park,
                 "SELECT event, marks FROM gesta_parked WHERE source = ?1 AND seq = ?2",
                 &[member.source.to_string().into(), SqlValue::int(member.seq)],
             )?;
@@ -121,7 +124,9 @@ impl Object {
             if !self.covered(conn, &outside)? {
                 return Ok(false);
             }
-            let before = conn.query(
+            let before = self.query_in(
+                conn,
+                TableGroup::Park,
                 "SELECT seq FROM gesta_parked WHERE source = ?1 AND seq < ?2",
                 &[member.source.to_string().into(), SqlValue::int(member.seq)],
             )?;
@@ -148,6 +153,7 @@ impl Object {
         seq: u64,
         group: &Group,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Park)?;
         conn.exec(
             "INSERT INTO gesta_grouped (source, seq, tx, grp) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (source, seq) DO NOTHING",
@@ -168,7 +174,9 @@ impl Object {
         source: &StreamId,
         seq: u64,
     ) -> Result<Option<Group>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Park,
             "SELECT grp FROM gesta_grouped WHERE source = ?1 AND seq = ?2",
             &[source.to_string().into(), SqlValue::int(seq)],
         )?;
@@ -193,7 +201,9 @@ impl Object {
             if member.source == *source && member.seq == seq {
                 continue;
             }
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Park,
                 "SELECT error FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
                 &[member.source.to_string().into(), SqlValue::int(member.seq)],
             )?;
@@ -242,7 +252,9 @@ impl Object {
                 ],
             )?;
             // Skipped once, applied now (a later backfill round can): no longer a dead cause.
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Park,
                 "DELETE FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
                 &[source_text.as_str().into(), SqlValue::int(event.seq)],
             )?;
@@ -323,7 +335,9 @@ impl Object {
         }
         // Wake at the next head's deadline. Members of groups are never overdue, and neither is
         // what waits behind one: it waits until its group is applied or given up.
-        let next = conn.query(
+        let next = self.query_in(
+            conn,
+            TableGroup::Park,
             "SELECT MIN(p.at) FROM gesta_parked p
              WHERE p.seq = (SELECT MIN(q.seq) FROM gesta_parked q WHERE q.source = p.source)
                AND NOT EXISTS
@@ -381,8 +395,12 @@ impl Object {
         // What waits on a waiter dead-lettered here dies too: repeat until a pass finds none.
         loop {
             let dead_before = staged.dead;
-            let parked =
-                conn.query("SELECT source, seq, event, marks, at FROM gesta_parked", &[])?;
+            let parked = self.query_in(
+                conn,
+                TableGroup::Park,
+                "SELECT source, seq, event, marks, at FROM gesta_parked",
+                &[],
+            )?;
             for row in &parked {
                 let (source, event, marks, _) = parked_row(row)?;
                 let group = self.group_of(conn, &source, event.seq)?;
@@ -457,7 +475,9 @@ impl Object {
     /// after it): why, for the dead letter.
     fn dead_cause(&self, conn: &dyn SqlConn, marks: &[Mark]) -> Result<Option<String>, HostError> {
         for mark in marks {
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Park,
                 "SELECT error FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
                 &[mark.source.to_string().into(), SqlValue::int(mark.seq)],
             )?;
@@ -481,6 +501,7 @@ impl Object {
         seq: u64,
         error: &str,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Park)?;
         conn.exec(
             "INSERT INTO gesta_skipped (source, seq, error) VALUES (?1, ?2, ?3)
              ON CONFLICT (source, seq) DO NOTHING",
@@ -495,7 +516,9 @@ impl Object {
         source: &StreamId,
         seq: u64,
     ) -> Result<bool, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Park,
             "SELECT 1 FROM gesta_parked WHERE source = ?1 AND seq = ?2",
             &[source.to_string().into(), SqlValue::int(seq)],
         )?;
@@ -509,7 +532,9 @@ impl Object {
         source: &StreamId,
         seq: u64,
     ) -> Result<bool, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Park,
             "SELECT 1 FROM gesta_parked WHERE source = ?1 AND seq < ?2 LIMIT 1",
             &[source.to_string().into(), SqlValue::int(seq)],
         )?;
@@ -526,6 +551,7 @@ impl Object {
         deadline: bool,
         now: Millis,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Park)?;
         conn.exec(
             "INSERT INTO gesta_parked (source, seq, hlc, event, marks, at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -552,6 +578,9 @@ impl Object {
     }
 
     fn unpark(&self, conn: &dyn SqlConn, source: &StreamId, seq: u64) -> Result<(), HostError> {
+        if !self.has(conn, TableGroup::Park)? {
+            return Ok(());
+        }
         for table in ["gesta_parked", "gesta_grouped"] {
             conn.exec(
                 &format!("DELETE FROM {table} WHERE source = ?1 AND seq = ?2"),
@@ -563,7 +592,9 @@ impl Object {
 
     /// The lowest parked event of each source, oldest stamp first.
     fn parked_heads(&self, conn: &dyn SqlConn) -> Result<Vec<Parked>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Park,
             "SELECT p.source, p.seq, p.event, p.marks, p.at FROM gesta_parked p
              WHERE p.seq = (SELECT MIN(q.seq) FROM gesta_parked q WHERE q.source = p.source)
              ORDER BY p.hlc, p.source, p.seq",
@@ -597,7 +628,9 @@ impl Object {
              WHERE NOT EXISTS (SELECT 1 FROM gesta_dead WHERE target = ?1 AND body = ?2)",
             &[self.name.as_str().into(), body.into(), error.into(), SqlValue::int(now)],
         )?;
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Park,
             "DELETE FROM gesta_grouped WHERE source = ?1 AND seq = ?2",
             &[source.to_string().into(), SqlValue::int(event.seq)],
         )?;

@@ -55,6 +55,12 @@ pub enum Body {
     Empty,
     Json(Json),
     Multipart(Vec<Part>),
+    /// A query to the GraphQL Analytics API. The transport adds the account's tag as
+    /// `accountTag` when the query uses it.
+    GraphQl {
+        query: String,
+        variables: Json,
+    },
 }
 
 /// A request to an account-scoped endpoint. `path` follows `/accounts/{account}`, so the
@@ -99,6 +105,13 @@ impl Request {
 
     pub fn multipart(method: Method, path: impl Into<String>, parts: Vec<Part>) -> Self {
         Self::new(method, path, Body::Multipart(parts))
+    }
+
+    /// A query to the GraphQL Analytics API (`POST /client/v4/graphql`, not account-scoped).
+    /// A query that declares `$accountTag` gets the account's tag from the transport, so the
+    /// account id never appears in the request, its errors or its logs.
+    pub fn graphql(query: impl Into<String>, variables: Json) -> Self {
+        Self::new(Method::Post, "/graphql", Body::GraphQl { query: query.into(), variables })
     }
 
     #[must_use]
@@ -472,7 +485,7 @@ impl Http {
                 "set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to reach Cloudflare".into()
             );
         };
-        let url = format!("{}/accounts/{account}{}", self.base, request.path);
+        let url = self.url(account, request);
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
@@ -487,6 +500,11 @@ impl Http {
                 builder = builder
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(json.to_string());
+            }
+            Body::GraphQl { query, variables } => {
+                builder = builder
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(graphql_body(query, variables, account).to_string());
             }
             Body::Multipart(parts) => {
                 let mut form = reqwest::multipart::Form::new();
@@ -515,6 +533,26 @@ impl Http {
         let body = serde_json::from_str(&text).unwrap_or(Json::Null);
         Ok(Response { status, body, retry_after })
     }
+}
+
+impl Http {
+    /// The URL `request` goes to: account-scoped, except a GraphQL query.
+    fn url(&self, account: &str, request: &Request) -> String {
+        match request.body {
+            Body::GraphQl { .. } => format!("{}/graphql", self.base),
+            _ => format!("{}/accounts/{account}{}", self.base, request.path),
+        }
+    }
+}
+
+/// A GraphQL request body, with the account's tag added when the query declares it.
+fn graphql_body(query: &str, variables: &Json, account: &str) -> Json {
+    let mut variables =
+        if variables.is_object() { variables.clone() } else { serde_json::json!({}) };
+    if query.contains("$accountTag") {
+        set(&mut variables, "accountTag", Json::String(account.to_owned()));
+    }
+    serde_json::json!({ "query": query, "variables": variables })
 }
 
 impl Transport for Http {
@@ -678,5 +716,30 @@ mod tests {
         };
         let shown = format!("{:?}", Request::multipart(Method::Put, "/x", vec![part]));
         assert!(!shown.contains("s3cret"), "{shown}");
+    }
+
+    #[test]
+    fn a_graphql_query_goes_to_the_analytics_endpoint_with_the_accounts_tag() {
+        let http = Http::new(Some("t".into()), Some("acct".into()));
+        let query = Request::graphql(
+            "query ($accountTag: string!) { viewer { __typename } }",
+            json!({ "date": "2026-12-19" }),
+        );
+        assert_eq!(query.path, "/graphql");
+        assert_eq!(http.url("acct", &query), format!("{API_BASE}/graphql"));
+        assert_eq!(
+            http.url("acct", &Request::get("/queues")),
+            format!("{API_BASE}/accounts/acct/queues")
+        );
+        let Body::GraphQl { query: text, variables } = &query.body else { panic!("{query:?}") };
+        let body = graphql_body(text, variables, "acct");
+        assert_eq!(body["variables"], json!({ "date": "2026-12-19", "accountTag": "acct" }));
+        assert_eq!(body["query"], json!(text));
+    }
+
+    #[test]
+    fn a_query_that_names_no_account_gets_no_tag() {
+        let body = graphql_body("{ __schema { types { name } } }", &json!({}), "acct");
+        assert_eq!(body["variables"], json!({}));
     }
 }

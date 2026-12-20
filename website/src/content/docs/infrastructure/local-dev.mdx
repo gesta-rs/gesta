@@ -160,6 +160,45 @@ without it, every value sealed locally stays sealed for good.
 A root that a secret source holds is bound as it would be deployed. An older root
 (`Vault::older`) is never made up: one the stack leaves unbound is a plan error under `dev` too.
 
+## Rows written
+
+`dev` runs wrangler with `GESTA_ROW_LOG` on. Each Durable Object call that writes rows logs a line:
+
+```json
+{"gesta":"rows","object":"Bank.view:Balances/a-1","on":"alarm","rows":14,"alarms":1,"fresh":false}
+```
+
+`rows` sums the `rowsWritten` of the call's statements, and `alarms` counts its `setAlarm` calls,
+each billed as one row. `on` is `fetch`, `alarm` or `socket`. `fresh` marks an instance's first
+call. A call that wrote nothing logs nothing, unless it is fresh. Sockets write no rows, so a
+`socket` line only marks an instance woken by a socket. When a fetch and an alarm interleave, each
+line counts what was written since the last line: the totals are exact, their split between
+`fetch` and `alarm` approximate.
+
+`dev` passes wrangler's output through unchanged and keeps the lines' totals in
+`.gesta/dev/STAGE/rows.json`. It groups them by the object's kind and type, the part of its name
+between the model's `.` and the first `/`, then by `on`:
+
+```json
+{
+  "rows": 41250, "alarms": 1630, "calls": 5120, "fresh": 812,
+  "by": {
+    "agg:Account": {
+      "fetch": {"rows": 12000, "alarms": 400, "calls": 900},
+      "alarm": {"rows": 9000, "alarms": 300, "calls": 700}
+    }
+  }
+}
+```
+
+The file is written at most once a second while lines arrive, and reset each time `dev` starts.
+Read it between suites for each suite's figure. On Ctrl-C, `dev` waits for wrangler to stop,
+writes the file once more and prints the totals as a table, the largest group first.
+
+A Worker run with `--worker` keeps its own file, `.gesta/dev/STAGE/workers/ID/rows.json`. The
+bank's recorder logs its rows the same way, under the name `recorder`.
+[The free plan](/guides/free-plan/) puts these figures to use.
+
 ## Local state
 
 The local databases, queues, buckets and Durable Objects live in `.gesta/dev/STAGE/state` and
@@ -192,6 +231,12 @@ cargo run -p bank-infra -- dev --worker recorder --port 8789
 The default Worker renders into `.gesta/dev/STAGE/`. Any other gets a directory of its own,
 `.gesta/dev/STAGE/workers/ID/`, with its own config, `.dev.vars` and `state`, so the two processes
 never write over each other.
+
+The program builds every Worker it declares each time it runs, whichever one `dev` serves. Both
+processes build the model's Worker into its crate's `build/` directory, and wrangler reloads the
+model's Worker when that file changes. Give both the same build settings: the bank's features
+(`BANK_FEATURES`) and the secrets that choose them (`BANK_POSTGRES_LOCAL`), as `.env` does.
+Otherwise whichever build finishes last is the one that runs.
 
 :::tip
 Set `X_LOCAL_OBSERVABILITY=false` for long or large runs. Wrangler's local trace store otherwise

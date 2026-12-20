@@ -59,7 +59,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   (live events wait for a merge) or live. Projections and `keyed_by_source()` views stream
   history; other views **merge** it, in `(stamp, stream, seq)` order.
 - **Directory**: a tree of objects per aggregate type that every instance lists itself in. A
-  consumer's **run** walks it in passes until every instance has delivered its history.
+  consumer's **run** walks it in passes until every instance has delivered its history. A walk
+  skips a child that answered `empty` until it announces itself (`Occupied`), and the parent then
+  replays the passes it skipped.
 - **Explorer**: runs a scenario in memory under every schedule within bounds, and checks each.
 - **Saga**: a process at a key that an event starts. It keeps state, sends commands, hears each
   one's reply or rejection once, sets timers, and finishes. **Timer**: a named, durable wake-up an
@@ -342,6 +344,8 @@ Footguns:
   grows by hundreds of MB and slows the run several times over.
 - Pass the port to `dev` (`bank-infra dev --port 8788`), not after `--`: `dev` already sets one.
 - Use `--persist-to <dir>` to keep (or isolate) local state between `wrangler dev` runs.
+- `bank-infra dev --worker recorder` builds the bank's Worker too, into the same `build/`: give
+  both `dev`s the same `BANK_FEATURES` and `BANK_POSTGRES_LOCAL`, or the last build runs.
 - A first deploy's workers.dev URL can answer 404 for a few seconds while the route propagates.
 
 # Cloudflare account safety

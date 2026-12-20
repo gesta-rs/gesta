@@ -9,6 +9,7 @@ use gesta_core::{Millis, ObjectKind};
 use crate::reveal::{self, Answer};
 
 use super::{Applied, Cols, Object};
+use crate::schema::TableGroup;
 use crate::vault::{DataKey, Unlocked, Wrapped};
 use crate::{HostError, KeyAnswer, SqlConn, SqlValue};
 
@@ -83,6 +84,9 @@ impl Object {
         conn: &dyn SqlConn,
         to: &str,
     ) -> Result<Option<KeyAnswer>, HostError> {
+        if !self.has(conn, TableGroup::Keys)? {
+            return Ok(None);
+        }
         let rows = conn.query(
             "SELECT root, wrapped, forgotten_at FROM gesta_keys WHERE subject = ?1",
             &[to.into()],
@@ -102,6 +106,7 @@ impl Object {
         to: &str,
         wrapped: &Wrapped,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Keys)?;
         conn.exec(
             "INSERT INTO gesta_keys (subject, root, wrapped) VALUES (?1, ?2, ?3)",
             &[to.into(), wrapped.root.as_str().into(), wrapped.wrapped.as_str().into()],
@@ -116,6 +121,7 @@ impl Object {
         to: &str,
         now: Millis,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Keys)?;
         conn.exec(
             "INSERT INTO gesta_keys (subject, forgotten_at) VALUES (?1, ?2)
              ON CONFLICT (subject) DO UPDATE SET root = NULL, wrapped = NULL,
