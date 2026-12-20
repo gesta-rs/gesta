@@ -78,8 +78,8 @@ Three dead letters in a row in one lane, with nothing applied between them, open
 nothing more is dead-lettered, and the head is retried every 5 min until a batch applies. A run of
 refusals usually means the database, not the events, is wrong.
 
-Each projection has a **status object** that lists the streams whose lanes are stopped and whose
-breakers are open, up to 1,000:
+Each projection has a **status object**. It lists stopped lanes and open breakers under `lanes`
+and reports sustained outages separately under `outages`. Each list shows up to 1,000 entries:
 
 ```bash
 cargo run -p bank-infra -- projection status Feed
@@ -91,8 +91,14 @@ A replay gives the stopped entry fresh attempts and drops its dead letter; a ski
 letter and moves on. Events waiting behind a stopped lane count toward the source's
 [storage budget](/concepts/history-and-storage/).
 
-An outage is not in the status object. A database or store that does not answer shows only as reads
-after a token answering 202, and as events waiting in the sources' outboxes.
+When a store stays unavailable for 60 seconds, the next unavailable answer reports an **outage**.
+`unavailable` counts affected source lanes. Each entry in `outages` names the stream, the lane and
+`since`, the time of the first unavailable answer. The Worker logs the outage and the recovery.
+An idle lane makes no probes.
+
+A stopped lane or an open breaker can also have an outage. Replaying or skipping an entry does not
+clear it. The store must confirm a batch applied. Until delivery catches up, a read after a token
+can still answer `202`.
 
 ## Read your write
 

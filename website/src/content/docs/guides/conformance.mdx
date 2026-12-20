@@ -70,6 +70,8 @@ archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAUL
 | `a_delete_empties_an_instance_and_forgets_its_own_subject` | a delete leaves the instance initial, its version kept, its own subject forgotten |
 | `a_policy_deletes_through_the_outbox` | a policy's delete reaches the instance through the outbox |
 | `a_saga_rewrites_then_deletes_and_hears_each_outcome` | a saga's rewrite and delete each answer it once |
+| `closing_a_rewrite_run_ends_late_rewrites_and_keeps_the_report` | a close keeps the pass results, survives retries and prevents a later listing from triggering another rewrite |
+| `a_handler_outage_clears_when_the_recorder_catches_up` | an unavailable recorder reports an outage, then applies the waiting entries in order and clears the report |
 | `a_handler_hears_each_stream_in_order_and_once` | the recorder holds each ledger's events once, in order, and a read after the token waits for them |
 | `a_refused_entry_stops_its_lane_until_replayed_or_skipped` | an entry the recorder refuses stops its ledger's lane, shown in the projection's status, and a read after the token is not caught up; a replay sends it again and drops its dead letter, and a skip moves past it, its dead letter kept |
 | `postgres_applies_each_event_once` | `postgres` builds only: once a read after each ledger's token is caught up, Postgres holds each ledger's credits, debits and entry count exactly, whatever deliveries failed or lost their answer |
@@ -95,6 +97,8 @@ A platform joins the suite with a client of the fixture model, a
 | `read_revealed(target)` | a view key with its sealed values revealed; over HTTP, `GET /view/{view}/{key}?reveal=1` |
 | `recorded(stream)`, `refuse(key, refused)` | the seqs the recorder holds of a stream; make it refuse an entry, or take it again |
 | `projection_status(name)`, `resume(name, stream, replay)` | a projection's [status object](/concepts/external-projections/); replay or skip a stopped lane |
+| `recorder_down(stream, down)` | make the recorder unavailable to one stream or bring it back |
+| `rewrite_run(rewrite, run, input)`, `rewrite_run_status(rewrite, run)`, `close_rewrite_run(rewrite, run)` | start a rewrite pass, read its status or close it to late listings |
 | `balances(ledger)` | the ledger's row of `Balances` in Postgres; over HTTP, the Worker's `GET /pg/balances?ledger=` |
 | `patience()` | how many settle-and-check rounds an eventual check gets; default 1 |
 | `run_id()` | the prefix for every id this run touches |

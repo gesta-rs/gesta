@@ -160,15 +160,30 @@ the run, and the run counts what each changed and lists up to 20 that failed. Ru
 rewrites, never deletes.
 
 A run's input is the same for every instance, so it never names a person: erasing one person's
-data is a rewrite of their instances. The input stays at every directory node the run passed, for
-as long as the node lives, so that an instance listed late is rewritten with it. The run's own
-object keeps only a fingerprint of it, and its status shows neither.
+data is a rewrite of their instances. Each directory node keeps the input until the run closes
+so it can rewrite instances listed late. The run object keeps only a fingerprint of the input.
+Its status shows neither.
 
 An instance listed after the run passed its directory node is rewritten too, unless all its
 history came later than that, by more than the 60 s clock-drift allowance. Such an instance was
 written after the run began and holds nothing from before it, so it is reported done without
 being held. One first written within those 60 s is rewritten, and can answer its first commands
 with a retryable `503 Rewriting` while it is.
+
+## Close a run
+
+```bash
+cargo run -p bank-infra -- rewrite close SealNotes --run default --wait
+```
+
+`complete` means the pass finished. It still covers late listings. Close only when you accept
+that any old instance not yet listed may miss this rewrite. The command requires the run id,
+even for `default`.
+
+During `closing`, each directory node removes its copy of the input and stops sending this run
+to newly listed instances. A rewrite already sent can still run. At `closed`, all nodes have
+acknowledged and `closed_at` records when the walk finished. The original counts and failures
+remain available. Repeating close is safe. Starting the same run cannot reopen it.
 
 ## When a rewrite fails
 

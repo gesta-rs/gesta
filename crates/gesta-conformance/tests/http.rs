@@ -252,6 +252,15 @@ impl Harness for Worker {
         Ok(())
     }
 
+    async fn recorder_down(&self, stream: &StreamId, down: bool) -> Result<(), Failure> {
+        let path = format!("/recorder/down?stream={}&down={down}", segment(&stream.to_string()));
+        self.http
+            .post::<serde_json::Value>(&path, &serde_json::json!({}), &[200])
+            .await
+            .map_err(failure)?;
+        Ok(())
+    }
+
     async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure> {
         self.http.projection_status(projection).await.map_err(failure)
     }
@@ -293,6 +302,37 @@ impl Harness for Worker {
 
     async fn dead_at(&self, target: &Address) -> Result<Vec<DeadLetter>, Failure> {
         self.http.dead_letters(target).await.map_err(failure)
+    }
+
+    async fn drain(&self, target: &Address) -> Result<(), String> {
+        for _ in 0..self.patience().max(1) {
+            if self.http.pending(target).await.map_err(failure)? == 0 {
+                let dead = self.dead_at(target).await?;
+                if !dead.is_empty() {
+                    return Err(format!("{target} dead-lettered {dead:?}"));
+                }
+                return Ok(());
+            }
+            self.settle().await?;
+        }
+        Err(format!("{target}'s outbox never drained"))
+    }
+
+    async fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &serde_json::Value,
+    ) -> Result<RunStatus, Failure> {
+        self.http.rewrite_run(rewrite, run, input).await.map_err(failure)
+    }
+
+    async fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure> {
+        self.http.rewrite_run_status(rewrite, run).await.map_err(failure)
+    }
+
+    async fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure> {
+        self.http.close_rewrite_run(rewrite, run).await.map_err(failure)
     }
 
     async fn backfill(&self, target: &str) -> Result<RunStatus, Failure> {
@@ -501,6 +541,9 @@ async fn the_router_serves_rewrites_its_hook_allows() {
     let admin = format!("/_gesta/rewrite/Ledger/{}/ClearMemos", segment(&ledger));
     let (status, answer) = post_raw(&admin, &[("idempotency-key", "clear-1")]);
     assert_eq!((status, &answer["outcome"]), (200, &serde_json::json!("done")));
+    let close = "/_gesta/rewrite/DropNotes/close";
+    assert_eq!(post_raw(close, &[]).0, 400);
+    assert_eq!(post_raw(&format!("{close}?run=bad.run"), &[]).0, 400);
 }
 
 /// `POST path` to the conformance Worker with `headers` and no body: the status and the body as

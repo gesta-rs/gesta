@@ -230,8 +230,10 @@ impl Client {
     // -----------------------------------------------------------------------------------------
     // Projections
 
-    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
-    /// and those whose breaker is open. `404` for a projection the model lacks.
+    /// Status reports for projection `name`. `lanes` lists up to 1,000 stopped lanes and open
+    /// breakers combined. `unavailable` counts sustained outages. `outages` lists up to 1,000
+    /// of them separately. Both lists are oldest first. Reports arrive asynchronously.
+    /// An idle lane cannot detect an outage. `404` for a projection the model lacks.
     pub async fn projection_status(&self, name: &str) -> Result<ProjectionStatus, ClientError> {
         self.check_projection(name)?;
         let snapshot: Snapshot = self.get(&Address::projection(name), protocol::READ).await?;
@@ -339,10 +341,10 @@ impl Client {
 
     /// Start rewrite run `run` of rewrite `rewrite` with `input`: one pass down the directory of
     /// the aggregate type it rewrites, each listed instance rewriting its history. Safe to
-    /// repeat with the same input, which changes nothing. Refused with `404` for a rewrite the
-    /// model lacks (a delete is never a run), `400` for a run name outside 1 to 64 of
-    /// `[a-z0-9-]` or input the rewrite cannot read, and `409` for other input under the same
-    /// run.
+    /// repeat with the same input, even after close. Use another run id to repeat the rewrite.
+    /// Refused with `404` for a rewrite the model lacks (a delete is never a run), `400` for a
+    /// run name outside 1 to 64 of `[a-z0-9-]` or input the rewrite cannot read, and `409` for
+    /// other input under the same run.
     pub async fn rewrite_run(
         &self,
         rewrite: &str,
@@ -366,13 +368,32 @@ impl Client {
         rewrite: &str,
         run: &str,
     ) -> Result<RunStatus, ClientError> {
+        let address = self.rewrite_run_address(rewrite, run)?;
+        self.get(&address, protocol::RUN).await
+    }
+
+    /// Close a completed rewrite run, or return its progress if already closing or closed.
+    /// Closing removes the directory's input for late listings. It does not cancel queued
+    /// rewrites or clear failures. `409` before completion, `400` for a malformed name,
+    /// `404` for a rewrite the model lacks.
+    pub async fn close_rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+    ) -> Result<RunStatus, ClientError> {
+        gesta_core::check_name(rewrite).map_err(|_| HostError::InvalidRewriteName)?;
+        let address = self.rewrite_run_address(rewrite, run)?;
+        let stub = self.stub(&address, Some(ObjectKind::Run))?;
+        Ok(call::<(), RunStatus>(&stub, Method::Post, protocol::CLOSE, None, self.timeout).await?)
+    }
+
+    fn rewrite_run_address(&self, rewrite: &str, run: &str) -> Result<Address, ClientError> {
+        gesta_core::check_run(run).map_err(HostError::from)?;
         let target = gesta_core::rewrite_target(rewrite, run);
         if self.model.rewrite(rewrite).is_none() {
             return Err(ClientError::UnknownObject(target));
         }
-        gesta_core::check_run(run).map_err(HostError::from)?;
-        let address = Address::run(&target).ok_or(ClientError::UnknownObject(target))?;
-        self.get(&address, protocol::RUN).await
+        Address::run(&target).ok_or(ClientError::UnknownObject(target))
     }
 
     fn run(&self, target: &str) -> Result<(Address, gesta_core::Plan), ClientError> {

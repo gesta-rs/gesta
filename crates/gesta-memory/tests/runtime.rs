@@ -468,6 +468,37 @@ fn objects_outside_the_model_are_refused() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn schema_10_keeps_lane_backoff_and_stops_without_inventing_an_outage() {
+    use gesta_host::{Object, SqlConn, SqlValue};
+    use gesta_memory::SqliteConn;
+
+    let db = SqliteConn::open_in_memory().unwrap();
+    let model = std::sync::Arc::new(v1());
+    let make = || Object::new(model.clone(), counter("c")).unwrap();
+    make().handle(&db, &add("first", 1), 1_000).unwrap();
+    for statement in [
+        "ALTER TABLE gesta_lanes DROP COLUMN unavailable_since",
+        "ALTER TABLE gesta_lanes DROP COLUMN outage_reported",
+        "INSERT INTO gesta_lanes (lane, unavailable, stopped_id) VALUES ('sink:Feed', 4, 17)",
+        "DROP TABLE gesta_outages",
+        "DROP TABLE gesta_close",
+        "DROP TABLE gesta_close_waits",
+        "UPDATE gesta_meta SET schema = 10",
+    ] {
+        db.exec(statement, &[]).unwrap();
+    }
+    make().handle(&db, &add("second", 2), 2_000).unwrap();
+    assert_eq!(
+        db.query(
+            "SELECT unavailable, stopped_id, unavailable_since, outage_reported FROM gesta_lanes",
+            &[],
+        )
+        .unwrap(),
+        [[SqlValue::int(4), SqlValue::int(17), SqlValue::Null, SqlValue::int(0)]]
+    );
+}
+
+#[test]
 fn an_object_at_schema_1_is_upgraded_in_place() {
     use gesta_host::{Object, SCHEMA_VERSION, SqlConn, SqlValue};
     use gesta_memory::SqliteConn;

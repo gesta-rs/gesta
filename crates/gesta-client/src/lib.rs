@@ -36,6 +36,8 @@
 //! | [`Domain::reveal`] | `POST /_gesta/reveal` (admin), `{"sealed": [...]}` |
 //! | [`Http::read_revealed`] | `GET /view/{view}/{key}?reveal=1`, where the Worker allows it |
 //! | [`Domain::forget`] | `POST /_gesta/forget/{subject}` (admin) |
+//! | [`Http::rewrite_run`], [`Http::rewrite_run_status`] | `POST` and `GET /_gesta/rewrite/{rewrite}?run={run}` (admin) |
+//! | [`Http::close_rewrite_run`] | `POST /_gesta/rewrite/{rewrite}/close?run={run}` (admin) |
 //!
 //! Ids and keys are percent-encoded as path segments. A command's context cannot be sent: the
 //! Worker's `Router` sets it from the request's credentials.
@@ -51,9 +53,9 @@ use std::time::Duration;
 
 use gesta_core::{Address, DELETE_REWRITE, Json, ObjectKind, SendMeta, StoredEvent, StreamId};
 pub use gesta_host::{
-    CaughtUp, CodecError, Domain, DomainError, DomainExt, LaneChange, LaneStatus, ProjectionStatus,
-    RevealError, Revealed, RewriteReceipt, RewriteResponse, RunState, RunStatus, SagaState,
-    SendCommand, SendDecision, SendRewrite, Sent, Token, Versioned,
+    CaughtUp, CodecError, Domain, DomainError, DomainExt, LaneChange, LaneStatus, Outage,
+    ProjectionStatus, RevealError, Revealed, RewriteReceipt, RewriteResponse, RunState, RunStatus,
+    SagaState, SendCommand, SendDecision, SendRewrite, Sent, Token, Versioned,
     watch::{Cursor, Frame, Mode, Watch, WatchExt, Watcher, WatcherExt},
 };
 pub use watch::HttpWatcher;
@@ -247,24 +249,37 @@ impl Http {
 
     /// Start rewrite run `run` of rewrite `rewrite` with `input`:
     /// `POST /_gesta/rewrite/{rewrite}?run={run}`, answered `202` with the run's status. Begun
-    /// again with its input, it changes nothing. A run name outside 1 to 64 of `[a-z0-9-]` is
-    /// refused before anything is sent.
+    /// again with its input, it changes nothing, even after close. Use a new run id to repeat
+    /// the rewrite. A run name outside 1 to 64 of `[a-z0-9-]` is refused before anything is sent.
     pub async fn rewrite_run(
         &self,
         rewrite: &str,
         run: &str,
         input: &Json,
     ) -> Result<RunStatus, Error> {
-        self.post(&rewrite_run_path(rewrite, run)?, input, &[202]).await
+        self.post(&rewrite_run_path(rewrite, run, "")?, input, &[202]).await
     }
 
     /// Where rewrite run `run` of rewrite `rewrite` stands.
     pub async fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, Error> {
-        self.get(&rewrite_run_path(rewrite, run)?).await
+        self.get(&rewrite_run_path(rewrite, run, "")?).await
     }
 
-    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
-    /// and those whose breaker is open.
+    /// Remove a completed rewrite run's input from the directory. Safe to repeat without input:
+    /// `202` while closing, `200` once closed, `409` before the rewrite pass finishes. The
+    /// status keeps the pass's counts and failures. Once closed, newly listed instances miss
+    /// this run. Work already queued can still reach an instance.
+    pub async fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, Error> {
+        gesta_core::check_name(rewrite).map_err(|e| Error::Request(format!("rewrite name {e}")))?;
+        let path = rewrite_run_path(rewrite, run, "/close")?;
+        let answer = self.call(Method::POST, &path, &[], None).await?;
+        expect(answer, &[200, 202], &path)
+    }
+
+    /// Status reports for projection `name`. `lanes` lists up to 1,000 stopped lanes and open
+    /// breakers combined. `unavailable` counts sustained outages. `outages` lists up to 1,000
+    /// of them separately. Both lists are oldest first. Reports arrive asynchronously.
+    /// An idle lane cannot detect an outage.
     pub async fn projection_status(&self, name: &str) -> Result<ProjectionStatus, Error> {
         self.get(&format!("/_gesta/projection/{}", segment(name))).await
     }
@@ -566,10 +581,10 @@ fn run_path(target: &str) -> Result<String, Error> {
     }
 }
 
-/// `/_gesta/rewrite/{rewrite}?run={run}`, for a run name that needs no escaping.
-fn rewrite_run_path(rewrite: &str, run: &str) -> Result<String, Error> {
+/// A rewrite run's route, with an optional action before the query.
+fn rewrite_run_path(rewrite: &str, run: &str, action: &str) -> Result<String, Error> {
     gesta_core::check_run(run).map_err(|e| Error::Request(e.to_string()))?;
-    Ok(format!("/_gesta/rewrite/{}?run={run}", segment(rewrite)))
+    Ok(format!("/_gesta/rewrite/{}{action}?run={run}", segment(rewrite)))
 }
 
 fn object_path(target: &Address) -> String {

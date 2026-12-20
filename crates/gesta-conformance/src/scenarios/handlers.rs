@@ -86,6 +86,56 @@ pub(crate) async fn a_handler_hears_each_stream_in_order_and_once<H: Harness>(
     ensure(handled(harness, &token).await?, || "the handler holds b's credits".into())
 }
 
+/// The endpoint can stay down indefinitely. Move only to the next poll, never until idle.
+async fn outage_until<H: Harness>(harness: &H, stream: &StreamId, down: bool) -> Outcome {
+    let projection = <Recorded as gesta_core::Handler>::NAME;
+    let mut last = None;
+    for _ in 0..harness.patience().max(100) {
+        harness.wait(100).await?;
+        let status = harness.projection_status(projection).await?;
+        ensure(!status.lanes.iter().any(|lane| &lane.stream == stream), || {
+            format!("an outage must not stop {stream}: {status:?}")
+        })?;
+        ensure(status.unavailable == status.outages.len() as u64, || {
+            format!("wrong outage count: {status:?}")
+        })?;
+        let mut rows = status.outages.iter().filter(|row| &row.stream == stream);
+        match rows.next() {
+            Some(row) if down => {
+                return ensure(
+                    row.lane == "sink:Recorded" && row.since > 0 && rows.next().is_none(),
+                    || format!("wrong outage report for {stream}: {status:?}"),
+                );
+            }
+            None if !down => return Ok(()),
+            _ => {}
+        }
+        last = Some(status);
+    }
+    Err(format!("expected {stream} unavailable={down}: {last:?}"))
+}
+
+pub(crate) async fn a_handler_outage_clears_when_the_recorder_catches_up<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "outage")("ledger");
+    let source = stream(&id);
+    harness.recorder_down(&source, true).await?;
+    let observed = async {
+        let token = credits(harness, &id, 3).await?;
+        outage_until(harness, &source, true).await?;
+        let held = harness.recorded(&source).await?;
+        ensure(held.is_empty(), || format!("an unavailable recorder kept {held:?}"))?;
+        Ok::<_, String>(token)
+    }
+    .await;
+    harness.recorder_down(&source, false).await?;
+    let token = observed?;
+    recorded_until(harness, &source, &[1, 2, 3], harness.patience()).await?;
+    outage_until(harness, &source, false).await?;
+    ensure(handled(harness, &token).await?, || format!("{source} never caught up"))
+}
+
 pub(crate) async fn a_refused_entry_stops_its_lane_until_replayed_or_skipped<H: Harness>(
     harness: &H,
 ) -> Outcome {

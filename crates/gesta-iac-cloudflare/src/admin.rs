@@ -1,4 +1,4 @@
-//! `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status` and
+//! `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status|close` and
 //! `projection status|replay|skip`: commands that reach a deployed model's admin routes
 //! (`/_gesta/touch`, `/_gesta/backfill/...`, `/_gesta/rewrite/...` and
 //! `/_gesta/projection/...`, which `GESTA_ADMIN` turns on).
@@ -34,6 +34,8 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
                  [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite status NAME [--run ID] [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--wait] [--color WHEN]
+       <program> rewrite close NAME --run ID [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
        <program> projection status NAME [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--color WHEN]
        <program> projection replay|skip NAME --stream AGGREGATE/ID|--all [--stage STAGE]
@@ -66,11 +68,19 @@ file, and null without one; every instance gets the same. Begun again with the s
 changes nothing; other input under the same run is refused, so a new input needs a new --run.
 The directory's nodes keep the input for instances listed late, and the status never shows it:
 put no personal data in it.
-rewrite status prints where the run stands. --wait polls until it is complete. A complete run
-that lists failed instances exits 1.
+rewrite status prints where the run stands. For start and status, --wait polls until the run
+is complete or closed.
+rewrite close removes a completed run's input from the directory. Pass --run even for the
+default run. It takes no input and is safe to repeat. --wait polls until the run is closed.
+Close only when you accept that instances listed later will miss the run. Already queued
+rewrites can still arrive. To run the rewrite again, use a new run id.
+A finished rewrite pass with failed instances exits 1, even during or after close.
 
 projection status prints projection NAME's stopped lanes and open breakers: how many, and the
-first 1,000, oldest first, each with its stream, lane, entry, error and since when.
+first 1,000 in lanes, oldest first, each with its stream, lane, entry, error and since when.
+The unavailable count covers all reported outages. The separate outages list shows the first
+1,000, oldest first, with stream, lane and start time. Reports arrive asynchronously. An idle
+lane cannot detect an outage.
 projection replay gives the entry a stream's lane to handler projection NAME stopped behind
 fresh attempts, and drops its dead letter: refused again, it is dead-lettered again.
 projection skip drops the entry, keeps its dead letter, and the lane carries on. --stream names
@@ -91,8 +101,9 @@ const TOUCH_CONCURRENCY: usize = 8;
 const LIST_LIMIT: u32 = 10_000;
 /// How often `--wait` reads the status.
 const WAIT_EVERY: Duration = Duration::from_secs(2);
-/// The state of a finished run.
+/// Terminal states for `--wait`. Only `closed` ends a close waiter.
 const COMPLETE: &str = "complete";
+const CLOSED: &str = "closed";
 pub(crate) const ROTATION_STATUS: &str = "/_gesta/vault/rotate/status";
 /// Attempts at one admin call before giving up (network errors and 5xx answers are retried).
 const ATTEMPTS: u32 = 5;
@@ -114,15 +125,10 @@ enum Command {
     RotationStatus,
     Start(String),
     Status(String),
-    /// `input` as given: inline JSON, or `@FILE`.
-    RewriteStart {
+    Rewrite {
         rewrite: String,
         run: String,
-        input: Option<String>,
-    },
-    RewriteStatus {
-        rewrite: String,
-        run: String,
+        action: RewriteAction,
     },
     ProjectionStatus(String),
     /// `projection replay|skip`: `action` is `replay` or `skip`.
@@ -131,6 +137,14 @@ enum Command {
         action: &'static str,
         streams: Streams,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RewriteAction {
+    /// `--input` as given: inline JSON, or `@FILE`.
+    Start(Option<String>),
+    Status,
+    Close,
 }
 
 /// The streams `projection replay|skip` resumes.
@@ -158,7 +172,7 @@ pub(crate) fn handles(command: &str) -> bool {
     matches!(command, "directory" | "vault" | "backfill" | "rewrite" | "projection")
 }
 
-/// Whether `name` can be a definition's name (a projection's, a rewrite's).
+/// A projection or aggregate name in a projection command.
 fn is_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -224,20 +238,24 @@ fn parse(args: &[String]) -> Result<Args, String> {
         ["backfill", "start" | "status"] => {
             return Err("backfill needs a target: view/NAME or projection/NAME".into());
         }
-        ["rewrite", verb @ ("start" | "status"), rewrite] => {
-            if rewrite.is_empty() || !rewrite.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(format!("{rewrite} is not a rewrite's name"));
-            }
-            let run = run.take().unwrap_or_else(|| DEFAULT_RUN.to_owned());
+        ["rewrite", verb @ ("start" | "status" | "close"), rewrite] => {
+            gesta_core::check_name(rewrite).map_err(|e| format!("rewrite name {e}"))?;
+            let run = match run.take() {
+                Some(run) => run,
+                None if *verb == "close" => return Err("rewrite close needs --run ID".into()),
+                None => DEFAULT_RUN.to_owned(),
+            };
             gesta_core::check_run(&run).map_err(|e| e.to_string())?;
-            let rewrite = (*rewrite).to_owned();
-            match *verb {
-                "start" => Command::RewriteStart { rewrite, run, input: input.take() },
-                _ => Command::RewriteStatus { rewrite, run },
-            }
+            let action = match *verb {
+                "start" => RewriteAction::Start(input.take()),
+                "close" => RewriteAction::Close,
+                _ => RewriteAction::Status,
+            };
+            Command::Rewrite { rewrite: (*rewrite).to_owned(), run, action }
         }
-        ["rewrite", "start" | "status"] => return Err("rewrite needs a rewrite's name".into()),
+        ["rewrite", "start" | "status" | "close"] => {
+            return Err("rewrite needs a rewrite's name".into());
+        }
         ["projection", "status", name] if is_name(name) => {
             Command::ProjectionStatus((*name).to_owned())
         }
@@ -271,7 +289,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         return Err("directory seed takes neither --url nor --wait".into());
     }
     if run.is_some() {
-        return Err("only rewrite start|status and vault rotate start take --run".into());
+        return Err("only rewrite start|status|close and vault rotate start take --run".into());
     }
     if epoch.is_some() || target.is_some() {
         return Err("only vault rotate start takes --epoch and --target".into());
@@ -303,6 +321,9 @@ fn input(raw: Option<&str>) -> Result<Json, String> {
 
 /// A rewrite run's status, judged: an error once it is complete with failed instances.
 fn finished(status: &Json, label: &str) -> Result<(), String> {
+    let Some(state @ (COMPLETE | "closing" | CLOSED)) = state_of(status) else {
+        return Ok(());
+    };
     let failed: u64 = status
         .get("passes")
         .and_then(Json::as_array)
@@ -310,10 +331,10 @@ fn finished(status: &Json, label: &str) -> Result<(), String> {
         .flatten()
         .filter_map(|pass| pass.pointer("/counts/failed").and_then(Json::as_u64))
         .sum();
-    match state_of(status) == Some(COMPLETE) && failed > 0 {
-        true => Err(format!("rewrite run {label} is complete: {failed} instances failed")),
-        false => Ok(()),
+    if failed > 0 {
+        return Err(format!("rewrite run {label} is {state}: {failed} instances failed"));
     }
+    Ok(())
 }
 
 /// `view/NAME` or `projection/NAME`, checked: the path under `/_gesta/backfill/`.
@@ -435,23 +456,31 @@ async fn command(
         (Command::Start(target), _) => {
             let path = backfill(target);
             let status = admin.call(reqwest::Method::POST, &path, None).await?;
-            follow(&admin, target, &path, status, args.wait).await.map(drop)
+            follow(&admin, target, &path, status, args.wait, COMPLETE).await.map(drop)
         }
         (Command::Status(target), _) => {
             let path = backfill(target);
             let status = admin.call(reqwest::Method::GET, &path, None).await?;
-            follow(&admin, target, &path, status, args.wait).await.map(drop)
+            follow(&admin, target, &path, status, args.wait, COMPLETE).await.map(drop)
         }
-        (Command::RewriteStart { rewrite, run, input: raw }, _) => {
-            let (path, label) = (rewrite_path(rewrite, run), format!("{rewrite}.{run}"));
-            let body = input(raw.as_deref())?;
-            let status = admin.call(reqwest::Method::POST, &path, Some(body)).await?;
-            finished(&follow(&admin, &label, &path, status, args.wait).await?, &label)
-        }
-        (Command::RewriteStatus { rewrite, run }, _) => {
-            let (path, label) = (rewrite_path(rewrite, run), format!("{rewrite}.{run}"));
-            let status = admin.call(reqwest::Method::GET, &path, None).await?;
-            finished(&follow(&admin, &label, &path, status, args.wait).await?, &label)
+        (Command::Rewrite { rewrite, run, action }, _) => {
+            let path = rewrite_path(rewrite, run);
+            let label = format!("{rewrite}.{run}");
+            let (status, until) = match action {
+                RewriteAction::Start(raw) => {
+                    let body = input(raw.as_deref())?;
+                    (admin.call(reqwest::Method::POST, &path, Some(body)).await?, COMPLETE)
+                }
+                RewriteAction::Status => {
+                    (admin.call(reqwest::Method::GET, &path, None).await?, COMPLETE)
+                }
+                RewriteAction::Close => {
+                    let close = format!("/_gesta/rewrite/{rewrite}/close?run={run}");
+                    (admin.call(reqwest::Method::POST, &close, None).await?, CLOSED)
+                }
+            };
+            let status = follow(&admin, &label, &path, status, args.wait, until).await?;
+            finished(&status, &label)
         }
         (Command::ProjectionStatus(projection), _) => {
             let status = admin.call(reqwest::Method::GET, &status_path(projection), None).await?;
@@ -692,21 +721,25 @@ fn rewrite_path(rewrite: &str, run: &str) -> String {
     format!("/_gesta/rewrite/{rewrite}?run={run}")
 }
 
-/// Print `status`; with `wait`, poll `path` until the run is complete, printing each change of
-/// state. Returns the last status.
+/// With `wait`, poll the status route until the requested state or closure. Print state
+/// changes and the last status.
 async fn follow(
     admin: &Admin,
     label: &str,
     path: &str,
     mut status: Json,
     wait: bool,
+    until: &str,
 ) -> Result<Json, String> {
-    let mut shown: Option<String> = None;
-    while wait && state_of(&status) != Some(COMPLETE) {
-        let state = state_of(&status).map(str::to_owned);
-        if state != shown {
-            eprintln!("{label}: {}", state.as_deref().unwrap_or("no state"));
-            shown = state;
+    let mut shown = None;
+    loop {
+        let state = state_of(&status).ok_or_else(|| format!("{label}: missing run state"))?;
+        if !wait || state == until || state == CLOSED {
+            break;
+        }
+        if shown.as_deref() != Some(state) {
+            eprintln!("{label}: {state}");
+            shown = Some(state.to_owned());
         }
         tokio::time::sleep(WAIT_EVERY).await;
         status = admin.call(reqwest::Method::GET, path, None).await?;
@@ -1067,23 +1100,39 @@ mod tests {
         let start =
             parse(&args(r#"rewrite start SealNotes --run seal-1 --input {"tag":1} --wait"#))
                 .unwrap();
-        let expected = Command::RewriteStart {
+        let expected = Command::Rewrite {
             rewrite: "SealNotes".into(),
             run: "seal-1".into(),
-            input: Some(r#"{"tag":1}"#.into()),
+            action: RewriteAction::Start(Some(r#"{"tag":1}"#.into())),
         };
         assert_eq!(start.command, expected);
         assert!(start.wait);
         let plain = parse(&args("rewrite start SealNotes")).unwrap();
-        let expected = Command::RewriteStart {
+        let expected = Command::Rewrite {
             rewrite: "SealNotes".into(),
             run: "default".into(),
-            input: None,
+            action: RewriteAction::Start(None),
         };
         assert_eq!(plain.command, expected);
         let status = parse(&args("rewrite status SealNotes --run seal-1 --url http://x")).unwrap();
-        let expected = Command::RewriteStatus { rewrite: "SealNotes".into(), run: "seal-1".into() };
+        let expected = Command::Rewrite {
+            rewrite: "SealNotes".into(),
+            run: "seal-1".into(),
+            action: RewriteAction::Status,
+        };
         assert_eq!(status.command, expected);
+        let close =
+            parse(&args("rewrite close Seal-Notes --run seal-1 --worker api --wait")).unwrap();
+        assert_eq!(
+            close.command,
+            Command::Rewrite {
+                rewrite: "Seal-Notes".into(),
+                run: "seal-1".into(),
+                action: RewriteAction::Close,
+            }
+        );
+        assert_eq!(close.worker.as_deref(), Some("api"));
+        assert!(close.wait);
         for bad in [
             "rewrite start",
             "rewrite start Seal.Notes",
@@ -1091,6 +1140,11 @@ mod tests {
             "rewrite start SealNotes --run Seal",
             "rewrite start SealNotes --run a.b",
             "rewrite status SealNotes --input {}",
+            "rewrite close SealNotes",
+            "rewrite close SealNotes --run",
+            "rewrite close SealNotes --run Seal",
+            "rewrite close Seal.Notes --run r1",
+            "rewrite close SealNotes --run r1 --input null",
             "rewrite stop SealNotes",
             "backfill start view/A --run r1",
             "backfill start view/A --input {}",
@@ -1172,8 +1226,65 @@ mod tests {
         let status = |state: &str, failed: u64| json!({ "state": state, "passes": [{ "counts": { "sources": 3, "failed": failed } }] });
         assert_eq!(finished(&status("complete", 0), "SealNotes.r1"), Ok(()));
         assert_eq!(finished(&status("rewriting", 2), "SealNotes.r1"), Ok(()));
-        let failed = finished(&status("complete", 2), "SealNotes.r1").unwrap_err();
-        assert_eq!(failed, "rewrite run SealNotes.r1 is complete: 2 instances failed");
+        for state in ["complete", "closing", "closed"] {
+            let failed = finished(&status(state, 2), "SealNotes.r1").unwrap_err();
+            assert_eq!(failed, format!("rewrite run SealNotes.r1 is {state}: 2 instances failed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn close_waits_on_status_and_reports_failures_even_on_retry() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let closed = r#"{"state":"closed","passes":[{"counts":{"failed":2}}]}"#;
+            let mut requests = Vec::new();
+            for (code, body) in [
+                (409, r#"{"error":"run not complete"}"#),
+                (202, r#"{"state":"closing"}"#),
+                (200, closed),
+                (200, closed),
+                (200, closed),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines();
+                requests.push(lines.next().unwrap().unwrap());
+                for header in lines {
+                    let header = header.unwrap().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(length) = header.strip_prefix("content-length:") {
+                        assert_eq!(length.trim(), "0");
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        let store = StoreChoice::Local;
+        let invoke = |verb: &str| {
+            let words = format!("rewrite {verb} SealNotes --run r1 --stage dev --url {url} --wait");
+            let args = parse(&args(&words)).unwrap();
+            command("bank", args, None, None, None, &store)
+        };
+        let error = invoke("close").await.unwrap_err();
+        assert!(error.contains("409") && error.contains("run not complete"), "{error}");
+        for verb in ["close", "close", "status"] {
+            let error = invoke(verb).await.unwrap_err();
+            assert_eq!(error, "rewrite run SealNotes.r1 is closed: 2 instances failed");
+        }
+        let close = "POST /_gesta/rewrite/SealNotes/close?run=r1 HTTP/1.1";
+        let read = "GET /_gesta/rewrite/SealNotes?run=r1 HTTP/1.1";
+        assert_eq!(server.join().unwrap(), [close, close, read, close, read]);
     }
 
     fn row(fqn: &str, resource_type: &str, attrs: Json) -> ResourceState {

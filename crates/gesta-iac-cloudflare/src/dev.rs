@@ -610,7 +610,7 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 
 /// The command line for a Cloudflare stack: [`gesta_iac::Runner`]'s commands with this
 /// crate's providers, plus `dev`, which looks secrets up through the same sources, and
-/// `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status` and
+/// `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status|close` and
 /// `projection status|replay|skip`, which reach a deployed model's admin routes.
 ///
 /// ```ignore

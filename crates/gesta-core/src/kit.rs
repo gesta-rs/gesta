@@ -260,12 +260,12 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new: Option<StoredEvent>,
     },
-    /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
-    /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
-    /// order.
     /// A source's report to a projection's status object ([`crate::ObjectKind::Projection`]):
     /// what became of its lane to the projection.
     Lane { projection: String, source: StreamId, lane: String, event: LaneEvent, at: Millis },
+    /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
+    /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
+    /// order.
     Skipped {
         source: StreamId,
         seq: u64,
@@ -354,6 +354,10 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "is_zero")]
         served: u64,
     },
+    /// Stop late listings for this rewrite run and close its directory subtree.
+    Close { target: String, from: String },
+    /// The directory subtree rooted at `from` no longer holds the run's input.
+    Closed { target: String, from: String },
     /// A pass done at and below `from`, sent up.
     Report { report: Report },
     /// Start `plan`'s run if absent ([`Joiner`] says who asks).
@@ -558,6 +562,10 @@ pub enum LaneEvent {
     Stopped { seq: u64, error: String },
     /// A stopped lane was replayed or skipped.
     Resumed,
+    /// The source has observed an outage since its first unavailable answer at `since`.
+    Outage { since: Millis },
+    /// A batch applied after a reported outage.
+    Recovered,
     /// Dead letters in a row opened a `d1:` or `pg:` lane's breaker.
     BreakerOpened { error: String },
     /// A batch applied.

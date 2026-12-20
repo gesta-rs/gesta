@@ -7,7 +7,7 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** M1–M15 and M17–M19 are complete: the domain kernel and in-memory runtime, the
+> **Status: pre-alpha.** M1–M15 and M17–M20 are complete: the domain kernel and in-memory runtime, the
 > Durable Object runtime, the IaC engine and its Cloudflare providers, macros, D1 projections,
 > queues, signed consistency tokens, history at scale (storage guards, upcasters, bounded refold, the R2
 > archive, causal stamps), secrets (colour, secret sources including Infisical, sealed IaC state,
@@ -22,8 +22,8 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 > deleting an instance), and external projections (Postgres through Hyperdrive, exactly once, and
 > any store through a handler, at least once and in order per stream).
 > M1–M7, M11–M13 and M19 are verified on a real Cloudflare account, and so is M10's payment suite, which
-> M12's and M13's runs included. M8–M10, M14, M15, M17 and M18 are verified in memory and under
-> `wrangler dev`. M16 runs each on the real account, a day of the free plan at a time. What comes
+> M12's and M13's runs included. M8–M10, M14, M15, M17, M18 and M20 are verified in memory and under
+> `wrangler dev`. M16 covers outstanding live checks, a day of the free plan at a time. What comes
 > next is in [`docs/PLAN.md`](docs/PLAN.md), and each finished milestone's record in
 > [`docs/milestones/`](docs/milestones/).
 

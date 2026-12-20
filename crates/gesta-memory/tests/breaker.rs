@@ -5,10 +5,10 @@
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Cx, Envelope, Event, Handles, Model, Projection,
-    ProjectionOf, SendMeta, Sql, bindings::D1,
+    ProjectionOf, SendMeta, Sql, StreamId, bindings::D1,
 };
-use gesta_host::{CommandRequest, CommandResponse, DomainExt, Limits, Token};
-use gesta_memory::Memory;
+use gesta_host::{CommandRequest, CommandResponse, DomainExt, Limits, Outage, Token};
+use gesta_memory::{Crash, Faults, Memory};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -86,6 +86,36 @@ impl ProjectionOf<Tally> for Ledger {
     }
 }
 
+/// A second projection on DB and a copy of the ledger on a different database.
+struct Deltas;
+struct Replica;
+
+impl Projection for Deltas {
+    const NAME: &'static str = "Deltas";
+    type Database = D1;
+    const DATABASE: Binding<D1> = DB;
+    const SETUP: &'static [&'static str] = &["CREATE TABLE IF NOT EXISTS deltas (n INTEGER)"];
+}
+
+impl ProjectionOf<Tally> for Deltas {
+    fn project(e: &Envelope<Added>, sql: &mut Sql) {
+        sql.exec("INSERT INTO deltas VALUES (?1)", [e.event.n.into()]);
+    }
+}
+
+impl Projection for Replica {
+    const NAME: &'static str = "Replica";
+    type Database = D1;
+    const DATABASE: Binding<D1> = Binding::new("OTHER");
+    const SETUP: &'static [&'static str] = Ledger::SETUP;
+}
+
+impl ProjectionOf<Tally> for Replica {
+    fn project(e: &Envelope<Added>, sql: &mut Sql) {
+        Ledger::project(e, sql);
+    }
+}
+
 fn model() -> Model {
     Model::builder("Test")
         .aggregate::<Tally>(|a| a.handles::<Add>())
@@ -124,6 +154,15 @@ fn dead(memory: &Memory, id: &str) -> usize {
     memory.dead_letters(&Address::aggregate("Tally", id)).unwrap().len()
 }
 
+fn assert_outage(memory: &Memory, since: u64) {
+    let status = memory.projection_status("Ledger").unwrap();
+    assert_eq!(status.unavailable, 1);
+    assert_eq!(
+        status.outages,
+        [Outage { stream: StreamId::new("Tally", "a"), lane: "d1:DB".into(), since }]
+    );
+}
+
 #[test]
 fn a_projections_setup_creates_its_table_when_the_first_batch_finds_it_missing() {
     let memory = Memory::new(model());
@@ -156,6 +195,167 @@ fn an_outage_counts_no_attempt_dead_letters_nothing_and_backs_off_to_the_maximum
 }
 
 #[test]
+fn the_failed_retry_at_the_threshold_reports_the_first_failure_even_after_a_restart() {
+    let memory = Memory::new(model());
+    memory
+        .set_limits(Limits { base_backoff: 100, projection_outage: 300, ..Limits::default() })
+        .unwrap();
+    memory.take_down("DB");
+    let since = memory.now();
+    add(&memory, "a", 1);
+    // Fail at 0 and 100 ms, then restart just before the next retry.
+    memory.settle_for(299).unwrap();
+    assert_eq!(memory.database_calls("DB"), 2);
+    assert_eq!(memory.projection_status("Ledger").unwrap().unavailable, 0);
+    memory.upgrade(model());
+    memory.settle_for(1).unwrap();
+    assert_eq!(memory.database_calls("DB"), 3);
+    assert_outage(&memory, since);
+    // The next failure doubles the delay again but sends no second report.
+    let retry = memory.settle_for(400).unwrap();
+    assert_eq!(memory.database_calls("DB"), 4);
+    assert_eq!(retry.delivered, 0);
+    assert_outage(&memory, since);
+}
+
+#[test]
+fn only_the_projections_sharing_the_database_hear_of_its_outage_and_recovery() {
+    let model = Model::builder("Test")
+        .aggregate::<Tally>(|a| a.handles::<Add>())
+        .projection::<Ledger>(|p| p.of::<Tally>())
+        .projection::<Deltas>(|p| p.of::<Tally>())
+        .projection::<Replica>(|p| p.of::<Tally>())
+        .build()
+        .unwrap();
+    let memory = Memory::new(model);
+    memory.take_down("DB");
+    let since = memory.now();
+    add(&memory, "a", 7);
+    memory.settle_for(2 * MINUTE).unwrap();
+    assert_outage(&memory, since);
+    let deltas = memory.projection_status("Deltas").unwrap();
+    assert_eq!(deltas.unavailable, 1);
+    assert_eq!(deltas.outages, memory.projection_status("Ledger").unwrap().outages);
+    assert_eq!(memory.projection_status("Replica").unwrap().unavailable, 0);
+    assert_eq!(memory.query("OTHER", "SELECT n FROM ledger", []).unwrap(), [json!({"n": 7})]);
+
+    memory.bring_up("DB");
+    memory.settle().unwrap();
+    for projection in ["Ledger", "Deltas"] {
+        let status = memory.projection_status(projection).unwrap();
+        assert_eq!(status.unavailable, 0);
+        assert!(status.outages.is_empty());
+    }
+    assert_eq!(ledger(&memory), [7]);
+    assert_eq!(memory.query("DB", "SELECT n FROM deltas", []).unwrap(), [json!({"n": 7})]);
+}
+
+#[test]
+fn a_duplicate_confirms_recovery_and_lost_status_acks_cannot_hide_the_next_outage() {
+    let memory = Memory::new(model());
+    memory
+        .set_limits(Limits {
+            base_backoff: 100,
+            max_backoff: 100,
+            projection_outage: 0,
+            ..Limits::default()
+        })
+        .unwrap();
+    memory.take_down("DB");
+    let first = memory.now();
+    add(&memory, "a", 1);
+    memory.set_fault_targets(["Test.proj:Ledger/"]);
+    memory.set_faults(Faults { lose_ack: 1.0, ..Faults::default() });
+    memory.settle_for(0).unwrap();
+    assert_outage(&memory, first);
+    assert_eq!(memory.pending().unwrap(), 2); // The event and the unacknowledged report.
+    memory.set_faults(Faults::default());
+    memory.settle_for(100).unwrap();
+    assert_eq!(memory.pending().unwrap(), 1);
+    assert_outage(&memory, first);
+
+    memory.bring_up("DB");
+    memory.set_fault_targets(["d1:DB"]);
+    memory.set_faults(Faults { lose_ack: 1.0, ..Faults::default() });
+    memory.settle_for(100).unwrap();
+    assert_eq!(ledger(&memory), [1]);
+    assert_outage(&memory, first);
+
+    // D1 confirms the duplicate. Lose the acknowledgement of the recovery report.
+    memory.set_fault_targets(["Test.proj:Ledger/"]);
+    memory.settle_for(100).unwrap();
+    assert_eq!(memory.projection_status("Ledger").unwrap().unavailable, 0);
+    assert_eq!(memory.pending().unwrap(), 1);
+
+    memory.set_faults(Faults::default());
+    memory.take_down("DB");
+    let second = memory.now();
+    add(&memory, "a", 2);
+    memory.settle_for(100).unwrap();
+    assert_outage(&memory, second);
+    memory.bring_up("DB");
+    memory.settle().unwrap();
+    assert_eq!(ledger(&memory), [1, 2]);
+    assert_eq!(dead(&memory, "a"), 0);
+    assert_eq!(memory.projection_status("Ledger").unwrap().unavailable, 0);
+}
+
+#[test]
+fn outage_and_recovery_survive_a_crash_at_each_step() {
+    let run = |fault: Option<(usize, Crash)>| {
+        let memory = Memory::new(model());
+        memory.set_limits(Limits { projection_outage: 1_000, ..Limits::default() }).unwrap();
+        if let Some((step, crash)) = fault {
+            memory.crash_at(step, crash);
+        }
+        memory.take_down("DB");
+        let since = memory.now();
+        add(&memory, "a", 1);
+        add(&memory, "a", 2);
+        memory.settle_for(2_000).unwrap();
+        assert_outage(&memory, since);
+        memory.bring_up("DB");
+        memory.settle().unwrap();
+        let status = memory.projection_status("Ledger").unwrap();
+        assert_eq!(status.unavailable, 0, "{fault:?}");
+        assert!(status.outages.is_empty(), "{fault:?}");
+        assert_eq!(ledger(&memory), [1, 2], "{fault:?}");
+        assert_eq!(dead(&memory, "a"), 0, "{fault:?}");
+        assert_eq!(memory.pending().unwrap(), 0, "{fault:?}");
+        memory.steps()
+    };
+    let steps = run(None);
+    assert!(steps >= 4, "both transitions at the source and at the status object");
+    for step in 0..steps {
+        for crash in [Crash::Before, Crash::After] {
+            run(Some((step, crash)));
+        }
+    }
+}
+
+#[test]
+fn a_database_that_only_records_a_skip_has_not_recovered() {
+    let memory = Memory::new(model());
+    memory.take_down("DB");
+    let since = memory.now();
+    let token = add(&memory, "a", -1);
+    memory.settle_for(2 * MINUTE).unwrap();
+    assert_outage(&memory, since);
+    memory.bring_up("DB");
+    memory.settle().unwrap();
+    let caught = pollster::block_on(memory.caught_up::<Ledger>(&token)).unwrap();
+    assert!(caught.caught_up);
+    assert_eq!(caught.skipped[0].seq, 1);
+    assert_eq!(dead(&memory, "a"), 1);
+    assert_outage(&memory, since);
+
+    add(&memory, "a", 2);
+    memory.settle().unwrap();
+    assert_eq!(ledger(&memory), [2]);
+    assert_eq!(memory.projection_status("Ledger").unwrap().unavailable, 0);
+}
+
+#[test]
 fn three_dead_letters_in_a_row_open_the_breaker_and_nothing_more_is_dead_lettered() {
     let memory = Memory::new(model());
     for n in [-1, -2, -3, -4, -5] {
@@ -175,6 +375,19 @@ fn the_first_batch_that_applies_closes_the_breaker() {
     memory.settle_for(4 * HOUR).unwrap();
     assert_eq!(dead(&memory, "a"), 3);
 
+    let open = memory.projection_status("Ledger").unwrap();
+    assert_eq!((open.open, open.unavailable), (1, 0));
+    memory.take_down("DB");
+    memory.settle_for(10 * MINUTE).unwrap();
+    let down = memory.projection_status("Ledger").unwrap();
+    assert_eq!((down.open, down.unavailable), (1, 1));
+    assert_eq!(down.lanes, open.lanes);
+    memory.bring_up("DB");
+    // The database answers but still refuses the head. Neither condition clears.
+    memory.settle_for(10 * MINUTE).unwrap();
+    assert_eq!(memory.projection_status("Ledger").unwrap(), down);
+    assert_eq!(dead(&memory, "a"), 3);
+
     // The app fixes its schema: the head applies at its next try, at most `max_backoff` later.
     memory.query("DB", "DROP TABLE ledger", []).unwrap();
     memory
@@ -189,7 +402,9 @@ fn the_first_batch_that_applies_closes_the_breaker() {
     assert!(status.lanes[0].error.contains("CHECK"), "{}", status.lanes[0].error);
     memory.settle_for(10 * MINUTE).unwrap();
     assert_eq!(ledger(&memory), [-4]);
-    assert_eq!(memory.projection_status("Ledger").unwrap().open, 0);
+    let status = memory.projection_status("Ledger").unwrap();
+    assert_eq!((status.open, status.unavailable), (0, 0));
+    assert!(status.lanes.is_empty() && status.outages.is_empty());
 
     // Closed: a refused event is dead-lettered again once it runs out of attempts.
     memory.query("DB", "DROP TABLE ledger", []).unwrap();

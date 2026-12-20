@@ -86,7 +86,8 @@ fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> Result<(), String> 
     if again == json { Ok(()) } else { Err(format!("{json} decoded and re-encoded as {again}")) }
 }
 
-fn check_name(name: &str) -> Result<(), &'static str> {
+/// Validate a model definition name before using it in an address or an admin request.
+pub fn check_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
         return Err("must not be empty");
     }

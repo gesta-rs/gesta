@@ -89,6 +89,10 @@ pub enum HostError {
     /// changed under the same name. Rename it to rebuild it.
     #[error("the run of {target} has another plan: rename the consumer to rebuild it")]
     PlanChanged { target: String },
+    #[error("only a completed rewrite run can be closed")]
+    RunNotComplete,
+    #[error("invalid rewrite name")]
+    InvalidRewriteName,
     #[error("lane {lane} is not stopped")]
     NotStopped { lane: String },
     #[error("corrupt storage: {0}")]
@@ -166,6 +170,7 @@ impl HostError {
         match self {
             HostError::Answered { status, .. } => *status,
             HostError::InvalidToken
+            | HostError::InvalidRewriteName
             | HostError::InvalidCommandId(_)
             | HostError::ObjectNameTooLong(_)
             | HostError::ClockDrift { .. }
@@ -189,6 +194,7 @@ impl HostError {
             | HostError::RotationConflict
             | HostError::CommandIdReused { .. }
             | HostError::PlanChanged { .. }
+            | HostError::RunNotComplete
             | HostError::NotStopped { .. } => 409,
             HostError::TooLarge { .. } => 413,
             HostError::StorageFull { .. } => 507,

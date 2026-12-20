@@ -9,8 +9,8 @@ use std::{
 };
 
 use gesta_core::{
-    Address, BindingKind, Dialect, Joiner, Json, Message, Migration, Millis, Model, ObjectKind,
-    Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
+    Address, BindingKind, Control, Dialect, Joiner, Json, Message, Migration, Millis, Model,
+    ObjectKind, Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
 };
 use gesta_host::{
     Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, Cursor, DeadLetter,
@@ -300,6 +300,14 @@ impl gesta_host::Domain for Memory {
 pub struct Settled {
     pub alarms: usize,
     pub delivered: usize,
+}
+
+fn is_lane_or_close_report(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Lane { .. }
+            | Message::Control { control: Control::Close { .. } | Control::Closed { .. } }
+    )
 }
 
 struct Slot {
@@ -1224,7 +1232,28 @@ impl Inner {
         let plan = slot.tx(|db, object| object.plan_drain(db, now))?;
         let reports: Vec<LaneReport> =
             plan.lanes.iter().map(|lane| self.deliver_lane(name, lane)).collect();
-        let summary = self.complete(name, &reports, now)?;
+        let tracked = plan.lanes.iter().any(|lane| {
+            lane.items.iter().any(|item| {
+                is_lane_or_close_report(&item.message)
+                    || matches!(
+                        &item.message,
+                        Message::Project { .. }
+                            | Message::RewriteProject { .. }
+                            | Message::Sink { .. }
+                            | Message::RewriteSink { .. }
+                            | Message::Skipped { projection: Some(_), .. }
+                    )
+            })
+        });
+        let summary = if tracked {
+            let Some(summary) = self.step(name, |inner| inner.complete(name, &reports, now))?
+            else {
+                return Ok(0);
+            };
+            summary
+        } else {
+            self.complete(name, &reports, now)?
+        };
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
         }
@@ -2012,9 +2041,17 @@ impl Inner {
                     })
                 }
                 message => self.traced(&lane.target, &input, |inner| {
-                    inner
-                        .slot(&lane.target)
-                        .and_then(|slot| slot.tx(|db, object| object.receive(db, message, now)))
+                    let receive = |inner: &mut Self| {
+                        inner.slot(&lane.target)?.tx(|db, object| object.receive(db, message, now))
+                    };
+                    if is_lane_or_close_report(message) {
+                        inner.step(&lane.target, receive)?.ok_or_else(|| HostError::Unreachable {
+                            object: lane.target.clone(),
+                            error: "crash during delivery".into(),
+                        })
+                    } else {
+                        receive(inner)
+                    }
                 }),
             };
             let note = match received {
@@ -2192,8 +2229,7 @@ impl Memory {
         self.resume(projection, stream, Resume::Skip)
     }
 
-    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
-    /// and those whose breaker is open.
+    /// What projection `name`'s sources reported: stops, open breakers and sustained outages.
     pub fn projection_status(&self, name: &str) -> Result<ProjectionStatus, HostError> {
         let mut inner = self.inner.borrow_mut();
         let object = inner.model.object_name(&Address::projection(name));
@@ -2581,6 +2617,8 @@ impl Memory {
     /// Crash the isolate at background step `step` (counted from this memory's start, as
     /// [`Memory::steps`] counts). Each archive or refold transaction and archive call is a
     /// step. So are a key registration, its first insert, and each vault rotation transaction.
+    /// A projection drain's completion, a lane report and each step of a rewrite run's close
+    /// also count, including the call that starts closing.
     /// A crash loses the answer but keeps committed storage. Alarms retry; clients can resend.
     pub fn crash_at(&self, step: usize, crash: Crash) {
         self.inner.borrow_mut().crash = Some((step, crash));
@@ -3132,6 +3170,29 @@ impl Memory {
         let address = Address::run(&target).ok_or(HostError::UnknownObject(target))?;
         let (name, now) = (model.object_name(&address), inner.now);
         inner.slot(&name)?.tx(|db, object| object.begin(db, &plan, &Joiner::Admin, now))
+    }
+
+    /// Close a completed rewrite run. Each directory node drops its input and stops sending
+    /// late pokes. A retry returns the current status without restarting the walk.
+    pub fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, HostError> {
+        gesta_core::check_name(rewrite).map_err(|_| HostError::InvalidRewriteName)?;
+        gesta_core::check_run(run)?;
+        let mut inner = self.inner.borrow_mut();
+        let target = gesta_core::rewrite_target(rewrite, run);
+        if inner.model.rewrite(rewrite).is_none() {
+            return Err(HostError::UnknownObject(target));
+        }
+        let address = Address::run(&target).ok_or(HostError::UnknownObject(target))?;
+        let name = inner.model.object_name(&address);
+        let now = inner.now;
+        inner
+            .step(&name, |inner| {
+                inner.slot(&name)?.tx(|db, object| object.close_rewrite_run(db, now))
+            })?
+            .ok_or_else(|| HostError::Unreachable {
+                object: name,
+                error: "crash during rewrite close".into(),
+            })
     }
 
     /// Where rewrite run `run` of rewrite `rewrite` stands.

@@ -381,6 +381,9 @@ impl Host {
                 let plan: Plan = body(req).await?;
                 ok(&self.tx(move |db, object| object.begin(db, &plan, &Joiner::Admin, now))?)
             }
+            (Method::Post, protocol::CLOSE) => {
+                ok(&self.tx(move |db, object| object.close_rewrite_run(db, now))?)
+            }
             (Method::Get, protocol::RUN) => {
                 ok(&self.tx(|db, object| object.run_status(db).map(Applied::new))?)
             }
@@ -557,6 +560,12 @@ impl Host {
                         "{from}: lane {lane} stopped behind a dead-lettered entry: replay or skip it"
                     ),
                     Change::Resumed => console_warn!("{from}: lane {lane} resumed"),
+                    Change::Outage { elapsed } => {
+                        console_error!("{from}: lane {lane} outage: unavailable for {elapsed} ms")
+                    }
+                    Change::Recovered { elapsed } => {
+                        console_warn!("{from}: lane {lane} recovered after {elapsed} ms")
+                    }
                 }
             }
             let more = summary.remaining > 0 && summary.retrying == 0 && summary.delivered > 0;

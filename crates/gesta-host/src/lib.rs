@@ -58,7 +58,7 @@ pub use error::{
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{
     Applied, Cursor, DiscoverStep, HistoryPage, LaneStatus, Limits, LocalStep,
-    MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object, ProjectionStatus, PullStep, RefoldStep,
+    MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object, Outage, ProjectionStatus, PullStep, RefoldStep,
     RewriteStep, STATUS_ROWS, SegmentPlan, SegmentPut, Warnings, Work,
 };
 pub use reveal::{RevealError, Revealed};

@@ -203,7 +203,8 @@ message a queue received, duplicates included) and `query` (SQL against a D1 sta
 Postgres for a Postgres projection). `sink` lists what a [handler projection](/concepts/external-projections/)
 was sent, once per entry key, when the memory was given no handlers; `with_handlers` gives it the
 same handlers a Worker builds instead ([Writing a handler](/guides/writing-a-handler/#test-it)).
-`projection_status`, `replay` and `skip` read a projection's stopped lanes and act on one.
+`projection_status` lists stops, open breakers and sustained outages. `replay` and `skip` act
+only on a stopped lane.
 `backfill` and `backfill_status` start and read a [backfill](/concepts/backfill/) run, and
 `upgrade` moves the memory to another build of the model, as a deploy would.
 `Story::on(memory)` starts a story on a `Memory` you prepared.

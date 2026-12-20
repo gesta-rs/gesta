@@ -126,6 +126,8 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
                  [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite status NAME [--run ID] [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--wait] [--color WHEN]
+       <program> rewrite close NAME --run ID [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
        <program> projection status NAME [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--color WHEN]
        <program> projection replay|skip NAME --stream AGGREGATE/ID|--all [--stage STAGE]
@@ -158,11 +160,19 @@ file, and null without one; every instance gets the same. Begun again with the s
 changes nothing; other input under the same run is refused, so a new input needs a new --run.
 The directory's nodes keep the input for instances listed late, and the status never shows it:
 put no personal data in it.
-rewrite status prints where the run stands. --wait polls until it is complete. A complete run
-that lists failed instances exits 1.
+rewrite status prints where the run stands. For start and status, --wait polls until the run
+is complete or closed.
+rewrite close removes a completed run's input from the directory. Pass --run even for the
+default run. It takes no input and is safe to repeat. --wait polls until the run is closed.
+Close only when you accept that instances listed later will miss the run. Already queued
+rewrites can still arrive. To run the rewrite again, use a new run id.
+A finished rewrite pass with failed instances exits 1, even during or after close.
 
 projection status prints projection NAME's stopped lanes and open breakers: how many, and the
-first 1,000, oldest first, each with its stream, lane, entry, error and since when.
+first 1,000 in lanes, oldest first, each with its stream, lane, entry, error and since when.
+The unavailable count covers all reported outages. The separate outages list shows the first
+1,000, oldest first, with stream, lane and start time. Reports arrive asynchronously. An idle
+lane cannot detect an outage.
 projection replay gives the entry a stream's lane to handler projection NAME stopped behind
 fresh attempts, and drops its dead letter: refused again, it is dead-lettered again.
 projection skip drops the entry, keeps its dead letter, and the lane carries on. --stream names

@@ -777,6 +777,13 @@ impl World<'_> {
         })
     }
 
+    /// Begin closing a completed rewrite run ([`Memory::close_rewrite_run`]).
+    pub fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, HostError> {
+        self.act(&format!("closes rewrite run {rewrite}.{run}"), || {
+            self.memory.close_rewrite_run(rewrite, run)
+        })
+    }
+
     /// Wait until the rollout has finished: other steps run, every object's
     /// [`Step::Upgrade`] among them, until each runs the build last rolled out.
     pub fn rolled_out(&self) {

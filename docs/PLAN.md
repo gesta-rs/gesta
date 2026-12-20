@@ -90,6 +90,10 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **History is rewritten only by a declared rewrite or a delete** (M18), never to change a shape.
   Shapes change through revisions and upcasters. A rewrite writes a new generation of an archived
   segment, never over the old one.
+- **Completion leaves a rewrite run open** (M20). Only an explicit close ends late pokes and
+  removes the input from directory nodes. A listing that wins the race can still trigger a rewrite.
+- **An outage is independent of a stop or breaker** (M20). A confirmed application clears a
+  reported outage. A skip or replay request does not.
 
 ### Infrastructure
 
@@ -249,6 +253,10 @@ Rewrites and deletes of an instance's history, archives and copies included, and
 Authenticated projection dependencies, signed merges and a fenced pass over vault key holders.
 [Record](milestones/m19-signed-tokens-root-rotation.md).
 
+**M20: Runtime loose ends** — ✅ done 2026-12-19.
+Sustained projection outages, recovery reports and explicit closure of rewrite runs.
+[Record](milestones/m20-runtime-loose-ends.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -286,18 +294,6 @@ never ran there. Each run was planned as one large day.
   - each run's measured and observed rows are recorded;
   - every stage is destroyed, and nothing with its prefix remains in scripts, D1 databases, queues,
     R2 buckets, Hyperdrive configs or Durable Object namespaces.
-
-**M20: Runtime loose ends** — planned.
-
-*Why.* A projection whose store does not answer is reported nowhere (M15). A rewrite run's input stays
-at every directory node its pass reached, for as long as the node lives (M18).
-
-- **Outages in a projection's status.** A lane whose store has been unavailable past a threshold
-  reports it to the status object, and clears it when a batch applies. The Worker logs both.
-- **Closing a rewrite run.** Closing deletes the run's input at the directory's nodes and ends their
-  late pokes. An instance listed afterwards is not rewritten.
-- Verification: memory suites with an outage and a closed run, crashed around every new step; under
-  `wrangler dev`, Postgres stopped and started again.
 
 **M21: First release** — planned.
 
@@ -387,7 +383,7 @@ Research:
 
 ## Top risks
 
-1. **Unverified on the real account.** M9, M14, M15, M17 and M18 ran offline and under `wrangler dev`
+1. **Unverified on the real account.** M9, M14, M15, M17, M18 and M20 ran offline and under `wrangler dev`
    only, and workerd has differed from production before (M8's listing, M10's alarms). M16.
 2. **Panics.** Worker builds take `--panic-unwind` from a floating nightly, so a nightly regression can
    break them. An abort build still traps the instance.

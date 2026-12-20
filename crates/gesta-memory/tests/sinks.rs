@@ -10,14 +10,15 @@ use std::{
 };
 
 use gesta_core::{
-    Address, Aggregate, Command, Cx, Event, Handler, Handles, Model, SendMeta, StreamId,
+    Address, Aggregate, Command, Cx, Event, Handler, Handles, LaneEvent, Message, Model, SendMeta,
+    StreamId,
 };
 use gesta_host::fetch::HttpHandler;
 use gesta_host::{
-    CommandRequest, CommandResponse, DomainExt, HostError, Token,
+    CommandRequest, CommandResponse, DomainExt, HostError, Limits, STATUS_ROWS, Token,
     handlers::{Entry, HandlerOf, Handlers, RewriteEntry, SinkError},
 };
-use gesta_memory::{EndpointFaults, FakeEndpoint, Memory};
+use gesta_memory::{EndpointFaults, FakeEndpoint, Faults, Memory};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -273,6 +274,102 @@ fn an_unavailable_store_counts_no_attempt_and_its_events_wait() {
     assert_eq!(held(&recorder, "a"), [1, 2, 3]);
 }
 
+#[test]
+fn a_successful_retry_past_the_threshold_never_reports_an_outage() {
+    let (memory, recorder) = memory(2);
+    memory.set_limits(Limits { projection_outage: 50, ..Limits::default() }).unwrap();
+    // Hold any status reports in the outbox so a recovery cannot mask a false alarm.
+    memory.set_fault_targets(["Test.proj:Feed/"]);
+    memory.set_faults(Faults { fail_delivery: 1.0, ..Faults::default() });
+    recorder.0.borrow_mut().script = vec![Answer::Unavailable];
+    add(&memory, "a", 1);
+    memory.settle_for(50).unwrap();
+    assert_eq!(memory.pending().unwrap(), 1);
+    memory.settle_for(950).unwrap();
+    assert_eq!(held(&recorder, "a"), [1]);
+    assert_eq!(memory.pending().unwrap(), 0);
+}
+
+#[test]
+fn a_refusal_breaks_an_unreported_streak_and_only_a_failed_retry_confirms_the_next() {
+    let (memory, recorder) = memory(2);
+    memory
+        .set_limits(Limits {
+            base_backoff: 100,
+            max_backoff: 100,
+            projection_outage: 150,
+            ..Limits::default()
+        })
+        .unwrap();
+    let start = memory.now();
+    recorder.0.borrow_mut().script = vec![
+        Answer::Unavailable,
+        Answer::Refuse,
+        Answer::Unavailable,
+        Answer::Unavailable,
+        Answer::Unavailable,
+    ];
+    add(&memory, "a", 1);
+    // The refusal at 100 ms breaks the streak. The next starts at 200 ms.
+    memory.settle_for(399).unwrap();
+    assert_eq!(memory.projection_status("Feed").unwrap().unavailable, 0);
+    memory.settle_for(1).unwrap();
+    let status = memory.projection_status("Feed").unwrap();
+    assert_eq!(status.unavailable, 1);
+    assert_eq!(status.outages[0].since, start + 200);
+    memory.settle().unwrap();
+    assert_eq!(held(&recorder, "a"), [1]);
+    assert_eq!(memory.projection_status("Feed").unwrap().unavailable, 0);
+}
+
+#[test]
+fn a_reported_outage_survives_a_stop_replay_and_skip_until_a_write_applies() {
+    let (memory, recorder) = memory(2);
+    memory
+        .set_limits(Limits { projection_outage: 0, max_attempts: 2, ..Limits::default() })
+        .unwrap();
+    let since = memory.now();
+    recorder.0.borrow_mut().down = true;
+    add(&memory, "a", 1);
+    memory.settle_for(MINUTE).unwrap();
+    let down = memory.projection_status("Feed").unwrap();
+    assert_eq!((down.stopped, down.unavailable), (0, 1));
+    let outage = &down.outages[0];
+    assert_eq!(outage.stream, stream("a"));
+    assert_eq!(outage.lane, "sink:Feed");
+    assert_eq!(outage.since, since);
+
+    let tries = recorder.0.borrow().calls.len();
+    recorder.0.borrow_mut().down = false;
+    recorder.0.borrow_mut().refuse.insert(1);
+    memory.settle().unwrap();
+    assert_eq!(recorder.0.borrow().calls.len() - tries, 2);
+    let stopped = memory.projection_status("Feed").unwrap();
+    assert_eq!((stopped.stopped, stopped.unavailable), (1, 1));
+    assert_eq!(stopped.lanes[0].seq, Some(1));
+    assert_eq!(stopped.outages, down.outages);
+    assert_eq!(dead(&memory, "a"), 1);
+
+    memory.replay("Feed", &stream("a")).unwrap();
+    memory.settle_for(0).unwrap();
+    assert_eq!(memory.projection_status("Feed").unwrap(), down);
+    assert_eq!(dead(&memory, "a"), 0);
+    memory.settle().unwrap();
+    assert_eq!(recorder.0.borrow().calls.len() - tries, 4);
+    memory.skip("Feed", &stream("a")).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.projection_status("Feed").unwrap(), down);
+    assert_eq!(dead(&memory, "a"), 1);
+    assert!(held(&recorder, "a").is_empty());
+
+    add(&memory, "a", 2);
+    memory.settle().unwrap();
+    assert_eq!(held(&recorder, "a"), [2]);
+    let status = memory.projection_status("Feed").unwrap();
+    assert_eq!((status.stopped, status.unavailable), (0, 0));
+    assert!(status.lanes.is_empty() && status.outages.is_empty());
+}
+
 /// An entry refused at every try stops its lane after `max_attempts`: dead-lettered once, the
 /// events after it never sent, however long the lane waits.
 fn stopped() -> (Memory, Recorder) {
@@ -315,6 +412,42 @@ fn the_status_object_hears_of_a_stop_and_of_its_end() {
     memory.settle_for(MINUTE).unwrap();
     let status = memory.projection_status("Feed").unwrap();
     assert_eq!((status.stopped, status.lanes.len()), (0, 0));
+}
+
+#[test]
+fn a_full_outage_list_keeps_the_oldest_with_stable_ties_and_never_hides_a_stop() {
+    let (memory, recorder) = stopped();
+    let target = Address::projection("Feed");
+    let report = |id: &str, since| {
+        let message = Message::Lane {
+            projection: "Feed".into(),
+            source: stream(id),
+            lane: "sink:Feed".into(),
+            event: LaneEvent::Outage { since },
+            at: memory.now(),
+        };
+        memory.deliver(&target, &message).unwrap();
+    };
+    // Deliver only the reports, not a thousand aggregate instances. The oldest arrives last.
+    for n in (0..STATUS_ROWS).rev() {
+        report(&format!("{n:08}"), 200);
+    }
+    report("z", 100);
+    let status = memory.projection_status("Feed").unwrap();
+    assert_eq!(status.unavailable, STATUS_ROWS as u64 + 1);
+    assert_eq!(status.outages.len(), STATUS_ROWS);
+    assert_eq!(status.outages[0].stream, stream("z"));
+    for (n, outage) in status.outages[1..].iter().enumerate() {
+        assert_eq!(outage.stream.id, format!("{n:08}"));
+    }
+    assert_eq!(status.stopped, 1);
+    assert_eq!(status.lanes[0].stream, stream("a"));
+    memory.skip("Feed", &status.lanes[0].stream).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(held(&recorder, "a"), [1, 3, 4]);
+    let resumed = memory.projection_status("Feed").unwrap();
+    assert_eq!(resumed.stopped, 0);
+    assert_eq!(resumed.outages, status.outages);
 }
 
 #[test]

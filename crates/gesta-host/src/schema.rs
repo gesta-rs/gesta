@@ -1,5 +1,5 @@
 /// Version of the per-object table layout, stored in `gesta_meta.schema`.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// May predate the object itself. A rotation fences even an unused registration before
 /// acknowledging it. Initialising the object's tables must preserve that fence.
@@ -10,15 +10,22 @@ pub(crate) const KEY_FLOOR: &str = "CREATE TABLE IF NOT EXISTS gesta_key_floor (
     root TEXT NOT NULL
 )";
 
-/// What brings an object at an older schema up to date: (version reached, statements). The
+/// A close can reach an empty directory leaf before its first listing.
+pub(crate) const CLOSE: &str = "CREATE TABLE IF NOT EXISTS gesta_close (
+    target TEXT PRIMARY KEY,
+    parent TEXT NOT NULL,
+    closed_at INTEGER
+)";
+
+/// What brings an object at an older schema up to date: (source versions, statements). The
 /// `CREATE` statements below already have the newest layout, so a new object needs none of them.
 ///
 /// Tables an upgrade adds need no statement here: `CREATE TABLE IF NOT EXISTS` runs first.
-pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
-    (2, &["ALTER TABLE gesta_receipts ADD COLUMN token TEXT NOT NULL DEFAULT ''"]),
+pub(crate) const UPGRADES: &[(std::ops::Range<u32>, &[&str])] = &[
+    (0..2, &["ALTER TABLE gesta_receipts ADD COLUMN token TEXT NOT NULL DEFAULT ''"]),
     // Causal stamps. Events stored before them keep 0, which reads as their `at`.
     (
-        3,
+        0..3,
         &[
             "ALTER TABLE gesta_meta ADD COLUMN hlc INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE gesta_events ADD COLUMN hlc INTEGER NOT NULL DEFAULT 0",
@@ -27,10 +34,10 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
     ),
     // Catch-up cursors. The upgrade also marks every route of the running build live
     // (`Object::prepare`): history before it reached the consumers that existed then.
-    (4, &[]),
+    (0..4, &[]),
     // Lanes: every row staged before them is a delivery, in the lane to its target.
     (
-        5,
+        0..5,
         &[
             "ALTER TABLE gesta_outbox ADD COLUMN lane TEXT NOT NULL DEFAULT ''",
             "UPDATE gesta_outbox SET lane = target",
@@ -39,11 +46,11 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
     ),
     // Keys of sealed values: a new table, created above. A saga's cleanup job, `forget` until
     // then, is `retire`: forgetting is what M12 does to a subject.
-    (6, &["UPDATE gesta_jobs SET name = 'retire' WHERE name = 'forget'"]),
+    (0..6, &["UPDATE gesta_jobs SET name = 'retire' WHERE name = 'forget'"]),
     // Decisions: three new tables, created above, a counter of attempts, the receipt's parts,
     // and each event's decision.
     (
-        7,
+        0..7,
         &[
             "ALTER TABLE gesta_meta ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE gesta_receipts ADD COLUMN parts TEXT NOT NULL DEFAULT ''",
@@ -54,10 +61,18 @@ pub(crate) const UPGRADES: &[(u32, &[&str])] = &[
     // count of the rewrites the state has folded in. `gesta_meta` is the only table old enough
     // to alter: it is as old as schema 1.
     (
-        8,
+        0..8,
         &[
             "ALTER TABLE gesta_meta ADD COLUMN floor INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE gesta_meta ADD COLUMN rewrites INTEGER NOT NULL DEFAULT 0",
+        ],
+    ),
+    // Before v9 there was no gesta_lanes. STATEMENTS just created it with both columns.
+    (
+        9..11,
+        &[
+            "ALTER TABLE gesta_lanes ADD COLUMN unavailable_since INTEGER",
+            "ALTER TABLE gesta_lanes ADD COLUMN outage_reported INTEGER NOT NULL DEFAULT 0",
         ],
     ),
 ];
@@ -335,6 +350,12 @@ pub(crate) const STATEMENTS: &[&str] = &[
         target TEXT PRIMARY KEY,
         input TEXT NOT NULL
     )",
+    CLOSE,
+    "CREATE TABLE IF NOT EXISTS gesta_close_waits (
+        target TEXT NOT NULL,
+        child TEXT NOT NULL,
+        PRIMARY KEY (target, child)
+    )",
     // Directory nodes and runs: a rewrite run's failures, per child that reported any: how many,
     // and the first ones (JSON).
     "CREATE TABLE IF NOT EXISTS gesta_run_failed (
@@ -489,10 +510,19 @@ pub(crate) const STATEMENTS: &[&str] = &[
         lane TEXT PRIMARY KEY,
         dead_in_row INTEGER NOT NULL DEFAULT 0,
         unavailable INTEGER NOT NULL DEFAULT 0,
+        unavailable_since INTEGER,
+        outage_reported INTEGER NOT NULL DEFAULT 0,
         open_since INTEGER,
         stopped_id INTEGER,
         stopped_at INTEGER,
         stopped_error TEXT
+    )",
+    // An outage can overlap a stop or an open breaker on the same lane.
+    "CREATE TABLE IF NOT EXISTS gesta_outages (
+        stream TEXT NOT NULL,
+        lane TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        PRIMARY KEY (stream, lane)
     )",
     // Projections' status objects: each source lane in trouble, `stopped` (`seq` its entry) or
     // `open` (a breaker), as its source reported it.

@@ -15,7 +15,7 @@ use gesta_core::{
     bindings::Postgres,
 };
 use gesta_host::{
-    CommandRequest, CommandResponse, DomainExt, RewriteRequest, RewriteResponse, Token,
+    CommandRequest, CommandResponse, DomainExt, Limits, RewriteRequest, RewriteResponse, Token,
     projections::{self, Database, Schema},
 };
 use gesta_memory::{
@@ -242,13 +242,26 @@ fn an_outage_counts_no_attempt_and_the_lane_catches_up() {
     let _server = server();
     let memory = Memory::new(model());
     memory.take_down("PG");
+    let since = memory.now();
     add(&memory, "a", 1);
     add(&memory, "a", 2);
     memory.settle_for(4 * HOUR).unwrap();
     assert_eq!(dead(&memory, "a"), 0);
+    let status = memory.projection_status("Ledger").unwrap();
+    assert_eq!((status.open, status.unavailable), (0, 1));
+    assert_eq!(status.outages[0].stream, StreamId::new("Tally", "a"));
+    assert_eq!(status.outages[0].lane, "pg:PG");
+    assert_eq!(status.outages[0].since, since);
     memory.bring_up("PG");
     memory.settle_for(10 * MINUTE).unwrap();
     assert_eq!(rows(&memory, "SELECT total FROM totals"), [json!({"total": 3})]);
+    assert_eq!(
+        rows(&memory, "SELECT seq, n FROM ledger ORDER BY seq"),
+        [json!({"seq": 1, "n": 1}), json!({"seq": 2, "n": 2})]
+    );
+    let status = memory.projection_status("Ledger").unwrap();
+    assert_eq!(status.unavailable, 0);
+    assert!(status.outages.is_empty());
 }
 
 #[test]
@@ -508,6 +521,7 @@ fn tagged_in(memory: &Memory, tag: &str) -> Result<Vec<String>, String> {
 fn postgres_waits_for_a_cause_carried_only_by_the_clients_receipt() {
     let _server = server();
     let memory = Memory::new(chain());
+    memory.set_limits(Limits { projection_outage: 0, ..Limits::default() }).unwrap();
     let CommandResponse::Accepted { receipt } = memory.send(&cell("a"), &put("t", &[])).unwrap()
     else {
         panic!("a was not accepted");
@@ -516,6 +530,9 @@ fn postgres_waits_for_a_cause_carried_only_by_the_clients_receipt() {
     next.meta.after = receipt.token;
     memory.send(&cell("b"), &next).unwrap();
     memory.alarm(&cell("b")).unwrap();
+    // Drain any status reports before a's batch can arrive. Waiting is not an outage.
+    memory.alarm(&cell("b")).unwrap();
+    assert_eq!(memory.projection_status("Tagged").unwrap().unavailable, 0);
     memory.settle().unwrap();
     assert_eq!(tagged_in(&memory, "t").unwrap(), ["a", "b"]);
 }

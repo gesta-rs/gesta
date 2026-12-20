@@ -416,6 +416,48 @@ async fn a_rewrite_run_starts_with_its_input_and_is_read_by_its_name() {
     assert_eq!(asked[1].line(), "GET /_gesta/rewrite/Scrub?run=r-1 HTTP/1.1");
 }
 
+#[tokio::test]
+async fn closing_a_run_takes_no_input_and_keeps_the_original_failures_on_retry() {
+    let mut status = json!({
+        "target": "rewrite:Scrub.r-1", "state": "closing", "plan": null, "began": 5,
+        "finished": 9, "late": 0, "joined": {"sources": 0, "events": 0},
+        "passes": [{"pass": 1, "began": 5, "finished": 9,
+            "counts": {"sources": 3, "events": 2, "failed": 1}}],
+        "failures": [{"id": "a", "error": "cannot scrub"}]
+    });
+    let closing = status.to_string();
+    status["state"] = json!("closed");
+    status["closed_at"] = json!(12);
+    let (http, server) = serve(vec![(202, closing), (200, status.to_string())]).await;
+    let mut first = http.close_rewrite_run("Scrub", "r-1").await.unwrap();
+    assert_eq!((first.state, first.closed_at), (RunState::Closing, None));
+    let closed = http.close_rewrite_run("Scrub", "r-1").await.unwrap();
+    assert_eq!(closed.state, RunState::Closed);
+    assert_eq!((closed.finished, closed.closed_at), (Some(9), Some(12)));
+    assert_eq!(closed.passes[0].counts.failed, 1);
+    assert_eq!(closed.failures[0].id, "a");
+    first.state = RunState::Closed;
+    first.closed_at = Some(12);
+    assert_eq!(closed, first);
+    for request in server.await.unwrap() {
+        assert_eq!(request.line(), "POST /_gesta/rewrite/Scrub/close?run=r-1 HTTP/1.1");
+        assert!(request.body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn close_refuses_malformed_names_and_reports_an_unfinished_run() {
+    let (http, server) = serve_once(409, r#"{"error":"run not complete","retryable":false}"#).await;
+    for (rewrite, run) in [("Scrub", ""), ("Scrub", "a&b"), ("Bad.Name", "r-1")] {
+        let error = http.close_rewrite_run(rewrite, run).await.unwrap_err();
+        assert!(matches!(error, Error::Request(_)), "{error}");
+    }
+    let error = http.close_rewrite_run("Scrub", "r-1").await.unwrap_err();
+    assert_eq!((error.status(), error.retryable()), (409, false));
+    assert!(error.to_string().contains("run not complete"));
+    assert_eq!(server.await.unwrap().line(), "POST /_gesta/rewrite/Scrub/close?run=r-1 HTTP/1.1");
+}
+
 /// `202` is a store not caught up: its answer names the stopped streams.
 #[tokio::test]
 async fn a_projection_read_after_a_token_answers_whether_it_caught_up() {
@@ -448,6 +490,8 @@ async fn a_projections_status_is_read_and_its_stopped_lanes_replayed_or_skipped(
     let (http, server) = serve(answers).await;
     let read = http.projection_status("Feed").await.unwrap();
     assert_eq!((read.stopped, read.lanes[0].seq), (1, Some(2)));
+    assert_eq!(read.unavailable, 0);
+    assert!(read.outages.is_empty());
     let stream = StreamId::new("Account", "a b");
     http.replay("Feed", &stream).await.unwrap();
     http.skip("Feed", &stream).await.unwrap();
@@ -461,4 +505,18 @@ async fn a_projections_status_is_read_and_its_stopped_lanes_replayed_or_skipped(
         asked[2].line(),
         "POST /_gesta/projection/Feed/stopped?stream=Account%2Fa%20b&action=skip HTTP/1.1"
     );
+}
+
+#[tokio::test]
+async fn projection_status_can_report_a_stop_and_an_outage_on_the_same_lane() {
+    let status = r#"{"projection":"Feed","stopped":1,"open":0,"unavailable":1,
+        "lanes":[{"stream":{"aggregate":"Account","id":"a"},"lane":"sink:Feed",
+            "state":"stopped","seq":2,"error":"refused","since":7}],
+        "outages":[{"stream":{"aggregate":"Account","id":"a"},"lane":"sink:Feed","since":3}]}"#;
+    let (http, _server) = serve_once(200, status).await;
+    let read = http.projection_status("Feed").await.unwrap();
+    assert_eq!((read.stopped, read.unavailable), (1, 1));
+    assert_eq!(read.outages[0].stream, read.lanes[0].stream);
+    assert_eq!(read.outages[0].lane, read.lanes[0].lane);
+    assert_eq!((read.outages[0].since, read.lanes[0].since), (3, 7));
 }

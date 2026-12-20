@@ -15,6 +15,7 @@ use worker::Env;
 /// | `GESTA_DRAIN_BUDGET_MS` | 10000 | how long one alarm keeps draining before handing over to the next |
 /// | `GESTA_MAX_ATTEMPTS` | 10 | deliveries before a message is dead-lettered |
 /// | `GESTA_BASE_BACKOFF_MS` / `GESTA_MAX_BACKOFF_MS` | 1000 / 300000 | retry backoff |
+/// | `GESTA_PROJECTION_OUTAGE_MS` | 60000 | how long a projection store must be unavailable before its lane reports an outage on a failed retry. `0` reports the first unavailable result. Retries do not change |
 /// | `GESTA_LANES` / `GESTA_ROWS_PER_LANE` | 6 / 128 | drain fan-out and batch size |
 /// | `GESTA_RECEIPT_RETENTION_MS` | 2592000000 (30 days) | how long receipts are kept: a command resent within it returns the original receipt, after it is decided again; never less than the outbox retry window plus an hour |
 /// | `GESTA_STORAGE_BUDGET` | 9000000000 | bytes an object may store; at the budget it refuses commands and deliveries with 507 (retried later without counting attempts) until archiving makes room |
@@ -94,6 +95,8 @@ impl Config {
                 .unwrap_or(defaults.limits.base_backoff),
             max_backoff: parse(&read, "GESTA_MAX_BACKOFF_MS")
                 .unwrap_or(defaults.limits.max_backoff),
+            projection_outage: parse(&read, "GESTA_PROJECTION_OUTAGE_MS")
+                .unwrap_or(defaults.limits.projection_outage),
             receipt_retention: parse(&read, "GESTA_RECEIPT_RETENTION_MS")
                 .unwrap_or(defaults.limits.receipt_retention),
             storage_budget: parse(&read, "GESTA_STORAGE_BUDGET")
@@ -167,10 +170,12 @@ mod tests {
             ("GESTA_LANES", "many"),
             ("GESTA_FAULT_TARGETS", " Bank.view:Payments/ ,, Bank.agg:"),
             ("GESTA_HOLD_TIMEOUT_MS", "2000"),
+            ("GESTA_PROJECTION_OUTAGE_MS", "0"),
         ]);
         let config = Config::from_vars(|name| vars.get(name).map(|v| v.to_string()));
         assert_eq!(config.limits.max_attempts, 50);
         assert_eq!(config.limits.hold_timeout, 2_000);
+        assert_eq!(config.limits.projection_outage, 0);
         assert_eq!(config.limits.lanes, 6);
         assert_eq!(config.call_timeout, Duration::from_millis(2500));
         let targets = vec!["Bank.view:Payments/".to_string(), "Bank.agg:".to_string()];

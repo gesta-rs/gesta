@@ -83,7 +83,7 @@ cargo run -p bank-infra -- rewrite start SealNotes --stage prod --wait
 ```
 
 Instances list themselves when first touched by a build with a directory. `directory seed` touches
-every object that has stored data, so instances written before then are listed too. The run reports
+each object the account listing returns. That listing can omit recent objects. The run reports
 the instances it reached, the events it changed and the instances that failed. A complete run with
 failures exits with status 1. Fix what failed, and start a new run.
 
@@ -98,6 +98,10 @@ The same run from code:
 
 A run is complete when every instance has rewritten its own history. View keys and projections may
 still be applying their notices: give them a moment before you scan.
+
+Leave the run open while old instances can still join. After checking coverage, remove the input
+from the directory with `rewrite close SealNotes --run default --stage prod --wait`. A later listing
+will no longer trigger this rewrite. See [Close a run](/concepts/rewriting-history/#close-a-run).
 
 ## Check that nothing plain is left
 

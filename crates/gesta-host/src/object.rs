@@ -27,7 +27,7 @@ mod watch;
 pub use discover::{Cursor, DiscoverStep};
 pub use merge::{MergeStep, PullStep};
 pub use rewrite::{RewriteStep, SegmentPut};
-pub use status::{LaneStatus, ProjectionStatus, STATUS_ROWS};
+pub use status::{LaneStatus, Outage, ProjectionStatus, STATUS_ROWS};
 
 use crate::{
     Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary,
@@ -85,6 +85,10 @@ pub struct Limits {
     /// open the lane's breaker. While it is open nothing more is dead-lettered: the head is tried
     /// every `max_backoff` without counting attempts, until a batch applies.
     pub breaker_dead: u32,
+    /// How long a projection lane's store must be unavailable before the source reports an
+    /// outage (60 s, `GESTA_PROJECTION_OUTAGE_MS`). The next unavailable result at or past
+    /// this age triggers the report. Zero reports the first one. Retries do not change.
+    pub projection_outage: Millis,
     /// Largest JSON value (state, event, reply) stored in one row. Durable Object SQLite refuses
     /// strings over 8 MB; this leaves room for a row's other columns and for the outbox message
     /// (and a view's inbox row) that carries an event.
@@ -184,6 +188,7 @@ impl Default for Limits {
             base_backoff: 1_000,
             max_backoff: 5 * 60 * 1_000,
             breaker_dead: 3,
+            projection_outage: 60_000,
             max_value_bytes: 4_000_000,
             max_message_bytes: 7_000_000,
             lane_bytes: 8_000_000,
@@ -1263,6 +1268,78 @@ impl Object {
         Ok(())
     }
 
+    /// Losing one of these messages would strand a participant, a close walk or a reported
+    /// outage. Inspect the body only when the row would otherwise be dead-lettered.
+    fn must_retry(&self, lane: &str, body: &str) -> bool {
+        if lane.starts_with(decide::DECIDED_LANE) {
+            return true;
+        }
+        match self.address.kind {
+            ObjectKind::Directory | ObjectKind::Run => matches!(
+                serde_json::from_str::<Message>(body),
+                Ok(Message::Control { control: Control::Close { .. } | Control::Closed { .. } })
+            ),
+            ObjectKind::Aggregate
+                if self
+                    .model
+                    .parse_object_name(lane)
+                    .is_some_and(|address| address.kind == ObjectKind::Projection) =>
+            {
+                matches!(
+                    serde_json::from_str::<Message>(body),
+                    Ok(Message::Lane {
+                        event: LaneEvent::Outage { .. } | LaneEvent::Recovered,
+                        ..
+                    })
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Back off without counting an attempt. A projection lane also remembers when its
+    /// store first went away, independently of how far the backoff has advanced.
+    fn lane_unavailable(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        now: Millis,
+        changes: &mut Vec<LaneChange>,
+    ) -> Result<Millis, HostError> {
+        let since = if has_breaker(lane) || lane.starts_with(SINK) {
+            SqlValue::int(now)
+        } else {
+            SqlValue::Null
+        };
+        let rows = conn.query(
+            "INSERT INTO gesta_lanes (lane, unavailable, unavailable_since) VALUES (?1, 1, ?2)
+             ON CONFLICT (lane) DO UPDATE SET unavailable = unavailable + 1,
+               unavailable_since = COALESCE(unavailable_since, excluded.unavailable_since)
+             RETURNING unavailable, unavailable_since, outage_reported",
+            &[lane.into(), since],
+        )?;
+        let row = rows.first().ok_or_else(|| HostError::corrupt("unavailable lane"))?;
+        let cols = Cols::new(row, "lane");
+        let away = u32::try_from(cols.u64(0)?).unwrap_or(u32::MAX);
+        if cols.u64(2)? == 0
+            && let Some(since) = cols.get(1)?.as_u64()
+        {
+            let elapsed = now.saturating_sub(since);
+            if elapsed >= self.limits.projection_outage {
+                conn.exec(
+                    "UPDATE gesta_lanes SET outage_reported = 1 WHERE lane = ?1",
+                    &[lane.into()],
+                )?;
+                self.report_lane(conn, lane, LaneEvent::Outage { since }, now)?;
+                changes.push(LaneChange {
+                    lane: lane.to_string(),
+                    change: Change::Outage { elapsed },
+                });
+            }
+        }
+        Ok(self.limits.backoff(away))
+    }
+
     /// Record a failed attempt at outbox row `id`: wait without counting it (`defer`), back off,
     /// or dead-letter it once it is not `retryable` or out of attempts. `None` if the row is gone.
     fn fail_row(
@@ -1272,7 +1349,7 @@ impl Object {
         now: Millis,
         changes: &mut Vec<LaneChange>,
     ) -> Result<Option<Failed>, HostError> {
-        let LaneFailure { id, ref error, retryable, defer, unavailable } = *failure;
+        let LaneFailure { id, ref error, retryable, defer, unavailable, answered } = *failure;
         let error = error.as_str();
         let rows = conn.query(
             "SELECT target, body, attempts, lane FROM gesta_outbox WHERE id = ?1",
@@ -1280,29 +1357,27 @@ impl Object {
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "outbox row");
-        // A decision's outcome is never given up on: a participant without it stays held.
-        let outcome = cols.str(3)?.starts_with(decide::DECIDED_LANE);
-        let lane = cols.str(3)?.to_string();
+        let lane = cols.str(3)?;
+        if answered && (has_breaker(lane) || lane.starts_with(SINK)) {
+            // A refusal or a wait for a cause breaks an unreported streak. It changes neither
+            // the backoff counter nor an outage the source has already reported.
+            conn.exec(
+                "UPDATE gesta_lanes SET unavailable_since = NULL
+                 WHERE lane = ?1 AND outage_reported = 0 AND unavailable_since IS NOT NULL",
+                &[lane.into()],
+            )?;
+        }
         if let Some(wait) = defer {
             // "Not yet" (the target is full, or refolding): wait, but it is no attempt.
             self.put_off(conn, id, error, now.saturating_add(wait))?;
             return Ok(Some(Failed::Deferred));
         }
         if unavailable {
-            // The target was away: no fault of the message. Back off for as long as it stays
-            // away, 1 s doubling to `max_backoff`.
-            let away = conn.query(
-                "INSERT INTO gesta_lanes (lane, unavailable) VALUES (?1, 1)
-                 ON CONFLICT (lane) DO UPDATE SET unavailable = unavailable + 1
-                 RETURNING unavailable",
-                &[lane.as_str().into()],
-            )?;
-            let away = away.first().map(|row| Cols::new(row, "lane").u64(0)).transpose()?;
-            let away = u32::try_from(away.unwrap_or(1)).unwrap_or(u32::MAX);
-            self.put_off(conn, id, error, now.saturating_add(self.limits.backoff(away)))?;
+            let wait = self.lane_unavailable(conn, lane, now, changes)?;
+            self.put_off(conn, id, error, now.saturating_add(wait))?;
             return Ok(Some(Failed::Unavailable));
         }
-        let open = has_breaker(&lane) && self.breaker_open(conn, &lane)?;
+        let open = has_breaker(lane) && self.breaker_open(conn, lane)?;
         if open && retryable {
             // The breaker is open: nothing more is dead-lettered, and the head waits.
             self.put_off(conn, id, error, now.saturating_add(self.limits.max_backoff))?;
@@ -1333,7 +1408,7 @@ impl Object {
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (lane) DO UPDATE SET stopped_id = excluded.stopped_id,
                    stopped_at = excluded.stopped_at, stopped_error = excluded.stopped_error",
-                &[lane.as_str().into(), id.into(), SqlValue::int(now), error.into()],
+                &[lane.into(), id.into(), SqlValue::int(now), error.into()],
             )?;
             let seq = match serde_json::from_str::<Message>(&body) {
                 Ok(Message::Sink { event, .. }) => event.seq,
@@ -1341,8 +1416,8 @@ impl Object {
                 _ => 0,
             };
             let stopped = LaneEvent::Stopped { seq, error: error.to_string() };
-            self.report_lane(conn, &lane, stopped, now)?;
-            changes.push(LaneChange { lane, change: Change::Stopped });
+            self.report_lane(conn, lane, stopped, now)?;
+            changes.push(LaneChange { lane: lane.to_string(), change: Change::Stopped });
             return Ok(Some(Failed::Dead(DeadLetter {
                 target,
                 message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
@@ -1350,7 +1425,9 @@ impl Object {
                 error: error.to_string(),
             })));
         }
-        if !outcome && (!retryable || attempts >= self.limits.max_attempts) {
+        if (!retryable || attempts >= self.limits.max_attempts)
+            && !self.must_retry(lane, cols.str(1)?)
+        {
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
             conn.exec(
                 "INSERT INTO gesta_dead (target, body, attempts, error, at)
@@ -1367,23 +1444,24 @@ impl Object {
             self.skip_in_place(conn, id, &target, &body, error, now)?;
             // A refusal that ran out of attempts counts toward the lane's breaker. A message
             // refused for good (a cause dead-lettered) is the database answering, not failing.
-            if retryable && has_breaker(&lane) {
+            if retryable && has_breaker(lane) {
                 let row = conn.query(
                     "INSERT INTO gesta_lanes (lane, dead_in_row) VALUES (?1, 1)
                      ON CONFLICT (lane) DO UPDATE SET dead_in_row = dead_in_row + 1
                      RETURNING dead_in_row",
-                    &[lane.as_str().into()],
+                    &[lane.into()],
                 )?;
                 let in_row = row.first().map(|row| Cols::new(row, "lane").u64(0)).transpose()?;
                 if in_row.unwrap_or(0) >= u64::from(self.limits.breaker_dead) {
                     conn.exec(
                         "UPDATE gesta_lanes SET open_since = ?2
                          WHERE lane = ?1 AND open_since IS NULL",
-                        &[lane.as_str().into(), SqlValue::int(now)],
+                        &[lane.into(), SqlValue::int(now)],
                     )?;
                     let opened = LaneEvent::BreakerOpened { error: error.to_string() };
-                    self.report_lane(conn, &lane, opened, now)?;
-                    changes.push(LaneChange { lane: lane.clone(), change: Change::BreakerOpened });
+                    self.report_lane(conn, lane, opened, now)?;
+                    changes
+                        .push(LaneChange { lane: lane.to_string(), change: Change::BreakerOpened });
                 }
             }
             return Ok(Some(Failed::Dead(DeadLetter {
@@ -1416,6 +1494,15 @@ impl Object {
         conn.exec(
             "UPDATE gesta_outbox SET next_at = ?1, last_error = ?2 WHERE id = ?3",
             &[SqlValue::int(at), error.into(), id.into()],
+        )?;
+        Ok(())
+    }
+
+    fn remove_idle_lane(&self, conn: &dyn SqlConn, lane: &str) -> Result<(), HostError> {
+        conn.exec(
+            "DELETE FROM gesta_lanes WHERE lane = ?1 AND unavailable = 0 AND dead_in_row = 0
+               AND unavailable_since IS NULL AND open_since IS NULL AND stopped_id IS NULL",
+            &[lane.into()],
         )?;
         Ok(())
     }
@@ -1473,11 +1560,7 @@ impl Object {
                  WHERE lane = ?1",
                 &[lane.into()],
             )?;
-            conn.exec(
-                "DELETE FROM gesta_lanes WHERE lane = ?1 AND unavailable = 0 AND dead_in_row = 0
-                   AND open_since IS NULL AND stopped_id IS NULL",
-                &[lane.into()],
-            )?;
+            self.remove_idle_lane(conn, lane)?;
             self.report_lane(conn, lane, LaneEvent::Resumed, now)?;
             self.schedule_drain(conn, now)?;
             let change = LaneChange { lane: lane.to_string(), change: Change::Resumed };
@@ -1557,8 +1640,8 @@ impl Object {
         Ok(!rows.is_empty())
     }
 
-    /// `lane`'s target answered a delivery: it is no longer away. One that `applied` something
-    /// (not a skip) also ends the lane's run of dead letters, and closes its breaker.
+    /// A delivered prefix resets backoff. Only a confirmed application (including a duplicate)
+    /// closes a breaker or clears a reported outage.
     fn lane_answered(
         &self,
         conn: &dyn SqlConn,
@@ -1568,30 +1651,41 @@ impl Object {
         changes: &mut Vec<LaneChange>,
     ) -> Result<(), HostError> {
         let rows = conn.query(
-            "SELECT open_since IS NOT NULL FROM gesta_lanes WHERE lane = ?1",
+            "SELECT open_since IS NOT NULL, outage_reported, unavailable_since
+             FROM gesta_lanes WHERE lane = ?1",
             &[lane.into()],
         )?;
         let Some(row) = rows.first() else { return Ok(()) };
-        let was_open = Cols::new(row, "lane").u64(0)? == 1;
+        let cols = Cols::new(row, "lane");
+        let reported = cols.u64(1)? != 0;
         if applied {
             conn.exec(
-                "UPDATE gesta_lanes SET unavailable = 0, dead_in_row = 0, open_since = NULL
-                 WHERE lane = ?1",
+                "UPDATE gesta_lanes SET unavailable = 0, dead_in_row = 0, open_since = NULL,
+                   unavailable_since = NULL, outage_reported = 0 WHERE lane = ?1",
                 &[lane.into()],
             )?;
-            if was_open {
+            if cols.u64(0)? != 0 {
                 self.report_lane(conn, lane, LaneEvent::BreakerClosed, now)?;
                 changes.push(LaneChange { lane: lane.to_string(), change: Change::BreakerClosed });
             }
+            if reported {
+                let elapsed = now.saturating_sub(cols.u64(2)?);
+                self.report_lane(conn, lane, LaneEvent::Recovered, now)?;
+                changes.push(LaneChange {
+                    lane: lane.to_string(),
+                    change: Change::Recovered { elapsed },
+                });
+            }
         } else {
-            conn.exec("UPDATE gesta_lanes SET unavailable = 0 WHERE lane = ?1", &[lane.into()])?;
+            // A database answered a skip. Dropped handler entries never reached the store.
+            let sql = if reported || lane.starts_with(SINK) {
+                "UPDATE gesta_lanes SET unavailable = 0 WHERE lane = ?1"
+            } else {
+                "UPDATE gesta_lanes SET unavailable = 0, unavailable_since = NULL WHERE lane = ?1"
+            };
+            conn.exec(sql, &[lane.into()])?;
         }
-        conn.exec(
-            "DELETE FROM gesta_lanes WHERE lane = ?1 AND unavailable = 0 AND dead_in_row = 0
-               AND open_since IS NULL AND stopped_id IS NULL",
-            &[lane.into()],
-        )?;
-        Ok(())
+        self.remove_idle_lane(conn, lane)
     }
 
     /// Refuse to write once storage reaches the budget ([`Limits::storage_budget`]).
@@ -1828,8 +1922,8 @@ impl Object {
             }
             self.prepare(conn)?;
             for report in reports {
-                // Lanes whose target answered, and whether it applied something other than a
-                // skip.
+                // Account for the delivered prefix before a failure later in the same batch.
+                // Neither SQL skips nor dropped handler entries confirm an application.
                 let mut answered = BTreeMap::<String, bool>::new();
                 for id in &report.delivered {
                     let deleted = conn.query(
@@ -1840,7 +1934,7 @@ impl Object {
                     summary.delivered += 1;
                     // A participant has its outcome: the attempt's row goes once all have.
                     let cols = Cols::new(row, "outbox row");
-                    let skip = is_skipped(cols.str(0)?);
+                    let skip = report.dropped_only || is_skipped(cols.str(0)?);
                     *answered.entry(cols.str(1)?.to_string()).or_default() |= !skip;
                     if cols.str(1)?.starts_with(decide::DECIDED_LANE) {
                         self.told(conn, cols.str(0)?)?;
@@ -2163,6 +2257,7 @@ impl Object {
                 retryable: error.retryable(),
                 defer: error.defer(),
                 unavailable: false,
+                answered: false,
             };
             // A local lane has no breaker: nothing changes that a drain would report.
             let failed = self.fail_row(conn, &failure, now, &mut Vec::new())?;
@@ -3066,7 +3161,9 @@ impl Object {
                     return Err(HostError::Identity { expected: self.name.clone(), found });
                 }
                 if schema < SCHEMA_VERSION {
-                    for (_, statements) in UPGRADES.iter().filter(|(to, _)| *to > schema) {
+                    for (_, statements) in
+                        UPGRADES.iter().filter(|(from, _)| from.contains(&schema))
+                    {
                         for statement in *statements {
                             conn.exec(statement, &[])?;
                         }

@@ -27,6 +27,8 @@ pub(crate) const STORAGE: &str = "/storage";
 pub(crate) const PULL: &str = "/pull";
 /// A run: start it, or another round over a complete one (the admin route).
 pub(crate) const BEGIN: &str = "/begin";
+/// Close a completed rewrite run without sending its input.
+pub(crate) const CLOSE: &str = "/close";
 /// A run: where it stands.
 pub(crate) const RUN: &str = "/run";
 /// Wake an object (an aggregate upgrades, lists itself and starts any discovery it needs).

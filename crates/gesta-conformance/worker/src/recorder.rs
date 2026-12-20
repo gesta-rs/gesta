@@ -74,6 +74,7 @@ impl DurableObject for Recorder {
             None,
         )?;
         sql.exec("CREATE TABLE IF NOT EXISTS refused (key TEXT PRIMARY KEY)", None)?;
+        sql.exec("CREATE TABLE IF NOT EXISTS unavailable (stream TEXT PRIMARY KEY)", None)?;
         let url = req.url()?;
         let param =
             |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
@@ -85,6 +86,18 @@ impl DurableObject for Recorder {
             (Method::Get, "/held") => {
                 let stream = param("stream").unwrap_or_default();
                 Response::from_json(&held(&sql, &stream)?)
+            }
+            (Method::Post, "/down") => {
+                let Some(stream) = param("stream") else {
+                    return Response::error("stream is required", 400);
+                };
+                let query = if param("down").as_deref() == Some("false") {
+                    "DELETE FROM unavailable WHERE stream = ?"
+                } else {
+                    "INSERT OR IGNORE INTO unavailable (stream) VALUES (?)"
+                };
+                sql.exec(query, vec![SqlStorageValue::String(stream)])?;
+                Response::from_json(&serde_json::json!({}))
             }
             (Method::Post, "/refuse") => {
                 let Some(key) = param("key") else {
@@ -103,11 +116,17 @@ impl DurableObject for Recorder {
     }
 }
 
-/// A handler's call: refused whole (`422`) if it holds a refused key; else each entry kept
-/// once, and each rewrite applied (a `null` new drops the entry).
+/// A batch for a down stream gets `503`. A refused key rejects the whole batch with `422`.
+/// Otherwise keep each entry once and apply each rewrite (a `null` new drops the entry).
 fn post(sql: &SqlStorage, body: &Json) -> Result<Response> {
     let items = |name: &str| body.get(name).and_then(Json::as_array).cloned().unwrap_or_default();
     let (entries, rewrites) = (items("entries"), items("rewrites"));
+    if let Some(stream) = entries.first().and_then(|e| e.get("stream")).and_then(Json::as_str) {
+        let found = sql.exec("SELECT 1 FROM unavailable WHERE stream = ?", vec![stream.into()])?;
+        if found.raw().next().is_some() {
+            return Response::error("recorder unavailable", 503);
+        }
+    }
     for item in entries.iter().chain(&rewrites) {
         let key = item.get("key").and_then(Json::as_str).unwrap_or_default().to_string();
         let found = sql.exec("SELECT 1 FROM refused WHERE key = ?", vec![key.into()])?;
