@@ -59,6 +59,12 @@ Nothing about a socket lives in the object's memory. A hibernated object is evic
 open; the next message, alarm or request wakes it, and it finds its sockets with `getWebSockets()`. The
 object answers `ping` with `pong` through the runtime's auto-response, which does not wake it.
 
+A deploy restarts each object on the new version and keeps its sockets. The new instance finds
+them the same way, each with the cursor and deadline its attachment holds, so a socket keeps
+the maximum age it opened with. Its next pass compares each cursor with the point, revision
+included, so a socket that outlives a refold hears the new revision's state. `Memory::upgrade`
+keeps sockets the same way.
+
 `export_model!` implements all three socket handlers, because the trait's defaults panic. Any message
 other than `ping` closes the socket with `1003`. Every socket call goes through bindings that return
 `Result`.

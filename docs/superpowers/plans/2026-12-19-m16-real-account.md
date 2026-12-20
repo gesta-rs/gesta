@@ -1892,12 +1892,16 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - If Durable Object rows written are already 10,000 or more, stop: the day's runs wait for
     tomorrow (UTC).
   - Otherwise note the "before" figures in the draft record.
+  - The Durable Object figure reads low, even 0, while writes are fresh (day 1: 0 for 20
+    minutes after the runs wrote). Read the gate before anything runs that day, or after 20
+    quiet minutes.
 
 - [ ] **Run.** Follow the day's task.
 
 - [ ] **Observe.** Read `usage` once its figures stop moving: twice, ten minutes apart, until
   they agree. Record observed = after − before, account-wide and for each stage (`--stage`),
-  beside the measured figure.
+  beside the measured figure. On day 1 they agreed about 15 minutes after the last write. Read
+  `--stage` before the stage is destroyed: its share needs the stage's namespaces.
 
 - [ ] **Clean up.** For every stage the day used:
   1. Run `destroy --stage S --yes`. A bank stage first needs
@@ -1914,7 +1918,7 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
 
 ### Task 17: day 1, runs 1 and 2
 
-- [ ] **Run 1, the class lifecycle.**
+- [x] **Run 1, the class lifecycle.**
   ```bash
   cargo test -p gesta-iac-cloudflare --test live durable_object_classes -- --ignored --nocapture
   ```
@@ -1923,7 +1927,7 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - Where the real API differs from the fake (`tests/support/mod.rs`), change the fake to
     match, and run `cargo test -p gesta-iac-cloudflare --test providers`.
 
-- [ ] **Run 2, deploy `m16w`.**
+- [x] **Run 2, deploy `m16w`.**
   ```bash
   mask() { sed -E 's#[a-z0-9-]+\.workers\.dev#<subdomain>.workers.dev#g'; }
   BANK_ARCHIVE_KEEP=4 BANK_SEGMENT_ROWS=5 BANK_WATCH_MAX_SOCKETS=200 BANK_ROW_LOG=1 \
@@ -1932,14 +1936,14 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   chmod 600 "$SCRATCH/m16w.url"
   ```
 
-- [ ] **Tail the stage's Worker** in the background, to a file that is never printed:
+- [x] **Tail the stage's Worker** in the background, to a file that is never printed:
   ```bash
   cf() { printf 'url = "https://api.cloudflare.com/client/v4/accounts/%s%s"\nheader = "Authorization: Bearer %s"\n' "$CLOUDFLARE_ACCOUNT_ID" "$1" "$CLOUDFLARE_API_TOKEN" | curl -sS -K -; }
   script=$(cf /workers/scripts | jq -r '.result[].id | select(startswith("bank-m16w-api-"))')
   npx wrangler@4 tail "$script" --format json > "$SCRATCH/m16w-tail.jsonl" 2> "$SCRATCH/m16w-tail.err"
   ```
 
-- [ ] **Run the suites.** Read the URL from the file, without echoing it, and take
+- [x] **Run the suites.** Read the URL from the file, without echoing it, and take
   `BANK_ACCESS_KEY` from `.env`:
   ```bash
   set -a; . ./.env; set +a; export BANK_URL=$(cat "$SCRATCH/m16w.url")
@@ -1949,7 +1953,7 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   ```
   `moves` runs on day 2, on run 4's stage: with it, run 2 comes too close to 50,000 rows.
 
-- [ ] **Hold watches across a redeploy.**
+- [x] **Hold watches across a redeploy.**
   - Start the test in the background:
     ```bash
     BANK_WATCH_REDEPLOY=600 cargo test -p bank-e2e --test watch watches_resume_across_a_redeploy -- --ignored --nocapture
@@ -1957,13 +1961,15 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - When it prints "deploy the stage again now", deploy with `BANK_WATCH_MAX_AGE_MS=3000` added
     to the knobs above, through `mask`.
   - Record the closes it prints.
+  - On the account no close comes: a deploy keeps the sockets, and the test deposits until its
+    window ends (282 deposits in 600 s on day 1). A repeat there uses `BANK_WATCH_REDEPLOY=120`.
 
-- [ ] **Resume past the maximum age.**
+- [x] **Resume past the maximum age.**
   ```bash
   BANK_WATCH_MAX_AGE_MS=3000 cargo test -p bank-e2e --test watch a_watch_resumes_past_its_maximum_age -- --ignored
   ```
 
-- [ ] **Read the tail** once activity stops (`$SCRATCH/m16w-tail.jsonl`). Print aggregates only.
+- [x] **Read the tail** once activity stops (`$SCRATCH/m16w-tail.jsonl`). Print aggregates only.
   - The rows lines:
     ```bash
     jq -r '.logs[]?.message[]? | strings | select(startswith("{\"gesta\":\"rows\""))' "$SCRATCH/m16w-tail.jsonl" \
@@ -1980,7 +1986,7 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
     instance. The gap since the object's previous line bounds how long it lasted idle. Print
     the gaps' minimum, median and maximum, not the objects.
 
-- [ ] **Observe and clean up** (Task 16), for stage `m16w` and the class test's prefix.
+- [x] **Observe and clean up** (Task 16), for stage `m16w` and the class test's prefix.
 
 ### Task 18: day 2, runs 3 (Postgres on Neon) and 4 (remote state)
 

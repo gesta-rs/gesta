@@ -79,10 +79,14 @@ key is a bearer token, so the bank is watched from native code.
 | Code | Reason | What the client does |
 |---|---|---|
 | `4001` | `reauthorize`: the socket reached `GESTA_WATCH_MAX_AGE_MS` | resume from its cursor; the Worker checks access again |
-| `1001` | the object is going away (an update) | resume from its cursor |
+| `1001` | the object is going away | resume from its cursor |
 | `1006` | the connection dropped, with no close frame | resume from its cursor |
 | `1011` | a send or a push pass failed | resume from its cursor |
 | `1003` | the client sent something other than `ping` | fix the client; a watch takes only `ping` |
+
+A deploy closes nothing. Each object restarts on the new version and keeps its sockets, and
+each socket keeps the maximum age it opened with. The next frames come from the new version,
+a new revision's state included.
 
 Send `ping` every 30 s or so to keep idle connections open through proxies. The object answers
 `pong` without waking.

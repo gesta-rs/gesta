@@ -1512,12 +1512,12 @@ impl Inner {
                 let model = self.model.clone();
                 let limits = self.limits;
                 match host(model.clone(), object, limits, &self.vault) {
+                    // It keeps its sockets, as a deploy on Cloudflare keeps them.
                     Ok(next) => {
                         let slot = self.slot(object)?;
                         slot.object = next;
                         slot.model = model;
                         slot.next = None;
-                        slot.drop_connections();
                     }
                     // The new build no longer hosts it: orphaned, as on Cloudflare.
                     Err(_) => {
@@ -2219,8 +2219,10 @@ impl Memory {
 
     /// Deploy a new version of the model over the same storage. Objects it no longer hosts are
     /// orphaned, as a removed consumer's Durable Objects are on Cloudflare: kept, unreachable,
-    /// and found as they were by a later build that hosts them again. Every socket is dropped
-    /// (`1006`), as a Worker reload drops hibernated sockets.
+    /// and found as they were by a later build that hosts them again. An object the new build
+    /// hosts keeps its sockets, as a deploy on Cloudflare keeps hibernated sockets: each keeps
+    /// its attachment, cursor and deadline alike, and hears the new build's next pass. An
+    /// orphan's sockets are dropped (`1006`).
     pub fn upgrade(&self, model: Model) {
         let mut inner = self.inner.borrow_mut();
         let model = Arc::new(model);
@@ -2234,7 +2236,6 @@ impl Memory {
         let orphans = std::mem::take(&mut inner.orphans);
         for (name, mut slot) in objects.into_iter().chain(orphans) {
             slot.next = None;
-            slot.drop_connections();
             match host(model.clone(), &name, limits, &vault) {
                 Ok(object) => {
                     slot.object = object;
@@ -2242,6 +2243,7 @@ impl Memory {
                     inner.objects.insert(name, slot);
                 }
                 Err(_) => {
+                    slot.drop_connections();
                     inner.orphans.insert(name, slot);
                 }
             }

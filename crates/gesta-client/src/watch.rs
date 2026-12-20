@@ -1,18 +1,22 @@
 //! Watches over WebSockets: `GET /watch/view/{view}/{key}` and
 //! `GET /watch/aggregate/{aggregate}/{id}` (where the Worker enables them).
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use gesta_core::{Address, ObjectKind};
 use gesta_host::Token;
 use gesta_host::watch::{Cursor, Frame, Mode, PING, PONG, RECONNECT, Reader, Watch, Watcher};
+use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 
 use crate::{Answer, Error, Http, failed, header, segment, shorten};
 
@@ -119,7 +123,7 @@ impl HttpWatcher {
         if let Some(authorization) = &self.authorization {
             request.headers_mut().insert("authorization", header(authorization)?);
         }
-        match connect_async(request).await {
+        match connect_async_tls_with_config(request, None, false, connector(&url)?).await {
             Ok((socket, _)) => Ok(socket),
             Err(tungstenite::Error::Http(response)) => {
                 let status = response.status().as_u16();
@@ -251,7 +255,49 @@ fn close_of(frame: Option<CloseFrame>) -> (u16, String) {
     }
 }
 
+/// What a socket to `url` connects through: the shared TLS config for `wss`, none for `ws`.
+fn connector(url: &str) -> Result<Option<Connector>, Error> {
+    match url.starts_with("wss:") {
+        true => Ok(Some(Connector::Rustls(tls()?))),
+        false => Ok(None),
+    }
+}
+
+/// The TLS config every `wss` socket shares, built at the first. Given none, tokio-tungstenite
+/// builds one per socket, reading the platform's root certificates each time on the caller's
+/// runtime (about 100 ms on macOS): 200 watches opened at once on one thread stalled for
+/// seconds, and Cloudflare closed most of them mid-handshake.
+fn tls() -> Result<Arc<ClientConfig>, Error> {
+    static TLS: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    let built = TLS.get_or_init(|| {
+        let found = rustls_native_certs::load_native_certs();
+        let mut roots = RootCertStore::empty();
+        let (added, _) = roots.add_parsable_certificates(found.certs);
+        if added == 0 {
+            return Err(format!("no native root certificates: {:?}", found.errors));
+        }
+        Ok(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+    });
+    built.clone().map_err(Error::Transport)
+}
+
 /// `/watch/…` of a watch's URL, for errors: the host stays out of them.
 fn path_of(url: &str) -> String {
     url.find("/watch/").and_then(|at| url.get(at..)).unwrap_or(url).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_wss_watch_shares_one_tls_config() {
+        let (Ok(Some(Connector::Rustls(first))), Ok(Some(Connector::Rustls(second)))) =
+            (connector("wss://a.example/watch"), connector("wss://b.example/watch"))
+        else {
+            panic!("a wss watch connects through rustls");
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(matches!(connector("ws://127.0.0.1:8787/watch"), Ok(None)));
+    }
 }

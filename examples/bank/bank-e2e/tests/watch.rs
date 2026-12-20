@@ -418,6 +418,13 @@ async fn watches_resume_across_a_redeploy() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     println!("closes seen, in order: {closes:?}");
+    if !redeployed(&closes) {
+        // On Cloudflare a deploy restarts the objects and keeps their hibernated sockets.
+        println!(
+            "no close but a maximum age's in {wait} s, over {deposits} deposits: the sockets \
+             outlived the deploy, or none happened (the tail's fresh lines tell which)"
+        );
+    }
     assert!(versions.windows(2).all(|w| w[0] < w[1]), "{versions:?}");
     assert_contiguous(&seen, 0);
     assert_eq!(seen.last().map(|(position, _)| *position), Some(2 + deposits));

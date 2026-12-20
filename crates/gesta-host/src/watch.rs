@@ -139,8 +139,8 @@ pub const PING: &str = "ping";
 pub const PONG: &str = "pong";
 /// Close code: the server went away (a restart).
 pub const GOING_AWAY: u16 = 1001;
-/// Close code a client reports for a socket dropped without a close frame: a Worker reload
-/// or a deploy drops hibernated sockets so.
+/// Close code a client reports for a socket dropped without a close frame: a lost network or
+/// `wrangler dev`'s reload drops sockets so. A deploy on Cloudflare keeps hibernated sockets.
 pub const LOST: u16 = 1006;
 /// Close code: a send or the pass failed. The client reconnects with its cursor.
 pub const FAILED: u16 = 1011;

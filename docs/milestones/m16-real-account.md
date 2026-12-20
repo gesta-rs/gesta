@@ -142,6 +142,48 @@ Results:
 
   About 159,000 rows over four days. Day 1 counts the redeploy test at about 2,000, and day 2
   the state Worker at about 1,500.
+- **Day 1 on the account**, 2026-12-20 (UTC), runs 1 and 2. The gate read 0 rows written at
+  04:23.
+  - **Run 1, the class lifecycle**, passed in 13 s. The counter read 1, 3, 4, 5, 6, 7 and 8 over
+    seven deploys (a rename, then a transfer). The destroy succeeded and nothing was left.
+    Against M17's four questions:
+    - a source may send `transferred` while its code still exports the class: the answer notes
+      `tombstone_class_still_in_code` and commits the transfer;
+    - the upload that commits a transfer may bind the class at its target with `script_name`:
+      it answered 200, and the counter kept counting;
+    - `removable_entries` listed a tombstone only once it was stale and its class was gone from
+      the code (`Counter`, at the rename's third deploy), never while its class was in code;
+    - what a repeated `transferred` tombstone gets after its commit stays open: no deploy
+      uploaded the source after its commit.
+
+    The fake account (`tests/support/exports.rs`) answers the same on every field gesta reads.
+    The real `info` entries add a `namespace_id`, and a `transfer_receive_cleanup_complete` note
+    when the target drops `transfer_from`. gesta reads neither.
+  - **Run 2, stage `m16w`.** The deploy created 6 resources. `bank` (7 tests), `payments` (6)
+    and `sealing` (4) passed. `watch` failed 1 of 7: one of 200 watches opened at once was cut
+    off mid-handshake (Findings). With the client fixed, all 7 passed: 200 watchers opened in
+    4.7 s, one deposit reached all of them in 145 ms, and the 201st was refused with 503.
+  - **A deploy keeps the sockets.** The redeploy test held a state watch and an events watch
+    while the stage was deployed again with `BANK_WATCH_MAX_AGE_MS=3000`. In the tail, each of
+    the account's 6 objects starts a fresh instance on the new version 41 s after the test's
+    first deposit. Neither watch saw a close in 600 s, and every frame of 282 deposits arrived
+    in order. M14's question, a close with 1001 or a drop with 1006, has the answer neither.
+    Sockets opened before the deploy kept their old deadline, which their attachment holds.
+  - **Past the maximum age**, on the redeployed stage, the watch closed with 4001
+    `reauthorize`, resumed, and saw 26 frames over 25 deposits, in order.
+  - **Rows**: 66,620 Durable Object rows written, all stage `m16w`'s, and 1,660 D1 rows
+    (`usage`, settled at 05:08, confirmed at 05:18). Measured for the day: about 43,900. The
+    redeploy test made 282 deposits where the rehearsal made about 50 (at least 11,665 rows in
+    the tail for its account), and the watch suite ran twice.
+  - **The tail** (lower bounds: it drops lines under load) logged 19,694 billed rows over 2,402
+    calls, 17,535 rows and 661 alarms in the bank and 1,498 in the recorder. No `socket` line
+    wrote a row.
+  - **Idle objects.** Outside the deploy, 19 objects started a fresh instance after a gap. The
+    gaps before them were 2 s at the least, 27 s at the median and 815 s at most. Lines the
+    tail dropped can only lengthen a gap, so each is an upper bound on how long its object sat
+    idle.
+  - **Cleanup.** `destroy` deleted the 6 resources, `nuke --stage m16w` found nothing, and no
+    resource remains under `bank-m16w-` or the class test's `smoke-c…-` prefix.
 - **What a statement writes**, by a probe Durable Object under `wrangler dev`:
   - `CREATE TABLE` 2 rows with a rowid key, 3 with a text or composite key (its index), 2 with
     `WITHOUT ROWID`;
@@ -179,9 +221,58 @@ Results:
     fails;
   - the empty report of a node that recorded the pass answered in the delivery's reply, as first
     built: `memory_conforms_under_faults` fails (below).
+- **Mutation checks** of day 1's fixes, the same way:
+  - `wss` given no connector, as before: `every_wss_watch_shares_one_tls_config` fails;
+  - `Memory::upgrade` dropping a hosted object's sockets again:
+    `a_deploy_keeps_sockets_and_each_hears_the_new_revision` fails (the socket closed with 1006);
+  - the explorer's rollout step dropping them again:
+    `watchers_keep_their_sockets_through_a_rollout_under_every_schedule` fails on its default
+    schedule (the total's watch ends at 1.2);
+  - the watch oracle reading the point first, in a transaction that commits: the same scenario
+    fails, on the frames at 1.3 and 2.3 (below).
 
 Findings:
 
+- **gesta-client built a TLS config for every socket.** Given no connector, tokio-tungstenite's
+  `connect_async` builds a rustls config per connection, and reads the platform's root
+  certificates for it: 150 roots, 105 ms on macOS. It reads them on the caller's runtime, after
+  TCP connects and before the ClientHello. A `#[tokio::test]` runtime has one thread, so 200
+  watches opened at once spent about 21 s in those reads while their connections waited
+  mid-handshake, and Cloudflare closed most of them. A probe against `m16w` opened 65 of 200 in
+  167 s that way: 108 failed with `tls handshake eof`, 19 timed out, 4 were reset and 4 closed
+  without `close_notify`. With one config built once, it opened 200 of 200 in 4.4 s. Every
+  `wss` watch now shares one config, built at the first; `every_wss_watch_shares_one_tls_config`
+  fails with the connector taken away. `wrangler dev` serves `ws`, which never reached the TLS
+  branch.
+- **Fresh Durable Object figures from the Analytics API disagree.** Within one request, six
+  equivalent queries of `durableObjectsPeriodicGroups` (grouped by namespace, date, five minutes
+  or hour; at most 1,000 or 10,000 groups) answered from 0 to 18,252 rows written, and a query
+  that answered 3,979 answered no groups a minute later. `usage` read 0 for 20 minutes after the
+  runs wrote. All six agreed, at 66,620, about 15 minutes after the last write. D1's figure held
+  from its first read. A gate read while a day's writes are fresh can read low, so it is read
+  before the day's first run, or after 20 quiet minutes.
+- **Memory dropped sockets at a deploy; Cloudflare keeps them.** `Memory::upgrade`, and the
+  explorer's rollout step, dropped every socket with 1006, "as a Worker reload drops hibernated
+  sockets". That is what `wrangler dev` does. On the account a deploy restarts each object, and
+  the new instance takes over its sockets. Memory now keeps them for every object the new build
+  hosts, and drops only an orphan's. `state_push` compares a socket's cursor with the point,
+  revision included, so a socket that outlives a refold hears the new revision:
+  `a_deploy_keeps_sockets_and_each_hears_the_new_revision`. The reconnect after a drop keeps its
+  own test, `a_watcher_back_on_a_new_revision_hears_it_whatever_its_version`, which drops the
+  socket by hand. The close-code tables no longer give an update as 1001's cause.
+- **The watch oracle refolded what it observed.** After each transaction of a watched object,
+  memory records the state at its point, the oracle state frames are checked against. It read
+  the point, then the state, in a transaction that committed. A read of a view the new build
+  must refold refolds it inline, so the oracle refolded the key itself, and filed the new
+  revision's state under the old revision's point. The rollout scenario found it at once: the
+  total took a delivery on the old build (1.3, correct), then the new build, and the oracle
+  recorded `[16,3]` at 1.3 and never recorded 2.3. The oracle now reads the state, then the
+  point, and rolls its read back. No watched object had ever run a new build over a stored old
+  revision: every socket dropped at an upgrade.
+- **The redeploy test waits out its window on the account.** It deposits every 2 s until each
+  watch sees a close that is not its maximum age's. None comes on the account, so it ran its
+  600 s and made 282 deposits. It now says so when it ends. The objects restarted 41 s in, so
+  120 s is enough there.
 - **A node that records a pass must report through its outbox.** As first built, an inner node
   whose children were all skipped recorded the pass and answered `empty` in the delivery's reply.
   A lost acknowledgement lost the answer. The redelivered pass found the pass recorded and

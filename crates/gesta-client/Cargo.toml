@@ -13,6 +13,8 @@ futures-util = { workspace = true, features = ["sink"] }
 gesta-core = { workspace = true }
 gesta-host = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 tokio = { workspace = true, features = ["net", "time"] }
 tokio-tungstenite = { workspace = true }
 serde = { workspace = true }

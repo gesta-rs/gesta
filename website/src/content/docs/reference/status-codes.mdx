@@ -128,7 +128,7 @@ A watch that upgraded ends with a WebSocket close code, not a status:
 | code | reason | cause | the client |
 |---|---|---|---|
 | `4001` | `reauthorize` | the socket reached `GESTA_WATCH_MAX_AGE_MS` (1 h) | resumes from its cursor |
-| `1001` | going away | the object is shutting down, for an update or an eviction | resumes from its cursor |
+| `1001` | going away | the object is shutting down; a deploy and an eviction keep its sockets open | resumes from its cursor |
 | `1006` | none | the connection dropped without a close frame | resumes from its cursor |
 | `1011` | `send failed`, or the pass's error | a frame could not be sent, or the push pass failed | resumes from its cursor |
 | `1003` | `a watch accepts only ping` | the client sent something other than `ping` | stops |
