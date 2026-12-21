@@ -1,4 +1,6 @@
 /target
+/scripts/__pycache__/
+/examples/first-project/Cargo.lock
 **/target
 # worker-build output
 **/build/

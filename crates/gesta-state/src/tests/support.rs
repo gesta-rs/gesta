@@ -1,12 +1,12 @@
 //! Requests to one stage, `app/test`, of an in-process store.
-#![allow(dead_code)]
 
-use gesta_state::http::{Method, Request, Response};
-use gesta_state::server::Server;
-use gesta_state::wire::{ErrorBody, Lease, RowsPage};
-use gesta_state::{PROTOCOL, encode_segment};
 use serde::de::DeserializeOwned;
 use serde_json::json;
+
+use crate::http::{Method, Request, Response};
+use crate::server::Server;
+use crate::wire::{ErrorBody, Lease, RowsPage};
+use crate::{PROTOCOL, encode_segment};
 
 pub const TOKEN: &str = "test-token";
 

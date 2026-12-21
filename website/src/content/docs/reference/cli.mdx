@@ -207,9 +207,11 @@ usage: <program> state init [--state STORE] [--write FILE] [--history-days N] [-
 
 state init deploys the state Worker for STORE, cloudflare or cloudflare:NAME (--state, else
 GESTA_STATE, else the program's default): the script gesta-state[-NAME] on the account
-CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). It builds
-gesta-state-worker with worker-build. The Worker's token is GESTA_STATE_TOKEN from the
-environment or a secret source; --write FILE makes a new one and appends it to that dotenv file.
+CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). Cargo resolves
+gesta-state-worker at the exact version of gesta-iac-cloudflare. For local development, set
+GESTA_STATE_WORKER_DIR to the Worker crate directory instead. Both use worker-build.
+The Worker's token is GESTA_STATE_TOKEN from the environment or a secret source; --write FILE
+makes a new one and appends it to that dotenv file after a successful build, before upload.
 Running init again upgrades the Worker in place; every stage's state stays.
 
 state list prints every stage the store has seen: its rows, its live lease, and where it moved.

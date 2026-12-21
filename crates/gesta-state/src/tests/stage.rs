@@ -1,13 +1,12 @@
 //! The store's protocol over HTTP requests, run in process on rusqlite: the same routing, auth and
 //! SQL the Worker runs.
 
-mod support;
-
-use gesta_state::PROTOCOL;
-use gesta_state::http::{Method, Request};
-use gesta_state::wire::{Broken, Lease, RowsPage, Stages, Summary, Version};
 use serde_json::json;
-use support::*;
+
+use super::support::*;
+use crate::PROTOCOL;
+use crate::http::{Method, Request};
+use crate::wire::{Broken, Lease, RowsPage, Stages, Summary, Version};
 
 #[test]
 fn the_version_needs_no_token() {
@@ -297,7 +296,7 @@ fn bad_input_is_refused_before_anything_is_written() {
     assert_eq!(take(&server, "", "n1", 60_000).status, 400);
     assert_eq!(take(&server, &"h".repeat(257), "n1", 60_000).status, 400);
     let token = token(&server, "a", "n1");
-    let big = vec![0u8; gesta_state::MAX_VALUE_BYTES + 1];
+    let big = vec![0u8; crate::MAX_VALUE_BYTES + 1];
     let response = put(&server, token, "r1", "web", &big);
     assert_eq!(response.status, 413);
     assert_eq!(error(&response).error, "too_large");

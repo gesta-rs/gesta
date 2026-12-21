@@ -1,0 +1,11 @@
+[package]
+name = "first-infra"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+first-domain.workspace = true
+gesta-iac.workspace = true
+gesta-iac-cloudflare.workspace = true
+tokio = { version = "1", features = ["macros", "rt"] }

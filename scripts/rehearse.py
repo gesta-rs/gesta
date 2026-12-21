@@ -1,0 +1,136 @@
+"""Run the installation example outside the checkout, against staged or published crates."""
+
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from threading import Thread
+import tomllib
+from urllib.parse import urlsplit
+
+from release import ROOT, packages, release_names
+
+
+class Registry(BaseHTTPRequestHandler):
+    """Serve only staged Gesta crates. Cargo fetches all other packages from crates.io."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        if path == "/config.json":
+            data = json.dumps({"dl": f"{self.server.url}/crates/{{crate}}/{{crate}}-{{version}}.crate"}).encode()
+        elif match := re.fullmatch(r"/ge/st/(gesta-[a-z-]+)", path):
+            file = self.server.directory / "index/ge/st" / match[1]
+            if not file.is_file():
+                return self.send_error(404)
+            data = file.read_bytes() + b"\n"
+        elif match := re.fullmatch(r"/crates/gesta-[a-z-]+/(gesta-[a-z-]+-[0-9.]+\.crate)", path):
+            file = self.server.directory / match[1]
+            if not file.is_file():
+                return self.send_error(404)
+            data = file.read_bytes()
+        else:
+            host = "static.crates.io" if path.startswith("/crates/") else "index.crates.io"
+            self.send_response(302)
+            self.send_header("Location", f"https://{host}{path}")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", '"staged"')
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@contextmanager
+def registry(directory, home):
+    if not directory:
+        yield
+        return
+    with ThreadingHTTPServer(("127.0.0.1", 0), Registry) as server:
+        server.directory = directory
+        server.url = f"http://127.0.0.1:{server.server_port}"
+        (home / "config.toml").write_text(
+            '[source.crates-io]\nreplace-with = "rehearsal"\n'
+            f'[source.rehearsal]\nregistry = "sparse+{server.url}/"\n')
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def consumer(work, directory, dev):
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    version = workspace["package"]["version"]
+    minimum = workspace["package"]["rust-version"]
+    if directory:
+        from publish import artifacts
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        artifacts(directory, f"v{version}", commit, packages())
+    home = work / "cargo"
+    home.mkdir()
+    app = work / "first-project"
+    shutil.copytree(ROOT / "examples/first-project", app, ignore=shutil.ignore_patterns(
+        "Cargo.lock", "target", "build", "node_modules", ".env*", ".gesta", ".wrangler", ".dev.vars*"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ("CLOUDFLARE_", "GESTA_", "CARGO_REGISTR", "CARGO_TARGET_DIR", "FIRST_"))}
+    env.update(CARGO_HOME=str(home), CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
+               RUSTUP_TOOLCHAIN=f"{minimum}.0", CARGO_TERM_QUIET="true")
+
+    def cargo(*args, cwd=app, capture=False):
+        print("cargo", *args, flush=True)
+        return subprocess.run(["cargo", *args], cwd=cwd, env=env, check=True,
+                              stdout=subprocess.PIPE if capture else None).stdout
+
+    with registry(directory, home):
+        cargo("test", "-p", "first-domain")
+        cargo("check", "-p", "first-worker", "--target", "wasm32-unknown-unknown")
+        cargo("build", "-p", "first-infra")
+        # Also resolve packages the example does not need, including the Worker that state init fetches.
+        probe = work / "probe"
+        (probe / "src").mkdir(parents=True)
+        names = sorted(release_names(workspace))
+        (probe / "Cargo.toml").write_text(
+            f'[package]\nname="consumer"\nversion="0.0.0"\nedition="2024"\nrust-version="{minimum}"\n'
+            '[workspace]\n[dependencies]\n' + ''.join(f'{n}="={version}"\n' for n in names))
+        shutil.copyfile(ROOT / "scripts/state_bundle.rs", probe / "src/main.rs")
+        metadata = json.loads(cargo("metadata", "--format-version=1", cwd=probe, capture=True))
+        found = [p for p in metadata["packages"] if p["name"].startswith("gesta-")]
+        if sorted(p["name"] for p in found) != names or any(
+                p["version"] != version or not (p["source"] or "").startswith("registry+") or
+                not Path(p["manifest_path"]).is_relative_to(home) for p in found):
+            raise ValueError("consumer did not resolve the exact release set from the registry")
+        env["CARGO_TARGET_DIR"] = str(app / "target")
+        cargo("check", "--features", "gesta-memory/postgres,gesta-cloudflare/postgres", cwd=probe)
+        cargo("check", "-p", "first-worker", "--features", "gesta-cloudflare/postgres",
+              "--target", "wasm32-unknown-unknown")
+        state = next(p for p in found if p["name"] == "gesta-state")
+        shutil.copytree(Path(state["manifest_path"]).parent, work / "state-tests")
+        cargo("test", cwd=work / "state-tests")
+        if dev:
+            from smoke import smoke
+            cargo("build", cwd=probe)
+            del env["CARGO_TARGET_DIR"]
+            smoke(app, work, env)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--staged", type=Path)
+    source.add_argument("--published", action="store_true")
+    parser.add_argument("--dev", action="store_true", help="also run both Workers locally")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="gesta-consumer-") as temp:
+        consumer(Path(temp).resolve(), args.staged, args.dev)

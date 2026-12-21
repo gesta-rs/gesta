@@ -300,7 +300,8 @@ never ran there. Each run was planned as one large day.
 *Why.* Gesta builds only from this repository: no crate is published, and `state init` builds the
 state Worker from the workspace (M9).
 
-- The crates published to crates.io at a 0.x version, from CI on a tag.
+- One version for all public crates. Review a release-plz PR, bootstrap `0.1.0` locally, then
+  publish later releases from CI with crates.io Trusted Publishing. Tag only after verification.
 - `state init` builds the state Worker from the published crate.
 - Versioning, release notes and pull request conventions in AGENTS.md.
 - The README and the install page written for a project outside this repository.

@@ -27,6 +27,34 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 > next is in [`docs/PLAN.md`](docs/PLAN.md), and each finished milestone's record in
 > [`docs/milestones/`](docs/milestones/).
 
+## Start a new project
+
+**The first release is pending.** The `0.1.0` crates are not yet available on crates.io.
+To run Gesta today, use the [checkout commands](#run-from-a-checkout) below.
+
+After release, copy [`examples/first-project`](examples/first-project/) outside this repository
+or extract just that directory from the release archive. It is a private Cargo workspace. Its
+[manifest](examples/first-project/Cargo.toml) pins each Gesta dependency to `=0.1.0` from
+crates.io. Its only path dependency is its own domain.
+
+```bash
+mkdir booking && cd booking
+curl -fsSL https://github.com/nrf110/gesta/archive/refs/tags/v0.1.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.1.0/examples/first-project
+cargo test -p first-domain
+FIRST_ACCESS_KEY=local-only cargo run -p first-infra -- dev --stage local --port 8787
+```
+
+The [model](examples/first-project/domain/src/lib.rs) books one seat at a time. Its
+[story](examples/first-project/domain/tests/booking.rs) checks that a second booking fails.
+The [Worker](examples/first-project/worker/src/lib.rs) serves commands and reads. The
+[infra program](examples/first-project/infra/src/main.rs) runs it locally or deploys it.
+
+[Install](https://nrf110.github.io/gesta/start/install/) shows the toolchain, how to send a
+command and read after it, and how to set up a test deployment. Use `local-only` only with
+`dev`. Stop it with Ctrl+C. For a deployed stage, run
+`cargo run -p first-infra -- destroy --stage "$stage"` from the directory that deployed it.
+
 ## Documentation
 
 The docs site is at **https://nrf110.github.io/gesta/**: a tutorial that builds the bank example, the
@@ -40,10 +68,12 @@ cd website && npm install && npm run dev   # http://localhost:4321
 
 Its sources are `website/src/content/docs/`. Start with `start/what-is-gesta.mdx`.
 
-## Quick commands
+## Run from a checkout
 
 ```bash
-cargo test --workspace                                   # every crate, the bank's stories, the docs' code
+git clone https://github.com/nrf110/gesta.git
+cd gesta
+cargo test --workspace                                   # the framework, the bank's stories, the docs' code
 cargo run -p bank-infra -- dev --port 8788               # the bank under wrangler dev, no credentials
 cargo run -p bank-infra -- dev --worker recorder --port 8789   # the store the bank's Feed posts to
 BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
@@ -58,6 +88,7 @@ for the Postgres suites) is on the site's Install page (`website/src/content/doc
 | Path | What |
 |---|---|
 | `crates/` | The framework: `gesta-core`, `-macros`, `-host`, `-memory`, `-conformance`, `-cloudflare`, `-iac`, `-iac-cloudflare` |
+| `examples/first-project` | An independent workspace for the registry release: seat bookings, a Worker and an infra program |
 | `examples/bank` | The reference app: domain and stories, Worker, infra program, end-to-end tests |
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
 | `docs/PLAN.md` | The decisions that shape gesta, platform facts, and the milestones to come |
