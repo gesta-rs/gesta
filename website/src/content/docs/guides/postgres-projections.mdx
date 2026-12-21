@@ -41,6 +41,15 @@ The database must accept connections from Cloudflare: a hosted Postgres such as 
 behind Cloudflare Tunnel. Hyperdrive's caching is off, so a read through the same config never
 lags a `caught_up` ([Hyperdrive](/reference/providers/hyperdrive/)).
 
+From Neon, copy the direct connection string, with connection pooling off: Hyperdrive pools
+connections itself, and Cloudflare's Neon guide asks for the direct host (no `-pooler`).
+`from_url` drops the string's query, such as Neon's `sslmode` and `channel_binding`.
+
+While the database cannot be reached, its lane holds every entry and counts no attempt, so
+nothing is dead-lettered. A disabled Neon endpoint answers `28000` through Hyperdrive, and that
+counts as unreachable too: anything before the connection opens does. The entries apply at the
+lane's next retry once the database is back.
+
 ## Read it back
 
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#pg-account"

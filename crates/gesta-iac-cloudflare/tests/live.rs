@@ -831,7 +831,7 @@ fn sockets_program<'a>(url: &'a Secret, access: &'a Secret) -> impl Fn(&mut Stac
 /// An answer's status and codes, with the origin's host, user and password taken out.
 fn answer(result: &Result<Json, ApiError>, origin: &Origin) -> String {
     let text = match result {
-        Ok(body) => format!("ok {}", body.get("result").map_or(Json::Null, |r| r["id"].clone())),
+        Ok(body) => format!("ok {}", body.get("result").map_or(Json::Null, |r| r["name"].clone())),
         Err(e) => {
             let codes: Vec<String> =
                 e.errors.iter().map(|m| format!("[{}] {}", m.code, m.message)).collect();

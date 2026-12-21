@@ -72,6 +72,10 @@ create whose answer was lost is recovered by finding the config by name.
 The config is deleted by its recorded id, or found by name. A config that is already gone is
 success. The database behind it is untouched.
 
+Cloudflare deletes a config that a Worker still binds, and that Worker's queries fail from then
+on. A destroy deletes the Workers that bind a config before the config, as their references
+order them.
+
 ## Nuke
 
 [`nuke`](/infrastructure/nuke/) finds the stage's configs by the derived name's shape. They rank 3,

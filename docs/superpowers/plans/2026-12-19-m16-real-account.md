@@ -1912,6 +1912,9 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
      GESTA_LIVE_PREFIXES=bank-S-,bank-ops-S-,gesta-state-m16 cargo test -p gesta-iac-cloudflare --test live nothing_is_left -- --ignored --nocapture
      ```
   4. On run 3's day, drop the run's tables in Neon (Task 18).
+  5. A stage migrated back from local leaves a moved marker in `.gesta/state/{stack}/{stage}/`
+     that refuses `nuke --state local`. Once the leftovers check finds nothing, remove that
+     directory.
 
 - [ ] **Bugs.** A bug the account finds is fixed in M16, with an offline regression test where
   the fakes or memory can show it. The affected run is repeated on a later day.
@@ -1990,12 +1993,16 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
 
 ### Task 18: day 2, runs 3 (Postgres on Neon) and 4 (remote state)
 
-- [ ] **Prerequisites.** Ask the user for:
+- [x] **Prerequisites.** Ask the user for:
   - Hyperdrive edit on the token;
   - the Neon connection string, as `BANK_POSTGRES_URL` and `GESTA_LIVE_POSTGRES_URL` in `.env`.
-    Never print it.
+    Never print it. Use Neon's direct string (no `-pooler` in the host), as Cloudflare's Neon
+    guide asks: Hyperdrive pools connections itself.
+  - Neon's string holds `&` (`?sslmode=require&channel_binding=require`), so `. ./.env` fails.
+    Load `.env` line by line instead:
+    `while IFS= read -r line; do case "$line" in [A-Z_]*=*) export "$line";; esac; done < .env`.
 
-- [ ] **The Hyperdrive API.**
+- [x] **The Hyperdrive API.**
   ```bash
   set -a; . ./.env; set +a
   cargo test -p gesta-iac-cloudflare --test live hyperdrive_configs -- --ignored --nocapture
@@ -2004,16 +2011,20 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - Where the fake differs, change it to match (`tests/support/mod.rs`'s Hyperdrive routes), and
     run `--test providers`.
 
-- [ ] **Deploy `m16pg`** with the recorder, Hyperdrive to Neon and `BANK_ROW_LOG=1`, through
+- [x] **Deploy `m16pg`** with the recorder, Hyperdrive to Neon and `BANK_ROW_LOG=1`, through
   `mask`. Keep the URL in `$SCRATCH/m16pg.url`.
 
-- [ ] **The projections suite:**
+- [x] **The projections suite:**
   `cargo test -p bank-e2e --features postgres --test projections -- --ignored`. It signs in with
-  SCRAM through Hyperdrive.
+  SCRAM through Hyperdrive. Its stop test waits out a deployed stage's backoff, about 8.5 minutes
+  per stop: the suite takes about 17 minutes there.
 
-- [ ] **The origin unreachable.**
+- [x] **The origin unreachable.**
   - Ask the user to cut the Neon endpoint off for about a minute (suspend its compute, or an IP
-    allow list that excludes Cloudflare).
+    allow list that excludes Cloudflare). On Neon's free plan neither works: a suspended
+    compute wakes on a connection, and IP Allow is a paid feature. Neon's API disables the
+    endpoint: `PATCH /api/v2/projects/{project}/endpoints/{endpoint}` with
+    `{"endpoint":{"disabled":true}}`, then `false`.
   - Meanwhile send a few deposits.
   - Read `/_gesta/pending` and `/_gesta/dead` for an account the deposits reached, with the query
     `Router`'s docs give. The `pg:` lane must show the entry pending with no attempt counted and
@@ -2024,18 +2035,23 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - If Neon can only refuse credentials (a password changed, then changed back), record that
     answer and whether the lane counted attempts for it.
 
-- [ ] **Drop the run's tables in Neon** after destroy: `pg_accounts`, `gesta_projections`,
+- [x] **Drop the run's tables in Neon** after destroy: `pg_accounts`, `gesta_projections`,
   `gesta_rewritten`, `gesta_guard` and `gesta_skipped`. Use `psql "$BANK_POSTGRES_URL"`, or ask
   the user to run the drop in Neon's console. List the tables first, and drop only these.
 
-- [ ] **Run 4, `m16st`.** Each command takes `--state cloudflare:m16` (or `GESTA_STATE=cloudflare:m16`):
-  1. `cargo run -p bank-infra -- state init --state cloudflare:m16 --write .env`
+- [x] **Run 4, `m16st`.** Each command takes `--state cloudflare:m16` (or `GESTA_STATE=cloudflare:m16`):
+  1. `cargo run -p bank-infra -- state init --state cloudflare:m16 --write .env --yes`
      (`GESTA_STATE_TOKEN` is appended to `.env`, never printed);
-  2. deploy the bank `--stage m16st`, through `mask`, and run `bank.rs` and `moves.rs` against it
+  2. set the Postgres lines of `.env` aside (comment them out), or the bank deploys with
+     Hyperdrive. Deploy the bank `--stage m16st`, through `mask`, and run `bank.rs` and `moves.rs` against it
      (`BANK_HISTORY_DEPOSITS=30 cargo test -p bank-e2e --test bank --test moves -- --ignored`);
   3. start `cargo run -p bank-infra -- deploy --stage m16st` without `--yes` and leave it at its
-     prompt. Meanwhile, `plan --stage m16st` must be refused for the lease. Answer the prompt `n`;
-  4. deploy `bank-ops` (`cargo run -p bank-ops -- deploy --stage m16st --yes`) and run its e2e
+     prompt. Meanwhile, `plan --stage m16st` must be refused for the lease. Answer the prompt `n`.
+     A deploy with nothing to change asks nothing: give it a change (`BANK_ROW_LOG=1`), and its
+     answer through a FIFO;
+  4. `bank-ops` reads the bank's `access_key` output, which a sealed bank stage publishes only
+     for a key it generated. So first `state keygen --write .env`, `state seal --stage m16st`,
+     set `BANK_ACCESS_KEY` aside, and deploy the bank again. Then deploy `bank-ops` (`cargo run -p bank-ops -- deploy --stage m16st --yes`) and run its e2e
      (`cargo test -p bank-e2e --test ops -- --ignored`), which settles
      `global_fetch_strictly_public` between two workers.dev Workers;
   5. `state history --stage m16st`, then `state restore --stage m16st --to SEQ` to an earlier
@@ -2046,7 +2062,7 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   7. destroy `bank-ops` and the bank (`unprotect archive` first), then
      `state destroy --state cloudflare:m16 --yes`.
 
-- [ ] **Observe and clean up** (Task 16), for `m16pg`, the live test's prefix, `m16st` and
+- [x] **Observe and clean up** (Task 16), for `m16pg`, the live test's prefix, `m16st` and
   `gesta-state-m16`.
 
 ### Task 19: day 3, run 5 (rewrites)

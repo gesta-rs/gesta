@@ -561,7 +561,7 @@ impl Cloudflare {
             (Method::Post, ["hyperdrive", "configs"]) => {
                 let name = body["name"].as_str().unwrap_or_default().to_owned();
                 if self.hyperdrives.borrow().values().any(|c| c.name == name) {
-                    return bad(2017, "a Hyperdrive config with that name already exists");
+                    return bad(2017, "A Hyperdrive config with the given name already exists");
                 }
                 let config = hyperdrive_of(&name, &body);
                 self.connect(&config.origin)?;
@@ -573,16 +573,16 @@ impl Cloudflare {
             (Method::Get, ["hyperdrive", "configs", id]) => {
                 match self.hyperdrives.borrow().get(*id) {
                     Some(config) => Ok(hyperdrive_json(id, config)),
-                    None => not_found(2007, "Hyperdrive config"),
+                    None => not_found(2006, "Hyperdrive config"),
                 }
             }
             (Method::Put, ["hyperdrive", "configs", id]) => {
                 if !self.hyperdrives.borrow().contains_key(*id) {
-                    return not_found(2007, "Hyperdrive config");
+                    return not_found(2006, "Hyperdrive config");
                 }
                 let name = body["name"].as_str().unwrap_or_default().to_owned();
                 if self.hyperdrives.borrow().iter().any(|(other, c)| other != id && c.name == name) {
-                    return bad(2017, "a Hyperdrive config with that name already exists");
+                    return bad(2017, "A Hyperdrive config with the given name already exists");
                 }
                 let config = hyperdrive_of(&name, &body);
                 self.connect(&config.origin)?;
@@ -592,11 +592,9 @@ impl Cloudflare {
             }
             (Method::Delete, ["hyperdrive", "configs", id]) => {
                 if !self.hyperdrives.borrow().contains_key(*id) {
-                    return not_found(2007, "Hyperdrive config");
+                    return not_found(2006, "Hyperdrive config");
                 }
-                if self.bound(|b| b["type"] == "hyperdrive" && b["id"] == *id) {
-                    return bad(2018, "the Hyperdrive config is bound to a Worker");
-                }
+                // The account deletes a config a Worker is still bound to (M16, day 2).
                 self.hyperdrives.borrow_mut().remove(*id);
                 Ok(Json::Null)
             }

@@ -13,9 +13,11 @@
 //! ```
 //!
 //! `BANK_RECORDER_URL` (default `http://127.0.0.1:8789`) is where the recorder is; deployed, it is
-//! the stack's `recorder_url` output, behind the bank's access key. `BANK_PATIENCE_SECS`
-//! (default 60) bounds the waits: a refused entry stops its lane once its attempts run out,
-//! which `dev`'s backoff (20 ms to 500 ms, 50 attempts) makes about 25 s.
+//! the stack's `recorder_url` output, behind the bank's access key. `BANK_PATIENCE_SECS` bounds
+//! each wait: a refused entry stops its lane once its attempts run out, which `dev`'s backoff
+//! (20 ms to 500 ms, 50 attempts) makes about 25 s, and a deployed stage's (1 s to 5 minutes,
+//! 10 attempts) about 8.5 minutes. It defaults to 60 for a local `BANK_URL` and 600 otherwise,
+//! so the stop test takes about 17 minutes against a deployment.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -41,8 +43,12 @@ fn recorder_url() -> String {
     env("BANK_RECORDER_URL", "http://127.0.0.1:8789".to_string()).trim_end_matches('/').to_string()
 }
 
+/// `dev` retries in 20 ms to 500 ms, so a refused entry stops its lane in about 25 s. A deployed
+/// stage keeps the defaults, 1 s doubling to 5 minutes over 10 attempts: 511 s of backoff (the
+/// account took 515 s), so its default covers that with room.
 fn patience() -> Duration {
-    Duration::from_secs(env("BANK_PATIENCE_SECS", 60))
+    let local = base().starts_with("http://127.0.0.1") || base().starts_with("http://localhost");
+    Duration::from_secs(env("BANK_PATIENCE_SECS", if local { 60 } else { 600 }))
 }
 
 fn bank() -> Http {

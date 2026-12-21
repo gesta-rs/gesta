@@ -184,6 +184,53 @@ Results:
     idle.
   - **Cleanup.** `destroy` deleted the 6 resources, `nuke --stage m16w` found nothing, and no
     resource remains under `bank-m16w-` or the class test's `smoke-c…-` prefix.
+- **Day 2 on the account**, 2026-12-21 (UTC), runs 3 and 4. The gate read 0 rows written at
+  00:25.
+  - **The Hyperdrive API** (`hyperdrive_configs_on_cloudflare`) passed in 11 s. Seven sockets
+    opened at once through one config. A read and an update answered 200, a create under the
+    taken name 400 `[2017]`, a delete while a Worker bound the config 200, and a read after the
+    destroy 404 `[2006]`. Nothing was left. The fake now answers as the account does
+    (Findings).
+  - **Run 3, stage `m16pg`**, with Hyperdrive to Neon's direct host. The deploy created 7
+    resources, and Cloudflare checked the origin as it made the config.
+    `postgres_holds_each_account_as_the_ledger_does` passed, signing in with SCRAM through
+    Hyperdrive. Both Feed tests passed, the stop test once given time for a deployed stage's
+    backoff (Findings): each of its lanes stopped 514.7 s after its first refusal, against 511 s
+    of backoff, and the test took 1,033 s.
+  - **The origin unreachable.** The user disabled the Neon endpoint through Neon's API at 00:50.
+    Three deposits were accepted. The account's outbox held their three `pg:` entries for the
+    minute it was read, and no dead letter. Hyperdrive relayed Neon's refusal as SQLSTATE `28000`,
+    "The endpoint has been disabled". The lane counts it as unreachable, because it comes before
+    the connection opens: it retried at 16 s, 16 s and 32 s and spent no attempt. Re-enabled at
+    00:53:51, the endpoint took the entries at the lane's next retry, at 00:55:09. The row read a
+    balance of 16 over 4 transactions, and the Postgres test passed again.
+  - **Run 4, stage `m16st`**, its state in the state Worker `gesta-state-m16`:
+    - `bank.rs` (7 tests) and `moves.rs` (4) passed in 22 s. No state was written locally.
+    - While a deploy waited at its prompt, `plan` was refused: "bank/m16st is locked by process
+      … (at the state store)". The deploy was answered `n` and changed nothing.
+    - `bank-ops` reads the bank's `access_key` output, which a sealed stage publishes only for a
+      key it generated. With the stage sealed (`state seal`, 6 rows) and `BANK_ACCESS_KEY` set
+      aside, a deploy made the key. `bank-ops` read it through its stack reference, and its e2e
+      passed: from one workers.dev Worker to another, 200 with the key and 401 without. Both
+      Workers that fetch another workers.dev Worker set `global_fetch_strictly_public`, the ops
+      Worker and the bank posting to its recorder in run 3. Without the flag, neither was tried.
+    - `state history` listed 29 entries. A restore to 22, before the key, changed 3 rows and the
+      outputs record. `outputs` lost `access_key`, `drift` found all 6 resources in sync (the
+      redeploy had changed secret values only), and `plan` wanted the key, `api` and `recorder`
+      again. The restore to 29 undid it: 7 in sync, no changes, and 33 named as its own undo.
+    - `state migrate` to local and back moved 7 rows, the keyring and the outputs record each
+      way. Each old store then refused a plan and named where the stage went. The plan in the
+      new store showed no changes.
+  - **Rows**: 29,032 Durable Object rows written, settled (29,030 at 01:12 and 29,032 at 01:24),
+    against about 29,600 measured. `m16pg` wrote 8,225 against 7,003: its stop test ran twice,
+    and each run's lanes spent their 10 attempts. `m16st` wrote 20,214 against 21,047. The state
+    Worker and the rest wrote 593 against about 1,500. D1: 554 rows. Hyperdrive: 203 queries.
+  - **Cleanup.** `destroy` deleted `bank-ops` (1 resource) and the bank (7) of `m16st`, then
+    `state destroy` the state Worker, then `m16pg` (7). The dry-run nukes found nothing, and no
+    resource remains under `bank-m16pg-`, `bank-m16st-`, `bank-ops-m16st-`, `gesta-state-m16` or
+    the Hyperdrive test's `smoke-h…-`. In Neon, the run's five tables were dropped and no user
+    table remains. The local store kept `bank/m16st`'s moved marker past the store it names
+    (Findings); it was removed by hand.
 - **What a statement writes**, by a probe Durable Object under `wrangler dev`:
   - `CREATE TABLE` 2 rows with a rowid key, 3 with a text or composite key (its index), 2 with
     `WITHOUT ROWID`;
@@ -233,6 +280,30 @@ Results:
 
 Findings:
 
+- **A deployed stage's backoff outlasts the Feed test's wait.** The stop test waits for a
+  refused entry to stop its lane. `dev` retries in 20 ms to 500 ms, about 25 s to stop; a
+  deployed stage keeps the defaults, 1 s doubling to 5 minutes over 10 attempts: 511 s. The
+  suite waited 60 s, so it failed on the account while the lane carried on and stopped 514.7 s
+  in. Its patience now defaults to 600 s for a bank that is not local, so AGENTS.md's rung 3
+  passes it unchanged.
+- **Hyperdrive deletes a config a Worker still binds.** The fake refused that delete with 400
+  `[2018]` and answered a missing config with `[2007]`. The account deletes it, and answers 404
+  `[2006]`. The provider reads only the 404, and a destroy deletes the binding Worker first, so
+  nothing changed but the fake. The live test printed each config's id; it prints its name now.
+- **A disabled Neon endpoint is reached and refused, not unreachable.** Neon's free plan has no
+  IP allow list, and a connection wakes a suspended compute. Neon's API disables an endpoint,
+  and Hyperdrive then relays SQLSTATE `28000`, an authorization class. The lane spends no
+  attempt on it, because gesta sorts errors by when they happen: anything before the connection
+  opens is unreachable, whatever its class. Cloudflare's Neon guide asks for the direct
+  connection string; the Postgres guide now says so.
+- **`bank-ops` needs a stage that made its own key.** The bank publishes `access_key` only when
+  a sealed stage generated it, as the stack references page says. Run 4's plan deployed
+  `m16st` unsealed with `.env`'s key. The run sealed the stage and let it generate a key; the
+  plan now says how.
+- **A moved marker outlives the store it names.** `state migrate` leaves the old store a marker,
+  which refuses runs and names the new store, and the keyring. After `state destroy` of the new
+  store, the marker names nothing, and a `nuke` against the old store is refused. The leftovers
+  check stands in for it.
 - **gesta-client built a TLS config for every socket.** Given no connector, tokio-tungstenite's
   `connect_async` builds a rustls config per connection, and reads the platform's root
   certificates for it: 150 roots, 105 ms on macOS. It reads them on the caller's runtime, after
