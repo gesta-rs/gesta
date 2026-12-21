@@ -1,0 +1,30 @@
+[workspace]
+# Cargo's version.workspace members share the highest proposed bump. Cargo's
+# publish flag selects the public crates. Only the verified release job ships them.
+release_always = false
+dependencies_update = false
+publish = false
+git_tag_enable = false
+git_release_enable = false
+git_tag_name = "v{{ version }}"
+semver_check = true
+changelog_update = false
+
+# Write one entry per version, even when a commit touches several crates.
+[[package]]
+name = "gesta-core"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = [
+    "gesta-client",
+    "gesta-cloudflare",
+    "gesta-conformance",
+    "gesta-host",
+    "gesta-iac",
+    "gesta-iac-cloudflare",
+    "gesta-infisical",
+    "gesta-macros",
+    "gesta-memory",
+    "gesta-state",
+    "gesta-state-worker",
+]

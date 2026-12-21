@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+documentation = "https://nrf110.github.io/gesta/api/gesta_cloudflare/"
+publish = true
 
 [dependencies]
 gesta-core = { workspace = true }

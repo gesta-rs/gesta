@@ -1,0 +1,8 @@
+/Cargo.lock
+target/
+build/
+.wrangler/
+node_modules/
+.gesta/
+.dev.vars
+.env

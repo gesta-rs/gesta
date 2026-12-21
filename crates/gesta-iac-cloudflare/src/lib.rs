@@ -71,8 +71,9 @@ pub use queue::{
 };
 pub use r2::{MAX_BUCKET_NAME, R2Bucket, R2BucketAttrs, R2Buckets};
 pub use remote::{
-    DEFAULT_HISTORY_DAYS, Opener, STATE_SCRIPT, STATE_TOKEN, deploy_state_worker, destroy_refusal,
-    probe, stage_summaries, state_script_name, state_url, state_worker,
+    DEFAULT_HISTORY_DAYS, Opener, STATE_SCRIPT, STATE_TOKEN, StateWorkerBuild, build_state_worker,
+    deploy_state_worker, destroy_refusal, probe, stage_summaries, state_script_name, state_url,
+    state_worker,
 };
 pub use secrets_store::{
     MAX_STORE_SECRET_BYTES, MAX_STORE_SECRET_NAME, SecretsStore, SecretsStoreAttrs, SecretsStores,

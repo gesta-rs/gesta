@@ -1,16 +1,15 @@
 //! The version log: an entry per write in the same transaction, pruned to a window that keeps a
 //! baseline per fqn, so the stage can be rebuilt at any seq inside it.
 
-mod support;
-
 use std::collections::BTreeMap;
 
-use gesta_state::http::{Method, Response};
-use gesta_state::server::Server;
-use gesta_state::stage::Config;
-use gesta_state::wire::{HistoryPage, KeyringSummary, LogEntry};
 use serde_json::json;
-use support::*;
+
+use super::support::*;
+use crate::http::{Method, Request, Response};
+use crate::server::Server;
+use crate::stage::Config;
+use crate::wire::{HistoryPage, KeyringSummary, LogEntry};
 
 const DAY: u64 = 86_400_000;
 const HOUR: u64 = 3_600_000;
@@ -22,7 +21,7 @@ fn history_page(server: &Server, query: &[(&str, &str)]) -> HistoryPage {
     json(&response)
 }
 
-fn history_request(query: &[(&str, &str)]) -> gesta_state::http::Request {
+fn history_request(query: &[(&str, &str)]) -> Request {
     query
         .iter()
         .fold(at(Method::Get, "/history"), |request, (name, value)| request.query(name, value))
@@ -144,7 +143,7 @@ fn a_repeated_write_is_logged_once_and_a_refused_one_not_at_all() {
     assert_eq!(put(&server, token, "r1", "web", b"v1").status, 204);
     assert_eq!(put(&server, token, "r1", "web", b"v1").status, 204);
     assert_eq!(put(&server, token + 1, "r2", "web", b"v2").status, 409);
-    let too_large = vec![0u8; gesta_state::MAX_VALUE_BYTES + 1];
+    let too_large = vec![0u8; crate::MAX_VALUE_BYTES + 1];
     assert_eq!(put(&server, token, "r3", "web", &too_large).status, 413);
     assert_eq!(history(&server).0.len(), 1);
 }
@@ -182,7 +181,7 @@ fn a_reseal_replaces_an_entry_in_place_and_is_not_logged() {
         assert_eq!(reseal(&server, token, &format!("x{seq}"), seq, b"v").status, 404, "{why}");
     }
     assert_eq!(reseal(&server, token + 1, "r6", 1, b"v").status, 409);
-    let too_large = vec![0u8; gesta_state::MAX_VALUE_BYTES + 1];
+    let too_large = vec![0u8; crate::MAX_VALUE_BYTES + 1];
     assert_eq!(reseal(&server, token, "r7", 1, &too_large).status, 413);
 }
 

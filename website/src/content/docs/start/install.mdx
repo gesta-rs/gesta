@@ -1,25 +1,21 @@
 ---
 title: Install
-description: The Rust toolchain, worker-build and wrangler that gesta needs.
+description: Install the toolchain, test a seat booking in memory, run its Worker locally and remove a test deployment.
 sidebar:
   order: 2
 ---
 
-Gesta needs a Rust toolchain that builds for WebAssembly, `worker-build` to package Workers,
-and Node.js for `wrangler` when you run locally.
+:::caution[First release pending]
+Gesta `0.1.0` is not yet on crates.io. To run Gesta today, install the tools below and
+[use a checkout](#run-from-a-checkout). The seat booking example needs the release.
+:::
+
+The memory test needs only Rust. To run the Worker locally, install `worker-build`, nightly
+Rust and Node.js too. You need a Cloudflare account only to deploy.
 
 ## Rust
 
-The repository pins its toolchain in `rust-toolchain.toml`, so `rustup` installs it on first use:
-
-```toml
-[toolchain]
-channel = "1.93.1"
-components = ["rustfmt", "clippy"]
-targets = ["wasm32-unknown-unknown"]
-```
-
-In your own project, add the WebAssembly target to whichever stable toolchain you use:
+Use stable Rust 1.91 or later. Add the WebAssembly target for the Worker:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -57,25 +53,141 @@ npx wrangler@4 --version
 
 Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
-## Docker, for Postgres
-
-Only Postgres projections need it. Their tests start a `postgres:17-alpine` container through
-testcontainers, once per test process, and `dev` connects a local Postgres to Hyperdrive
-([Postgres projections](/guides/postgres-projections/)). Any Docker engine works (Docker Desktop,
-OrbStack, Colima). Without one, set `GESTA_TEST_POSTGRES` to a Postgres connection string, or leave
-those suites out: they are behind the `postgres` features.
-
-## A Cloudflare account
-
-Only deploys need one. You will need an API token and your account id; see
-[Deploying to Cloudflare](/guides/deploying/).
-
-## Check the install
-
-From a clone of the repository:
+## Start a project after the release
 
 ```bash
+mkdir booking && cd booking
+curl -fsSL https://github.com/nrf110/gesta/archive/refs/tags/v0.1.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.1.0/examples/first-project
+```
+
+Or copy `examples/first-project/` from the release into a new directory outside the Gesta
+checkout. Run the remaining commands from that directory. You don't need the checkout.
+
+## Registry dependencies
+
+```toml snippet="examples/first-project/Cargo.toml#dependencies"
+```
+
+The workspace pins the Gesta crates to one release. `first-domain` is local to your project.
+The Worker and the native infra program both use it. Only the domain's tests need `gesta-memory`.
+
+## Book a seat
+
+```rust snippet="examples/first-project/domain/src/lib.rs#seat"
+```
+
+Each seat starts unbooked. The first `Book` command records `Booked`. A second booking gets
+`AlreadyBooked` and writes nothing. The handler and `evolve` must be pure and must not panic.
+
+## Read availability
+
+```rust snippet="examples/first-project/domain/src/lib.rs#model"
+```
+
+Each seat feeds its own `Availability` key. The key starts at `true` and changes to `false`
+when it receives `Booked`. `definition` registers both types in the `Booking` model.
+
+## Test in memory
+
+```rust snippet="examples/first-project/domain/tests/booking.rs#story"
+```
+
+Run `cargo test -p first-domain`. The story checks that booking A1 leaves A2 available and
+that nobody can book A1 twice.
+
+## Serve the model
+
+```rust snippet="examples/first-project/worker/src/lib.rs#worker"
+```
+
+`export_model!` exports the model's Durable Object class. The Worker checks the bearer token
+before handing the request to Gesta's [HTTP router](/reference/http-api/).
+Here `ACCESS_KEY` names the `FIRST_ACCESS_KEY` binding. Anyone with that key can book any seat.
+
+## Declare the stack
+
+```rust snippet="examples/first-project/infra/src/main.rs#infra"
+```
+
+The native program builds the Worker and binds its class from the model's manifest.
+`FIRST_ACCESS_KEY` guards the HTTP routes. A separate key signs consistency tokens.
+`dev` creates its own [local signing key](/infrastructure/local-dev/#local-signing-key).
+
+## Run locally
+
+```bash
+FIRST_ACCESS_KEY=local-only cargo run -p first-infra -- dev --stage local --port 8787
+```
+
+Wait for wrangler to report that it's ready. Use `local-only` only for this local session.
+`dev` keeps the seat data under `.gesta/dev/local/` between runs.
+
+## Send a command
+
+In a second terminal, use `curl` and [jq](https://jqlang.org/) to keep the receipt's token:
+
+```bash
+export FIRST_ACCESS_KEY=local-only
+url=http://127.0.0.1:8787
+request() {
+  printf 'header = "Authorization: Bearer %s"\n' "$FIRST_ACCESS_KEY" |
+    curl -fsS -K - "$@"
+}
+token=$(request "$url/cmd/Seat/A1/Book" -H 'Idempotency-Key: book-a1' \
+  -H 'Content-Type: application/json' -d '{}' | jq -er '.receipt.token')
+```
+
+Resend with `book-a1` to get the same receipt. A different command id asks to book the seat
+again and gets `422`.
+
+## Read after the booking
+
+```bash
+request -i -G "$url/view/Availability/A1" --data-urlencode "after=$token"
+```
+
+A `200` with `{"version":1,"state":false}` means A1 is taken. A `202` means the wait ended
+before the view caught up. Repeat the read with the same token.
+
+## Deploy a test stage
+
+This optional step creates resources in your Cloudflare account. Set up
+[Cloudflare credentials](/guides/deploying/#credentials) and a workers.dev subdomain first.
+Run from the booking workspace in the terminal where you defined `request`.
+
+```bash
+export FIRST_ACCESS_KEY=$(openssl rand -hex 32)
+export FIRST_TOKEN_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+stage="trial-$(openssl rand -hex 4)"
+cargo run -p first-infra -- deploy --stage "$stage"
+```
+
+Review the plan before confirming. Use fresh keys for each stage and keep them for subsequent
+runs. Set `url` to the deployment's `url` output, then repeat the `token=$(request …)` and
+read commands with the new access key. Never commit credentials, `.dev.vars` or `.gesta/`.
+
+## Remove the test stage
+
+```bash
+cargo run -p first-infra -- destroy --stage "$stage"
+```
+
+Run this from the same directory with the same environment. Confirm the stage name before
+deleting its Worker and seat data. Stop local `dev` separately with Ctrl+C.
+
+## Run from a checkout
+
+```bash
+git clone https://github.com/nrf110/gesta.git
+cd gesta
 cargo test --workspace
 ```
 
-Then run the bank in the [quick start](/start/quick-start/).
+The checkout pins Rust 1.93.1 in `rust-toolchain.toml`. `rustup` installs it on first use.
+The root workspace uses local Gesta crates and does not include the independent booking
+project. Run the bank in the [quick start](/start/quick-start/).
+
+Only [Postgres projections](/guides/postgres-projections/) need Docker. Their tests start a
+`postgres:17-alpine` container per test process. Without Docker, set `GESTA_TEST_POSTGRES`
+to a Postgres connection string or leave the `postgres` features off.

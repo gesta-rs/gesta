@@ -453,4 +453,44 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   short and imperative. The body says what changed and how it was verified.
 - The repository is public: commits use a GitHub noreply address as `user.email`, never a personal
   one, and history is scanned for secrets before it is first pushed.
-- When the project has releases, add pull request and release-note conventions here.
+
+## Pull requests and releases
+
+- A PR names affected crates, changes users will see, API and stored-data compatibility, migration
+  steps, and checks run. Call out changes to the minimum Rust version or the Worker toolchain.
+- The public crates share one version. Before 1.0, bump the minor for incompatible API, wire or
+  storage changes. Reserve patches for compatible fixes. Update internal exact pins, the external
+  example, the lockfile and install guide together. Keep examples and test Workers private.
+- Rehearse with `python3 -B -m unittest discover -s scripts`, then
+  `python3 -B scripts/release.py target/release-crates` into a new directory. Use `--allow-dirty`
+  only locally. Install Rust 1.91.0 with `wasm32-unknown-unknown`. Run
+  `python3 -B scripts/rehearse.py --staged target/release-crates --dev` for the external project,
+  local Worker and state protocol. Omit `--dev` for CI. No registry credentials are needed.
+- Install the release-plz GitHub App on `nrf110/gesta` with Contents and Pull requests read/write.
+  Set the Actions variable `RELEASE_PLZ_APP_ID` and secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM).
+  Protect `main` with review and CI. Leave `RELEASE_PUBLISH_ENABLED` unset during bootstrap.
+  The App opens a `release-plz-` PR after checks pass on `main`. Review the proposed version,
+  exact pins, changelog and semver report. The first entry has no registry baseline. Check it
+  against all twelve crates, not just `gesta-core`. Merge only after the external example passes.
+- First publication requires explicit approval. Use a clean checkout of the reviewed merge SHA
+  and its rehearsed archives. Verify the `nrf110` crates.io account's email and check the names
+  and [rate limits](https://crates.io/docs/rate-limits). Authenticate Cargo locally with a
+  short-lived new-crate token. Never put a crates.io token in GitHub. Run
+  `python3 -B scripts/distribute.py target/release-crates --commit <full-sha> --bootstrap`.
+  Allow at least 70 minutes for twelve new crates. Revoke the token. Run
+  `python3 -B scripts/rehearse.py --published` and only then create `v0.1.0` and its GitHub
+  Release at that SHA. Never move a tag.
+- For subsequent releases, protect the `release` GitHub environment with a required reviewer
+  and allow only the `main` branch. Register a crates.io Trusted Publisher on **each** crate:
+  owner `nrf110`, repository `gesta`, workflow `ci.yml`, environment `release`. Only then set
+  the repository variable `RELEASE_PUBLISH_ENABLED=true`. A merged release PR at the tested SHA
+  requests approval. release-plz obtains short-lived OIDC credentials. CI creates one workspace
+  tag and GitHub Release after all checksums and the published consumer pass.
+- If interrupted, retry the failed jobs of the same run, or repeat the bootstrap command with
+  the same checkout and archives after any rate limit expires. Omit the mode flag to verify
+  without publishing. Stop on ownership changes, yanks or checksum conflicts. A broken published
+  crate needs a new version. Disable publishing by unsetting `RELEASE_PUBLISH_ENABLED`.
+- After the clean crates.io consumer passes, write release notes with the tag, versions,
+  user-visible changes, compatibility, rollout order, migration commands, minimum toolchain,
+  verification results and remaining limits. Do not announce a partial release. Cloudflare
+  verification needs separate approval and the usual row budget.

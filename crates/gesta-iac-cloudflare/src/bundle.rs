@@ -37,7 +37,17 @@ impl Bundle {
     /// Build the Worker crate in `crate_dir` with worker-build, then [read](Bundle::read) its
     /// `build/` directory. worker-build's output goes to stderr.
     pub fn build(crate_dir: &Path, options: BuildOptions) -> Result<Self, String> {
-        let version = Command::new("worker-build")
+        Self::build_with(crate_dir, options, None, || Command::new("worker-build"))
+    }
+
+    /// `state init` isolates its build output and strips credentials from both invocations.
+    pub(crate) fn build_with(
+        crate_dir: &Path,
+        options: BuildOptions,
+        output: Option<&Path>,
+        worker_build: impl Fn() -> Command,
+    ) -> Result<Self, String> {
+        let version = worker_build()
             .arg("--version")
             .output()
             .map_err(|e| format!("cannot run worker-build ({e}); install it with `cargo install worker-build@0.9 --locked`"))?;
@@ -49,7 +59,10 @@ impl Bundle {
                  (`cargo install worker-build@0.9 --locked`)"
             ));
         }
-        let mut command = Command::new("worker-build");
+        let mut command = worker_build();
+        if let Some(dir) = output {
+            command.arg("--out-dir").arg(dir);
+        }
         if options.release {
             command.arg("--release");
         }
@@ -69,7 +82,10 @@ impl Bundle {
         if !status.success() {
             return Err(format!("worker-build failed in {} ({status})", crate_dir.display()));
         }
-        Self::read(&crate_dir.join("build"))
+        match output {
+            Some(dir) => Self::read(dir),
+            None => Self::read(&crate_dir.join("build")),
+        }
     }
 
     /// Read a worker-build output directory: `index.js` is the main module, and every other

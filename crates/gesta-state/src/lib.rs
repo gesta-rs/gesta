@@ -33,7 +33,7 @@ pub mod front;
 pub mod http;
 pub mod index;
 mod names;
-#[cfg(feature = "rusqlite")]
+#[cfg(any(test, feature = "rusqlite"))]
 pub mod server;
 pub mod sql;
 pub mod stage;
@@ -47,3 +47,10 @@ pub const PROTOCOL: u32 = 1;
 /// The largest value a write may carry: a row, the keyring or the outputs record. Larger
 /// writes are refused with 413.
 pub const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    mod log;
+    mod stage;
+    mod support;
+}
