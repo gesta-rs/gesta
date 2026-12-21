@@ -308,6 +308,15 @@ state Worker from the workspace (M9).
 - Verification: a new project depending on the published crates builds a model, runs `dev`, and
   deploys to the real account within one day's quota.
 
+**M21.1: CI efficiency** — planned.
+
+*Why.* Testing the same code on a PR, its merge and a changelog-only release delays feedback.
+Keep every schedule and crash check. Reuse a passing result only for the tree it covered.
+
+- Separate fast feedback from exhaustive checks. Run the full suite nightly and on demand.
+- Verify release metadata against a tested base. Rehearse the actual packages before publishing.
+- Measure representative tests and check that missing or stale evidence triggers full CI.
+
 **M22: Hot keys and long histories** — planned.
 
 *Why.* One object bounds a hot view key: every event it applies writes an inbox row there, and one

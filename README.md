@@ -93,7 +93,7 @@ for the Postgres suites) is on the site's Install page (`website/src/content/doc
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
 | `docs/PLAN.md` | The decisions that shape gesta, platform facts, and the milestones to come |
 | `docs/milestones/` | Each finished milestone's record: what shipped, results, decisions, findings |
-| `.github/workflows/ci.yml` | CI: fmt, clippy and the tests on every push and pull request; publishes the site |
+| `.github/workflows/ci.yml` | Checks PRs, reuses verified merge trees, rehearses packages and publishes the site |
 | `spikes/` | Experiments (Phase 0, and M14's hibernatable WebSockets); findings in `spikes/FINDINGS.md` |
 
 Contributors and coding agents: read [`AGENTS.md`](AGENTS.md).

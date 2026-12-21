@@ -292,14 +292,20 @@ cargo test -p bank-domain --features postgres,gesta-memory/postgres --test postg
 cargo test -p gesta-conformance --features postgres --test memory
 ```
 
-CI (`.github/workflows/ci.yml`) runs this rung on every push to `main` and every pull request. It
+CI (`.github/workflows/ci.yml`) runs this rung on implementation PRs. It
 also clippies `bank-worker` with `late-consumers`, the bank with `sealed-notes`, whose rewrite
 stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites`), and the
 Postgres features, whose suites it runs; checks that
 `core`, `host`, `state` and the bank's domain bring no tokio, mio or getrandom into wasm; and builds
-the site. The tests run in three jobs:
-`gesta-memory`, `gesta-docs` and the rest. A push to `main` whose jobs all pass publishes the site to
-https://nrf110.github.io/gesta/. The other two rungs stay manual.
+the site. The memory, docs and bank domain suites use `cargo test --profile ci` in separate jobs.
+The other workspace tests run independently on the normal test profile.
+
+Require the `verified` check on `main`. A release-only PR may reuse a green base for lint, tests
+and the site build. A merge may reuse PR checks only if the tested merge has the same tree and
+parents. Missing evidence runs the full suite. Every PR and push to `main` rehearses the packages.
+Only a verified push to `main` publishes the freshly built site at https://nrf110.github.io/gesta/.
+Run CI manually for a full check without deployment. Set the repository variable `CI_NIGHTLY=true`
+for a full check at 04:23 UTC each day. The other two rungs stay manual.
 
 **2. Under `wrangler dev`** (local workerd, no credentials)
 

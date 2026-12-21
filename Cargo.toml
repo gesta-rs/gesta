@@ -87,6 +87,20 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+[profile.ci]
+inherits = "test"
+
+# Every explorer schedule starts with fresh databases. Optimise SQLite and the host
+# without optimising each integration test or disabling debug assertions.
+[profile.ci.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.ci.package.rusqlite]
+opt-level = 2
+
+[profile.ci.package.gesta-host]
+opt-level = 2
+
 [profile.release]
 # Worker bundles: favour size; LTO lets wasm-opt and the linker drop unused serde monomorphisations.
 opt-level = "z"
