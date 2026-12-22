@@ -63,7 +63,8 @@ cargo run -p bank-infra -- usage --stage m16w
 ```
 
 Read `usage` before a run and again after; the difference is the run's observed rows. Cloudflare's
-analytics trail by a few minutes, so wait before the second read. `--stage` adds the stage's
+analytics trail by up to an hour, and a figure can hold still for half of it before it moves
+again, so wait an hour before the second read. `--stage` adds the stage's
 share, from the namespaces, databases and configs its state records.
 
 To see the row log on a deployed stage, deploy it with `BANK_ROW_LOG=1`:

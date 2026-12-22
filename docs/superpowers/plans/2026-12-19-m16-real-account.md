@@ -1893,15 +1893,16 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
     tomorrow (UTC).
   - Otherwise note the "before" figures in the draft record.
   - The Durable Object figure reads low, even 0, while writes are fresh (day 1: 0 for 20
-    minutes after the runs wrote). Read the gate before anything runs that day, or after 20
-    quiet minutes.
+    minutes after the runs wrote). Read the gate before anything runs that day, or after an hour
+    with no writes.
 
 - [ ] **Run.** Follow the day's task.
 
-- [ ] **Observe.** Read `usage` once its figures stop moving: twice, ten minutes apart, until
-  they agree. Record observed = after − before, account-wide and for each stage (`--stage`),
-  beside the measured figure. On day 1 they agreed about 15 minutes after the last write. Read
-  `--stage` before the stage is destroyed: its share needs the stage's namespaces.
+- [ ] **Observe.** Read the day's rows grouped by namespace and by five minutes until the two
+  totals agree. Two equal reads of one grouping are not enough: on day 3 one held a wrong figure
+  for 27 minutes. Record observed = after − before, account-wide and for each stage (`--stage`),
+  beside the measured figure. They agreed about 15 minutes after the last write on day 1, and 57
+  on day 3. Read `--stage` before the stage is destroyed: its share needs the stage's namespaces.
 
 - [ ] **Clean up.** For every stage the day used:
   1. Run `destroy --stage S --yes`. A bank stage first needs
@@ -2067,7 +2068,8 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
 
 ### Task 19: day 3, run 5 (rewrites)
 
-- [ ] **Run 5, `m16rw`.**
+- [x] **Run 5, `m16rw`.**
+  - Set the Postgres lines of `.env` aside first, as for run 4.
   - Deploy with `BANK_FEATURES=late-consumers`, `BANK_ARCHIVE_KEEP=4`, `BANK_SEGMENT_ROWS=5` and
     `BANK_ROW_LOG=1`.
   - Run phase one of `rewrites.rs` with `BANK_NOTES_ACCOUNTS=10`.
@@ -2075,13 +2077,14 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
     (`rewrite start SealNotes --wait`) and the delete.
   - Run `bank.rs` past the run's window, with `BANK_HISTORY_DEPOSITS=30`.
   - Scan D1 and R2 for the marker, as the retrofitting-sealing guide shows for a deployed stage,
-    through `cf` and the REST API:
+    through the REST API, once after phase one (it must find the plain notes) and once after the
+    run:
     - D1 through `POST /d1/database/{id}/query`;
-    - R2 objects through the S3-compatible listing the guide uses.
+    - R2 through `GET /r2/buckets/{bucket}/objects`, then each object by its key.
 
     No row or file may hold the marker, and the control must be found. Print counts only.
 
-- [ ] **Observe and clean up** (Task 16), for `m16rw`.
+- [x] **Observe and clean up** (Task 16), for `m16rw`.
 
 ### Task 20: day 4, run 6 (backfill)
 

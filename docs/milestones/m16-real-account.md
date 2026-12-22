@@ -221,8 +221,9 @@ Results:
     - `state migrate` to local and back moved 7 rows, the keyring and the outputs record each
       way. Each old store then refused a plan and named where the stage went. The plan in the
       new store showed no changes.
-  - **Rows**: 29,032 Durable Object rows written, settled (29,030 at 01:12 and 29,032 at 01:24),
-    against about 29,600 measured. `m16pg` wrote 8,225 against 7,003: its stop test ran twice,
+  - **Rows**: at least 29,032 Durable Object rows written (29,030 at 01:12 and 29,032 at 01:24),
+    against about 29,600 measured. Both reads came within 25 minutes of the last write, and day 3
+    showed a figure that age can still grow (Findings), so this is a lower bound. `m16pg` wrote 8,225 against 7,003: its stop test ran twice,
     and each run's lanes spent their 10 attempts. `m16st` wrote 20,214 against 21,047. The state
     Worker and the rest wrote 593 against about 1,500. D1: 554 rows. Hyperdrive: 203 queries.
   - **Cleanup.** `destroy` deleted `bank-ops` (1 resource) and the bank (7) of `m16st`, then
@@ -231,6 +232,30 @@ Results:
     the Hyperdrive test's `smoke-h…-`. In Neon, the run's five tables were dropped and no user
     table remains. The local store kept `bank/m16st`'s moved marker past the store it names
     (Findings); it was removed by hand.
+- **Day 3 on the account**, 2026-12-22 (UTC), run 5. The gate read 0 rows written at 03:10.
+  - **Run 5, stage `m16rw`.** The base build (`late-consumers`, archive 4 and 5) took phase one:
+    10 accounts with 8 plain notes each, in 1.4 s. The `sealed-notes` build then changed the API
+    Worker alone.
+  - **The `SealNotes` run** completed in 3.0 s in one pass: 11 instances reached, 80 events
+    changed, none failed. The suite found no plain note in any account's history, and every
+    ledger box opened to the note written. A new deposit's note was sealed at ingress. The
+    account's delete passed too: its history dropped, its ledger rows gone, its id open again.
+  - **The scan**, of every D1 row and every R2 object through the REST API:
+
+    | | marker before | marker after | control before | control after |
+    |---|---|---|---|---|
+    | D1 rows | 80 | 0 | 12 | 21 |
+    | R2 segments | 50 of 50 | 0 of 50 | 5 | 5 |
+
+    The scan after ran 16 s after the suite. All 50 segments were then of a later generation, and
+    no old one was left.
+  - **Begun again** from the CLI (`rewrite start SealNotes --run n1 --wait`), the complete run
+    changed nothing: exit 0, the same status.
+  - **Past the run's window**, 75 s after the suite, `bank.rs` passed (7 tests).
+  - **Rows**: 35,755 Durable Object rows written, all stage `m16rw`'s, against 38,450 measured,
+    and 1,350 D1 rows. The figure settled 57 minutes after the last write (Findings).
+  - **Cleanup.** `destroy` deleted the 6 resources, `nuke --stage m16rw` found nothing, and no
+    resource remains under `bank-m16rw-`.
 - **What a statement writes**, by a probe Durable Object under `wrangler dev`:
   - `CREATE TABLE` 2 rows with a rowid key, 3 with a text or composite key (its index), 2 with
     `WITHOUT ROWID`;
@@ -321,7 +346,11 @@ Findings:
   that answered 3,979 answered no groups a minute later. `usage` read 0 for 20 minutes after the
   runs wrote. All six agreed, at 66,620, about 15 minutes after the last write. D1's figure held
   from its first read. A gate read while a day's writes are fresh can read low, so it is read
-  before the day's first run, or after 20 quiet minutes.
+  before the day's first run, or after an hour with no writes. On day 3 the last write was at
+  03:15. Grouped by time, the rows held at 23,359 from 03:42 to 04:09, ten reads in a row, and
+  grouped by namespace they moved between 31,434 and 35,755. Both answered 35,755 from 04:12 on.
+  So two equal reads prove nothing: a figure is settled once both groupings agree. `usage`
+  groups by namespace, and now says the analytics trail by up to an hour.
 - **Memory dropped sockets at a deploy; Cloudflare keeps them.** `Memory::upgrade`, and the
   explorer's rollout step, dropped every socket with 1006, "as a Worker reload drops hibernated
   sockets". That is what `wrangler dev` does. On the account a deploy restarts each object, and
