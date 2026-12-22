@@ -156,7 +156,7 @@ jobs:
     env:
       # Where the site is published. Its path, /gesta/, becomes the site's base, and links are
       # checked as they will be served.
-      SITE_URL: https://nrf110.github.io/gesta/
+      SITE_URL: https://gesta-rs.github.io/gesta/
     defaults:
       run:
         working-directory: website
@@ -199,7 +199,7 @@ jobs:
       - run: python3 -B -m unittest discover -s scripts
       - run: python3 -B scripts/release.py "$RUNNER_TEMP/crates"
       - run: python3 -B scripts/rehearse.py --staged "$RUNNER_TEMP/crates"
-      - if: github.repository == 'nrf110/gesta' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+      - if: github.repository == 'gesta-rs/gesta' && github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: crates-${{ github.sha }}
@@ -232,7 +232,7 @@ jobs:
   candidate:
     needs: verified
     if: >-
-      !cancelled() && needs.verified.result == 'success' && github.repository == 'nrf110/gesta' &&
+      !cancelled() && needs.verified.result == 'success' && github.repository == 'gesta-rs/gesta' &&
       github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

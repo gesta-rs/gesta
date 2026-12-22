@@ -29,8 +29,8 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   `wasm32-unknown-unknown` with no tokio, mio or getrandom.
 - **Traits first, macros on top** (M5). The core is plain traits and enums. `#[derive(Event)]`,
   `#[derive(Command)]`, `#[aggregate]` and `#[saga]` came once the traits were stable.
-- **CI** (2026-12-15). GitHub Actions runs the offline rung on every push to `main` and every pull
-  request, and publishes the site from a green `main` to `https://nrf110.github.io/gesta/`. The
+- **CI** (M21.1). GitHub Actions checks implementation PRs, reuses verified merge trees and
+  publishes the site from a green `main` to `https://gesta-rs.github.io/gesta/`. The
   `wrangler dev` and real-account rungs stay manual. Crates are not published yet (M21).
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first and fits one day with
@@ -300,7 +300,7 @@ never ran there. Each run was planned as one large day.
 *Why.* Gesta builds only from this repository: no crate is published, and `state init` builds the
 state Worker from the workspace (M9).
 
-- One version for all public crates. Review a release-plz PR, bootstrap `0.1.0` locally, then
+- One version for all public crates. Review a release-plz PR, bootstrap `0.1.1` locally, then
   publish later releases from CI with crates.io Trusted Publishing. Tag only after verification.
 - `state init` builds the state Worker from the published crate.
 - Versioning, release notes and pull request conventions in AGENTS.md.

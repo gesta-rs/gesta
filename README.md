@@ -1,6 +1,6 @@
 # Gesta
 
-[![CI](https://github.com/nrf110/gesta/actions/workflows/ci.yml/badge.svg)](https://github.com/nrf110/gesta/actions/workflows/ci.yml)
+[![CI](https://github.com/gesta-rs/gesta/actions/workflows/ci.yml/badge.svg)](https://github.com/gesta-rs/gesta/actions/workflows/ci.yml)
 
 A Rust framework for domain-driven backends built with CQRS and event sourcing, running on Cloudflare.
 Each aggregate instance, view key and policy key is a Durable Object with its own SQLite database;
@@ -29,18 +29,18 @@ Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
 ## Start a new project
 
-**The first release is pending.** The `0.1.0` crates are not yet available on crates.io.
+**The first crates.io release is pending.** The `0.1.1` crates are not yet available.
 To run Gesta today, use the [checkout commands](#run-from-a-checkout) below.
 
 After release, copy [`examples/first-project`](examples/first-project/) outside this repository
 or extract just that directory from the release archive. It is a private Cargo workspace. Its
-[manifest](examples/first-project/Cargo.toml) pins each Gesta dependency to `=0.1.0` from
+[manifest](examples/first-project/Cargo.toml) pins each Gesta dependency to `=0.1.1` from
 crates.io. Its only path dependency is its own domain.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/nrf110/gesta/archive/refs/tags/v0.1.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.1.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.1.1.tar.gz |
+  tar -xz --strip-components=3 gesta-0.1.1/examples/first-project
 cargo test -p first-domain
 FIRST_ACCESS_KEY=local-only cargo run -p first-infra -- dev --stage local --port 8787
 ```
@@ -50,14 +50,14 @@ The [model](examples/first-project/domain/src/lib.rs) books one seat at a time. 
 The [Worker](examples/first-project/worker/src/lib.rs) serves commands and reads. The
 [infra program](examples/first-project/infra/src/main.rs) runs it locally or deploys it.
 
-[Install](https://nrf110.github.io/gesta/start/install/) shows the toolchain, how to send a
+[Install](https://gesta-rs.github.io/gesta/start/install/) shows the toolchain, how to send a
 command and read after it, and how to set up a test deployment. Use `local-only` only with
 `dev`. Stop it with Ctrl+C. For a deployed stage, run
 `cargo run -p first-infra -- destroy --stage "$stage"` from the directory that deployed it.
 
 ## Documentation
 
-The docs site is at **https://nrf110.github.io/gesta/**: a tutorial that builds the bank example, the
+The docs site is at **https://gesta-rs.github.io/gesta/**: a tutorial that builds the bank example, the
 concepts, infrastructure guides, generated reference, how each guarantee holds, and the API docs. CI
 publishes it from `main`. Its sources live in [`website/`](website/); build and preview them locally
 (Node.js 22 or later):
@@ -71,7 +71,7 @@ Its sources are `website/src/content/docs/`. Start with `start/what-is-gesta.mdx
 ## Run from a checkout
 
 ```bash
-git clone https://github.com/nrf110/gesta.git
+git clone https://github.com/gesta-rs/gesta.git
 cd gesta
 cargo test --workspace                                   # the framework, the bank's stories, the docs' code
 cargo run -p bank-infra -- dev --port 8788               # the bank under wrangler dev, no credentials

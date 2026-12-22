@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from publish import artifacts, verify
-from release import ROOT, packages
+from release import REPO, ROOT, packages
 
 
 def release_plz(crate):
@@ -65,11 +65,11 @@ def main():
     crates = artifacts(args.directory, tag, head, workspace)
     send = None
     if args.bootstrap:
-        if os.getenv("GITHUB_ACTIONS") or tag != "v0.1.0":
-            parser.error("bootstrap is local and only for v0.1.0")
+        if os.getenv("GITHUB_ACTIONS") or tag != "v0.1.1":
+            parser.error("bootstrap is local and only for v0.1.1")
         send = bootstrap()
     if args.trusted:
-        if (os.getenv("GITHUB_SHA") != head or os.getenv("GITHUB_REPOSITORY") != "nrf110/gesta"
+        if (os.getenv("GITHUB_SHA") != head or os.getenv("GITHUB_REPOSITORY") != REPO
                 or os.getenv("GITHUB_REF") != "refs/heads/main" or not os.getenv("ACTIONS_ID_TOKEN_REQUEST_URL")):
             parser.error("trusted publishing requires the main workflow's OIDC identity")
         send = release_plz

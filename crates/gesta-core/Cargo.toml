@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_core/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_core/"
 publish = true
 
 # No async, no I/O, no clocks, no randomness: this crate must compile unchanged to wasm32-unknown-unknown.

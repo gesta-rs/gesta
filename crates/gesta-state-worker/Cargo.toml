@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/infrastructure/remote-state/"
+documentation = "https://gesta-rs.github.io/gesta/infrastructure/remote-state/"
 publish = true
 
 # Built on stable by `state init` (worker-build --release, without --panic-unwind): the protocol
