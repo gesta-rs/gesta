@@ -351,6 +351,14 @@ Findings:
   grouped by namespace they moved between 31,434 and 35,755. Both answered 35,755 from 04:12 on.
   So two equal reads prove nothing: a figure is settled once both groupings agree. `usage`
   groups by namespace, and now says the analytics trail by up to an hour.
+- **Deleting a stage erases its Durable Object rows from the analytics.** `m16rw` was destroyed at
+  04:22 on day 3. Its 35,755 rows were still reported at 04:38, and at 05:23 both groupings
+  answered 0, in five reads. Days 1 and 2, whose stages are gone too, also read 0. D1's rows and
+  the Workers' requests for all three days remain. So `usage` can read 0 on a day that has used
+  much of the limit, and a gate read after a destroy would let a second run past it. `usage`, its
+  guide and the plan's gate now say to add those rows by hand. Whether Cloudflare's daily limit
+  still counts them was not tested; assume it does. A stage's rows are read before its destroy,
+  or never.
 - **Memory dropped sockets at a deploy; Cloudflare keeps them.** `Memory::upgrade`, and the
   explorer's rollout step, dropped every socket with 1006, "as a Worker reload drops hibernated
   sockets". That is what `wrangler dev` does. On the account a deploy restarts each object, and

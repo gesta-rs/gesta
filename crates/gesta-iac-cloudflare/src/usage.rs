@@ -20,10 +20,12 @@ usage: <program> usage [--date YYYY-MM-DD] [--stage STAGE] [--state STORE] [--co
 
 Print what the account used on one UTC day: today, unless --date names another of the last 31.
 It gives Durable Object and D1 rows written and read, and Hyperdrive queries, each beside the free
-plan's daily limit and what is left. Cloudflare's analytics trail by up to an hour. --stage adds
-the stage's share, from the namespaces, databases and configs its state records (read from the
-store --state or GESTA_STATE names). It needs CLOUDFLARE_API_TOKEN, with Account Analytics: Read,
-and CLOUDFLARE_ACCOUNT_ID. It prints figures only, never an id.";
+plan's daily limit and what is left. Cloudflare's analytics trail by up to an hour, and within an
+hour of a stage's destroy they drop every Durable Object row it wrote, past days' included: add
+the rows of stages destroyed that day yourself. --stage adds the stage's share, from the
+namespaces, databases and configs its state records (read from the store --state or GESTA_STATE
+names). It needs CLOUDFLARE_API_TOKEN, with Account Analytics: Read, and CLOUDFLARE_ACCOUNT_ID. It
+prints figures only, never an id.";
 
 /// Durable Object rows written a day on the free plan, account-wide. Past it, writes are refused
 /// until 00:00 UTC.
@@ -253,7 +255,8 @@ pub(crate) fn share(usage: &Usage, ids: &Ids) -> Share {
 /// The table `usage` prints.
 pub(crate) fn render(usage: &Usage, read_at: &str, stage: Option<(&str, &Share)>) -> String {
     let mut out = format!(
-        "Usage on {} (UTC), read at {read_at}. Analytics trail by up to an hour.\n\n",
+        "Usage on {} (UTC), read at {read_at}. Analytics trail by up to an hour.\n\
+         Durable Object rows leave out stages destroyed since.\n\n",
         usage.date
     );
     out.push_str(&format!("{:<29}{:>10}{:>13}{:>12}\n", "", "used", "free plan", "left"));
@@ -539,6 +542,10 @@ mod tests {
         };
         let text = render(&usage, "14:32", Some(("m16w", &share(&usage, &ids))));
         assert!(text.contains("Usage on 2026-12-19 (UTC), read at 14:32."), "{text}");
+        assert!(
+            text.contains("\nDurable Object rows leave out stages destroyed since.\n"),
+            "{text}"
+        );
         assert!(
             text.contains("Durable Objects  rows written    12,345      100,000      87,655"),
             "{text}"

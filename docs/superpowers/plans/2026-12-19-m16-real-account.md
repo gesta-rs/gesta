@@ -1895,6 +1895,8 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - The Durable Object figure reads low, even 0, while writes are fresh (day 1: 0 for 20
     minutes after the runs wrote). Read the gate before anything runs that day, or after an hour
     with no writes.
+  - It also leaves out every stage destroyed since (day 3). If a stage was destroyed today, add
+    its rows from the draft record.
 
 - [ ] **Run.** Follow the day's task.
 
