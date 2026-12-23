@@ -472,30 +472,22 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   only locally. Install Rust 1.91.0 with `wasm32-unknown-unknown`. Run
   `python3 -B scripts/rehearse.py --staged target/release-crates --dev` for the external project,
   local Worker and state protocol. Omit `--dev` for CI. No registry credentials are needed.
-- Install the release-plz GitHub App on `gesta-rs/gesta` with Contents and Pull requests read/write.
-  Set the Actions variable `RELEASE_PLZ_APP_ID` and secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM).
-  Protect `main` with review and CI. Leave `RELEASE_PUBLISH_ENABLED` unset during bootstrap.
-  The App opens a `release-plz-` PR after checks pass on `main`. Review the proposed version,
-  exact pins, changelog and semver report. The first entry has no registry baseline. Check it
-  against all twelve crates, not just `gesta-core`. Merge only after the external example passes.
-- First publication requires explicit approval. Use a clean checkout of the reviewed merge SHA
-  and its rehearsed archives. Verify the `nrf110` crates.io account's email and check the names
-  and [rate limits](https://crates.io/docs/rate-limits). Authenticate Cargo locally with a
-  short-lived new-crate token. Never put a crates.io token in GitHub. Run
-  `python3 -B scripts/distribute.py target/release-crates --commit <full-sha> --bootstrap`.
-  Allow at least 70 minutes for twelve new crates. Revoke the token. Run
-  `python3 -B scripts/rehearse.py --published` and only then create `v0.1.1` and its GitHub
-  Release at that SHA. Never move a tag.
-- For subsequent releases, protect the `release` GitHub environment with a required reviewer
-  and allow only the `main` branch. Register a crates.io Trusted Publisher on **each** crate:
-  owner `gesta-rs`, repository `gesta`, workflow `ci.yml`, environment `release`. Only then set
-  the repository variable `RELEASE_PUBLISH_ENABLED=true`. A merged release PR at the tested SHA
-  requests approval. release-plz obtains short-lived OIDC credentials. CI creates one workspace
-  tag and GitHub Release after all checksums and the published consumer pass.
-- If interrupted, retry the failed jobs of the same run, or repeat the bootstrap command with
-  the same checkout and archives after any rate limit expires. Omit the mode flag to verify
-  without publishing. Stop on ownership changes, yanks or checksum conflicts. A broken published
-  crate needs a new version. Disable publishing by unsetting `RELEASE_PUBLISH_ENABLED`.
+- The `gesta-releases` GitHub App opens a `release-plz-` PR after checks pass on `main`.
+  It needs Contents and Pull requests read/write, the Actions variable `RELEASE_PLZ_APP_ID`
+  and the secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM). Review the version, exact pins,
+  changelog and semver report across all public crates. Merge only after `verified` passes.
+- Keep the `release` environment restricted to `main` with a required reviewer. Each crate's
+  crates.io Trusted Publisher must name owner `gesta-rs`, repository `gesta`, workflow `ci.yml`
+  and environment `release`. Never put a crates.io token in GitHub.
+- With `RELEASE_PUBLISH_ENABLED=true`, a merged release PR requests environment approval
+  after CI verifies the merge. Check the commit before approving. release-plz uses short-lived
+  OIDC credentials. CI creates one workspace tag and GitHub Release after all checksums and
+  the published consumer pass. Never move a tag. Unset the variable to disable publishing.
+- If interrupted, retry the failed jobs of the same run. To verify without publishing, use a
+  clean checkout of the reviewed merge and its CI archives:
+  `python3 -B scripts/distribute.py target/release-crates --commit <full-sha>`, then
+  `python3 -B scripts/rehearse.py --published`. Stop on ownership changes, yanks or checksum
+  conflicts. A broken published crate needs a new version.
 - After the clean crates.io consumer passes, write release notes with the tag, versions,
   user-visible changes, compatibility, rollout order, migration commands, minimum toolchain,
   verification results and remaining limits. Do not announce a partial release. Cloudflare
