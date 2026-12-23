@@ -138,10 +138,14 @@ pub fn hide(value: &str) {
 ///
 /// Every value a run reads from its sources is hidden from what it prints ([`redact`]), because
 /// any of them may be a credential. A setting is not one, and hiding `bank` or `eu-west-1`
-/// wherever it appears would only make output unreadable.
+/// wherever it appears would only make output unreadable. An address with a user or a password in
+/// it (`https://user:password@host`) stays hidden.
 pub fn setting(secrets: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
     let value = secrets(key)?;
-    secret::show(&value);
+    let names_a_user = value.split_once('@').is_some_and(|(before, _)| before.contains(':'));
+    if !names_a_user {
+        secret::show(&value);
+    }
     Some(value)
 }
 

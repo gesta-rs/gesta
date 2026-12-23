@@ -104,6 +104,9 @@ What shipped:
 - **HashiCorp Vault makes a missing key** when a token may `create` on the encrypt path. With
   `update` alone it refuses. The guide grants `update`.
 - **Vault's error messages hold newlines and tabs.** Errors flatten them to one line.
+- **An address can hold a password.** `VAULT_ADDR`, `AWS_ENDPOINT_URL` and `INFISICAL_API_URL` may be
+  `user:password@host`. An error for one that did not parse quoted it whole. Errors now name the
+  variable, and such an address stays hidden (`a_password_in_an_address_is_never_shown`).
 - **KMS says nothing with its status codes**: throttling and a missing key are both 400. The client
   goes by the error's type.
 

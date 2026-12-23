@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fake_http::{Lost, Reply, Server};
-use gesta_iac::http::{self, Answer, Http, Request, SignIn};
+use gesta_iac::http::{self, Answer, Http, Request, SignIn, url};
 use gesta_iac::oidc::{Oidc, Wanted};
-use gesta_iac::secrets::{hide, redact};
+use gesta_iac::secrets::{hide, redact, setting};
 use serde_json::json;
 
 fn ok() -> Reply {
@@ -110,6 +110,28 @@ fn urls_escape_each_segment_and_refuse_to_leave_the_path() {
         assert!(url(bad, &["v1"]).is_err(), "{bad:?}");
     }
     assert_eq!(http::form(&[("a b", "1&2"), ("c", "é+")]), "a+b=1%262&c=%C3%A9%2B");
+}
+
+#[test]
+fn a_password_in_an_address_is_never_shown() {
+    // The scheme left out, one HTTP is not sent over, and one that does not parse.
+    let bad =
+        ["ops:pa55-one@vault.example.com", "ftp://ops:pa55-one@host", "http://ops:pa55-one@["];
+    for address in bad {
+        let error = url(address, &["v1"], &[]).unwrap_err();
+        assert!(error.starts_with("the address is not a"), "{error}");
+        assert!(!error.contains("pa55-one"), "{error}");
+    }
+
+    // Read as a setting, an address with a password stays hidden, and any other is shown.
+    let read = |value: &str| {
+        hide(value);
+        setting(&|_| Some(value.to_owned()), "VAULT_ADDR");
+        redact(&format!("asking {value}"))
+    };
+    assert_eq!(read("https://ops:pa55-two@vault.example.com"), "asking [redacted]");
+    assert_eq!(read("ops:pa55-three@vault.example.com"), "asking [redacted]");
+    assert_eq!(read("https://vault.example.com:8200"), "asking https://vault.example.com:8200");
 }
 
 #[test]

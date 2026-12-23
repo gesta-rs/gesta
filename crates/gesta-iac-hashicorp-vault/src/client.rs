@@ -138,7 +138,8 @@ impl Vault {
 
     fn request(&self, path: &[&str], body: Option<&Value>) -> Result<Request, String> {
         let address = self.address.as_deref().ok_or("no address: set VAULT_ADDR")?;
-        let url = url(address, &[&["v1"], path].concat(), &[])?;
+        let address = url(address, &[], &[]).map_err(|e| format!("VAULT_ADDR: {e}"))?;
+        let url = url(&address, &[&["v1"], path].concat(), &[])?;
         let mut request = match body {
             Some(body) => {
                 Request::post(url, body.to_string()).header("Content-Type", "application/json")

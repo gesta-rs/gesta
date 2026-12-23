@@ -145,6 +145,10 @@ async fn what_is_missing_is_named_and_nothing_is_sent() {
     let no_address = vault.vars(&[("VAULT_TOKEN", TOKEN)]).without("VAULT_ADDR");
     let error = read(&no_address).await.unwrap_err();
     assert!(error.contains("set VAULT_ADDR"), "{error}");
+    let bad = vault.vars(&[("VAULT_TOKEN", TOKEN), ("VAULT_ADDR", "ops:pa55word@vault")]);
+    let error = read(&bad).await.unwrap_err();
+    assert!(error.contains("VAULT_ADDR: the address is not"), "{error}");
+    assert!(!error.contains("pa55word"), "{error}");
     assert!(vault.take_paths().is_empty());
 }
 

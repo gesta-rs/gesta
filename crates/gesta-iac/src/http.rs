@@ -131,18 +131,19 @@ fn chain(error: &reqwest::Error) -> String {
 }
 
 /// The URL of `segments` under `base`, with `query`. Each segment is escaped whole, so a name with
-/// a `/` or a `?` in it cannot reach another path.
+/// a `/` or a `?` in it cannot reach another path. An error does not quote `base`, which may hold a
+/// password: the caller says where it came from.
 pub fn url(base: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<String, String> {
-    let mut url = Url::parse(base).map_err(|e| format!("{base:?} is not a URL: {e}"))?;
+    let mut url = Url::parse(base).map_err(|e| format!("the address is not a URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!("{base:?} is not an http or https URL"));
+        return Err("the address is not an http or https URL".into());
     }
     if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
         return Err("a path cannot have an empty, \".\" or \"..\" segment".into());
     }
     match url.path_segments_mut() {
         Ok(mut path) => path.pop_if_empty().extend(segments),
-        Err(()) => return Err(format!("{base:?} cannot be a base URL")),
+        Err(()) => return Err("the address is not one a path can follow".into()),
     };
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
