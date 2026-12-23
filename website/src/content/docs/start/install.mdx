@@ -5,13 +5,12 @@ sidebar:
   order: 2
 ---
 
-:::caution[First release pending]
-Gesta `0.1.1` is not yet on crates.io. To run Gesta today, install the tools below and
-[use a checkout](#run-from-a-checkout). The seat booking example needs the release.
-:::
+The seat booking example uses [Gesta 0.1.1 from crates.io](https://crates.io/crates/gesta-core/0.1.1).
+With stable Rust 1.91 or later, you can [start a project](#start-a-project) and
+[test it in memory](#test-in-memory) without cloning Gesta.
 
-The memory test needs only Rust. To run the Worker locally, install `worker-build`, nightly
-Rust and Node.js too. You need a Cloudflare account only to deploy.
+To run the Worker locally, install the WebAssembly target, `worker-build`, nightly Rust and
+Node.js. You need a Cloudflare account only to deploy.
 
 ## Rust
 
@@ -53,7 +52,7 @@ npx wrangler@4 --version
 
 Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
-## Start a project after the release
+## Start a project
 
 ```bash
 mkdir booking && cd booking
@@ -61,8 +60,9 @@ curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.1.1.tar.gz |
   tar -xz --strip-components=3 gesta-0.1.1/examples/first-project
 ```
 
-Or copy `examples/first-project/` from the release into a new directory outside the Gesta
-checkout. Run the remaining commands from that directory. You don't need the checkout.
+This extracts only `examples/first-project/` from the
+[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.1.1).
+Run the remaining commands from `booking`, the root of your new Cargo workspace.
 
 ## Registry dependencies
 
