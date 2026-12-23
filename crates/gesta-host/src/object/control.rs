@@ -437,14 +437,15 @@ impl Object {
         }
     }
 
-    /// List an instance here, or hand it down if this node has split. A delayed listing gets
-    /// each pass in order, except those of rewrite runs already fenced here. A new
-    /// instance holding for a merge target is answered `Settled` if this node has seen the
-    /// target's barrier pass, every time it asks (an answer is lost with its acknowledgement); if
-    /// this node has seen no pass of that run, it asks the run to begin (once). A new listing
-    /// announces this node to its parent if it is the first, or first written earlier than any
-    /// announced ([`Object::announce`]). A node over its leaf size splits in the same
-    /// transaction: it hands every row down, each first written no earlier than it announced.
+    /// List an instance here, or hand it down if this node has split. Either way this node sends
+    /// it the passes that went by ([`Object::send_passes`]), unless the listing was `moved`: the
+    /// node an instance lists itself at has recorded every pass, and a child made by a later split
+    /// has not. A new instance holding for a merge target is answered `Settled` if this node has
+    /// seen the target's barrier pass, every time it asks (an answer is lost with its
+    /// acknowledgement); if this node has seen no pass of that run, it asks the run to begin
+    /// (once). A new listing announces this node to its parent if it is the first, or first written
+    /// earlier than any announced ([`Object::announce`]). A node over its leaf size splits in the
+    /// same transaction: it hands every row down, each first written no earlier than it announced.
     #[allow(clippy::too_many_arguments)]
     fn list(
         &self,
@@ -493,8 +494,11 @@ impl Object {
                 .ok_or_else(|| HostError::corrupt("a full-depth node split"))?;
             outbox.push(Outgoing {
                 target: self.dir_target(child),
-                message: Self::list_message(id, moved, &[], since),
+                message: Self::list_message(id, true, &[], since),
             });
+            if !moved {
+                self.send_passes(conn, id, &mut outbox)?;
+            }
             let alarm = self.enqueue(conn, &outbox, now)?;
             return Ok(Applied { value, alarm });
         }
@@ -509,36 +513,7 @@ impl Object {
         }
         self.announce(&mut state, since, &mut outbox);
         if !moved {
-            let fences = self.sum_in(conn, TableGroup::Close, FENCES)?;
-            let passes = conn.query(
-                &format!(
-                    "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
-                     LEFT JOIN gesta_run_input i ON i.target = p.target
-                     WHERE {fences} = 0
-                     ORDER BY p.began, p.target, p.pass"
-                ),
-                &[],
-            )?;
-            for row in &passes {
-                let cols = Cols::new(row, "pass");
-                let input = match cols.get(3)? {
-                    SqlValue::Null => Json::Null,
-                    _ => cols.decode(3)?,
-                };
-                outbox.push(Outgoing {
-                    target: Address::aggregate(self.address.name.as_str(), id).into(),
-                    message: Message::Control {
-                        control: Control::Pass {
-                            target: cols.str(0)?.into(),
-                            pass: cols.u64(1)?,
-                            from: self.name.clone(),
-                            go: cols.u64(2)? > 0,
-                            input,
-                            served: cols.u64(4)?,
-                        },
-                    },
-                });
-            }
+            self.send_passes(conn, id, &mut outbox)?;
         }
         let count = conn.query("SELECT COUNT(*) FROM gesta_dir", &[])?;
         let row = count.first().ok_or_else(|| HostError::corrupt("dir count"))?;
@@ -565,6 +540,47 @@ impl Object {
         }
         let alarm = self.enqueue(conn, &outbox, now)?;
         Ok(Applied { value, alarm })
+    }
+
+    /// Queue for a listed instance each pass this node has recorded, in order, except those of
+    /// rewrite runs already closed here.
+    fn send_passes(
+        &self,
+        conn: &dyn SqlConn,
+        id: &str,
+        outbox: &mut Vec<Outgoing>,
+    ) -> Result<(), HostError> {
+        let fences = self.sum_in(conn, TableGroup::Close, FENCES)?;
+        let passes = conn.query(
+            &format!(
+                "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
+                 LEFT JOIN gesta_run_input i ON i.target = p.target
+                 WHERE {fences} = 0
+                 ORDER BY p.began, p.target, p.pass"
+            ),
+            &[],
+        )?;
+        for row in &passes {
+            let cols = Cols::new(row, "pass");
+            let input = match cols.get(3)? {
+                SqlValue::Null => Json::Null,
+                _ => cols.decode(3)?,
+            };
+            outbox.push(Outgoing {
+                target: Address::aggregate(self.address.name.as_str(), id).into(),
+                message: Message::Control {
+                    control: Control::Pass {
+                        target: cols.str(0)?.into(),
+                        pass: cols.u64(1)?,
+                        from: self.name.clone(),
+                        go: cols.u64(2)? > 0,
+                        input,
+                        served: cols.u64(4)?,
+                    },
+                },
+            });
+        }
+        Ok(())
     }
 
     /// When this instance was first written, as its rows tell: the commit time of the first

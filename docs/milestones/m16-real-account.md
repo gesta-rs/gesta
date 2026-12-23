@@ -378,7 +378,12 @@ Results:
   - an empty answer not recorded as missed: 3 fail, among them
     `an_instance_listed_late_at_a_leaf_that_answered_empty_is_rewritten`;
   - a pass still waited for not sent again:
-    `an_announcement_that_overtakes_an_empty_answer_gets_the_pass_again` fails.
+    `an_announcement_that_overtakes_an_empty_answer_gets_the_pass_again` fails;
+  - a node that split hands a listing down without the passes it recorded:
+    `an_instance_listed_late_below_a_node_that_split_since_the_pass_is_rewritten` fails, and so does
+    the explorer's `no_schedule_of_a_run_racing_a_split_misses_an_instance`;
+  - passes of closed runs sent too:
+    `a_listing_racing_close_is_rewritten_exactly_if_it_won_at_the_leaf` fails.
 - **Mutation checks** of day 1's fixes, the same way:
   - `wss` given no connector, as before: `every_wss_watch_shares_one_tls_config` fails;
   - `Memory::upgrade` dropping a hosted object's sockets again:
@@ -501,9 +506,10 @@ Findings:
   run. As first built, a rewrite run skipped empty children as a backfill does. An instance listed at
   a leaf whose `Occupied` was still on its way was missed: the run read `complete` with 0 sources,
   and closing it then lost the instance for good. A backfill's instance joins the run by itself. A
-  rewrite's has only the pass. The same tests found that 0.1.1 misses an old instance whose listing
-  reaches a leaf after the leaf answered `empty`. Both are fixed. The fix ran in memory and under
-  `wrangler dev`, not on the account.
+  rewrite's has only the pass. Tests of the fix found two gaps that 0.1.1 has as well. It misses an
+  old instance whose listing reaches a leaf after the leaf answered `empty`. It misses one listed
+  after its leaf split, if the leaf served the pass before the split: the new child never saw it. All
+  three are fixed. The fixes ran in memory and under `wrangler dev`, not on the account.
 - **A leaf replays every pass it holds to each instance listed after.** A leaf sends a late
   instance every pass it recorded, served at the pass's start, without the `since` filter the
   parent's replay uses. A rewrite run's instance then answers at once, written after the window.
@@ -567,9 +573,6 @@ Known limits:
 - The row log is exact in its totals. It attributes rows to an entry point approximately when calls
   interleave.
 - An `Occupied` message dead-lettered at the parent leaves its leaf skipped by later backfill walks.
-- A leaf that splits after it served a rewrite run's pass does not pass it on. An old instance that
-  lists after the split misses the rewrite. 0.1.1 has the same gap. It takes more than 256 instances
-  at one leaf. A run under a new name reaches the instance.
 - Objects at schema 12 refuse older code, as after every bump: no rollback, and no gradual
   deployment across it.
 - Backfill at the scale M8 planned, about 2,000 accounts, waits for a paid plan.

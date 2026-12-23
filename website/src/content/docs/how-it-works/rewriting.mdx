@@ -184,7 +184,7 @@ that lists nothing answers `empty` and records nothing, so its parent remembers 
 it, and sends the pass again when the leaf announces its first listing.
 
 A node pokes an instance listed after it served the pass with the pass and the time it served
-it. If the instance has no archived segment and its first event came more than `max_drift`
+it. One that has split since does so too, before it hands the listing down. If the instance has no archived segment and its first event came more than `max_drift`
 (60 s) after that time, it reports done without taking the rewrite. A new instance is first
 written after the run began, so it holds nothing to rewrite, and its commands are never refused
 with `Rewriting`. An instance with older history, archived or local, is rewritten. So is one first

@@ -328,11 +328,11 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Control {
-    /// An aggregate instance, for a directory node to list. `moved` when a splitting node hands
-    /// it down to a child. `holding`: the merge targets a new instance holds its deliveries for,
-    /// until its leaf knows their barrier has passed. `since`: when the instance was first
-    /// written, 0 when unknown. A node that announces itself ([`Control::Occupied`]) passes on
-    /// the oldest it lists.
+    /// An aggregate instance, for a directory node to list. `moved` when a node that split hands
+    /// it down to a child, having sent it the passes that went by. `holding`: the merge targets a
+    /// new instance holds its deliveries for, until its leaf knows their barrier has passed.
+    /// `since`: when the instance was first written, 0 when unknown. A node that announces itself
+    /// ([`Control::Occupied`]) passes on the oldest it lists.
     List {
         id: String,
         moved: bool,

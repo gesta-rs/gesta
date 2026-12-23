@@ -119,7 +119,8 @@ code that knew the pass's target, so the pass holds nothing for it. Its cursor s
 holding with its leaf asking the run.
 
 An instance listed after a pass went by its leaf is **late**: the leaf replays the passes it recorded
-to it. A skipped leaf gets the passes it missed from its parent. So a run never completes for good
+to it. A leaf that has split since does the same as it hands the listing down, for its new child
+never saw them. A skipped leaf gets the passes it missed from its parent. So a run never completes for good
 without an instance its tree knows of: one reached late joins the run, which reopens until it
 reports. A new instance on a merge
 view starts `holding`, and its listing names the views it holds for. Its leaf answers `Settled` if it

@@ -75,7 +75,8 @@ Every node also keeps `announced`, the oldest `since` it has sent its parent.
 run's pass skips no child (changed after review, 2026-12-23): only the pass reaches a rewrite's
 instances, so a run that skipped a leaf before its announcement arrived completed without them. A
 child that answers a rewrite run's pass `empty` is recorded in `skipped`, and `Occupied` also sends
-again a rewrite run's pass that still waits for the child.
+again a rewrite run's pass that still waits for the child. A node that has split sends a late
+instance the passes it recorded before it hands the listing down, as `moved`.
 
 - **`gesta_pass` row.** It records two masks:
   - `waiting`: the child nodes it forwarded the pass to;

@@ -338,6 +338,96 @@ fn no_schedule_of_a_run_misses_an_instance_written_before_it() {
     assert!(explored.schedules > 40, "{explored}");
 }
 
+/// The root is a leaf when it serves the pass, with only `a` listed. The rest were written before
+/// the run and list late: `b` splits the root, and `c`, `d` and `e` are handed down to children
+/// that never saw the pass.
+#[test]
+fn an_instance_listed_late_below_a_node_that_split_since_the_pass_is_rewritten() {
+    let memory = directory(Shape { depth: 0, leaf: 1 });
+    take_notes(&memory, &["a"], 1);
+    for id in ["b", "c", "d", "e"] {
+        memory.send(&ledger(id), &note("n0", "secret")).unwrap();
+    }
+    memory.rewrite_run("Redact", "r1", &secret()).unwrap();
+    let runner = Address::run("rewrite:Redact.r1").unwrap();
+    for _ in 0..4 {
+        memory.alarm(&runner).unwrap();
+        memory.alarm(&node("")).unwrap();
+        memory.alarm(&ledger("a")).unwrap();
+    }
+    let complete = status(&memory);
+    assert_eq!((complete.state, complete.passes[0].counts.sources), (RunState::Complete, 1));
+    assert_ne!(memory.read(&node("")).unwrap().state["split"], true);
+
+    memory.settle().unwrap();
+    assert_eq!(memory.read(&node("")).unwrap().state["split"], true);
+    for id in ["b", "c", "d", "e"] {
+        assert_eq!(texts(&memory, id), [json!("***")], "{id}");
+    }
+    assert_eq!(status(&memory), complete, "nobody waits for a late instance's answer");
+
+    // Closed, the run reaches no one: `f` lists below the same split.
+    close(&memory);
+    memory.settle().unwrap();
+    assert_eq!(status(&memory).state, RunState::Closed);
+    memory.send(&ledger("f"), &note("n0", "secret")).unwrap();
+    memory.settle().unwrap();
+    assert_eq!(texts(&memory, "f"), [json!("secret")]);
+}
+
+/// Four ledgers of one leaf, and leaves of one. The leaf serves run `r1` with the first listed;
+/// the others, written before it, list later and split the leaf, and its children, while `r2`
+/// walks. Whatever fails or crashes, every ledger gets both runs: each redacts a word of its own,
+/// so neither hides what the other missed. The leaf is below the root, as every leaf is in
+/// production: a root that answers `empty` has no parent to send the pass again.
+#[test]
+fn no_schedule_of_a_run_racing_a_split_misses_an_instance() {
+    let shape = Shape { depth: 1, leaf: 1 };
+    let leaf = |id: &String| shape.leaf_path(&directory::hash_of("Ledger", id));
+    let ids: Vec<String> =
+        (0..).map(|n| format!("x{n}")).filter(|id| leaf(id) == "1").take(4).collect();
+    let written = ids.clone();
+    let explored = Explorer::new(ledgers())
+        .limits(Limits { directory: shape, ..Limits::default() })
+        .bounds(Bounds { deviations: 0, faults: 1, crashes: 0, depth: 400 })
+        .walks(30, Bounds { deviations: 3, faults: 2, crashes: 1, depth: 400 })
+        .seed(17)
+        .check(move |memory| {
+            for run in ["r1", "r2"] {
+                let status = memory.rewrite_run_status("Redact", run).map_err(|e| e.to_string())?;
+                if status.state != RunState::Complete {
+                    return Err(format!("{run}: {status:?}"));
+                }
+            }
+            for id in &ids {
+                let kept = texts(memory, id);
+                if kept != [json!("*** ***")] {
+                    return Err(format!("the runs read complete, and `{id}` kept {kept:?}"));
+                }
+            }
+            Ok(())
+        })
+        .explore(|world| {
+            let memory = world.memory();
+            for (n, id) in written.iter().enumerate() {
+                memory.send(&ledger(id), &note("n0", "one two")).unwrap();
+                if n == 0 {
+                    memory.settle().unwrap();
+                }
+            }
+            memory.rewrite_run("Redact", "r1", &json!({ "word": "one" })).unwrap();
+            memory.alarm(&Address::run("rewrite:Redact.r1").unwrap()).unwrap();
+            memory.alarm(&node("")).unwrap();
+            let served = memory.object_query(&node("1"), "SELECT 1 FROM gesta_pass").unwrap();
+            assert_eq!(served.len(), 1);
+            assert_ne!(memory.read(&node("1")).unwrap().state["split"], true);
+            world.run_rewrite("Redact", "r2", &json!({ "word": "two" })).unwrap();
+        })
+        .unwrap();
+    println!("a run racing a split: {explored}");
+    assert!(explored.schedules > 30, "{explored}");
+}
+
 /// `a` and `j` split leaf 1 before the pass. `b` and `e` split 7 after it. `c` and `w` split 8
 /// after close. While 1d is unreachable even a repeated acknowledgement from 13 cannot close 1.
 #[test]
