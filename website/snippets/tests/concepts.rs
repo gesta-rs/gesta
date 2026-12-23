@@ -9,10 +9,10 @@ use gesta_core::{
     Keys, Migration, Millis, Model, Policy, PolicyOf, Projection, ProjectionOf, Queued, SendMeta,
     Sql, Statement, StreamId, View, ViewOf, aggregate,
     bindings::{Binding, D1, Queue, R2},
-    check_command_id, derive_id, hlc,
+    check_command_id, derive_id,
 };
 use gesta_host::{
-    CommandRequest, CommandResponse, HostError, Limits, Receipt, Token,
+    CommandRequest, CommandResponse, Domain, HostError, Limits, Receipt, Token,
     watch::{Cursor, Frame, Mode},
 };
 use gesta_memory::{Faults, Memory, Story};
@@ -828,6 +828,10 @@ mod infra {
 
     use super::{ARCHIVE, MIGRATIONS, RESTOCK, WAREHOUSE, model};
 
+    fn signing_key() -> gesta_iac::Secret {
+        gesta_iac::Secret::new("WAREHOUSE_TOKEN_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }
+
     /// A stand-in for the Worker's build output, so the test needs no worker-build.
     fn bundle() -> Bundle {
         Bundle {
@@ -844,6 +848,7 @@ mod infra {
         let database = stack.add("database", D1Database::default().migrations(MIGRATIONS));
         let restock = stack.add("restock", Queue::default());
         DomainWorker::from_bundle(model().manifest(), bundle())
+            .secret("GESTA_TOKEN_KEY", signing_key())
             .d1(WAREHOUSE, &database)
             .queue(RESTOCK, &restock)
             .add(&mut stack, "api");
@@ -860,6 +865,7 @@ mod infra {
         let database = stack.add("database", D1Database::default().migrations(MIGRATIONS));
         let restock = stack.add("restock", Queue::default());
         DomainWorker::from_bundle(model().manifest(), bundle())
+            .secret("GESTA_TOKEN_KEY", signing_key())
             .d1(WAREHOUSE, &database)
             .queue(RESTOCK, &restock)
             .queue("ARCHIVE", &restock)
@@ -875,6 +881,7 @@ mod infra {
         let restock = stack.add("restock", Queue::default());
         let archive = stack.add("archive", R2Bucket::default());
         DomainWorker::from_bundle(model().manifest(), bundle())
+            .secret("GESTA_TOKEN_KEY", signing_key())
             .d1(WAREHOUSE, &database)
             .queue(RESTOCK, &restock)
             .r2(ARCHIVE, &archive)
@@ -901,18 +908,19 @@ fn a_read_after_a_token_sees_the_write() {
     assert!(read.caught_up);
     assert_eq!(read.snapshot.state, json!({ "available": 5, "orders": 0 }));
     // ANCHOR_END: token
-    assert!(receipt.token.starts_with("ct2."));
+    assert!(receipt.token.starts_with("ct3."));
 }
 
-#[test]
-fn merged_tokens_wait_for_every_command() {
+#[tokio::test]
+async fn merged_tokens_wait_for_every_command() {
     let memory = memory();
     // ANCHOR: merge-tokens
     let received = send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
     let place = Place { sku: "sku-1".into(), quantity: 2 };
     let placed = send::<Order, _>(&memory, "o-1", "place-o-1", place);
-    let mut token = Token::decode(&received.token).unwrap();
-    token.merge(&Token::decode(&placed.token).unwrap());
+    let left = Token::decode(&received.token).unwrap();
+    let right = Token::decode(&placed.token).unwrap();
+    let token = memory.merge_tokens(&left, &right).await.unwrap();
     let read = memory.read_after(&Address::view("SkuSummary", "sku-1"), &token).unwrap();
     assert!(read.caught_up);
     assert_eq!(read.snapshot.state["orders"], 1);
@@ -956,10 +964,10 @@ fn a_token_over_512_marks_is_issued_overflowed() {
     assert_eq!(read.hlc(), 42);
     assert_eq!(read.marks().count(), 0);
 
-    // A merge with an overflowed token is overflowed too.
-    let mut merged = Token::new();
-    merged.merge(&read);
-    assert!(merged.overflowed());
+    assert!(matches!(
+        memory().read_after(&Address::view("SkuSummary", "sku-1"), &read),
+        Err(gesta_memory::MemoryError::Host(HostError::InvalidToken))
+    ));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1308,16 +1316,16 @@ fn a_client_orders_its_next_command_after_a_receipt() {
     let placed = send::<Order, _>(&memory, "o-1", "place-o-1", place);
     // The next command carries the receipt's stamp (over HTTP, the `gesta-after` header).
     let mut receive = request("receive-1", Receive { quantity: 1 });
-    receive.meta.hlc = placed.hlc;
+    receive.meta.after = placed.token;
     let sku_2 = Address::aggregate("Item", "sku-2");
     let CommandResponse::Accepted { receipt } = memory.send(&sku_2, &receive).unwrap() else {
         panic!("expected the command to be accepted")
     };
     assert!(receipt.hlc > placed.hlc);
     // A stamp more than `max_drift` (60 s) ahead of the object's clock is refused.
-    let mut forged = request("receive-2", Receive { quantity: 1 });
-    forged.meta.hlc = hlc::from_millis(memory.now() + 120_000);
-    let refused = memory.send(&sku_2, &forged).unwrap_err();
+    memory.set_skew(&sku_2, -120_000);
+    receive.meta.command_id = "receive-2".into();
+    let refused = memory.send(&sku_2, &receive).unwrap_err();
     assert!(matches!(refused, HostError::ClockDrift { .. })); // 400
     // ANCHOR_END: after-receipt
 }

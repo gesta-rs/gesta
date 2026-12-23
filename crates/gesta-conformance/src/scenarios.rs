@@ -1,8 +1,7 @@
 use gesta_core::{Address, Json, MAX_OBJECT_NAME_LEN, Sealed, SendMeta, StreamId, sealed::SEALED};
 use gesta_host::{
-    CommandRequest, CommandResponse, DeadLetter, DecideRequest, DomainExt, MAX_MARKS, Mark,
-    ReadAfter, Receipt, RevealError, Revealed, RunState, RunStatus, SagaState, Snapshot, Token,
-    Touched, reveal,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, DomainExt, ReadAfter, Receipt,
+    RevealError, Revealed, RunState, RunStatus, SagaState, Snapshot, Token, Touched, reveal,
 };
 use serde_json::json;
 
@@ -20,11 +19,13 @@ mod handlers;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod rewrite;
+mod tokens;
 mod watch;
 pub(crate) use handlers::*;
 #[cfg(feature = "postgres")]
 pub(crate) use postgres::*;
 pub(crate) use rewrite::*;
+pub(crate) use tokens::*;
 pub(crate) use watch::*;
 
 type Outcome = Result<(), String>;
@@ -329,8 +330,10 @@ pub(crate) async fn reads_after_a_token_see_the_write<H: Harness>(harness: &H) -
 
     // Tokens merge: a fan-in key reached by two streams waits for both.
     let second = accepted(send(harness, &ledger(&id("b")), &credit(&id("c2"), 7)).await?)?;
-    let mut both = Token::decode(&first.token).map_err(|e| e.to_string())?;
-    both.merge(&Token::decode(&second.token).map_err(|e| e.to_string())?);
+    let left = decode(&first.token)?;
+    let right = decode(&second.token)?;
+    let both = harness.merge_tokens(&left, &right).await.map_err(failure)?;
+    ensure(both.hlc() == first.hlc.max(second.hlc), || "a merge lost the later stamp".into())?;
     let prefix = crate::fixture::prefix_of(&id("a")).to_string();
     let seen = read_after(harness, &view(activity, &prefix), &both.encode()).await?;
     ensure(field(&seen, "events") == json!(2), || {
@@ -352,19 +355,30 @@ pub(crate) async fn a_token_too_large_to_list_is_flagged<H: Harness>(harness: &H
     let id = ids(harness, "overflow");
     let totals = <Totals as gesta_core::View>::NAME;
     let first = accepted(send(harness, &ledger(&id("a")), &credit(&id("c1"), 5)).await?)?;
-    // Merged with more marks than a token lists, it encodes its stamp alone, flagged. (A receipt
-    // gets the same from a commit reaching that many view keys; the fixture's reach two.)
-    let mut merged = Token::decode(&first.token).map_err(|e| e.to_string())?;
-    for i in 0..MAX_MARKS {
-        let other = id(&format!("other-{i}"));
-        let source = StreamId::new(<Ledger as gesta_core::Aggregate>::NAME, &other);
-        merged.add(Mark { view: totals.into(), key: other, source, seq: 1 });
+    // Each long id occurs in the Totals key and in three or more source marks. Four receipts
+    // exceed the byte cap even without Postgres.
+    let mut merged = decode(&first.token)?;
+    let mut latest = first.hlc;
+    let pad = "x".repeat(900);
+    for i in 0..4 {
+        let other = ledger(&id(&format!("{i}-{pad}")));
+        let receipt =
+            accepted(send(harness, &other, &credit(&id(&format!("long-{i}")), 1)).await?)?;
+        latest = latest.max(receipt.hlc);
+        merged = harness.merge_tokens(&merged, &decode(&receipt.token)?).await.map_err(failure)?;
     }
     let flagged = merged.encode();
-    let token = Token::decode(&flagged).map_err(|e| format!("the token must decode: {e}"))?;
-    ensure(token.overflowed() && token.hlc() == first.hlc, || {
-        format!("expected a flagged token carrying the stamp: {token:?}")
+    let token = decode(&flagged)?;
+    ensure((token.overflowed(), token.hlc(), token.len()) == (true, latest, 0), || {
+        "expected a flagged token carrying only the latest stamp".into()
     })?;
+    let projected = harness.handled::<crate::fixture::Recorded>(&token).await.map_err(failure)?;
+    ensure(!projected.caught_up, || "an overflowed token cannot confirm delivery".into())?;
+    let (_, _, tag) = tokens::parts(&first.token)?;
+    let bad = decode(&first.token.replace(tag, &tokens::altered(tag)?))?;
+    tokens::refused("merge after overflow", harness.merge_tokens(&token, &bad).await)?;
+    let sticky = harness.merge_tokens(&token, &decode(&first.token)?).await.map_err(failure)?;
+    ensure(sticky.overflowed() && sticky.hlc() == latest, || "a merge lost overflow".into())?;
 
     // A read after it cannot confirm anything, so it never claims to be caught up.
     let read = read_once(harness, &view(totals, &id("a")), &flagged).await?;
@@ -656,7 +670,8 @@ pub(crate) async fn a_stuck_cause_dead_letters_what_waits_on_it<H: Harness>(
 ) -> Outcome {
     let id = ids(harness, "stuck");
     let poisoned = id("p");
-    accepted(send(harness, &ledger(&poisoned), &mirrored_credit(&id("c1"), POISON)).await?)?;
+    let receipt =
+        accepted(send(harness, &ledger(&poisoned), &mirrored_credit(&id("c1"), POISON)).await?)?;
     let causal = view(<Causal as gesta_core::View>::NAME, prefix_of(&poisoned));
     let causal_name = causal.object_name(MODEL);
     dead_until(harness, &ledger(&poisoned), |dead| {
@@ -670,6 +685,7 @@ pub(crate) async fn a_stuck_cause_dead_letters_what_waits_on_it<H: Harness>(
     )?;
     let seen = read(harness, &causal).await?;
     ensure(field(&seen, "applied") == json!([]), || format!("nothing may be applied: {seen:?}"))?;
+    watch::watch_after_a_missing_delivery(harness, &causal, &decode(&receipt.token)?).await?;
     // Only `Causal` was stuck: the mirror was credited.
     read_until(harness, &ledger(&mirror_of(&poisoned)), |s| field(s, "balance") == json!(POISON))
         .await?;

@@ -23,10 +23,17 @@
 //! a nightly toolchain with `rust-src`. State is written to `.gesta/state/bank/{stage}/` under
 //! the current directory.
 //!
+//! `BANK_TOKEN_KEY` signs consistency tokens. Use a separate secret per stage: 32 random bytes
+//! in unpadded base64url. A sealed stage makes its own key when none is supplied. `dev` keeps
+//! a local one in `.gesta/dev/{stage}/token-key`. During rotation, `BANK_TOKEN_OLDER` holds
+//! other accepted keys, separated by commas. Neither key binding is an output.
+//!
 //! The vault's root key, which wraps every data key that seals personal data, is
 //! `BANK_VAULT_ROOT` (32 bytes of base64url) from the same sources. A sealed stage without one
 //! makes its own on the first deploy and keeps it in its state; an unsealed stage needs one.
-//! Losing it loses every sealed value, so a stage keeps one root for life (rotation is deferred).
+//! Deploy with `--features vault-overlap` and `BANK_VAULT_OLDER` to bind both roots. Swap the
+//! values, deploy again and run `vault rotate start`. After completion and draining old isolates,
+//! deploy without the feature and set `BANK_VAULT_RETIRE=RUN:EPOCH:TARGET` from status.
 //!
 //! `dev` runs the same stack under `wrangler dev` (config rendered to `.gesta/dev/{stage}/`):
 //! no credentials, the access key only if `BANK_ACCESS_KEY` is set, a local vault root kept in
@@ -136,6 +143,12 @@ fn bank(stack: &mut Stack) {
     let features = std::env::var("BANK_FEATURES").unwrap_or_default();
     let mut features: Vec<String> =
         features.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
+    if cfg!(feature = "vault-overlap") {
+        features.push("vault-overlap".into());
+    } else if features.iter().any(|f| f == "vault-overlap") {
+        stack.error("use cargo run -p bank-infra --features vault-overlap, not BANK_FEATURES");
+        return;
+    }
     if pg.is_some() && !features.iter().any(|f| f == "postgres") {
         features.push("postgres".into());
     }
@@ -172,9 +185,44 @@ fn bank(stack: &mut Stack) {
         };
     }
     // ANCHOR_END: access-key
+    // ANCHOR: token-keys
+    match stack.secret("BANK_TOKEN_KEY") {
+        Ok(key) => worker = worker.secret("GESTA_TOKEN_KEY", key),
+        Err(gesta_iac::SecretError::NotFound { .. }) if stack.is_sealed() => {
+            let key = stack.generated_secret("token-key", GeneratedSecret::bytes(32));
+            worker = worker.secret("GESTA_TOKEN_KEY", key);
+        }
+        Err(gesta_iac::SecretError::NotFound { .. }) if stack.is_dev() => {}
+        Err(error) => stack.error(error.to_string()),
+    }
+    match stack.secret("BANK_TOKEN_OLDER") {
+        Ok(keys) => worker = worker.secret("GESTA_TOKEN_OLDER", keys),
+        Err(gesta_iac::SecretError::NotFound { .. }) => {}
+        Err(error) => stack.error(error.to_string()),
+    }
+    // ANCHOR_END: token-keys
     // ANCHOR: vault-root
     if let Some(root) = vault_root(stack) {
         worker = worker.secret(VAULT_ROOT.name(), root);
+    }
+    #[cfg(feature = "vault-overlap")]
+    match stack.secret(bank_domain::VAULT_OLDER.name()) {
+        Ok(older) => worker = worker.secret(bank_domain::VAULT_OLDER.name(), older),
+        Err(e) => stack.error(e.to_string()),
+    }
+    if let Ok(pin) = std::env::var("BANK_VAULT_RETIRE") {
+        let mut fields = pin.split(':');
+        match (
+            fields.next(),
+            fields.next().and_then(|n| n.parse().ok()),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some(run), Some(epoch), Some(target), None) => {
+                worker = worker.retire_roots(run, epoch, target);
+            }
+            _ => stack.error("BANK_VAULT_RETIRE must be RUN:EPOCH:TARGET"),
+        }
     }
     // ANCHOR_END: vault-root
     // ANCHOR: archive-knobs

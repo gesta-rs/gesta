@@ -58,8 +58,8 @@ in their [storage budgets](/reference/limits/#storage).
 
 ## The breaker
 
-`gesta_lanes` keeps a row per lane in the source's SQLite (schema v9): dead letters in a row, when
-the breaker opened, and the stopped entry of a `sink:` lane.
+`gesta_lanes` keeps each lane's backoff count, outage start and reporting flag, dead letters in a
+row, when the breaker opened, and the stopped entry of a `sink:` lane.
 
 Three dead letters in a row in one `d1:` or `pg:` lane, with nothing applied between them
 (`breaker_dead`), open its breaker. While it is open, a refused head counts no attempt and is
@@ -85,13 +85,24 @@ go to `rewrite`, in order with the stream's writes.
 
 ## The status object
 
-Each projection has a status object, `{Model}.proj:{Name}/status`. A source reports each stop and
-its end, and each breaker opening and closing, through its outbox. The object keeps a row per
-stream, up to 1,000, and answers `GET /_gesta/projection/{name}`.
+Each projection has a status object, `{Model}.proj:{Name}/status`. A source reports each stop,
+breaker change and outage through its outbox. A database lane reports to every projection on that
+database that reads the source. A handler lane reports to its own projection.
 
-An outage is not in it, and is not logged: a database or store that does not answer costs nothing
-but time. While it is away, reads after a token answer 202 and its events wait in the sources'
-outboxes, counting toward their [storage budget](/reference/limits/#storage).
+The first unavailable answer starts a clock at the source. A second unavailable answer at or after
+`GESTA_PROJECTION_OUTAGE_MS` (60,000 ms by default) confirms the outage. Set the threshold to zero
+to report on the first answer. There is no extra alarm. A retry that succeeds before confirmation
+never reports an outage. A refusal before confirmation breaks the streak.
+
+The drain commits the report and the lane change together. The Worker logs the transition after
+commit. Only a confirmed application, including a duplicate the store already applied, ends a
+reported outage. Recording a skip or discarding a dropped event does not. Pending events count
+toward the source's [storage budget](/reference/limits/#storage).
+
+`GET /_gesta/projection/{name}` shows the reports delivered so far. `gesta_status` holds stops and
+open breakers. `gesta_outages` holds outages independently, keyed by stream and lane. Each list
+returns the oldest 1,000 rows, with ties ordered by stream then lane. Counts include all rows.
+An outage cannot displace a stop from `projection replay --all`.
 
 `POST /_gesta/projection/{name}/stopped?stream=S&action=replay` reaches the stream's source: the
 stopped entry gets fresh attempts and its dead letter is dropped. `action=skip` keeps the dead
@@ -106,10 +117,11 @@ below the mark waits in its outbox, or when its wait (`GESTA_READ_WAIT_MS`) ends
 the authority: gesta cannot read a handler's store, and stops are known only there. A wait that
 ends first answers 202, naming the stream whose lane stopped, if one did.
 
-Tokens are not signed, so the router trusts none of this to a caller it has not asked about. It
-serves the route only with `Router::projection_reads`, whose hook sees the projection and every
+The front checks the signature before authorising a read. The router serves the route only
+with `Router::projection_reads`, whose hook sees the projection and every
 stream the token names, and refuses with 403 what the hook refuses. A token naming more than
 `MAX_PROJECTED_STREAMS` (32) of the projection's streams is refused with 400 before any source is
-asked, on every platform (`Token::projection_read`): each stream is a call to its object. A source
-never written answers caught up without creating storage, so a forged token cannot tell written
-streams from the rest. An overflowed token names no stream, and answers 202 at once.
+asked, on every platform (`Token::projection_read`): each stream is a call to its object.
+An empty outbox alone cannot prove delivery. A decision's primary can issue a token before
+a participant commits. Each source must have committed through the marked position.
+An overflowed token names no stream and answers 202 at once.

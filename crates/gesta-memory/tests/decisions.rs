@@ -5,10 +5,12 @@
 mod coins;
 
 use coins::*;
-use gesta_core::{Json, SendMeta};
+use gesta_core::{
+    Binding, Envelope, Json, Model, Projection, ProjectionOf, SendMeta, Sql, bindings::D1,
+};
 use gesta_host::{
     CommandRequest, CommandResponse, DecisionPlan, Finished, Hold, HostError, InstanceRead, Limits,
-    Object, PrepareAnswer, ReadAnswer, Receipt, SealKeys, Sender, Verdict,
+    Object, PrepareAnswer, ReadAnswer, Receipt, SealKeys, Sender, Token, TokenKeys, Verdict,
 };
 use gesta_memory::{Bounds, Crash, Explorer, JournalEntry, Memory, SqliteConn, Story, World};
 use serde_json::json;
@@ -246,6 +248,110 @@ fn a_request_that_dies_after_the_commit_point_finds_its_receipt_on_resend() {
     memory.settle().expect("settle");
     assert_eq!(balance(&memory, "b"), (json!(4), 1));
     assert_eq!(held(&memory), (0, 0));
+}
+
+struct Ledger;
+
+impl Projection for Ledger {
+    const NAME: &'static str = "Ledger";
+    type Database = D1;
+    const DATABASE: Binding<D1> = Binding::new("DB");
+    const SETUP: &'static [&'static str] =
+        &["CREATE TABLE IF NOT EXISTS entries (pot TEXT NOT NULL)"];
+}
+
+impl ProjectionOf<Pot> for Ledger {
+    fn project(event: &Envelope<Coins>, sql: &mut Sql) {
+        sql.exec("INSERT INTO entries (pot) VALUES (?1)", [event.stream.id.as_str().into()]);
+    }
+}
+
+fn projected() -> Model {
+    Model::builder("Coins")
+        .aggregate::<Pot>(|a| a.handles::<Fill>())
+        .decision::<Move>(|d| d.reads::<Pot>())
+        .projection::<Ledger>(|p| p.of::<Pot>())
+        .view::<Total>(|v| v.of::<Pot>())
+        .build()
+        .unwrap()
+}
+
+fn ledger(memory: &Memory) -> Vec<Json> {
+    memory.query("DB", "SELECT pot FROM entries ORDER BY rowid", []).unwrap()
+}
+
+#[test]
+fn projected_waits_for_the_participant_to_install_its_part_even_with_an_empty_outbox() {
+    for existing in [false, true] {
+        let memory = Memory::new(projected());
+        fill(&memory, "a", 10);
+        if existing {
+            fill(&memory, "b", 1);
+        }
+        memory.settle().unwrap();
+        memory.set_fault_targets(["Coins.agg:Pot/b"]);
+        memory.set_faults(gesta_memory::Faults { fail_delivery: 1.0, ..Default::default() });
+        let receipt = accepted(memory.decide(&shift("m-1", "a", &["b"], 4)));
+        let token = Token::decode(&receipt.token).unwrap();
+        memory.alarm(&pot("a")).unwrap();
+        assert!(!memory.projected("Ledger", &token).unwrap().caught_up);
+        assert_eq!(held(&memory), (1, 1));
+        assert_eq!(ledger(&memory).last(), Some(&json!({ "pot": "a" })));
+
+        memory.set_faults(gesta_memory::Faults::default());
+        memory.settle().unwrap();
+        assert!(memory.projected("Ledger", &token).unwrap().caught_up);
+        assert_eq!(ledger(&memory).last(), Some(&json!({ "pot": "b" })));
+    }
+}
+
+#[test]
+fn both_parts_of_a_decision_wait_for_the_clients_projection_dependency() {
+    let memory = Memory::new(projected());
+    fill(&memory, "a", 10);
+    memory.settle().unwrap();
+    let first = accepted(memory.send(&pot("z"), &fill_request(7)));
+    let mut request = shift("m-1", "a", &["b"], 4);
+    request.meta.after = first.token;
+    let receipt = accepted(memory.decide(&request));
+    memory.alarm(&pot("a")).unwrap();
+    memory.alarm(&pot("b")).unwrap();
+    assert_eq!(ledger(&memory), [json!({ "pot": "a" })]);
+    let token = Token::decode(&receipt.token).unwrap();
+    assert!(memory.projected("Ledger", &token).unwrap().caught_up);
+    let rows = ledger(&memory);
+    assert_eq!(rows[1], json!({ "pot": "z" }));
+    assert_eq!(rows.len(), 4);
+}
+
+#[test]
+fn a_retired_token_cannot_start_a_decision_or_run_a_readers_alarms() {
+    Explorer::new(projected())
+        .limits(Limits {
+            directory: gesta_core::directory::Shape { depth: 0, leaf: 256 },
+            ..Limits::default()
+        })
+        .bounds(Bounds { deviations: 0, faults: 0, crashes: 0, depth: 100 })
+        .explore(|world| {
+            let memory = world.memory();
+            let first = accepted(memory.send(&pot("a"), &fill_request(10)));
+            let old = Token::decode(&first.token).unwrap();
+            memory.set_token_keys(TokenKeys::new(&"Q".repeat(43), &[]).unwrap());
+            let before = (memory.steps(), memory.pending().unwrap(), memory.now());
+            let mut request = shift("m-1", "a", &["b"], 4);
+            request.meta.after = first.token;
+            assert_eq!(memory.decide(&request), Err(HostError::InvalidToken));
+            assert_eq!(world.decide_once(&request), Err(HostError::InvalidToken));
+            assert_eq!(world.decide(&request), Err(HostError::InvalidToken));
+            assert!(matches!(world.read_after(&total(), &old), Err(HostError::InvalidToken)));
+            assert!(matches!(
+                memory.projected("Ledger", &old),
+                Err(gesta_memory::MemoryError::Host(HostError::InvalidToken))
+            ));
+            assert_eq!((memory.steps(), memory.pending().unwrap(), memory.now()), before);
+            assert_eq!(held(memory), (0, 0));
+        })
+        .unwrap();
 }
 
 #[test]

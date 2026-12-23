@@ -110,7 +110,7 @@ impl Host {
         let limits = self.config.limits;
         let at = self.object()?.name().to_string();
         decision::participants_at(&model, &limits, &request, &at)?;
-        let keys = self.fetch_keys(&request.payload).await?;
+        let (keys, _) = self.fetch_keys(&request.payload).await?;
         let calls = Calls { host: self, keys: Some(Rc::new(keys)) };
         Ok(decision::drive(&model, &limits, &request, &calls).await?)
     }

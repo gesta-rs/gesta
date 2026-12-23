@@ -4,9 +4,29 @@ use gesta_core::ObjectKind;
 ///
 /// Which tables an object holds is not part of it: an object creates its kind's eager groups of
 /// tables on first touch and each lazy group before its first write to it, every table with
-/// `CREATE TABLE IF NOT EXISTS`. Version 10 added `gesta_pass.waiting` and `gesta_pass.skipped`:
+/// `CREATE TABLE IF NOT EXISTS`. Version 12 added `gesta_pass.waiting` and `gesta_pass.skipped`:
 /// the child nodes a directory node waits for in a pass, and those it skipped.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 12;
+
+/// The first version whose objects hold only the groups they need. An older object holds every
+/// table of its version, so there a missing one is damage; here it is a group never written.
+pub(crate) const GROUPED_SINCE: u32 = 12;
+
+/// May predate the object itself. A rotation fences even an unused registration before
+/// acknowledging it. Initialising the object's tables must preserve that fence.
+pub(crate) const KEY_FLOOR: &str = "CREATE TABLE IF NOT EXISTS gesta_key_floor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    model TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    root TEXT NOT NULL
+)";
+
+/// A close can reach an empty directory leaf before its first listing.
+pub(crate) const CLOSE: &str = "CREATE TABLE IF NOT EXISTS gesta_close (
+    target TEXT PRIMARY KEY,
+    parent TEXT NOT NULL,
+    closed_at INTEGER
+)";
 
 /// Tables an object creates together. Durable Objects bill a `CREATE TABLE` as 2 or 3 rows
 /// written, so an object creates only the groups its kind uses: some on first touch, the rest
@@ -28,10 +48,15 @@ pub(crate) enum TableGroup {
     Passes,
     /// `run`, `late`, `hot`: a run.
     Run,
-    /// `status`: a projection's status object.
+    /// `close`, `close_waits`: the close of a rewrite run, at a directory node or the run.
+    Close,
+    /// `status`, `outages`: a projection's status object.
     Status,
     /// `keys`: data keys of sealed values.
     Keys,
+    /// `key_floor`: the epoch a vault rotation last fenced a key holder at. A group of its own:
+    /// a rotation creates it on a holder that has no other table yet.
+    KeyFloor,
     /// `parked`, `skipped`, `grouped`: deliveries a consumer holds back.
     Park,
     /// `segments`, `garbage`, `segment_sources`: the archive.
@@ -52,7 +77,7 @@ pub(crate) enum TableGroup {
 }
 
 impl TableGroup {
-    pub(crate) const ALL: [TableGroup; 17] = [
+    pub(crate) const ALL: [TableGroup; 19] = [
         TableGroup::Core,
         TableGroup::Log,
         TableGroup::Consumer,
@@ -60,8 +85,10 @@ impl TableGroup {
         TableGroup::Directory,
         TableGroup::Passes,
         TableGroup::Run,
+        TableGroup::Close,
         TableGroup::Status,
         TableGroup::Keys,
+        TableGroup::KeyFloor,
         TableGroup::Park,
         TableGroup::Archive,
         TableGroup::Refold,
@@ -118,25 +145,25 @@ pub(crate) fn groups(kind: ObjectKind) -> (TableGroups, TableGroups) {
     use TableGroup::*;
     let (eager, lazy): (&[TableGroup], &[TableGroup]) = match kind {
         ObjectKind::Aggregate => {
-            (&[Core, Log], &[Keys, Archive, Refold, Decisions, Rewrites, Backfill])
+            (&[Core, Log], &[Keys, KeyFloor, Archive, Refold, Decisions, Rewrites, Backfill])
         }
         ObjectKind::View => (&[Core, Consumer, Inbox], &[Park, Archive, Refold, Merge, Heard]),
         ObjectKind::Policy | ObjectKind::Saga => (&[Core, Consumer], &[Park]),
-        ObjectKind::Directory => (&[Core, Directory, Passes], &[]),
-        ObjectKind::Run => (&[Core, Run, Passes], &[]),
-        ObjectKind::Key => (&[Core, Keys], &[]),
+        ObjectKind::Directory => (&[Core, Directory, Passes], &[Close]),
+        ObjectKind::Run => (&[Core, Run, Passes], &[Close]),
+        ObjectKind::Key => (&[Core, Keys], &[KeyFloor]),
         ObjectKind::Projection => (&[Core, Status], &[]),
     };
     (TableGroups::of(eager), TableGroups::of(lazy))
 }
 
-/// The upgrade statements an object at schema `from` runs, in order: those of every later
+/// The upgrade statements an object at schema `from` runs, in order: those meant for that
 /// version that change a table of a group it holds (`held`). A group created later is created
 /// at the current shape, so it never needs them.
 pub(crate) fn upgrades(from: u32, held: TableGroups) -> impl Iterator<Item = &'static str> {
     UPGRADES
         .iter()
-        .filter(move |(to, _)| *to > from)
+        .filter(move |(source, _)| source.contains(&from))
         .flat_map(|(_, statements)| statements.iter())
         .filter(move |(group, _)| held.has(*group))
         .map(|(_, statement)| *statement)
@@ -155,15 +182,18 @@ fn created_table(statement: &str) -> Option<&str> {
     rest.split(|c: char| c.is_whitespace() || c == '(').next()
 }
 
-/// What brings an object at an older schema up to date: (version reached, statements, each with
+/// An entry of [`UPGRADES`].
+type Upgrade = (std::ops::Range<u32>, &'static [(TableGroup, &'static str)]);
+
+/// What brings an object at an older schema up to date: (source versions, statements, each with
 /// the group of the table it changes). A statement runs only where its group is present: every
 /// object created before groups holds every table. The `CREATE` statements below already have the
 /// newest layout, so a new object needs none of them.
 ///
 /// Tables an upgrade adds need no statement here: `CREATE TABLE IF NOT EXISTS` runs first.
-pub(crate) const UPGRADES: &[(u32, &[(TableGroup, &str)])] = &[
+pub(crate) const UPGRADES: &[Upgrade] = &[
     (
-        2,
+        0..2,
         &[(
             TableGroup::Log,
             "ALTER TABLE gesta_receipts ADD COLUMN token TEXT NOT NULL DEFAULT ''",
@@ -171,7 +201,7 @@ pub(crate) const UPGRADES: &[(u32, &[(TableGroup, &str)])] = &[
     ),
     // Causal stamps. Events stored before them keep 0, which reads as their `at`.
     (
-        3,
+        0..3,
         &[
             (TableGroup::Core, "ALTER TABLE gesta_meta ADD COLUMN hlc INTEGER NOT NULL DEFAULT 0"),
             (TableGroup::Log, "ALTER TABLE gesta_events ADD COLUMN hlc INTEGER NOT NULL DEFAULT 0"),
@@ -183,10 +213,10 @@ pub(crate) const UPGRADES: &[(u32, &[(TableGroup, &str)])] = &[
     ),
     // Catch-up cursors. The upgrade also marks every route of the running build live
     // (`Object::prepare`): history before it reached the consumers that existed then.
-    (4, &[]),
+    (0..4, &[]),
     // Lanes: every row staged before them is a delivery, in the lane to its target.
     (
-        5,
+        0..5,
         &[
             (TableGroup::Core, "ALTER TABLE gesta_outbox ADD COLUMN lane TEXT NOT NULL DEFAULT ''"),
             (TableGroup::Core, "UPDATE gesta_outbox SET lane = target"),
@@ -195,11 +225,11 @@ pub(crate) const UPGRADES: &[(u32, &[(TableGroup, &str)])] = &[
     ),
     // Keys of sealed values: a new table, created above. A saga's cleanup job, `forget` until
     // then, is `retire`: forgetting is what M12 does to a subject.
-    (6, &[(TableGroup::Core, "UPDATE gesta_jobs SET name = 'retire' WHERE name = 'forget'")]),
+    (0..6, &[(TableGroup::Core, "UPDATE gesta_jobs SET name = 'retire' WHERE name = 'forget'")]),
     // Decisions: three new tables, created above, a counter of attempts, the receipt's parts,
     // and each event's decision.
     (
-        7,
+        0..7,
         &[
             (
                 TableGroup::Core,
@@ -216,7 +246,7 @@ pub(crate) const UPGRADES: &[(u32, &[(TableGroup, &str)])] = &[
     // count of the rewrites the state has folded in. `gesta_meta` is the only table old enough
     // to alter: it is as old as schema 1.
     (
-        8,
+        0..8,
         &[
             (
                 TableGroup::Core,
@@ -228,10 +258,23 @@ pub(crate) const UPGRADES: &[(u32, &[(TableGroup, &str)])] = &[
             ),
         ],
     ),
+    // When a lane's outage began, and whether it was reported. Before v9 there was no
+    // gesta_lanes: STATEMENTS just created it with both columns.
+    (
+        9..11,
+        &[
+            (TableGroup::Core, "ALTER TABLE gesta_lanes ADD COLUMN unavailable_since INTEGER"),
+            (
+                TableGroup::Core,
+                "ALTER TABLE gesta_lanes ADD COLUMN outage_reported INTEGER NOT NULL DEFAULT 0",
+            ),
+        ],
+    ),
     // A walk that skips empty subtrees: a node waits for its child nodes by bit, and records the
     // ones it skipped. A pass begun before it keeps its wait rows and finishes through them.
+    // `gesta_pass` came with v4.
     (
-        10,
+        4..12,
         &[
             (
                 TableGroup::Passes,
@@ -621,6 +664,17 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
         input TEXT NOT NULL
     )",
     ),
+    // Directory nodes and runs: a rewrite run closed here (`closed_at` once every child has
+    // answered), and the child nodes its close still waits for.
+    (TableGroup::Close, CLOSE),
+    (
+        TableGroup::Close,
+        "CREATE TABLE IF NOT EXISTS gesta_close_waits (
+        target TEXT NOT NULL,
+        child TEXT NOT NULL,
+        PRIMARY KEY (target, child)
+    )",
+    ),
     // Directory nodes and runs: a rewrite run's failures, per child that reported any: how many,
     // and the first ones (JSON).
     (
@@ -634,6 +688,7 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
         PRIMARY KEY (target, pass, child)
     )",
     ),
+    (TableGroup::KeyFloor, KEY_FLOOR),
     // Aggregates and key objects: the data keys of sealed values, by subject (`o:{object}` or
     // `s:{subject}`), each wrapped by the root key `root` names. A forgotten key keeps its subject
     // and `forgotten_at`, and nothing else: a tombstone, kept for good.
@@ -824,10 +879,22 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
         lane TEXT PRIMARY KEY,
         dead_in_row INTEGER NOT NULL DEFAULT 0,
         unavailable INTEGER NOT NULL DEFAULT 0,
+        unavailable_since INTEGER,
+        outage_reported INTEGER NOT NULL DEFAULT 0,
         open_since INTEGER,
         stopped_id INTEGER,
         stopped_at INTEGER,
         stopped_error TEXT
+    )",
+    ),
+    // An outage can overlap a stop or an open breaker on the same lane.
+    (
+        TableGroup::Status,
+        "CREATE TABLE IF NOT EXISTS gesta_outages (
+        stream TEXT NOT NULL,
+        lane TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        PRIMARY KEY (stream, lane)
     )",
     ),
     // Projections' status objects: each source lane in trouble, `stopped` (`seq` its entry) or
@@ -941,8 +1008,14 @@ mod tests {
     }
     #[test]
     fn an_upgrade_runs_only_on_the_groups_an_object_holds() {
-        let every: usize = UPGRADES.iter().map(|(_, statements)| statements.len()).sum();
-        assert_eq!(upgrades(0, TableGroups::all()).count(), every);
+        // A table newer than the object was just created at the current shape.
+        let altered = |from: u32, table: &str| {
+            upgrades(from, TableGroups::all()).any(|statement| statement.contains(table))
+        };
+        assert!([0, 8, 11].iter().all(|from| !altered(*from, "gesta_lanes ")));
+        assert!([9, 10].iter().all(|from| altered(*from, "gesta_lanes ")));
+        assert!((0..4).all(|from| !altered(from, "gesta_pass ")));
+        assert!((4..12).all(|from| altered(from, "gesta_pass ")));
         assert_eq!(upgrades(SCHEMA_VERSION, TableGroups::all()).count(), 0);
         // A view holds no log: an upgrade of the log's tables is not its to run.
         let (view, _) = groups(ObjectKind::View);

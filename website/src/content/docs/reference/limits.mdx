@@ -120,7 +120,7 @@ reach it while it merges. The buffer counts toward its storage budget.
 |---|---|---|---|
 | command id (`Idempotency-Key`) | 1 to 128 bytes of printable ASCII, no spaces | fixed ([`MAX_COMMAND_ID_LEN`](/api/gesta_core/constant.MAX_COMMAND_ID_LEN.html)) | `400` |
 | reserved command id prefix | `~` | fixed ([`RESERVED_ID_PREFIX`](/api/gesta_core/constant.RESERVED_ID_PREFIX.html)) | `400`; policies' command ids start with it |
-| consistency token | 16 KiB encoded | fixed ([`MAX_TOKEN_LEN`](/api/gesta_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
+| consistency token | 16 KiB including the signature | fixed ([`MAX_TOKEN_LEN`](/api/gesta_host/constant.MAX_TOKEN_LEN.html)) | a client's token answers `400`; a receipt or merge past it returns a signed stamp only (overflow) |
 | marks in one token | 512 | fixed ([`MAX_MARKS`](/api/gesta_host/constant.MAX_MARKS.html)) | a client's token answers `400`; a receipt's token past it is issued overflowed (stamp only) |
 | streams one read of a projection after a token asks | 32 | fixed ([`MAX_PROJECTED_STREAMS`](/api/gesta_host/constant.MAX_PROJECTED_STREAMS.html)) | `400` `TooManyStreams`: each stream is a call to its object, so read after fewer receipts at a time |
 | timer key | 1 to 128 bytes | fixed ([`MAX_TIMER_KEY_LEN`](/api/gesta_core/constant.MAX_TIMER_KEY_LEN.html)) | the decision or saga step fails with `500` and writes nothing |
@@ -292,7 +292,8 @@ migrations are recorded in the `d1_migrations` table, as wrangler records them.
 | one Postgres delivery | `GESTA_CALL_TIMEOUT_MS` (10 s) | the connection, then each statement; past it the lane waits as for an unreachable database |
 | a database or store that does not answer | `GESTA_BASE_BACKOFF_MS` (1 s), doubling to `GESTA_MAX_BACKOFF_MS` (5 min) | the lane waits; no attempt is counted, nothing is dead-lettered |
 | a handler's refused entry | `GESTA_MAX_ATTEMPTS` (10) attempts | dead-lettered, and its stream's lane stops until replayed or skipped |
-| streams a status object lists | 1,000 | the oldest first; counts cover the rest |
+| time before reporting a projection outage | `GESTA_PROJECTION_OUTAGE_MS` (60,000 ms) | report on the first unavailable answer at or past the threshold; zero reports immediately |
+| entries a status object lists | 1,000 stops and open breakers combined, plus 1,000 outages | the oldest first in each list; counts cover the rest |
 
 A Postgres projection's statements are checked at commit, as D1's are, against what Postgres
 refuses: more than 65,535 parameters, a real that is not finite, text holding NUL. The commit fails

@@ -198,7 +198,7 @@ pub enum Finished {
 
 /// Who sent a decision. A client's sealed values are sealed at the primary's ingress, with the
 /// named subjects' keys the platform fetched; its command id may not use the reserved `~`
-/// prefix, and its marks may not name a projection. The model's own decisions (a policy's or
+/// prefix, and its marks come from a verified token. The model's own decisions (a policy's or
 /// saga's, [`gesta_core::Message::Decide`]) carry boxes only, under ids the model derived,
 /// and are trusted as a policy's commands are.
 #[derive(Clone, Copy)]

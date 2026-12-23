@@ -29,7 +29,10 @@ fn the_model_is_valid() {
     let mut expected = vec![
         ("ALERTS", gesta_core::BindingKind::Queue),
         ("ARCHIVE", gesta_core::BindingKind::R2),
+        #[cfg(feature = "vault-overlap")]
+        ("BANK_VAULT_OLDER", gesta_core::BindingKind::StoreSecret),
         ("BANK_VAULT_ROOT", gesta_core::BindingKind::StoreSecret),
+        ("GESTA_TOKEN_KEY", gesta_core::BindingKind::StoreSecret),
         ("LEDGER", gesta_core::BindingKind::D1),
     ];
     // The postgres build projects to `PG`, so a deployment must bind a Hyperdrive config there.
@@ -39,7 +42,12 @@ fn the_model_is_valid() {
     assert_eq!(bindings, expected);
     // The vault's root is declared, so a deployment that leaves it unbound fails at plan time.
     let vault = manifest.vault.as_ref().expect("the bank seals personal data");
-    assert_eq!((vault.root.as_str(), vault.older.len()), ("BANK_VAULT_ROOT", 0));
+    assert_eq!(vault.root, "BANK_VAULT_ROOT");
+    if cfg!(feature = "vault-overlap") {
+        assert_eq!(vault.older, ["BANK_VAULT_OLDER"]);
+    } else {
+        assert!(vault.older.is_empty());
+    }
     // SQL and handler projections alike; `PgAccounts` with the `postgres` feature.
     let pg = if cfg!(feature = "postgres") { vec!["PgAccounts"] } else { vec![] };
     assert_eq!(manifest.projections, [vec!["Accounts", "Feed"], pg.clone()].concat());

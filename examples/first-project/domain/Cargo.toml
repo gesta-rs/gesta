@@ -1,0 +1,12 @@
+[package]
+name = "first-domain"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gesta-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+gesta-memory.workspace = true

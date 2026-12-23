@@ -23,6 +23,8 @@ serde_json = { workspace = true }
 [features]
 # Bump `REVISION` (see the crate docs).
 rev2 = []
+# Keep the other vault root available while switching the active binding.
+vault-overlap = []
 # Seal deposits' notes under the account, and add the `SealNotes` rewrite (see the crate docs).
 sealed-notes = []
 # Project accounts to Postgres too (`PgAccounts`, through the `PG` Hyperdrive binding). Its

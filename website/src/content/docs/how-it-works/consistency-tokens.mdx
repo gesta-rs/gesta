@@ -27,12 +27,12 @@ keys: the token's mark `(view, key, source, seq)` is the cause `view:{view}/{key
 `seq`.
 
 A token also lists the projections the commit reached, as `(projection, source, seq)`: D1 and
-Postgres projections, and handler projections. A view read never waits for them. They serve two
-callers:
+Postgres projections, and handler projections. A view read never waits for them. They serve:
 
 - a client that waits for a projection: `GET /projection/{name}?after=TOKEN` asks each source in
   the token whether it has delivered that projection's entries up to its mark
   ([External projections](/how-it-works/external-projections/#read-your-write));
+- a command or decision sent after the receipt: its ordered SQL deliveries wait for these causes;
 - a [saga](/concepts/sagas/) that hears the command was accepted: its next command carries them on,
   so its effects reach each database after the command's.
 
@@ -55,7 +55,9 @@ the `Deposited` that the `WelcomeBonus` policy sends in response.
 
 ## Encoding
 
-A token travels as text: `ct2.` followed by the unpadded base64url of a JSON object.
+A client receives `ct3.<key id>.<payload>.<tag>`. The payload is unpadded base64url of JSON.
+The front authenticates the model name, format, key id and exact payload with HMAC-SHA-256.
+It checks the tag before interpreting the claims. The payload is visible to the client.
 
 ```text
 {"h":1809639014400000,"m":[["AccountSummary","a-1","Account/a-1",1],["OwnerBalance","a-1","Account/a-1",1]]}
@@ -63,27 +65,32 @@ A token travels as text: `ct2.` followed by the unpadded base64url of a JSON obj
 
 `h` is the stamp; `m` lists the marks as `[view, key, source, seq]`; `p`, left out when empty,
 lists the projections as `[projection, source, seq]`; `w`, left out when empty, lists rewrite marks
-as `[view, key, source, rewrite]`. A decoder that predates `p` or `w` ignores it. A
-command whose events reach no view key or projection has an empty token, encoded as the empty
-string. Tokens of the first format, `ct1.`, hold marks only; they are still read, with a stamp of
-0.
+as `[view, key, source, rewrite]`. A stamp alone still orders commands. Only a token with no
+marks, no stamp and no overflow is the empty string.
+
+Objects keep unsigned claims in storage. The front signs each successful receipt, including
+a duplicate. Old `ct1` and `ct2` rows remain readable without any former signing key.
+Never send these formats to the client API. At cutover, replay a retained idempotent request
+to obtain a new credential or establish a new baseline. Do not retry a failed wait without
+its dependency.
 
 A token whose marks do not fit the caps below encodes its stamp alone, flagged as overflowed:
 `{"h": …, "m": [], "o": true}`.
 
-Clients treat the text as opaque. `Token::merge` combines tokens, keeping the highest `seq` for
-each mark and the later stamp; a read after the merged token waits for all of them. A merge is
-overflowed if either side is.
+`Domain::merge_tokens` verifies both credentials, keeps the highest `seq` for each route and
+source, takes the union of rewrite marks and keeps the later stamp. It signs with the active key.
+A merge overflows if either input overflowed or the combined claims no longer fit.
 
 ## Caps
 
-A token comes from the client, so it is untrusted. `Token::decode` refuses:
+`Token::decode` lets clients inspect receipts. Only the front's `TokenKeys::verify` establishes
+trust. It refuses:
 
 - text longer than 16 KiB (`MAX_TOKEN_LEN`), which is also the longest URL Cloudflare accepts;
 - more than 512 marks (`MAX_MARKS`), view keys, projections and rewrites together;
-- anything without a known prefix, valid base64url, or the expected JSON.
+- a nonempty token without a valid signature, canonical base64url and the expected JSON.
 
-The router answers a refused token with 400. The marks cap bounds the work a forged token can cause:
+The router answers a refused token with 400. The marks cap bounds the work of a valid merge:
 a waiting read checks its marks again after every delivery the key applies.
 
 `Token::encode` never produces what `decode` refuses. A commit that routes events to more view
@@ -126,13 +133,9 @@ applied the token's events parks the command's events until it has
 ([Causal parking](/how-it-works/causal-parking/#parking-at-a-view-key)). Policies and sagas that
 react to the command's events pass the causes on.
 
-A command from a client is ordered at view keys only. The host drops a caller's causes that name
-a projection: a projection's batch waits for its causes with no timeout, so a cause that never
-comes would hold the database for good.
-
-A token is not authenticated, so its marks may name events that do not exist. A command may carry
-at most 512 marks (400 beyond), and an event parked for a cause that never comes is applied after
-15 minutes.
+Ordered SQL projections wait on the verified projection marks, with no timeout. Handlers do
+not wait across streams. The front refuses raw client clocks and marks, even alongside a
+valid credential. View keys still release ungrouped events after 15 minutes if a cause is lost.
 
 ## Why marks name keys
 

@@ -34,6 +34,9 @@ GESTA_CALL_TIMEOUT_MS = "5000"
 GESTA_MAX_ATTEMPTS = "50"
 GESTA_BASE_BACKOFF_MS = "20"
 GESTA_MAX_BACKOFF_MS = "500"
+GESTA_PROJECTION_OUTAGE_MS = "40"
+# Public test fixture for this local Worker only. Deployments need a private Worker secret.
+GESTA_TOKEN_KEY = "lqji9ALgBg5kuWfHO6py1qV5ZtrRMGV29qytcvhQVtI"
 # The vault's root, a test value (base64url of sha256("gesta-conformance-test-root")): this
 # Worker seals nothing worth keeping. A real Worker binds its root as a secret.
 VAULT_ROOT = "iOs_h34TthLuyJ-3rqPIzJI1U9nmztYPVdPu_VvUT8Y"

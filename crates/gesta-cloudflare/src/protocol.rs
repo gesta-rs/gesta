@@ -1,5 +1,7 @@
 //! How the Worker front and objects talk: JSON over `stub.fetch`, every call raced against a
 //! timeout. (Rust Durable Objects cannot be JS-RPC targets.)
+//! The front verifies consistency tokens before it sends a request. Only trusted claims cross
+//! this boundary. Objects return the stored claims, never a signature tied to a deployment key.
 
 use std::{pin::pin, time::Duration};
 
@@ -25,6 +27,8 @@ pub(crate) const STORAGE: &str = "/storage";
 pub(crate) const PULL: &str = "/pull";
 /// A run: start it, or another round over a complete one (the admin route).
 pub(crate) const BEGIN: &str = "/begin";
+/// Close a completed rewrite run without sending its input.
+pub(crate) const CLOSE: &str = "/close";
 /// A run: where it stands.
 pub(crate) const RUN: &str = "/run";
 /// Wake an object (an aggregate upgrades, lists itself and starts any discovery it needs).
@@ -58,6 +62,35 @@ pub(crate) const PROJECTED: &str = "/projected";
 pub(crate) const RESUME: &str = "/resume";
 /// Most object ids one touch request takes.
 pub const MAX_TOUCH_IDS: usize = 100;
+
+/// The coordinator's operator requests. Shard and holder RPCs use a separate route and body.
+pub(crate) const VAULT_ADMIN: &str = "/vault/admin";
+pub(crate) const VAULT_RPC: &str = "/vault/rpc";
+
+pub(crate) fn coordinator(model: &str) -> String {
+    format!("{model}.vault:rotation")
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum VaultAdmin {
+    Start(gesta_host::rotation::Start),
+    Status,
+    Bootstrap(Bootstrap),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bootstrap {
+    pub model: String,
+    pub namespace: String,
+    pub ids: Vec<String>,
+    /// Manifest entries are known holders. Namespace listings also include non-holders.
+    #[serde(default)]
+    pub authoritative: bool,
+    /// A separate attestation after the operator has imported the entire inventory.
+    #[serde(default)]
+    pub verify: bool,
+}
 
 /// The body of every non-2xx response, from objects and from the front.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +218,8 @@ pub(crate) async fn call<B: Serialize, R: DeserializeOwned>(
         Either::Right(((), _)) => return Err(CallError::Timeout(timeout.as_millis())),
     };
     if (200..300).contains(&status) {
-        return serde_json::from_str(&text)
-            .map_err(|e| CallError::Decode(format!("{e}: {text:.200}")));
+        // A receipt may contain private claims. Never echo the response into an error.
+        return serde_json::from_str(&text).map_err(|e| CallError::Decode(e.to_string()));
     }
     let (error, retryable, defer) = match serde_json::from_str::<ErrorBody>(&text) {
         Ok(body) => (body.error, body.retryable, body.defer),

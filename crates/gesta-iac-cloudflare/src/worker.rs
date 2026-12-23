@@ -111,22 +111,6 @@ impl Module {
     }
 }
 
-/// What a vault root binding holds, as far as props know it: a Worker secret's value hash, or which
-/// Secrets Store secret it names. `None` while a reference is unresolved, or if `name` is unbound.
-fn root_value(script: &WorkerScript, name: &str) -> Option<String> {
-    match script.bindings.iter().find(|binding| binding.name() == name)? {
-        Binding::SecretText { secret: Input::Value(secret), .. } => {
-            Some(format!("secret {}", secret.sha256()))
-        }
-        Binding::StoreSecret {
-            store_id: Input::Value(store),
-            secret_name: Input::Value(secret),
-            ..
-        } => Some(format!("store {store}/{secret}")),
-        _ => None,
-    }
-}
-
 /// Something a script can reach through its `env`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -163,6 +147,12 @@ pub enum Binding {
         name: String,
         store_id: Input<String>,
         secret_name: Input<String>,
+        /// The immutable identity, distinct from a name which can be reused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_id: Option<Input<String>>,
+        /// A model checks that signing and wrapping use different secrets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_sha256: Option<Input<String>>,
     },
     /// A [`Hyperdrive`](crate::Hyperdrive) config, by id.
     Hyperdrive {
@@ -221,7 +211,7 @@ impl Binding {
                     .reveal()
                     .map_err(|e| ProviderError::new(e.to_string()))?,
             }),
-            Self::StoreSecret { name, store_id, secret_name } => json!({
+            Self::StoreSecret { name, store_id, secret_name, .. } => json!({
                 "type": "secrets_store_secret",
                 "name": name,
                 "store_id": store_id.get()?,
@@ -260,6 +250,10 @@ pub struct WorkerScript {
     /// its next step ([`WorkerScript::rename_class`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub class_changes: Vec<ClassChange>,
+    /// [`crate::DomainWorker`] requires a signing secret for consistency tokens, even for
+    /// models without a vault. Other scripts need none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_tokens: bool,
     /// Serve the script at `https://{name}.{account subdomain}.workers.dev`.
     #[serde(default)]
     pub workers_dev: bool,
@@ -270,6 +264,12 @@ pub struct WorkerScript {
     /// one of the older roots: keys wrapped by the old root would never unwrap again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultManifest>,
+    /// The model whose vault this script serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_model: Option<String>,
+    /// The rotation to check before removing older bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_retirement: Option<crate::Retirement>,
 }
 
 impl Resource for WorkerScript {
@@ -281,6 +281,14 @@ impl Resource for WorkerScript {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerScriptAttrs {
     pub name: String,
+    /// The deployed vault's model and Cloudflare namespace, pinned at provisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_namespace: Option<String>,
+    /// Last completed epoch used to retire a root.
+    #[serde(default, skip_serializing_if = "no_retirements")]
+    pub vault_epoch: u64,
     /// Changes with every upload of its code, gesta's or anyone's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -320,6 +328,10 @@ pub struct WorkerScriptAttrs {
     pub observability: bool,
     #[serde(default)]
     pub workers_dev: bool,
+}
+
+fn no_retirements(epoch: &u64) -> bool {
+    *epoch == 0
 }
 
 /// A binding as the account reports it: what it points at, but never a secret's value.
@@ -378,9 +390,12 @@ impl WorkerScript {
             bindings: Vec::new(),
             durable_object_classes: Vec::new(),
             class_changes: Vec::new(),
+            signed_tokens: false,
             workers_dev: false,
             observability: true,
             vault: None,
+            vault_model: None,
+            vault_retirement: None,
         }
     }
 
@@ -571,6 +586,8 @@ impl WorkerScript {
             name: binding.into_name(),
             store_id: secret.output("store_id"),
             secret_name: secret.output("name"),
+            secret_id: Some(secret.output("id")),
+            value_sha256: None,
         });
         self
     }
@@ -769,7 +786,7 @@ fn owner_of(cx: &Cx, tags: &[String]) -> Owner {
 impl Provider<WorkerScript> for WorkerScripts {
     const STABLE_ATTRS: &'static [&'static str] = &["name"];
     const UNOBSERVED: &'static [&'static str] =
-        &["durable_object_classes", "class_records", "aliases"];
+        &["durable_object_classes", "class_records", "aliases", "vault_epoch", "vault_model"];
     /// After the consumers that run it, before what it binds.
     const NUKE_RANK: Option<u8> = Some(1);
 
@@ -789,12 +806,18 @@ impl Provider<WorkerScript> for WorkerScripts {
                     bindings: Vec::new(),
                     durable_object_classes: Vec::new(),
                     class_changes: Vec::new(),
+                    signed_tokens: false,
                     workers_dev: false,
                     observability: false,
                     vault: None,
+                    vault_model: None,
+                    vault_retirement: None,
                 };
                 let attrs = WorkerScriptAttrs {
                     etag: s.get("etag").and_then(Json::as_str).map(str::to_owned),
+                    vault_model: None,
+                    vault_namespace: None,
+                    vault_epoch: 0,
                     durable_object_classes: Vec::new(),
                     class_records: BTreeMap::new(),
                     aliases: BTreeMap::new(),
@@ -867,6 +890,12 @@ impl Provider<WorkerScript> for WorkerScripts {
         }
         let attrs = WorkerScriptAttrs {
             etag: self.etag(&name).await?,
+            vault_model: attrs.and_then(|a| a.vault_model.clone()),
+            vault_namespace: props
+                .vault
+                .as_ref()
+                .and_then(|_| crate::vault::namespace(&settings, props)),
+            vault_epoch: attrs.map_or(0, |a| a.vault_epoch),
             durable_object_classes: attrs
                 .map(|a| a.durable_object_classes.clone())
                 .unwrap_or_default(),
@@ -929,24 +958,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         if !refused.is_empty() {
             return Some(refused.join("; "));
         }
-        let (Some(vault), Some(was)) = (&news.vault, &olds.vault) else { return None };
-        let old = root_value(olds, &was.root)?;
-        let new = root_value(news, &vault.root)?;
-        if old == new
-            || vault.older.iter().any(|older| root_value(news, older).as_ref() == Some(&old))
-        {
-            return None;
-        }
-        Some(format!(
-            "the vault's root {} changed, so every data key the old root wrapped would stop \
-             unwrapping; bind its old value as an older root ({}) in the same deploy",
-            vault.root,
-            if vault.older.is_empty() {
-                "declare one with Vault::older".to_string()
-            } else {
-                vault.older.join(", ")
-            }
-        ))
+        crate::vault::change(news, olds, attrs, false).err()
     }
 
     async fn reconcile(
@@ -955,6 +967,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         news: &WorkerScript,
         prior: Option<Prior<'_, WorkerScript>>,
     ) -> Result<WorkerScriptAttrs, ProviderError> {
+        crate::domain::check_token_keys(news, None).map_err(ProviderError::new)?;
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
         let base = format!("/workers/scripts/{name}");
 
@@ -965,16 +978,29 @@ impl Provider<WorkerScript> for WorkerScripts {
 
         // Observe what is under the name, and whose it is, before uploading over it.
         let mut kept = Vec::new();
-        if let Some((_, settings, owner)) =
-            self.observe(cx, news, prior.as_ref().map(|p| p.attrs)).await?
-        {
-            cx.claim(&format!("Worker {name}"), &owner)?;
+        let observed = self.observe(cx, news, prior.as_ref().map(|p| p.attrs)).await?;
+        if let Some((_, settings, owner)) = &observed {
+            cx.claim(&format!("Worker {name}"), owner)?;
             let bindings = settings.get("bindings").and_then(Json::as_array).into_iter().flatten();
             kept = bindings
                 .filter(|b| b.get("type").and_then(Json::as_str) == Some("secret_text"))
                 .filter_map(|b| b.get("name")?.as_str())
                 .map(str::to_owned)
                 .collect();
+        }
+
+        let settings = observed.as_ref().map(|(_, settings, _)| settings);
+        let mut vault_epoch = prior.as_ref().map_or(0, |p| p.attrs.vault_epoch);
+        let mut retirement = None;
+        if let Some(prior) = &prior
+            && let Some(pin) = crate::vault::change(news, prior.props, Some(prior.attrs), true)
+                .map_err(ProviderError::new)?
+        {
+            let settings = settings.ok_or_else(|| ProviderError::new("vault Worker missing"))?;
+            let url = self.url(&name).await?;
+            crate::vault::verify(&self.api, &url, prior, settings, pin).await?;
+            vault_epoch = pin.epoch;
+            retirement = Some((prior, pin, url));
         }
 
         let mut bindings = Vec::new();
@@ -987,6 +1013,7 @@ impl Provider<WorkerScript> for WorkerScripts {
                 secrets.push(name.clone());
             }
         }
+        crate::vault::provision(cx, news, prior.as_ref(), settings, &mut bindings)?;
         let main_module =
             if classes.aliases.is_empty() { news.main_module.as_str() } else { ALIAS_MODULE };
         let mut metadata = json!({
@@ -1037,9 +1064,32 @@ impl Provider<WorkerScript> for WorkerScripts {
             .upload(&Request::multipart(Method::Put, base.clone(), parts), binds_resources)
             .await?;
 
+        let vault_settings = if news.vault_model.is_some() {
+            Some(
+                self.settings(&name)
+                    .await?
+                    .ok_or_else(|| ProviderError::new("vault Worker missing after upload"))?,
+            )
+        } else {
+            None
+        };
+        let vault_namespace =
+            vault_settings.as_ref().and_then(|s| crate::vault::namespace(s, news));
+        if vault_settings.is_some() && !classes.live.is_empty() && vault_namespace.is_none() {
+            return Err(ProviderError::new(
+                "Cloudflare did not report the model's vault namespace",
+            ));
+        }
+
         // Secrets the upload leaves out are kept until deleted: those dropped since the last
         // upload, and any a script taken over had.
         for old in kept.iter().filter(|s| !secrets.contains(s)) {
+            if let Some((prior, pin, url)) = &retirement
+                && let Some(settings) = &vault_settings
+                && prior.props.vault.as_ref().is_some_and(|v| v.older.contains(old))
+            {
+                crate::vault::verify(&self.api, url, prior, settings, pin).await?;
+            }
             match self.api.call(&Request::delete(format!("{base}/secrets/{old}"))).await {
                 Ok(_) => {}
                 Err(e) if e.is_not_found() => {}
@@ -1060,6 +1110,9 @@ impl Provider<WorkerScript> for WorkerScripts {
         let url = self.workers_dev(&name, news.workers_dev).await?;
         Ok(WorkerScriptAttrs {
             etag: uploaded.get("etag").and_then(Json::as_str).map(str::to_owned),
+            vault_model: news.vault_model.clone(),
+            vault_namespace,
+            vault_epoch,
             durable_object_classes: classes.live,
             class_records: records,
             aliases: classes.aliases,

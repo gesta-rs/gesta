@@ -174,9 +174,8 @@ build cannot rewrite (the rewrite or its input unknown to it) is reported failed
 
 The run object needs the input only to send its pass. It keeps its plan with the input replaced by
 a SHA-256 fingerprint (`Plan::kept`), enough to refuse other input with `409`, and its status
-shows neither. A node keeps the input in `gesta_run_input` for as long as it lives: unlike an
-instance, which blanks its input when its rewrite ends, a node cannot tell when its last late
-listing has come.
+shows neither. An instance blanks its input when its rewrite ends. A directory node keeps the
+input in `gesta_run_input` until an operator closes the run.
 
 A node pokes an instance listed after it served the pass with the pass and the time it served
 it. If the instance has no archived segment and its first event came more than `max_drift`
@@ -187,6 +186,22 @@ written within `max_drift` of that time, since the node's clock and the instance
 by that much: for about a minute after a pass, a new instance can take the rewrite and refuse its
 first commands with `Rewriting`. Skipping it sooner would risk skipping an older instance whose
 clock runs ahead.
+
+## Closing a run
+
+`POST /_gesta/rewrite/{rewrite}/close?run={run}` starts a second walk, this time only through
+directory nodes. An idle or unfinished run answers `409`. An accepted close answers `202` while
+`closing`. A repeat after `closed` answers `200`.
+
+Each node records the close in `gesta_close` and deletes its input in the same transaction.
+A listing committed before that transaction can have queued a late poke. One committed afterwards
+cannot. An empty leaf creates only the close table. Its first listing preserves the marker, so
+a delayed copy of the original pass cannot restore the input.
+
+`gesta_close_waits` records the children still to answer. A parent acknowledges only after the
+last child does. The run keeps the original pass results and sets `closed_at` after every root
+answers. Retrying does not start another rewrite. Close does not retract messages already sent
+or remove copies from backups.
 
 ## What stays in the files
 

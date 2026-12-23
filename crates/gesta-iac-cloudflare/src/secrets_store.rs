@@ -209,6 +209,9 @@ pub struct StoreSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub value: Secret,
+    /// A vault root keeps its value for the lifetime of this secret's id.
+    #[serde(default)]
+    pub immutable: bool,
     /// Sorted, as the API requires.
     pub scopes: Vec<String>,
 }
@@ -216,7 +219,21 @@ pub struct StoreSecret {
 impl StoreSecret {
     /// A secret in `store` holding `value`, readable by Workers.
     pub fn new(store: &Handle<SecretsStore>, value: Secret) -> Self {
-        Self { store: store.output("id"), name: None, value, scopes: vec!["workers".into()] }
+        Self {
+            store: store.output("id"),
+            name: None,
+            value,
+            immutable: false,
+            scopes: vec!["workers".into()],
+        }
+    }
+
+    /// Refuse changes to this secret's value in place. Required for a model's vault roots.
+    /// Declare a separate secret for the new root and keep the previous one during rotation.
+    #[must_use]
+    pub fn immutable(mut self) -> Self {
+        self.immutable = true;
+        self
     }
 
     #[must_use]
@@ -401,6 +418,7 @@ impl Provider<StoreSecret> for StoreSecrets {
                     name: Some(secret.name.clone()),
                     // Never read back, and never needed to delete it.
                     value: Secret::new(&secret.name, ""),
+                    immutable: false,
                     scopes: scopes.clone(),
                 };
                 let attrs = StoreSecretAttrs {
@@ -450,6 +468,24 @@ impl Provider<StoreSecret> for StoreSecrets {
         Ok(Observed::Found { attrs, owner })
     }
 
+    fn refuse(
+        &self,
+        news: &StoreSecret,
+        olds: &StoreSecret,
+        _attrs: Option<&StoreSecretAttrs>,
+    ) -> Option<String> {
+        if (news.immutable || olds.immutable)
+            && (news.value.sha256() != olds.value.sha256()
+                || !news.immutable
+                || news.scopes != olds.scopes)
+        {
+            return Some(
+                "an immutable store secret cannot change in place; declare a new secret".into(),
+            );
+        }
+        None
+    }
+
     fn diff(
         &self,
         news: &StoreSecret,
@@ -472,6 +508,11 @@ impl Provider<StoreSecret> for StoreSecrets {
         prior: Option<Prior<'_, StoreSecret>>,
     ) -> Result<StoreSecretAttrs, ProviderError> {
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_STORE_SECRET_NAME));
+        if let Some(prior) = &prior
+            && let Some(reason) = self.refuse(news, prior.props, Some(prior.attrs))
+        {
+            return Err(ProviderError::new(reason));
+        }
         let store = news.store.get()?.clone();
         let value = news.value.reveal().map_err(|e| ProviderError::new(e.to_string()))?;
         if value.len() > MAX_STORE_SECRET_BYTES {
@@ -489,17 +530,37 @@ impl Provider<StoreSecret> for StoreSecrets {
         let (id, observed, sent) = match self.read(cx, news, recorded).await? {
             Observed::Found { attrs, owner } => {
                 cx.claim(&what, &owner)?;
+                if news.immutable
+                    && recorded.is_none()
+                    && (cx.fresh() || cx.adopting() || owner != Owner::Ours)
+                {
+                    return Err(ProviderError::new(
+                        "an existing store secret cannot be adopted as an immutable root",
+                    ));
+                }
                 (attrs.id, attrs.scopes, false)
+            }
+            Observed::Gone if news.immutable && recorded.is_some() => {
+                return Err(ProviderError::new("the immutable store secret is missing"));
             }
             Observed::Gone => self.create(cx, &store, &name, &value, &scopes).await?,
         };
+
+        if news.immutable && recorded.is_some_and(|r| r.id != id) {
+            return Err(ProviderError::new(
+                "the immutable secret's id changed; restore its original binding",
+            ));
+        }
 
         // Sync: values cannot be read back, so send the value unless this run just did or the
         // recorded hash says it is already there. The comment goes with it, so a secret taken
         // over carries this stage's marker from then on.
         let current = recorded.is_some_and(|r| r.id == id && r.value_sha256 == news.value.sha256())
             && observed == scopes;
-        if !sent && !current {
+        if news.immutable && observed != scopes {
+            return Err(ProviderError::new("the immutable store secret has different scopes"));
+        }
+        if !news.immutable && !sent && !current {
             let patch = json!({ "value": value, "scopes": scopes, "comment": marker(cx) });
             let path = format!("{STORES}/{store}/secrets/{id}");
             self.api.call(&Request::patch(path, patch)).await?;
@@ -553,6 +614,7 @@ mod tests {
             store: "store-1".into(),
             name: None,
             value: Secret::new("KEY", "one"),
+            immutable: false,
             scopes: vec!["workers".into()],
         };
         let diff = |news: &StoreSecret| provider.diff(news, &secret, None);
@@ -571,6 +633,7 @@ mod tests {
             store: "store-1".into(),
             name: None,
             value: Secret::new("KEY", "one"),
+            immutable: false,
             scopes: Vec::new(),
         };
         assert_eq!(

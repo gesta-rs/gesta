@@ -13,6 +13,9 @@
 //!   that began no earlier than `max_drift` before the instance was first written.
 //! - A node waits for its child nodes by bit (`gesta_pass.waiting`) and for its instances by
 //!   row (`gesta_waits`).
+//! - A rewrite run's `Close` walks only the directory. Each node forgets the input and fences
+//!   the run, even at an empty leaf. `Closed` travels back up once every child has answered.
+//!   A fenced node replays none of the run's passes.
 //! - A poked instance brings its cursors up to date (a lagging target starts discovery) and
 //!   reports once the target's history is delivered.
 //! - A merge target's run follows its discovery pass with a `go` pass: the barrier has passed.
@@ -46,6 +49,8 @@ const DISCOVERING: &str = "discovering";
 const COMPLETE: &str = "complete";
 const ASKED: &str = "asked";
 const PASSED: &str = "passed";
+/// Of a pass `p` at this node: 1 if its rewrite run was closed here, 0 if not.
+const FENCES: &str = "(SELECT COUNT(*) FROM gesta_close c WHERE c.target = p.target)";
 /// Hot keys a run's status lists.
 const HOT_SHOWN: i64 = 20;
 
@@ -105,6 +110,14 @@ impl Object {
             }
             (ObjectKind::Directory, Control::Occupied { path, since }) => {
                 self.occupied(conn, path, *since, now)
+            }
+            (ObjectKind::Directory, Control::Close { target, from })
+                if rewrite_of_target(target).is_some() =>
+            {
+                self.node_close(conn, target, from, now)
+            }
+            (ObjectKind::Directory | ObjectKind::Run, Control::Closed { target, from }) => {
+                self.receive_closed(conn, target, from, now)
             }
             (ObjectKind::Directory, Control::Settled { target }) => {
                 self.node_settled(conn, target, now)
@@ -333,21 +346,21 @@ impl Object {
             failures,
             empty: false,
         };
-        self.send_report(conn, parent, report, now)
+        self.send_report(conn, parent, Control::Report { report }, now)
     }
 
     fn send_report(
         &self,
         conn: &dyn SqlConn,
         to: &str,
-        report: Report,
+        control: Control,
         now: Millis,
     ) -> Result<Option<Millis>, HostError> {
         let target = self
             .model
             .parse_target(to)
             .ok_or_else(|| HostError::corrupt(format!("report to {to}, not in this model")))?;
-        let message = Message::Control { control: Control::Report { report } };
+        let message = Message::Control { control };
         self.enqueue(conn, &[Outgoing { target, message }], now)
     }
 
@@ -419,8 +432,8 @@ impl Object {
         }
     }
 
-    /// List an instance here, or hand it down if this node has split. An instance listed after
-    /// passes went through (its listing was delayed) is poked with each of them, in order. A new
+    /// List an instance here, or hand it down if this node has split. A delayed listing gets
+    /// each pass in order, except those of rewrite runs already fenced here. A new
     /// instance holding for a merge target is answered `Settled` if this node has seen the
     /// target's barrier pass, every time it asks (an answer is lost with its acknowledgement); if
     /// this node has seen no pass of that run, it asks the run to begin (once). A new listing
@@ -491,10 +504,14 @@ impl Object {
         }
         self.announce(&mut state, since, &mut outbox);
         if !moved {
+            let fences = self.sum_in(conn, TableGroup::Close, FENCES)?;
             let passes = conn.query(
-                "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
-                 LEFT JOIN gesta_run_input i ON i.target = p.target
-                 ORDER BY p.began, p.target, p.pass",
+                &format!(
+                    "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
+                     LEFT JOIN gesta_run_input i ON i.target = p.target
+                     WHERE {fences} = 0
+                     ORDER BY p.began, p.target, p.pass"
+                ),
                 &[],
             )?;
             for row in &passes {
@@ -581,6 +598,17 @@ impl Object {
         Ok(!rows.is_empty())
     }
 
+    /// Whether `target`'s rewrite run was closed here.
+    fn fenced(&self, conn: &dyn SqlConn, target: &str) -> Result<bool, HostError> {
+        let rows = self.query_in(
+            conn,
+            TableGroup::Close,
+            "SELECT 1 FROM gesta_close WHERE target = ?1",
+            &[target.into()],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     fn pass_barrier(&self, conn: &dyn SqlConn, target: &str) -> Result<(), HostError> {
         conn.exec(
             "INSERT INTO gesta_barrier (target, state) VALUES (?1, ?2)
@@ -608,8 +636,7 @@ impl Object {
         served: Millis,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
-        let shape = self.limits.directory;
-        let empty = Report {
+        let empty = || Report {
             target: target.into(),
             pass,
             from: self.name.clone(),
@@ -617,19 +644,27 @@ impl Object {
             failures: Vec::new(),
             empty: true,
         };
-        if !shape.is_inner(self.path()) && !self.exists(conn)? {
+        let answered =
+            |report| Applied::new(Note::Answered { answers: vec![Control::Report { report }] });
+        if !self.limits.directory.is_inner(self.path()) && !self.exists(conn)? {
             // Nothing was ever listed here, and nothing is written now.
-            let answers = vec![Control::Report { report: empty }];
-            return Ok(Applied::new(Note::Answered { answers }));
+            return Ok(answered(empty()));
         }
         self.prepare(conn)?;
         let served_here = conn.query(
             "SELECT 1 FROM gesta_pass WHERE target = ?1 AND pass = ?2",
             &[target.into(), SqlValue::int(pass)],
         )?;
-        if !served_here.is_empty() {
-            // A redelivery: the report goes up once the pass is done here.
+        if !served_here.is_empty() || self.fenced(conn, target)? {
+            // A redelivery, possibly to a leaf that was empty during the pass and later fenced.
             return Ok(Applied::new(Note::Duplicate));
+        }
+        let state = self.node_state(conn)?;
+        let children = self.child_nodes(&state);
+        let listed = conn.query("SELECT id FROM gesta_dir ORDER BY id", &[])?;
+        if children.is_empty() && listed.is_empty() {
+            // A fence for another run does not turn an empty leaf into a served one.
+            return Ok(answered(empty()));
         }
         if go {
             self.pass_barrier(conn, target)?;
@@ -651,11 +686,10 @@ impl Object {
                 served,
             },
         };
-        let state = self.node_state(conn)?;
         let skips = state.skips();
         let (mut waiting, mut skipped) = (0u16, 0u16);
         let mut outbox = Vec::new();
-        for child in self.child_nodes(&state) {
+        for child in children {
             if skips & child.bit != 0 {
                 skipped |= child.bit;
             } else {
@@ -676,7 +710,6 @@ impl Object {
                 SqlValue::int(u64::from(skipped)),
             ],
         )?;
-        let listed = conn.query("SELECT id FROM gesta_dir ORDER BY id", &[])?;
         for row in &listed {
             let id = Cols::new(row, "dir").str(0)?;
             let instance: Target = Address::aggregate(self.address.name.as_str(), id).into();
@@ -693,7 +726,7 @@ impl Object {
                 "UPDATE gesta_pass SET finished = ?1 WHERE target = ?2 AND pass = ?3",
                 &[SqlValue::int(now), target.into(), SqlValue::int(pass)],
             )?;
-            let alarm = self.send_report(conn, from, empty, now)?;
+            let alarm = self.send_report(conn, from, Control::Report { report: empty() }, now)?;
             return Ok(Applied { value: Note::Applied, alarm });
         }
         let alarm = self.enqueue(conn, &outbox, now)?;
@@ -704,7 +737,7 @@ impl Object {
     /// skipped again, and each pass that skipped it is sent to it now if an instance first
     /// written then could need it: the pass began no earlier than `max_drift` before `since`.
     /// One first written later was written by code that knew the pass's target, so the pass has
-    /// nothing for it. The announcement goes on up if `since` is older than this node announced.
+    /// nothing for it. A closed rewrite run's pass is not sent: its input is gone from here. The announcement goes on up if `since` is older than this node announced.
     /// A node that does not exist has served no pass and skipped nothing: it writes nothing.
     fn occupied(
         &self,
@@ -726,11 +759,14 @@ impl Object {
         state.occupied |= child.bit;
         let bit = SqlValue::int(u64::from(child.bit));
         let (since_value, drift) = (SqlValue::int(since), SqlValue::int(self.limits.max_drift));
+        let fences = self.sum_in(conn, TableGroup::Close, FENCES)?;
         let missed = conn.query(
-            "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
-             LEFT JOIN gesta_run_input i ON i.target = p.target
-             WHERE p.skipped & ?1 != 0 AND ?2 <= p.began + ?3
-             ORDER BY p.began, p.target, p.pass",
+            &format!(
+                "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
+                 LEFT JOIN gesta_run_input i ON i.target = p.target
+                 WHERE p.skipped & ?1 != 0 AND ?2 <= p.began + ?3 AND {fences} = 0
+                 ORDER BY p.began, p.target, p.pass"
+            ),
             &[bit.clone(), since_value.clone(), drift.clone()],
         )?;
         let mut outbox = Vec::new();
@@ -1107,7 +1143,7 @@ impl Object {
                 failures,
                 empty: false,
             };
-            self.send_report(conn, sender, report, now)?;
+            self.send_report(conn, sender, Control::Report { report }, now)?;
             sent = true;
         }
         Ok(sent)
@@ -1121,11 +1157,11 @@ impl Object {
         self.address.run_target().ok_or_else(|| HostError::UnknownObject(self.name.clone()))
     }
 
-    /// Start this run with `plan` if it is absent ([`Control::Begin`]). From a source, record
-    /// that it joined (the run waits for its report, reopening if complete); from the admin
-    /// route, start another round over a complete run; from a leaf, start the run. A source or
-    /// leaf that asks once a merge target's barrier has passed is answered `Settled`. Refused
-    /// with [`HostError::PlanChanged`] if the run has another plan.
+    /// Start this run with `plan` if absent ([`Control::Begin`]). A source joins a backfill,
+    /// reopening it if complete. An admin starts another round over a complete backfill.
+    /// A source or leaf that asks after a merge target's barrier gets `Settled`.
+    /// A rewrite run never restarts, even after close. A different plan always returns
+    /// [`HostError::PlanChanged`].
     pub fn begin(
         &self,
         conn: &dyn SqlConn,
@@ -1170,10 +1206,12 @@ impl Object {
                 if stored != plan.kept() {
                     return Err(HostError::PlanChanged { target });
                 }
-                let (state, pass) = (cols.str(1)?.to_string(), cols.u64(2)?);
                 // A rewrite run is one pass: begun again with its input, it changes nothing.
-                let again = rewrite_of_target(&plan.target).is_none();
-                if *by == Joiner::Admin && state == COMPLETE && again {
+                if rewrite_of_target(&target).is_some() {
+                    return Ok(Applied::new(()));
+                }
+                let (state, pass) = (cols.str(1)?.to_string(), cols.u64(2)?);
+                if *by == Joiner::Admin && state == COMPLETE {
                     let next = pass.saturating_add(1);
                     conn.exec(
                         "UPDATE gesta_run SET state = ?1, pass = ?2, finished = NULL WHERE id = 1",
@@ -1307,6 +1345,158 @@ impl Object {
         Ok(None)
     }
 
+    /// Stop a completed rewrite run from poking instances listed later. Each directory node
+    /// forgets its input when it receives the close. Pokes already queued still take effect.
+    /// Repeating the call returns progress or the final result without starting another walk.
+    pub fn close_rewrite_run(
+        &self,
+        conn: &dyn SqlConn,
+        now: Millis,
+    ) -> Result<Applied<RunStatus>, HostError> {
+        self.guard(|| {
+            let mut run = self.run_status(conn)?;
+            if rewrite_of_target(&run.target).is_none() {
+                return Err(HostError::UnknownTarget {
+                    object: self.name.clone(),
+                    target: run.target,
+                });
+            }
+            match run.state {
+                RunState::Closing | RunState::Closed => return Ok(Applied::new(run)),
+                RunState::Complete => {}
+                _ => return Err(HostError::RunNotComplete),
+            }
+            let plan = run.plan.as_ref().ok_or_else(|| HostError::corrupt("missing run plan"))?;
+            let roots =
+                plan.aggregates.iter().map(|name| Address::directory(name.as_str(), "").into());
+            let alarm = self.close_children(conn, &run.target, "", roots, now)?;
+            run.state = RunState::Closing;
+            Ok(Applied { value: run, alarm })
+        })
+    }
+
+    /// A run waits for its roots. An inner node waits for its directory children, never the
+    /// instances the original pass visited. The fence and all waits commit with the outbox.
+    fn close_children(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        parent: &str,
+        children: impl Iterator<Item = Target>,
+        now: Millis,
+    ) -> Result<Option<Millis>, HostError> {
+        self.ensure(conn, TableGroup::Close)?;
+        conn.exec(
+            "INSERT INTO gesta_close (target, parent) VALUES (?1, ?2)",
+            &[target.into(), parent.into()],
+        )?;
+        let mut outbox = Vec::with_capacity(children.size_hint().0);
+        for child in children {
+            conn.exec(
+                "INSERT INTO gesta_close_waits (target, child) VALUES (?1, ?2)",
+                &[target.into(), self.model.target_name(&child).into()],
+            )?;
+            let control = Control::Close { target: target.into(), from: self.name.clone() };
+            outbox.push(Outgoing { target: child, message: Message::Control { control } });
+        }
+        self.enqueue(conn, &outbox, now)
+    }
+
+    fn closed(&self, target: &str) -> Control {
+        Control::Closed { target: target.into(), from: self.name.clone() }
+    }
+
+    /// Fence even a leaf that answered the pass without writing. A delayed pass must not
+    /// install the input there after the first listing. Repeat a finished answer on retry.
+    fn node_close(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        from: &str,
+        now: Millis,
+    ) -> Result<Applied<Note>, HostError> {
+        let answer = || Applied::new(Note::Answered { answers: vec![self.closed(target)] });
+        if !self.limits.directory.is_inner(self.path()) && !self.exists(conn)? {
+            // No listing or pass has written here. Keep only the fence until the first listing.
+            conn.exec(crate::schema::CLOSE, &[])?;
+            self.close_leaf(conn, target, from, now)?;
+            return Ok(answer());
+        }
+        self.prepare(conn)?;
+        let rows = self.query_in(
+            conn,
+            TableGroup::Close,
+            "SELECT closed_at FROM gesta_close WHERE target = ?1",
+            &[target.into()],
+        )?;
+        if let Some(row) = rows.first() {
+            return Ok(match Cols::new(row, "close").get(0)? {
+                SqlValue::Null => Applied::new(Note::Duplicate),
+                _ => answer(),
+            });
+        }
+        conn.exec("DELETE FROM gesta_run_input WHERE target = ?1", &[target.into()])?;
+        let children = self.child_nodes(&self.node_state(conn)?);
+        if !children.is_empty() {
+            let children = children.into_iter().map(|child| child.target);
+            let alarm = self.close_children(conn, target, from, children, now)?;
+            return Ok(Applied { value: Note::Applied, alarm });
+        }
+        self.ensure(conn, TableGroup::Close)?;
+        self.close_leaf(conn, target, from, now)?;
+        Ok(answer())
+    }
+
+    fn close_leaf(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        from: &str,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        conn.exec(
+            "INSERT INTO gesta_close (target, parent, closed_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (target) DO NOTHING",
+            &[target.into(), from.into(), SqlValue::int(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Only the last child closes this node. Its acknowledgement and the report up commit
+    /// together. At the run, `closed_at` finishes the walk without changing the pass result.
+    fn receive_closed(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        from: &str,
+        now: Millis,
+    ) -> Result<Applied<Note>, HostError> {
+        self.prepare(conn)?;
+        let waited = self.query_in(
+            conn,
+            TableGroup::Close,
+            "DELETE FROM gesta_close_waits WHERE target = ?1 AND child = ?2 RETURNING 1",
+            &[target.into(), from.into()],
+        )?;
+        if waited.is_empty() {
+            return Ok(Applied::new(Note::Duplicate));
+        }
+        let done = conn.query(
+            "UPDATE gesta_close SET closed_at = ?1 WHERE target = ?2
+             AND NOT EXISTS (SELECT 1 FROM gesta_close_waits WHERE target = ?2)
+             RETURNING parent",
+            &[SqlValue::int(now), target.into()],
+        )?;
+        if self.address.kind == ObjectKind::Directory
+            && let Some(row) = done.first()
+        {
+            let parent = Cols::new(row, "close").str(0)?;
+            let alarm = self.send_report(conn, parent, self.closed(target), now)?;
+            return Ok(Applied { value: Note::Applied, alarm });
+        }
+        Ok(Applied::new(Note::Applied))
+    }
+
     /// Where this run stands ([`RunState::Idle`] if it never started). Reads only.
     pub fn run_status(&self, conn: &dyn SqlConn) -> Result<RunStatus, HostError> {
         self.guard(|| {
@@ -1349,6 +1539,7 @@ impl Object {
             plan: None,
             began: None,
             finished: None,
+            closed_at: None,
             passes: Vec::new(),
             late: 0,
             joined: Counts::default(),
@@ -1401,7 +1592,19 @@ impl Object {
                 },
             });
         }
+        let close = self.query_in(
+            conn,
+            TableGroup::Close,
+            "SELECT closed_at FROM gesta_close WHERE target = ?1",
+            &[target.as_str().into()],
+        )?;
+        let closed_at = match close.first().map(|row| Cols::new(row, "close")) {
+            Some(cols) if !cols.get(0)?.is_null() => Some(cols.u64(0)?),
+            _ => None,
+        };
         let state = match statuses.last() {
+            _ if closed_at.is_some() => RunState::Closed,
+            _ if !close.is_empty() => RunState::Closing,
             _ if complete => RunState::Complete,
             _ if rewrite_of_target(&target).is_some() => RunState::Rewriting,
             Some(pass) if pass.go => RunState::Merging,
@@ -1425,6 +1628,7 @@ impl Object {
             plan: Some(Plan { input_print: None, ..cols.decode::<Plan>(0)?.kept() }),
             began: optional(2)?,
             finished: optional(3)?,
+            closed_at,
             passes: statuses,
             late: cols.u64(7)?,
             joined: Counts {

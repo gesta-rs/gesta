@@ -1,15 +1,17 @@
 //! Rewriting history: a rewrite that clears a field, one that drops events, a delete, and the
 //! rewrites a policy and a saga send.
 
-use gesta_core::Json;
+use gesta_core::{Address, Json, directory};
 use gesta_host::watch::{Frame, Mode};
-use gesta_host::{DomainExt, Revealed, RewriteReceipt, RewriteRequest, RewriteResponse};
+use gesta_host::{
+    DomainExt, Revealed, RewriteReceipt, RewriteRequest, RewriteResponse, RunState, RunStatus,
+};
 use serde_json::json;
 
 use super::watch::{frames_until, watch};
 use super::{
-    Outcome, accepted, at, ensure, field, ids, ledger, name, note, profile, read, read_after,
-    request, reveal, send, view,
+    Outcome, accepted, at, decode, ensure, field, ids, ledger, name, note, profile, read,
+    read_after, read_until, request, reveal, send, view,
 };
 use crate::fixture::profile::{Closure, DropNotes, Profile};
 use crate::fixture::{ClearMemos, Totals};
@@ -95,7 +97,7 @@ pub(crate) async fn a_rewrite_drops_events_and_the_view_they_reached_refolds<H: 
     let target = profile(&key);
     accepted(send(harness, &target, &name(&id("c1"), "Dee")).await?)?;
     accepted(send(harness, &target, &note(&id("c2"), &id("owner"), "one")).await?)?;
-    accepted(send(harness, &target, &note(&id("c3"), &id("owner"), "two")).await?)?;
+    let last = accepted(send(harness, &target, &note(&id("c3"), &id("owner"), "two")).await?)?;
 
     let receipt = done(harness.rewrite::<DropNotes>(&key, &(), id("r1")).await.map_err(failure)?)?;
     ensure(receipt.changed == 2, || format!("two notes dropped: {receipt:?}"))?;
@@ -103,10 +105,122 @@ pub(crate) async fn a_rewrite_drops_events_and_the_view_they_reached_refolds<H: 
     ensure(at(&card, "/notes") == json!([]) && card.version == 3, || {
         format!("the profile keeps its name and version: {card:?}")
     })?;
-    let shown = read_after(harness, &view("Profiles", &key), &receipt.token).await?;
+    let profiles = view("Profiles", &key);
+    let write = decode(&last.token)?;
+    let rewrite = decode(&receipt.token)?;
+    let merged = harness.merge_tokens(&write, &rewrite).await.map_err(failure)?;
+    ensure(
+        merged.marks_for(&profiles) == [(last.stream.clone(), last.version)]
+            && merged.rewrites_for(&profiles) == [(last.stream, id("r1"))],
+        || "a merge must keep the event and rewrite marks".into(),
+    )?;
+    let shown = read_after(harness, &profiles, &merged.encode()).await?;
     ensure(at(&shown, "/notes") == json!([]) && field(&shown, "name") != Json::Null, || {
         format!("the view refolded without the notes: {shown:?}")
     })
+}
+
+const DROP: &str = <DropNotes as gesta_core::Rewrite>::NAME;
+
+async fn rewrite_until<H: Harness>(
+    harness: &H,
+    run: &str,
+    state: RunState,
+) -> Result<RunStatus, String> {
+    let mut last = None;
+    for _ in 0..harness.patience().max(1) * 3 {
+        harness.settle().await?;
+        let status = harness.rewrite_run_status(DROP, run).await?;
+        if status.state == state {
+            return Ok(status);
+        }
+        last = Some(status);
+    }
+    Err(format!("{DROP}/{run} never reached {state:?}: {last:?}"))
+}
+
+/// A leaf with no listings when the pass arrives need not remember it. Put all three profiles
+/// on the same leaf so the open run and the closed run face the same late listing.
+fn sibling(leaf: &Address, prefix: &str) -> Result<String, String> {
+    (0..=u16::MAX)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|key| directory::hash_of(&leaf.name, key).starts_with(&leaf.key))
+        .ok_or_else(|| format!("no profile for {leaf}"))
+}
+
+async fn list_profile<H: Harness>(harness: &H, key: &str) -> Outcome {
+    let target = profile(key);
+    accepted(send(harness, &target, &note("note", key, "one")).await?)?;
+    harness.drain(&target).await
+}
+
+pub(crate) async fn closing_a_rewrite_run_ends_late_rewrites_and_keeps_the_report<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "close");
+    let run = harness.run_id();
+    let first = profile(&id("first"));
+    let hash = directory::hash_of(&first.name, &first.key);
+    let leaf = Address::directory(&first.name, directory::Shape::default().leaf_path(&hash));
+    let late = sibling(&leaf, &id("late"))?;
+    let after = sibling(&leaf, &id("after"))?;
+
+    let invalid = [(DROP, "bad.run", 400), ("Nowhere", &run, 404), (DROP, &run, 409)];
+    for (rewrite, name, status) in invalid {
+        let answer = harness.close_rewrite_run(rewrite, name).await;
+        ensure(matches!(&answer, Err(e) if e.status == status), || {
+            format!("closing {rewrite}/{name} must answer {status}: {answer:?}")
+        })?;
+    }
+    let idle = harness.rewrite_run_status(DROP, &run).await?;
+    ensure(idle.state == RunState::Idle, || format!("a refused close began a run: {idle:?}"))?;
+
+    list_profile(harness, &first.key).await?;
+    let begun = harness.rewrite_run(DROP, &run, &Json::Null).await?;
+    ensure(begun.state == RunState::Rewriting, || format!("starting {DROP}: {begun:?}"))?;
+    let complete = rewrite_until(harness, &run, RunState::Complete).await?;
+    ensure(
+        complete.finished.is_some()
+            && complete.closed_at.is_none()
+            && complete.passes.last().is_some_and(|p| p.counts.events > 0 && p.counts.failed == 0),
+        || format!("the run must have dropped the first note: {complete:?}"),
+    )?;
+    ensure(field(&read(harness, &first).await?, "notes") == json!([]), || {
+        "the first profile kept its note".into()
+    })?;
+
+    // Complete is still open. An instance first listed now receives the run's null input.
+    list_profile(harness, &late).await?;
+    read_until(harness, &profile(&late), |s| field(s, "notes") == json!([])).await?;
+
+    let closing = harness.close_rewrite_run(DROP, &run).await?;
+    let mut expected = RunStatus { state: RunState::Closing, ..complete };
+    ensure(closing == expected, || {
+        format!("expected the original report while closing: {expected:?}, got {closing:?}")
+    })?;
+    let retry = harness.close_rewrite_run(DROP, &run).await?;
+    let closed = rewrite_until(harness, &run, RunState::Closed).await?;
+    expected.state = RunState::Closed;
+    expected.closed_at = closed.closed_at;
+    ensure(closed.closed_at >= closed.finished && closed == expected, || {
+        format!("closing changed the report: expected {expected:?}, got {closed:?}")
+    })?;
+    ensure(retry == closing || retry == closed, || {
+        format!("a repeated close lost progress: {retry:?}")
+    })?;
+    let again = harness.close_rewrite_run(DROP, &run).await?;
+    let restarted = harness.rewrite_run(DROP, &run, &Json::Null).await?;
+    ensure(again == closed && restarted == closed, || {
+        format!("close and start must return the closed run: {again:?}, {restarted:?}")
+    })?;
+
+    // The listing reached the leaf. Drain its replies before testing that the note is still
+    // available to an explicit rewrite. A queued or running late rewrite cannot pass this check.
+    list_profile(harness, &after).await?;
+    harness.drain(&leaf).await?;
+    let answer = harness.rewrite::<DropNotes>(&after, &(), id("probe")).await.map_err(failure)?;
+    let receipt = done(answer)?;
+    ensure(receipt.changed == 1, || format!("the closed run took the new note: {receipt:?}"))
 }
 
 pub(crate) async fn a_delete_empties_an_instance_and_forgets_its_own_subject<H: Harness>(

@@ -148,6 +148,12 @@ is refused otherwise:
 ```rust snippet="examples/bank/bank-infra/src/main.rs#access-key-source"
 ```
 
+## Local signing key
+
+If the stack leaves `GESTA_TOKEN_KEY` unbound, `dev` keeps a random signing key in
+`.gesta/dev/STAGE/token-key` and passes it through `.dev.vars`. Restarting the Worker
+keeps outstanding tokens valid. Deleting the key invalidates them.
+
 ## A local vault root
 
 A model that [seals values](/concepts/sealed-values/) needs its vault's root key bound. When the

@@ -12,7 +12,8 @@
 //! Durable Object (one object, every stream), never over the network. `GET /recorder/held?stream=`
 //! answers the seqs it holds of a stream, in the order each first arrived, and
 //! `POST /recorder/refuse?key=&refused=true|false` makes it refuse (`422`) every call holding an
-//! entry, or take it again.
+//! entry, or take it again. `POST /recorder/down?stream=&down=true|false` makes it answer
+//! `503` for one stream, or take that stream's entries again.
 //!
 //! Built with `postgres` (`wrangler.postgres.toml`), the fixture also projects ledgers to
 //! Postgres through the Hyperdrive binding `PG`, and `GET /pg/balances?ledger=` answers the

@@ -75,7 +75,7 @@ impl Object {
         StreamId::new(self.address.name.as_str(), self.address.key.as_str())
     }
 
-    fn version(&self, conn: &dyn SqlConn) -> Result<u64, HostError> {
+    pub(super) fn version(&self, conn: &dyn SqlConn) -> Result<u64, HostError> {
         let rows = conn.query("SELECT version FROM gesta_meta WHERE id = 1", &[])?;
         let row = rows.first().ok_or_else(|| HostError::corrupt("missing meta row"))?;
         Cols::new(row, "meta").u64(0)

@@ -952,18 +952,30 @@ fn a_node_that_does_not_exist_ignores_an_announcement() {
 }
 
 #[test]
-fn a_pass_begun_at_schema_9_finishes_after_the_upgrade() {
+fn a_pass_begun_before_schema_12_finishes_after_the_upgrade() {
+    // Schema 11 is what 0.1 shipped; 9, what came before its lane columns.
+    for schema in [9, 11] {
+        a_pass_begun_at(schema);
+    }
+}
+
+fn a_pass_begun_at(schema: i64) {
     let model = std::sync::Arc::new(consumers(false));
     let db = SqliteConn::open_in_memory().unwrap();
     let node = Object::new(model.clone(), Address::directory("Counter", "3")).unwrap();
     node.receive(&db, &pass_message(1), 1_000).unwrap();
     delivered(&db);
-    // As schema 9 left it: no bits, a wait row per child.
+    // As those schemas left it: no bits, a wait row per child.
+    if schema < 11 {
+        for column in ["unavailable_since", "outage_reported"] {
+            db.exec(&format!("ALTER TABLE gesta_lanes DROP COLUMN {column}"), &[]).unwrap();
+        }
+    }
+    db.exec("UPDATE gesta_meta SET schema = ?1", &[SqlValue::Integer(schema)]).unwrap();
     for statement in [
         "DELETE FROM gesta_pass",
         "ALTER TABLE gesta_pass DROP COLUMN waiting",
         "ALTER TABLE gesta_pass DROP COLUMN skipped",
-        "UPDATE gesta_meta SET schema = 9",
         "INSERT INTO gesta_pass (target, pass, parent, began)
          VALUES ('view:Trail', 1, 'Test.dir:Counter/', 1000)",
     ] {
@@ -985,7 +997,7 @@ fn a_pass_begun_at_schema_9_finishes_after_the_upgrade() {
     let [(_, Control::Report { report })] = sent.as_slice() else { panic!("{sent:?}") };
     assert_eq!(report.counts.sources, 16);
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
-    assert_eq!(schema, vec![vec![SqlValue::Integer(10)]]);
+    assert_eq!(schema, vec![vec![SqlValue::Integer(12)]]);
 }
 
 /// The leaves under the root (depth 1) that list nothing of `ids`, as a mask.

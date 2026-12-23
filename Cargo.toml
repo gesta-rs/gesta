@@ -22,30 +22,29 @@ members = [
     "examples/bank/bank-ops",
     "website/snippets",
 ]
-# Spikes are throwaway experiments with their own toolchain needs (wasm-only, worker-build);
-# keep them out of `cargo test --workspace`.
-exclude = ["spikes"]
+# The first project resolves Gesta from the registry. Spikes use their own toolchains.
+exclude = ["examples/first-project", "spikes"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/nrf110/gesta"
+repository = "https://github.com/gesta-rs/gesta"
 publish = false
 
 [workspace.dependencies]
-gesta-core = { path = "crates/gesta-core" }
-gesta-macros = { path = "crates/gesta-macros" }
-gesta-host = { path = "crates/gesta-host" }
-gesta-memory = { path = "crates/gesta-memory" }
-gesta-conformance = { path = "crates/gesta-conformance" }
-gesta-cloudflare = { path = "crates/gesta-cloudflare" }
-gesta-client = { path = "crates/gesta-client" }
-gesta-iac = { path = "crates/gesta-iac" }
-gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare" }
-gesta-infisical = { path = "crates/gesta-infisical" }
-gesta-state = { path = "crates/gesta-state" }
+gesta-core = { path = "crates/gesta-core", version = "=0.1.1" }
+gesta-macros = { path = "crates/gesta-macros", version = "=0.1.1" }
+gesta-host = { path = "crates/gesta-host", version = "=0.1.1" }
+gesta-memory = { path = "crates/gesta-memory", version = "=0.1.1" }
+gesta-conformance = { path = "crates/gesta-conformance", version = "=0.1.1" }
+gesta-cloudflare = { path = "crates/gesta-cloudflare", version = "=0.1.1" }
+gesta-client = { path = "crates/gesta-client", version = "=0.1.1" }
+gesta-iac = { path = "crates/gesta-iac", version = "=0.1.1" }
+gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare", version = "=0.1.1" }
+gesta-infisical = { path = "crates/gesta-infisical", version = "=0.1.1" }
+gesta-state = { path = "crates/gesta-state", version = "=0.1.1" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
 worker = { version = "0.9.0", features = ["d1", "queue"] }
@@ -90,6 +89,20 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+[profile.ci]
+inherits = "test"
+
+# Every explorer schedule starts with fresh databases. Optimise SQLite and the host
+# without optimising each integration test or disabling debug assertions.
+[profile.ci.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.ci.package.rusqlite]
+opt-level = 2
+
+[profile.ci.package.gesta-host]
+opt-level = 2
 
 [profile.release]
 # Worker bundles: favour size; LTO lets wasm-opt and the linker drop unused serde monomorphisations.

@@ -118,11 +118,19 @@ routes:
 
 ```text
 usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
+       <program> vault inventory [--authoritative FILE] [--stage STAGE] [--worker FQN]
+                 [--state STORE] [--color WHEN]
+       <program> vault rotate start --run ID --epoch N --target ROOT_ID [--stage STAGE]
+                 [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
+       <program> vault rotate status [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
        <program> backfill start|status view/NAME|projection/NAME [--stage STAGE] [--worker FQN]
                  [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite start NAME [--run ID] [--input JSON|@FILE] [--stage STAGE]
                  [--worker FQN] [--url URL] [--state STORE] [--wait] [--color WHEN]
        <program> rewrite status NAME [--run ID] [--stage STAGE] [--worker FQN] [--url URL]
+                 [--state STORE] [--wait] [--color WHEN]
+       <program> rewrite close NAME --run ID [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--wait] [--color WHEN]
        <program> projection status NAME [--stage STAGE] [--worker FQN] [--url URL]
                  [--state STORE] [--color WHEN]
@@ -136,6 +144,15 @@ consumers it feeds. Run it after deploying the first version with backfill. Clou
 trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
 often as needed. Objects touched again later need no seed.
 
+vault inventory registers the holders Cloudflare lists. Drain pre-index writers first. A listing
+can miss objects and cannot certify coverage. --authoritative FILE also imports a complete JSON
+inventory of pre-index holders (model, namespace from status, and ids, an array of object ids).
+Only supply it from an independent source. Run a new rotation after importing holders.
+
+vault rotate start pins a run to the current epoch and the active root id shown by status.
+Repeat with the same arguments to resume. --wait polls until completion or a failure. A complete
+run with inventory_unverified still needs the older roots. No command removes a root.
+
 backfill start begins a run for a view or projection and prints its status; a run already under
 way or complete is left as it is. backfill status prints where the run stands. --wait polls until
 the run is complete, printing each change of state.
@@ -147,11 +164,19 @@ file, and null without one; every instance gets the same. Begun again with the s
 changes nothing; other input under the same run is refused, so a new input needs a new --run.
 The directory's nodes keep the input for instances listed late, and the status never shows it:
 put no personal data in it.
-rewrite status prints where the run stands. --wait polls until it is complete. A complete run
-that lists failed instances exits 1.
+rewrite status prints where the run stands. For start and status, --wait polls until the run
+is complete or closed.
+rewrite close removes a completed run's input from the directory. Pass --run even for the
+default run. It takes no input and is safe to repeat. --wait polls until the run is closed.
+Close only when you accept that instances listed later will miss the run. Already queued
+rewrites can still arrive. To run the rewrite again, use a new run id.
+A finished rewrite pass with failed instances exits 1, even during or after close.
 
 projection status prints projection NAME's stopped lanes and open breakers: how many, and the
-first 1,000, oldest first, each with its stream, lane, entry, error and since when.
+first 1,000 in lanes, oldest first, each with its stream, lane, entry, error and since when.
+The unavailable count covers all reported outages. The separate outages list shows the first
+1,000, oldest first, with stream, lane and start time. Reports arrive asynchronously. An idle
+lane cannot detect an outage.
 projection replay gives the entry a stream's lane to handler projection NAME stopped behind
 fresh attempts, and drops its dead letter: refused again, it is dead-lettered again.
 projection skip drops the entry, keeps its dead letter, and the lane carries on. --stream names
@@ -209,9 +234,11 @@ usage: <program> state init [--state STORE] [--write FILE] [--history-days N] [-
 
 state init deploys the state Worker for STORE, cloudflare or cloudflare:NAME (--state, else
 GESTA_STATE, else the program's default): the script gesta-state[-NAME] on the account
-CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). It builds
-gesta-state-worker with worker-build. The Worker's token is GESTA_STATE_TOKEN from the
-environment or a secret source; --write FILE makes a new one and appends it to that dotenv file.
+CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). Cargo resolves
+gesta-state-worker at the exact version of gesta-iac-cloudflare. For local development, set
+GESTA_STATE_WORKER_DIR to the Worker crate directory instead. Both use worker-build.
+The Worker's token is GESTA_STATE_TOKEN from the environment or a secret source; --write FILE
+makes a new one and appends it to that dotenv file after a successful build, before upload.
 Running init again upgrades the Worker in place; every stage's state stays.
 
 state list prints every stage the store has seen: its rows, its live lease, and where it moved.

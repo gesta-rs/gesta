@@ -24,8 +24,8 @@ use gesta_conformance::{
 };
 use gesta_core::{Address, Millis, StreamId};
 use gesta_host::{
-    CommandRequest, CommandResponse, DeadLetter, DecideRequest, MAX_MARKS, Mark, ProjectionStatus,
-    ReadAfter, Receipt, RunStatus, Snapshot, Token, Touched,
+    CommandRequest, CommandResponse, DeadLetter, DecideRequest, ProjectionStatus, ReadAfter,
+    Receipt, RunStatus, Snapshot, Token, Touched,
 };
 
 struct Worker {
@@ -86,27 +86,35 @@ impl Domain for Worker {
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, Error> {
-        self.ledgers.borrow_mut().insert(target.key.clone());
+        let response = self.http.command(target, request).await?;
+        if target.name == <Ledger as gesta_core::Aggregate>::NAME {
+            self.ledgers.borrow_mut().insert(target.key.clone());
+        }
         if request.command == "Transfer"
             && let Some(key) = request.payload.get("key").and_then(|key| key.as_str())
         {
             self.sagas.borrow_mut().insert(key.to_string());
         }
-        self.http.command(target, request).await
+        Ok(response)
     }
 
     async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, Error> {
+        let response = self.http.decision(request).await?;
         if let (Some(from), Some(to)) = (
             request.payload.get("from").and_then(|id| id.as_str()),
             request.payload.get("to").and_then(|id| id.as_str()),
         ) {
             self.ledgers.borrow_mut().extend([from.to_string(), to.to_string()]);
         }
-        self.http.decision(request).await
+        Ok(response)
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, Error> {
         self.http.read(target).await
+    }
+
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, Error> {
+        self.http.merge_tokens(left, right).await
     }
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, Error> {
@@ -244,6 +252,15 @@ impl Harness for Worker {
         Ok(())
     }
 
+    async fn recorder_down(&self, stream: &StreamId, down: bool) -> Result<(), Failure> {
+        let path = format!("/recorder/down?stream={}&down={down}", segment(&stream.to_string()));
+        self.http
+            .post::<serde_json::Value>(&path, &serde_json::json!({}), &[200])
+            .await
+            .map_err(failure)?;
+        Ok(())
+    }
+
     async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure> {
         self.http.projection_status(projection).await.map_err(failure)
     }
@@ -285,6 +302,37 @@ impl Harness for Worker {
 
     async fn dead_at(&self, target: &Address) -> Result<Vec<DeadLetter>, Failure> {
         self.http.dead_letters(target).await.map_err(failure)
+    }
+
+    async fn drain(&self, target: &Address) -> Result<(), String> {
+        for _ in 0..self.patience().max(1) {
+            if self.http.pending(target).await.map_err(failure)? == 0 {
+                let dead = self.dead_at(target).await?;
+                if !dead.is_empty() {
+                    return Err(format!("{target} dead-lettered {dead:?}"));
+                }
+                return Ok(());
+            }
+            self.settle().await?;
+        }
+        Err(format!("{target}'s outbox never drained"))
+    }
+
+    async fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &serde_json::Value,
+    ) -> Result<RunStatus, Failure> {
+        self.http.rewrite_run(rewrite, run, input).await.map_err(failure)
+    }
+
+    async fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure> {
+        self.http.rewrite_run_status(rewrite, run).await.map_err(failure)
+    }
+
+    async fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure> {
+        self.http.close_rewrite_run(rewrite, run).await.map_err(failure)
     }
 
     async fn backfill(&self, target: &str) -> Result<RunStatus, Failure> {
@@ -375,39 +423,33 @@ async fn a_panicking_decide_costs_one_request_and_nothing_else() {
 async fn a_read_after_a_token_waits_for_the_delivery() {
     let worker = Worker::from_env();
     let ledger = format!("{}-wait:l", worker.run);
-    // The token the credit below will return: Totals/{ledger} must apply Ledger/{ledger} seq 1.
-    let mut token = Token::new();
-    token.add(Mark {
-        view: "Totals".into(),
-        key: ledger.clone(),
-        source: StreamId::new("Ledger", &ledger),
-        seq: 1,
-    });
+    let receipt = worker.credit(&ledger, "c1", 3).await.unwrap();
+    let token = Token::decode(&receipt.token).unwrap();
     let started = Instant::now();
-    let reader = async {
-        let read = worker.view_after::<Totals>(&ledger, &token).await.unwrap();
-        (read, started.elapsed())
-    };
-    let writer = async {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        worker.credit(&ledger, &format!("{ledger}:c1"), 3).await.unwrap();
-    };
-    let ((read, elapsed), ()) = tokio::join!(reader, writer);
-    println!("read after the token: {read:?} in {elapsed:?}");
+    let read = worker.view_after::<Totals>(&ledger, &token).await.unwrap();
     assert!(read.caught_up, "{read:?}");
     assert_eq!(read.state.credits, 1, "{read:?}");
-    assert!(elapsed >= Duration::from_millis(400), "it answered before the credit: {elapsed:?}");
-    assert!(elapsed < Duration::from_secs(4), "it waited out the clock: {elapsed:?}");
+    assert!(started.elapsed() < Duration::from_secs(4), "it waited out the clock");
 
-    // A token nobody will satisfy runs out the wait and answers 202 with the state so far.
-    let mut never = Token::new();
-    never.add(Mark { seq: 99, ..token.marks().next().unwrap() });
+    // Causal cannot apply POISON. Its wait must still allow other deliveries to that key.
+    let prefix = fixture::prefix_of(&ledger);
+    let poison = Credit { amount: fixture::POISON, mirror: true, of: None };
+    let sent = worker.send::<Ledger, _>(&ledger, &poison, "poison").await.unwrap();
+    let Sent::Accepted { receipt, .. } = sent else { panic!("expected a receipt") };
+    let never = Token::decode(&receipt.token).unwrap();
     let started = Instant::now();
-    let read = worker.view_after::<Totals>(&ledger, &never).await.unwrap();
-    let elapsed = started.elapsed();
-    println!("read after an unsatisfiable token: {read:?} in {elapsed:?}");
-    assert!(!read.caught_up && read.state.credits == 1, "{read:?}");
-    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+    let reader = worker.view_after::<fixture::Causal>(prefix, &never);
+    let writer = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let other = format!("{prefix}:other");
+        let credit = Credit { amount: 1, mirror: true, of: None };
+        let sent = worker.send::<Ledger, _>(&other, &credit, "good").await.unwrap();
+        assert!(matches!(sent, Sent::Accepted { .. }));
+    };
+    let (read, ()) = tokio::join!(reader, writer);
+    let read = read.unwrap();
+    assert!(!read.caught_up && !read.state.applied.is_empty(), "{read:?}");
+    assert!(started.elapsed() >= Duration::from_secs(4), "the wait ended early");
 
     // A malformed token is refused.
     let path = format!("/view/Totals/{}?after=nonsense", segment(&ledger));
@@ -424,14 +466,14 @@ async fn a_flagged_token_answers_reads_at_once_and_orders_commands() {
     let worker = Worker::from_env();
     let ledger = format!("{}-flagged:l", worker.run);
     let first = worker.credit(&ledger, "c1", 3).await.unwrap();
-    // Merged past the mark cap: the stamp alone, flagged.
-    let mut merged = Token::decode(&first.token).unwrap();
-    for i in 0..MAX_MARKS {
-        let key = format!("{}-flagged:other-{i}", worker.run);
-        let source = StreamId::new("Ledger", &key);
-        merged.add(Mark { view: "Totals".into(), key, source, seq: 1 });
+    let mut flagged = Token::decode(&first.token).unwrap();
+    let pad = "x".repeat(900);
+    for i in 0..4 {
+        let key = format!("{}-flagged:{i}-{pad}", worker.run);
+        let receipt = worker.credit(&key, "c1", 1).await.unwrap();
+        flagged =
+            worker.merge_tokens(&flagged, &Token::decode(&receipt.token).unwrap()).await.unwrap();
     }
-    let flagged = Token::decode(&merged.encode()).unwrap();
     assert!(flagged.overflowed());
 
     let started = Instant::now();
@@ -444,7 +486,7 @@ async fn a_flagged_token_answers_reads_at_once_and_orders_commands() {
     let credit = Credit { amount: 3, mirror: false, of: None };
     let sent = worker.send::<Ledger, Credit>(&ledger, &credit, "c2").after(&flagged).await;
     let Ok(Sent::Accepted { receipt: second, .. }) = sent else { panic!("{sent:?}") };
-    assert!(second.hlc > first.hlc, "{second:?}");
+    assert!(second.hlc > flagged.hlc(), "the command must follow the latest stamp");
 }
 
 /// What the Router serves of rewrites, behind its `rewrites` hook (the conformance Worker allows
@@ -499,6 +541,9 @@ async fn the_router_serves_rewrites_its_hook_allows() {
     let admin = format!("/_gesta/rewrite/Ledger/{}/ClearMemos", segment(&ledger));
     let (status, answer) = post_raw(&admin, &[("idempotency-key", "clear-1")]);
     assert_eq!((status, &answer["outcome"]), (200, &serde_json::json!("done")));
+    let close = "/_gesta/rewrite/DropNotes/close";
+    assert_eq!(post_raw(close, &[]).0, 400);
+    assert_eq!(post_raw(&format!("{close}?run=bad.run"), &[]).0, 400);
 }
 
 /// `POST path` to the conformance Worker with `headers` and no body: the status and the body as
@@ -519,21 +564,29 @@ fn post_raw(path: &str, headers: &[(&str, &str)]) -> (u16, serde_json::Value) {
 
 /// The Router reads a projection after a token only through its `projection_reads` hook, which
 /// is given every stream the token names: the conformance Worker's refuses a ledger whose id
-/// ends in `hidden` (`403`). A stream never written is caught up.
+/// ends in `hidden` (`403`). A bad signature must be refused before the hook sees that stream.
 #[tokio::test]
 #[ignore = "needs the conformance Worker running (see the module docs)"]
 async fn the_router_asks_its_hook_before_a_projection_read() {
     let worker = Worker::from_env();
     let name = <fixture::Recorded as gesta_core::Handler>::NAME;
-    let ledger = |id: &str| StreamId::new(<Ledger as gesta_core::Aggregate>::NAME, id);
-    let mut token = Token::new();
-    token.add_projection(name, &ledger(&format!("{}-hook:open", worker.run)), 3);
+    let open = worker.credit(&format!("{}-hook:open", worker.run), "open", 1).await.unwrap();
+    let token = Token::decode(&open.token).unwrap();
     let read = worker.http.projected(name, &token).await.unwrap();
     assert!(read.caught_up, "{read:?}");
 
-    token.add_projection(name, &ledger(&format!("{}-hook:hidden", worker.run)), 3);
-    let refused = worker.http.projected(name, &token).await.unwrap_err();
+    let hidden = worker.credit(&format!("{}-hook:hidden", worker.run), "hidden", 1).await.unwrap();
+    let hidden = Token::decode(&hidden.token).unwrap();
+    let both = worker.merge_tokens(&token, &hidden).await.unwrap();
+    let refused = worker.http.projected(name, &both).await.unwrap_err();
     assert_eq!(refused.status(), 403, "{refused}");
+
+    let text = both.encode();
+    let (claims, _) = text.rsplit_once('.').unwrap();
+    let (_, tag) = open.token.rsplit_once('.').unwrap();
+    let forged = Token::decode(&format!("{claims}.{tag}")).unwrap();
+    let refused = worker.http.projected(name, &forged).await.unwrap_err();
+    assert_eq!(refused.status(), 400, "the hook saw unverified claims");
 }
 
 /// What the Router refuses before a watch reaches its object: no upgrade (`426`), an aggregate

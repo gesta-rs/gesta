@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_iac_cloudflare/"
+publish = true
 
 # Native only. Talks to the Cloudflare REST API directly (no wrangler); HTTP runs on the caller's
 # tokio runtime.
@@ -20,6 +22,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = "3"
 thiserror = { workspace = true }
 # `rt`: each remote-state lease's heartbeat thread runs its own current-thread runtime.
 # `signal`: `dev` outlives a Ctrl-C long enough to report wrangler's rows.

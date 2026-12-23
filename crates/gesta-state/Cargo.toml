@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_state/"
+publish = true
 
 # Pure and platform-neutral (wasm and native, no I/O): the state Worker runs it on Durable Object
 # SQLite, and `server` runs it on rusqlite for tests.
@@ -21,5 +23,4 @@ thiserror = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
-# The suites in tests/ run the in-process server.
-gesta-state = { path = ".", features = ["rusqlite"] }
+rusqlite = { workspace = true }

@@ -9,7 +9,7 @@ use gesta_core::{
     SendMeta, Sql, Steps, StoredEvent, StreamId, View, ViewOf, bindings::D1, directory::Shape,
     saga,
 };
-use gesta_host::{CommandRequest, CommandResponse, Limits, Note, Token};
+use gesta_host::{CommandRequest, CommandResponse, HostError, Limits, Note, Token};
 use gesta_memory::{Bounds, Explorer, JournalEntry, Memory};
 use serde::{Deserialize, Serialize};
 
@@ -471,7 +471,7 @@ fn a_merging_key_keeps_the_marks_of_what_it_buffers() {
 fn a_cause_that_never_comes_is_given_up_after_the_park_timeout() {
     let memory = Memory::new(logged());
     memory.send(&cell("b"), &put("p1", "t", &[])).unwrap();
-    // A mark forged into a client's token: a has no event 9.
+    // An internal delivery with a missing cause: a has no event 9.
     let forged = Mark {
         target: Mark::view_target("Log", "t"),
         source: stream("a"),
@@ -496,29 +496,43 @@ fn a_cause_that_never_comes_is_given_up_after_the_park_timeout() {
 }
 
 #[test]
-fn a_client_may_send_marks_up_to_the_cap_and_a_commit_drops_the_oldest_beyond_it() {
+fn a_commit_inheriting_a_full_token_drops_the_oldest_marks_beyond_the_cap() {
+    // Short names keep all 512 marks within the byte limit. These keys are not on the
+    // relay's route, so its commands carry the marks but never wait for them.
+    struct Fanout;
+    impl View for Fanout {
+        const NAME: &'static str = "V";
+        type State = u64;
+
+        fn initial(_: &str) -> u64 {
+            0
+        }
+    }
+    impl ViewOf<Cell> for Fanout {
+        fn keys(_: &Envelope<CellEvent>) -> Keys {
+            Keys::many((0..MAX_MARKS).map(|n| n.to_string()))
+        }
+
+        fn evolve(count: &mut u64, _: &Envelope<CellEvent>) {
+            *count += 1;
+        }
+    }
+    let earlier = Model::builder("Test")
+        .aggregate::<Cell>(|a| a.handles::<Put>())
+        .view::<Fanout>(|v| v.of::<Cell>())
+        .build()
+        .unwrap();
+    let CommandResponse::Accepted { receipt } =
+        Memory::new(earlier).send(&cell("x"), &put("p1", "other", &[])).unwrap()
+    else {
+        panic!("p1 was not accepted");
+    };
+    assert_eq!(Token::decode(&receipt.token).unwrap().marks().count(), MAX_MARKS);
     let memory = Memory::new(relayed());
     memory.set_limits(root_only()).unwrap();
-    // Marks addressed to keys of another view: they only travel on, to the relay.
-    let marks = |n: u64| -> Vec<Mark> {
-        (1..=n)
-            .map(|i| Mark {
-                target: Mark::view_target("Elsewhere", "k"),
-                source: stream(&format!("s{i}")),
-                seq: 1,
-                hlc: i,
-            })
-            .collect()
-    };
-    let with = |command_id: &str, n: u64| {
-        let mut request = put(command_id, "t", &["b"]);
-        request.meta.marks = marks(n);
-        request
-    };
-    let refused = memory.send(&cell("a"), &with("p1", MAX_MARKS as u64 + 1)).unwrap_err();
-    assert_eq!(refused.status(), 400, "{refused}");
-
-    memory.send(&cell("a"), &with("p2", MAX_MARKS as u64)).unwrap();
+    let mut request = put("p2", "t", &["b"]);
+    request.meta.after = receipt.token;
+    memory.send(&cell("a"), &request).unwrap();
     memory.settle().unwrap();
     // Each write's delivery to the relay carries them and the write's own route to the log: one
     // too many, at a and again at b, which inherited them.
@@ -689,10 +703,8 @@ fn unordered_targets_apply_as_deliveries_arrive_even_along_a_chain() {
     assert!(orders.iter().any(|(_, database)| c_first(database)), "the database: {orders:?}");
 }
 
-/// A caller's marks may name view keys only: a projection's batch waits for its causes without
-/// a timeout, so a mark naming an event that never comes would hold the database forever.
 #[test]
-fn a_caller_cannot_make_a_projection_wait() {
+fn a_projection_waits_for_a_signed_dependency_but_rejects_raw_marks() {
     let memory = Memory::new(projected());
     memory.migrate("DB", MIGRATIONS).unwrap();
     let CommandResponse::Accepted { receipt, .. } =
@@ -710,7 +722,13 @@ fn a_caller_cannot_make_a_projection_wait() {
         seq: 99,
         hlc: 0,
     }];
+    assert_eq!(memory.send(&cell("b"), &forged), Err(HostError::InvalidToken));
+    forged.meta.after = receipt.token;
+    assert_eq!(memory.send(&cell("b"), &forged), Err(HostError::InvalidToken));
+    forged.meta.marks.clear();
     memory.send(&cell("b"), &forged).unwrap();
+    memory.alarm(&cell("b")).unwrap();
+    assert!(tagged_in(&memory, "t").unwrap().is_empty(), "b arrived first but must wait");
     memory.settle_for(10_000).unwrap();
     assert_eq!(tagged_in(&memory, "t").unwrap(), ["a", "b"]);
     assert!(memory.dead_letters(&cell("b")).unwrap().is_empty());

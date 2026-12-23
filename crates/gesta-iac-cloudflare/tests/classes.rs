@@ -384,10 +384,13 @@ fn a_domain_worker_renamed_from_uploads_the_alias_and_points_its_binding_right_a
     let mut old = renamed_manifest();
     old.class_name = "OldDomain".into();
     deploy(&world, &|stack: &mut Stack| {
-        DomainWorker::from_bundle(old.clone(), bundle("OldDomain")).add(stack, "api");
+        DomainWorker::from_bundle(old.clone(), bundle("OldDomain"))
+            .secret("GESTA_TOKEN_KEY", token_key())
+            .add(stack, "api");
     });
     let renamed = |stack: &mut Stack| {
         DomainWorker::from_bundle(renamed_manifest(), bundle("NewDomain"))
+            .secret("GESTA_TOKEN_KEY", token_key())
             .renamed_from("OldDomain")
             .add(stack, "api");
     };
@@ -432,12 +435,13 @@ fn a_domain_worker_received_from_expects_its_class_before_binding_it() {
             .transfer_class("NewDomain", &api);
         let source = stack.add("old", source);
         DomainWorker::from_bundle(renamed_manifest(), bundle("NewDomain"))
+            .secret("GESTA_TOKEN_KEY", token_key())
             .received_from(&source)
             .add(stack, "api");
     };
     let plan = deploy(&world, &moving);
     assert_eq!(details(&plan, "api"), ["class NewDomain ← old: transfer, step 1 of 3 (expect it)"]);
-    assert!(script(&world, "app-test-api").bindings.is_empty());
+    assert!(!script(&world, "app-test-api").bindings.iter().any(|b| b["name"] == "DOMAIN"));
     deploy(&world, &moving);
     deploy(&world, &moving);
     let api = world.cloud.script_named("app-test-api");

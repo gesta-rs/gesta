@@ -181,6 +181,10 @@ pub enum RunState {
     /// Every source has caught up, or every instance a rewrite run reached has rewritten its
     /// history and staged its notices.
     Complete,
+    /// The directory is removing the rewrite input and stopping late pokes.
+    Closing,
+    /// Every directory node acknowledged closure. The original results remain available.
+    Closed,
 }
 
 /// One pass of a run: when it began and finished, and what the directory reported.
@@ -203,6 +207,9 @@ pub struct RunStatus {
     pub plan: Option<Plan>,
     pub began: Option<Millis>,
     pub finished: Option<Millis>,
+    /// When all directory roots acknowledged closure, independent of when the pass finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<Millis>,
     pub passes: Vec<PassStatus>,
     /// Sources that joined the run (they found the target lagging) and have not reported.
     pub late: u64,
@@ -417,6 +424,9 @@ impl DrainPlan {
 pub struct LaneReport {
     pub target: String,
     pub delivered: Vec<i64>,
+    /// Only dropped events were consumed. No handler acknowledged a write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped_only: bool,
     pub failure: Option<LaneFailure>,
     /// What delivered messages were answered with ([`Note::Answered`]), by message id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -438,6 +448,9 @@ pub struct LaneFailure {
     /// backs off for as long as it stays away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unavailable: bool,
+    /// A refusal or deferral from the receiver, rather than a lost request or answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answered: bool,
 }
 
 impl LaneReport {
@@ -446,6 +459,7 @@ impl LaneReport {
         let mut report = Self {
             target: lane.target.clone(),
             delivered: Vec::new(),
+            dropped_only: false,
             failure: None,
             answers: Vec::new(),
             outcomes: Vec::new(),
@@ -453,6 +467,9 @@ impl LaneReport {
         for (item, outcome) in lane.items.iter().zip(outcomes) {
             match outcome {
                 ItemOutcome::Delivered { note } => {
+                    report.dropped_only = (report.delivered.is_empty() || report.dropped_only)
+                        && matches!(&item.message, Message::Sink { event, .. }
+                            if event.kind == gesta_core::DROPPED_KIND);
                     report.delivered.push(item.id);
                     match note {
                         Note::Answered { answers } => {
@@ -501,6 +518,7 @@ impl LaneReport {
                         retryable: *retryable,
                         defer: *defer,
                         unavailable: false,
+                        answered: true,
                     });
                     break;
                 }
@@ -511,6 +529,7 @@ impl LaneReport {
                         retryable: true,
                         defer: None,
                         unavailable: true,
+                        answered: false,
                     });
                     break;
                 }
@@ -524,6 +543,7 @@ impl LaneReport {
         Self {
             target: lane.target.clone(),
             delivered: Vec::new(),
+            dropped_only: false,
             answers: Vec::new(),
             outcomes: Vec::new(),
             failure: lane.items.first().map(|item| LaneFailure {
@@ -532,6 +552,7 @@ impl LaneReport {
                 retryable,
                 defer: None,
                 unavailable: false,
+                answered: false,
             }),
         }
     }
@@ -550,6 +571,7 @@ impl LaneReport {
         let mut report = Self::failed(lane, error, true);
         if let Some(failure) = &mut report.failure {
             failure.defer = Some(defer);
+            failure.answered = true;
         }
         report
     }
@@ -644,6 +666,10 @@ pub struct LaneChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
+    /// The store remained unavailable through the reporting threshold.
+    Outage { elapsed: Millis },
+    /// The store confirmed an application after a reported outage.
+    Recovered { elapsed: Millis },
     /// [`crate::Limits::breaker_dead`] dead letters in a row: nothing more is dead-lettered.
     BreakerOpened,
     /// A batch applied.

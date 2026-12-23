@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, btree_map},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -8,8 +9,8 @@ use std::{
 };
 
 use gesta_core::{
-    Address, BindingKind, Dialect, Joiner, Json, Message, Migration, Millis, Model, ObjectKind,
-    Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
+    Address, BindingKind, Control, Dialect, Joiner, Json, Message, Migration, Millis, Model,
+    ObjectKind, Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
 };
 use gesta_host::{
     Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, Cursor, DeadLetter,
@@ -17,7 +18,7 @@ use gesta_host::{
     Limits, LocalStep, MergeStep, Note, Object, ProjectionRead, ProjectionStatus, PullAnswer,
     PullRequest, PullStep, ReadAfter, Receipt, RefoldStep, Resume, RevealError, RewriteRequest,
     RewriteResponse, RewriteStep, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn,
-    SqlValue, Token, Work,
+    SqlValue, Token, TokenKeys, Work,
     handlers::{self, Handlers},
     projections,
     projections::Schema,
@@ -27,6 +28,7 @@ use gesta_host::{
 use sha2::{Digest, Sha256};
 
 mod decide;
+mod rotation;
 mod watch;
 
 pub use watch::{WatchId, Watcher};
@@ -254,6 +256,11 @@ impl gesta_host::Domain for Memory {
         Ok(self.decide(request)?)
     }
 
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, MemoryError> {
+        let inner = self.inner.borrow();
+        Ok(inner.token_keys.merge(inner.model.name(), left, right)?)
+    }
+
     async fn read(&self, target: &Address) -> Result<Snapshot, MemoryError> {
         Ok(Memory::read(self, target)?)
     }
@@ -293,6 +300,14 @@ impl gesta_host::Domain for Memory {
 pub struct Settled {
     pub alarms: usize,
     pub delivered: usize,
+}
+
+fn is_lane_or_close_report(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Lane { .. }
+            | Message::Control { control: Control::Close { .. } | Control::Closed { .. } }
+    )
 }
 
 struct Slot {
@@ -426,6 +441,24 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
     }
 }
 
+/// The same SQLite transaction for a domain object and for vault maintenance by opaque id.
+fn transaction<T>(
+    db: &SqliteConn,
+    f: impl FnOnce(&SqliteConn) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    db.begin()?;
+    let result = catch_unwind(AssertUnwindSafe(|| f(db)))
+        .unwrap_or_else(|panic| Err(HostError::Panicked(panic_message(panic.as_ref()))))
+        .and_then(|value| {
+            db.commit()?;
+            Ok(value)
+        });
+    if result.is_err() {
+        let _ = db.rollback();
+    }
+    result
+}
+
 impl Slot {
     /// One transaction: commit on `Ok`, roll back on `Err` or panic (as Durable Objects do).
     /// An operation refused because a refold must run in the background schedules it, in a
@@ -446,14 +479,7 @@ impl Slot {
         &mut self,
         f: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
     ) -> Result<T, HostError> {
-        self.db.begin()?;
-        let result = catch_unwind(AssertUnwindSafe(|| f(&self.db, &self.object)))
-            .unwrap_or_else(|panic| Err(HostError::Panicked(panic_message(panic.as_ref()))));
-        let committed = result.and_then(|applied| {
-            self.db.commit()?;
-            Ok(applied)
-        });
-        match committed {
+        match transaction(&self.db, |db| f(db, &self.object)) {
             Ok(applied) => {
                 if self.object.address().kind == ObjectKind::View {
                     let held = self.object.merge_buffer(&self.db).unwrap_or(0);
@@ -475,7 +501,6 @@ impl Slot {
                 }
             }
             Err(error) => {
-                let _ = self.db.rollback();
                 self.object.rolled_back(&error);
                 Err(error)
             }
@@ -588,6 +613,7 @@ impl Slot {
 
 struct Inner {
     model: Arc<Model>,
+    token_keys: TokenKeys,
     /// The handler projections' implementations ([`Memory::with_handlers`]); without them,
     /// memory keeps what each is sent ([`Memory::sink`]).
     handlers: Option<Rc<Handlers>>,
@@ -629,6 +655,8 @@ struct Inner {
     oracle: Oracle,
     /// The model's vault, its roots derived from their binding names ([`memory_vault`]).
     vault: Option<Rc<Unlocked>>,
+    /// The vault's coordinator and holder shards outlive isolate and model upgrades.
+    rotation: rotation::Index,
     /// Named subjects' keys, kept for sealing as a Worker isolate keeps them.
     key_cache: KeyCache,
     /// Run for the explorer: a delivered decision holds, and its primary's `decide` job
@@ -863,6 +891,19 @@ impl Inner {
         name: &str,
         run: impl FnOnce(&mut Self) -> Result<T, HostError>,
     ) -> Result<Option<T>, HostError> {
+        let answer = self.try_step(run)?;
+        if answer.is_none() {
+            self.restart(name)?;
+        }
+        Ok(answer)
+    }
+
+    /// Count one call and lose its answer on a crash. Only domain objects need a restart:
+    /// the vault coordinator and shards keep all their state in SQLite.
+    fn try_step<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, HostError>,
+    ) -> Result<Option<T>, HostError> {
         let index = self.steps;
         self.steps += 1;
         let Some((_, crash)) = self.crash.filter(|(at, _)| *at == index) else {
@@ -873,7 +914,6 @@ impl Inner {
             // Whatever it did stays done; whatever it answered is lost.
             let _ = run(self);
         }
-        self.restart(name)?;
         Ok(None)
     }
 
@@ -883,9 +923,9 @@ impl Inner {
     fn key_call<T>(
         &mut self,
         holder: &str,
-        call: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
+        call: impl Fn(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
     ) -> Result<T, HostError> {
-        let answer = self.step(holder, |inner| inner.slot(holder)?.tx(call))?;
+        let answer = self.step(holder, |inner| inner.sealing_tx(holder, call))?;
         answer.ok_or_else(|| HostError::VaultUnavailable(format!("{holder} did not answer")))
     }
 
@@ -894,9 +934,10 @@ impl Inner {
     fn restart(&mut self, name: &str) -> Result<(), HostError> {
         let now = self.now;
         let limits = self.limits;
+        let model = self.model.clone();
         let vault = self.vault.clone();
         let slot = self.slot(name)?;
-        slot.object = host(slot.model.clone(), name, limits, &vault)?;
+        slot.rebuild(&model, limits, &vault)?;
         slot.alarm = Some(now);
         slot.next = None;
         Ok(())
@@ -975,13 +1016,15 @@ impl Inner {
             loop {
                 let step = self.step(name, |inner| {
                     let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                    inner.slot(name)?.tx(|db, o| o.rewrite_step(db, page, &keys, now))
+                    inner.sealing_tx(name, |db, o| o.rewrite_step(db, page, &keys, now))
                 });
                 let step = match step {
                     Ok(None) => return Ok(false),
                     Ok(Some(step)) => step,
-                    // A segment missing or corrupt: back off, as on Cloudflare.
-                    Err(HostError::Archive(_)) => return self.rewrite_backs_off(name),
+                    // A segment or the vault is unavailable: back off, as on Cloudflare.
+                    Err(HostError::Archive(_) | HostError::VaultUnavailable(_)) => {
+                        return self.rewrite_backs_off(name);
+                    }
                     Err(HostError::Panicked(panic)) => return self.rewrite_panicked(name, &panic),
                     Err(error) => return Err(error),
                 };
@@ -1064,9 +1107,9 @@ impl Inner {
     ) -> Result<Option<Continuation>, HostError> {
         let now = self.now;
         let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-        let step = self.slot(name)?.tx(|db, object| object.rewrite_step(db, page, keys, now));
+        let step = self.sealing_tx(name, |db, object| object.rewrite_step(db, page, keys, now));
         Ok(match step {
-            Err(HostError::Archive(_)) => {
+            Err(HostError::Archive(_) | HostError::VaultUnavailable(_)) => {
                 self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
                 None
             }
@@ -1197,7 +1240,28 @@ impl Inner {
         let plan = slot.tx(|db, object| object.plan_drain(db, now))?;
         let reports: Vec<LaneReport> =
             plan.lanes.iter().map(|lane| self.deliver_lane(name, lane)).collect();
-        let summary = self.complete(name, &reports, now)?;
+        let tracked = plan.lanes.iter().any(|lane| {
+            lane.items.iter().any(|item| {
+                is_lane_or_close_report(&item.message)
+                    || matches!(
+                        &item.message,
+                        Message::Project { .. }
+                            | Message::RewriteProject { .. }
+                            | Message::Sink { .. }
+                            | Message::RewriteSink { .. }
+                            | Message::Skipped { projection: Some(_), .. }
+                    )
+            })
+        });
+        let summary = if tracked {
+            let Some(summary) = self.step(name, |inner| inner.complete(name, &reports, now))?
+            else {
+                return Ok(0);
+            };
+            summary
+        } else {
+            self.complete(name, &reports, now)?
+        };
         for dead in summary.dead {
             self.journal.push(JournalEntry::DeadLettered { from: name.to_string(), dead });
         }
@@ -1524,6 +1588,7 @@ impl Inner {
                         if let Some(mut slot) = self.objects.remove(object) {
                             slot.next = None;
                             slot.drop_connections();
+                            slot.object.unload_vault();
                             self.orphans.insert(object.clone(), slot);
                         }
                     }
@@ -1984,9 +2049,17 @@ impl Inner {
                     })
                 }
                 message => self.traced(&lane.target, &input, |inner| {
-                    inner
-                        .slot(&lane.target)
-                        .and_then(|slot| slot.tx(|db, object| object.receive(db, message, now)))
+                    let receive = |inner: &mut Self| {
+                        inner.slot(&lane.target)?.tx(|db, object| object.receive(db, message, now))
+                    };
+                    if is_lane_or_close_report(message) {
+                        inner.step(&lane.target, receive)?.ok_or_else(|| HostError::Unreachable {
+                            object: lane.target.clone(),
+                            error: "crash during delivery".into(),
+                        })
+                    } else {
+                        receive(inner)
+                    }
                 }),
             };
             let note = match received {
@@ -2077,6 +2150,7 @@ impl Memory {
     }
 
     pub fn shared(model: Arc<Model>) -> Self {
+        let vault = memory_vault(&model);
         Self {
             inner: RefCell::new(Inner {
                 objects: BTreeMap::new(),
@@ -2097,18 +2171,38 @@ impl Memory {
                 crash: None,
                 forced: None,
                 oracle: Oracle::default(),
-                vault: memory_vault(&model),
+                rotation: rotation::Index::new(&model, vault.as_deref()),
+                vault,
                 key_cache: KeyCache::new(Limits::default().key_cache, KEY_CACHE_CAPACITY),
                 stepwise: false,
                 decision_causes: BTreeMap::new(),
                 next_socket: 0,
                 held: Vec::new(),
+                token_keys: TokenKeys::for_tests(),
                 handlers: None,
                 sinks: BTreeMap::new(),
                 next_sink: 0,
                 model,
             }),
         }
+    }
+
+    /// Sign and verify consistency tokens with `keys` instead of the reproducible
+    /// [`TokenKeys::for_tests`] key. The vault uses separate keys.
+    pub fn with_token_keys(self, keys: TokenKeys) -> Self {
+        self.set_token_keys(keys);
+        self
+    }
+
+    /// Change the active signer and the keys accepted for verification. Resending a command
+    /// signs its stored receipt with the active key, even after retiring the original signer.
+    pub fn set_token_keys(&self, keys: TokenKeys) {
+        self.inner.borrow_mut().token_keys = keys;
+    }
+
+    pub(crate) fn verify_token(&self, token: &Token) -> Result<Token, HostError> {
+        let inner = self.inner.borrow();
+        inner.token_keys.verify(inner.model.name(), token)
     }
 
     /// Hand memory the model's handler projections' implementations. Refused when the set misses
@@ -2143,8 +2237,7 @@ impl Memory {
         self.resume(projection, stream, Resume::Skip)
     }
 
-    /// What projection `name`'s status object knows: the source lanes stopped behind an entry,
-    /// and those whose breaker is open.
+    /// What projection `name`'s sources reported: stops, open breakers and sustained outages.
     pub fn projection_status(&self, name: &str) -> Result<ProjectionStatus, HostError> {
         let mut inner = self.inner.borrow_mut();
         let object = inner.model.object_name(&Address::projection(name));
@@ -2210,9 +2303,10 @@ impl Memory {
         let mut inner = self.inner.borrow_mut();
         inner.limits = limits;
         inner.key_cache = KeyCache::new(limits.key_cache, KEY_CACHE_CAPACITY);
+        let model = inner.model.clone();
         let vault = inner.vault.clone();
-        for (name, slot) in &mut inner.objects {
-            slot.object = host(slot.model.clone(), name, limits, &vault)?;
+        for slot in inner.objects.values_mut() {
+            slot.rebuild(&model, limits, &vault)?;
         }
         Ok(())
     }
@@ -2222,15 +2316,13 @@ impl Memory {
     /// and found as they were by a later build that hosts them again. An object the new build
     /// hosts keeps its sockets, as a deploy on Cloudflare keeps hibernated sockets: each keeps
     /// its attachment, cursor and deadline alike, and hears the new build's next pass. An
-    /// orphan's sockets are dropped (`1006`).
+    /// orphan's sockets are dropped (`1006`). The new build loads only its declared vault roots
+    /// and starts with an empty sealing cache. The holder index survives.
     pub fn upgrade(&self, model: Model) {
         let mut inner = self.inner.borrow_mut();
         let model = Arc::new(model);
         let limits = inner.limits;
-        // Roots derive from their bindings' names, so a build that keeps them keeps its keys.
-        if inner.vault.is_none() {
-            inner.vault = memory_vault(&model);
-        }
+        inner.reload_vault(&model);
         let vault = inner.vault.clone();
         let objects = std::mem::take(&mut inner.objects);
         let orphans = std::mem::take(&mut inner.orphans);
@@ -2244,6 +2336,7 @@ impl Memory {
                 }
                 Err(_) => {
                     slot.drop_connections();
+                    slot.object.unload_vault();
                     inner.orphans.insert(name, slot);
                 }
             }
@@ -2251,14 +2344,23 @@ impl Memory {
         inner.model = model;
     }
 
-    /// Send a command through the front door: fetch the keys it seals under, then commit it.
+    pub(crate) fn admit_command<'a>(
+        &self,
+        request: &'a CommandRequest,
+    ) -> Result<Cow<'a, CommandRequest>, HostError> {
+        let inner = self.inner.borrow();
+        inner.token_keys.command(inner.model.name(), request)
+    }
+
+    /// Verify the command's dependency before fetching any keys, then commit it. A client
+    /// supplies a receipt's token in [`SendMeta::after`], never raw marks or a stamp.
     pub fn send(
         &self,
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, HostError> {
-        let keys = self.fetch_keys(target, &request.payload)?;
-        self.send_with_keys(target, request, &keys)
+        let request = self.admit_command(request)?;
+        self.send_admitted(target, &request, None)
     }
 
     /// The keys of the named subjects `value` seals under, as a Worker fetches them before a
@@ -2277,14 +2379,33 @@ impl Memory {
         request: &CommandRequest,
         keys: &SealKeys,
     ) -> Result<CommandResponse, HostError> {
+        let request = self.admit_command(request)?;
+        self.send_admitted(target, &request, Some(keys))
+    }
+
+    /// The explorer may already have fetched the named keys in a separate step.
+    pub(crate) fn send_admitted(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+        keys: Option<&SealKeys>,
+    ) -> Result<CommandResponse, HostError> {
         let mut inner = self.inner.borrow_mut();
+        let fetched;
+        let keys = match keys {
+            Some(keys) => keys,
+            None => {
+                fetched = inner.fetch_keys(target, &request.payload)?;
+                &fetched
+            }
+        };
         let name = inner.model.object_name(target);
         let now = inner.clock(&name);
         let response = inner.traced(&name, &Causes::new(), |inner| {
-            inner.slot(&name)?.tx(|db, object| object.handle_with_keys(db, request, keys, now))
+            inner.sealing_tx(&name, |db, object| object.handle_with_keys(db, request, keys, now))
         })?;
         inner.journal_response(&name, target, &request.command, &response, Origin::Client)?;
-        Ok(response)
+        inner.token_keys.sign_response(inner.model.name(), response)
     }
 
     /// Rewrite an aggregate instance's stored history, or delete it ([`RewriteRequest`]), as a
@@ -2303,9 +2424,10 @@ impl Memory {
             .tx(|db, object| object.rewrite_subjects(db, request).map(Applied::new))?;
         let keys = inner.fetch_named(&subjects, true)?;
         let now = inner.clock(&name);
-        inner.traced(&name, &Causes::new(), |inner| {
-            inner.slot(&name)?.tx(|db, object| object.rewrite(db, request, &keys, now))
-        })
+        let response = inner.traced(&name, &Causes::new(), |inner| {
+            inner.sealing_tx(&name, |db, object| object.rewrite(db, request, &keys, now))
+        })?;
+        inner.token_keys.sign_rewrite(inner.model.name(), response)
     }
 
     /// [`Memory::rewrite`], then, while the rewrite runs in the background, alarms, earliest
@@ -2333,26 +2455,27 @@ impl Memory {
         }
     }
 
-    /// Append already-decided events to an aggregate (fans out to views and projections, never
-    /// to policies).
+    pub(crate) fn admit_record<'a>(
+        &self,
+        meta: &'a SendMeta,
+    ) -> Result<Cow<'a, SendMeta>, HostError> {
+        if meta.after.is_empty() {
+            return Ok(Cow::Borrowed(meta));
+        }
+        let inner = self.inner.borrow();
+        inner.token_keys.admit(inner.model.name(), meta).map(Cow::Owned)
+    }
+
+    /// Import trusted, already-decided events. They reach views and projections, never policies.
+    /// An import may supply internal marks and a stamp or a signed token, but not both.
     pub fn record(
         &self,
         stream: &StreamId,
         events: &[Json],
         meta: &SendMeta,
     ) -> Result<CommandResponse, HostError> {
-        let mut inner = self.inner.borrow_mut();
-        let target = Address::aggregate(&stream.aggregate, &stream.id);
-        let keys = inner.fetch_keys(&target, &Json::Array(events.to_vec()))?;
-        let name = inner.model.object_name(&target);
-        let now = inner.clock(&name);
-        let response = inner.traced(&name, &Causes::new(), |inner| {
-            inner
-                .slot(&name)?
-                .tx(|db, object| object.record_with_keys(db, events, &[], meta, &keys, now))
-        })?;
-        inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
-        Ok(response)
+        let meta = self.admit_record(meta)?;
+        self.record_as(stream, events, &[], &meta)
     }
 
     /// [`Memory::record`] for history written by older code: each event as stored, with its kind
@@ -2363,21 +2486,32 @@ impl Memory {
         events: &[(String, u32, Json)],
         meta: &SendMeta,
     ) -> Result<CommandResponse, HostError> {
+        let meta = self.admit_record(meta)?;
+        let payloads: Vec<Json> = events.iter().map(|(_, _, payload)| payload.clone()).collect();
+        let stored_as: Vec<(String, u32)> =
+            events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
+        self.record_as(stream, &payloads, &stored_as, &meta)
+    }
+
+    fn record_as(
+        &self,
+        stream: &StreamId,
+        events: &[Json],
+        stored_as: &[(String, u32)],
+        meta: &SendMeta,
+    ) -> Result<CommandResponse, HostError> {
         let mut inner = self.inner.borrow_mut();
         let target = Address::aggregate(&stream.aggregate, &stream.id);
         let name = inner.model.object_name(&target);
         let now = inner.clock(&name);
-        let payloads: Vec<Json> = events.iter().map(|(_, _, payload)| payload.clone()).collect();
-        let stored_as: Vec<(String, u32)> =
-            events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
-        let keys = inner.fetch_keys(&target, &Json::Array(payloads.clone()))?;
+        let keys = inner.fetch_keys(&target, &Json::Array(events.to_vec()))?;
         let response = inner.traced(&name, &Causes::new(), |inner| {
-            inner.slot(&name)?.tx(|db, object| {
-                object.record_with_keys(db, &payloads, &stored_as, meta, &keys, now)
+            inner.sealing_tx(&name, |db, object| {
+                object.record_with_keys(db, events, stored_as, meta, &keys, now)
             })
         })?;
         inner.journal_response(&name, &target, "$record", &response, Origin::Seed)?;
-        Ok(response)
+        inner.token_keys.sign_response(inner.model.name(), response)
     }
 
     pub fn read(&self, target: &Address) -> Result<Snapshot, HostError> {
@@ -2391,9 +2525,10 @@ impl Memory {
     /// to run first (the deliveries were dead-lettered), or at once, running nothing, for an
     /// overflowed token ([`Token::overflowed`]).
     pub fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
+        let token = self.verify_token(token)?;
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        let caught_up = inner.wait_for(&name, token)?;
+        let caught_up = inner.wait_for(&name, &token)?;
         let snapshot = inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new))?;
         Ok(ReadAfter { snapshot, caught_up })
     }
@@ -2404,6 +2539,7 @@ impl Memory {
     /// answers `caught_up: false`. A token naming more than [`gesta_host::MAX_PROJECTED_STREAMS`]
     /// of its streams is refused; an overflowed one answers at once, not caught up.
     pub fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, MemoryError> {
+        let token = self.verify_token(token)?;
         let mut inner = self.inner.borrow_mut();
         if !inner.model.projections().any(|name| name == projection) {
             return Err(HostError::UnknownObject(format!("projection {projection}")).into());
@@ -2489,8 +2625,11 @@ impl Memory {
     }
 
     /// Crash the isolate at background step `step` (counted from this memory's start, as
-    /// [`Memory::steps`] counts): every archive and refold transaction, and every archive write
-    /// and read, is a step. The object restarts with its storage intact and its alarm retried.
+    /// [`Memory::steps`] counts). Each archive or refold transaction and archive call is a
+    /// step. So are a key registration, its first insert, and each vault rotation transaction.
+    /// A projection drain's completion, a lane report and each step of a rewrite run's close
+    /// also count, including the call that starts closing.
+    /// A crash loses the answer but keeps committed storage. Alarms retry; clients can resend.
     pub fn crash_at(&self, step: usize, crash: Crash) {
         self.inner.borrow_mut().crash = Some((step, crash));
     }
@@ -3003,7 +3142,9 @@ impl Memory {
     /// Start rolling out `model`: objects created from now on run it, and each existing one
     /// moves to it at its own `Upgrade` step ([`crate::Explorer`]).
     pub(crate) fn begin_rollout(&self, model: Arc<Model>) {
-        self.inner.borrow_mut().model = model;
+        let mut inner = self.inner.borrow_mut();
+        inner.reload_vault(&model);
+        inner.model = model;
     }
 
     /// Whether `target` has applied what `token` says it was sent, without running anything.
@@ -3062,6 +3203,29 @@ impl Memory {
         let address = Address::run(&target).ok_or(HostError::UnknownObject(target))?;
         let (name, now) = (model.object_name(&address), inner.now);
         inner.slot(&name)?.tx(|db, object| object.begin(db, &plan, &Joiner::Admin, now))
+    }
+
+    /// Close a completed rewrite run. Each directory node drops its input and stops sending
+    /// late pokes. A retry returns the current status without restarting the walk.
+    pub fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, HostError> {
+        gesta_core::check_name(rewrite).map_err(|_| HostError::InvalidRewriteName)?;
+        gesta_core::check_run(run)?;
+        let mut inner = self.inner.borrow_mut();
+        let target = gesta_core::rewrite_target(rewrite, run);
+        if inner.model.rewrite(rewrite).is_none() {
+            return Err(HostError::UnknownObject(target));
+        }
+        let address = Address::run(&target).ok_or(HostError::UnknownObject(target))?;
+        let name = inner.model.object_name(&address);
+        let now = inner.now;
+        inner
+            .step(&name, |inner| {
+                inner.slot(&name)?.tx(|db, object| object.close_rewrite_run(db, now))
+            })?
+            .ok_or_else(|| HostError::Unreachable {
+                object: name,
+                error: "crash during rewrite close".into(),
+            })
     }
 
     /// Where rewrite run `run` of rewrite `rewrite` stands.

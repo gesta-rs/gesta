@@ -1,5 +1,6 @@
 //! Rewriting history (M18): the storage it needs, then rewrites of an instance.
 
+mod close;
 mod notes;
 
 use std::collections::BTreeMap;
@@ -2255,6 +2256,21 @@ fn a_run_lists_the_instances_it_failed_and_carries_on() {
     assert!(status.failures.iter().all(|f| f.error.contains("a note holds secret")), "{status:?}");
     assert_eq!(memory.dead_letters(&Address::directory("Ledger", "")).unwrap(), Vec::new());
     assert_eq!(texts(&memory, "a"), [json!("secret a0")]);
+
+    memory.advance(100);
+    let closing = memory.close_rewrite_run("Explode", "x1").unwrap();
+    assert_eq!(closing, RunStatus { state: RunState::Closing, ..status.clone() });
+    memory.advance(200);
+    memory.settle().unwrap();
+    let closed = memory.rewrite_run_status("Explode", "x1").unwrap();
+    assert_eq!(
+        closed,
+        RunStatus { state: RunState::Closed, closed_at: Some(memory.now()), ..status }
+    );
+    memory.advance(300);
+    assert_eq!(memory.close_rewrite_run("Explode", "x1").unwrap(), closed);
+    assert_eq!(memory.rewrite_run("Explode", "x1", &secret()).unwrap(), closed);
+    assert_eq!(memory.pending().unwrap(), 0);
 }
 
 /// A pass that meets an instance busy with another rewrite waits for it without counting an

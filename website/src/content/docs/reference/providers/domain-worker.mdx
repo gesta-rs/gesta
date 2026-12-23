@@ -75,7 +75,7 @@ the stack is invalid:
 ```
 
 - Every binding the model requires (its projections' databases, its policies' queues, its
-  archive's bucket, its vault's roots) must be bound, with the right kind. A binding of another kind fails with
+  archive's bucket, its signing key and its vault's roots) must be bound, with the right kind. A binding of another kind fails with
   `binding {name} must be a {kind}`.
 - The bundle must export the model's class. A Worker whose `export_model!` names another class
   fails with `the Worker does not export the model's Durable Object class {class}`.
@@ -105,6 +105,23 @@ then the Worker is uploaded without it and cannot reach the model's objects, so 
 [Durable Object classes](/infrastructure/durable-object-classes/#transferring-a-class). A
 `DomainWorker` only receives: the side that gives a class away is a `WorkerScript`.
 
+## Signing keys
+
+Every model needs `GESTA_TOKEN_KEY`, even without a vault. Bind it with `.secret(..)`.
+Use 32 random bytes as unpadded base64url. Use a different secret for each deployment and
+never reuse a vault root. The Worker reads this binding synchronously, so a Secrets Store
+binding cannot replace it.
+
+To change signers without interrupting clients:
+
+1. Keep A active. Add B to `GESTA_TOKEN_OLDER`, a comma-separated list of verification keys.
+2. Once every front accepts B, change `GESTA_TOKEN_KEY` to B and keep A in `GESTA_TOKEN_OLDER`.
+3. Drain old fronts. Keep A until clients no longer need their outstanding A tokens, then
+   remove it. There is no time-based expiry. Revoke a compromised key immediately.
+
+A retired token gets 400. Replaying a retained receipt issues a fresh signature.
+This rotation does not change [sealed values](/concepts/sealed-values/).
+
 ## The vault
 
 A model that [seals values](/concepts/sealed-values/) declares a vault, and its root key and each
@@ -126,9 +143,13 @@ root is refused at plan time, unless an older root in the same deploy holds the 
 ```
 
 The apply diffs again and refuses the same step, so nothing is uploaded. A Worker secret's value is
-compared by the hash state keeps. A Secrets Store secret is compared by its store and secret ids:
-a new value written into the same store secret is not seen, so change a root kept there only by
-binding a new store secret and keeping the old one as an older root.
+compared by the hash state keeps. Use `StoreSecret::immutable()` for a Secrets Store root.
+The deployment compares store and secret ids. Bind a new secret and retain the old one as an
+older root. Never change the value of a root in place.
+
+Before dropping an older binding, [rotate the vault](/guides/erasing-personal-data/#rotate-the-vault).
+The deployment must name the completed run, epoch and target root. A different namespace,
+an incomplete inventory or a failed status check blocks retirement.
 
 ## Building
 

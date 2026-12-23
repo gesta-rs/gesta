@@ -48,6 +48,7 @@ mod rows;
 mod secrets_store;
 mod state;
 mod usage;
+mod vault;
 mod worker;
 
 pub use api::{
@@ -72,8 +73,9 @@ pub use queue::{
 };
 pub use r2::{MAX_BUCKET_NAME, R2Bucket, R2BucketAttrs, R2Buckets};
 pub use remote::{
-    DEFAULT_HISTORY_DAYS, Opener, STATE_SCRIPT, STATE_TOKEN, deploy_state_worker, destroy_refusal,
-    probe, stage_summaries, state_script_name, state_url, state_worker,
+    DEFAULT_HISTORY_DAYS, Opener, STATE_SCRIPT, STATE_TOKEN, StateWorkerBuild, build_state_worker,
+    deploy_state_worker, destroy_refusal, probe, stage_summaries, state_script_name, state_url,
+    state_worker,
 };
 pub use rows::{Counts, ROWS_FILE, Tally};
 pub use secrets_store::{
@@ -86,6 +88,7 @@ pub use usage::{
     FREE_DURABLE_OBJECT_ROWS_WRITTEN, FREE_HYPERDRIVE_QUERIES, Figures, Usage, read_usage,
     today_utc,
 };
+pub use vault::Retirement;
 pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type,

@@ -10,8 +10,7 @@
 //! place: the key records it in `gesta_skipped` and dead-letters what waits on it, rather than
 //! park it forever or apply it out of order.
 //!
-//! A cause can also never come: a client's token is not authenticated, so a mark in it may name
-//! an event that does not exist. An event parked longer than [`crate::Limits::park_timeout`] is
+//! A cause can also be lost. An event parked longer than [`crate::Limits::park_timeout`] is
 //! applied out of order, and the platform warns of it ([`crate::Warnings::overdue`]). The
 //! `release` job wakes the key for it.
 //!

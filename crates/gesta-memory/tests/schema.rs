@@ -36,7 +36,7 @@ fn eager(kind: &str) -> BTreeSet<&'static str> {
             "gesta_waits",
         ],
         "key" => &["gesta_keys"],
-        "proj" => &["gesta_status"],
+        "proj" => &["gesta_outages", "gesta_status"],
         other => panic!("no kind {other}"),
     };
     CORE.iter().chain(own).copied().collect()
@@ -45,6 +45,8 @@ fn eager(kind: &str) -> BTreeSet<&'static str> {
 /// The groups created before their first write, and their tables.
 const LAZY: &[(&str, &[&str])] = &[
     ("keys", &["gesta_keys"]),
+    ("key_floor", &["gesta_key_floor"]),
+    ("close", &["gesta_close", "gesta_close_waits"]),
     ("park", &["gesta_grouped", "gesta_parked", "gesta_skipped"]),
     ("archive", &["gesta_garbage", "gesta_segment_sources", "gesta_segments"]),
     ("refold", &["gesta_refold"]),
@@ -76,9 +78,11 @@ const LAZY: &[(&str, &[&str])] = &[
 /// The lazy groups a kind may create.
 fn lazy(kind: &str) -> &'static [&'static str] {
     match kind {
-        "agg" => &["keys", "archive", "refold", "decisions", "rewrites", "backfill"],
+        "agg" => &["keys", "key_floor", "archive", "refold", "decisions", "rewrites", "backfill"],
         "view" => &["park", "archive", "refold", "merge", "heard"],
         "policy" | "saga" => &["park"],
+        "dir" | "run" => &["close"],
+        "key" => &["key_floor"],
         _ => &[],
     }
 }
@@ -90,11 +94,12 @@ fn kind_of(object: &str) -> &str {
 }
 
 /// Each written object's lazy groups, checking that it holds its kind's eager tables and, beyond
-/// them, only whole groups its kind may create. An object only read holds no tables.
+/// them, only whole groups its kind may create. An object only read holds no tables. A closed
+/// run's fence at a leaf nothing else has written is one table alone, and is left out.
 fn groups(memory: &Memory) -> BTreeMap<String, BTreeSet<&'static str>> {
     let mut held = BTreeMap::new();
     for (object, tables) in memory.tables().unwrap() {
-        if tables.is_empty() {
+        if tables.is_empty() || tables.iter().eq(["gesta_close"]) {
             continue;
         }
         let kind = kind_of(&object);
@@ -169,8 +174,8 @@ fn a_new_object_holds_its_kinds_eager_tables_and_a_group_only_once_it_writes_one
     assert!(quiet.iter().all(|(_, groups)| groups.is_empty()), "{quiet:?}");
 }
 
-/// A rewrite run makes a run object and a key object, each with only its kind's eager tables.
-/// The ledgers it reaches add the rewrites group, and the backfill group its pokes write; the
+/// A rewrite run makes a run object with only its kind's eager tables, and a key object that adds
+/// the fence its first key checks. Closing the run adds the close group along its walk. The ledgers it reaches add the rewrites group, and the backfill group its pokes write; the
 /// merged view the rewrites reach adds the heard group beside its merge.
 #[test]
 fn a_rewrite_run_makes_run_and_key_objects_and_adds_only_the_groups_it_writes() {
@@ -192,9 +197,18 @@ fn a_rewrite_run_makes_run_and_key_objects_and_adds_only_the_groups_it_writes() 
                 assert!(groups.is_subset(&set(&["rewrites", "backfill"])), "{object}: {groups:?}")
             }
             "view" => assert!(groups.is_subset(&set(&["heard", "merge"])), "{object}: {groups:?}"),
+            "key" => assert_eq!(groups, &set(&["key_floor"]), "{object}"),
             _ => assert_eq!(groups, &set(&[]), "{object}"),
         }
     }
+
+    memory.close_rewrite_run("SealText", "x1").unwrap();
+    memory.settle().unwrap();
+    let held = groups(&memory);
+    for object in ["Test.run:rewrite/SealText.x1", "Test.dir:Ledger/"] {
+        assert_eq!(held[object], set(&["close"]), "{object}");
+    }
+    assert!(!held["Test.agg:Ledger/a"].contains("close"));
 }
 
 /// A rewrite whose handler panics inside the request rolls back the rewrites group it created.

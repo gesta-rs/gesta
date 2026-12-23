@@ -248,6 +248,11 @@ impl Roots {
         self.active.id()
     }
 
+    /// Roots retained for unwrapping, in binding order.
+    pub fn older(&self) -> &[RootKey] {
+        &self.older
+    }
+
     fn aad(model: &str, to: &str, root: &str) -> Vec<u8> {
         join(&["gesta-key-v1", model, to, root])
     }

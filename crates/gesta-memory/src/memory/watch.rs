@@ -353,9 +353,10 @@ impl Memory {
         cursor: Option<Cursor>,
         after: Option<&Token>,
     ) -> Result<Watcher<'_>, MemoryError> {
+        let after = after.map(|token| self.verify_token(token)).transpose()?;
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        let id = inner.open_watch(&name, mode, cursor, after)?;
+        let id = inner.open_watch(&name, mode, cursor, after.as_ref())?;
         Ok(Watcher {
             memory: self,
             name,

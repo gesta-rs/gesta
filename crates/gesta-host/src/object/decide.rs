@@ -84,7 +84,8 @@ impl Object {
                 command: request.decision.clone(),
             })
         })?;
-        let (meta, plan, keys) = match from {
+        let meta = &request.meta;
+        let (plan, keys) = match from {
             Sender::Client(keys) => {
                 let plan = self.plan(&request.payload)?;
                 if plan.own() {
@@ -92,11 +93,10 @@ impl Object {
                         "a decision's command seals under named subjects only",
                     )));
                 }
-                (self.admit(&request.meta, now)?, Cow::Owned(plan), keys)
+                self.admit(meta, now)?;
+                (Cow::Owned(plan), keys)
             }
-            Sender::Model => {
-                (Cow::Borrowed(&request.meta), Cow::Borrowed(&ingress::NO_PLAN), &ingress::NO_KEYS)
-            }
+            Sender::Model => (Cow::Borrowed(&ingress::NO_PLAN), &ingress::NO_KEYS),
         };
         self.guard(|| {
             let own = self.aggregate_kit()?;
@@ -160,12 +160,8 @@ impl Object {
                 }
             };
             let decision_reads: Vec<DecisionRead> = addresses.iter().map(read_of).collect();
-            let decided = kit.decide(DecideInput {
-                payload: &payload,
-                reads: &decision_reads,
-                meta: &meta,
-                now,
-            })?;
+            let decided =
+                kit.decide(DecideInput { payload: &payload, reads: &decision_reads, meta, now })?;
             let (parts, reply) = match decided {
                 // Nothing written: the rejection stands once the request has read again.
                 Decided::Rejected { rejection } => {
@@ -201,7 +197,7 @@ impl Object {
                     version: read.version,
                     events: &events,
                     stored_as: &[],
-                    meta: &meta,
+                    meta,
                     now,
                     hlc: stamp,
                     decision: None,
@@ -250,7 +246,7 @@ impl Object {
             let plan = DecisionPlan {
                 tx,
                 decision: request.decision.clone(),
-                meta: meta.into_owned(),
+                meta: meta.clone(),
                 fingerprint: print,
                 at: now,
                 parts: planned,
@@ -816,15 +812,8 @@ impl Object {
         Ok(())
     }
 
-    /// A caller's meta as an object takes it: a valid command id, a stamp within
-    /// [`crate::Limits::max_drift`], at most [`gesta_core::MAX_MARKS`] marks, and of those
-    /// only the ones naming view keys. A view key gives up on a cause that never comes
-    /// ([`crate::Limits::park_timeout`]); a projection's batch would wait for it forever.
-    pub(super) fn admit<'m>(
-        &self,
-        meta: &'m SendMeta,
-        now: Millis,
-    ) -> Result<Cow<'m, SendMeta>, HostError> {
+    /// The front has verified the marks. Check the command against the object's clock and limits.
+    pub(super) fn admit(&self, meta: &SendMeta, now: Millis) -> Result<(), HostError> {
         check_command_id(&meta.command_id)?;
         let ahead = hlc::millis(meta.hlc).saturating_sub(now);
         if ahead > self.limits.max_drift {
@@ -834,10 +823,6 @@ impl Object {
         if marks > gesta_core::MAX_MARKS {
             return Err(HostError::TooManyMarks { marks, limit: gesta_core::MAX_MARKS });
         }
-        if meta.marks.iter().all(|mark| mark.target.starts_with("view:")) {
-            return Ok(Cow::Borrowed(meta));
-        }
-        let marks = meta.marks.iter().filter(|mark| mark.target.starts_with("view:"));
-        Ok(Cow::Owned(SendMeta { marks: marks.cloned().collect(), ..meta.clone() }))
+        Ok(())
     }
 }

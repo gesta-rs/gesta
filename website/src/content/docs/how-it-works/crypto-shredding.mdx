@@ -96,6 +96,22 @@ Changing the root would leave every data key unwrappable. `DomainWorker` refuses
 deploy that binds a new root value unless the old value stays bound as an older root
 ([DomainWorker](/reference/providers/domain-worker/#the-vault)).
 
+## Rotating the root
+
+Before a holder first stores a key, it registers its opaque object id in a shard. Registration
+precedes the write. Even a named key made for a command that later rejects is in the inventory.
+An unused registration is harmless.
+
+A rotation advances each shard to the target root and a new epoch, then walks the registered ids.
+Each holder records that epoch as a floor in the transaction that rewraps its key. A delayed
+creation with an older registration either committed before the visit, so the pass finds it,
+or fails the floor check and must register again. Empty holders and tombstones stay empty.
+
+The pass advances only after acknowledgement. If an answer is lost, another visit sees the
+same data key already wrapped by the target root. A missing root or damaged wrap stops progress.
+A complete pass covers registered holders only. [Existing vaults](/guides/erasing-personal-data/#rotate-the-vault)
+also need an inventory of holders that predate registration.
+
 ## The key cache
 
 An object keeps each named subject's unwrapped key for sealing, per isolate, for
@@ -133,8 +149,8 @@ after the key object, at least once. A second forget of the same subject changes
 
 A Durable Object's storage can be restored to any point in the last 30 days, a deleted key
 included. A forget is final for the application at once, and for the account's administrators
-after 30 days. Rotating the root key, so an old root can be retired, would close that window; it
-is not built yet.
+after 30 days. Restoring an old wrap also requires the root that wrapped it. Removing that
+root from a live Worker does not destroy a backup of the root.
 
 ## Rewrites seal as ingress does
 

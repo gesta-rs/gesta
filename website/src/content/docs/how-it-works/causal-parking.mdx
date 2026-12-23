@@ -30,8 +30,7 @@ Parking does not cover:
 - events from unrelated sources, which have no order between them;
 - views and projections declared `unordered()`, and views declared `keyed_by_source()`: deliveries
   to them carry no marks, whatever the command was sent after;
-- projections, for a command a client sends after a token: the host drops a caller's marks that
-  name a projection;
+- handler projections, which keep order per stream only;
 - queues.
 
 ## Marks
@@ -165,7 +164,7 @@ once.
 
 ## A cause that never comes
 
-A client's token is not authenticated, so a mark in it can name an event that does not exist. A
+A signed mark proves an event was routed, not that its delivery succeeded. A
 parked event that has waited `Limits::park_timeout` (15 min) is applied anyway, out of order, unless
 it waits for a group. The platform warns: `applied N parked events out of order: their causes never came`. In memory, the
 journal records `ParkedTooLong`. The `release` job wakes the key at the oldest parked event's time
@@ -174,9 +173,8 @@ plus the timeout.
 15 minutes is longer than the retry window (511 s with the defaults), so a genuine cause is
 delivered or skipped first.
 
-A projection has no such timeout: an item waits for its cause as long as it takes. So the host
-drops the marks a caller sends that name a projection. A token lists projections, and a saga
-passes them on, but a client cannot make a database wait.
+An ordered SQL projection has no such timeout. A command sent after a verified token waits
+at the database for the token's marks for that projection, just as a saga's command does.
 
 ## What a client sends
 

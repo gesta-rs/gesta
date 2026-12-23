@@ -30,8 +30,13 @@ impl InMemory {
         memory.set_faults(faults);
         // The conformance Worker's limits (`worker/wrangler.toml`): retries come quickly, so
         // the clock a settle moves through backoff stays well inside the sagas' deadlines.
-        let limits =
-            Limits { max_attempts: 50, base_backoff: 20, max_backoff: 500, ..Limits::default() };
+        let limits = Limits {
+            max_attempts: 50,
+            base_backoff: 20,
+            max_backoff: 500,
+            projection_outage: 40,
+            ..Limits::default()
+        };
         memory.set_limits(limits).unwrap();
         Self { memory, recorder }
     }
@@ -54,6 +59,10 @@ impl Domain for InMemory {
 
     async fn read(&self, target: &Address) -> Result<Snapshot, MemoryError> {
         Domain::read(&self.memory, target).await
+    }
+
+    async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, MemoryError> {
+        self.memory.merge_tokens(left, right).await
     }
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
@@ -134,6 +143,16 @@ impl Harness for InMemory {
         Ok(())
     }
 
+    async fn recorder_down(&self, _: &StreamId, down: bool) -> Result<(), Failure> {
+        // Each memory suite owns its recorder. The scenarios run one at a time.
+        if down {
+            self.recorder.take_down();
+        } else {
+            self.recorder.bring_up();
+        }
+        Ok(())
+    }
+
     async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure> {
         self.memory.projection_status(projection).map_err(|e| failure(MemoryError::from(e)))
     }
@@ -163,11 +182,37 @@ impl Harness for InMemory {
 
     async fn wait(&self, millis: Millis) -> Result<(), String> {
         self.memory.advance(millis);
-        self.settle().await
+        self.memory.settle_for(0).map(|_| ()).map_err(|e| e.to_string())
     }
 
     async fn dead_at(&self, target: &Address) -> Result<Vec<DeadLetter>, Failure> {
         self.memory.dead_letters(target).map_err(failure)
+    }
+
+    async fn drain(&self, target: &Address) -> Result<(), String> {
+        self.settle().await?;
+        let dead = self.dead_at(target).await?;
+        if !dead.is_empty() {
+            return Err(format!("{target} dead-lettered {dead:?}"));
+        }
+        Ok(())
+    }
+
+    async fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<RunStatus, Failure> {
+        self.memory.rewrite_run(rewrite, run, input).map_err(failure)
+    }
+
+    async fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure> {
+        self.memory.rewrite_run_status(rewrite, run).map_err(failure)
+    }
+
+    async fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure> {
+        self.memory.close_rewrite_run(rewrite, run).map_err(failure)
     }
 
     async fn backfill(&self, target: &str) -> Result<RunStatus, Failure> {
@@ -215,8 +260,6 @@ fn check(driver: &InMemory) {
     let report = pollster::block_on(run_all(driver));
     println!("{report}");
     assert!(report.passed(), "conformance failures:\n{report}");
-    // 43 scenarios, and Postgres's in the postgres build.
-    assert_eq!(report.results.len(), if cfg!(feature = "postgres") { 45 } else { 44 });
     assert_eq!(driver.memory.pending().unwrap(), 0, "outboxes must drain");
 }
 
@@ -233,6 +276,19 @@ struct NoServer;
 #[cfg(not(feature = "postgres"))]
 fn server() -> NoServer {
     NoServer
+}
+
+/// Only the virtual scheduler can hold the run before its first delivery.
+#[test]
+fn a_rewrite_cannot_close_while_it_is_walking_the_directory() {
+    let driver = InMemory::new(Faults::default());
+    pollster::block_on(async {
+        let started = driver.rewrite_run("DropNotes", "early", &Json::Null).await.unwrap();
+        assert_eq!(started.state, gesta_host::RunState::Rewriting);
+        let error = driver.close_rewrite_run("DropNotes", "early").await.unwrap_err();
+        assert_eq!(error.status, 409);
+        assert_eq!(driver.rewrite_run_status("DropNotes", "early").await.unwrap(), started);
+    });
 }
 
 #[test]

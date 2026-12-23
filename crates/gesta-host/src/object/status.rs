@@ -1,18 +1,17 @@
 //! A projection's status object (`{Model}.proj:{Name}/status`): what its sources reported of
-//! their lanes to it. A source reports each change, a `sink:` lane stopped or resumed or a
-//! `d1:`/`pg:` lane's breaker opened or closed, through its outbox ([`Message::Lane`]); the
-//! status object keeps a row per (stream, lane) in trouble. These reports are rare.
+//! their lanes to it. Sources report stops, breaker changes and outages through their outboxes
+//! ([`Message::Lane`]). An outage can coexist with a stop or an open breaker.
 
 use gesta_core::{Address, LaneEvent, Message, Millis, Outgoing, StreamId, Target};
 
 use super::{Cols, Object, SINK};
 use crate::{Applied, HostError, Note, SqlConn, SqlValue};
 
-/// The most rows a status read lists; [`ProjectionStatus`] counts the rest.
+/// The most rows in each list of a [`ProjectionStatus`]. Counts include every row.
 pub const STATUS_ROWS: usize = 1_000;
 
-/// What a projection's status object knows: the source lanes stopped behind an entry
-/// (`sink:` lanes), and those whose breaker is open (`d1:` and `pg:` lanes).
+/// What sources last reported, not a health probe. An idle lane cannot detect an outage.
+/// Outages have their own list so they never displace stops or open breakers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectionStatus {
     pub projection: String,
@@ -22,6 +21,21 @@ pub struct ProjectionStatus {
     pub open: u64,
     /// The first [`STATUS_ROWS`] of them, oldest first.
     pub lanes: Vec<LaneStatus>,
+    /// Lanes that reported an outage and have not confirmed an application since.
+    #[serde(default)]
+    pub unavailable: u64,
+    /// The first [`STATUS_ROWS`] outages, oldest first.
+    #[serde(default)]
+    pub outages: Vec<Outage>,
+}
+
+/// A source lane whose store stayed unavailable for [`crate::Limits::projection_outage`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Outage {
+    pub stream: StreamId,
+    pub lane: String,
+    /// When the source first observed the outage, on its clock.
+    pub since: Millis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -85,8 +99,23 @@ impl Object {
         at: Millis,
     ) -> Result<Applied<Note>, HostError> {
         self.prepare(conn)?;
-        let (stream, lane) = (source.to_string(), lane.to_string());
+        let stream = source.to_string();
         let (state, seq, error) = match event {
+            LaneEvent::Outage { since } => {
+                conn.exec(
+                    "INSERT INTO gesta_outages (stream, lane, since) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (stream, lane) DO NOTHING",
+                    &[stream.into(), lane.into(), SqlValue::int(*since)],
+                )?;
+                return Ok(Applied::new(Note::Applied));
+            }
+            LaneEvent::Recovered => {
+                conn.exec(
+                    "DELETE FROM gesta_outages WHERE stream = ?1 AND lane = ?2",
+                    &[stream.into(), lane.into()],
+                )?;
+                return Ok(Applied::new(Note::Applied));
+            }
             LaneEvent::Stopped { seq, error } => ("stopped", Some(*seq), error.as_str()),
             LaneEvent::BreakerOpened { error } => ("open", None, error.as_str()),
             LaneEvent::Resumed | LaneEvent::BreakerClosed => {
@@ -114,7 +143,7 @@ impl Object {
         Ok(Applied::new(Note::Applied))
     }
 
-    /// A status object's rows: the lanes in trouble, the first [`STATUS_ROWS`] oldest first.
+    /// Count all reports and list up to [`STATUS_ROWS`] lanes and as many outages, oldest first.
     pub fn projection_status(&self, conn: &dyn SqlConn) -> Result<ProjectionStatus, HostError> {
         self.guard(|| {
             let mut status =
@@ -152,6 +181,26 @@ impl Object {
                     error: cols.str(4)?.to_string(),
                     since: cols.u64(5)?,
                 });
+            }
+            let count = conn.query("SELECT COUNT(*) FROM gesta_outages", &[])?;
+            status.unavailable =
+                count.first().map(|row| Cols::new(row, "outages").u64(0)).transpose()?.unwrap_or(0);
+            if status.unavailable > 0 {
+                let rows = conn.query(
+                    "SELECT stream, lane, since FROM gesta_outages
+                     ORDER BY since, stream, lane LIMIT ?1",
+                    &[SqlValue::int(STATUS_ROWS as u64)],
+                )?;
+                for row in &rows {
+                    let cols = Cols::new(row, "outage");
+                    let stream = StreamId::parse(cols.str(0)?)
+                        .ok_or_else(|| HostError::corrupt("outage stream"))?;
+                    status.outages.push(Outage {
+                        stream,
+                        lane: cols.str(1)?.to_string(),
+                        since: cols.u64(2)?,
+                    });
+                }
             }
             Ok(status)
         })

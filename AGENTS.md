@@ -294,14 +294,20 @@ cargo test -p bank-domain --features postgres,gesta-memory/postgres --test postg
 cargo test -p gesta-conformance --features postgres --test memory
 ```
 
-CI (`.github/workflows/ci.yml`) runs this rung on every push to `main` and every pull request. It
+CI (`.github/workflows/ci.yml`) runs this rung on implementation PRs. It
 also clippies `bank-worker` with `late-consumers`, the bank with `sealed-notes`, whose rewrite
 stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites`), and the
 Postgres features, whose suites it runs; checks that
 `core`, `host`, `state` and the bank's domain bring no tokio, mio or getrandom into wasm; and builds
-the site. The tests run in three jobs:
-`gesta-memory`, `gesta-docs` and the rest. A push to `main` whose jobs all pass publishes the site to
-https://nrf110.github.io/gesta/. The other two rungs stay manual.
+the site. The memory, docs and bank domain suites use `cargo test --profile ci` in separate jobs.
+The other workspace tests run independently on the normal test profile.
+
+Require the `verified` check on `main`. A release-only PR may reuse a green base for lint, tests
+and the site build. A merge may reuse PR checks only if the tested merge has the same tree and
+parents. Missing evidence runs the full suite. Every PR and push to `main` rehearses the packages.
+Only a verified push to `main` publishes the freshly built site at https://gesta-rs.github.io/gesta/.
+Run CI manually for a full check without deployment. Set the repository variable `CI_NIGHTLY=true`
+for a full check at 04:23 UTC each day. The other two rungs stay manual.
 
 **2. Under `wrangler dev`** (local workerd, no credentials)
 
@@ -426,7 +432,7 @@ cargo test --workspace                # includes the generated-reference test an
 ```
 
 A change is done when all three pass. `npm run dev` previews the site at http://localhost:4321.
-CI builds the site with `SITE_URL=https://nrf110.github.io/gesta/`, which serves it under `/gesta/`
+CI builds the site with `SITE_URL=https://gesta-rs.github.io/gesta/`, which serves it under `/gesta/`
 and checks the links there; set the same variable to build it that way locally.
 
 # Writing standard
@@ -451,10 +457,51 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   `docs/superpowers/specs/`, built on a branch named `m<N>-<slug>`, verified up the ladder, and closed
   before merging with its record, `docs/milestones/m<N>-<slug>.md`. PLAN.md keeps the decisions and
   what comes next, never a milestone's results.
-- `main` moves by fast-forward and is pushed to `origin`, the public repository
-  `github.com/nrf110/gesta`. Never force-push it. Other branches stay local unless asked.
+- `main` moves only through pull requests on `origin`, the public repository
+  `github.com/gesta-rs/gesta`: the crates are released from it. Never commit, merge or push to it
+  directly, and never force-push it. Other branches stay local unless asked.
 - Commit and push only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are
   short and imperative. The body says what changed and how it was verified.
 - The repository is public: commits use a GitHub noreply address as `user.email`, never a personal
   one, and history is scanned for secrets before it is first pushed.
-- When the project has releases, add pull request and release-note conventions here.
+
+## Pull requests and releases
+
+- A PR names affected crates, changes users will see, API and stored-data compatibility, migration
+  steps, and checks run. Call out changes to the minimum Rust version or the Worker toolchain.
+- The public crates share one version. Before 1.0, bump the minor for incompatible API, wire or
+  storage changes. Reserve patches for compatible fixes. Update internal exact pins, the external
+  example, the lockfile and install guide together. Keep examples and test Workers private.
+- Rehearse with `python3 -B -m unittest discover -s scripts`, then
+  `python3 -B scripts/release.py target/release-crates` into a new directory. Use `--allow-dirty`
+  only locally. Install Rust 1.91.0 with `wasm32-unknown-unknown`. Run
+  `python3 -B scripts/rehearse.py --staged target/release-crates --dev` for the external project,
+  local Worker and state protocol. Omit `--dev` for CI. No registry credentials are needed.
+- Install the release-plz GitHub App on `gesta-rs/gesta` with Contents and Pull requests read/write.
+  Set the Actions variable `RELEASE_PLZ_APP_ID` and secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM).
+  Protect `main` with review and CI. Leave `RELEASE_PUBLISH_ENABLED` unset during bootstrap.
+  The App opens a `release-plz-` PR after checks pass on `main`. Review the proposed version,
+  exact pins, changelog and semver report. The first entry has no registry baseline. Check it
+  against all twelve crates, not just `gesta-core`. Merge only after the external example passes.
+- First publication requires explicit approval. Use a clean checkout of the reviewed merge SHA
+  and its rehearsed archives. Verify the `nrf110` crates.io account's email and check the names
+  and [rate limits](https://crates.io/docs/rate-limits). Authenticate Cargo locally with a
+  short-lived new-crate token. Never put a crates.io token in GitHub. Run
+  `python3 -B scripts/distribute.py target/release-crates --commit <full-sha> --bootstrap`.
+  Allow at least 70 minutes for twelve new crates. Revoke the token. Run
+  `python3 -B scripts/rehearse.py --published` and only then create `v0.1.1` and its GitHub
+  Release at that SHA. Never move a tag.
+- For subsequent releases, protect the `release` GitHub environment with a required reviewer
+  and allow only the `main` branch. Register a crates.io Trusted Publisher on **each** crate:
+  owner `gesta-rs`, repository `gesta`, workflow `ci.yml`, environment `release`. Only then set
+  the repository variable `RELEASE_PUBLISH_ENABLED=true`. A merged release PR at the tested SHA
+  requests approval. release-plz obtains short-lived OIDC credentials. CI creates one workspace
+  tag and GitHub Release after all checksums and the published consumer pass.
+- If interrupted, retry the failed jobs of the same run, or repeat the bootstrap command with
+  the same checkout and archives after any rate limit expires. Omit the mode flag to verify
+  without publishing. Stop on ownership changes, yanks or checksum conflicts. A broken published
+  crate needs a new version. Disable publishing by unsetting `RELEASE_PUBLISH_ENABLED`.
+- After the clean crates.io consumer passes, write release notes with the tag, versions,
+  user-visible changes, compatibility, rollout order, migration commands, minimum toolchain,
+  verification results and remaining limits. Do not announce a partial release. Cloudflare
+  verification needs separate approval and the usual row budget.

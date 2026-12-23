@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["domain", "worker", "infra"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+# ANCHOR: dependencies
+[workspace.dependencies]
+first-domain = { path = "domain" }
+gesta-core = "=0.1.1"
+gesta-memory = "=0.1.1"
+gesta-cloudflare = "=0.1.1"
+gesta-iac = "=0.1.1"
+gesta-iac-cloudflare = "=0.1.1"
+# ANCHOR_END: dependencies
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

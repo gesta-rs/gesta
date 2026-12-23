@@ -68,7 +68,7 @@ pub use kit::{
 pub use model::{
     AggregateBuilder, AggregateInfo, DEFAULT_HANDLER_BATCH, HandlerBuilder, HandlerInfo,
     MAX_HANDLER_BATCH, Manifest, Model, ModelBuilder, PolicyBuilder, ProjectionBuilder,
-    VaultManifest, ViewBuilder, decode_stored, envelope,
+    VaultManifest, ViewBuilder, check_name, decode_stored, envelope,
 };
 pub use projection::{
     Handler, MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, PG_MAX_PARAMS, Projection,

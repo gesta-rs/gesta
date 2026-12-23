@@ -18,7 +18,7 @@ you keep remotely.
 ## Deploy the state Worker
 
 ```bash
-cargo run -p bank-infra -- state init --write .env
+cargo run -p bank-infra -- state init --state cloudflare --write .env
 ```
 
 ```text
@@ -27,11 +27,16 @@ Wrote a new GESTA_STATE_TOKEN to .env. Keep a copy.
 Deployed gesta-state: it answers, and takes the token. Runs choose it with GESTA_STATE=cloudflare.
 ```
 
-`state init` builds `gesta-state-worker` with worker-build and uploads it as the script
-`gesta-state`, on the account `CLOUDFLARE_ACCOUNT_ID` names. Every request to it must carry
-`GESTA_STATE_TOKEN`, which the Worker holds as a secret and compares in constant time.
-`--write FILE` makes a new token (32 random bytes) and appends it to a dotenv file. Without
-`--write`, init uses the token the [secret sources](/infrastructure/secrets/) hold.
+`state init` asks Cargo for `gesta-state-worker` at the exact version of
+`gesta-iac-cloudflare`. It builds a temporary copy with worker-build 0.9.x on stable Rust
+and uploads it as `gesta-state` to the account `CLOUDFLARE_ACCOUNT_ID` names. You need the
+`wasm32-unknown-unknown` target. Cargo uses its usual cache and the source settings in
+`CARGO_HOME`. If that version is unavailable, init stops.
+
+Every request must carry `GESTA_STATE_TOKEN`. The Worker holds it as a secret and compares it
+in constant time. `--write FILE` makes a new token (32 random bytes) and appends it to a dotenv
+file after the build succeeds, before upload. Without `--write`, init uses the token the
+[secret sources](/infrastructure/secrets/) hold.
 
 `--history-days N` sets how long the version log is kept, 1 to 3,650 days. `--state
 cloudflare:NAME` deploys a separate store, `gesta-state-NAME`, with its own token.
@@ -39,6 +44,20 @@ cloudflare:NAME` deploys a separate store, `gesta-state-NAME`, with its own toke
 Running init again upgrades the Worker in place, and every stage's state stays. init keeps no state
 of its own: it runs gesta's `WorkerScript` provider against an empty in-memory state, with a
 fixed script name. Any machine with the token and the account's credentials can init or upgrade.
+
+### Build from a checkout
+
+For repository tests or an unpublished version, set this in the repository root before
+running `state init`:
+
+```bash
+export GESTA_STATE_WORKER_DIR="$PWD/crates/gesta-state-worker"
+```
+
+The directory must contain the matching Worker crate. Unset `GESTA_STATE_WORKER_DIR` to use
+the registry again. To build without deploying or reading account credentials, call
+`gesta_iac_cloudflare::build_state_worker()`. Keep the returned value in scope while using
+the files in its `directory()`.
 
 ## Choose the store
 

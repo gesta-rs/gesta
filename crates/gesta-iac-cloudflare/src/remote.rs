@@ -19,7 +19,10 @@ use gesta_state::PROTOCOL;
 use gesta_state::stage::Config;
 use gesta_state::wire::Summary;
 
-use crate::{Api, BuildOptions, Bundle, DurableStateStore, Module, WorkerScript, providers};
+use crate::{Api, Bundle, DurableStateStore, Module, WorkerScript, providers};
+
+mod build;
+pub use build::{StateWorkerBuild, build_state_worker};
 
 /// The secret every store request carries, and the state Worker compares in constant time.
 pub const STATE_TOKEN: &str = "GESTA_STATE_TOKEN";
@@ -107,7 +110,7 @@ pub async fn probe(store: &DurableStateStore, choice: &StoreChoice) -> Result<()
     }
 }
 
-/// The state Worker `state init` deploys: `bundle` (a build of `gesta-state-worker`) named
+/// The state Worker `state init` deploys: `bundle` (from [`build_state_worker`]) named
 /// for `cloudflare[:NAME]`, holding `token` as its secret and keeping `history_days` of
 /// history, on workers.dev.
 pub fn state_worker(
@@ -251,9 +254,11 @@ usage: <program> state init [--state STORE] [--write FILE] [--history-days N] [-
 
 state init deploys the state Worker for STORE, cloudflare or cloudflare:NAME (--state, else
 GESTA_STATE, else the program's default): the script gesta-state[-NAME] on the account
-CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). It builds
-gesta-state-worker with worker-build. The Worker's token is GESTA_STATE_TOKEN from the
-environment or a secret source; --write FILE makes a new one and appends it to that dotenv file.
+CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). Cargo resolves
+gesta-state-worker at the exact version of gesta-iac-cloudflare. For local development, set
+GESTA_STATE_WORKER_DIR to the Worker crate directory instead. Both use worker-build.
+The Worker's token is GESTA_STATE_TOKEN from the environment or a secret source; --write FILE
+makes a new one and appends it to that dotenv file after a successful build, before upload.
 Running init again upgrades the Worker in place; every stage's state stays.
 
 state list prints every stage the store has seen: its rows, its live lease, and where it moved.
@@ -455,11 +460,9 @@ async fn init(
         println!("Cancelled; nothing changed.");
         return Ok(std::process::ExitCode::FAILURE);
     }
-    let crate_dir = state_worker_dir();
-    let options = BuildOptions { panic_unwind: false, ..BuildOptions::default() };
-    let bundle = Bundle::build(&crate_dir, options)?;
+    let build = build_state_worker()?;
     let worker =
-        state_worker(bundle, name, &Secret::new(STATE_TOKEN, token.clone()), history_days)?;
+        state_worker(build.bundle, name, &Secret::new(STATE_TOKEN, token.clone()), history_days)?;
     // Written before the deploy: a token the Worker holds is never lost.
     if let Some(path) = &write {
         append_to_dotenv(path, STATE_TOKEN, &token)?;
@@ -523,11 +526,6 @@ async fn destroy(
     crate::worker::delete_script(api, &script).await.map_err(|e| e.to_string())?;
     println!("Deleted {script}.");
     Ok(std::process::ExitCode::SUCCESS)
-}
-
-/// The state Worker's crate, beside this one.
-fn state_worker_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gesta-state-worker")
 }
 
 /// 32 random bytes, hex.

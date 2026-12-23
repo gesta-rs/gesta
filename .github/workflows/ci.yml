@@ -1,24 +1,26 @@
 # The offline rung of the verification ladder (AGENTS.md), and the docs site.
 #
-# Every push to main and every pull request runs fmt, clippy (native and wasm), the workspace's tests
-# in three parallel jobs, and the site's full build, links checked under the base path it is served
-# at. A push to main whose jobs all pass publishes the site to GitHub Pages.
+# Test the prospective merge. On main, rebuild the site and archives from the real commit.
+# Never pass a PR artifact to a privileged job.
 #
 # The `wrangler dev` and real-account rungs stay manual: they need nightly, worker-build, wrangler
 # and, for the account, credentials.
 
 name: CI
+# The runs API reports the PR head, not the synthetic merge SHA. Keep the latter for comparison.
+run-name: CI ${{ github.sha }}
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
 
-# A newer push to a pull request cancels its older run. Runs on main queue instead, so the site is
-# published in push order.
+# A nightly check must not displace a pending release.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -32,7 +34,29 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  plan:
+    # Nightly sweeps are opt-in: idle repositories should not run the suite every day.
+    if: github.event_name != 'schedule' || vars.CI_NIGHTLY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: plan
+        run: python3 -B scripts/ci.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   lint:
+    needs: plan
+    if: needs.plan.outputs.mode == 'full'
     name: fmt and clippy
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -82,21 +106,24 @@ jobs:
           fi
 
   test:
+    needs: plan
+    if: needs.plan.outputs.mode == 'full'
     name: test (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # The explorer searches dominate: gesta-memory's and the docs' tests take about as long as
-        # everything else together.
+        # Don't make ordinary tests queue behind the bank's schedule searches.
         include:
           - shard: gesta-memory
-            args: -p gesta-memory
+            args: --profile ci -p gesta-memory
           - shard: gesta-docs
-            args: -p gesta-docs
+            args: --profile ci -p gesta-docs
+          - shard: bank
+            args: --profile ci -p bank-domain
           - shard: rest
-            args: --workspace --exclude gesta-memory --exclude gesta-docs
+            args: --workspace --exclude gesta-memory --exclude gesta-docs --exclude bank-domain
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,23 +137,26 @@ jobs:
       # Postgres projections against postgres:17-alpine, through testcontainers: Ubuntu's runners
       # have Docker.
       - if: matrix.shard == 'gesta-memory'
-        run: cargo test --locked -p gesta-memory --features postgres --test postgres
+        run: cargo test --locked --profile ci -p gesta-memory --features postgres --test postgres
       # The bank's sealed-notes build: its rewrite stories and searches. Its Postgres stories, and
       # the conformance suite with Postgres.
-      - if: matrix.shard == 'rest'
+      - if: matrix.shard == 'bank'
         run: |
-          cargo test --locked -p bank-domain --features sealed-notes --test rewrites
-          cargo test --locked -p bank-domain --features postgres,gesta-memory/postgres --test postgres
-          cargo test --locked -p gesta-conformance --features postgres --test memory
+          cargo test --locked --profile ci -p bank-domain --features sealed-notes --test rewrites
+          cargo test --locked --profile ci -p bank-domain --features postgres,gesta-memory/postgres --test postgres
+      - if: matrix.shard == 'rest'
+        run: cargo test --locked -p gesta-conformance --features postgres --test memory
 
   site:
+    needs: plan
+    if: needs.plan.outputs.mode != 'release'
     name: docs site
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       # Where the site is published. Its path, /gesta/, becomes the site's base, and links are
       # checked as they will be served.
-      SITE_URL: https://nrf110.github.io/gesta/
+      SITE_URL: https://gesta-rs.github.io/gesta/
     defaults:
       run:
         working-directory: website
@@ -149,15 +179,185 @@ jobs:
       - run: npm run check
       # rustdoc, the site, and every internal link and anchor.
       - run: npm run build
-      - if: github.event_name != 'pull_request'
+      - if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/dist
 
+  packages:
+    needs: plan
+    name: rehearse release from packaged crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - run: rustup toolchain install 1.91.0 --profile minimal --target wasm32-unknown-unknown
+      - run: python3 -B -m unittest discover -s scripts
+      - run: python3 -B scripts/release.py "$RUNNER_TEMP/crates"
+      - run: python3 -B scripts/rehearse.py --staged "$RUNNER_TEMP/crates"
+      - if: github.repository == 'gesta-rs/gesta' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: crates-${{ github.sha }}
+          path: ${{ runner.temp }}/crates/
+          if-no-files-found: error
+
+  verified:
+    name: verified
+    needs: [plan, lint, test, site, packages]
+    if: always() && needs.plan.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every check selected by the plan
+        env:
+          PLAN: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          SITE: ${{ needs.site.result }}
+          PACKAGES: ${{ needs.packages.result }}
+        run: |
+          test "$PLAN:$PACKAGES" = success:success
+          case "$MODE:$LINT:$TEST:$SITE" in
+            full:success:success:success) ;;
+            release:skipped:skipped:skipped) test "$GITHUB_EVENT_NAME" = pull_request ;;
+            reuse:skipped:skipped:success) test "$GITHUB_EVENT_NAME" = push ;;
+            *) exit 1 ;;
+          esac
+
+  candidate:
+    needs: verified
+    if: >-
+      !cancelled() && needs.verified.result == 'success' && github.repository == 'gesta-rs/gesta' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merged: ${{ steps.pr.outputs.merged }}
+    steps:
+      - id: pr
+        name: Identify a merged release PR at the tested SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          merged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            jq -r 'any(.[]; .merged_at != null and .merge_commit_sha == env.GITHUB_SHA
+              and .base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and (.head.ref | startswith("release-plz-")))')
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+  release-pr:
+    needs: candidate
+    if: "!cancelled() && needs.candidate.result == 'success' && needs.candidate.outputs.merged == 'false' && vars.RELEASE_PLZ_APP_ID != ''"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.RELEASE_PLZ_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - id: prepare
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release-pr
+          version: 0.4.3
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+      - name: Pin the standalone project to the proposed version
+        if: steps.prepare.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BRANCH: ${{ fromJSON(steps.prepare.outputs.pr).head_branch }}
+        run: python3 -B scripts/sync_example.py "$BRANCH"
+
+  publish:
+    needs: candidate
+    if: "!cancelled() && needs.candidate.result == 'success' && needs.candidate.outputs.merged == 'true' && vars.RELEASE_PUBLISH_ENABLED == 'true'"
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      # A shallow checkout keeps release-plz on the tested merge, not its PR parent.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: crates-${{ github.sha }}
+          path: ${{ runner.temp }}/crates
+      - name: Install release-plz 0.4.3
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-x86_64-unknown-linux-gnu.tar.gz -o plz.tar.gz
+          echo "f4b0cc404cd9a58cd1b33f49e439bba65186773f63e323ea47f3ea57e557a3d3  plz.tar.gz" | sha256sum -c -
+          tar xzf plz.tar.gz release-plz
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv release-plz "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Refuse a version tagged at a different commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$(jq -er .version "$RUNNER_TEMP/crates/manifest.json")
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" |
+            jq -r --arg tag "$tag" '.[] | select(.name == $tag) | .commit.sha')
+          test -z "$existing" || test "$existing" = "$GITHUB_SHA"
+        shell: bash
+      - name: Publish in dependency order with crates.io Trusted Publishing
+        run: python3 -B scripts/distribute.py "$RUNNER_TEMP/crates" --commit "$GITHUB_SHA" --trusted
+        env:
+          GIT_TOKEN: ${{ github.token }}
+      - run: rustup toolchain install 1.91.0 --profile minimal --target wasm32-unknown-unknown
+      - run: python3 -B scripts/rehearse.py --published
+
+  release:
+    needs: publish
+    if: "!cancelled() && needs.publish.result == 'success'"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create one workspace release after the public consumer passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 -c 'import tomllib; print("v"+tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
+            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
+            if gh release view "$tag" >/dev/null; then exit 0; fi
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes \
+            --notes "[Reviewed changelog](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/CHANGELOG.md)"
+
   deploy:
     name: publish the site
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [lint, test, site]
+    if: "!cancelled() && needs.verified.result == 'success' && github.ref == 'refs/heads/main' && github.event_name == 'push'"
+    needs: verified
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

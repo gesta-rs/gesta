@@ -29,8 +29,8 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   `wasm32-unknown-unknown` with no tokio, mio or getrandom.
 - **Traits first, macros on top** (M5). The core is plain traits and enums. `#[derive(Event)]`,
   `#[derive(Command)]`, `#[aggregate]` and `#[saga]` came once the traits were stable.
-- **CI** (2026-12-15). GitHub Actions runs the offline rung on every push to `main` and every pull
-  request, and publishes the site from a green `main` to `https://nrf110.github.io/gesta/`. The
+- **CI** (M21.1). GitHub Actions checks implementation PRs, reuses verified merge trees and
+  publishes the site from a green `main` to `https://gesta-rs.github.io/gesta/`. The
   `wrangler dev` and real-account rungs stay manual. Crates are not published yet (M21).
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first and fits one day with
@@ -81,13 +81,19 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   one transaction.
 - **A watch writes no rows** (M14). A WebSocket's cursor lives in its hibernatable attachment, and a
   push pass after each writing transaction plans its frames.
-- **What a client sends is untrusted** (M5, M10, M15). It is validated in `gesta-host`, never in one
-  platform. Tokens are unsigned, so a caller's projection marks are dropped, a view key gives up on a
-  cause after 15 minutes, and HTTP projection reads need a hook and ask at most 32 streams. Signed
-  tokens are M19.
+- **What a client sends is untrusted** (M5, M10, M15, M19). `gesta-host` verifies each nonempty
+  consistency token under a separate signing key before dispatch. A merge verifies both operands
+  and signs the result. HTTP projection reads still need a hook and ask at most 32 streams.
+- **Root retirement requires coverage** (M19). A holder registers before its first wrap commits.
+  A rotation fences old writers, then visits every registered holder. An existing vault without
+  proven coverage needs an authoritative inventory before retirement.
 - **History is rewritten only by a declared rewrite or a delete** (M18), never to change a shape.
   Shapes change through revisions and upcasters. A rewrite writes a new generation of an archived
   segment, never over the old one.
+- **Completion leaves a rewrite run open** (M20). Only an explicit close ends late pokes and
+  removes the input from directory nodes. A listing that wins the race can still trigger a rewrite.
+- **An outage is independent of a stop or breaker** (M20). A confirmed application clears a
+  reported outage. A skip or replay request does not.
 
 ### Infrastructure
 
@@ -243,6 +249,14 @@ Renames, deletes and transfers through the `exports` map, recorded references an
 Rewrites and deletes of an instance's history, archives and copies included, and rewrite runs.
 [Record](milestones/m18-rewriting-history.md).
 
+**M19: Signed tokens and root-key rotation** — ✅ done 2026-12-19.
+Authenticated projection dependencies, signed merges and a fenced pass over vault key holders.
+[Record](milestones/m19-signed-tokens-root-rotation.md).
+
+**M20: Runtime loose ends** — ✅ done 2026-12-19.
+Sustained projection outages, recovery reports and explicit closure of rewrite runs.
+[Record](milestones/m20-runtime-loose-ends.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -281,42 +295,27 @@ never ran there. Each run was planned as one large day.
   - every stage is destroyed, and nothing with its prefix remains in scripts, D1 databases, queues,
     R2 buckets, Hyperdrive configs or Durable Object namespaces.
 
-**M19: Signed tokens and root-key rotation** — planned.
-
-*Why.* Consistency tokens are unsigned, so the runtime trusts nothing a client's token names. And a
-vault root cannot be retired while any data key it wrapped remains.
-
-- **Signed tokens.** A token carries a MAC under a key the Worker holds, so a front can trust the
-  streams a token names and a projection's batch a caller's marks. The spec settles merging (a merge is
-  signed again), keys and their rotation, the format, and the move from unsigned tokens.
-- **Root rotation.** Every data key is rewrapped under the active root, so an older root can leave the
-  vault. The spec settles how a run reaches every key object and aggregate that holds a key.
-- Verification: forged and altered tokens refused in memory and over HTTP; a rotation crashed before
-  and after every step converges; a rotation on the real account.
-
-**M20: Runtime loose ends** — planned.
-
-*Why.* A projection whose store does not answer is reported nowhere (M15). A rewrite run's input stays
-at every directory node its pass reached, for as long as the node lives (M18).
-
-- **Outages in a projection's status.** A lane whose store has been unavailable past a threshold
-  reports it to the status object, and clears it when a batch applies. The Worker logs both.
-- **Closing a rewrite run.** Closing deletes the run's input at the directory's nodes and ends their
-  late pokes. An instance listed afterwards is not rewritten.
-- Verification: memory suites with an outage and a closed run, crashed around every new step; under
-  `wrangler dev`, Postgres stopped and started again.
-
 **M21: First release** — planned.
 
 *Why.* Gesta builds only from this repository: no crate is published, and `state init` builds the
 state Worker from the workspace (M9).
 
-- The crates published to crates.io at a 0.x version, from CI on a tag.
+- One version for all public crates. Review a release-plz PR, bootstrap `0.1.1` locally, then
+  publish later releases from CI with crates.io Trusted Publishing. Tag only after verification.
 - `state init` builds the state Worker from the published crate.
 - Versioning, release notes and pull request conventions in AGENTS.md.
 - The README and the install page written for a project outside this repository.
 - Verification: a new project depending on the published crates builds a model, runs `dev`, and
   deploys to the real account within one day's quota.
+
+**M21.1: CI efficiency** — planned.
+
+*Why.* Testing the same code on a PR, its merge and a changelog-only release delays feedback.
+Keep every schedule and crash check. Reuse a passing result only for the tree it covered.
+
+- Separate fast feedback from exhaustive checks. Run the full suite nightly and on demand.
+- Verify release metadata against a tested base. Rehearse the actual packages before publishing.
+- Measure representative tests and check that missing or stale evidence triggers full CI.
 
 **M22: Hot keys and long histories** — planned.
 
@@ -394,11 +393,12 @@ Research:
 
 ## Top risks
 
-1. **Unverified on the real account.** M9, M14, M15, M17 and M18 ran offline and under `wrangler dev`
+1. **Unverified on the real account.** M9, M14, M15, M17, M18 and M20 ran offline and under `wrangler dev`
    only, and workerd has differed from production before (M8's listing, M10's alarms). M16.
 2. **Panics.** Worker builds take `--panic-unwind` from a floating nightly, so a nightly regression can
    break them. An abort build still traps the instance.
-3. **Unsigned tokens.** The runtime drops or caps what a client's token names (M19).
+3. **Legacy vaults.** Cloudflare's listing can omit holders. Without an authoritative inventory,
+   keep the old roots (M19).
 4. **Hot keys.** One object bounds a hot view key's writes and watchers (M22).
 5. **The free plan's quota.** At about 36 rows a command, a busy day spends 100,000 rows, and writes
    are then refused until the next day.

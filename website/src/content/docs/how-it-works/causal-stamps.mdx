@@ -55,7 +55,7 @@ A stamp moves with everything that crosses between objects:
   its consistency token.
 - **Clients.** A client passes a token back to have its next command stamped after it: with the
   router's `gesta-after: TOKEN` header, with `.after(&token)` on a `DomainExt::send`, or by
-  setting `SendMeta::hlc`. A malformed token is refused with 400.
+  setting `SendMeta::after` to the exact receipt token. Raw client clocks are refused with 400.
 - **Marks.** Every [mark](/how-it-works/causal-parking/#marks) carries the stamp of the event it
   names, and a token's marks carry the token's stamp when a command is sent after it. When a
   message holds more than 512 marks, the newest stamps stay.
@@ -72,7 +72,7 @@ commit time: `hlc::from_millis(at)`.
 
 ## The drift guard
 
-A stamp from a client is untrusted. One far in the future would drag the receiving object's clock
+Even a signed stamp can come from a clock far ahead. It would drag the receiving object's clock
 forward, and with it every stamp that object and its effects make from then on.
 
 So a command whose stamp is more than `max_drift` (60 s) ahead of the object's wall clock is refused

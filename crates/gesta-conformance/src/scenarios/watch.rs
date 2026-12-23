@@ -1,12 +1,12 @@
 //! Watches: a view key or an aggregate instance followed over a socket.
 
-use gesta_core::{Json, StreamId};
+use gesta_core::{Address, Json};
+use gesta_host::Token;
 use gesta_host::watch::{Cursor, Frame, Mode, PING, PONG, UNSUPPORTED, Watch, Watcher};
-use gesta_host::{Mark, Token};
 use serde_json::json;
 
 use super::{Outcome, accepted, credit, ensure, ids, ledger, read_until, request, send, view};
-use crate::fixture::{Ledger, Totals};
+use crate::fixture::Totals;
 use crate::{Harness, WatchReply, failure};
 
 /// Most frames a scenario reads from one watch before giving up.
@@ -235,6 +235,20 @@ pub(crate) async fn an_aggregate_is_watched_in_both_modes<H: Harness>(harness: &
     ensure(followed == [credited(3, 5)], || format!("and the events watch: {follow:?}"))
 }
 
+/// A real receipt for an event that was dead-lettered. The key can never apply its mark.
+pub(super) async fn watch_after_a_missing_delivery<H: Harness>(
+    harness: &H,
+    target: &Address,
+    token: &Token,
+) -> Outcome {
+    let mut watcher = watch(harness, target, Mode::State, None, Some(token)).await?;
+    let first = frames_until(&mut watcher, "a first frame that cannot catch up", |_| true).await?;
+    ensure(
+        matches!(first.as_slice(), [Frame::State { caught_up: Some(false), version: 0, .. }]),
+        || format!("a key that never catches up says so, at its state then: {first:?}"),
+    )
+}
+
 pub(crate) async fn a_state_watch_after_a_token_starts_caught_up<H: Harness>(
     harness: &H,
 ) -> Outcome {
@@ -264,18 +278,6 @@ pub(crate) async fn a_state_watch_after_a_token_starts_caught_up<H: Harness>(
     ensure(matches!(last.as_slice(), [Frame::State { caught_up: Some(true), .. }]), || {
         format!("the watch never caught up: {last:?}")
     })?;
-
-    // A mark the key never reaches: the watch opens when the wait runs out, and says so.
-    let mut beyond = Token::default();
-    let source = StreamId::new(<Ledger as gesta_core::Aggregate>::NAME, &key);
-    beyond.add(Mark { view: totals().into(), key: key.clone(), source, seq: 99 });
-    let mut watcher = watch(harness, &target, Mode::State, None, Some(&beyond)).await?;
-    let first = frames_until(&mut watcher, "a first frame that cannot catch up", |_| true).await?;
-    ensure(
-        matches!(first.as_slice(), [Frame::State { caught_up: Some(false), version: 1, .. }]),
-        || format!("a key that never catches up says so, at its state then: {first:?}"),
-    )?;
-    drop(watcher);
 
     // A key the token never reached does not wait for it.
     let never = view(totals(), &id("never"));

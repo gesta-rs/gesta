@@ -2,7 +2,7 @@
 //! calls, and the jobs that finish what a request left. Every call is one transaction at one
 //! object and one step for [`Memory::crash_at`].
 
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 use gesta_core::{Json, SendMeta, StreamId};
 use gesta_host::{
@@ -377,28 +377,12 @@ impl Inner {
 }
 
 impl Memory {
-    /// The client's half of a decision, for the explorer: read every participant, then decide
-    /// and hold at the primary ([`Inner::decide_hold`]); a held or moved instance answers
-    /// [`HostError::Contended`] after one attempt.
-    pub(crate) fn decide_hold(
+    pub(crate) fn admit_decision<'a>(
         &self,
-        request: &DecideRequest,
-    ) -> Result<CommandResponse, HostError> {
-        let (model, limits) = {
-            let inner = self.inner.borrow();
-            (inner.model.clone(), inner.limits)
-        };
-        let names = decision::involved(&model, &limits, request)?;
-        let primary = names.first().cloned().unwrap_or_default();
-        let address = model
-            .parse_object_name(&primary)
-            .ok_or_else(|| HostError::UnknownObject(primary.clone()))?;
-        let keys = self.fetch_keys(&address, &request.payload)?;
-        let participants = names.get(1..).unwrap_or_default();
-        let again =
-            HostError::Contended { command_id: request.meta.command_id.clone(), attempts: 1 };
-        let mut inner = self.inner.borrow_mut();
-        inner.decide_hold(request, &primary, participants, Some(keys), Causes::new(), again)
+        request: &'a DecideRequest,
+    ) -> Result<Cow<'a, DecideRequest>, HostError> {
+        let inner = self.inner.borrow();
+        inner.token_keys.decision(inner.model.name(), request)
     }
 
     /// Decide `request` against every instance it involves, every step at once: the reads, the
@@ -409,20 +393,36 @@ impl Memory {
     /// [`HostError::Pending`]: its `decide` job finishes the attempt, and a resend answers the
     /// receipt.
     pub fn decide(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
-        let (model, limits) = {
-            let inner = self.inner.borrow();
-            (inner.model.clone(), inner.limits)
-        };
-        let names = decision::involved(&model, &limits, request)?;
-        let primary = names.first().cloned().unwrap_or_default();
-        let address = model
-            .parse_object_name(&primary)
-            .ok_or_else(|| HostError::UnknownObject(primary.clone()))?;
-        let keys = self.fetch_keys(&address, &request.payload)?;
+        let request = self.admit_decision(request)?;
+        self.decide_admitted(&request, false)
+    }
+
+    /// The explorer stops after the hold. The primary finishes the attempt in scheduled steps.
+    pub(crate) fn decide_admitted(
+        &self,
+        request: &DecideRequest,
+        hold_only: bool,
+    ) -> Result<CommandResponse, HostError> {
         let mut inner = self.inner.borrow_mut();
-        let calls = Calls::new(&mut inner, &primary, request, Some(keys), Causes::new());
-        let driven = decision::drive(&model, &limits, request, &calls);
-        projections::ready(driven).unwrap_or_else(|| Err(calls.ended()))
+        let model = inner.model.clone();
+        let limits = inner.limits;
+        let names = decision::involved(&model, &limits, request)?;
+        let primary = names.first().map_or("", String::as_str);
+        let address = model
+            .parse_object_name(primary)
+            .ok_or_else(|| HostError::UnknownObject(primary.into()))?;
+        let keys = inner.fetch_keys(&address, &request.payload)?;
+        let response = if hold_only {
+            let participants = names.get(1..).unwrap_or_default();
+            let again =
+                HostError::Contended { command_id: request.meta.command_id.clone(), attempts: 1 };
+            inner.decide_hold(request, primary, participants, Some(keys), Causes::new(), again)?
+        } else {
+            let calls = Calls::new(&mut inner, primary, request, Some(keys), Causes::new());
+            let driven = decision::drive(&model, &limits, request, &calls);
+            projections::ready(driven).unwrap_or_else(|| Err(calls.ended()))?
+        };
+        inner.token_keys.sign_response(model.name(), response)
     }
 
     /// Every attempt a primary holds or still owes outcomes for, as `(object, tx, state)`.

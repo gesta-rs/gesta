@@ -56,6 +56,9 @@ are ES modules, `.wasm` is WebAssembly.
 | `class_changes` | `Vec<ClassChange>` | none | update while a step is due ([Durable Object classes](#durable-object-classes)) |
 | `workers_dev` | `bool` | `false` | update |
 | `observability` | `bool` | `true` from `new` | update |
+| `signed_tokens` | `bool` | `false` | `DomainWorker` enables [signing key checks](/reference/providers/domain-worker/#signing-keys) |
+| `vault_model` | `Option<String>` | none | the model whose holder inventory the deployment checks |
+| `vault_retirement` | `Option<Retirement>` | none | pins the completed run, epoch and root id required for removing older roots |
 | `vault` | `Option<VaultManifest>` | none; `DomainWorker` sets it from the manifest | update; a new root value without the old one kept as an older root is refused at plan time ([DomainWorker](/reference/providers/domain-worker/#the-vault)) |
 
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new

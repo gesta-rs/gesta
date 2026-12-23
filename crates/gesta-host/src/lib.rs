@@ -34,6 +34,7 @@ pub mod ingress;
 mod object;
 pub mod projections;
 pub mod reveal;
+pub mod rotation;
 mod schema;
 mod sql;
 mod token;
@@ -57,7 +58,7 @@ pub use error::{
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{
     Applied, Cursor, DiscoverStep, HistoryPage, LaneStatus, Limits, LocalStep,
-    MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object, ProjectionStatus, PullStep, RefoldStep,
+    MAX_QUEUE_MESSAGE_BYTES, MergeStep, Object, Outage, ProjectionStatus, PullStep, RefoldStep,
     RewriteStep, STATUS_ROWS, SegmentPlan, SegmentPut, Warnings, Work,
 };
 pub use reveal::{RevealError, Revealed};
@@ -65,6 +66,7 @@ pub use schema::SCHEMA_VERSION;
 pub use sql::{Row, SqlConn, SqlError, SqlValue};
 pub use token::{
     MAX_MARKS, MAX_PROJECTED_STREAMS, MAX_TOKEN_LEN, Mark, ProjectionRead, Token, TokenError,
+    TokenKeys,
 };
 pub use wire::{
     CaughtUp, Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DeliverRequest,

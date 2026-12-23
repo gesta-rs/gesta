@@ -81,6 +81,10 @@ Each name above takes the `gesta_` prefix. The main tables:
 | `gesta_receipts` | aggregates | One row per accepted command id: fingerprint, version, event count, reply, `at`, token, `hlc`, and a decision's parts |
 | `gesta_outbox` | aggregates, policies | Messages to deliver: target, body, attempts, `next_at`, last error |
 | `gesta_dead` | aggregates, policies | Messages that ran out of attempts or failed for good |
+| `gesta_lanes` | sources | Backoff, outages, stops and breakers |
+| `gesta_status`, `gesta_outages` | projection status objects | Stops and open breakers, and independently reported outages |
+| `gesta_run_input` | directory nodes | A rewrite run's input for late listings, until close |
+| `gesta_close`, `gesta_close_waits` | directory nodes and runs | The closure of a rewrite run and children still to acknowledge |
 | `gesta_checkpoints` | views, policies | The last `seq` applied from each source stream |
 | `gesta_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
 | `gesta_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask`, `rewrite`, `garbage` |
@@ -145,7 +149,7 @@ write.
 
 ## Schema upgrades in place
 
-The table layout has a version, `SCHEMA_VERSION`, now 10. It is stored in `gesta_meta.schema`.
+The table layout has a version, `SCHEMA_VERSION`, now 12. It is stored in `gesta_meta.schema`.
 An object checks it before the first operation that touches its tables:
 
 - **Same version:** nothing to do.
@@ -165,11 +169,19 @@ An object checks it before the first operation that touches its tables:
 | 7 | decisions: the attempt counter, a receipt's parts, each event's decision, and three tables |
 | 8 | rewrites: a delete's floor and the count of rewrites folded in `gesta_meta`, and twelve tables |
 | 9 | projection lanes: `gesta_lanes`, a source lane's stop and breaker, and `gesta_status` |
-| 10 | a walk that skips empty subtrees: `gesta_pass.waiting` and `gesta_pass.skipped`, a bit per child node; a pass begun before keeps its wait rows |
+| 10 | the epoch floor for vault key registration, `gesta_key_floor` |
+| 11 | the outage start and reporting flag in `gesta_lanes`, outage reports and rewrite closure |
+| 12 | table groups; a walk that skips empty subtrees: `gesta_pass.waiting` and `gesta_pass.skipped`, a bit per child node; a pass begun before keeps its wait rows |
 
 New tables need no upgrade step. An object's first touch runs `CREATE TABLE IF NOT EXISTS` for
 every group it holds, so a table added to a held group appears then. An upgrade step runs only on
-a group the object holds: a group created later is created in the current shape.
+a group the object holds, and only from the versions whose table lacks the column: a table created
+later is created in the current shape. So the lane columns are added only at versions 9 and 10,
+and the pass columns only at versions 4 to 11.
+
+An existing backoff count does not give a start time, so the first unavailable answer after the
+upgrade starts the clock. Completed rewrite runs keep accepting late listings until explicitly
+closed.
 
 Upgrades add columns; they never rewrite stored history. A change to an event's shape goes through
 a revision and an upcaster, applied when the event is read. See

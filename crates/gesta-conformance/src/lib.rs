@@ -27,8 +27,7 @@ pub trait Harness: Domain + Watch {
     /// Let deliveries caused so far make progress. In memory: run until idle. Over HTTP: wait.
     async fn settle(&self) -> Result<(), String>;
 
-    /// Let `millis` pass, so timers due by then fire, and settle. In memory: the clock moves.
-    /// Over HTTP: a sleep.
+    /// Let `millis` pass and run due alarms, without waiting out future retries.
     async fn wait(&self, millis: Millis) -> Result<(), String>;
 
     /// Messages the platform gave up on since the run started, described for humans. Every
@@ -39,12 +38,29 @@ pub trait Harness: Domain + Watch {
     /// Messages `target` gave up on, oldest first.
     async fn dead_at(&self, target: &Address) -> Result<Vec<DeadLetter>, Failure>;
 
+    /// Wait for `target`'s outbox to empty. A dead letter is not a successful delivery.
+    async fn drain(&self, target: &Address) -> Result<(), String>;
+
     /// Start the backfill run of `target` (`view:{Name}` or `projection:{Name}`), or another
     /// round over a complete one. Over HTTP: `POST /_gesta/backfill/…`.
     async fn backfill(&self, target: &str) -> Result<RunStatus, Failure>;
 
     /// Where the backfill run of `target` stands. Over HTTP: `GET /_gesta/backfill/…`.
     async fn backfill_status(&self, target: &str) -> Result<RunStatus, Failure>;
+
+    /// Start a rewrite pass or fetch the result of an earlier start with the same input.
+    async fn rewrite_run(
+        &self,
+        rewrite: &str,
+        run: &str,
+        input: &Json,
+    ) -> Result<RunStatus, Failure>;
+
+    /// Where the pass or its close stands.
+    async fn rewrite_run_status(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure>;
+
+    /// Close a completed rewrite run to late listings.
+    async fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure>;
 
     /// Wake objects by their platform id, not by name: over HTTP, each address's Durable
     /// Object id posted to `/_gesta/touch`. An address with no object behind it is missing,
@@ -69,7 +85,10 @@ pub trait Harness: Domain + Watch {
     /// again. Over HTTP: `POST /recorder/refuse?key=&refused=`.
     async fn refuse(&self, key: &str, refused: bool) -> Result<(), Failure>;
 
-    /// Where `projection`'s lanes stand: its stopped lanes and open breakers. Over HTTP:
+    /// Make the recorder unavailable to `stream`, or bring it back.
+    async fn recorder_down(&self, stream: &StreamId, down: bool) -> Result<(), Failure>;
+
+    /// Where `projection`'s lanes stand: stops, open breakers and outages. Over HTTP:
     /// `GET /_gesta/projection/{projection}`.
     async fn projection_status(&self, projection: &str) -> Result<ProjectionStatus, Failure>;
 
@@ -181,6 +200,8 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         deliveries_keep_per_source_order,
         policy_effects_apply_once,
         reads_after_a_token_see_the_write,
+        a_forged_token_never_reaches_an_object,
+        only_verified_tokens_order_commands_and_decisions,
         a_token_too_large_to_list_is_flagged,
         object_names_over_1024_bytes_are_refused,
         merge_views_backfill_by_themselves,
@@ -212,7 +233,9 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_delete_empties_an_instance_and_forgets_its_own_subject,
         a_policy_deletes_through_the_outbox,
         a_saga_rewrites_then_deletes_and_hears_each_outcome,
+        closing_a_rewrite_run_ends_late_rewrites_and_keeps_the_report,
         a_handler_hears_each_stream_in_order_and_once,
+        a_handler_outage_clears_when_the_recorder_catches_up,
         a_refused_entry_stops_its_lane_until_replayed_or_skipped,
         a_projection_read_asks_at_most_32_streams,
     );

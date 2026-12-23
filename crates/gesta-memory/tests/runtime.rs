@@ -468,6 +468,34 @@ fn objects_outside_the_model_are_refused() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn schema_10_keeps_lane_backoff_and_stops_without_inventing_an_outage() {
+    use gesta_host::{Object, SqlConn, SqlValue};
+    use gesta_memory::SqliteConn;
+
+    let db = SqliteConn::open_in_memory().unwrap();
+    let model = std::sync::Arc::new(v1());
+    let make = || Object::new(model.clone(), counter("c")).unwrap();
+    make().handle(&db, &add("first", 1), 1_000).unwrap();
+    for statement in [
+        "ALTER TABLE gesta_lanes DROP COLUMN unavailable_since",
+        "ALTER TABLE gesta_lanes DROP COLUMN outage_reported",
+        "INSERT INTO gesta_lanes (lane, unavailable, stopped_id) VALUES ('sink:Feed', 4, 17)",
+        "UPDATE gesta_meta SET schema = 10",
+    ] {
+        db.exec(statement, &[]).unwrap();
+    }
+    make().handle(&db, &add("second", 2), 2_000).unwrap();
+    assert_eq!(
+        db.query(
+            "SELECT unavailable, stopped_id, unavailable_since, outage_reported FROM gesta_lanes",
+            &[],
+        )
+        .unwrap(),
+        [[SqlValue::int(4), SqlValue::int(17), SqlValue::Null, SqlValue::int(0)]]
+    );
+}
+
+#[test]
 fn an_object_at_schema_1_is_upgraded_in_place() {
     use gesta_host::{Object, SCHEMA_VERSION, SqlConn, SqlValue};
     use gesta_memory::SqliteConn;
@@ -516,7 +544,6 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    assert_eq!(SCHEMA_VERSION, 10);
     // v7: a counter of attempts, and the parts of a decision's receipt.
     let attempts = db.query("SELECT attempts FROM gesta_meta", &[]).unwrap();
     assert_eq!(attempts[0][0], SqlValue::int(0));
@@ -525,11 +552,13 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     // v8: a floor and a count of rewrites, both 0.
     let meta = db.query("SELECT floor, rewrites FROM gesta_meta", &[]).unwrap();
     assert_eq!(meta[0], [SqlValue::int(0), SqlValue::int(0)]);
-    // The tables of keys (v6), decisions (v7) and rewrites (v8) wait for their first write.
+    // The tables of keys (v6), decisions (v7), rewrites (v8) and a rotation's fence (v10) wait
+    // for their first write.
     let lazy = db
         .query(
             "SELECT name FROM sqlite_master WHERE name IN ('gesta_keys', 'gesta_decisions',
-             'gesta_intents', 'gesta_rewrites', 'gesta_garbage', 'gesta_segments')",
+             'gesta_intents', 'gesta_rewrites', 'gesta_garbage', 'gesta_segments',
+             'gesta_key_floor')",
             &[],
         )
         .unwrap();
@@ -675,19 +704,65 @@ fn a_client_passing_its_receipt_orders_its_next_command_after_it() {
 
     // 50 s ahead of the second counter's clock, which is within the drift allowed.
     let mut next = add("second", 1);
-    next.meta.hlc = first.hlc;
+    next.meta.after = first.token;
     let second = accepted(memory.send(&counter("behind"), &next).unwrap());
     assert!(second.hlc > first.hlc);
-    // The same, through the token a client would actually hold.
-    let token = gesta_host::Token::decode(&first.token).unwrap();
-    assert_eq!(token.hlc(), first.hlc);
+    // Even a real stamp cannot be supplied outside its envelope.
+    next.meta.hlc = first.hlc;
+    assert_eq!(memory.send(&counter("behind"), &next), Err(HostError::InvalidToken));
+    next.meta.after.clear();
+    assert_eq!(memory.send(&counter("behind"), &next), Err(HostError::InvalidToken));
 
-    // A stamp further ahead than that is refused, so a forged one cannot drag clocks forward.
-    let mut forged = add("forged", 1);
-    forged.meta.hlc = hlc::from_millis(memory.now() + 120_000);
-    let error = memory.send(&counter("behind"), &forged).unwrap_err();
+    // A genuine token from too far ahead cannot drag the clock forward either.
+    memory.set_skew(&counter("fast"), 120_000);
+    let fast = accepted(memory.send(&counter("fast"), &add("fast", 1)).unwrap());
+    let mut late = add("late", 1);
+    late.meta.after = fast.token;
+    let error = memory.send(&counter("behind"), &late).unwrap_err();
     assert!(matches!(error, HostError::ClockDrift { .. }), "{error:?}");
     assert_eq!(memory.read(&counter("behind")).unwrap().version, 1, "nothing written");
+}
+
+#[test]
+fn rotating_the_signer_reissues_old_receipts_without_trusting_the_resends_token() {
+    use gesta_host::{Domain, Token, TokenKeys};
+    use gesta_memory::MemoryError;
+
+    let a = "A".repeat(43);
+    let b = "B".repeat(42) + "A";
+    let memory = Memory::new(v1()).with_token_keys(TokenKeys::new(&a, &[&b]).unwrap());
+    let sum = Address::view("Sum", "all");
+    let accepted = |response: CommandResponse| match response {
+        CommandResponse::Accepted { receipt } => receipt,
+        other => panic!("{other:?}"),
+    };
+    let first = accepted(memory.send(&counter("a"), &add("one", 1)).unwrap());
+    let old = Token::decode(&first.token).unwrap();
+    memory.set_token_keys(TokenKeys::new(&b, &[&a]).unwrap());
+    let second = accepted(memory.send(&counter("b"), &add("two", 2)).unwrap());
+    let current = Token::decode(&second.token).unwrap();
+    let merged = pollster::block_on(memory.merge_tokens(&old, &current)).unwrap();
+
+    memory.set_token_keys(TokenKeys::new(&b, &[]).unwrap());
+    let pending = memory.pending().unwrap();
+    assert!(matches!(
+        memory.read_after(&sum, &old),
+        Err(MemoryError::Host(HostError::InvalidToken))
+    ));
+    assert_eq!(memory.pending().unwrap(), pending);
+    let mut resend = add("one", 1);
+    resend.meta.after = second.token;
+    let again = accepted(memory.send(&counter("a"), &resend).unwrap());
+    assert!(again.duplicate);
+    assert_ne!(again.token, first.token);
+    let fresh = Token::decode(&again.token).unwrap();
+    assert_eq!(fresh.marks_for(&sum), old.marks_for(&sum));
+    assert_eq!(fresh.hlc(), first.hlc);
+    assert!(memory.read_after(&sum, &fresh).unwrap().caught_up);
+    let read = memory.read_after(&sum, &merged).unwrap();
+    assert!(read.caught_up);
+    assert_eq!(read.snapshot.state, json!(3));
+    assert_eq!(memory.read(&counter("a")).unwrap().version, 1);
 }
 
 /// One key per event: a commit of many events reaches as many view keys.
@@ -759,7 +834,7 @@ fn a_commit_reaching_more_view_keys_than_a_token_lists_gets_a_flagged_token() {
 
     // Its stamp still orders the next command after it, on a clock 20 s behind.
     let mut next = add("next", 1);
-    next.meta.hlc = token.hlc();
+    next.meta.after = over.token;
     let next = accepted(memory.send(&counter("behind"), &next).unwrap());
     assert!(next.hlc > over.hlc);
 }

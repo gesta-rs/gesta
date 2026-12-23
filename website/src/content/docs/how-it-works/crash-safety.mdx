@@ -82,6 +82,11 @@ the uncrashed run's state, so a timer that fired twice or never would show.
 `every_outcome_is_heard_once_whatever_step_crashes` does the same for a saga that sends commands
 and hears their outcomes. Both suites also run under failed deliveries and lost acknowledgements.
 
+For projections the simulator crashes the source as it records a drain and the status object as
+it receives a report. A rewrite close can crash at the initial request, each directory transaction
+and each acknowledgement. Retrying must preserve the original pass results and remove the input
+from every node before the run says `closed`.
+
 Parking and releasing take no step of their own. A view key parks an event in the delivery's
 transaction, and releases it in the transaction that covers it, so a crash is a rollback or a lost
 answer. The `release` job, which applies an event whose cause never came, is one transaction too.
