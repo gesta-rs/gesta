@@ -2090,18 +2090,18 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
 
 ### Task 20: day 4, run 6 (backfill)
 
-- [ ] **Deploy `m16bf`** with archive 4 and 5, the recorder and `BANK_ROW_LOG=1`. Run phase one
+- [x] **Deploy `m16bf`** with archive 4 and 5, the recorder and `BANK_ROW_LOG=1`. Run phase one
   of `backfill.rs` with `BANK_BACKFILL_OWNERS=7`.
-- [ ] **Wait for the listing.** Up to about 25 minutes. Then run
+- [x] **Wait for the listing.** Up to about 25 minutes. Then run
   `cargo run -p bank-infra -- directory seed --stage m16bf` until it reports nothing new.
-- [ ] **Deploy the `late-consumers` build.** Start one consumer with
+- [x] **Deploy the `late-consumers` build.** Start one consumer with
   `backfill start view/NAME --stage m16bf --wait`; traffic starts the others. Run phase two.
   - Every late consumer, `Audit` included, must equal a replay of the stored history: the
     suite's checks.
   - Record the time to complete.
-- [ ] **Rows per backfilled event**, stream path and merge path, from the tail (as in Task 17)
+- [x] **Rows per backfilled event**, stream path and merge path, from the tail (as in Task 17)
   and from the rehearsal's `rows.json`.
-- [ ] **Observe and clean up** (Task 16), for `m16bf`.
+- [x] **Observe and clean up** (Task 16), for `m16bf`.
 
 ---
 

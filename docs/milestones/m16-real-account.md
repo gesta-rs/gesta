@@ -86,7 +86,7 @@ Results:
   directory wrote 15,797 of run 5's phase one, and 14,222 and 15,211 of run 6's phases: the
   largest share that does not shrink with a run's knobs.
 - **A walk that skips empty subtrees** (spec `2026-12-19-m16-directory-walk-design.md`,
-  `SCHEMA_VERSION` 10):
+  `SCHEMA_VERSION` 12; 10 on days 1 to 3, before M19 and M20 merged with 10 and 11):
   - A node that forwards a pass to no one answers `empty`, and its parent skips it after that.
   - A node announces itself to its parent (`Occupied`) at its first listing, and again for an
     instance first written earlier than any it announced.
@@ -256,6 +256,37 @@ Results:
     and 1,350 D1 rows. The figure settled 57 minutes after the last write (Findings).
   - **Cleanup.** `destroy` deleted the 6 resources, `nuke --stage m16rw` found nothing, and no
     resource remains under `bank-m16rw-`.
+- **Day 4 on the account**, 2026-12-23 (UTC), run 6, on `main`'s M19, M20 and 0.1.1 merged into this
+  branch. The gate read 0 rows written at 04:29.
+  - **Rehearsed again** on the merged code (stage `y16bf`): 47,198 billed rows against 47,234
+    before the merge.
+  - **Run 6, stage `m16bf`.** The base build, with archive 4 and 5, took phase one: 23 accounts of
+    7 owners and 3 rounds, in 3.2 s.
+  - **The listing** showed no object for 4 minutes after the last write, 20 at 04:41, and settled
+    at 397 at 04:49, 13 minutes after it. A seed 8 s after the writes touched 0. Two seeds of the
+    settled listing each touched 163 and found that 234 had stored nothing: by count, the
+    directory leaves with no account, which answered a pass `empty` and wrote no row.
+  - **The backfill.** The `late-consumers` build changed the API Worker alone. One
+    `backfill start view/OwnerActivity --wait` completed in 4.4 s and caught up all four late
+    consumers, each on 276 events from 23 accounts: the merged view in two passes (2.1 s and
+    2.4 s), `AccountTotals`, `Movements` and `Audit` in one each (1.1 s to 1.2 s).
+  - **Phase two** passed at its first check: every key of every late consumer equals a replay of
+    the stored history (277 events), `Audit`'s entries at the recorder included.
+  - **Rows**: 44,964 Durable Object rows written, all stage `m16bf`'s, and 1,451 D1 rows. Phase
+    one wrote 27,191, the seeds 0, the backfill 17,692 and phase two 81. The rehearsal measured
+    44,758 rows and 2,440 alarms, which this figure seems to leave out (Findings). Both
+    groupings agreed 5 minutes after the last write and held for ten reads.
+  - **Rows per backfilled event**, from the rehearsal's exact counts, alarms included. An
+    account writes 6.75 to send an event to one consumer. `AccountTotals`' keys write 8.25 to take
+    it (the stream path, 15.0 in all) and `OwnerActivity`'s 13.2 (the merge path, 20.0). `Audit`'s
+    recorder writes 4. The directory's walk (3,749) and the four runs (571) do not grow with the
+    events. The tail caught 69 of about 890 calls in the backfill, too few to measure from.
+  - **Cleanup.** `destroy` deleted the 6 resources, `nuke --stage m16bf` found nothing, and no
+    resource remains under any prefix of the four days.
+- **The merged code, offline and under `wrangler dev`**: the workspace's tests, the sealed-notes
+  stories, the three Postgres suites and every clippy CI runs; the conformance suite over HTTP (7
+  tests, 95.5 s) and under chaos (108.5 s, `GESTA_PATIENCE=400`); the bank's five suites (28
+  tests) and the state Worker's (4). No line reports a missing table.
 - **What a statement writes**, by a probe Durable Object under `wrangler dev`:
   - `CREATE TABLE` 2 rows with a rowid key, 3 with a text or composite key (its index), 2 with
     `WITHOUT ROWID`;
@@ -305,6 +336,28 @@ Results:
 
 Findings:
 
+- **The account's rows seem to leave alarms out.** Cloudflare bills each `setAlarm` as a row
+  written, so the measured figures count one for each. Day 4's rehearsal measured 44,758 rows
+  and 2,440 alarms, and the account showed 44,964. The recorder, which sets no alarm, matched
+  exactly in each phase (1,114, 1,104 and 8). Day 3's rehearsal measured 36,425 rows and 2,025
+  alarms, and the account showed 35,755. Cloudflare's docs do not say what `rowsWritten` counts,
+  so this is inferred. A gate read from `usage` may be about 5% low.
+- **An integer JavaScript cannot hold.** Discovery asked for every entry of a lane with `id <=
+  i64::MAX`. A Durable Object's SQL takes JavaScript numbers, so the bound was rounded, and
+  worker-rs logged a warning at every step of a backfill: 207 in a rehearsal, 27 in day 4's
+  tail. The comparison still held, and nothing stored the value. The bound is now 2^53 - 1.
+  Memory binds any `i64` and hid it, so its connection now refuses an integer past 2^53 - 1: 16
+  of the 28 backfill tests failed on the old bound. Made after `m16bf` was deployed, the fix ran
+  under `wrangler dev` only: run 6 again, with no warning and 47,099 billed rows.
+- **Merging two schema changes conflicts where git sees none.** `main` released versions 10 and
+  11 while this branch used 10 for the walk's columns, which became 12. Three conflicts lay
+  outside git's markers:
+  - A node replayed a closed rewrite run's pass to a child it had skipped. The run's input was
+    gone, so the pass read it as null. Replays now leave closed runs out.
+  - A vault inventory took an aggregate with no key table for a damaged one. From version 12 it
+    is an aggregate that never sealed anything.
+  - M19's maintenance path opened an uncounted connection, so the row log missed what vault
+    rotation wrote: 146 rows of the conformance suite.
 - **A deployed stage's backoff outlasts the Feed test's wait.** The stop test waits for a
   refused entry to stop its lane. `dev` retries in 20 ms to 500 ms, about 25 s to stop; a
   deployed stage keeps the defaults, 1 s doubling to 5 minutes over 10 attempts: 511 s. The

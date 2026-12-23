@@ -56,6 +56,9 @@ cargo run -p bank-infra -- usage
 beside the free plan's limits and what is left. The account may already have used part of the
 day. Start a run only when what is left covers its measured rows with room to spare.
 
+Leave some margin. Cloudflare bills each alarm set as a row written, but its analytics seem to leave
+alarms out: on two measured runs `usage` read about 5% below the billed rows.
+
 Destroying a stage removes its Durable Object rows from Cloudflare's analytics within an hour, for
 every day it ran. `usage` then reads low, even 0. Add the rows of any stage destroyed that day
 before you compare: assume they still count against the limit.

@@ -27,6 +27,9 @@ use super::{ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object};
 use crate::schema::TableGroup;
 use crate::{HostError, STORAGE_FULL_RETRY, SqlConn, SqlValue, archive::SegmentRef};
 
+/// Past every outbox id, and exact as the JavaScript number a Durable Object's SQL is given.
+const EVERY_ENTRY: u64 = (1 << 53) - 1;
+
 /// Job: route missing history to lagging routes.
 pub(super) const DISCOVER_JOB: &str = "discover";
 
@@ -432,7 +435,7 @@ impl Object {
             if !lagging.contains(&route.target) {
                 continue;
             }
-            let pending = self.pending_through(conn, &route, i64::MAX as u64)?;
+            let pending = self.pending_through(conn, &route, EVERY_ENTRY)?;
             let pending = usize::try_from(pending).unwrap_or(usize::MAX);
             if pending < self.limits.discover_rows.max(1) {
                 return Ok(Ok((route, *through)));

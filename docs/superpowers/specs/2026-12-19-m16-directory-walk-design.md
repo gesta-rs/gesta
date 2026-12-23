@@ -33,7 +33,7 @@ Run 5's rehearsal measured about 770 rows at each inner node over its phase one.
 | How it learns a child is no longer empty | The child announces itself (`Occupied`) the first time it holds something. Set-only masks, with occupied winning, make the order of the two irrelevant. |
 | A pass that skipped a child that was not empty | Replayed to it when its announcement arrives, as a leaf already replays passes to an instance listed late. Chosen with the user over replaying every skipped pass, and over masks without skipping. |
 | Which skipped passes are replayed | Only those an instance under the child could need: `since`, the oldest first write it announces, is no later than the pass's start plus `max_drift` (60 s). |
-| `SCHEMA_VERSION` | 10: `gesta_pass` gains `waiting` and `skipped`. Upgraded in place on first touch, in the passes group only. |
+| `SCHEMA_VERSION` | 12 (10 as designed; M19 and M20 released 10 and 11 first): `gesta_pass` gains `waiting` and `skipped`. Upgraded in place on first touch, in the passes group only. |
 | Where the masks live | In the node's `gesta_meta.state`, beside `split`, which is read on every pass already. |
 
 Facts that shaped these (2026-12-19):
@@ -220,6 +220,6 @@ after.
   - the replay, and why `since` bounds it;
   - the known limits.
 - `concepts/backfill.mdx`, if it states that a walk visits every node.
-- `how-it-works/object-protocol.mdx`: `SCHEMA_VERSION` 10.
+- `how-it-works/object-protocol.mdx`: `SCHEMA_VERSION` 12.
 - `reference/limits.mdx` and `guides/free-plan.mdx`: what a walk costs.
 - Rustdoc on `Control::Occupied`, `List::since`, `Report::empty` and the node masks.
