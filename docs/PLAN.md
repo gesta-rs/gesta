@@ -31,7 +31,10 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   `#[derive(Command)]`, `#[aggregate]` and `#[saga]` came once the traits were stable.
 - **CI** (M21.1). GitHub Actions checks implementation PRs, reuses verified merge trees and
   publishes the site from a green `main` to `https://gesta-rs.github.io/gesta/`. The
-  `wrangler dev` and real-account rungs stay manual. Crates are not published yet (M21).
+  `wrangler dev` and real-account rungs stay manual.
+- **Releases** (M21). The public crates share one version on crates.io. A release-plz PR
+  proposes the release. After review and environment approval, CI uses Trusted Publishing.
+  It tags the release only after verifying the checksums and testing an external project.
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first, with `GESTA_ROW_LOG`,
   and read back with `usage` before its stage is destroyed. A day's runs stay at or under 50,000
@@ -277,13 +280,11 @@ In this order. Each ends as the finished ones did: offline tests (the memory run
 and fault suites, mutation checks), the bank under `wrangler dev`, a real-account run that fits one
 day of the free plan wherever Cloudflare is involved, and its record.
 
-**M21: First release** — planned.
+**M21: First release** — published, live verification pending.
 
-*Why.* Gesta builds only from this repository: no crate is published, and `state init` builds the
-state Worker from the workspace (M9).
+*Why.* A new project should build, test and deploy with the published crates, without a
+Gesta checkout.
 
-- One version for all public crates. Review a release-plz PR, bootstrap `0.1.1` locally, then
-  publish later releases from CI with crates.io Trusted Publishing. Tag only after verification.
 - `state init` builds the state Worker from the published crate.
 - Versioning, release notes and pull request conventions in AGENTS.md.
 - The README and the install page written for a project outside this repository.

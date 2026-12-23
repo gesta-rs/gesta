@@ -7,40 +7,27 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** M1–M20 are complete: the domain kernel and in-memory runtime, the
-> Durable Object runtime, the IaC engine and its Cloudflare providers, macros, D1 projections,
-> queues, signed consistency tokens, history at scale (storage guards, upcasters, bounded refold, the R2
-> archive, causal stamps), secrets (colour, secret sources including Infisical, sealed IaC state,
-> generated secrets, Cloudflare Secrets Store), backfill (the interleaving explorer, catch-up
-> cursors, the directory, an ordered merge), remote state (a state Worker with leases, fencing tokens
-> and a version log, and stack references), processes (durable timers, sagas, causal parking, the
-> `Domain` client and `gesta-client`), operations (drift, adoption, retain and nuke),
-> crypto-shredding (sealed values, forget, reveal and root rotation), multi-aggregate decisions (two-phase commit,
-> with views that show a decision whole), live views (watches over hibernatable WebSockets that
-> resume from a cursor), Durable Object classes (renames, deletes and transfers, a step per
-> deploy), rewriting history (sealing or dropping stored events, archives included, and
-> deleting an instance), and external projections (Postgres through Hyperdrive, exactly once, and
-> any store through a handler, at least once and in order per stream).
-> M1–M9 and M11–M19 are verified on a real Cloudflare account, and so is M10's payment suite. M16 ran
-> the outstanding checks there, a day of the free plan at a time. M20 is verified in memory and under
-> `wrangler dev`. What comes next is in [`docs/PLAN.md`](docs/PLAN.md), and each finished milestone's record in
-> [`docs/milestones/`](docs/milestones/).
+> **Status: pre-alpha.** All 12 crates in [Gesta 0.1.1](https://github.com/gesta-rs/gesta/releases/tag/v0.1.1)
+> are available on [crates.io](https://crates.io/crates/gesta-core/0.1.1).
+> See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
+> the [milestone records](docs/milestones/) for verification results and known limits.
 
 ## Start a new project
 
-**The first crates.io release is pending.** The `0.1.1` crates are not yet available.
-To run Gesta today, use the [checkout commands](#run-from-a-checkout) below.
-
-After release, copy [`examples/first-project`](examples/first-project/) outside this repository
-or extract just that directory from the release archive. It is a private Cargo workspace. Its
-[manifest](examples/first-project/Cargo.toml) pins each Gesta dependency to `=0.1.1` from
-crates.io. Its only path dependency is its own domain.
+Extract the seat booking example and test it with Rust 1.91 or later. Cargo fetches Gesta from
+crates.io. You don't need a repository checkout or a Cloudflare account.
 
 ```bash
 mkdir booking && cd booking
 curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.1.1.tar.gz |
   tar -xz --strip-components=3 gesta-0.1.1/examples/first-project
 cargo test -p first-domain
+```
+
+To run the Worker locally, [install the Worker toolchain](https://gesta-rs.github.io/gesta/start/install/#rust),
+then run this from `booking`:
+
+```bash
 FIRST_ACCESS_KEY=local-only cargo run -p first-infra -- dev --stage local --port 8787
 ```
 
@@ -49,10 +36,8 @@ The [model](examples/first-project/domain/src/lib.rs) books one seat at a time. 
 The [Worker](examples/first-project/worker/src/lib.rs) serves commands and reads. The
 [infra program](examples/first-project/infra/src/main.rs) runs it locally or deploys it.
 
-[Install](https://gesta-rs.github.io/gesta/start/install/) shows the toolchain, how to send a
-command and read after it, and how to set up a test deployment. Use `local-only` only with
-`dev`. Stop it with Ctrl+C. For a deployed stage, run
-`cargo run -p first-infra -- destroy --stage "$stage"` from the directory that deployed it.
+[Book a seat and read its availability](https://gesta-rs.github.io/gesta/start/install/#send-a-command).
+Use `local-only` only with `dev`. Stop the Worker with Ctrl+C.
 
 ## Documentation
 
@@ -86,7 +71,7 @@ for the Postgres suites) is on the site's Install page (`website/src/content/doc
 
 | Path | What |
 |---|---|
-| `crates/` | The framework: `gesta-core`, `-macros`, `-host`, `-memory`, `-conformance`, `-cloudflare`, `-iac`, `-iac-cloudflare` |
+| `crates/` | Domain, runtime, testing, clients, infrastructure, providers and state storage |
 | `examples/first-project` | An independent workspace for the registry release: seat bookings, a Worker and an infra program |
 | `examples/bank` | The reference app: domain and stories, Worker, infra program, end-to-end tests |
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
