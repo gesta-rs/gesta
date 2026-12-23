@@ -34,6 +34,7 @@ use worker::Env;
 /// | `GESTA_WATCH_MAX_AGE_MS` | 3600000 (1 h) | how long a watch stays open before it closes with `4001` `reauthorize`, so its client passes the Worker's checks again and resumes from its cursor; 1000 to 86400000. Sockets due within a tenth of it close together |
 /// | `GESTA_FAULT_DELIVER` / `GESTA_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
 /// | `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
+/// | `GESTA_ROW_LOG` | (off) | log one line per object call that wrote rows (`{"gesta":"rows",…}`), for measuring a run; any value but empty, `0` or `false` turns it on. `dev` turns it on |
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub limits: Limits,
@@ -41,6 +42,8 @@ pub struct Config {
     pub drain_budget: Duration,
     pub read_wait: Duration,
     pub faults: Faults,
+    /// Log one line per object call that wrote rows (`GESTA_ROW_LOG`).
+    pub row_log: bool,
 }
 
 /// The longest a read after a token may wait.
@@ -70,6 +73,7 @@ impl Default for Config {
             drain_budget: Duration::from_secs(10),
             read_wait: Duration::from_secs(5),
             faults: Faults::default(),
+            row_log: false,
         }
     }
 }
@@ -151,6 +155,10 @@ impl Config {
                     })
                     .unwrap_or_default(),
             },
+            row_log: read("GESTA_ROW_LOG").is_some_and(|value| {
+                let value = value.trim();
+                !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+            }),
         }
     }
 }
@@ -205,5 +213,24 @@ mod tests {
                 Config::from_vars(|name| (name == "GESTA_WATCH_MAX_AGE_MS").then(|| age.into()));
             assert_eq!(config.limits.watch_max_age, expected);
         }
+    }
+
+    #[test]
+    fn the_row_log_is_off_unless_a_var_turns_it_on() {
+        let cases = [
+            ("1", true),
+            ("yes", true),
+            (" true ", true),
+            ("", false),
+            (" ", false),
+            ("0", false),
+            ("false", false),
+            ("FALSE", false),
+        ];
+        for (value, on) in cases {
+            let config = Config::from_vars(|name| (name == "GESTA_ROW_LOG").then(|| value.into()));
+            assert_eq!(config.row_log, on, "{value:?}");
+        }
+        assert!(!Config::default().row_log);
     }
 }

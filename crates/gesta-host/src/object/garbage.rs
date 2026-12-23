@@ -13,6 +13,7 @@
 use gesta_core::Millis;
 
 use super::{ARCHIVE_RETRY, Applied, Cols, Object};
+use crate::schema::TableGroup;
 use crate::{HostError, SqlConn, SqlValue};
 
 /// Job: delete queued keys from the archive.
@@ -38,7 +39,9 @@ impl Object {
                 Some(row) if Cols::new(row, "garbage job").u64(0)? <= now => {}
                 _ => return Ok(Applied::new(None)),
             }
-            let due = conn.query(
+            let due = self.query_in(
+                conn,
+                TableGroup::Archive,
                 "SELECT key FROM gesta_garbage WHERE at <= ?1 ORDER BY at, key LIMIT 1",
                 &[SqlValue::int(now)],
             )?;
@@ -54,7 +57,12 @@ impl Object {
     pub fn collected(&self, conn: &dyn SqlConn, key: &str) -> Result<Applied<()>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            conn.exec("DELETE FROM gesta_garbage WHERE key = ?1", &[key.into()])?;
+            self.change_in(
+                conn,
+                TableGroup::Archive,
+                "DELETE FROM gesta_garbage WHERE key = ?1",
+                &[key.into()],
+            )?;
             Ok(Applied { value: (), alarm: self.reschedule_garbage(conn)? })
         })
     }
@@ -69,7 +77,9 @@ impl Object {
     ) -> Result<Applied<()>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            conn.exec(
+            self.change_in(
+                conn,
+                TableGroup::Archive,
                 "UPDATE gesta_garbage SET attempts = attempts + 1, at = ?1 WHERE key = ?2",
                 &[SqlValue::int(now.saturating_add(ARCHIVE_RETRY)), key.into()],
             )?;
@@ -84,6 +94,7 @@ impl Object {
         key: &str,
         now: Millis,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Archive)?;
         conn.exec(
             "INSERT INTO gesta_garbage (key, at) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
             &[key.into(), SqlValue::int(now)],
@@ -94,7 +105,8 @@ impl Object {
 
     /// Point the garbage job at the earliest queued key, or remove it once none is left.
     fn reschedule_garbage(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
-        let earliest = conn.query("SELECT MIN(at) FROM gesta_garbage", &[])?;
+        let earliest =
+            self.query_in(conn, TableGroup::Archive, "SELECT MIN(at) FROM gesta_garbage", &[])?;
         match earliest.first().map(|row| Cols::new(row, "garbage")) {
             Some(cols) if matches!(cols.get(0)?, SqlValue::Integer(_)) => conn.exec(
                 "INSERT INTO gesta_jobs (name, due_at) VALUES (?1, ?2)

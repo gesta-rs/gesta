@@ -136,7 +136,8 @@ Results:
     every object, outbox row, delivery and index. The free plan allows 100,000 a day, account-wide. The rerun hit
     the cap again on the next day.
   - The backfill did not run there: M16 runs it. Both stages were destroyed, and nothing with the `bank-m8-`
-    prefix remains in scripts, D1 databases, queues, R2 buckets or Durable Object namespaces.
+    prefix remains in scripts, D1 databases, queues, R2 buckets or Durable Object namespaces. It ran on
+    2026-12-23 and passed: [M16's record](m16-real-account.md).
 
 Decisions and deviations:
 - **Hold at the source, not at the key** (chosen with the user). A key-side hold cost every new instance four

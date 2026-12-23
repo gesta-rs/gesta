@@ -104,7 +104,8 @@ to a recorder, a small JavaScript Worker the stack deploys beside the bank:
 ```rust snippet="examples/bank/bank-infra/src/main.rs#recorder"
 ```
 
-The recorder takes the bank's access key, and the bank's Worker reaches it on workers.dev with the
+The recorder takes the bank's access key (and, with `BANK_ROW_LOG`, the
+[row log](/infrastructure/local-dev/#rows-written)), and the bank's Worker reaches it on workers.dev with the
 `global_fetch_strictly_public` compatibility flag. Without it, a Worker's `fetch` to another Worker
 on the same zone fails.
 

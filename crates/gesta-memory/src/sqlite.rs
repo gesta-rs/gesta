@@ -73,8 +73,23 @@ fn from_ref(value: ValueRef<'_>) -> SqlValue {
     }
 }
 
+/// Refuses an integer a Durable Object would not bind exactly: its SQL takes JavaScript numbers,
+/// exact up to 2^53 - 1. rusqlite binds any `i64`, so memory would hide the difference.
+fn exact_in_javascript(params: &[SqlValue]) -> Result<(), SqlError> {
+    const LARGEST: u64 = (1 << 53) - 1;
+    for param in params {
+        if let SqlValue::Integer(value) = param
+            && value.unsigned_abs() > LARGEST
+        {
+            return Err(SqlError(format!("{value} is past 2^53 - 1, not exact in JavaScript")));
+        }
+    }
+    Ok(())
+}
+
 impl SqlConn for SqliteConn {
     fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, SqlError> {
+        exact_in_javascript(params)?;
         let mut statement = self.conn.prepare_cached(sql).map_err(err)?;
         let columns = statement.column_count();
         let values: Vec<Value> = params.iter().map(to_value).collect();
@@ -99,5 +114,22 @@ impl SqlConn for SqliteConn {
         };
         let pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
         Ok(pages * pragma("page_size")?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_integer_javascript_would_round_is_refused() {
+        let largest = (1_i64 << 53) - 1;
+        for exact in [0, largest, -largest] {
+            assert_eq!(exact_in_javascript(&[SqlValue::Integer(exact)]), Ok(()), "{exact}");
+        }
+        for rounded in [largest + 1, -largest - 1, i64::MAX, i64::MIN] {
+            let params = [SqlValue::Null, SqlValue::Integer(rounded)];
+            assert!(exact_in_javascript(&params).is_err(), "{rounded}");
+        }
     }
 }

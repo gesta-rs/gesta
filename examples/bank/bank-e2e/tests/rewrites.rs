@@ -114,7 +114,8 @@ fn get_until(path: &str, done: impl Fn(u16, &Value) -> bool) -> Value {
     }
 }
 
-/// An account's movements, once `count` deposits are among them.
+/// An account's movements, once `count` deposits are among them. The welcome bonus is one, with
+/// no note.
 fn deposits(account: &str, count: usize) -> Vec<Value> {
     let path = format!("/movements?account={account}");
     let rows = get_until(&path, |status, rows| {
@@ -164,7 +165,7 @@ async fn write_notes() {
         })
         .await;
     println!("{accounts} accounts with {NOTES} notes each in {:?}", started.elapsed());
-    let rows = deposits(&format!("{run}a0"), NOTES as usize);
+    let rows = deposits(&format!("{run}a0"), NOTES as usize + 1);
     let notes: Vec<Value> =
         rows.iter().map(|row| row["note"].clone()).filter(|n| !n.is_null()).collect();
     let written: Vec<Value> = (1..=NOTES).map(|n| Value::from(note_text(&run, 0, n))).collect();
@@ -206,7 +207,7 @@ async fn seal_notes() {
             assert!(plain.is_none(), "{id}/{}: {:?}", event.seq, event.payload);
         }
         // The ledger: each note a box, which the account opens to the note written.
-        let rows = deposits(&id, NOTES as usize);
+        let rows = deposits(&id, NOTES as usize + 1);
         let boxes: Vec<Value> = rows
             .iter()
             .filter_map(|row| row["note"].as_str())
@@ -228,7 +229,7 @@ async fn seal_notes() {
     // A new deposit's note is sealed at ingress.
     let id = format!("{run}a0");
     deposit(&bank, &id, 9, note_text(&run, 0, 9), fresh("dep")).await;
-    let rows = deposits(&id, NOTES as usize + 1);
+    let rows = deposits(&id, NOTES as usize + 2);
     let last = rows.iter().rev().find(|row| row["kind"] == "Deposited").unwrap();
     assert!(last["note"].as_str().is_some_and(|text| text.contains("$gesta:sealed")), "{last}");
 }

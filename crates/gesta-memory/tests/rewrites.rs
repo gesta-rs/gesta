@@ -31,28 +31,27 @@ use serde_json::json;
 // Storage: schema v8, the segment index, the garbage queue.
 // ---------------------------------------------------------------------------------------------
 
-/// Objects written before M18 gain a floor and a count of rewrites, both 0, and the new tables.
+/// Objects written before M18 gain a floor and a count of rewrites, both 0, and the tables
+/// schema 8 added to groups they hold (the archive's). The groups new in schema 8 (rewrites,
+/// heard) wait for their first write.
 #[test]
-fn the_schema_8_upgrade_adds_the_floor_the_rewrite_count_and_the_rewrite_tables() {
+fn the_schema_8_upgrade_adds_the_floor_the_rewrite_count_and_the_tables_of_groups_held() {
     let model = std::sync::Arc::new(model());
     let db = SqliteConn::open_in_memory().unwrap();
     let name = model.object_name(&ledger("a"));
     let object = Object::from_name(model.clone(), &name).unwrap();
     object.handle(&db, &note("1", "one"), 1_000).unwrap();
-    // What schema 7 wrote.
+    // An object made before groups held every table: its archive's segments among them.
+    object.ensure_table(&db, "gesta_segments").unwrap();
+    // What schema 7 wrote: none of the tables schema 8 added.
     for statement in [
         "ALTER TABLE gesta_meta DROP COLUMN floor",
         "ALTER TABLE gesta_meta DROP COLUMN rewrites",
-        "DROP TABLE gesta_rewrites",
-        "DROP TABLE gesta_rewrite_changes",
-        "DROP TABLE gesta_rewrite_reached",
+        "DROP TABLE IF EXISTS gesta_rewrites",
+        "DROP TABLE IF EXISTS gesta_rewrite_changes",
+        "DROP TABLE IF EXISTS gesta_rewrite_reached",
         "DROP TABLE gesta_garbage",
         "DROP TABLE gesta_segment_sources",
-        "DROP TABLE gesta_rewrite_pending",
-        "DROP TABLE gesta_rewrite_heard",
-        "DROP TABLE gesta_feed_rewrites",
-        "DROP TABLE gesta_rewrite_pass",
-        "DROP TABLE gesta_rewritten_at",
         "UPDATE gesta_meta SET schema = 7",
     ] {
         db.exec(statement, &[]).unwrap();
@@ -70,7 +69,7 @@ fn the_schema_8_upgrade_adds_the_floor_the_rewrite_count_and_the_rewrite_tables(
             &[],
         )
         .unwrap();
-    assert_eq!(rows(tables).len(), 7);
+    assert_eq!(rows(tables), [[json!("gesta_garbage")], [json!("gesta_segment_sources")]]);
 }
 
 /// A view key's inbox segment records, for each source it holds, the lowest and highest `seq`:
@@ -251,6 +250,7 @@ fn garbage_is_collected_under_every_schedule_with_a_crash() {
             for key in &GARBAGE[..2] {
                 memory.archive_put(key, key.as_bytes().to_vec());
             }
+            memory.ensure_table(&ledger("a"), "gesta_garbage").unwrap();
             for key in GARBAGE {
                 let queue =
                     format!("INSERT INTO gesta_garbage (key, at, attempts) VALUES ('{key}', 0, 0)");
@@ -379,8 +379,8 @@ fn unknown_rewrites_bad_input_and_reserved_ids_are_refused_before_anything_is_st
     };
     assert_eq!(refused(delete).status(), 400, "a ledger is not deletable");
     assert_eq!(refused(redact("secret", "~mine")).status(), 400);
-    let stored = memory.object_query(&ledger("a"), "SELECT id FROM gesta_rewrites").unwrap();
-    assert!(stored.is_empty(), "{:?}", rows(stored));
+    let tables = memory.tables().unwrap();
+    assert!(!tables["Test.agg:Ledger/a"].contains("gesta_rewrites"), "{tables:?}");
     assert_eq!(texts(&memory, "a")[1], json!("two secret"));
 }
 
@@ -1047,7 +1047,7 @@ fn a_handler_that_panics_in_the_background_fails_the_rewrite_and_ends_the_hold()
 }
 
 /// A handler that panics while the rewrite runs inside the request answers 500, and nothing is
-/// recorded: no rewrite row, no hold.
+/// recorded: not even the rewrite's tables, no hold.
 #[test]
 fn a_handler_that_panics_inside_the_request_answers_500_and_records_nothing() {
     let memory = Memory::new(model());
@@ -1055,8 +1055,8 @@ fn a_handler_that_panics_inside_the_request_answers_500_and_records_nothing() {
     memory.settle().unwrap();
     let error = memory.rewrite(&ledger("a"), &explode("secret", "r1")).unwrap_err();
     assert_eq!(error.status(), 500, "{error}");
-    let recorded = "SELECT COUNT(*) FROM gesta_rewrites";
-    assert_eq!(rows(memory.object_query(&ledger("a"), recorded).unwrap()), [[json!(0)]]);
+    let tables = memory.tables().unwrap();
+    assert!(!tables["Test.agg:Ledger/a"].contains("gesta_rewrites"), "{tables:?}");
     let accepted = memory.send(&ledger("a"), &note("10", "after")).unwrap();
     assert!(matches!(accepted, CommandResponse::Accepted { .. }), "{accepted:?}");
 }
@@ -2336,7 +2336,8 @@ fn an_instance_first_written_after_the_run_reached_its_leaf_is_not_rewritten() {
     memory.advance(Limits::default().max_drift + 1);
     memory.send(&ledger("d"), &note("d0", "secret 0")).unwrap();
     memory.settle().unwrap();
-    assert_eq!(value_at(&memory, "d", "SELECT COUNT(*) FROM gesta_rewrites"), json!(0));
+    let tables = memory.tables().unwrap();
+    assert!(!tables["Test.agg:Ledger/d"].contains("gesta_rewrites"), "{tables:?}");
     assert_eq!(texts(&memory, "d"), [json!("secret 0")]);
     assert_eq!(memory.rewrite_run_status("Redact", "r1").unwrap(), complete);
 }
@@ -2899,6 +2900,10 @@ fn a_story_fails_when_its_rewrite_does_not_finish() {
 fn nothing_commits_during_r1_and_nothing_plain_after(memory: &Memory) -> Result<(), String> {
     let query =
         |sql: &str| memory.object_query(&ledger("a"), sql).map(rows).map_err(|e| e.to_string());
+    let tables = memory.tables().map_err(|e| e.to_string())?;
+    if !tables.get("Test.agg:Ledger/a").is_some_and(|tables| tables.contains("gesta_rewrites")) {
+        return Ok(());
+    }
     let rewrite = query("SELECT state, through FROM gesta_rewrites WHERE id = 'r1'")?;
     let Some(row) = rewrite.first() else { return Ok(()) };
     let (state, through) = (row[0].as_str().unwrap_or_default(), &row[1]);

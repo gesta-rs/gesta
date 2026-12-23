@@ -10,6 +10,7 @@ use crate::reveal::{self, Answer};
 use crate::rotation::Registration;
 
 use super::{Applied, Cols, Object};
+use crate::schema::TableGroup;
 use crate::vault::{DataKey, Unlocked, Wrapped};
 use crate::{HostError, KeyAnswer, SqlConn, SqlValue};
 
@@ -118,6 +119,9 @@ impl Object {
         conn: &dyn SqlConn,
         to: &str,
     ) -> Result<Option<KeyAnswer>, HostError> {
+        if !self.has(conn, TableGroup::Keys)? {
+            return Ok(None);
+        }
         let rows = conn.query(
             "SELECT root, wrapped, forgotten_at FROM gesta_keys WHERE subject = ?1",
             &[to.into()],
@@ -138,6 +142,9 @@ impl Object {
         wrapped: &Wrapped,
     ) -> Result<(), HostError> {
         let permission = self.registration.take().ok_or(HostError::RegistrationRequired)?;
+        self.ensure(conn, TableGroup::Keys)?;
+        // Before the floor is read: a rotation may have created it since this object looked.
+        self.ensure(conn, TableGroup::KeyFloor)?;
         permission.admit(conn, self.model.name(), &wrapped.root)?;
         conn.exec(
             "INSERT INTO gesta_keys (subject, root, wrapped) VALUES (?1, ?2, ?3)",
@@ -153,6 +160,7 @@ impl Object {
         to: &str,
         now: Millis,
     ) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Keys)?;
         conn.exec(
             "INSERT INTO gesta_keys (subject, forgotten_at) VALUES (?1, ?2)
              ON CONFLICT (subject) DO UPDATE SET root = NULL, wrapped = NULL,

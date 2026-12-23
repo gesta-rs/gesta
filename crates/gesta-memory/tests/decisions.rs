@@ -459,8 +459,9 @@ fn a_participants_part_is_recorded_past_the_commit_cap_with_a_warning() {
 #[test]
 fn an_outcome_lane_is_retried_for_as_long_as_it_takes_and_never_dead_lettered() {
     let memory = memory();
+    let a_year = 365 * 24 * 60 * 60 * 1_000;
     memory
-        .set_limits(Limits { max_attempts: 3, hold_timeout: u64::MAX / 4, ..Limits::default() })
+        .set_limits(Limits { max_attempts: 3, hold_timeout: a_year, ..Limits::default() })
         .expect("limits");
     fill(&memory, "a", 10);
     memory.set_fault_targets(["Coins.agg:Pot/b"]);

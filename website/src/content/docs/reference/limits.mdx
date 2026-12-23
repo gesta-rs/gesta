@@ -107,7 +107,7 @@ A deferred refusal (`507` or `503` refolding) does not count as an attempt.
 | events per feed page | 100 | var `GESTA_FEED_PAGE` | what an instance pushes to a merge key during discovery, and what one pull answers |
 | events merged per step | 200 | var `GESTA_MERGE_ROWS` | one transaction of a merge key applying its buffer |
 | feeds before a key is hot | 1,000 | fixed | a merge key fed by more instances is listed under `hot` in its run's status (the first 20) |
-| directory fan-out | 16 children, instances at depth 2, a leaf splits past 256 | fixed | a walk visits 273 nodes per aggregate type |
+| directory fan-out | 16 children, instances at depth 2, a leaf splits past 256 | fixed | a walk visits at most 273 nodes per aggregate type, and skips the subtrees it has learned are empty |
 | object ids per touch | 100 | fixed (`MAX_TOUCH_IDS`) | one `POST /_gesta/touch` |
 | retry after an object on an older build refuses a backfill message | 30 s | fixed | the sender retries without counting an attempt |
 
@@ -210,6 +210,61 @@ transaction or archive call. A rewrite's marks count toward a token's 512.
 A state frame holds one stored value, so it is under 4 MB. The alarm closes the sockets whose
 deadlines fall within a tenth of the maximum age together, so an object wakes about 10 times per
 maximum age to close sockets. [Watching](/how-it-works/watching/) explains each limit.
+
+## Free plan
+
+Cloudflare's free plan allows, per account and per day, reset at 00:00 UTC:
+
+| product | rows written | rows read |
+|---|---|---|
+| Durable Objects (SQLite) | 100,000 | 5,000,000 |
+| D1 | 100,000 | 5,000,000 |
+| Hyperdrive | 100,000 queries | — |
+
+A Durable Object is billed one row written for each row a statement writes or deletes, one for
+each `setAlarm`, and rows of a hidden table for each key-value storage call. Past the Durable
+Object limit, writes answer `503` for the rest of the day. `usage` reads a day's figures
+([The free plan](/guides/free-plan/)).
+
+Schema and indexes count too, as `wrangler dev` measures them:
+
+| statement | rows written |
+|---|---|
+| `CREATE TABLE`, rowid key | 2 |
+| `CREATE TABLE`, text or composite key | 3 |
+| `CREATE INDEX` | 1 |
+| `CREATE … IF NOT EXISTS`, already there | 0 |
+| `INSERT` of one row | 1, plus 1 for each index on the table |
+| `UPDATE` of one row | 1, plus 1 for each index on a column it sets |
+| `DELETE` of one row | 1 |
+
+A text or composite primary key is an index; a rowid key is not. An object creates its tables in
+groups ([The tables](/how-it-works/object-protocol/#the-tables)). Its first write creates its
+kind's groups and its identity row:
+
+| object | rows written creating its tables |
+|---|---|
+| aggregate | 27 |
+| view key | 20 |
+| policy, saga | 17 |
+| directory | 32 |
+| run | 31 |
+| key object | 17 |
+| projection status | 17 |
+
+Each other group costs its rows once, at the object's first write to it:
+
+| group | rows written | group | rows written |
+|---|---|---|---|
+| keys | 3 | decisions | 7 |
+| park | 10 | rewrites | 9 |
+| archive | 9 | backfill | 6 |
+| refold | 2 | merge | 18 |
+| | | heard | 11 |
+
+The bank's account, under `wrangler dev`: opening one writes 352 rows over 23 calls, 7 of them a
+new object's first (the account, a directory leaf, two view keys, three policies). A deposit to it
+writes 49.
 
 ## D1
 

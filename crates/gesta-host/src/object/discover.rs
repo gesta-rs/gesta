@@ -24,7 +24,11 @@ use gesta_core::{
 use serde::{Deserialize, Serialize};
 
 use super::{ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object};
+use crate::schema::TableGroup;
 use crate::{HostError, STORAGE_FULL_RETRY, SqlConn, SqlValue, archive::SegmentRef};
+
+/// Past every outbox id, and exact as the JavaScript number a Durable Object's SQL is given.
+const EVERY_ENTRY: u64 = (1 << 53) - 1;
 
 /// Job: route missing history to lagging routes.
 pub(super) const DISCOVER_JOB: &str = "discover";
@@ -115,6 +119,7 @@ impl Object {
     /// then.
     pub(super) fn mark_routes_live(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
         if self.address.kind == ObjectKind::View {
+            self.ensure(conn, TableGroup::Merge)?;
             conn.exec(
                 "INSERT INTO gesta_merging (id, state) VALUES (1, 'done') ON CONFLICT DO NOTHING",
                 &[],
@@ -199,7 +204,7 @@ impl Object {
                 Some(_) => {}
             }
         }
-        let mut outbox = self.list_self(conn, holding, now)?;
+        let mut outbox = self.list_self(conn, holding, before, now)?;
         outbox.extend(self.join_runs(conn, &turned)?);
         if !lagging.is_empty() {
             // A job already there keeps its time: a commit must not pull a paused discovery
@@ -240,7 +245,9 @@ impl Object {
             }
             conn.exec("UPDATE gesta_routed SET staged = 0 WHERE target = ?1", &[target.into()])?;
         }
-        let keys = conn.query(
+        let keys = self.query_in(
+            conn,
+            TableGroup::Backfill,
             "SELECT COUNT(*) FROM gesta_fed WHERE target = ?1 AND pushed > 0",
             &[target.into()],
         )?;
@@ -428,7 +435,7 @@ impl Object {
             if !lagging.contains(&route.target) {
                 continue;
             }
-            let pending = self.pending_through(conn, &route, i64::MAX as u64)?;
+            let pending = self.pending_through(conn, &route, EVERY_ENTRY)?;
             let pending = usize::try_from(pending).unwrap_or(usize::MAX);
             if pending < self.limits.discover_rows.max(1) {
                 return Ok(Ok((route, *through)));
@@ -591,6 +598,7 @@ impl Object {
         };
         let name = self.model.target_name(&key);
         let page = i64::try_from(self.limits.feed_page.max(1)).unwrap_or(i64::MAX);
+        self.ensure(conn, TableGroup::Backfill)?;
         let pushed = conn.query(
             "INSERT INTO gesta_fed (target, key, pushed, last_pushed) VALUES (?1, ?2, 1, ?3)
              ON CONFLICT (target, key) DO UPDATE SET
@@ -618,7 +626,9 @@ impl Object {
         target: &str,
         until: u64,
     ) -> Result<Vec<Outgoing>, HostError> {
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Backfill,
             "SELECT key, last_pushed, more FROM gesta_fed WHERE target = ?1 AND pushed > 0
              ORDER BY key",
             &[target.into()],

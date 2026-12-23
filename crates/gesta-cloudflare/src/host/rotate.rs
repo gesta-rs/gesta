@@ -124,9 +124,12 @@ impl Host {
         &self,
         work: impl FnOnce(&DoSql) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<T, Failure> {
-        let db = DoSql::new(self.state.storage().sql());
-        let (value, _) =
+        let db = self.sql();
+        let (value, alarm) =
             transaction(&self.raw_storage()?, self.raw_storage()?, None, move || work(&db))?;
+        if alarm.is_some() {
+            self.rows.add_alarm();
+        }
         Ok(value)
     }
 

@@ -17,6 +17,7 @@ use crate::decision::{
     PrepareAnswer, ReadAnswer, Sender, Verdict,
 };
 use crate::ingress;
+use crate::schema::TableGroup;
 use crate::{HostError, Note, Part, SqlConn, SqlValue, Token};
 
 /// The primary's job: finish an attempt its request left (prepare, then commit or abort).
@@ -108,7 +109,9 @@ impl Object {
             if let Some(response) = self.check_receipt(conn, command_id, &print)? {
                 return Ok(Applied::new(Hold::Answered(response)));
             }
-            let pending = conn.query(
+            let pending = self.query_in(
+                conn,
+                TableGroup::Decisions,
                 "SELECT 1 FROM gesta_decisions WHERE command_id = ?1 AND state = 'held'",
                 &[command_id.into()],
             )?;
@@ -253,6 +256,7 @@ impl Object {
                 groups,
                 tag,
             };
+            self.ensure(conn, TableGroup::Decisions)?;
             conn.exec(
                 "INSERT INTO gesta_decisions (tx, command_id, decision, plan, state, waiting, at)
                  VALUES (?1, ?2, ?3, ?4, 'held', ?5, ?6)",
@@ -304,6 +308,7 @@ impl Object {
             }
             self.check_storage(conn)?;
             let part = serde_json::to_value(prepare).map_err(HostError::corrupt)?;
+            self.ensure(conn, TableGroup::Decisions)?;
             conn.exec(
                 "INSERT INTO gesta_intents (tx, primary_name, version, part, at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -416,8 +421,12 @@ impl Object {
                 return Ok(Verdict::Aborted);
             }
             self.prepare(conn)?;
-            let rows =
-                conn.query("SELECT state FROM gesta_decisions WHERE tx = ?1", &[tx.into()])?;
+            let rows = self.query_in(
+                conn,
+                TableGroup::Decisions,
+                "SELECT state FROM gesta_decisions WHERE tx = ?1",
+                &[tx.into()],
+            )?;
             let Some(row) = rows.first() else { return Ok(Verdict::Aborted) };
             Ok(match Cols::new(row, "decision").str(0)? {
                 "held" => Verdict::Pending,
@@ -464,7 +473,9 @@ impl Object {
                 return Ok(Applied::new(None));
             }
             self.prepare(conn)?;
-            let rows = conn.query(
+            let rows = self.query_in(
+                conn,
+                TableGroup::Decisions,
                 "SELECT tx FROM gesta_decisions WHERE state = 'held' ORDER BY at, tx LIMIT 1",
                 &[],
             )?;
@@ -497,7 +508,12 @@ impl Object {
                 return Ok(Applied::new(None));
             }
             self.prepare(conn)?;
-            let rows = conn.query("SELECT tx, primary_name FROM gesta_intents LIMIT 1", &[])?;
+            let rows = self.query_in(
+                conn,
+                TableGroup::Decisions,
+                "SELECT tx, primary_name FROM gesta_intents LIMIT 1",
+                &[],
+            )?;
             match rows.first() {
                 Some(row) => {
                     let cols = Cols::new(row, "intent");
@@ -538,6 +554,9 @@ impl Object {
                 return Ok(Vec::new());
             }
             self.prepare(conn)?;
+            if !self.has(conn, TableGroup::Decisions)? {
+                return Ok(Vec::new());
+            }
             let rows = conn.query("SELECT tx, state FROM gesta_decisions ORDER BY tx", &[])?;
             rows.iter()
                 .map(|row| {
@@ -555,6 +574,9 @@ impl Object {
                 return Ok(Vec::new());
             }
             self.prepare(conn)?;
+            if !self.has(conn, TableGroup::Decisions)? {
+                return Ok(Vec::new());
+            }
             let rows = conn.query("SELECT tx FROM gesta_intents ORDER BY tx", &[])?;
             rows.iter().map(|row| Ok(Cols::new(row, "intent").str(0)?.to_string())).collect()
         })
@@ -575,7 +597,12 @@ impl Object {
     ) -> Result<Applied<Note>, HostError> {
         let kit = self.aggregate_kit()?;
         self.prepare(conn)?;
-        let rows = conn.query("SELECT part FROM gesta_intents WHERE tx = ?1", &[tx.into()])?;
+        let rows = self.query_in(
+            conn,
+            TableGroup::Decisions,
+            "SELECT part FROM gesta_intents WHERE tx = ?1",
+            &[tx.into()],
+        )?;
         let Some(row) = rows.first() else { return Ok(Applied::new(Note::Applied)) };
         let prepare: Prepare = Cols::new(row, "intent").decode(0)?;
         if committed && !prepare.part.events.is_empty() {
@@ -609,7 +636,12 @@ impl Object {
             };
             self.persist(conn, current.version, commit, &persisting, now)?;
         }
-        conn.exec("DELETE FROM gesta_intents WHERE tx = ?1", &[tx.into()])?;
+        self.change_in(
+            conn,
+            TableGroup::Decisions,
+            "DELETE FROM gesta_intents WHERE tx = ?1",
+            &[tx.into()],
+        )?;
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[ASK_JOB.into()])?;
         Ok(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? })
     }
@@ -625,7 +657,9 @@ impl Object {
         now: Millis,
     ) -> Result<(), HostError> {
         let state = if committed { "committed" } else { "aborted" };
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Decisions,
             "UPDATE gesta_decisions SET state = ?1 WHERE tx = ?2",
             &[state.into(), plan.tx.as_str().into()],
         )?;
@@ -644,11 +678,21 @@ impl Object {
             )?;
         }
         if plan.parts.len() <= 1 {
-            conn.exec("DELETE FROM gesta_decisions WHERE tx = ?1", &[plan.tx.as_str().into()])?;
+            self.change_in(
+                conn,
+                TableGroup::Decisions,
+                "DELETE FROM gesta_decisions WHERE tx = ?1",
+                &[plan.tx.as_str().into()],
+            )?;
         } else {
             self.schedule_drain(conn, now)?;
         }
-        let held = conn.query("SELECT 1 FROM gesta_decisions WHERE state = 'held' LIMIT 1", &[])?;
+        let held = self.query_in(
+            conn,
+            TableGroup::Decisions,
+            "SELECT 1 FROM gesta_decisions WHERE state = 'held' LIMIT 1",
+            &[],
+        )?;
         if held.is_empty() {
             conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DECIDE_JOB.into()])?;
         }
@@ -661,11 +705,15 @@ impl Object {
         let Ok(Message::Decided { tx, .. }) = serde_json::from_str::<Message>(body) else {
             return Ok(());
         };
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Decisions,
             "UPDATE gesta_decisions SET waiting = waiting - 1 WHERE tx = ?1 AND waiting > 0",
             &[tx.as_str().into()],
         )?;
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Decisions,
             "DELETE FROM gesta_decisions WHERE tx = ?1 AND waiting = 0 AND state != 'held'",
             &[tx.into()],
         )?;
@@ -708,6 +756,9 @@ impl Object {
 
     /// Whether this instance takes part in an undecided attempt: an intent, or a held row.
     pub(super) fn is_held(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
+        if !self.has(conn, TableGroup::Decisions)? {
+            return Ok(false);
+        }
         let rows = conn.query(
             "SELECT EXISTS (SELECT 1 FROM gesta_intents)
                  OR EXISTS (SELECT 1 FROM gesta_decisions WHERE state = 'held')",
@@ -726,7 +777,12 @@ impl Object {
     }
 
     fn intent_tx(&self, conn: &dyn SqlConn) -> Result<Option<String>, HostError> {
-        let rows = conn.query("SELECT tx FROM gesta_intents LIMIT 1", &[])?;
+        let rows = self.query_in(
+            conn,
+            TableGroup::Decisions,
+            "SELECT tx FROM gesta_intents LIMIT 1",
+            &[],
+        )?;
         rows.first().map(|row| Ok(Cols::new(row, "intent").str(0)?.to_string())).transpose()
     }
 
@@ -735,8 +791,12 @@ impl Object {
         conn: &dyn SqlConn,
         tx: &str,
     ) -> Result<Option<(String, DecisionPlan)>, HostError> {
-        let rows =
-            conn.query("SELECT state, plan FROM gesta_decisions WHERE tx = ?1", &[tx.into()])?;
+        let rows = self.query_in(
+            conn,
+            TableGroup::Decisions,
+            "SELECT state, plan FROM gesta_decisions WHERE tx = ?1",
+            &[tx.into()],
+        )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "decision");
         Ok(Some((cols.str(0)?.to_string(), cols.decode(1)?)))

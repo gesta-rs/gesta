@@ -328,15 +328,24 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Control {
-    /// An aggregate instance, for a directory node to list. `moved` when a splitting node hands
-    /// it down to a child. `holding`: the merge targets a new instance holds its deliveries for,
-    /// until its leaf knows their barrier has passed.
+    /// An aggregate instance, for a directory node to list. `moved` when a node that split hands
+    /// it down to a child, having sent it the passes that went by. `holding`: the merge targets a
+    /// new instance holds its deliveries for, until its leaf knows their barrier has passed.
+    /// `since`: when the instance was first written, 0 when unknown. A node that announces itself
+    /// ([`Control::Occupied`]) passes on the oldest it lists.
     List {
         id: String,
         moved: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         holding: Vec<Plan>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        since: u64,
     },
+    /// A directory node at `path` holds something, the oldest of it first written at `since`
+    /// (0: unknown). Sent to its parent the first time, and again whenever `since` gets older.
+    /// The parent stops skipping it, and replays to it each pass it skipped that an instance
+    /// first written at `since` could need: of a rewrite run, also one it answered empty.
+    Occupied { path: String, since: u64 },
     /// Pass `pass` of `target`'s run, sent down the directory to every instance; `from` is
     /// where to report. A `go` pass follows a merge target's discovery: the barrier has passed.
     /// A rewrite run's pass carries the rewrite's `input` ([`Plan::input`]).
@@ -348,8 +357,9 @@ pub enum Control {
         go: bool,
         #[serde(default, skip_serializing_if = "Json::is_null")]
         input: Json,
-        /// Set only when a leaf pokes an instance listed after it served the pass: when it
-        /// served it. A rewrite run skips an instance whose history all came later (by more than
+        /// When the pass was served, set only on a pass sent after the fact: a leaf poking an
+        /// instance listed after it served the pass, or a node replaying a pass to a child it
+        /// skipped. A rewrite run skips an instance whose history all came later (by more than
         /// the clock-drift allowance): it holds nothing from before the run.
         #[serde(default, skip_serializing_if = "is_zero")]
         served: u64,
@@ -408,6 +418,10 @@ pub struct Report {
     /// [`MAX_RUN_FAILURES`] by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<RunFailure>,
+    /// Nothing at or below `from` took part: a directory node that sent the pass to no one. Its
+    /// parent skips it from then on, until it announces itself ([`Control::Occupied`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub empty: bool,
 }
 
 /// The most failures a report carries, and a rewrite run's status lists.

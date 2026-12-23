@@ -12,7 +12,8 @@
 //!
 //! Each request to an object runs in one `transactionSync`: a write and its log entry commit
 //! together, or neither does. `state init` deploys it; the bindings and vars it reads are the
-//! constants below.
+//! constants below. With `GESTA_ROW_LOG` on, each object request that wrote rows logs the line
+//! the domain host logs, `{"gesta":"rows",…}`, for measuring a run under `wrangler dev`.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
@@ -20,6 +21,8 @@
 
 mod sql;
 mod tx;
+
+use std::cell::Cell;
 
 use gesta_state::front::{Route, route};
 use gesta_state::http::{Method, Request as StateRequest, Response as StateResponse};
@@ -45,6 +48,9 @@ pub const FAULT_ROLLBACK_VAR: &str = "GESTA_STATE_FAULT_ROLLBACK";
 /// For tests under `wrangler dev`: the share of object requests (0 to 1) that commit, then answer
 /// 500, as a lost answer would.
 pub const FAULT_LOST_VAR: &str = "GESTA_STATE_FAULT_LOST";
+/// Logs one line per object request that wrote rows, as the domain host does (any value but
+/// empty, `0` or `false`).
+pub const ROW_LOG_VAR: &str = "GESTA_ROW_LOG";
 /// The name of the one index object.
 const INDEX_NAME: &str = "index";
 
@@ -148,14 +154,51 @@ impl Faults {
     }
 }
 
+fn row_log_on(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+/// The domain host's row line (`gesta-cloudflare`'s `rows.rs`), for one request.
+fn row_line(object: &str, rows: u64, fresh: bool) -> Option<String> {
+    if rows == 0 && !fresh {
+        return None;
+    }
+    let object = serde_json::to_string(object).ok()?;
+    Some(format!(
+        r#"{{"gesta":"rows","object":{object},"on":"fetch","rows":{rows},"alarms":0,"fresh":{fresh}}}"#
+    ))
+}
+
+/// Whether `env` turns the row log on.
+fn row_log(env: &Env) -> bool {
+    row_log_on(env.var(ROW_LOG_VAR).ok().map(|v| v.to_string()).as_deref())
+}
+
+/// The row log's name for an object: its id's name, else `fallback`.
+fn object_name(state: &State, fallback: &str) -> String {
+    state.id().name().unwrap_or_else(|| fallback.to_owned())
+}
+
+/// What [`transact`] logs for the row log: the object's name, whether its first request is
+/// still to end, and whether the log is on.
+struct RowLog<'a> {
+    name: String,
+    fresh: &'a Cell<bool>,
+    on: bool,
+}
+
 /// Answer `request` from `handle`, run in one transaction: committed on `Ok`, rolled back and
 /// answered 500 on `Err`.
 fn transact(
     state: &State,
     faults: Faults,
+    log: RowLog<'_>,
     handle: impl FnOnce(&sql::DoSql) -> std::result::Result<StateResponse, SqlError> + 'static,
 ) -> Result<Response> {
     let db = sql::DoSql::new(state.storage().sql());
+    let written = db.written();
     let response = match state.as_raw().storage() {
         Ok(storage) => tx::transaction(&storage, move || {
             let response = handle(&db)?;
@@ -175,6 +218,12 @@ fn transact(
     let response = response.unwrap_or_else(|error| {
         StateResponse::error(500, &ErrorBody::new("internal", error.to_string()))
     });
+    let fresh = log.fresh.replace(false);
+    if log.on
+        && let Some(line) = row_line(&log.name, written.get(), fresh)
+    {
+        worker::console_log!("{line}");
+    }
     to_worker(&response)
 }
 
@@ -183,11 +232,13 @@ fn transact(
 pub struct StateStage {
     state: State,
     env: Env,
+    /// True until the instance's first request ends (the row log).
+    fresh: Cell<bool>,
 }
 
 impl DurableObject for StateStage {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self { state, env, fresh: Cell::new(true) }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -198,7 +249,9 @@ impl DurableObject for StateStage {
         // each request is read at its start.
         let now = worker::Date::now().as_millis();
         let faults = Faults::from_env(&self.env);
-        transact(&self.state, faults, move |db| stage::handle(db, now, &config, &request))
+        let name = object_name(&self.state, "stage");
+        let log = RowLog { name, fresh: &self.fresh, on: row_log(&self.env) };
+        transact(&self.state, faults, log, move |db| stage::handle(db, now, &config, &request))
     }
 }
 
@@ -207,16 +260,48 @@ impl DurableObject for StateStage {
 pub struct StateIndex {
     state: State,
     env: Env,
+    /// True until the instance's first request ends (the row log).
+    fresh: Cell<bool>,
 }
 
 impl DurableObject for StateIndex {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self { state, env, fresh: Cell::new(true) }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
         let request = from_worker(req).await?;
         let faults = Faults::from_env(&self.env);
-        transact(&self.state, faults, move |db| index::handle(db, &request))
+        let log = RowLog {
+            name: object_name(&self.state, INDEX_NAME),
+            fresh: &self.fresh,
+            on: row_log(&self.env),
+        };
+        transact(&self.state, faults, log, move |db| index::handle(db, &request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_wrote_logs_the_hosts_line() {
+        assert_eq!(
+            row_line("bank/m16st", 6, false).as_deref(),
+            Some(
+                r#"{"gesta":"rows","object":"bank/m16st","on":"fetch","rows":6,"alarms":0,"fresh":false}"#
+            )
+        );
+        assert_eq!(row_line("index", 0, false), None);
+        assert!(row_line("index", 0, true).is_some());
+    }
+
+    #[test]
+    fn the_row_log_var_is_read_as_the_hosts() {
+        for (value, on) in [("1", true), ("0", false), ("false", false), ("", false)] {
+            assert_eq!(row_log_on(Some(value)), on, "{value:?}");
+        }
+        assert!(!row_log_on(None));
     }
 }

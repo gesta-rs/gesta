@@ -5,12 +5,13 @@
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Control, Counts, Cx, Envelope, Event, Handles, Json,
-    Message, Migration, Model, Projection, ProjectionOf, SendMeta, Sql, View, ViewOf,
+    Message, Migration, Model, Projection, ProjectionOf, Report, SendMeta, Sql, View, ViewOf,
     bindings::{D1, R2},
     directory::{self, Shape},
 };
 use gesta_host::{
-    CommandRequest, CommandResponse, Cursor, HostError, Note, Object, RunState, SqlConn, Token,
+    CommandRequest, CommandResponse, Cursor, HostError, Note, Object, RunState, SqlConn, SqlValue,
+    Token,
 };
 use gesta_memory::{ArchiveFaults, Bounds, Crash, Explorer, Limits, Memory, SqliteConn, World};
 use serde::{Deserialize, Serialize};
@@ -712,10 +713,435 @@ fn an_empty_leaf_answers_a_pass_and_writes_nothing() {
     let Note::Answered { answers } = answered.value else { panic!("{answered:?}") };
     let [Control::Report { report }] = answers.as_slice() else { panic!("{answers:?}") };
     assert_eq!((report.from.as_str(), report.counts), ("Test.dir:Counter/3f", Counts::default()));
+    assert!(report.empty, "nothing below took part: its parent skips it from now on");
     assert!(db.query("SELECT name FROM sqlite_master", &[]).unwrap().is_empty());
     // An inner node always has children: it records the pass and forwards it.
     let inner = Object::new(model, Address::directory("Counter", "3")).unwrap();
     assert_eq!(inner.receive(&db, &pass, 1_000).unwrap().value, Note::Applied);
+}
+
+const ROOT: &str = "Test.dir:Counter/";
+
+/// Inner node `3`'s child, by its last digit.
+fn child(digit: u32) -> String {
+    format!("Test.dir:Counter/3{digit:x}")
+}
+
+fn pass_message(pass: u64) -> Message {
+    Message::Control {
+        control: Control::Pass {
+            target: "view:Trail".into(),
+            pass,
+            from: ROOT.into(),
+            go: false,
+            input: Json::Null,
+            served: 0,
+        },
+    }
+}
+
+fn report_message(pass: u64, from: &str, sources: u64, empty: bool) -> Message {
+    let report = Report {
+        target: "view:Trail".into(),
+        pass,
+        from: from.into(),
+        counts: Counts { sources, ..Counts::default() },
+        failures: Vec::new(),
+        empty,
+    };
+    Message::Control { control: Control::Report { report } }
+}
+
+fn occupied_message(path: &str, since: u64) -> Message {
+    Message::Control { control: Control::Occupied { path: path.into(), since } }
+}
+
+/// What a node has queued, in order, by target; then the queue is emptied, as if delivered.
+fn delivered(db: &SqliteConn) -> Vec<(String, Control)> {
+    let rows = db.query("SELECT target, body FROM gesta_outbox ORDER BY id", &[]).unwrap();
+    db.exec("DELETE FROM gesta_outbox", &[]).unwrap();
+    rows.into_iter()
+        .map(|row| {
+            let [SqlValue::Text(target), SqlValue::Text(body)] = row.as_slice() else {
+                panic!("{row:?}")
+            };
+            let Message::Control { control } = serde_json::from_str(body).unwrap() else {
+                panic!("{body}")
+            };
+            (target.clone(), control)
+        })
+        .collect()
+}
+
+/// Pass `pass` at a node: `waiting`, `skipped`, `sources`, and whether it finished.
+fn pass_row(db: &SqliteConn, pass: u64) -> (u64, u64, u64, bool) {
+    let rows = db
+        .query(
+            "SELECT waiting, skipped, sources, finished IS NOT NULL FROM gesta_pass
+             WHERE target = 'view:Trail' AND pass = ?1",
+            &[SqlValue::int(pass)],
+        )
+        .unwrap();
+    let [row] = rows.as_slice() else { panic!("{rows:?}") };
+    let int = |at: usize| match row[at] {
+        SqlValue::Integer(n) => u64::try_from(n).unwrap(),
+        ref other => panic!("{other:?}"),
+    };
+    (int(0), int(1), int(2), int(3) == 1)
+}
+
+fn sent_pass(pass: u64, served: u64) -> Control {
+    Control::Pass {
+        target: "view:Trail".into(),
+        pass,
+        from: "Test.dir:Counter/3".into(),
+        go: false,
+        input: Json::Null,
+        served,
+    }
+}
+
+/// Inner node `3` after its first pass, at 1,000: every child but `3f` answered empty.
+fn learned_node() -> (Object, SqliteConn) {
+    let node =
+        Object::new(std::sync::Arc::new(consumers(false)), Address::directory("Counter", "3"))
+            .unwrap();
+    let db = SqliteConn::open_in_memory().unwrap();
+    node.receive(&db, &pass_message(1), 1_000).unwrap();
+    let sent = delivered(&db);
+    assert_eq!(sent.len(), 16, "the first pass goes to every child: {sent:?}");
+    for digit in 0..15 {
+        node.receive(&db, &report_message(1, &child(digit), 0, true), 2_000).unwrap();
+    }
+    node.receive(&db, &report_message(1, &child(15), 1, false), 2_000).unwrap();
+    assert_eq!(pass_row(&db, 1), (0, 0, 1, true));
+    let sent = delivered(&db);
+    let [(to, Control::Report { report })] = sent.as_slice() else { panic!("{sent:?}") };
+    assert_eq!((to.as_str(), report.counts.sources, report.empty), (ROOT, 1, false));
+    (node, db)
+}
+
+#[test]
+fn an_inner_node_skips_the_children_that_answered_empty() {
+    let (node, db) = learned_node();
+    node.receive(&db, &pass_message(2), 100_000).unwrap();
+    assert_eq!(delivered(&db), vec![(child(15), sent_pass(2, 0))]);
+    // Waited for by its bit; the other fifteen recorded as skipped, and no wait row at all.
+    assert_eq!(pass_row(&db, 2), (1 << 15, 0x7fff, 0, false));
+    let waits = db.query("SELECT COUNT(*) FROM gesta_waits", &[]).unwrap();
+    assert_eq!(waits, vec![vec![SqlValue::Integer(0)]]);
+    node.receive(&db, &report_message(2, &child(15), 1, false), 101_000).unwrap();
+    assert_eq!(pass_row(&db, 2), (0, 0x7fff, 1, true));
+}
+
+/// Every child answered empty: the next pass goes to no one, and the node reports `empty`
+/// through its outbox. A redelivered pass is a duplicate, so a report in the reply would be lost
+/// with the acknowledgement.
+#[test]
+fn a_node_whose_children_are_all_skipped_reports_through_its_outbox() {
+    let node =
+        Object::new(std::sync::Arc::new(consumers(false)), Address::directory("Counter", "3"))
+            .unwrap();
+    let db = SqliteConn::open_in_memory().unwrap();
+    node.receive(&db, &pass_message(1), 1_000).unwrap();
+    delivered(&db);
+    for digit in 0..16 {
+        node.receive(&db, &report_message(1, &child(digit), 0, true), 2_000).unwrap();
+    }
+    delivered(&db);
+    assert_eq!(node.receive(&db, &pass_message(2), 100_000).unwrap().value, Note::Applied);
+    assert_eq!(pass_row(&db, 2), (0, 0xffff, 0, true));
+    let sent = delivered(&db);
+    let [(to, Control::Report { report })] = sent.as_slice() else { panic!("{sent:?}") };
+    assert_eq!((to.as_str(), report.pass, report.empty), (ROOT, 2, true));
+    assert_eq!(node.receive(&db, &pass_message(2), 100_500).unwrap().value, Note::Duplicate);
+    assert!(delivered(&db).is_empty());
+}
+
+#[test]
+fn a_skipped_leaf_that_announces_old_history_gets_the_passes_it_missed() {
+    let (node, db) = learned_node();
+    node.receive(&db, &pass_message(2), 100_000).unwrap();
+    delivered(&db);
+    // `35` lists an instance first written long ago: it is sent pass 2, which it missed, with
+    // when the pass was served; pass 1 reached it (it answered empty) and is not sent again. This
+    // node announces itself up in turn.
+    node.receive(&db, &occupied_message("35", 0), 200_000).unwrap();
+    let up = Control::Occupied { path: "3".into(), since: 0 };
+    assert_eq!(delivered(&db), vec![(child(5), sent_pass(2, 100_000)), (ROOT.into(), up)]);
+    assert_eq!(pass_row(&db, 2).1, 0x7fff & !(1 << 5));
+    // Its answer to the replay counts nothing: nobody waits for it.
+    node.receive(&db, &report_message(2, &child(5), 1, false), 201_000).unwrap();
+    assert_eq!(pass_row(&db, 2), (1 << 15, 0x7fff & !(1 << 5), 0, false));
+    assert!(delivered(&db).is_empty());
+    // From now on, every pass goes to it.
+    node.receive(&db, &pass_message(3), 300_000).unwrap();
+    let to: Vec<String> = delivered(&db).into_iter().map(|(to, _)| to).collect();
+    assert_eq!(to, [child(5), child(15)]);
+}
+
+#[test]
+fn a_leaf_first_written_after_a_pass_replays_nothing() {
+    let (node, db) = learned_node();
+    node.receive(&db, &pass_message(2), 100_000).unwrap();
+    delivered(&db);
+    // More than `max_drift` (60 s) after pass 2 began here: written by code that knew its target.
+    node.receive(&db, &occupied_message("36", 160_001), 200_000).unwrap();
+    let up = Control::Occupied { path: "3".into(), since: 160_001 };
+    assert_eq!(delivered(&db), vec![(ROOT.into(), up)]);
+    assert_ne!(pass_row(&db, 2).1 & 1 << 6, 0, "still recorded as skipped");
+    // At `max_drift` exactly, it could need the pass; and it is older than what this node
+    // announced, so the node announces again.
+    node.receive(&db, &occupied_message("37", 160_000), 200_000).unwrap();
+    let up = Control::Occupied { path: "3".into(), since: 160_000 };
+    assert_eq!(delivered(&db), vec![(child(7), sent_pass(2, 100_000)), (ROOT.into(), up)]);
+}
+
+#[test]
+fn a_duplicate_report_changes_neither_the_mask_nor_the_counts() {
+    let (node, db) = learned_node();
+    node.receive(&db, &pass_message(2), 100_000).unwrap();
+    delivered(&db);
+    for _ in 0..2 {
+        node.receive(&db, &report_message(2, &child(15), 2, false), 101_000).unwrap();
+    }
+    assert_eq!(pass_row(&db, 2), (0, 0x7fff, 2, true));
+    let reports = delivered(&db);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+}
+
+#[test]
+fn a_duplicate_announcement_replays_nothing() {
+    let (node, db) = learned_node();
+    node.receive(&db, &pass_message(2), 100_000).unwrap();
+    delivered(&db);
+    node.receive(&db, &occupied_message("35", 0), 200_000).unwrap();
+    assert_eq!(delivered(&db).len(), 2);
+    node.receive(&db, &occupied_message("35", 0), 200_000).unwrap();
+    assert!(delivered(&db).is_empty());
+}
+
+#[test]
+fn an_empty_answer_after_the_announcement_leaves_the_child_occupied() {
+    let node =
+        Object::new(std::sync::Arc::new(consumers(false)), Address::directory("Counter", "3"))
+            .unwrap();
+    let db = SqliteConn::open_in_memory().unwrap();
+    node.receive(&db, &pass_message(1), 1_000).unwrap();
+    delivered(&db);
+    // `30` answered empty, then listed its first instance; its announcement arrives first.
+    node.receive(&db, &occupied_message("30", 1_500), 2_000).unwrap();
+    for digit in 0..15 {
+        node.receive(&db, &report_message(1, &child(digit), 0, true), 3_000).unwrap();
+    }
+    node.receive(&db, &report_message(1, &child(15), 1, false), 3_000).unwrap();
+    delivered(&db);
+    node.receive(&db, &pass_message(2), 100_000).unwrap();
+    let to: Vec<String> = delivered(&db).into_iter().map(|(to, _)| to).collect();
+    assert_eq!(to, [child(0), child(15)]);
+}
+
+#[test]
+fn a_node_that_does_not_exist_ignores_an_announcement() {
+    let node =
+        Object::new(std::sync::Arc::new(consumers(false)), Address::directory("Counter", "3"))
+            .unwrap();
+    let db = SqliteConn::open_in_memory().unwrap();
+    assert_eq!(node.receive(&db, &occupied_message("35", 0), 1_000).unwrap().value, Note::Applied);
+    assert!(db.query("SELECT name FROM sqlite_master", &[]).unwrap().is_empty());
+}
+
+#[test]
+fn a_pass_begun_before_schema_12_finishes_after_the_upgrade() {
+    // Schema 11 is what 0.1 shipped; 9, what came before its lane columns.
+    for schema in [9, 11] {
+        a_pass_begun_at(schema);
+    }
+}
+
+fn a_pass_begun_at(schema: i64) {
+    let model = std::sync::Arc::new(consumers(false));
+    let db = SqliteConn::open_in_memory().unwrap();
+    let node = Object::new(model.clone(), Address::directory("Counter", "3")).unwrap();
+    node.receive(&db, &pass_message(1), 1_000).unwrap();
+    delivered(&db);
+    // As those schemas left it: no bits, a wait row per child.
+    if schema < 11 {
+        for column in ["unavailable_since", "outage_reported"] {
+            db.exec(&format!("ALTER TABLE gesta_lanes DROP COLUMN {column}"), &[]).unwrap();
+        }
+    }
+    db.exec("UPDATE gesta_meta SET schema = ?1", &[SqlValue::Integer(schema)]).unwrap();
+    for statement in [
+        "DELETE FROM gesta_pass",
+        "ALTER TABLE gesta_pass DROP COLUMN waiting",
+        "ALTER TABLE gesta_pass DROP COLUMN skipped",
+        "INSERT INTO gesta_pass (target, pass, parent, began)
+         VALUES ('view:Trail', 1, 'Test.dir:Counter/', 1000)",
+    ] {
+        db.exec(statement, &[]).unwrap();
+    }
+    for digit in 0..16 {
+        db.exec(
+            "INSERT INTO gesta_waits (target, pass, child) VALUES ('view:Trail', 1, ?1)",
+            &[child(digit).into()],
+        )
+        .unwrap();
+    }
+    let node = Object::new(model, Address::directory("Counter", "3")).unwrap();
+    for digit in 0..16 {
+        node.receive(&db, &report_message(1, &child(digit), 1, false), 2_000).unwrap();
+    }
+    assert_eq!(pass_row(&db, 1), (0, 0, 16, true));
+    let sent = delivered(&db);
+    let [(_, Control::Report { report })] = sent.as_slice() else { panic!("{sent:?}") };
+    assert_eq!(report.counts.sources, 16);
+    let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
+    assert_eq!(schema, vec![vec![SqlValue::Integer(12)]]);
+}
+
+/// The leaves under the root (depth 1) that list nothing of `ids`, as a mask.
+fn empty_leaves(ids: &[String]) -> u64 {
+    let shape = small_directory().directory;
+    let occupied: u64 = ids
+        .iter()
+        .map(|id| shape.leaf_path(&directory::hash_of("Counter", id)))
+        .map(|leaf| 1 << u64::from_str_radix(&leaf, 16).unwrap())
+        .fold(0, |mask, bit| mask | bit);
+    0xffff & !occupied
+}
+
+#[test]
+fn a_second_run_skips_empty_leaves_and_backfills_every_instance() {
+    let (memory, events) = histories(4);
+    memory.upgrade(without_projection());
+    memory.backfill("view:Trail").unwrap();
+    memory.settle().unwrap();
+    memory.upgrade(consumers(false));
+    memory.backfill("projection:Adds").unwrap();
+    memory.settle().unwrap();
+    let status = memory.backfill_status("projection:Adds").unwrap();
+    assert_eq!(status.state, RunState::Complete);
+    assert_eq!(status.joined, Counts { sources: 4, events, ..Counts::default() });
+    for n in 0..4 {
+        let expected: Vec<u64> = (1..=n % 3 + 1).collect();
+        assert_eq!(projected(&memory, &format!("c{n}")), expected);
+    }
+    // The second walk went only to the leaves that list something.
+    let ids: Vec<String> = (0..4).map(|n| format!("c{n}")).collect();
+    let root = memory
+        .object_query(
+            &Address::directory("Counter", ""),
+            "SELECT target, waiting, skipped FROM gesta_pass ORDER BY began",
+        )
+        .unwrap();
+    let skipped: Vec<(String, i64)> = root
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [SqlValue::Text(target), SqlValue::Integer(0), SqlValue::Integer(skipped)] => {
+                (target.clone(), *skipped)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let empty = i64::try_from(empty_leaves(&ids)).unwrap();
+    assert_eq!(skipped, [("view:Trail".into(), 0), ("projection:Adds".into(), empty)]);
+    assert_eq!(memory.pending().unwrap(), 0);
+}
+
+/// An instance at a leaf the root learned empty, listed before a walk whose pass the root sends
+/// before the leaf's announcement arrives: the root skips the leaf, then replays the pass to it.
+/// Nothing else would wake the instance: settling runs alarms only.
+#[test]
+fn a_leaf_announced_after_a_walk_skipped_it_gets_the_pass() {
+    let memory = Memory::new(bare(false));
+    memory.set_limits(small_directory()).unwrap();
+    memory.migrate("DB", MIGRATIONS).unwrap();
+    adds(&memory, "a", [1]);
+    memory.settle().unwrap();
+    memory.upgrade(without_projection());
+    memory.backfill("view:Trail").unwrap();
+    memory.settle().unwrap();
+
+    // `x`, at another leaf, lists itself; its leaf's announcement waits in the leaf's outbox.
+    let leaf = |id: &str| small_directory().directory.leaf_path(&directory::hash_of("Counter", id));
+    let x = (0..).map(|n| format!("x{n}")).find(|id| leaf(id) != leaf("a")).unwrap();
+    adds(&memory, &x, [2]);
+    memory.alarm(&counter(&x)).unwrap();
+    assert_eq!(listed(&memory, &leaf(&x)), 1);
+
+    // The projection's walk reaches the root first, which skips `x`'s leaf.
+    memory.upgrade(consumers(false));
+    memory.backfill("projection:Adds").unwrap();
+    memory.alarm(&Address::run("projection:Adds").unwrap()).unwrap();
+    memory.settle().unwrap();
+
+    assert_eq!(projected(&memory, "a"), vec![1]);
+    assert_eq!(projected(&memory, &x), vec![2], "the replayed pass woke {x}");
+    let status = memory.backfill_status("projection:Adds").unwrap();
+    assert_eq!((status.state, status.late), (RunState::Complete, 0), "{status:?}");
+    assert_eq!(memory.pending().unwrap(), 0);
+}
+
+/// History on `a`, the view rolled out and its run settled, so the root learned its empty
+/// leaves. Then `x`, at another leaf, is written by that build, and its listing and its leaf's
+/// announcement race the projection's rollout and walk. Every schedule one deviation from the
+/// default, then walks with a fault and a crash. Whenever the run reads complete, `a`'s history
+/// is applied and no source it knows of is outstanding; in the end, `x`'s is applied too. The
+/// explorer ends by reading every object, which would wake `x` without the replay:
+/// `a_leaf_announced_after_a_walk_skipped_it_gets_the_pass` proves the replay itself.
+#[test]
+fn an_announcement_racing_a_walk_misses_no_history() {
+    let leaf = |id: &str| small_directory().directory.leaf_path(&directory::hash_of("Counter", id));
+    let x = (0..).map(|n| format!("x{n}")).find(|id| leaf(id) != leaf("a")).unwrap();
+    let in_check = x.clone();
+    let explored = Explorer::new(bare(false))
+        .limits(small_directory())
+        .bounds(Bounds { deviations: 1, faults: 0, crashes: 0, depth: 600 })
+        .walks(30, Bounds { deviations: 2, faults: 1, crashes: 1, depth: 600 })
+        .seed(5)
+        .invariant(|memory| {
+            let Ok(status) = memory.backfill_status("projection:Adds") else { return Ok(()) };
+            if status.state != RunState::Complete {
+                return Ok(());
+            }
+            if status.late > 0 {
+                return Err(format!("complete with {} sources outstanding", status.late));
+            }
+            let rows = projected(memory, "a");
+            if rows != [1] {
+                return Err(format!("the run reads complete, and a projected {rows:?}"));
+            }
+            Ok(())
+        })
+        .check(move |memory| {
+            for (id, expected) in [("a", vec![1]), (in_check.as_str(), vec![2])] {
+                let rows = projected(memory, id);
+                if rows != expected {
+                    return Err(format!("{id} projected {rows:?}"));
+                }
+            }
+            let status = memory.backfill_status("projection:Adds").map_err(|e| e.to_string())?;
+            if status.state != RunState::Complete || status.late != 0 {
+                return Err(format!("run {status:?}"));
+            }
+            Ok(())
+        })
+        .explore(|world| {
+            let memory = world.memory();
+            memory.migrate("DB", MIGRATIONS).unwrap();
+            memory.send(&counter("a"), &add("a1", 1)).unwrap();
+            memory.settle().unwrap();
+            memory.upgrade(without_projection());
+            memory.backfill("view:Trail").unwrap();
+            memory.settle().unwrap();
+            world.send(&counter(&x), &add("x2", 2)).unwrap();
+            world.rollout(consumers(false));
+            world.backfill("projection:Adds").unwrap();
+        })
+        .unwrap();
+    println!("announcement racing a walk: {explored}");
+    assert!(explored.schedules > 20, "{explored}");
 }
 
 /// History on two counters, the consumers rolled out, a backfill started, and two new counters

@@ -16,4 +16,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 gesta-state = { workspace = true }
+serde_json = { workspace = true }
 worker = { workspace = true }

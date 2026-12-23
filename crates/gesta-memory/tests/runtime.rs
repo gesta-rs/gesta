@@ -480,9 +480,6 @@ fn schema_10_keeps_lane_backoff_and_stops_without_inventing_an_outage() {
         "ALTER TABLE gesta_lanes DROP COLUMN unavailable_since",
         "ALTER TABLE gesta_lanes DROP COLUMN outage_reported",
         "INSERT INTO gesta_lanes (lane, unavailable, stopped_id) VALUES ('sink:Feed', 4, 17)",
-        "DROP TABLE gesta_outages",
-        "DROP TABLE gesta_close",
-        "DROP TABLE gesta_close_waits",
         "UPDATE gesta_meta SET schema = 10",
     ] {
         db.exec(statement, &[]).unwrap();
@@ -529,10 +526,9 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
         "ALTER TABLE old_receipts RENAME TO gesta_receipts",
         "ALTER TABLE gesta_meta DROP COLUMN hlc",
         "ALTER TABLE gesta_events DROP COLUMN hlc",
-        "DROP TABLE gesta_segments",
-        "DROP TABLE gesta_refold",
+        "DROP TABLE IF EXISTS gesta_segments",
+        "DROP TABLE IF EXISTS gesta_refold",
         "DROP TABLE gesta_routed",
-        "DROP TABLE gesta_key_floor",
         "UPDATE gesta_meta SET schema = 1",
     ] {
         db.exec(statement, &[]).unwrap();
@@ -548,29 +544,25 @@ fn an_object_at_schema_1_is_upgraded_in_place() {
     assert!(!second.token.is_empty());
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
     assert_eq!(schema[0][0], SqlValue::int(u64::from(SCHEMA_VERSION)));
-    // A pre-index object has not been visited by a rotation yet.
-    assert!(db.query("SELECT * FROM gesta_key_floor", &[]).unwrap().is_empty());
-    // v6: the keys of sealed values.
-    let keys = db.query("SELECT COUNT(*) FROM gesta_keys", &[]).unwrap();
-    assert_eq!(keys[0][0], SqlValue::int(0));
-    // v7: decisions and intents, a counter of attempts, and the parts of a decision's receipt.
+    // v7: a counter of attempts, and the parts of a decision's receipt.
     let attempts = db.query("SELECT attempts FROM gesta_meta", &[]).unwrap();
     assert_eq!(attempts[0][0], SqlValue::int(0));
-    let held = db.query(
-        "SELECT (SELECT COUNT(*) FROM gesta_decisions) + (SELECT COUNT(*) FROM gesta_intents)",
-        &[],
-    );
-    assert_eq!(held.unwrap()[0][0], SqlValue::int(0));
     let parts = db.query("SELECT parts FROM gesta_receipts WHERE command_id = 'two'", &[]);
     assert_eq!(parts.unwrap()[0][0], SqlValue::Text(String::new()));
-    // v8: a floor and a count of rewrites, both 0, and nothing queued or rewritten.
+    // v8: a floor and a count of rewrites, both 0.
     let meta = db.query("SELECT floor, rewrites FROM gesta_meta", &[]).unwrap();
     assert_eq!(meta[0], [SqlValue::int(0), SqlValue::int(0)]);
-    let rewrites = db.query(
-        "SELECT (SELECT COUNT(*) FROM gesta_rewrites) + (SELECT COUNT(*) FROM gesta_garbage)",
-        &[],
-    );
-    assert_eq!(rewrites.unwrap()[0][0], SqlValue::int(0));
+    // The tables of keys (v6), decisions (v7), rewrites (v8) and a rotation's fence (v10) wait
+    // for their first write.
+    let lazy = db
+        .query(
+            "SELECT name FROM sqlite_master WHERE name IN ('gesta_keys', 'gesta_decisions',
+             'gesta_intents', 'gesta_rewrites', 'gesta_garbage', 'gesta_segments',
+             'gesta_key_floor')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(lazy, Vec::<Vec<SqlValue>>::new());
     // Each staged row is in the lane to its target, none of them local.
     let lanes = object.lanes(&db).unwrap();
     assert!(lanes.iter().any(|(lane, _)| lane == "Test.view:Sum/all"), "{lanes:?}");

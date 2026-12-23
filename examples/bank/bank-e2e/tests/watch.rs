@@ -7,6 +7,8 @@
 //!   200 watchers also sees the cap refuse one more.
 //! - `BANK_WATCH_DEPOSITS` (default 150): the deposits an account's replay reads back. With
 //!   `BANK_ARCHIVE_KEEP` and `BANK_SEGMENT_ROWS` small at deploy, most come from the archive.
+//! - `BANK_WATCH_REDEPLOY`: seconds to hold two watches while the stage is deployed again by
+//!   hand. Without it, that test is skipped.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -372,5 +374,67 @@ async fn two_hundred_watchers_of_one_key_each_see_a_deposit() {
         let refused = bank.watch_view::<AccountSummary>(&id).await.unwrap_err();
         assert_eq!((refused.status(), refused.retryable()), (503, true), "{refused}");
         assert_eq!(refused.defer(), Some(1_000), "{refused}");
+    }
+}
+
+/// A summary watch and an events watch held while the stage is deployed again
+/// (`BANK_WATCH_REDEPLOY`: the seconds to wait for it). Prints each close the watchers saw, in
+/// order (1001 going away, 1006 dropped, 4001 aged out), and checks every deposit made meanwhile
+/// reached both, without a gap.
+#[tokio::test]
+#[ignore = "needs the bank Worker running, and a deploy while it runs"]
+async fn watches_resume_across_a_redeploy() {
+    let Some(wait) = knob("BANK_WATCH_REDEPLOY") else {
+        println!("skipped: BANK_WATCH_REDEPLOY is not set");
+        return;
+    };
+    let bank = bank();
+    let id = opened(&bank, "redeploy").await;
+    let mut state = bank.watch_view::<AccountSummary>(&id).await.unwrap();
+    let mut events = bank.watch_events::<Account>(&id).await.unwrap();
+    let mut versions = vec![next_state::<Summary>(&mut state).await.version];
+    let (mut seen, _, _) = events_until(&mut events, |events, _| events.len() >= 2).await;
+    println!("watching {id}: deploy the stage again now (waiting up to {wait} s)");
+    let deadline = Instant::now() + Duration::from_secs(wait);
+    let (mut closes, mut deposits) = (Vec::new(), 0u64);
+    // Done once each watcher has seen a close that is not its maximum age's.
+    let redeployed = |closes: &[(String, u16, String)]| {
+        ["state", "events"]
+            .iter()
+            .all(|label| closes.iter().any(|(seen, code, _)| seen == label && *code != 4001))
+    };
+    while Instant::now() < deadline && !redeployed(&closes) {
+        deposit(&bank, &id, 1).await;
+        deposits += 1;
+        versions.push(next_state::<Summary>(&mut state).await.version);
+        let through = 2 + deposits;
+        let (more, _, _) = events_until(&mut events, |events, _| {
+            events.last().is_some_and(|(position, _)| *position >= through)
+        })
+        .await;
+        seen.extend(more);
+        note(&mut closes, "state", state.closed());
+        note(&mut closes, "events", events.closed());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    println!("closes seen, in order: {closes:?}");
+    if !redeployed(&closes) {
+        // On Cloudflare a deploy restarts the objects and keeps their hibernated sockets.
+        println!(
+            "no close but a maximum age's in {wait} s, over {deposits} deposits: the sockets \
+             outlived the deploy, or none happened (the tail's fresh lines tell which)"
+        );
+    }
+    assert!(versions.windows(2).all(|w| w[0] < w[1]), "{versions:?}");
+    assert_contiguous(&seen, 0);
+    assert_eq!(seen.last().map(|(position, _)| *position), Some(2 + deposits));
+}
+
+/// Note a watcher's latest close, unless it is the one already noted for that watcher.
+fn note(closes: &mut Vec<(String, u16, String)>, label: &str, closed: Option<(u16, &str)>) {
+    let Some((code, reason)) = closed else { return };
+    let close = (label.to_owned(), code, reason.to_owned());
+    if closes.iter().rev().find(|(seen, _, _)| seen == label) != Some(&close) {
+        closes.push(close);
     }
 }

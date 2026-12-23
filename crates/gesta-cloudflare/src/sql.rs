@@ -3,15 +3,24 @@ use std::{cell::Cell, rc::Rc};
 use gesta_host::{Row, SqlConn, SqlError, SqlValue};
 use worker::{SqlStorage, SqlStorageValue};
 
+use crate::rows::RowCount;
+
 /// [`SqlConn`] over a Durable Object's SQLite storage (`ctx.storage.sql`).
 pub struct DoSql {
     sql: SqlStorage,
     written: Rc<Cell<u64>>,
+    /// The host's count for the row log, when the host built it.
+    count: Option<Rc<RowCount>>,
 }
 
 impl DoSql {
     pub fn new(sql: SqlStorage) -> Self {
-        Self { sql, written: Rc::default() }
+        Self { sql, written: Rc::default(), count: None }
+    }
+
+    /// Like [`DoSql::new`], adding each statement's rows to `count` as well.
+    pub(crate) fn counted(sql: SqlStorage, count: Rc<RowCount>) -> Self {
+        Self { sql, written: Rc::default(), count: Some(count) }
     }
 
     /// The rows its statements have written so far (each cursor's `rowsWritten`). Shared, so
@@ -35,6 +44,9 @@ impl SqlConn for DoSql {
         // Final once the cursor is read to its end.
         let written = u64::try_from(cursor.rows_written()).unwrap_or(u64::MAX);
         self.written.set(self.written.get().saturating_add(written));
+        if let Some(count) = &self.count {
+            count.add_rows(written);
+        }
         Ok(rows)
     }
 

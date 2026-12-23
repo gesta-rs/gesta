@@ -98,6 +98,10 @@ buckets, Secrets Store secrets (put in the local store) and vars the stack decla
 .gesta/dev/STAGE/ (another Worker than the default: .gesta/dev/STAGE/workers/FQN/) and touches
 nothing in the account. A stack that references other stages
 reads their outputs from the store --state or GESTA_STATE names, as deploy does.
+wrangler runs with GESTA_ROW_LOG on: each Durable Object call that writes rows logs a line, and
+dev keeps their totals in rows.json beside the rendered config, by object type and entry point,
+written each second while lines arrive. Ctrl-C stops wrangler, then dev prints the totals and
+exits with wrangler's status.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.
 ```
 
@@ -191,6 +195,29 @@ The Worker's admin routes must be on (GESTA_ADMIN). If the program names an admi
 `directory seed` needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, to list the Durable
 Objects; `backfill` needs only the Worker. Neither prints the Worker's URL. See
 [Backfill](/concepts/backfill/#runs).
+
+## Usage on the free plan
+
+`usage` reads what the account used on one UTC day, beside the free plan's daily limits:
+
+{/* generated:begin usage */}
+
+```text
+usage: <program> usage [--date YYYY-MM-DD] [--stage STAGE] [--state STORE] [--color WHEN]
+
+Print what the account used on one UTC day: today, unless --date names another of the last 31.
+It gives Durable Object and D1 rows written and read, and Hyperdrive queries, each beside the free
+plan's daily limit and what is left. Cloudflare's analytics trail by up to an hour, and within an
+hour of a stage's destroy they drop every Durable Object row it wrote, past days' included: add
+the rows of stages destroyed that day yourself. --stage adds the stage's share, from the
+namespaces, databases and configs its state records (read from the store --state or GESTA_STATE
+names). It needs CLOUDFLARE_API_TOKEN, with Account Analytics: Read, and CLOUDFLARE_ACCOUNT_ID. It
+prints figures only, never an id.
+```
+
+{/* generated:end usage */}
+
+[The free plan](/guides/free-plan/) uses it to gate and observe each day's runs.
 
 ## The state Worker
 

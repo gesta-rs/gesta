@@ -2,7 +2,7 @@ use std::{
     any::Any,
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::Arc,
@@ -490,10 +490,18 @@ impl Slot {
                 }
                 self.record_point();
                 self.push_watches();
-                Ok(applied.value)
+                // Memory is for tests: a group created too late fails the call that healed it,
+                // where a retried delivery would hide it.
+                match self.object.take_healed() {
+                    Some(table) => Err(HostError::Healed {
+                        object: self.object.name().to_string(),
+                        table: table.to_string(),
+                    }),
+                    None => Ok(applied.value),
+                }
             }
             Err(error) => {
-                self.object.invalidate();
+                self.object.rolled_back(&error);
                 Err(error)
             }
         }
@@ -1568,12 +1576,12 @@ impl Inner {
                 let model = self.model.clone();
                 let limits = self.limits;
                 match host(model.clone(), object, limits, &self.vault) {
+                    // It keeps its sockets, as a deploy on Cloudflare keeps them.
                     Ok(next) => {
                         let slot = self.slot(object)?;
                         slot.object = next;
                         slot.model = model;
                         slot.next = None;
-                        slot.drop_connections();
                     }
                     // The new build no longer hosts it: orphaned, as on Cloudflare.
                     Err(_) => {
@@ -2305,9 +2313,11 @@ impl Memory {
 
     /// Deploy a new version of the model over the same storage. Objects it no longer hosts are
     /// orphaned, as a removed consumer's Durable Objects are on Cloudflare: kept, unreachable,
-    /// and found as they were by a later build that hosts them again. Every socket is dropped
-    /// (`1006`), as a Worker reload drops hibernated sockets. The new build loads only its
-    /// declared vault roots and starts with an empty sealing cache. The holder index survives.
+    /// and found as they were by a later build that hosts them again. An object the new build
+    /// hosts keeps its sockets, as a deploy on Cloudflare keeps hibernated sockets: each keeps
+    /// its attachment, cursor and deadline alike, and hears the new build's next pass. An
+    /// orphan's sockets are dropped (`1006`). The new build loads only its declared vault roots
+    /// and starts with an empty sealing cache. The holder index survives.
     pub fn upgrade(&self, model: Model) {
         let mut inner = self.inner.borrow_mut();
         let model = Arc::new(model);
@@ -2318,7 +2328,6 @@ impl Memory {
         let orphans = std::mem::take(&mut inner.orphans);
         for (name, mut slot) in objects.into_iter().chain(orphans) {
             slot.next = None;
-            slot.drop_connections();
             match host(model.clone(), &name, limits, &vault) {
                 Ok(object) => {
                     slot.object = object;
@@ -2326,6 +2335,7 @@ impl Memory {
                     inner.objects.insert(name, slot);
                 }
                 Err(_) => {
+                    slot.drop_connections();
                     slot.object.unload_vault();
                     inner.orphans.insert(name, slot);
                 }
@@ -2744,6 +2754,29 @@ impl Memory {
         let name = inner.model.object_name(target);
         let slot = inner.slot(&name)?;
         Ok(slot.db.query(sql, &[])?)
+    }
+
+    /// Create the group that holds `table` at an object, as its first write to the table would:
+    /// for tests that seed the table with [`Memory::object_query`].
+    pub fn ensure_table(&self, target: &Address, table: &str) -> Result<(), HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let slot = inner.slot(&name)?;
+        slot.object.ensure_table(&slot.db, table)
+    }
+
+    /// Each object's tables, by the object's name: for tests of what each kind creates.
+    pub fn tables(&self) -> Result<BTreeMap<String, BTreeSet<String>>, HostError> {
+        let inner = self.inner.borrow();
+        let mut tables = BTreeMap::new();
+        for (name, slot) in &inner.objects {
+            let rows = slot
+                .db
+                .query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", &[])?;
+            let names = rows.iter().filter_map(|row| row.first()?.as_str()).map(str::to_string);
+            tables.insert(name.clone(), names.collect());
+        }
+        Ok(tables)
     }
 
     /// Every place Memory stores `needle` as text, for plaintext scans: each object's tables

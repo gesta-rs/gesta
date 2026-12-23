@@ -42,18 +42,39 @@ impl Slot {
         self.sockets.iter().any(|sock| sock.closed.is_none())
     }
 
-    /// Record the state at the object's point, while it is watched ([`Memory::state_at`]).
+    /// Record the state at the object's point, while it is watched ([`Memory::state_at`]): what
+    /// a read would answer, and the point after that read. A read of a view the build must
+    /// refold refolds it inline, so the point is read second, and the oracle's read is rolled
+    /// back: it records the new revision without refolding the key before a request would.
     pub(super) fn record_point(&mut self) {
         if !self.watched() {
             return;
         }
-        let read = self.read(|db, object| Ok((object.watch_point(db)?, object.read(db)?)));
+        let read = self.peek(|db, object| {
+            let snapshot = object.read(db)?;
+            Ok((object.watch_point(db)?, snapshot))
+        });
         if let Ok((point, snapshot)) = read {
             self.points.insert((point.rev, snapshot.version), snapshot.state);
         }
     }
 
-    /// Drop every socket's connection, as a deploy does.
+    /// `f` in a transaction that is always rolled back: an observer's read, which must not
+    /// change what it observes.
+    fn peek<T>(
+        &mut self,
+        f: impl FnOnce(&SqliteConn, &Object) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.db.begin()?;
+        let result = catch_unwind(AssertUnwindSafe(|| f(&self.db, &self.object)))
+            .unwrap_or_else(|panic| Err(HostError::Panicked(panic_message(panic.as_ref()))));
+        let _ = self.db.rollback();
+        // Nothing it wrote stayed, a heal included: the object must not think otherwise.
+        self.object.rolled_back(&HostError::Corrupt("an observer's read is rolled back".into()));
+        result
+    }
+
+    /// Drop every socket's connection, as a build that no longer hosts the object does.
     pub(super) fn drop_connections(&mut self) {
         for sock in &mut self.sockets {
             sock.closed.get_or_insert_with(|| (LOST, String::new()));
@@ -183,11 +204,17 @@ impl Slot {
         match result {
             Ok(value) => {
                 self.db.commit()?;
-                Ok(value)
+                match self.object.take_healed() {
+                    Some(table) => Err(HostError::Healed {
+                        object: self.object.name().to_string(),
+                        table: table.to_string(),
+                    }),
+                    None => Ok(value),
+                }
             }
             Err(error) => {
                 let _ = self.db.rollback();
-                self.object.invalidate();
+                self.object.rolled_back(&error);
                 Err(error)
             }
         }
@@ -410,7 +437,7 @@ impl Watcher<'_> {
         None
     }
 
-    /// Drop the connection, as a lost network or a deploy does; frames not yet read are lost.
+    /// Drop the connection, as a lost network does; frames not yet read are lost.
     pub fn disconnect(&mut self) {
         if let Some(id) = self.id.take() {
             self.memory.inner.borrow_mut().drop_socket(&self.name, id);

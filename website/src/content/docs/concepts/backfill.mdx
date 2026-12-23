@@ -162,9 +162,11 @@ A revision bump (`REV`) rebuilds each key from its own inbox, not through backfi
   partition it, by day, region or hash, and sum the parts on read.
 - Every event a consumer receives is a write, in the source's outbox and at the consumer. On the
   Workers free plan, Durable Objects may write 100,000 rows a day across the account; past that,
-  writes are refused with `503` until 00:00 UTC. The bank writes about 360 rows for an account's
-  history, about 36 per command, so a free account can write the history of under 300 of its
-  accounts a day, before any backfill.
+  writes are refused with `503` until 00:00 UTC. In the bank, sending one event to one consumer
+  writes about 7 rows at the account. A view keyed by its source writes about 8 more to take it, and
+  a merged view about 13. An account of 8 commands, archived early, wrote about 1,230 rows, and its
+  backfill into four consumers about 820 more: a free day holds fewer than 50 such accounts.
+  [The free plan](/guides/free-plan/) shows how to measure your own.
 
 A read of a key during backfill returns what the key has applied so far. A read after a
 [consistency token](/concepts/consistency-tokens/) waits until the token's events are applied, which

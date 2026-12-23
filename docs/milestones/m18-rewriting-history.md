@@ -193,7 +193,7 @@ Results:
   quota to spare (stage `m18`): deploy the base build with archive knobs 4 and 5, 50 accounts with
   notes, then the `sealed-notes` build, the `SealNotes` run and the delete; the other suites past
   the run's window; D1 and R2 scanned through the REST API for the marker; destroy, and nothing with
-  the prefix left.
+  the prefix left. It ran on 2026-12-22 with 10 accounts and passed: [M16's record](m16-real-account.md).
 
 Decisions and deviations:
 - **Chosen with the user:** one instance per rewrite, plus a run over a type; a delete per instance,

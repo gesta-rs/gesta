@@ -59,7 +59,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   (live events wait for a merge) or live. Projections and `keyed_by_source()` views stream
   history; other views **merge** it, in `(stamp, stream, seq)` order.
 - **Directory**: a tree of objects per aggregate type that every instance lists itself in. A
-  consumer's **run** walks it in passes until every instance has delivered its history.
+  consumer's **run** walks it in passes until every instance has delivered its history. A walk
+  skips a child that answered `empty` until it announces itself (`Occupied`), and the parent then
+  replays the passes it skipped.
 - **Explorer**: runs a scenario in memory under every schedule within bounds, and checks each.
 - **Saga**: a process at a key that an event starts. It keeps state, sends commands, hears each
   one's reply or rejection once, sets timers, and finishes. **Timer**: a named, durable wake-up an
@@ -120,6 +122,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 - **Rewrite run**: one rewrite of every instance of a type, a pass down the directory
   (`{Model}.run:rewrite/{Rewrite}.{run}`), started by `POST /_gesta/rewrite/{rewrite}?run=` or
   `rewrite start`. Each instance rewrites under the reserved id `~run:{Rewrite}.{run}`.
+- **Table group**: tables an object creates together. A kind's eager groups come at its first write,
+  each lazy group before the first write to it (`Object::ensure`), and a read of an absent group
+  finds nothing. A new table joins a group in `schema.rs`.
 - **Generation**: an archived segment is never changed in place. A rewrite writes the next
   generation's key (`….g{n}.jsonl`), swaps it into `gesta_segments`, and queues the old key in
   `gesta_garbage`, deleted once R2 confirms.
@@ -333,7 +338,8 @@ Chaos: add `--var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to `wrangle
 `--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/gesta-conformance/tests/scale.rs`
 (its docs list the `SCALE_*` knobs).
 
-**3. The real account** (needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `BANK_ACCESS_KEY` for the bank)
+**3. The real account** (needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and for an unsealed
+bank stage `BANK_ACCESS_KEY`, `BANK_VAULT_ROOT` and `BANK_TOKEN_KEY`; read `usage` before and after)
 
 ```bash
 cargo run -p bank-infra -- deploy --stage <stage> --yes
@@ -348,6 +354,8 @@ Footguns:
   grows by hundreds of MB and slows the run several times over.
 - Pass the port to `dev` (`bank-infra dev --port 8788`), not after `--`: `dev` already sets one.
 - Use `--persist-to <dir>` to keep (or isolate) local state between `wrangler dev` runs.
+- `bank-infra dev --worker recorder` builds the bank's Worker too, into the same `build/`: give
+  both `dev`s the same `BANK_FEATURES` and `BANK_POSTGRES_LOCAL`, or the last build runs.
 - A first deploy's workers.dev URL can answer 404 for a few seconds while the route propagates.
 
 # Cloudflare account safety
@@ -366,6 +374,8 @@ Footguns:
 - **The account is on the free plan**: 100,000 Durable Object rows written a day, account-wide, and
   writes are refused for the rest of the day past it. Measure a run under `wrangler dev` first; it
   must fit one day with room to spare (under 50,000 rows). Work that needs more waits for a paid plan.
+  `usage` trails by up to an hour and leaves out destroyed stages: read a stage's rows before its
+  destroy, and count them against the day yourself.
 - Never commit `.env`, `.dev.vars`, access keys or `.gesta/` state.
 
 # Keeping docs current
@@ -453,8 +463,9 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   `docs/superpowers/specs/`, built on a branch named `m<N>-<slug>`, verified up the ladder, and closed
   before merging with its record, `docs/milestones/m<N>-<slug>.md`. PLAN.md keeps the decisions and
   what comes next, never a milestone's results.
-- `main` moves by fast-forward and is pushed to `origin`, the public repository
-  `github.com/gesta-rs/gesta`. Never force-push it. Other branches stay local unless asked.
+- `main` moves only through pull requests on `origin`, the public repository
+  `github.com/gesta-rs/gesta`: the crates are released from it. Never commit, merge or push to it
+  directly, and never force-push it. Other branches stay local unless asked.
 - Commit and push only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are
   short and imperative. The body says what changed and how it was verified.
 - The repository is public: commits use a GitHub noreply address as `user.email`, never a personal

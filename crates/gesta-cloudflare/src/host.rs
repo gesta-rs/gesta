@@ -23,7 +23,7 @@ use gesta_host::{
 use serde::{Serialize, de::DeserializeOwned};
 use worker::{
     Date, Delay, Env, Method, ObjectNamespace, Request, Response, State, console_error,
-    console_warn, js_sys, worker_sys::DurableObjectStorage,
+    console_log, console_warn, js_sys, worker_sys::DurableObjectStorage,
 };
 
 use crate::{
@@ -37,6 +37,7 @@ use crate::{
         error_response, json_response,
     },
     queues,
+    rows::{On, RowCount, row_line},
     sql::DoSql,
     tx::{set_alarm, transaction},
     vault,
@@ -81,6 +82,10 @@ pub struct Host {
     floor: Cell<Option<Option<Millis>>>,
     /// The alarm this instance set last (`Some(None)`: none pending), or `None` if unknown.
     armed: Cell<Option<Option<Millis>>>,
+    /// Rows and alarms since the last call ended, for the row log ([`crate::rows`]).
+    rows: Rc<RowCount>,
+    /// True until the instance's first call ends.
+    fresh: Cell<bool>,
 }
 
 // `panic = "unwind"` builds (`worker-build --panic-unwind`) require the exported class to be
@@ -92,7 +97,8 @@ pub struct Host {
 // - `draining` is reset by `DrainLease`'s `Drop`, which runs while unwinding;
 // - `again` is a hint, reset at the start of every lap;
 // - `deliveries` only counts and wakes: a stale count or waker costs a spurious re-check;
-// - `floor` and `armed` are hints: a stale one costs an early alarm or one more `setAlarm`.
+// - `floor` and `armed` are hints: a stale one costs an early alarm or one more `setAlarm`;
+// - `rows` and `fresh` only count: a panic misattributes at most one call's rows.
 impl std::panic::UnwindSafe for Host {}
 impl std::panic::RefUnwindSafe for Host {}
 
@@ -190,6 +196,8 @@ impl Host {
             deliveries: Deliveries::default(),
             floor: Cell::new(None),
             armed: Cell::new(None),
+            rows: Rc::default(),
+            fresh: Cell::new(true),
         }
     }
 
@@ -200,15 +208,24 @@ impl Host {
     }
 
     pub async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
-        match self.dispatch(&mut req).await {
+        let response = match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),
             Err(failure) => failure.respond(),
-        }
+        };
+        self.log_rows(On::Fetch);
+        response
+    }
+
+    /// Drain the outbox, then log what the alarm wrote.
+    pub async fn alarm(&self) -> worker::Result<Response> {
+        let response = self.drain_alarm().await;
+        self.log_rows(On::Alarm);
+        response
     }
 
     /// Drain the outbox: deliver due lanes, record the outcome, repeat while it makes progress.
     /// Never fails: a failed drain re-arms the alarm and logs.
-    pub async fn alarm(&self) -> worker::Result<Response> {
+    async fn drain_alarm(&self) -> worker::Result<Response> {
         // One drain at a time per object. If another alarm arrives meanwhile, the running drain
         // takes another lap instead of the two planning the same rows.
         // This alarm fired: none is pending until something sets one.
@@ -237,7 +254,10 @@ impl Host {
             console_error!("{}: alarm failed: {}", self.label(), failure.describe());
             let at = now() + DRAIN_RETRY_MS;
             match self.raw_storage().and_then(|raw| set_alarm(&raw, at).map_err(Failure::Host)) {
-                Ok(()) => self.armed.set(Some(Some(at))),
+                Ok(()) => {
+                    self.rows.add_alarm();
+                    self.armed.set(Some(Some(at)));
+                }
                 Err(error) => {
                     console_error!(
                         "{}: cannot re-arm the alarm: {}",
@@ -721,7 +741,7 @@ impl Host {
     ) -> Result<(T, bool), Failure> {
         let object = self.object()?;
         let floor = self.watch_floor();
-        let db = DoSql::new(self.state.storage().sql());
+        let db = self.sql();
         let written = db.written();
         let storage = self.raw_storage()?;
         let alarms = self.raw_storage()?;
@@ -729,12 +749,20 @@ impl Host {
         let result = transaction(&storage, alarms, floor, move || work(&db, &inner)).map(
             |(value, alarm)| {
                 if let Some(at) = alarm {
+                    self.rows.add_alarm();
                     self.armed.set(Some(Some(at)));
                 }
                 value
             },
         );
         let warnings = object.take_warnings();
+        if let (Ok(_), Some(table)) = (&result, object.take_healed()) {
+            console_warn!(
+                "{}: {table} was missing, so this call created every table: a group created \
+                 too late",
+                self.label()
+            );
+        }
         if result.is_ok() && warnings.dropped_marks > 0 {
             console_warn!(
                 "{}: dropped {} marks over the cap of {}: causal order for their targets is no \
@@ -761,14 +789,17 @@ impl Host {
         }
         if let Err(error) = &result {
             // Rolled back: cached schema state may be stale.
-            object.invalidate();
+            object.rolled_back(error);
             if matches!(error, HostError::Refolding { .. }) {
                 // The refold runs in the background; its job must outlive the rollback.
-                let (db, at) = (DoSql::new(self.state.storage().sql()), now());
+                let (db, at) = (self.sql(), now());
                 let inner = object.clone();
                 let (storage, alarms) = (self.raw_storage()?, self.raw_storage()?);
                 match transaction(&storage, alarms, floor, move || inner.schedule_refold(&db, at)) {
-                    Ok((_, Some(at))) => self.armed.set(Some(Some(at))),
+                    Ok((_, Some(at))) => {
+                        self.rows.add_alarm();
+                        self.armed.set(Some(Some(at)));
+                    }
                     Ok((_, None)) => {}
                     Err(error) => {
                         console_error!("{}: cannot schedule the refold: {error}", self.label())
@@ -1177,7 +1208,7 @@ impl Host {
                 return Ok(None);
             }
             Some(name) => Object::from_name(model, &name)?,
-            None => match Object::stored(model, &DoSql::new(self.state.storage().sql()))? {
+            None => match Object::stored(model, &self.sql())? {
                 Some(object) => object,
                 None => return Ok(None),
             },
@@ -1286,5 +1317,33 @@ impl Host {
 
     fn label(&self) -> String {
         self.state.id().name().unwrap_or_else(|| self.state.id().to_string())
+    }
+
+    /// A connection to the object's database whose statements count toward the row log.
+    fn sql(&self) -> DoSql {
+        DoSql::counted(self.state.storage().sql(), self.rows.clone())
+    }
+
+    /// The object's name for the row log: its id's name, else, for an instance reached by id,
+    /// the name its database holds once loaded.
+    fn row_name(&self) -> String {
+        let loaded = self.object.try_borrow().ok().and_then(|object| object.clone());
+        match loaded {
+            Some(object) => object.name().to_owned(),
+            None => self.label(),
+        }
+    }
+
+    /// Take what this call wrote and, with `GESTA_ROW_LOG` on, log it. A socket handler writes
+    /// nothing, so it leaves the count to the fetch or alarm it may have interleaved with, and
+    /// logs only an instance's first call.
+    fn log_rows(&self, on: On) {
+        let counted = if on == On::Socket { (0, 0) } else { self.rows.take() };
+        let fresh = self.fresh.replace(false);
+        if self.config.row_log
+            && let Some(line) = row_line(&self.row_name(), on, counted, fresh)
+        {
+            console_log!("{line}");
+        }
     }
 }

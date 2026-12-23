@@ -52,6 +52,10 @@
 //! `GESTA_WATCH_MAX_AGE_MS` (at least 1,000), and `BANK_WATCH_MAX_SOCKETS` lowers the cap of
 //! `GESTA_WATCH_MAX_SOCKETS` (1,000 per object).
 //!
+//! For measuring a run: `BANK_ROW_LOG=1` turns on `GESTA_ROW_LOG` in the bank and the recorder,
+//! so each Durable Object call that writes rows logs a line (`wrangler tail` shows them). `dev`
+//! turns it on without it.
+//!
 //! The stack also holds the recorder (`recorder/index.js`), a JavaScript Worker with one
 //! Durable Object that keeps what `Feed` posts, behind the same access key. The bank's Worker
 //! reaches it through `BANK_RECORDER_URL`. Under `dev` the bank is the Worker `dev` runs; run
@@ -109,6 +113,9 @@ fn bank(stack: &mut Stack) {
         .workers_dev(true);
     if let Some(key) = &key {
         recorder = recorder.secret("RECORDER_KEY", key.clone());
+    }
+    if let Ok(value) = std::env::var("BANK_ROW_LOG") {
+        recorder = recorder.var("GESTA_ROW_LOG", value);
     }
     let recorder = stack.add("recorder", recorder);
     let recorder_url: Input<String> = match stack.is_dev() {
@@ -237,6 +244,12 @@ fn bank(stack: &mut Stack) {
         }
     }
     // ANCHOR_END: watch-knobs
+    // ANCHOR: row-log
+    // Measuring a run on the account: every object call that writes rows logs a line.
+    if let Ok(value) = std::env::var("BANK_ROW_LOG") {
+        worker = worker.var("GESTA_ROW_LOG", value);
+    }
+    // ANCHOR_END: row-log
     // ANCHOR: dev-vars
     if stack.is_dev() {
         // Retry fast, so tests under injected faults converge in seconds.

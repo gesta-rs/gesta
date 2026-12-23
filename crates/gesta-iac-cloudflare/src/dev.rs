@@ -11,8 +11,9 @@
 //! environment, never to a file. For a model, `dev` makes and keeps any unbound signing key in
 //! `token-key` and vault root in `vault-root`. It then applies the migrations to the local databases,
 //! puts each Secrets Store secret's value in the local store (`wrangler secrets-store secret
-//! create`, the value on stdin) and runs `wrangler dev`. Local state lives in the Worker's
-//! directory, under `state`. Nothing in the account is touched.
+//! create`, the value on stdin) and runs `wrangler dev`, with `GESTA_ROW_LOG` on. It relays
+//! wrangler's output unchanged and keeps the rows lines' totals in `rows.json` ([`crate::rows`]).
+//! Local state lives in the Worker's directory, under `state`. Nothing in the account is touched.
 
 use std::{
     io::{IsTerminal, Write as _},
@@ -30,7 +31,10 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::{
     Api, Binding, D1Database, Hyperdrive, MigrationFile, Opener, Queue, QueueConsumer, R2Bucket,
-    SecretsStore, Source, StoreSecret, WorkerScript, api::set, providers,
+    SecretsStore, Source, StoreSecret, WorkerScript,
+    api::set,
+    providers,
+    rows::{ROW_LOG_VAR, ROWS_FILE},
 };
 
 /// Where `dev` writes, relative to the working directory.
@@ -554,6 +558,10 @@ buckets, Secrets Store secrets (put in the local store) and vars the stack decla
 .gesta/dev/STAGE/ (another Worker than the default: .gesta/dev/STAGE/workers/FQN/) and touches
 nothing in the account. A stack that references other stages
 reads their outputs from the store --state or GESTA_STATE names, as deploy does.
+wrangler runs with GESTA_ROW_LOG on: each Durable Object call that writes rows logs a line, and
+dev keeps their totals in rows.json beside the rendered config, by object type and entry point,
+written each second while lines arrive. Ctrl-C stops wrangler, then dev prints the totals and
+exits with wrangler's status.
 --color (auto, always or never) works as for the other commands, and wrangler follows it.";
 
 #[derive(Debug)]
@@ -610,8 +618,10 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 
 /// The command line for a Cloudflare stack: [`gesta_iac::Runner`]'s commands with this
 /// crate's providers, plus `dev`, which looks secrets up through the same sources, and
-/// `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status|close` and
-/// `projection status|replay|skip`, which reach a deployed model's admin routes.
+/// `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`,
+/// `rewrite start|status|close` and `projection status|replay|skip`, which reach a deployed
+/// model's admin routes, and `usage`, which reads the account's day against the free plan's
+/// limits.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
@@ -686,6 +696,11 @@ impl Runner {
             let env = self.env_source.then(Env::process);
             let sources = self.sources.as_deref();
             return crate::remote::run(&self.stack, &args, env, sources, &self.state).await;
+        }
+        if args.first().is_some_and(|command| crate::usage::handles(command)) {
+            let env = self.env_source.then(Env::process);
+            let sources = self.sources.as_deref();
+            return crate::usage::run(&self.stack, &args, env, sources, &self.state).await;
         }
         if args.first().is_some_and(|command| crate::admin::handles(command)) {
             let env = self.env_source.then(Env::process);
@@ -816,12 +831,36 @@ async fn dev(
         let url = url.reveal().map_err(|e| format!("{binding}'s local connection string: {e}"))?;
         connections.push((local_connection_env(binding), url));
     }
-    let status = wrangler(&["dev", "--port", &args.port])
-        .args(&args.wrangler)
-        .envs(connections)
-        .status()
+    let mut command = wrangler(&["dev", "--port", &args.port]);
+    command.args(wrangler_dev_args(&args.wrangler)).envs(connections);
+    // Piped, wrangler sees no terminal: tell it whether to colour, as we would.
+    let lookup = |name: &str| std::env::var(name).ok();
+    let colour = args.color.enabled(&lookup, std::io::stdout().is_terminal());
+    let choice = if colour { ColorChoice::Always } else { ColorChoice::Never };
+    command.envs(choice.child_env().iter().copied());
+    // Ctrl-C reaches wrangler as well as this process: wrangler stops, and dev reports after it.
+    // Without a signal driver, Ctrl-C ends dev at once; rows.json is then at most a second old.
+    #[cfg(unix)]
+    let _interrupts =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    #[cfg(windows)]
+    let _interrupts = tokio::signal::windows::ctrl_c().ok();
+    let (status, tally) = crate::rows::pipe(command, &dir, std::io::stdout(), std::io::stderr())
         .map_err(|e| format!("cannot run npx: {e}"))?;
-    Ok(if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    if tally.calls > 0 {
+        println!("\n{}\nTotals in {}", tally.table(), dir.join(ROWS_FILE).display());
+    }
+    Ok(status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+/// What `dev` adds to `wrangler dev`'s arguments: the row log on, then the user's own, which win.
+fn wrangler_dev_args(user: &[String]) -> Vec<String> {
+    let mut args = vec!["--var".to_owned(), format!("{ROW_LOG_VAR}:1")];
+    args.extend(user.iter().cloned());
+    args
 }
 
 /// Put `secret` in the local store with `command` (wrangler, with the stage's config and state),
@@ -1062,6 +1101,15 @@ mod tests {
         assert!(rendered.dev_vars.iter().any(|(n, v)| n == "GESTA_TOKEN_KEY" && v == signer));
         let shown = format!("{rendered:?} {}", rendered.config);
         assert!(!shown.contains(signer) && !shown.contains(root));
+    }
+
+    #[test]
+    fn wrangler_gets_the_row_log_before_the_users_own_args() {
+        let user = vec!["--var".to_string(), "GESTA_FAULT_DELIVER:0.3".to_string()];
+        assert_eq!(
+            wrangler_dev_args(&user),
+            ["--var", "GESTA_ROW_LOG:1", "--var", "GESTA_FAULT_DELIVER:0.3"]
+        );
     }
 
     #[test]

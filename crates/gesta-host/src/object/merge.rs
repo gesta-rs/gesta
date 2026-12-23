@@ -23,6 +23,7 @@ use super::{
     ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object,
     park::{Arriving, Staged},
 };
+use crate::schema::TableGroup;
 use crate::{HostError, Note, PullAnswer, PullRequest, SqlConn, SqlValue, archive::SegmentRef};
 
 /// Job: apply a merging key's buffer.
@@ -65,18 +66,24 @@ impl Object {
                 return Ok(0);
             }
             self.prepare(conn)?;
-            let rows = conn.query("SELECT COUNT(*) FROM gesta_merge", &[])?;
-            let row = rows.first().ok_or_else(|| HostError::corrupt("merge count"))?;
-            Cols::new(row, "merge").u64(0)
+            let rows =
+                self.query_in(conn, TableGroup::Merge, "SELECT COUNT(*) FROM gesta_merge", &[])?;
+            rows.first().map_or(Ok(0), |row| Cols::new(row, "merge").u64(0))
         })
     }
 
     fn merge_state(&self, conn: &dyn SqlConn) -> Result<Option<String>, HostError> {
-        let rows = conn.query("SELECT state FROM gesta_merging WHERE id = 1", &[])?;
+        let rows = self.query_in(
+            conn,
+            TableGroup::Merge,
+            "SELECT state FROM gesta_merging WHERE id = 1",
+            &[],
+        )?;
         rows.first().map(|row| Ok(Cols::new(row, "merging").str(0)?.to_string())).transpose()
     }
 
     fn set_merge_state(&self, conn: &dyn SqlConn, state: &str) -> Result<(), HostError> {
+        self.ensure(conn, TableGroup::Merge)?;
         conn.exec(
             "INSERT INTO gesta_merging (id, state) VALUES (1, ?1)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state",
@@ -136,6 +143,7 @@ impl Object {
             self.keep_group(conn, source, event.seq, group)?;
         }
         if !marks.is_empty() {
+            self.ensure(conn, TableGroup::Merge)?;
             conn.exec(
                 "INSERT INTO gesta_merge_marks (source, seq, marks) VALUES (?1, ?2, ?3)
                  ON CONFLICT (source, seq) DO NOTHING",
@@ -147,6 +155,7 @@ impl Object {
             )?;
         }
         let body = serde_json::to_string(event).map_err(HostError::corrupt)?;
+        self.ensure(conn, TableGroup::Merge)?;
         conn.exec(
             "INSERT INTO gesta_merge (source, seq, hlc, history, event) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (source, seq) DO UPDATE SET history = MAX(history, excluded.history)",
@@ -211,6 +220,7 @@ impl Object {
                     return Ok(Applied::new(Note::Duplicate));
                 }
                 self.check_storage(conn)?;
+                self.ensure(conn, TableGroup::Merge)?;
                 conn.exec(
                     "INSERT INTO gesta_feeds (source, cursor) VALUES (?1, ?2)
                      ON CONFLICT (source) DO UPDATE SET cursor = MAX(cursor, excluded.cursor)",
@@ -222,7 +232,12 @@ impl Object {
                     Some(MERGING) => self.schedule_merge(conn, now)?,
                     Some(_) => {}
                 }
-                let feeds = conn.query("SELECT COUNT(*) FROM gesta_feeds", &[])?;
+                let feeds = self.query_in(
+                    conn,
+                    TableGroup::Merge,
+                    "SELECT COUNT(*) FROM gesta_feeds",
+                    &[],
+                )?;
                 let feeds = feeds.first().map(|row| Cols::new(row, "feeds").u64(0)).transpose()?;
                 let outbox = self.hot_report(conn, feeds.unwrap_or(0))?;
                 self.enqueue(conn, &outbox, now)?;
@@ -234,6 +249,7 @@ impl Object {
                     Some(after) => (SqlValue::int(*after), i64::from(after < until)),
                     None => (SqlValue::Null, 0),
                 };
+                self.ensure(conn, TableGroup::Merge)?;
                 conn.exec(
                     "INSERT INTO gesta_feeds (source, until, cursor, more)
                      VALUES (?1, ?2, COALESCE(?3, 0), ?4)
@@ -253,6 +269,7 @@ impl Object {
                     let alarm = self.enqueue(conn, &[self.merged_message(source)], now)?;
                     return Ok(Applied { value: Note::Applied, alarm });
                 }
+                self.ensure(conn, TableGroup::Merge)?;
                 conn.exec(
                     "INSERT INTO gesta_gos (source) VALUES (?1) ON CONFLICT DO NOTHING",
                     &[source.to_string().into()],
@@ -274,7 +291,9 @@ impl Object {
         if feeds <= self.limits.hot_feeds {
             return Ok(Vec::new());
         }
-        let first = conn.query(
+        let first = self.query_in(
+            conn,
+            TableGroup::Merge,
             "UPDATE gesta_merging SET hot = 1 WHERE id = 1 AND hot = 0 RETURNING hot",
             &[],
         )?;
@@ -335,7 +354,9 @@ impl Object {
                     blocked = Some(feed);
                     break;
                 }
-                let next = conn.query(
+                let next = self.query_in(
+                    conn,
+                    TableGroup::Merge,
                     "SELECT source, seq, event FROM gesta_merge ORDER BY hlc, source, seq LIMIT 1",
                     &[],
                 )?;
@@ -387,11 +408,18 @@ impl Object {
     /// history left to pull and none of it buffered (its unbuffered history could order before
     /// anything else buffered).
     fn blocking_feed(&self, conn: &dyn SqlConn) -> Result<Option<Blocked>, HostError> {
-        let waiting = conn.query("SELECT 1 FROM gesta_feeds WHERE until IS NULL LIMIT 1", &[])?;
+        let waiting = self.query_in(
+            conn,
+            TableGroup::Merge,
+            "SELECT 1 FROM gesta_feeds WHERE until IS NULL LIMIT 1",
+            &[],
+        )?;
         if !waiting.is_empty() {
             return Ok(Some(Blocked::FeedEnd));
         }
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Merge,
             "SELECT f.source, f.cursor, f.until FROM gesta_feeds f
              WHERE f.more = 1 AND NOT EXISTS
                 (SELECT 1 FROM gesta_merge m WHERE m.source = f.source AND m.history = 1)
@@ -417,7 +445,9 @@ impl Object {
     /// rewrite the key has since heard of: it holds versions the rewrite replaced.
     fn store_pull(&self, conn: &dyn SqlConn, answer: &PullAnswer) -> Result<(), HostError> {
         let source = answer.source.to_string();
-        let heard = conn.query(
+        let heard = self.query_in(
+            conn,
+            TableGroup::Merge,
             "SELECT ordinal FROM gesta_feed_rewrites WHERE source = ?1",
             &[source.as_str().into()],
         )?;
@@ -426,7 +456,9 @@ impl Object {
         {
             return Ok(());
         }
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Merge,
             "SELECT cursor, until FROM gesta_feeds WHERE source = ?1 AND more = 1",
             &[source.as_str().into()],
         )?;
@@ -443,7 +475,9 @@ impl Object {
             }
         }
         let more = !answer.done && answer.reached < until;
-        conn.exec(
+        self.change_in(
+            conn,
+            TableGroup::Merge,
             "UPDATE gesta_feeds SET cursor = ?1, more = ?2 WHERE source = ?3",
             &[SqlValue::int(answer.reached.min(until)), i64::from(more).into(), source.into()],
         )?;
@@ -452,15 +486,16 @@ impl Object {
 
     fn finish_merge(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
         self.set_merge_state(conn, DONE)?;
-        let gos = conn.query("DELETE FROM gesta_gos RETURNING source", &[])?;
+        let gos =
+            self.query_in(conn, TableGroup::Merge, "DELETE FROM gesta_gos RETURNING source", &[])?;
         let mut outbox = Vec::new();
         for row in &gos {
             let source = StreamId::parse(Cols::new(row, "go").str(0)?)
                 .ok_or_else(|| HostError::corrupt("a go's source"))?;
             outbox.push(self.merged_message(&source));
         }
-        conn.exec("DELETE FROM gesta_feeds", &[])?;
-        conn.exec("DELETE FROM gesta_feed_rewrites", &[])?;
+        self.change_in(conn, TableGroup::Merge, "DELETE FROM gesta_feeds", &[])?;
+        self.change_in(conn, TableGroup::Merge, "DELETE FROM gesta_feed_rewrites", &[])?;
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[MERGE_JOB.into()])?;
         self.enqueue(conn, &outbox, now)?;
         Ok(())
@@ -600,7 +635,9 @@ impl Object {
         decision: &DecisionTag,
     ) -> Result<Result<Vec<Arriving>, Blocked>, HostError> {
         for span in &decision.parts {
-            let feed = conn.query(
+            let feed = self.query_in(
+                conn,
+                TableGroup::Merge,
                 "SELECT cursor, until, more FROM gesta_feeds WHERE source = ?1",
                 &[span.stream.to_string().into()],
             )?;
@@ -618,7 +655,9 @@ impl Object {
                 })));
             }
         }
-        let rows = conn.query(
+        let rows = self.query_in(
+            conn,
+            TableGroup::Merge,
             "SELECT source, seq, event FROM gesta_merge WHERE hlc = ?1",
             &[SqlValue::int(decision.hlc)],
         )?;
@@ -637,14 +676,18 @@ impl Object {
             let Some(group) = self.group_of(conn, source, *seq)? else { continue };
             for member in &group.members {
                 let (source, seq) = (&member.source, member.seq);
-                let buffered = conn.query(
+                let buffered = self.query_in(
+                    conn,
+                    TableGroup::Merge,
                     "SELECT 1 FROM gesta_merge WHERE source = ?1 AND seq = ?2",
                     &[source.to_string().into(), SqlValue::int(seq)],
                 )?;
                 if !buffered.is_empty() || self.is_duplicate(conn, source, seq)? {
                     continue;
                 }
-                let skipped = conn.query(
+                let skipped = self.query_in(
+                    conn,
+                    TableGroup::Park,
                     "SELECT 1 FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
                     &[source.to_string().into(), SqlValue::int(seq)],
                 )?;
@@ -671,13 +714,17 @@ impl Object {
         source: &StreamId,
         seq: u64,
     ) -> Result<Option<Arriving>, HostError> {
-        let taken = conn.query(
+        let taken = self.query_in(
+            conn,
+            TableGroup::Merge,
             "DELETE FROM gesta_merge WHERE source = ?1 AND seq = ?2 RETURNING event",
             &[source.to_string().into(), SqlValue::int(seq)],
         )?;
         let Some(row) = taken.first() else { return Ok(None) };
         let event: StoredEvent = Cols::new(row, "merge buffer").decode(0)?;
-        let marks = conn.query(
+        let marks = self.query_in(
+            conn,
+            TableGroup::Merge,
             "DELETE FROM gesta_merge_marks WHERE source = ?1 AND seq = ?2 RETURNING marks",
             &[source.to_string().into(), SqlValue::int(seq)],
         )?;
@@ -685,7 +732,9 @@ impl Object {
             Some(row) => Cols::new(row, "buffered marks").decode(0)?,
             None => Vec::new(),
         };
-        let group = conn.query(
+        let group = self.query_in(
+            conn,
+            TableGroup::Park,
             "DELETE FROM gesta_grouped WHERE source = ?1 AND seq = ?2 RETURNING grp",
             &[source.to_string().into(), SqlValue::int(seq)],
         )?;

@@ -5,7 +5,7 @@ mod club;
 mod notes;
 
 use club::*;
-use gesta_core::{Binding, Model, Vault, bindings::StoreSecret};
+use gesta_core::{Address, Binding, Model, Vault, bindings::StoreSecret};
 use gesta_host::{CommandResponse, HostError, Revealed, SqlValue, rotation::SHARDS};
 use gesta_memory::{Crash, Memory};
 
@@ -109,6 +109,38 @@ fn a_rewrite_registers_a_first_own_key_even_if_the_build_that_rotates_it_removes
         .unwrap();
     memory.upgrade(restored);
     assert_eq!(memory.reveal(&boxes).unwrap(), [value("secret")]);
+}
+
+/// An aggregate creates its key table with its first key, so an inventory finds instances without
+/// one. Where the table must exist, its absence is damage: in an instance of an older schema,
+/// which holds every table, and in a key object.
+#[test]
+fn an_inventory_passes_an_instance_that_never_sealed_but_not_a_damaged_holder() {
+    let holding = || {
+        let memory = Memory::new(notes::model());
+        memory.send(&notes::ledger("a"), &notes::note("1", "plain")).unwrap();
+        let tables = "SELECT name FROM sqlite_master WHERE name = 'gesta_keys'";
+        assert!(memory.object_query(&notes::ledger("a"), tables).unwrap().is_empty());
+        memory
+    };
+    let memory = holding();
+    memory.vault_inventory().unwrap();
+    assert!(!memory.rotate_status().unwrap().inventory_unverified);
+
+    let memory = holding();
+    memory
+        .object_query(&notes::ledger("a"), "UPDATE gesta_meta SET schema = 11 RETURNING id")
+        .unwrap();
+    let damaged = memory.vault_inventory().unwrap_err();
+    assert!(matches!(damaged, HostError::Corrupt(_)), "{damaged}");
+
+    let memory = Memory::new(model());
+    accepted(send(&memory, "a", "1", &join("Ada")));
+    accepted(send(&memory, "a", "2", &note_for("shared", "private")));
+    memory.vault_inventory().unwrap();
+    memory.object_query(&Address::key("shared"), "DROP TABLE gesta_keys").unwrap();
+    let damaged = memory.vault_inventory().unwrap_err();
+    assert!(matches!(damaged, HostError::Corrupt(_)), "{damaged}");
 }
 
 #[test]

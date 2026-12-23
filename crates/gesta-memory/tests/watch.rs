@@ -408,24 +408,51 @@ impl ViewOf<Pot> for TotalV2 {
     }
 }
 
-#[test]
-fn a_deploy_drops_sockets_and_a_watcher_back_on_a_new_revision_hears_it_whatever_its_version() {
-    let memory = watching();
-    fill(&memory, "a", 10);
-    fill(&memory, "b", 5);
-    memory.settle().unwrap();
-    let mut watcher = memory.watch(&total(), Mode::State, None, None).unwrap();
-    assert_eq!(states(&mut watcher), vec![(2, json!(15))]);
-    let v2 = Model::builder("Coins")
+/// The watched model with `TotalV2`, a new revision of the total.
+fn watched_v2() -> Model {
+    Model::builder("Coins")
         .aggregate::<Pot>(|a| a.handles::<Fill>())
         .decision::<Move>(|d| d.reads::<Pot>())
         .view::<TotalV2>(|v| v.of::<Pot>())
         .view::<Purse>(|v| v.of::<Pot>())
         .archive(ARCHIVE)
         .build()
-        .expect("valid model");
-    memory.upgrade(v2);
+        .expect("valid model")
+}
+
+#[test]
+fn a_deploy_keeps_sockets_and_each_hears_the_new_revision() {
+    let memory = watching();
+    fill(&memory, "a", 10);
+    fill(&memory, "b", 5);
+    memory.settle().unwrap();
+    let mut watcher = memory.watch(&total(), Mode::State, None, None).unwrap();
+    assert_eq!(states(&mut watcher), vec![(2, json!(15))]);
+    // A deploy restarts the object on the new build, which takes over its sockets.
+    memory.upgrade(watched_v2());
     assert_eq!(states(&mut watcher), vec![]);
+    assert_eq!(watcher.closed(), None);
+    // The next request refolds the key, and the socket hears the new revision.
+    memory.read(&total()).unwrap();
+    let refolded = frames(&mut watcher);
+    assert!(
+        matches!(refolded.as_slice(), [Frame::State { rev: 2, version: 2, .. }]),
+        "{refolded:?}"
+    );
+    assert_eq!(watcher.cursor(), Some(Cursor::State { rev: 2, version: 2, rewrites: 0 }));
+    assert_eq!(watcher.closed(), None);
+}
+
+#[test]
+fn a_watcher_back_on_a_new_revision_hears_it_whatever_its_version() {
+    let memory = watching();
+    fill(&memory, "a", 10);
+    fill(&memory, "b", 5);
+    memory.settle().unwrap();
+    let mut watcher = memory.watch(&total(), Mode::State, None, None).unwrap();
+    assert_eq!(states(&mut watcher), vec![(2, json!(15))]);
+    watcher.disconnect();
+    memory.upgrade(watched_v2());
     assert_eq!(watcher.closed(), Some((1006, "")));
     watcher.reconnect().unwrap();
     let refolded = frames(&mut watcher);
@@ -490,6 +517,41 @@ fn watchers_see_whole_decisions_and_resume_without_a_gap_under_every_schedule() 
         .unwrap();
     println!("watch: {explored}");
     assert!(explored.schedules > 20, "{explored}");
+}
+
+/// A state watch of the total and an events watch of pot `a` stay open while a build with
+/// `TotalV2` rolls out, each object moving to it at its own step, and a fill races the
+/// rollout; a schedule may crash once, at any background step. Under every schedule the total's
+/// watcher ends on the new revision without reconnecting, and the explorer's own checks hold:
+/// every frame matches the key at its point, events are gap-free, and each watcher ends at the
+/// current point.
+#[test]
+fn watchers_keep_their_sockets_through_a_rollout_under_every_schedule() {
+    let explored = Explorer::new(watched())
+        .limits(Limits { directory: Shape { depth: 0, leaf: 256 }, ..Limits::default() })
+        .bounds(Bounds { deviations: 1, faults: 0, crashes: 1, depth: 400 }.with_env())
+        .check(|memory| {
+            let last = memory.watched(&total()).into_iter().rev().find_map(|frame| match frame {
+                Frame::State { rev, version, .. } => Some((rev, version)),
+                _ => None,
+            });
+            match last {
+                Some((2, _)) => Ok(()),
+                other => Err(format!("the total's watch ended at {other:?}, not revision 2")),
+            }
+        })
+        .explore(|world| {
+            fill(world.memory(), "a", 10);
+            fill(world.memory(), "b", 5);
+            world.memory().settle().expect("settle");
+            world.watch(&total(), Mode::State).expect("watch the total");
+            world.watch(&pot("a"), Mode::Events).expect("watch pot a");
+            world.rollout(watched_v2());
+            world.send(&pot("a"), &fill_request("a", 1)).expect("fill after the rollout");
+        })
+        .unwrap();
+    println!("rollout: {explored}");
+    assert!(explored.schedules > 10, "{explored}");
 }
 
 #[test]

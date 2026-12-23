@@ -95,7 +95,8 @@ fn a_rejected_command_creates_no_key() {
     let memory = Memory::new(model());
     let refused = send(&memory, "m-1", "c-1", &Note { text: Sealed::own("orphan".into()) });
     assert!(matches!(refused, Ok(CommandResponse::Rejected { .. })), "{refused:?}");
-    assert_eq!(rows(&memory, "m-1", "SELECT subject FROM gesta_keys"), Vec::<Vec<_>>::new());
+    let tables = memory.tables().unwrap();
+    assert!(!tables["Club.agg:Member/m-1"].contains("gesta_keys"), "{tables:?}");
 }
 
 #[test]

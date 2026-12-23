@@ -124,7 +124,19 @@ grep -r -a -l note-marker "$check"/m18/state/v3/r2
 Neither should print anything. Search the same way for a value stored in plain text, such as an
 account id, to be sure the search reads the files.
 
-A `grep` of the database files themselves still finds the notes. SQLite leaves the bytes of a
+On a deployed stage, search D1 and R2 through Cloudflare's REST API, under
+`/accounts/{account_id}`:
+
+- `POST /d1/database/{database_id}/query` with `SELECT * FROM` each table that `sqlite_master`
+  lists;
+- `GET /r2/buckets/{bucket}/objects` for the archive's keys, then
+  `GET /r2/buckets/{bucket}/objects/{key}` for each segment.
+
+Search once before the run as well. It must find the plain values, or finding none afterwards
+proves nothing. The API cannot read Durable Object storage: read each instance's history through
+`GET /_gesta/events/{aggregate}/{id}` instead, as the bank's suite does.
+
+Under `dev`, a `grep` of the database files themselves still finds the notes. SQLite leaves the bytes of a
 deleted or replaced row in the file's unused space until it reuses that space, and Durable
 Objects refuse `PRAGMA secure_delete` and `VACUUM`, so nothing can zero them. No query returns
 them.
