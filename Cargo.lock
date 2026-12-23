@@ -821,6 +821,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fake-http"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1087,7 +1094,10 @@ dependencies = [
  "gesta-core",
  "gesta-host",
  "gesta-iac",
+ "gesta-iac-aws",
  "gesta-iac-cloudflare",
+ "gesta-iac-gcp",
+ "gesta-iac-hashicorp-vault",
  "gesta-infisical",
  "gesta-memory",
  "pollster",
@@ -1117,15 +1127,32 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "chacha20poly1305",
+ "fake-http",
  "futures-util",
  "getrandom 0.4.4",
  "pollster",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
+ "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "gesta-iac-aws"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "fake-http",
+ "gesta-iac",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
 ]
 
 [[package]]
@@ -1133,6 +1160,7 @@ name = "gesta-iac-cloudflare"
 version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
+ "fake-http",
  "futures-util",
  "gesta-core",
  "gesta-iac",
@@ -1150,11 +1178,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "gesta-iac-gcp"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "fake-http",
+ "gesta-iac",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-iac-hashicorp-vault"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "fake-http",
+ "gesta-iac",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "gesta-infisical"
 version = "0.2.0"
 dependencies = [
+ "fake-http",
  "gesta-iac",
- "reqwest",
  "serde",
  "serde_json",
  "tokio",

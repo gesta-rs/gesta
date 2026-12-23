@@ -13,8 +13,8 @@ use crate::nuke::NukeOptions;
 use crate::plan::{Action, Plan};
 use crate::resource::Providers;
 use crate::seal::{
-    Key, KeyWrapper, Keyring, NEW_STATE_KEY, NEW_STATE_PASSPHRASE, Passphrase, STATE_KEY,
-    STATE_PASSPHRASE, SealError, Sealing, StateKey,
+    Key, KeyWrapper, Keyring, KeysFn, NEW_STATE_KEY, NEW_STATE_PASSPHRASE, OpenKeyring, Passphrase,
+    STATE_KEY, STATE_PASSPHRASE, SealError, Sealing, StateKey, configured_keys, key_from,
 };
 use crate::secret;
 use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn};
@@ -79,6 +79,10 @@ run needs one of them. At a terminal, a sealed stage asks for its passphrase, an
 for a new one when neither is set. state rekey takes the new key from GESTA_NEW_STATE_KEY or
 GESTA_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
 
+A program may also configure a key service's keys (Runner::key_wrappers). They seal a new stage
+beside the keys above, and open one when those do not. state rekey keeps them. state rekey --add
+adds them, unless a GESTA_NEW_STATE_ variable names a key: then it adds that key only.
+
 --color is auto (the default), always or never. Under auto, output is coloured when it goes to a
 terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
 FORCE_COLOR (non-empty, not 0) turns it on.";
@@ -108,6 +112,7 @@ pub struct Runner {
     stack: String,
     providers: Providers,
     sources: Option<Box<SourcesFn>>,
+    keys: Option<Box<KeysFn>>,
     env_source: bool,
     state: StoreChoice,
     opener: Option<Box<dyn StoreOpener>>,
@@ -119,6 +124,7 @@ impl Runner {
             stack: stack.into(),
             providers,
             sources: None,
+            keys: None,
             env_source: true,
             state: StoreChoice::Local,
             opener: None,
@@ -147,6 +153,21 @@ impl Runner {
         self
     }
 
+    /// Keys that open a sealed stage besides `GESTA_STATE_KEY` and `GESTA_STATE_PASSPHRASE`: a key
+    /// service's, usually. `keys` builds a stage's list, and each reads its credentials from the
+    /// secret sources. A new stage is sealed under every one of them.
+    ///
+    /// ```ignore
+    /// .key_wrappers(|_stage| vec![AwsKms::new("alias/gesta-state").into()])
+    /// ```
+    pub fn key_wrappers(
+        mut self,
+        keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
+    ) -> Self {
+        self.keys = Some(Box::new(keys));
+        self
+    }
+
     /// Leave the process environment out of the secret sources.
     pub fn without_env(mut self) -> Self {
         self.env_source = false;
@@ -166,6 +187,9 @@ impl Runner {
             .selector(&selected);
         if let Some(sources) = &self.sources {
             cli = cli.secrets(sources.as_ref());
+        }
+        if let Some(keys) = &self.keys {
+            cli = cli.key_wrappers(keys.as_ref());
         }
         let prompt = |question: &str| rpassword::prompt_password(question);
         if std::io::stdin().is_terminal() {
@@ -197,6 +221,7 @@ pub struct Cli<'a, S> {
     program: &'a dyn Fn(&mut Stack),
     terminal: bool,
     sources: Option<&'a SourcesFn>,
+    keys: Option<&'a KeysFn>,
     env_source: bool,
     prompt: Option<&'a PromptFn<'a>>,
     selector: Option<&'a SelectedStore>,
@@ -211,6 +236,7 @@ impl<'a, S> Cli<'a, S> {
             program,
             terminal: false,
             sources: None,
+            keys: None,
             env_source: true,
             prompt: None,
             selector: None,
@@ -225,9 +251,9 @@ impl<'a, S> Cli<'a, S> {
         self
     }
 
-    /// How to ask someone at a terminal for a passphrase: to open a sealed stage when no
-    /// source holds its key or passphrase, and for a new one in `state seal` and `state rekey`.
-    /// Without it (the default), nothing is asked.
+    /// How to ask someone at a terminal for a passphrase: to open a stage that a passphrase opens
+    /// when no other key given does, and for a new one in `state seal` and `state rekey`. Without
+    /// it (the default), nothing is asked.
     pub fn passphrase_prompt(mut self, prompt: &'a PromptFn<'a>) -> Self {
         self.prompt = Some(prompt);
         self
@@ -237,6 +263,14 @@ impl<'a, S> Cli<'a, S> {
     /// order. Every command but `unlock` prepares them before it reads state.
     pub fn secrets(mut self, sources: &'a SourcesFn) -> Self {
         self.sources = Some(sources);
+        self
+    }
+
+    /// Keys that open a sealed stage besides those in the secret sources. See
+    /// [`Runner::key_wrappers`]. No command but `unlock`, `state keygen` and `state migrate`
+    /// runs without building them.
+    pub fn key_wrappers(mut self, keys: &'a KeysFn) -> Self {
+        self.keys = Some(keys);
         self
     }
 
@@ -457,21 +491,21 @@ fn confirm(input: &mut dyn BufRead, out: &mut dyn Write, question: &str) -> bool
 /// Keys and passphrases, with how to name them in a question.
 #[derive(Default)]
 struct Keys {
-    wrappers: Vec<Box<dyn KeyWrapper>>,
+    /// From the secret sources, or typed.
+    local: Vec<Box<dyn KeyWrapper>>,
     labels: Vec<String>,
     passphrase: bool,
+    /// What the program configures. Tried last, so a run that holds a local key asks no service.
+    configured: Vec<Box<dyn KeyWrapper>>,
 }
 
 impl Keys {
     /// What `key_var` and `passphrase_var` hold, in the secret sources.
     fn from_sources(secrets: &Secrets, key_var: &str, pass_var: &str) -> Result<Self, Error> {
         let mut keys = Self::default();
-        if let Some(text) = secrets.get(key_var)? {
-            let key = Key::parse(&text)
-                .map_err(|e| SealError::Invalid(format!("{key_var} is not a key: {e}")))?;
-            let key = StateKey::new(key);
+        if let Some(key) = key_from(secrets, key_var)? {
             keys.labels.push(key.id().to_owned());
-            keys.wrappers.push(Box::new(key));
+            keys.local.push(Box::new(key));
         }
         if let Some(text) = secrets.get(pass_var)? {
             keys.push_passphrase(text);
@@ -481,22 +515,38 @@ impl Keys {
 
     fn push_passphrase(&mut self, text: String) {
         secret::remember(&text);
-        self.wrappers.push(Box::new(Passphrase::new(text)));
+        self.local.push(Box::new(Passphrase::new(text)));
         self.labels.push("the new passphrase".into());
         self.passphrase = true;
     }
 
+    /// Take the keys the program configures out of `from`.
+    fn take_configured(&mut self, from: &mut Self) {
+        self.configured = std::mem::take(&mut from.configured);
+        self.labels.extend(self.configured.iter().map(|k| k.describe()));
+    }
+
     fn is_empty(&self) -> bool {
-        self.wrappers.is_empty()
+        self.local.is_empty() && self.configured.is_empty()
     }
 
     fn refs(&self) -> Vec<&dyn KeyWrapper> {
-        self.wrappers.iter().map(|k| &**k as &dyn KeyWrapper).collect()
+        self.local.iter().chain(&self.configured).map(|k| &**k as &dyn KeyWrapper).collect()
     }
 }
 
 fn ask(prompt: &PromptFn<'_>, question: &str) -> Result<String, SealError> {
     prompt(question).map_err(|e| SealError::Invalid(format!("cannot read a passphrase: {e}")))
+}
+
+/// Whether one of `keys` opens `keyring`. The keys remember what they opened, so opening the
+/// stage with them afterwards asks no service again.
+async fn opens(stage: &StageId, keyring: &Keyring, keys: &Keys) -> Result<bool, SealError> {
+    match OpenKeyring::open(stage, keyring.clone(), &keys.refs()).await {
+        Ok(_) => Ok(true),
+        Err(SealError::NoKey(_) | SealError::Unavailable(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// A new passphrase, typed twice.
@@ -511,6 +561,24 @@ fn new_passphrase(prompt: &PromptFn<'_>, stage: &StageId) -> Result<String, Seal
 
 fn holds(keyring: Option<&Keyring>) -> String {
     keyring.map(|k| k.wrapper_ids().join(", ")).unwrap_or_default()
+}
+
+/// What the keyring of `session`'s stage holds, after a change to it.
+fn print_keyring<S: StateStore>(session: &crate::engine::Session<'_, S>, out: &mut dyn Write) {
+    let (stage, keyring) = (session.stage(), session.keyring());
+    let warning = only_services(keyring);
+    let _ = writeln!(out, "The keyring of {stage} holds {}.{warning}", holds(keyring));
+}
+
+/// A warning for a stage that only key services open, on its own line.
+fn only_services(keyring: Option<&Keyring>) -> &'static str {
+    match keyring.is_some_and(Keyring::only_key_services) {
+        true => {
+            "\nOnly a key service opens it: if its key is lost, so is the state. Add a key you keep \
+             yourself: state rekey --add with GESTA_NEW_STATE_KEY or GESTA_NEW_STATE_PASSPHRASE set."
+        }
+        false => "",
+    }
 }
 
 /// `state keygen`: print a new key, or append it to the dotenv file `write`.
@@ -636,16 +704,21 @@ impl<S: StateStore> Cli<'_, S> {
             return Ok(0);
         }
         let mut keys = Keys::from_sources(&secrets, STATE_KEY, STATE_PASSPHRASE)?;
+        keys.configured = configured_keys(&secrets, stage, self.keys);
         let keyring = match self.engine.store().keyring(stage).await? {
             Some(bytes) => Some(Keyring::parse(stage, &bytes)?),
             None => None,
         };
         let sealing = matches!(args.state, Some(StateCommand::Seal));
+        if let (Some(keyring), Some(prompt)) = (&keyring, self.prompt)
+            && keyring.has_passphrase()
+            && !keys.passphrase
+            && !opens(stage, keyring, &keys).await?
+        {
+            keys.push_passphrase(ask(prompt, &format!("Passphrase for {stage}: "))?);
+        }
         if keys.is_empty() {
             match (&keyring, self.prompt) {
-                (Some(keyring), Some(prompt)) if keyring.has_passphrase() => {
-                    keys.push_passphrase(ask(prompt, &format!("Passphrase for {stage}: "))?);
-                }
                 (None, Some(prompt)) if sealing => {
                     keys.push_passphrase(new_passphrase(prompt, stage)?);
                 }
@@ -672,9 +745,10 @@ impl<S: StateStore> Cli<'_, S> {
         if session.sealing() == Sealing::SealedNow {
             let _ = writeln!(
                 out,
-                "Sealed the state of {stage} ({} rows); its keyring holds {}.",
+                "Sealed the state of {stage} ({} rows); its keyring holds {}.{}",
                 session.rows().await?.len(),
-                holds(session.keyring())
+                holds(session.keyring()),
+                only_services(session.keyring())
             );
         }
         // The lock is released however the command ends; a release that fails after a command
@@ -832,9 +906,21 @@ impl<S: StateStore> Cli<'_, S> {
         Ok(0)
     }
 
-    /// The keys `state rekey` and `state rekey --add` wrap the data key under.
-    fn new_keys(&self, secrets: &Secrets, stage: &StageId) -> Result<Keys, Error> {
+    /// The keys `state rekey` and `state rekey --add` (`adding`) wrap the data key under: those
+    /// the `GESTA_NEW_STATE_` variables hold, and those the program configures, taken out of
+    /// `opening`. Adding a named key adds only that one, so it asks no service: whoever can open
+    /// the stage can add a key, with or without the cloud.
+    fn new_keys(
+        &self,
+        secrets: &Secrets,
+        stage: &StageId,
+        opening: &mut Keys,
+        adding: bool,
+    ) -> Result<Keys, Error> {
         let mut keys = Keys::from_sources(secrets, NEW_STATE_KEY, NEW_STATE_PASSPHRASE)?;
+        if !adding || keys.is_empty() {
+            keys.take_configured(opening);
+        }
         if keys.is_empty() {
             let Some(prompt) = self.prompt else {
                 return Err(SealError::NoKey(format!(
@@ -868,8 +954,9 @@ impl<S: StateStore> Cli<'_, S> {
                 if session.sealing() == Sealing::Sealed {
                     let _ = writeln!(
                         out,
-                        "The state of {stage} is already sealed; its keyring holds {}.",
-                        holds(session.keyring())
+                        "The state of {stage} is already sealed; its keyring holds {}.{}",
+                        holds(session.keyring()),
+                        only_services(session.keyring())
                     );
                 }
                 Ok(0)
@@ -930,17 +1017,17 @@ impl<S: StateStore> Cli<'_, S> {
                     return Ok(1);
                 }
                 session.remove_key(id).await?;
-                let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                print_keyring(session, out);
                 Ok(0)
             }
             StateCommand::Rekey(Rekey::Add) => {
-                let new = self.new_keys(secrets, &stage)?;
+                let new = self.new_keys(secrets, &stage, &mut keys, true)?;
                 session.add_keys(&new.refs()).await?;
-                let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                print_keyring(session, out);
                 Ok(0)
             }
             StateCommand::Rekey(Rekey::Replace) => {
-                let new = self.new_keys(secrets, &stage)?;
+                let new = self.new_keys(secrets, &stage, &mut keys, false)?;
                 let question = format!(
                     "Replace every key that opens {stage} with {}?",
                     new.labels.join(" and ")
@@ -950,7 +1037,7 @@ impl<S: StateStore> Cli<'_, S> {
                     return Ok(1);
                 }
                 session.rekey(&new.refs()).await?;
-                let _ = writeln!(out, "The keyring of {stage} holds {}.", holds(session.keyring()));
+                print_keyring(session, out);
                 Ok(0)
             }
             StateCommand::History { fqn, limit } => {

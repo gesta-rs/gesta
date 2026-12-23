@@ -2,6 +2,7 @@
 resolver = "3"
 # Members are listed explicitly; an unmatched glob such as "crates/*" is treated as a literal path.
 members = [
+    "crates/fake-http",
     "crates/gesta-core",
     "crates/gesta-macros",
     "crates/gesta-host",
@@ -11,7 +12,10 @@ members = [
     "crates/gesta-cloudflare",
     "crates/gesta-client",
     "crates/gesta-iac",
+    "crates/gesta-iac-aws",
     "crates/gesta-iac-cloudflare",
+    "crates/gesta-iac-gcp",
+    "crates/gesta-iac-hashicorp-vault",
     "crates/gesta-infisical",
     "crates/gesta-state",
     "crates/gesta-state-worker",
@@ -43,6 +47,9 @@ gesta-cloudflare = { path = "crates/gesta-cloudflare", version = "=0.2.0" }
 gesta-client = { path = "crates/gesta-client", version = "=0.2.0" }
 gesta-iac = { path = "crates/gesta-iac", version = "=0.2.0" }
 gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare", version = "=0.2.0" }
+gesta-iac-aws = { path = "crates/gesta-iac-aws", version = "=0.2.0" }
+gesta-iac-gcp = { path = "crates/gesta-iac-gcp", version = "=0.2.0" }
+gesta-iac-hashicorp-vault = { path = "crates/gesta-iac-hashicorp-vault", version = "=0.2.0" }
 gesta-infisical = { path = "crates/gesta-infisical", version = "=0.2.0" }
 gesta-state = { path = "crates/gesta-state", version = "=0.2.0" }
 bank-domain = { path = "examples/bank/bank-domain" }

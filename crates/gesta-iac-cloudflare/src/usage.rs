@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gesta_iac::seal::KeysFn;
 use gesta_iac::secrets::{Env, Secrets, SourcesFn};
 use gesta_iac::style::{ColorChoice, Role, Styles};
 use gesta_iac::{Resource, ResourceState, StageId, StoreChoice};
@@ -404,6 +405,7 @@ pub(crate) async fn run(
     args: &[String],
     env: Option<Env>,
     sources: Option<&SourcesFn>,
+    keys: Option<&KeysFn>,
     default: &StoreChoice,
 ) -> std::process::ExitCode {
     let args = match parse(args) {
@@ -417,7 +419,7 @@ pub(crate) async fn run(
     let stderr = Styles::new(
         args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
     );
-    match command(stack_name, args, env, sources, default).await {
+    match command(stack_name, args, env, sources, keys, default).await {
         Ok(text) => {
             print!("{text}");
             std::process::ExitCode::SUCCESS
@@ -434,6 +436,7 @@ async fn command(
     args: Args,
     env: Option<Env>,
     sources: Option<&SourcesFn>,
+    keys: Option<&KeysFn>,
     default: &StoreChoice,
 ) -> Result<String, String> {
     let (today, read_at) = now_utc();
@@ -443,8 +446,8 @@ async fn command(
     let Some(stage) = args.stage else { return Ok(render(&usage, &read_at, None)) };
     let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
     let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
-    let rows =
-        crate::admin::read_state(&stage, &secrets, &api, args.store.as_deref(), default).await?;
+    let flag = args.store.as_deref();
+    let rows = crate::admin::read_state(&stage, &secrets, keys, &api, flag, default).await?;
     let ids = stage_ids(&api, &rows).await?;
     Ok(render(&usage, &read_at, Some((stage.stage(), &share(&usage, &ids)))))
 }

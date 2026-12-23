@@ -1,0 +1,12 @@
+[package]
+name = "fake-http"
+description = "A fake HTTP server for tests: it records requests and can lose any of them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# Tests only. Crates name it by path alone, so `cargo package` leaves it out of what is published.
+[dependencies]
+serde_json = { workspace = true }

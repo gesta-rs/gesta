@@ -1,116 +1,20 @@
 //! The Infisical source against a fake Infisical server on localhost.
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
-
+use fake_http::{Lost, Reply, Seen, Server};
 use gesta_iac::secrets::SecretSource;
 use gesta_infisical::Infisical;
 use serde_json::{Value, json};
 
 const PROJECT_ID: &str = "0b9e7d1c-4c1a-4f6e-9a57-2f9c0d1e3a4b";
 
-/// A request the fake server received.
-#[derive(Clone, Debug)]
-struct Seen {
-    method: String,
-    path: String,
-    query: BTreeMap<String, String>,
-    auth: Option<String>,
-    body: String,
-}
-
-impl Seen {
-    fn is(&self, method: &str, path: &str) -> bool {
-        self.method == method && self.path == path
-    }
-}
-
 /// A fake server answering each request with `answer(request, earlier requests)`.
-struct Server {
-    url: String,
-    seen: Arc<Mutex<Vec<Seen>>>,
-}
-
-impl Server {
-    fn start(answer: impl Fn(&Seen, &[Seen]) -> (u16, Value) + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let Some(request) = read_request(&mut stream) else { continue };
-                let (status, body) = answer(&request, &log.lock().unwrap());
-                log.lock().unwrap().push(request);
-                let body = body.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        Self { url, seen }
-    }
-
-    fn seen(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-fn read_request(stream: &mut std::net::TcpStream) -> Option<Seen> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
-    let (mut auth, mut length) = (None, 0);
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header).ok()?;
-        let header = header.trim_end();
-        if header.is_empty() {
-            break;
-        }
-        let (name, value) = header.split_once(':')?;
-        match name.to_ascii_lowercase().as_str() {
-            "authorization" => auth = Some(value.trim().to_owned()),
-            "content-length" => length = value.trim().parse().ok()?,
-            _ => {}
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).ok()?;
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let query = query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (decode(k), decode(v)))
-        .collect();
-    Some(Seen { method, path: path.to_owned(), query, auth, body: String::from_utf8(body).ok()? })
-}
-
-fn decode(text: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut iter = text.bytes();
-    while let Some(b) = iter.next() {
-        match b {
-            b'%' => {
-                let hex: String =
-                    [iter.next().unwrap(), iter.next().unwrap()].map(char::from).iter().collect();
-                bytes.push(u8::from_str_radix(&hex, 16).unwrap());
-            }
-            b'+' => bytes.push(b' '),
-            b => bytes.push(b),
-        }
-    }
-    String::from_utf8(bytes).unwrap()
+fn serve(answer: impl Fn(&Seen, &[Seen]) -> (u16, Value) + Send + 'static) -> Server {
+    let mut earlier = Vec::new();
+    Server::start(move |request| {
+        let (status, body) = answer(request, &earlier);
+        earlier.push(request.clone());
+        Reply::json(status, body)
+    })
 }
 
 fn secret(key: &str, value: &str) -> Value {
@@ -150,11 +54,11 @@ fn get(source: &Infisical, key: &str) -> Option<String> {
 
 #[tokio::test]
 async fn a_token_downloads_the_environment_with_imports_under_direct_secrets() {
-    let server = Server::start(|request, _| match request.is("GET", "/api/v4/secrets") {
+    let server = serve(|request, _| match request.is("GET", "/api/v4/secrets") {
         true => (200, listing()),
         false => (404, json!({})),
     });
-    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(&server.url);
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
     prepare(&mut source, &[("INFISICAL_TOKEN", "tok-1")]).await.unwrap();
 
     assert_eq!(get(&source, "API_KEY").as_deref(), Some("direct"));
@@ -164,7 +68,7 @@ async fn a_token_downloads_the_environment_with_imports_under_direct_secrets() {
 
     let seen = server.seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
-    assert_eq!(seen[0].auth.as_deref(), Some("Bearer tok-1"));
+    assert_eq!(seen[0].header("authorization"), Some("Bearer tok-1"));
     let query: Vec<(&str, &str)> =
         seen[0].query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     assert_eq!(
@@ -184,7 +88,7 @@ async fn a_token_downloads_the_environment_with_imports_under_direct_secrets() {
 
 #[tokio::test]
 async fn a_project_slug_is_resolved_to_its_id_and_a_folder_can_be_recursive() {
-    let server = Server::start(|request, _| {
+    let server = serve(|request, _| {
         if request.is("GET", "/api/v1/projects/slug/bank") {
             (200, json!({ "id": PROJECT_ID, "_id": PROJECT_ID, "slug": "bank", "name": "Bank" }))
         } else if request.is("GET", "/api/v4/secrets")
@@ -195,7 +99,7 @@ async fn a_project_slug_is_resolved_to_its_id_and_a_folder_can_be_recursive() {
             (400, json!({ "message": "bad request" }))
         }
     });
-    let mut source = Infisical::new("bank", "prod").path("/app").recursive().api_url(&server.url);
+    let mut source = Infisical::new("bank", "prod").path("/app").recursive().api_url(server.url());
     assert_eq!(source.describe(), "Infisical bank/prod:/app");
     prepare(&mut source, &[("INFISICAL_TOKEN", "tok-1")]).await.unwrap();
     assert_eq!(get(&source, "IN_APP").as_deref(), Some("yes"));
@@ -209,7 +113,7 @@ async fn a_project_slug_is_resolved_to_its_id_and_a_folder_can_be_recursive() {
 /// A server whose universal-auth logins hand out `t1`, `t2`, … and whose listing answers 401 to
 /// the first `expired` tokens it sees.
 fn universal(expired: usize) -> Server {
-    Server::start(move |request, earlier| {
+    serve(move |request, earlier| {
         let logins = earlier.iter().filter(|r| r.is("POST", "/api/v1/auth/universal-auth/login"));
         if request.is("POST", "/api/v1/auth/universal-auth/login") {
             let token = format!("t{}", logins.count() + 1);
@@ -228,7 +132,7 @@ fn universal(expired: usize) -> Server {
 
 /// `n` for a request authorized with `Bearer tn`, else 0.
 fn token_number(request: &Seen) -> usize {
-    let token = request.auth.as_deref().and_then(|auth| auth.strip_prefix("Bearer t"));
+    let token = request.bearer().and_then(|token| token.strip_prefix('t'));
     token.and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
@@ -238,13 +142,15 @@ const CLIENT: [(&str, &str); 2] =
 #[tokio::test]
 async fn universal_auth_logs_in_and_again_once_when_the_token_is_refused() {
     let server = universal(1);
-    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(&server.url);
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
     prepare(&mut source, &CLIENT).await.unwrap();
     assert_eq!(get(&source, "API_KEY").as_deref(), Some("direct"));
 
     let seen = server.seen();
-    let steps: Vec<(&str, &str, Option<&str>)> =
-        seen.iter().map(|r| (r.method.as_str(), r.path.as_str(), r.auth.as_deref())).collect();
+    let steps: Vec<(&str, &str, Option<&str>)> = seen
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str(), r.header("authorization")))
+        .collect();
     assert_eq!(
         steps,
         [
@@ -261,7 +167,7 @@ async fn universal_auth_logs_in_and_again_once_when_the_token_is_refused() {
 #[tokio::test]
 async fn a_second_refusal_after_logging_in_again_is_an_error() {
     let server = universal(2);
-    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(&server.url);
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
     let error = prepare(&mut source, &CLIENT).await.unwrap_err();
     assert!(error.starts_with("Infisical "), "{error}");
     assert!(error.contains("401") && error.contains("Token expired"), "{error}");
@@ -271,8 +177,8 @@ async fn a_second_refusal_after_logging_in_again_is_an_error() {
 #[tokio::test]
 async fn a_refused_token_is_an_error_that_shows_no_credentials() {
     let token = "tok-secret-0123456789";
-    let server = Server::start(move |_, _| rejected(&format!("invalid token {token}")));
-    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(&server.url);
+    let server = serve(move |_, _| rejected(&format!("invalid token {token}")));
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
     let error = prepare(&mut source, &[("INFISICAL_TOKEN", token)]).await.unwrap_err();
     assert!(error.contains("401") && error.contains("invalid token [redacted]"), "{error}");
     assert!(!error.contains("tok-secret"), "{error}");
@@ -282,8 +188,8 @@ async fn a_refused_token_is_an_error_that_shows_no_credentials() {
 
 #[tokio::test]
 async fn missing_credentials_name_what_to_set_and_send_nothing() {
-    let server = Server::start(|_, _| (200, listing()));
-    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(&server.url);
+    let server = serve(|_, _| (200, listing()));
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
     let error = prepare(&mut source, &[("INFISICAL_CLIENT_ID", "cid")]).await.unwrap_err();
     assert!(
         error.contains("INFISICAL_TOKEN") && error.contains("INFISICAL_CLIENT_SECRET"),
@@ -294,11 +200,13 @@ async fn missing_credentials_name_what_to_set_and_send_nothing() {
 
 #[tokio::test]
 async fn the_api_url_can_come_from_the_sources_with_or_without_api() {
-    let server = Server::start(|request, _| match request.is("GET", "/api/v4/secrets") {
+    let server = serve(|request, _| match request.is("GET", "/api/v4/secrets") {
         true => (200, listing()),
         false => (404, json!({})),
     });
-    for url in [server.url.clone(), format!("{}/api", server.url), format!("{}/api/", server.url)] {
+    for url in
+        [server.url().to_owned(), format!("{}/api", server.url()), format!("{}/api/", server.url())]
+    {
         let mut source = Infisical::new(PROJECT_ID, "dev");
         prepare(&mut source, &[("INFISICAL_TOKEN", "tok-1"), ("INFISICAL_API_URL", &url)])
             .await
@@ -309,11 +217,153 @@ async fn the_api_url_can_come_from_the_sources_with_or_without_api() {
 
 #[tokio::test]
 async fn an_answer_that_is_not_the_expected_json_shows_no_values() {
-    let server = Server::start(|_, _| {
+    let server = serve(|_, _| {
         (200, json!({ "secrets": [{ "secretKey": "K", "secretValue": 4242424242_u64 }] }))
     });
-    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(&server.url);
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
     let error = prepare(&mut source, &[("INFISICAL_TOKEN", "tok-1")]).await.unwrap_err();
     assert!(error.contains("not the expected JSON"), "{error}");
     assert!(!error.contains("4242424242"), "{error}");
+}
+
+// ---- OIDC auth ----------------------------------------------------------------------------
+
+const JWT: &str = "header.a-jwt-from-the-platform.signature";
+const IDENTITY: (&str, &str) = ("INFISICAL_MACHINE_IDENTITY_ID", "an-identity-id");
+
+/// A server whose identity trusts [`JWT`]. Its listing refuses the first `expired` tokens as
+/// Infisical's server does, not as its docs say.
+fn trusting(expired: usize) -> Server {
+    serve(move |request, earlier| {
+        let login = "/api/v1/auth/oidc-auth/login";
+        if request.is("POST", login) {
+            let body = request.json();
+            let jwt = body["jwt"].as_str().unwrap_or_default();
+            return match (body["identityId"] == "an-identity-id", jwt == JWT) {
+                (false, _) => {
+                    (404, json!({ "message": "Identity not found", "error": "NotFound" }))
+                }
+                (_, false) => rejected(&format!("Access denied: {jwt} has expired")),
+                _ => {
+                    let n = earlier.iter().filter(|r| r.is("POST", login)).count() + 1;
+                    (200, json!({ "accessToken": format!("t{n}"), "expiresIn": 7200 }))
+                }
+            };
+        }
+        if token_number(request) > expired {
+            return (200, listing());
+        }
+        let text = "Your token has expired. Please re-authenticate.";
+        (403, json!({ "statusCode": 403, "message": text, "error": "TokenError" }))
+    })
+}
+
+fn paths(server: &Server) -> Vec<String> {
+    server.seen().iter().map(|r| r.path.trim_start_matches("/api/").to_owned()).collect()
+}
+
+const LOGIN: &str = "v1/auth/oidc-auth/login";
+const LIST: &str = "v4/secrets";
+
+#[tokio::test]
+async fn an_identity_logs_in_with_the_platform_s_token_and_again_once() {
+    let server = trusting(1);
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+    prepare(&mut source, &[IDENTITY, ("INFISICAL_JWT", JWT)]).await.unwrap();
+    assert_eq!(get(&source, "API_KEY").as_deref(), Some("direct"));
+    assert_eq!(paths(&server), [LOGIN, LIST, LOGIN, LIST]);
+    assert_eq!(server.seen()[0].json(), json!({ "identityId": "an-identity-id", "jwt": JWT }));
+
+    let server = trusting(9);
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+    let error = prepare(&mut source, &[IDENTITY, ("INFISICAL_JWT", JWT)]).await.unwrap_err();
+    assert!(error.contains("403 Forbidden: Your token has expired"), "{error}");
+    assert_eq!(server.seen().len(), 4);
+}
+
+#[tokio::test]
+async fn github_s_token_is_asked_for_with_the_audience_given() {
+    let github = Server::start(|_| Reply::json(200, json!({ "value": JWT })));
+    let server = trusting(0);
+    let vars = [
+        IDENTITY,
+        ("INFISICAL_OIDC_AUDIENCE", "https://infisical.example.com"),
+        ("ACTIONS_ID_TOKEN_REQUEST_URL", github.url()),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "a-github-request-token"),
+    ];
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+    prepare(&mut source, &vars).await.unwrap();
+    assert_eq!(github.seen()[0].query["audience"], "https://infisical.example.com");
+}
+
+#[tokio::test]
+async fn the_ways_to_sign_in_have_an_order() {
+    let all = [&[("INFISICAL_TOKEN", "tok-1")][..], &CLIENT, &[IDENTITY, ("INFISICAL_JWT", JWT)]];
+    let all = all.concat();
+    for (vars, path) in [
+        (&all[..], "/api/v4/secrets"),
+        (&all[1..], "/api/v1/auth/universal-auth/login"),
+        // Half of universal auth is not a way in.
+        (&all[2..], "/api/v1/auth/oidc-auth/login"),
+    ] {
+        let server = serve(|_, _| (404, json!({ "message": "not here" })));
+        let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+        prepare(&mut source, vars).await.unwrap_err();
+        assert_eq!(server.seen()[0].path, path);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_identity_says_why_and_shows_no_token() {
+    let server = trusting(0);
+    let source = || Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+    let old = [IDENTITY, ("INFISICAL_JWT", "an.expired.jwt")];
+    let error = prepare(&mut source(), &old).await.unwrap_err();
+    assert!(error.contains("POST /api/v1/auth/oidc-auth/login answered 401"), "{error}");
+    assert!(error.contains("Access denied: [redacted] has expired"), "{error}");
+    let unknown = [("INFISICAL_MACHINE_IDENTITY_ID", "another"), ("INFISICAL_JWT", JWT)];
+    let error = prepare(&mut source(), &unknown).await.unwrap_err();
+    assert!(error.contains("404 Not Found: Identity not found"), "{error}");
+    // A login that is rejected is not tried again: Infisical locks an identity out.
+    assert_eq!(server.seen().len(), 2);
+    let error = prepare(&mut source(), &[IDENTITY]).await.unwrap_err();
+    assert!(error.contains("INFISICAL_JWT") && error.contains("id-token: write"), "{error}");
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn a_token_without_permission_does_not_log_in_again() {
+    let server = serve(|request, _| match request.method.as_str() {
+        "POST" => (200, json!({ "accessToken": "t1" })),
+        _ => {
+            (403, json!({ "message": "You are not allowed to read", "error": "PermissionDenied" }))
+        }
+    });
+    let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+    let error = prepare(&mut source, &CLIENT).await.unwrap_err();
+    assert!(error.contains("403 Forbidden: You are not allowed to read"), "{error}");
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn a_lost_answer_at_any_request_is_asked_for_again() {
+    for n in 0..2 {
+        for lost in [Lost::Before, Lost::After] {
+            let server = trusting(0);
+            server.lose(n, lost);
+            let mut source = Infisical::new(PROJECT_ID, "dev").api_url(server.url());
+            prepare(&mut source, &[IDENTITY, ("INFISICAL_JWT", JWT)]).await.unwrap();
+            assert_eq!(server.seen().len(), 3, "{n} {lost:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_cli_s_name_for_the_address_works_after_gesta_s() {
+    let (server, other) = (trusting(0), trusting(0));
+    let vars = [IDENTITY, ("INFISICAL_JWT", JWT), ("INFISICAL_DOMAIN", server.url())];
+    prepare(&mut Infisical::new(PROJECT_ID, "dev"), &vars).await.unwrap();
+    let both = [&vars[..], &[("INFISICAL_API_URL", other.url())]].concat();
+    prepare(&mut Infisical::new(PROJECT_ID, "dev"), &both).await.unwrap();
+    assert_eq!((server.seen().len(), other.seen().len()), (2, 2));
 }

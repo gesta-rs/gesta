@@ -22,7 +22,7 @@ use std::{
     rc::Rc,
 };
 
-use gesta_iac::seal::{Key, KeyWrapper, Passphrase, STATE_KEY, STATE_PASSPHRASE, StateKey};
+use gesta_iac::seal::{KeyWrapper, KeysFn, state_keys};
 use gesta_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
 use gesta_iac::style::{self, ColorChoice, Role, Styles};
 use gesta_iac::{Declared, Input, Resource, Secret, Stack, StageId, StoreChoice};
@@ -103,19 +103,6 @@ fn props<R: Resource + DeserializeOwned>(declared: &Declared) -> Result<R, Strin
 /// A name for a resource that exists only locally.
 fn local_name(stage: &StageId, fqn: &str) -> String {
     format!("{}-{}-{}", stage.stack(), stage.stage(), fqn.replace('/', "-"))
-}
-
-/// The keys the stage's secret sources hold, for opening other stages' outputs.
-fn state_keys(secrets: &Secrets) -> Result<Vec<Box<dyn KeyWrapper>>, String> {
-    let mut keys: Vec<Box<dyn KeyWrapper>> = Vec::new();
-    if let Some(text) = secrets.get(STATE_KEY).map_err(|e| e.to_string())? {
-        let key = Key::parse(&text).map_err(|e| format!("{STATE_KEY} is not a key: {e}"))?;
-        keys.push(Box::new(StateKey::new(key)));
-    }
-    if let Some(text) = secrets.get(STATE_PASSPHRASE).map_err(|e| e.to_string())? {
-        keys.push(Box::new(Passphrase::new(text)));
-    }
-    Ok(keys)
 }
 
 /// The value bound as `binding`. Another stage's outputs were read before rendering; a value
@@ -635,6 +622,7 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 pub struct Runner {
     stack: String,
     sources: Option<Box<SourcesFn>>,
+    keys: Option<Box<KeysFn>>,
     env_source: bool,
     admin_key: Option<String>,
     state: StoreChoice,
@@ -646,6 +634,7 @@ impl Runner {
         Self {
             stack: stack.into(),
             sources: None,
+            keys: None,
             env_source: true,
             admin_key: None,
             state: StoreChoice::Local,
@@ -676,6 +665,16 @@ impl Runner {
         self
     }
 
+    /// Keys that open the stage's sealed state for every command, `dev` and the admin commands
+    /// included. See [`gesta_iac::Runner::key_wrappers`].
+    pub fn key_wrappers(
+        mut self,
+        keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
+    ) -> Self {
+        self.keys = Some(Box::new(keys));
+        self
+    }
+
     /// Leave the process environment out of the secret sources.
     pub fn without_env(mut self) -> Self {
         self.env_source = false;
@@ -700,13 +699,15 @@ impl Runner {
         if args.first().is_some_and(|command| crate::usage::handles(command)) {
             let env = self.env_source.then(Env::process);
             let sources = self.sources.as_deref();
-            return crate::usage::run(&self.stack, &args, env, sources, &self.state).await;
+            let keys = self.keys.as_deref();
+            return crate::usage::run(&self.stack, &args, env, sources, keys, &self.state).await;
         }
         if args.first().is_some_and(|command| crate::admin::handles(command)) {
             let env = self.env_source.then(Env::process);
             let (sources, key) = (self.sources.as_deref(), self.admin_key.as_deref());
-            let worker = self.worker.as_deref();
-            return crate::admin::run(&self.stack, &args, env, sources, key, &self.state, worker)
+            let (keys, worker) = (self.keys.as_deref(), self.worker.as_deref());
+            let state = &self.state;
+            return crate::admin::run(&self.stack, &args, env, sources, keys, key, state, worker)
                 .await;
         }
         if args.first().map(String::as_str) != Some("dev") {
@@ -716,6 +717,9 @@ impl Runner {
                 .opener(Opener::new(Api::from_env()));
             if let Some(sources) = self.sources {
                 runner = runner.secrets(sources);
+            }
+            if let Some(keys) = self.keys {
+                runner = runner.key_wrappers(keys);
             }
             if !self.env_source {
                 runner = runner.without_env();
@@ -751,8 +755,9 @@ impl Runner {
         let env = |name: &str| std::env::var(name).ok();
         let stderr = Styles::new(args.color.enabled(&env, std::io::stderr().is_terminal()));
         let env = self.env_source.then(Env::process);
-        let sources = self.sources.as_deref();
-        match dev(&self.stack, args, default_worker, &program, env, sources, &self.state).await {
+        let (sources, keys) = (self.sources.as_deref(), self.keys.as_deref());
+        let state = &self.state;
+        match dev(&self.stack, args, default_worker, &program, env, sources, keys, state).await {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -762,6 +767,7 @@ impl Runner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dev(
     stack_name: &str,
     args: DevArgs,
@@ -769,6 +775,7 @@ async fn dev(
     program: &dyn Fn(&mut Stack),
     env: Option<Env>,
     sources: Option<&SourcesFn>,
+    keys: Option<&KeysFn>,
     default: &StoreChoice,
 ) -> Result<ExitCode, String> {
     let stage = args
@@ -785,7 +792,7 @@ async fn dev(
         return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
     }
     if stack.references_other_stages() {
-        let keys = state_keys(&secrets)?;
+        let keys = state_keys(&secrets, &stage, keys).map_err(|e| e.to_string())?;
         let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
         let store = crate::remote::selected_store(args.store.as_deref(), &secrets, default).await?;
         let reads = stack.read_references(&store, &keys).await.map_err(|errors| {
@@ -895,6 +902,109 @@ mod tests {
 
     use super::*;
     use crate::{ConsumerSettings, Module};
+
+    /// A key service whose one key "encrypts" by flipping bits.
+    struct Flip;
+
+    impl gesta_iac::kms::KeyService for Flip {
+        fn service(&self) -> &'static str {
+            "flip"
+        }
+
+        fn describe(&self) -> String {
+            "the test's key".into()
+        }
+
+        fn encrypt<'a>(
+            &'a self,
+            plaintext: &'a [u8],
+            _: &'a gesta_iac::seal::Context<'a>,
+        ) -> gesta_iac::secrets::LocalBoxFuture<
+            'a,
+            Result<gesta_iac::kms::Encrypted, gesta_iac::kms::ServiceError>,
+        > {
+            let ciphertext = plaintext.iter().map(|b| !b).collect();
+            let key = "flip".to_owned();
+            Box::pin(async { Ok(gesta_iac::kms::Encrypted { key, version: None, ciphertext }) })
+        }
+
+        fn decrypt<'a>(
+            &'a self,
+            encrypted: &'a gesta_iac::kms::Encrypted,
+            _: &'a gesta_iac::seal::Context<'a>,
+        ) -> gesta_iac::secrets::LocalBoxFuture<
+            'a,
+            Result<Option<gesta_iac::kms::Zeroizing<Vec<u8>>>, gesta_iac::kms::ServiceError>,
+        > {
+            let plaintext = encrypted.ciphertext.iter().map(|b| !b).collect();
+            Box::pin(async { Ok(Some(gesta_iac::kms::Zeroizing::new(plaintext))) })
+        }
+    }
+
+    /// A state Worker's protocol on localhost.
+    fn state_worker(token: &str) -> fake_http::Server {
+        use gesta_state::http::{Method, Request};
+        let store = gesta_state::server::Server::new(token);
+        fake_http::Server::start(move |seen| {
+            let method = match seen.method.as_str() {
+                "GET" => Method::Get,
+                "POST" => Method::Post,
+                "PUT" => Method::Put,
+                "DELETE" => Method::Delete,
+                _ => Method::Other,
+            };
+            let mut request = Request::new(method, seen.path.clone());
+            request.query = seen.query.clone().into_iter().collect();
+            request.headers = seen.headers.clone().into_iter().collect();
+            request.body = seen.body.clone().into_bytes();
+            let answer = store.serve(&request);
+            let body = String::from_utf8(answer.body).unwrap();
+            fake_http::Reply::text(answer.status, &answer.content_type, body)
+        })
+    }
+
+    #[tokio::test]
+    async fn dev_and_the_admin_commands_open_a_stage_a_key_service_sealed() {
+        let token = "a-state-token-0123456789";
+        let server = state_worker(token);
+        let env = || Env::from_fn(move |key| (key == crate::STATE_TOKEN).then(|| token.to_owned()));
+        let keys: Box<KeysFn> = Box::new(|_| vec![Flip.into()]);
+        let (url, local) = (Some(server.url()), StoreChoice::Local);
+
+        let sealed = StageId::new("bank", "prod").unwrap();
+        let secrets = Secrets::prepare(vec![env().into()]).await.unwrap();
+        let store = crate::remote::selected_store(url, &secrets, &local).await.unwrap();
+        let api = Api::from_env();
+        let engine = gesta_iac::Engine::new(&store, providers(&api));
+        let key = state_keys(&secrets, &sealed, Some(&*keys)).unwrap();
+        let session = engine.seal_with(&sealed, &[key[0].as_ref()]).await.unwrap();
+        let mut stack = session.stack().await;
+        stack.output("url", "https://bank.example.com");
+        let plan = session.plan(&stack).await.unwrap();
+        session.apply(&plan).await.unwrap();
+        session.close().await.unwrap();
+
+        let read =
+            async |keys| crate::admin::read_state(&sealed, &secrets, keys, &api, url, &local).await;
+        assert_eq!(read(Some(&*keys)).await.unwrap().len(), 0);
+        let error = read(None).await.unwrap_err();
+        assert!(error.contains("the state of bank/prod is sealed"), "{error}");
+
+        // `dev` reads the outputs its program references, and then finds no Worker to run.
+        let program = |stack: &mut Stack| {
+            let url = stack.reference("bank", "prod").output::<String>("url");
+            stack.output("bank", url);
+        };
+        let dev = async |keys| {
+            let words = ["--stage", "nick", "--state", server.url(), "--render-only"];
+            let args = parse(&words.map(str::to_owned)).unwrap();
+            dev("shop", args, None, &program, Some(env()), None, keys, &local).await.unwrap_err()
+        };
+        assert_eq!(dev(Some(&*keys)).await, "the stack declares no Worker");
+        let error = dev(None).await;
+        assert!(error.contains("cannot read other stages' outputs"), "{error}");
+        assert!(error.contains("no key opens bank/prod"), "{error}");
+    }
 
     #[test]
     fn a_stack_renders_as_wrangler_config() {

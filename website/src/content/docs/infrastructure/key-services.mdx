@@ -1,0 +1,200 @@
+---
+title: Key services
+description: Seal a stage's state under a key that AWS KMS, Google Cloud KMS or HashiCorp Vault holds, so CI opens it with a short-lived identity and no stored key.
+sidebar:
+  order: 7.5
+---
+
+A stage's [sealed state](/infrastructure/encrypted-state/) opens with a key you keep. A **key
+service** keeps the key for you: AWS KMS, Google Cloud KMS or HashiCorp Vault's Transit engine
+unwraps the stage's data key on request, and never gives out its own. Who may open a stage is then
+the service's policy, and its log says who did.
+
+## Configure a key
+
+```rust snippet="website/snippets/tests/infrastructure.rs#key-services"
+```
+
+`Runner::key_wrappers` takes a function that builds a stage's keys, as `Runner::secrets` builds its
+sources. The function gets the stage, so `prod` can have a key of its own.
+
+| Crate | Key |
+|---|---|
+| `gesta-iac-aws` | [`AwsKms::new(key)`](/api/gesta_iac_aws/struct.AwsKms.html): a key id, a key ARN, an alias or an alias ARN |
+| `gesta-iac-gcp` | [`GcpKms::new(name)`](/api/gesta_iac_gcp/struct.GcpKms.html): the key's full name, `projects/…/cryptoKeys/…` |
+| `gesta-iac-hashicorp-vault` | [`VaultTransit::new(name)`](/api/gesta_iac_hashicorp_vault/struct.VaultTransit.html): a key of the Transit engine |
+
+Each key must be symmetric. A service refuses any other kind.
+
+## Seal a stage with it
+
+A stage with no state is sealed by its first run, under every key the program configures and
+`GESTA_STATE_KEY` or `GESTA_STATE_PASSPHRASE` if one is set. A stage that has plaintext state is
+sealed by [`state seal`](/infrastructure/encrypted-state/#seal-a-stage). For a stage already sealed
+with a key or a passphrase, add the service's key:
+
+```bash
+cargo run -p bank-infra -- state rekey --add --stage prod
+```
+
+```text
+The keyring of bank/prod holds key:3f9a1c2d4e5f6a7b, aws-kms:9c1e4f7a2b3d5e60.
+```
+
+The run needs a key that opens the stage today and permission to encrypt and decrypt with the new
+one. Before the keyring is written, the service is asked to unwrap what it wrapped. A key that may
+encrypt and not decrypt is refused.
+
+## Keep a key of your own
+
+A stage that only a key service opens is lost with that key: deleted, disabled, or in an account you
+can no longer reach. gesta says so when it seals one:
+
+```text
+Only a key service opens it: if its key is lost, so is the state. Add a key you keep yourself: state rekey --add with GESTA_NEW_STATE_KEY or GESTA_NEW_STATE_PASSPHRASE set.
+```
+
+With `GESTA_NEW_STATE_KEY` or `GESTA_NEW_STATE_PASSPHRASE` set, `state rekey --add` adds that key only
+and leaves the service's in place.
+
+A run tries `GESTA_STATE_KEY` and `GESTA_STATE_PASSPHRASE` first, so a run that holds one makes no
+request to the service. If the service cannot be asked, the run goes on to the next key. A
+laptop with the passphrase and no cloud credentials opens the stage that CI opens through KMS.
+
+## AWS KMS
+
+Opening a stage needs `kms:Decrypt` on the key. Sealing one, `state rekey` and a rotation need
+`kms:Encrypt` as well. Each request carries the encryption context `gesta:stack` and `gesta:stage`, so
+a policy can limit a role to one stage:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["kms:Encrypt", "kms:Decrypt"],
+  "Resource": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+  "Condition": { "StringEquals": { "kms:EncryptionContext:gesta:stage": "prod" } }
+}
+```
+
+The region is the program's (`.region("eu-west-1")`), else the one in the key's ARN, else
+`AWS_REGION`, else `AWS_DEFAULT_REGION`.
+
+| Credentials, in order | From |
+|---|---|
+| Access keys | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` when they are temporary |
+| A role | `AWS_ROLE_ARN` and an OIDC token: `AWS_WEB_IDENTITY_TOKEN`, else the file `AWS_WEB_IDENTITY_TOKEN_FILE` names, else [GitHub Actions'](#in-github-actions) |
+
+Profiles are not read. On a laptop signed in with SSO, export the keys first:
+
+```bash
+eval "$(aws configure export-credentials --format env)"
+```
+
+## Google Cloud KMS
+
+```rust snippet="website/snippets/tests/infrastructure.rs#gcp-key"
+```
+
+The key's purpose must be `ENCRYPT_DECRYPT`. Name the key and not one of its versions: Google
+picks the version. Opening a stage needs `roles/cloudkms.cryptoKeyDecrypter` on the key. Sealing one,
+`state rekey` and a rotation need `roles/cloudkms.cryptoKeyEncrypterDecrypter`.
+
+| Credentials, in order | From |
+|---|---|
+| An access token | `GOOGLE_OAUTH_ACCESS_TOKEN`: what `gcloud auth print-access-token` prints |
+| A credentials file | `GOOGLE_APPLICATION_CREDENTIALS`: the path of a file that `gcloud auth application-default login` or `google-github-actions/auth` wrote |
+
+A service account's key file is refused. Use workload identity federation, or impersonate the
+account.
+
+## HashiCorp Vault
+
+```rust snippet="website/snippets/tests/infrastructure.rs#vault-key"
+```
+
+`VaultTransit` uses a key of the [Transit engine](https://developer.hashicorp.com/vault/docs/secrets/transit).
+The key's type must be an AEAD cipher, such as the default `aes256-gcm96`, and not derived. Make the
+key yourself, then grant `update` on its two paths:
+
+```hcl
+path "transit/decrypt/gesta-state" { capabilities = ["update"] }
+path "transit/encrypt/gesta-state" { capabilities = ["update"] }
+```
+
+Opening a stage needs only the first. Do not grant `create` on the second: with it, Vault makes a
+key that is missing instead of refusing.
+
+`VAULT_ADDR` is required. `VAULT_NAMESPACE` and `VAULT_CACERT` are optional, and `VAULT_SKIP_VERIFY` is
+not read.
+
+| Credentials, in order | From |
+|---|---|
+| A token | `VAULT_TOKEN` |
+| AppRole | `VAULT_ROLE_ID` and `VAULT_SECRET_ID` |
+| JWT auth | `VAULT_ROLE` and an OIDC token: `VAULT_JWT`, else the file `VAULT_JWT_FILE` names, else [GitHub Actions'](#in-github-actions), asked for with the audience `VAULT_JWT_AUDIENCE` if that is set |
+
+`.auth_mount(path)` names where AppRole or JWT auth is mounted, if not at `approle` or `jwt`. OpenBao
+works the same way, and each variable may start with `BAO_` in place of `VAULT_`.
+
+## Credentials
+
+Every variable above is looked up in the run's [secret sources](/infrastructure/secrets/), the
+environment first. The first row whose variables are all set is used.
+
+A credential you give is used as it is. If the service refuses it, the error names its variable. A
+credential the run signed in for is kept for the run. If it is refused, because it expired say, the
+run signs in once more and asks once more.
+
+## In GitHub Actions
+
+A job with `id-token: write` can ask GitHub for an OIDC token that says which repository and branch it
+runs for. The service trades it for a short-lived credential, so no secret is stored in the
+repository:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+env:
+  AWS_REGION: eu-west-1
+  AWS_ROLE_ARN: arn:aws:iam::111122223333:role/bank-deploy
+steps:
+  - uses: actions/checkout@v4
+  - run: cargo run -p bank-infra -- deploy --stage prod --yes
+```
+
+Limit the role's trust policy to the repository and the branch. For Google, run
+`google-github-actions/auth` first: it writes the file and sets `GOOGLE_APPLICATION_CREDENTIALS`.
+
+## In the keyring
+
+The service's wrapping sits beside the others in `.keyring.json`:
+
+```json
+{
+  "wrapper": "aws-kms:9c1e4f7a2b3d5e60",
+  "kms": { "key": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" },
+  "ciphertext": "…"
+}
+```
+
+A keyring that holds one is in format 2, which gesta before 0.3 refuses to read. It returns to format
+1 when the last such wrapping is removed. A stage with no service's key stays in format 1.
+
+`kms.key` shows people which key it was. A run never asks for the key the keyring names, only for
+the ones its program names. Otherwise someone who can write the store could point a stage at a key of
+their own.
+
+The service encrypts the data key together with a hash of the stack, the stage and the data key's id.
+A wrapping copied to another stage is refused as tampering, whatever the service checks itself.
+
+Who can write the store and encrypt with the key can forge a stage. Grant encrypt as narrowly as
+decrypt.
+
+## Another service
+
+Implement [`KeyService`](/api/gesta_iac/kms/trait.KeyService.html): `encrypt` and `decrypt` for 64
+bytes under one key, and the variables it reads. Everything on this page about what is trusted comes
+with it. [`gesta_iac::http`](/api/gesta_iac/http/index.html) sends requests with a timeout, retries
+and errors that hide secret values, and [`gesta_iac::oidc`](/api/gesta_iac/oidc/index.html) finds the
+OIDC token.

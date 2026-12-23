@@ -1,8 +1,9 @@
 //! Sealed state: rows encrypted at rest under a stage's data key.
 //!
 //! A sealed stage has a **keyring**: one or more random 256-bit **data keys**, each wrapped by
-//! one or more **key-encryption keys** ([`KeyWrapper`]s: a [`StateKey`], a [`Passphrase`]). The
-//! user keeps the key-encryption keys; the keyring keeps only wrapped data keys. A [`Sealer`]
+//! one or more **key-encryption keys** ([`KeyWrapper`]s: a [`StateKey`], a [`Passphrase`], or a
+//! key service's key through [`Kms`](crate::kms::Kms)). The user keeps the key-encryption keys;
+//! the keyring keeps only wrapped data keys. A [`Sealer`]
 //! seals each row with the active data key (XChaCha20-Poly1305, a random 24-byte nonce), with the
 //! stack, stage and fqn as associated data, so a row cannot be moved to another resource or
 //! stage. The keyring's own marks (`active`, `sealing`, its wrappings) are authenticated with the
@@ -21,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::engine::Error;
 use crate::names::StageId;
+use crate::secret;
+use crate::secrets::{LocalBoxFuture, Secrets};
 use crate::state::{Codec, OUTPUTS_NAME, Op, ResourceState, StateStore, StoreError};
 
 /// The variable holding a stage's state key (32 bytes, base64url).
@@ -33,13 +37,19 @@ pub const NEW_STATE_KEY: &str = "GESTA_NEW_STATE_KEY";
 /// The passphrase `state rekey` wraps the data key under.
 pub const NEW_STATE_PASSPHRASE: &str = "GESTA_NEW_STATE_PASSPHRASE";
 
-/// The keyring format this version writes. A newer one is refused, not misread.
-pub const KEYRING_FORMAT: u32 = 1;
+/// The newest keyring format this version reads. A newer one is refused, not misread.
+///
+/// A keyring is written in format 2 only while a key service wraps one of its data keys, and in
+/// format 1 otherwise, so a version that reads only format 1 still opens every keyring it can.
+pub const KEYRING_FORMAT: u32 = 2;
+/// The format of a keyring that no key service wraps.
+const LOCAL_KEYRING_FORMAT: u32 = 1;
 /// The sealed-row format this version writes.
 const ENVELOPE_FORMAT: u32 = 1;
 
 /// Sealing or opening failed. Messages never hold a key, a passphrase or a row's content.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SealError {
     #[error("{0}")]
     Invalid(String),
@@ -52,6 +62,11 @@ pub enum SealError {
     Plaintext(String),
     #[error("{0}")]
     NoKey(String),
+    /// A wrapper could not do its part: it could not be asked (no credentials, no permission, an
+    /// outage), or its service refused the wrapping. It proves no tampering, so another key may
+    /// still open the stage.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("{0}")]
     Refused(String),
     #[error("cannot make random bytes: {0}")]
@@ -64,18 +79,18 @@ fn random<const N: usize>() -> Result<[u8; N], SealError> {
     Ok(bytes)
 }
 
-fn b64(bytes: &[u8]) -> String {
+pub(crate) fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn unb64(text: &str, what: &str) -> Result<Vec<u8>, SealError> {
+pub(crate) fn unb64(text: &str, what: &str) -> Result<Vec<u8>, SealError> {
     URL_SAFE_NO_PAD
         .decode(text.trim_end_matches('='))
         .map_err(|_| SealError::Invalid(format!("{what} is not base64url")))
 }
 
 /// The first 16 hex digits of SHA-256 over `domain` and `bytes`.
-fn fingerprint(domain: &[u8], bytes: &[u8]) -> String {
+pub(crate) fn fingerprint(domain: &[u8], bytes: &[u8]) -> String {
     let digest = Sha256::new().chain_update(domain).chain_update(bytes).finalize();
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
@@ -102,6 +117,10 @@ impl Key {
     /// The key in base64url, without padding: what [`Key::parse`] reads.
     pub fn encode(&self) -> String {
         b64(self.0.as_slice())
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.as_slice()
     }
 
     fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<(String, String), SealError> {
@@ -145,26 +164,153 @@ pub struct Argon2id {
     pub p: u32,
 }
 
-/// A data key wrapped by one key-encryption key.
+/// The key service's key that made a wrapping, as the service names it. Not secret.
+///
+/// It is a record for people and for skipping other keys' wrappings. No request is ever made with
+/// it: a run asks only the key its program names (see [`crate::kms`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct KmsKey {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl KmsKey {
+    pub fn new(key: impl Into<String>, version: Option<String>) -> Self {
+        Self { key: key.into(), version }
+    }
+}
+
+/// A data key wrapped by one key-encryption key.
+///
+/// The keyring's `mac` covers how this serializes, so a field that one kind of wrapper adds must
+/// serialize to nothing for the others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Wrapping {
-    /// The wrapper's id: `key:…` or `passphrase:…`. Not secret.
+    /// The wrapper's id: `key:…`, `passphrase:…`, or a key service's, such as `aws-kms:…`. Not
+    /// secret.
     pub wrapper: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argon2id: Option<Argon2id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kms: Option<KmsKey>,
+    /// Empty (and left out) for a key service, which keeps its own inside the ciphertext.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nonce: String,
     pub ciphertext: String,
 }
 
+impl Wrapping {
+    /// A wrapping made by wrapper `wrapper`, with its nonce and ciphertext as text.
+    pub fn new(
+        wrapper: impl Into<String>,
+        nonce: impl Into<String>,
+        ciphertext: impl Into<String>,
+    ) -> Self {
+        Self {
+            wrapper: wrapper.into(),
+            argon2id: None,
+            kms: None,
+            nonce: nonce.into(),
+            ciphertext: ciphertext.into(),
+        }
+    }
+}
+
+/// What a wrapping is bound to: one data key of one stage. A wrapping copied to another stage, or
+/// under another data key, must not open.
+#[derive(Clone, Copy, Debug)]
+pub struct Context<'a> {
+    pub stage: &'a StageId,
+    /// The data key's id in its keyring: `d1`.
+    pub data_key: &'a str,
+}
+
+impl Context<'_> {
+    /// The context as associated data: `gesta-keyring-v1\0{stack}\0{stage}\0{data key}`.
+    pub fn aad(&self) -> Vec<u8> {
+        let (stack, stage) = (self.stage.stack(), self.stage.stage());
+        format!("gesta-keyring-v1\0{stack}\0{stage}\0{}", self.data_key).into_bytes()
+    }
+}
+
 /// A key-encryption key: it wraps a stage's data keys, and unwraps them to open the stage.
+///
+/// Implement it for a key that is neither a [`StateKey`] nor a [`Passphrase`]. For the key of a
+/// key service, implement [`KeyService`](crate::kms::KeyService) instead: [`Kms`](crate::kms::Kms)
+/// makes a wrapper of it.
 pub trait KeyWrapper {
-    /// What it is, for errors: `key:3f9a…`, `a passphrase`.
+    /// What it is, for errors: `key:3f9a…`, `the passphrase`, `AWS KMS key alias/gesta-state`.
     fn describe(&self) -> String;
-    /// Wrap `data_key`, authenticating `aad` with it.
-    fn wrap(&self, data_key: &Key, aad: &[u8]) -> Result<Wrapping, SealError>;
-    /// The data key in `wrapping`, `Ok(None)` if the wrapping is not this wrapper's, or an error if
-    /// it is but fails authentication.
-    fn unwrap(&self, wrapping: &Wrapping, aad: &[u8]) -> Result<Option<Key>, SealError>;
+
+    /// Read credentials and settings from the run's secret sources, before the first use. It does
+    /// no other I/O and cannot fail: a wrapper that lacks what it needs fails when it is used.
+    fn prepare(&mut self, secrets: &dyn Fn(&str) -> Option<String>) {
+        let _ = secrets;
+    }
+
+    /// Wrap `data_key`, bound to `context`.
+    fn wrap<'a>(
+        &'a self,
+        data_key: &'a Key,
+        context: &'a Context<'a>,
+    ) -> LocalBoxFuture<'a, Result<Wrapping, SealError>>;
+
+    /// The data key in `wrapping`, or `Ok(None)` if the wrapping is not this wrapper's.
+    ///
+    /// [`SealError::Unauthentic`] means it is this wrapper's and proves tampering: it stops the
+    /// run. [`SealError::Unavailable`] proves nothing, and the next key is tried.
+    fn unwrap<'a>(
+        &'a self,
+        wrapping: &'a Wrapping,
+        context: &'a Context<'a>,
+    ) -> LocalBoxFuture<'a, Result<Option<Key>, SealError>>;
+}
+
+/// Builds the key wrappers a program configures for a stage
+/// ([`Runner::key_wrappers`](crate::Runner::key_wrappers)).
+pub type KeysFn = dyn Fn(&StageId) -> Vec<Box<dyn KeyWrapper>>;
+
+/// The keys a run opens `stage` with: `GESTA_STATE_KEY` and `GESTA_STATE_PASSPHRASE` from
+/// `secrets`, then what `configured` builds, prepared. Local keys come first, so a run that holds
+/// one asks no key service.
+pub fn state_keys(
+    secrets: &Secrets,
+    stage: &StageId,
+    configured: Option<&KeysFn>,
+) -> Result<Vec<Box<dyn KeyWrapper>>, Error> {
+    let mut keys: Vec<Box<dyn KeyWrapper>> = Vec::new();
+    if let Some(key) = key_from(secrets, STATE_KEY)? {
+        keys.push(Box::new(key));
+    }
+    if let Some(text) = secrets.get(STATE_PASSPHRASE)? {
+        secret::remember(&text);
+        keys.push(Box::new(Passphrase::new(text)));
+    }
+    keys.extend(configured_keys(secrets, stage, configured));
+    Ok(keys)
+}
+
+/// The state key that variable `var` holds in the secret sources.
+pub(crate) fn key_from(secrets: &Secrets, var: &str) -> Result<Option<StateKey>, Error> {
+    let Some(text) = secrets.get(var)? else { return Ok(None) };
+    let key =
+        Key::parse(&text).map_err(|e| SealError::Invalid(format!("{var} is not a key: {e}")))?;
+    Ok(Some(StateKey::new(key)))
+}
+
+/// What `configured` builds for `stage`, each prepared with `secrets`.
+pub(crate) fn configured_keys(
+    secrets: &Secrets,
+    stage: &StageId,
+    configured: Option<&KeysFn>,
+) -> Vec<Box<dyn KeyWrapper>> {
+    let mut keys = configured.map(|build| build(stage)).unwrap_or_default();
+    let look = |key: &str| secrets.get(key).ok().flatten();
+    keys.iter_mut().for_each(|key| key.prepare(&look));
+    keys
 }
 
 /// A random 256-bit key-encryption key, as `GESTA_STATE_KEY` holds. Its id is `key:` and 16
@@ -190,25 +336,37 @@ impl KeyWrapper for StateKey {
         self.id.clone()
     }
 
-    fn wrap(&self, data_key: &Key, aad: &[u8]) -> Result<Wrapping, SealError> {
-        let (nonce, ciphertext) = self.key.seal(data_key.0.as_slice(), aad)?;
-        Ok(Wrapping { wrapper: self.id.clone(), argon2id: None, nonce, ciphertext })
+    fn wrap<'a>(
+        &'a self,
+        data_key: &'a Key,
+        context: &'a Context<'a>,
+    ) -> LocalBoxFuture<'a, Result<Wrapping, SealError>> {
+        Box::pin(async move {
+            let (nonce, ciphertext) = self.key.seal(data_key.bytes(), &context.aad())?;
+            Ok(Wrapping::new(&self.id, nonce, ciphertext))
+        })
     }
 
-    fn unwrap(&self, wrapping: &Wrapping, aad: &[u8]) -> Result<Option<Key>, SealError> {
-        if wrapping.wrapper != self.id {
-            return Ok(None);
-        }
-        let what = format!("the keyring's wrapping {}", self.id);
-        let bytes = self.key.open(&wrapping.nonce, &wrapping.ciphertext, aad, &what)?;
-        data_key(bytes, &what).map(Some)
+    fn unwrap<'a>(
+        &'a self,
+        wrapping: &'a Wrapping,
+        context: &'a Context<'a>,
+    ) -> LocalBoxFuture<'a, Result<Option<Key>, SealError>> {
+        Box::pin(async move {
+            if wrapping.wrapper != self.id {
+                return Ok(None);
+            }
+            let what = format!("the keyring's wrapping {}", self.id);
+            let aad = context.aad();
+            let bytes = self.key.open(&wrapping.nonce, &wrapping.ciphertext, &aad, &what)?;
+            data_key(&Zeroizing::new(bytes), &what).map(Some)
+        })
     }
 }
 
-fn data_key(bytes: Vec<u8>, what: &str) -> Result<Key, SealError> {
-    let bytes = Zeroizing::new(bytes);
+/// The data key `bytes` are.
+pub(crate) fn data_key(bytes: &[u8], what: &str) -> Result<Key, SealError> {
     let bytes: [u8; 32] = bytes
-        .as_slice()
         .try_into()
         .map_err(|_| SealError::Invalid(format!("{what} does not hold a 32-byte key")))?;
     Ok(Key(Zeroizing::new(bytes)))
@@ -275,14 +433,8 @@ impl Passphrase {
         self.stretched.borrow_mut().push((params.clone(), key.clone(), id.clone()));
         Ok((key, id))
     }
-}
 
-impl KeyWrapper for Passphrase {
-    fn describe(&self) -> String {
-        "the passphrase".into()
-    }
-
-    fn wrap(&self, data_key: &Key, aad: &[u8]) -> Result<Wrapping, SealError> {
+    fn wrap_now(&self, data_key: &Key, aad: &[u8]) -> Result<Wrapping, SealError> {
         if self.text.chars().count() < MIN_PASSPHRASE_CHARS {
             return Err(SealError::Refused(format!(
                 "a passphrase needs at least {MIN_PASSPHRASE_CHARS} characters"
@@ -296,21 +448,43 @@ impl KeyWrapper for Passphrase {
             }
         };
         let (key, id) = self.stretch(&params)?;
-        let (nonce, ciphertext) = key.seal(data_key.0.as_slice(), aad)?;
+        let (nonce, ciphertext) = key.seal(data_key.bytes(), aad)?;
         self.bound.borrow_mut().get_or_insert_with(|| params.clone());
-        Ok(Wrapping { wrapper: id, argon2id: Some(params), nonce, ciphertext })
+        Ok(Wrapping { argon2id: Some(params), ..Wrapping::new(id, nonce, ciphertext) })
     }
 
-    fn unwrap(&self, wrapping: &Wrapping, aad: &[u8]) -> Result<Option<Key>, SealError> {
+    fn unwrap_now(&self, wrapping: &Wrapping, aad: &[u8]) -> Result<Option<Key>, SealError> {
         let Some(params) = wrapping.argon2id.as_ref() else { return Ok(None) };
         let (key, id) = self.stretch(params)?;
         if id != wrapping.wrapper {
             return Ok(None);
         }
         let what = format!("the keyring's wrapping {id}");
-        let bytes = key.open(&wrapping.nonce, &wrapping.ciphertext, aad, &what)?;
+        let bytes = Zeroizing::new(key.open(&wrapping.nonce, &wrapping.ciphertext, aad, &what)?);
         self.bound.borrow_mut().get_or_insert_with(|| params.clone());
-        data_key(bytes, &what).map(Some)
+        data_key(&bytes, &what).map(Some)
+    }
+}
+
+impl KeyWrapper for Passphrase {
+    fn describe(&self) -> String {
+        "the passphrase".into()
+    }
+
+    fn wrap<'a>(
+        &'a self,
+        data_key: &'a Key,
+        context: &'a Context<'a>,
+    ) -> LocalBoxFuture<'a, Result<Wrapping, SealError>> {
+        Box::pin(async move { self.wrap_now(data_key, &context.aad()) })
+    }
+
+    fn unwrap<'a>(
+        &'a self,
+        wrapping: &'a Wrapping,
+        context: &'a Context<'a>,
+    ) -> LocalBoxFuture<'a, Result<Option<Key>, SealError>> {
+        Box::pin(async move { self.unwrap_now(wrapping, &context.aad()) })
     }
 }
 
@@ -357,6 +531,12 @@ impl Keyring {
         self.wrapper_ids().iter().any(|id| id.starts_with("passphrase:"))
     }
 
+    /// Whether nothing but key services wraps the active data key: the stage is lost with them.
+    pub fn only_key_services(&self) -> bool {
+        let active = self.data_keys.iter().find(|k| k.id == self.active);
+        active.is_some_and(|k| k.wrappings.iter().all(|w| w.kms.is_some()))
+    }
+
     fn mac_aad(&self, stage: &StageId) -> Result<Vec<u8>, SealError> {
         let fields = (self.format, &self.active, self.sealing, &self.data_keys);
         let fields = serde_json::to_vec(&fields).map_err(|e| SealError::Invalid(e.to_string()))?;
@@ -365,10 +545,6 @@ impl Keyring {
         aad.extend(fields);
         Ok(aad)
     }
-}
-
-fn wrapping_aad(stage: &StageId, data_key: &str) -> Vec<u8> {
-    format!("gesta-keyring-v1\0{}\0{}\0{data_key}", stage.stack(), stage.stage()).into_bytes()
 }
 
 /// A keyring whose data keys are open: what seals and opens a stage's rows.
@@ -382,15 +558,14 @@ pub struct OpenKeyring {
 impl OpenKeyring {
     /// A new keyring for `stage`: a random data key wrapped by each of `wrappers`, marked as
     /// sealing until [`OpenKeyring::finish`].
-    pub fn create(stage: &StageId, wrappers: &[&dyn KeyWrapper]) -> Result<Self, SealError> {
+    pub async fn create(stage: &StageId, wrappers: &[&dyn KeyWrapper]) -> Result<Self, SealError> {
         if wrappers.is_empty() {
             return Err(SealError::NoKey("there is no key to seal the stage with".into()));
         }
         let (id, key) = ("d1".to_owned(), Key::generate()?);
-        let aad = wrapping_aad(stage, &id);
-        let wrappings = wrappers.iter().map(|w| w.wrap(&key, &aad)).collect::<Result<_, _>>()?;
+        let wrappings = wrap_all(wrappers, &key, &Context { stage, data_key: &id }).await?;
         let keyring = Keyring {
-            format: KEYRING_FORMAT,
+            format: LOCAL_KEYRING_FORMAT,
             active: id.clone(),
             sealing: true,
             data_keys: vec![WrappedKey { id: id.clone(), wrappings }],
@@ -401,8 +576,11 @@ impl OpenKeyring {
         Ok(open)
     }
 
-    /// Open `keyring` with whichever of `wrappers` wraps its data keys, and check its marks.
-    pub fn open(
+    /// Open `keyring` with whichever of `wrappers` wraps its data keys, and check its marks. Each
+    /// wrapper is tried in turn against every wrapping. One that is
+    /// [`Unavailable`](SealError::Unavailable) is passed over: whichever opens the data key then
+    /// checks every wrapping, through the keyring's `mac`.
+    pub async fn open(
         stage: &StageId,
         keyring: Keyring,
         wrappers: &[&dyn KeyWrapper],
@@ -423,24 +601,34 @@ impl OpenKeyring {
         }
         let mut keys = BTreeMap::new();
         for data_key in &keyring.data_keys {
-            let aad = wrapping_aad(stage, &data_key.id);
-            let mut found = None;
-            'search: for wrapping in &data_key.wrappings {
-                for wrapper in wrappers {
-                    let unwrapped = wrapper.unwrap(wrapping, &aad).map_err(|e| match e {
-                        SealError::Unauthentic(_) => SealError::Unauthentic(format!(
-                            "the keyring of {stage} (its wrapping {})",
-                            wrapping.wrapper
-                        )),
-                        e => e,
-                    })?;
-                    if let Some(key) = unwrapped {
-                        found = Some(key);
-                        break 'search;
+            let context = Context { stage, data_key: &data_key.id };
+            let (mut found, mut failures) = (None, Failures::default());
+            'search: for wrapper in wrappers {
+                for wrapping in &data_key.wrappings {
+                    match wrapper.unwrap(wrapping, &context).await {
+                        Ok(Some(key)) => {
+                            found = Some(key);
+                            break 'search;
+                        }
+                        Ok(None) => {}
+                        Err(SealError::Unavailable(why)) => failures.push(why),
+                        Err(SealError::Unauthentic(_)) => {
+                            return Err(SealError::Unauthentic(format!(
+                                "the keyring of {stage} (its wrapping {})",
+                                wrapping.wrapper
+                            )));
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
+                failures.end(*wrapper);
             }
             let Some(key) = found else {
+                if let Some(why) = failures.why() {
+                    return Err(SealError::Unavailable(format!(
+                        "no key opens the state of {stage} (its keyring holds {holds}): {why}"
+                    )));
+                }
                 let tried: Vec<String> = wrappers.iter().map(|w| w.describe()).collect();
                 return Err(SealError::NoKey(format!(
                     "{} does not open the keyring of {stage}, which holds {holds}",
@@ -479,29 +667,33 @@ impl OpenKeyring {
         self.sign()
     }
 
-    /// Wrap every data key under each of `wrappers` too.
-    pub fn add(&mut self, wrappers: &[&dyn KeyWrapper]) -> Result<(), SealError> {
-        for data_key in &mut self.keyring.data_keys {
-            let key = self.keys.get(&data_key.id).ok_or_else(|| missing(&data_key.id))?;
-            let aad = wrapping_aad(&self.stage, &data_key.id);
-            for wrapper in wrappers {
-                let wrapping = wrapper.wrap(key, &aad)?;
-                data_key.wrappings.retain(|w| w.wrapper != wrapping.wrapper);
-                data_key.wrappings.push(wrapping);
-            }
-        }
-        self.sign()
+    /// Wrap every data key under each of `wrappers` too. If any of them fails, nothing changes.
+    pub async fn add(&mut self, wrappers: &[&dyn KeyWrapper]) -> Result<(), SealError> {
+        self.rewrap(wrappers, true).await
     }
 
-    /// Wrap every data key under `wrappers` only.
-    pub fn replace(&mut self, wrappers: &[&dyn KeyWrapper]) -> Result<(), SealError> {
+    /// Wrap every data key under `wrappers` only. If any of them fails, nothing changes.
+    pub async fn replace(&mut self, wrappers: &[&dyn KeyWrapper]) -> Result<(), SealError> {
         if wrappers.is_empty() {
             return Err(SealError::Refused("there is no key to rewrap the data key with".into()));
         }
-        for data_key in &mut self.keyring.data_keys {
-            data_key.wrappings.clear();
+        self.rewrap(wrappers, false).await
+    }
+
+    async fn rewrap(&mut self, wrappers: &[&dyn KeyWrapper], keep: bool) -> Result<(), SealError> {
+        let mut data_keys = Vec::with_capacity(self.keyring.data_keys.len());
+        for old in &self.keyring.data_keys {
+            let key = self.keys.get(&old.id).ok_or_else(|| missing(&old.id))?;
+            let context = Context { stage: &self.stage, data_key: &old.id };
+            let mut wrappings = if keep { old.wrappings.clone() } else { Vec::new() };
+            for new in wrap_all(wrappers, key, &context).await? {
+                wrappings.retain(|w| w.wrapper != new.wrapper);
+                wrappings.push(new);
+            }
+            data_keys.push(WrappedKey { id: old.id.clone(), wrappings });
         }
-        self.add(wrappers)
+        self.keyring.data_keys = data_keys;
+        self.sign()
     }
 
     /// Drop the wrappings by wrapper `id`. Refused if it would leave a data key unwrapped.
@@ -529,7 +721,7 @@ impl OpenKeyring {
     /// Start a rotation: a new data key, wrapped by the same wrappers as the active one, becomes
     /// active. Every one of the active key's wrappings must be opened by one of `wrappers`.
     /// Old rows still open until [`OpenKeyring::finish`].
-    pub fn rotate(&mut self, wrappers: &[&dyn KeyWrapper]) -> Result<(), SealError> {
+    pub async fn rotate(&mut self, wrappers: &[&dyn KeyWrapper]) -> Result<(), SealError> {
         if self.needs_finish() {
             return Err(SealError::Refused(format!(
                 "the keyring of {} has unfinished sealing or rotation; finish it first",
@@ -537,38 +729,46 @@ impl OpenKeyring {
             )));
         }
         let active = self.keyring.active.clone();
-        let aad = wrapping_aad(&self.stage, &active);
+        let context = Context { stage: &self.stage, data_key: &active };
         let current = self.keyring.data_keys.iter().find(|k| k.id == active);
         let current = current.ok_or_else(|| missing(&active))?;
         let mut covering: Vec<usize> = Vec::new();
         for wrapping in &current.wrappings {
-            let mut found = None;
+            let (mut found, mut failures) = (None, Failures::default());
             for (i, wrapper) in wrappers.iter().enumerate() {
-                if wrapper.unwrap(wrapping, &aad)?.is_some() {
-                    found = Some(i);
-                    break;
+                match wrapper.unwrap(wrapping, &context).await {
+                    Ok(Some(_)) => {
+                        found = Some(i);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(SealError::Unavailable(why)) => failures.push(why),
+                    Err(e) => return Err(e),
                 }
             }
             match found {
                 Some(i) if !covering.contains(&i) => covering.push(i),
                 Some(_) => {}
                 None => {
-                    return Err(SealError::Refused(format!(
+                    let needs = format!(
                         "rotating the data key needs every key that wraps it, and nothing given \
                          opens {}",
                         wrapping.wrapper
-                    )));
+                    );
+                    return Err(match failures.why() {
+                        Some(why) => SealError::Unavailable(format!("{needs}: {why}")),
+                        None => SealError::Refused(needs),
+                    });
                 }
             }
         }
         let next = self.keyring.data_keys.iter().filter_map(|k| k.id.strip_prefix('d'));
         let next = next.filter_map(|n| n.parse::<u64>().ok()).max().unwrap_or(0) + 1;
         let (id, key) = (format!("d{next}"), Key::generate()?);
-        let aad = wrapping_aad(&self.stage, &id);
-        let mut wrappings = Vec::new();
-        for wrapper in covering.iter().filter_map(|&i| wrappers.get(i)) {
-            wrappings.push(wrapper.wrap(&key, &aad)?);
-        }
+        let covering: Vec<&dyn KeyWrapper> =
+            covering.iter().filter_map(|&i| wrappers.get(i).copied()).collect();
+        let context = Context { stage: &self.stage, data_key: &id };
+        let wrappings = wrap_all(&covering, &key, &context).await?;
         self.keyring.data_keys.push(WrappedKey { id: id.clone(), wrappings });
         self.keyring.active = id.clone();
         self.keys.insert(id, key);
@@ -579,7 +779,11 @@ impl OpenKeyring {
         self.keys.get(&self.keyring.active).ok_or_else(|| missing(&self.keyring.active))
     }
 
+    /// Settle the format its wrappings need, and authenticate the fields.
     fn sign(&mut self) -> Result<(), SealError> {
+        let mut wrappings = self.keyring.data_keys.iter().flat_map(|k| &k.wrappings);
+        let services = wrappings.any(|w| w.kms.is_some());
+        self.keyring.format = if services { KEYRING_FORMAT } else { LOCAL_KEYRING_FORMAT };
         let aad = self.keyring.mac_aad(&self.stage)?;
         let (nonce, tag) = self.active_key()?.seal(b"", &aad)?;
         self.keyring.mac = format!("{nonce}.{tag}");
@@ -591,6 +795,49 @@ impl OpenKeyring {
         let (nonce, tag) = self.keyring.mac.split_once('.').unwrap_or(("", ""));
         let aad = self.keyring.mac_aad(&self.stage)?;
         self.active_key()?.open(nonce, tag, &aad, &what).map(|_| ())
+    }
+}
+
+/// `data_key` under each of `wrappers`, or the first failure.
+async fn wrap_all(
+    wrappers: &[&dyn KeyWrapper],
+    data_key: &Key,
+    context: &Context<'_>,
+) -> Result<Vec<Wrapping>, SealError> {
+    let mut wrappings = Vec::with_capacity(wrappers.len());
+    for wrapper in wrappers {
+        wrappings.push(wrapper.wrap(data_key, context).await?);
+    }
+    Ok(wrappings)
+}
+
+/// Why no wrapper opened a data key, when at least one could not do its part.
+#[derive(Default)]
+struct Failures {
+    reasons: Vec<String>,
+    /// Reasons the wrapper being tried has given.
+    here: usize,
+    unavailable: bool,
+}
+
+impl Failures {
+    fn push(&mut self, why: String) {
+        self.unavailable = true;
+        self.here += 1;
+        if !self.reasons.contains(&why) {
+            self.reasons.push(why);
+        }
+    }
+
+    /// `wrapper` has been tried against every wrapping.
+    fn end(&mut self, wrapper: &dyn KeyWrapper) {
+        if std::mem::take(&mut self.here) == 0 {
+            self.reasons.push(format!("{} is not among them", wrapper.describe()));
+        }
+    }
+
+    fn why(&self) -> Option<String> {
+        self.unavailable.then(|| self.reasons.join("; "))
     }
 }
 
@@ -624,7 +871,7 @@ pub(crate) async fn open_stage<S: StateStore>(
     let (mut ring, sealing, fresh) = match store.keyring(stage).await? {
         None if wrappers.is_empty() => (None, Sealing::Plain, false),
         None if stored.is_empty() || seal => {
-            (Some(OpenKeyring::create(stage, wrappers)?), Sealing::SealedNow, true)
+            (Some(OpenKeyring::create(stage, wrappers).await?), Sealing::SealedNow, true)
         }
         None => {
             // A sealed row reports its missing keyring before the stage is refused.
@@ -643,7 +890,7 @@ pub(crate) async fn open_stage<S: StateStore>(
         Some(bytes) => {
             let keyring = Keyring::parse(stage, &bytes)?;
             let sealing = if keyring.sealing { Sealing::SealedNow } else { Sealing::Sealed };
-            (Some(OpenKeyring::open(stage, keyring, wrappers)?), sealing, false)
+            (Some(OpenKeyring::open(stage, keyring, wrappers).await?), sealing, false)
         }
     };
     // Every row must open before anything is written.
@@ -720,7 +967,9 @@ pub(crate) async fn read_stage<S: StateStore>(
 ) -> Result<Vec<ResourceState>, StoreError> {
     let ring = match store.keyring(stage).await? {
         None => None,
-        Some(bytes) => Some(OpenKeyring::open(stage, Keyring::parse(stage, &bytes)?, wrappers)?),
+        Some(bytes) => {
+            Some(OpenKeyring::open(stage, Keyring::parse(stage, &bytes)?, wrappers).await?)
+        }
     };
     let codec = Codec::new(stage, ring.as_ref().map(OpenKeyring::sealer));
     let stored = store.list(stage).await?;
@@ -832,6 +1081,8 @@ impl fmt::Debug for Sealer {
 
 #[cfg(test)]
 mod tests {
+    use pollster::FutureExt as _;
+
     use super::*;
 
     fn stage(name: &str) -> StageId {
@@ -873,26 +1124,30 @@ mod tests {
     #[test]
     fn a_keyring_opens_with_any_of_its_wrappers() {
         let (key, pass) = (key(), passphrase("correct horse"));
-        let made = OpenKeyring::create(&stage("dev"), &[&key, &pass]).unwrap();
+        let made = OpenKeyring::create(&stage("dev"), &[&key, &pass]).block_on().unwrap();
         let sealed = made.sealer().seal("photos", ROW).unwrap();
         let ids = made.keyring().wrapper_ids();
         assert_eq!(ids.len(), 2, "{ids:?}");
         assert!(ids[0].starts_with("key:") && ids[1].starts_with("passphrase:"), "{ids:?}");
 
         for wrapper in [&key as &dyn KeyWrapper, &passphrase("correct horse")] {
-            let open =
-                OpenKeyring::open(&stage("dev"), made.keyring().clone(), &[wrapper]).unwrap();
+            let open = OpenKeyring::open(&stage("dev"), made.keyring().clone(), &[wrapper])
+                .block_on()
+                .unwrap();
             assert_eq!(open.sealer().open("photos", &sealed).unwrap(), ROW);
         }
     }
 
     #[test]
     fn a_wrong_key_or_passphrase_opens_nothing() {
-        let made =
-            OpenKeyring::create(&stage("dev"), &[&key(), &passphrase("the right one")]).unwrap();
+        let made = OpenKeyring::create(&stage("dev"), &[&key(), &passphrase("the right one")])
+            .block_on()
+            .unwrap();
         for wrong in [&key() as &dyn KeyWrapper, &passphrase("wrong")] {
-            let error =
-                OpenKeyring::open(&stage("dev"), made.keyring().clone(), &[wrong]).err().unwrap();
+            let error = OpenKeyring::open(&stage("dev"), made.keyring().clone(), &[wrong])
+                .block_on()
+                .err()
+                .unwrap();
             assert!(matches!(error, SealError::NoKey(_)), "{error}");
             let text = error.to_string();
             for id in made.keyring().wrapper_ids() {
@@ -904,16 +1159,18 @@ mod tests {
     #[test]
     fn a_keyring_moved_to_another_stage_fails_authentication() {
         let key = key();
-        let made = OpenKeyring::create(&stage("dev"), &[&key]).unwrap();
-        let error = OpenKeyring::open(&stage("prod"), made.keyring().clone(), &[&key]).err();
+        let made = OpenKeyring::create(&stage("dev"), &[&key]).block_on().unwrap();
+        let error =
+            OpenKeyring::open(&stage("prod"), made.keyring().clone(), &[&key]).block_on().err();
         assert!(matches!(error, Some(SealError::Unauthentic(_))), "{error:?}");
     }
 
     #[test]
     fn the_keyring_s_marks_and_wrappings_are_authenticated() {
         let key = key();
-        let mut made =
-            OpenKeyring::create(&stage("dev"), &[&key, &passphrase("a passphrase")]).unwrap();
+        let mut made = OpenKeyring::create(&stage("dev"), &[&key, &passphrase("a passphrase")])
+            .block_on()
+            .unwrap();
         made.finish().unwrap();
         let good = made.keyring().clone();
         assert!(!good.sealing);
@@ -924,16 +1181,16 @@ mod tests {
         for change in changes {
             let mut keyring = good.clone();
             change(&mut keyring);
-            let error = OpenKeyring::open(&stage("dev"), keyring, &[&key]).err();
+            let error = OpenKeyring::open(&stage("dev"), keyring, &[&key]).block_on().err();
             assert!(matches!(error, Some(SealError::Unauthentic(_))), "{error:?}");
         }
-        OpenKeyring::open(&stage("dev"), good, &[&key]).unwrap();
+        OpenKeyring::open(&stage("dev"), good, &[&key]).block_on().unwrap();
     }
 
     #[test]
     fn a_row_opens_only_under_its_own_fqn_and_stage_and_untouched() {
         let key = key();
-        let made = OpenKeyring::create(&stage("dev"), &[&key]).unwrap();
+        let made = OpenKeyring::create(&stage("dev"), &[&key]).block_on().unwrap();
         let sealer = made.sealer();
         let sealed = sealer.seal("photos", ROW).unwrap();
         let text = String::from_utf8(sealed.clone()).unwrap();
@@ -954,7 +1211,7 @@ mod tests {
 
     #[test]
     fn plaintext_rows_are_accepted_only_while_sealing() {
-        let mut made = OpenKeyring::create(&stage("dev"), &[&key()]).unwrap();
+        let mut made = OpenKeyring::create(&stage("dev"), &[&key()]).block_on().unwrap();
         assert!(made.keyring().sealing && made.needs_finish());
         assert_eq!(made.sealer().open("photos", ROW).unwrap(), ROW);
         made.finish().unwrap();
@@ -966,39 +1223,44 @@ mod tests {
     #[test]
     fn wrappings_are_added_removed_and_replaced() {
         let (old, new) = (key(), key());
-        let mut ring = OpenKeyring::create(&stage("dev"), &[&old]).unwrap();
-        ring.add(&[&new]).unwrap();
-        OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&new]).unwrap();
+        let mut ring = OpenKeyring::create(&stage("dev"), &[&old]).block_on().unwrap();
+        ring.add(&[&new]).block_on().unwrap();
+        OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&new]).block_on().unwrap();
         ring.remove(old.id()).unwrap();
-        assert!(OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&old]).is_err());
+        assert!(
+            OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&old]).block_on().is_err()
+        );
         let last = ring.remove(new.id());
         assert!(matches!(last, Err(SealError::Refused(_))), "{last:?}");
         assert!(matches!(ring.remove("key:0000000000000000"), Err(SealError::Refused(_))));
 
         let pass = passphrase("team passphrase");
-        ring.replace(&[&pass]).unwrap();
+        ring.replace(&[&pass]).block_on().unwrap();
         assert_eq!(ring.keyring().wrapper_ids().len(), 1);
-        assert!(OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&new]).is_err());
+        assert!(
+            OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&new]).block_on().is_err()
+        );
         OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&passphrase("team passphrase")])
+            .block_on()
             .unwrap();
     }
 
     #[test]
     fn rotation_opens_old_rows_until_it_finishes() {
         let (key, pass) = (key(), passphrase("team passphrase"));
-        let mut ring = OpenKeyring::create(&stage("dev"), &[&key, &pass]).unwrap();
+        let mut ring = OpenKeyring::create(&stage("dev"), &[&key, &pass]).block_on().unwrap();
         ring.finish().unwrap();
         let before = ring.sealer().seal("photos", ROW).unwrap();
         let ids = ring.keyring().wrapper_ids();
 
         // Every wrapping of the active key must be reproducible.
-        let partial = ring.rotate(&[&key]);
+        let partial = ring.rotate(&[&key]).block_on();
         assert!(
             matches!(partial, Err(SealError::Refused(ref m)) if m.contains(&ids[1])),
             "{partial:?}"
         );
 
-        ring.rotate(&[&key, &passphrase("team passphrase")]).unwrap();
+        ring.rotate(&[&key, &passphrase("team passphrase")]).block_on().unwrap();
         assert_eq!(ring.keyring().active, "d2");
         assert!(ring.needs_finish());
         assert_eq!(ring.sealer().open("photos", &before).unwrap(), ROW);
@@ -1013,23 +1275,27 @@ mod tests {
         let gone = ring.sealer().open("photos", &before);
         assert!(matches!(gone, Err(SealError::Unauthentic(_))), "{gone:?}");
         OpenKeyring::open(&stage("dev"), ring.keyring().clone(), &[&passphrase("team passphrase")])
+            .block_on()
             .unwrap();
     }
 
     #[test]
     fn a_new_passphrase_needs_eight_characters() {
-        let short = OpenKeyring::create(&stage("dev"), &[&passphrase("seven c")]);
+        let short = OpenKeyring::create(&stage("dev"), &[&passphrase("seven c")]).block_on();
         assert!(matches!(short, Err(SealError::Refused(ref m)) if m.contains("8 characters")));
-        let made = OpenKeyring::create(&stage("dev"), &[&passphrase("eight ch")]).unwrap();
+        let made =
+            OpenKeyring::create(&stage("dev"), &[&passphrase("eight ch")]).block_on().unwrap();
         // Opening checks nothing but the passphrase itself.
-        let wrong = OpenKeyring::open(&stage("dev"), made.keyring().clone(), &[&passphrase("x")]);
+        let wrong = OpenKeyring::open(&stage("dev"), made.keyring().clone(), &[&passphrase("x")])
+            .block_on();
         assert!(matches!(wrong, Err(SealError::NoKey(_))));
     }
 
     #[test]
     fn a_passphrase_is_stretched_with_argon2id_at_its_default_cost() {
-        let made =
-            OpenKeyring::create(&stage("dev"), &[&Passphrase::new("long and secret")]).unwrap();
+        let made = OpenKeyring::create(&stage("dev"), &[&Passphrase::new("long and secret")])
+            .block_on()
+            .unwrap();
         let wrapping = &made.keyring().data_keys[0].wrappings[0];
         let params = wrapping.argon2id.as_ref().unwrap();
         assert_eq!((params.m_kib, params.t, params.p), (65536, 3, 1));
@@ -1038,6 +1304,7 @@ mod tests {
             made.keyring().clone(),
             &[&Passphrase::new("long and secret")],
         )
+        .block_on()
         .unwrap();
     }
 }

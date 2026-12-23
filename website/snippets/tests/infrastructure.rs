@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use gesta_core::Migration;
 use gesta_core::bindings::{Binding, D1, Queue as QueueOf, R2};
-use gesta_iac::seal::{Key, StateKey};
+use gesta_iac::seal::{Key, KeyWrapper, StateKey};
 use gesta_iac::secrets::{Command, DotEnv, SecretSource};
 use gesta_iac::{
     Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Observed,
@@ -1003,6 +1003,35 @@ fn an_infisical_source_reads_the_stage_s_environment() {
     assert_eq!(described, ["Infisical shop/dev:/workers"]);
 }
 
+// ANCHOR: vault-kv
+fn from_vault(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
+    let path = format!("shop/{}", stage.stage());
+    vec![gesta_iac_hashicorp_vault::VaultKv::new("secret", path).into()]
+}
+// ANCHOR_END: vault-kv
+
+// ANCHOR: aws-secrets
+fn from_aws(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
+    let shared = format!("shop/{}", stage.stage());
+    vec![
+        gesta_iac_aws::AwsSecretsManager::new(shared).into(),
+        gesta_iac_aws::AwsSecretsManager::plain("STRIPE_KEY", "billing/stripe").into(),
+    ]
+}
+// ANCHOR_END: aws-secrets
+
+#[test]
+fn a_vault_or_aws_source_reads_the_stage_s_secret() {
+    let described = |sources: Vec<Box<dyn SecretSource>>| -> Vec<String> {
+        sources.iter().map(|s| s.describe()).collect()
+    };
+    assert_eq!(described(from_vault(&dev())), ["HashiCorp Vault secret/shop/dev"]);
+    assert_eq!(
+        described(from_aws(&dev())),
+        ["AWS Secrets Manager shop/dev", "AWS Secrets Manager billing/stripe"]
+    );
+}
+
 #[test]
 fn sources_are_built_per_stage() {
     let described: Vec<String> = sources(&dev()).iter().map(|s| s.describe()).collect();
@@ -1013,6 +1042,48 @@ fn sources_are_built_per_stage() {
 }
 
 // ---- sealed state --------------------------------------------------------------------------
+
+mod key_services {
+    use super::*;
+
+    // ANCHOR: key-services
+    use gesta_iac_aws::AwsKms;
+
+    fn keys(stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
+        vec![AwsKms::new(format!("alias/gesta-{}", stage.stage())).region("eu-west-1").into()]
+    }
+
+    #[tokio::main(flavor = "current_thread")]
+    async fn main() -> ExitCode {
+        gesta_iac_cloudflare::Runner::new("shop").key_wrappers(keys).run(shop).await
+    }
+    // ANCHOR_END: key-services
+
+    // ANCHOR: gcp-key
+    fn google_keys(_stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
+        let ring = "projects/acme/locations/europe-west1/keyRings/gesta";
+        vec![gesta_iac_gcp::GcpKms::new(format!("{ring}/cryptoKeys/state")).into()]
+    }
+    // ANCHOR_END: gcp-key
+
+    // ANCHOR: vault-key
+    fn vault_keys(_stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
+        vec![gesta_iac_hashicorp_vault::VaultTransit::new("gesta-state").into()]
+    }
+    // ANCHOR_END: vault-key
+
+    #[test]
+    fn a_runner_with_a_key_service_is_a_binary_main() {
+        let _: fn() -> ExitCode = main;
+        let described = |keys: Vec<Box<dyn KeyWrapper>>| keys[0].describe();
+        assert_eq!(described(keys(&dev())), "AWS KMS key alias/gesta-dev");
+        assert_eq!(
+            described(google_keys(&dev())),
+            "Google Cloud KMS key projects/acme/locations/europe-west1/keyRings/gesta/cryptoKeys/state"
+        );
+        assert_eq!(described(vault_keys(&dev())), "HashiCorp Vault key transit/gesta-state");
+    }
+}
 
 /// An engine whose stages are sealed with `key`, as a library uses one without the command line.
 fn sealed_engine(key: &str) -> Result<Engine<MemoryStore>, gesta_iac::seal::SealError> {

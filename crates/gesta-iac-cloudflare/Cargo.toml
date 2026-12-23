@@ -29,6 +29,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt", "signal"] }
 
 [dev-dependencies]
+fake-http = { path = "../fake-http" }
 gesta-state = { workspace = true, features = ["rusqlite"] }
 pollster = { workspace = true }
 # rt-multi-thread: the HTTP store tests block on futures while reqwest runs on its threads.

@@ -11,6 +11,7 @@ publish = true
 
 # Native only (it drives a deploy from your machine or CI). The engine is runtime-agnostic: it drives
 # provider futures concurrently inside one task, so it needs no executor of its own and no `Send`.
+# Only `http`, and the sources and key services built on it, need the caller's tokio runtime.
 [dependencies]
 argon2 = { workspace = true }
 base64 = { workspace = true }
@@ -19,12 +20,16 @@ getrandom = { workspace = true }
 rpassword = { workspace = true }
 zeroize = { workspace = true }
 futures-util = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+fake-http = { path = "../fake-http" }
 pollster = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

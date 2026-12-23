@@ -12,9 +12,9 @@ publish = true
 # Native only. HTTP runs on the caller's tokio runtime.
 [dependencies]
 gesta-iac = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+fake-http = { path = "../fake-http" }
 tokio = { workspace = true, features = ["rt", "macros"] }

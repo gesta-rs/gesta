@@ -157,7 +157,16 @@ impl<S: StateStore> Engine<S> {
     /// The stage's rows, sorted by fqn, opened with the engine's keys, without taking the lock or
     /// writing anything.
     pub async fn read(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
-        read_stage(&self.store, stage, &self.wrappers(&[])).await
+        self.read_with(stage, &[]).await
+    }
+
+    /// [`Engine::read`] with `keys` as well as the engine's own.
+    pub async fn read_with(
+        &self,
+        stage: &StageId,
+        keys: &[&dyn KeyWrapper],
+    ) -> Result<Vec<ResourceState>, StoreError> {
+        read_stage(&self.store, stage, &self.wrappers(keys)).await
     }
 
     /// Read every settled row's resource from the cloud and compare it with what state recorded,
@@ -261,7 +270,7 @@ impl<S: StateStore> Session<'_, S> {
     /// Wrap the data key under `keys` too (`state rekey --add`). One keyring write.
     pub async fn add_keys(&mut self, keys: &[&dyn KeyWrapper]) -> Result<(), Error> {
         let mut ring = self.open_keyring()?;
-        ring.add(keys)?;
+        ring.add(keys).await?;
         self.keep(ring).await
     }
 
@@ -269,7 +278,7 @@ impl<S: StateStore> Session<'_, S> {
     /// One keyring write.
     pub async fn rekey(&mut self, keys: &[&dyn KeyWrapper]) -> Result<(), Error> {
         let mut ring = self.open_keyring()?;
-        ring.replace(keys)?;
+        ring.replace(keys).await?;
         self.keep(ring).await
     }
 
@@ -288,7 +297,7 @@ impl<S: StateStore> Session<'_, S> {
     /// keys open rows, and a crash converges on the next locked run.
     pub async fn rotate_data_key(&mut self, keys: &[&dyn KeyWrapper]) -> Result<(), Error> {
         let mut ring = self.open_keyring()?;
-        ring.rotate(&self.engine.wrappers(keys))?;
+        ring.rotate(&self.engine.wrappers(keys)).await?;
         self.engine.store.put_keyring(&self.stage, &ring.keyring().to_bytes()?).await?;
         finish_stage(&self.engine.store, &self.stage, &mut ring).await?;
         self.codec = Codec::new(&self.stage, Some(ring.sealer()));

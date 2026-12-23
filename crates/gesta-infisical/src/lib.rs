@@ -11,30 +11,34 @@
 //!     .await
 //! ```
 //!
-//! Credentials come from the sources before it (the environment, usually): `INFISICAL_TOKEN`, or
-//! a machine identity's `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` (universal auth).
-//! `INFISICAL_API_URL` points it at a self-hosted instance.
+//! Credentials come from the sources before it (the environment, usually). The first set that is
+//! complete is used:
+//!
+//! 1. `INFISICAL_TOKEN`.
+//! 2. A machine identity's `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` (universal auth).
+//! 3. `INFISICAL_MACHINE_IDENTITY_ID` and an OIDC token (OIDC auth). The token is
+//!    `INFISICAL_JWT`, else GitHub Actions', asked for with the audience in
+//!    `INFISICAL_OIDC_AUDIENCE` if that is set.
+//!
+//! `INFISICAL_API_URL`, else `INFISICAL_DOMAIN`, points it at a self-hosted instance.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use gesta_iac::SecretError;
-use gesta_iac::secrets::{LocalBoxFuture, SecretSource, redact};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use reqwest::{Method, StatusCode, Url};
+use gesta_iac::http::{Answer, Http, Request, SignIn, url};
+use gesta_iac::oidc::{Oidc, Wanted};
+use gesta_iac::secrets::{LocalBoxFuture, SecretSource, hide, setting};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 /// Infisical Cloud's API, used unless `INFISICAL_API_URL` or [`Infisical::api_url`] says
 /// otherwise.
 pub const DEFAULT_API_URL: &str = "https://app.infisical.com";
-
-/// How long one request may take.
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The secrets of one Infisical environment, as a secret source.
 pub struct Infisical {
@@ -72,7 +76,7 @@ impl Infisical {
     }
 
     /// The API's base URL, such as `https://infisical.example.com`. It overrides
-    /// `INFISICAL_API_URL`. A trailing `/api` is accepted.
+    /// `INFISICAL_API_URL` and `INFISICAL_DOMAIN`. A trailing `/api` is accepted.
     pub fn api_url(mut self, url: impl Into<String>) -> Self {
         self.api_url = Some(url.into());
         self
@@ -86,38 +90,23 @@ impl Infisical {
         &self,
         earlier: &dyn Fn(&str) -> Option<String>,
     ) -> Result<BTreeMap<String, String>, String> {
-        let auth = match (
-            earlier("INFISICAL_TOKEN"),
-            earlier("INFISICAL_CLIENT_ID"),
-            earlier("INFISICAL_CLIENT_SECRET"),
-        ) {
-            (Some(token), _, _) => Auth::Token(token),
-            (None, Some(id), Some(secret)) => Auth::Universal { id, secret, token: None },
-            _ => {
-                return Err("no credentials: set INFISICAL_TOKEN, or INFISICAL_CLIENT_ID and \
-                            INFISICAL_CLIENT_SECRET (a machine identity's universal auth)"
-                    .into());
-            }
+        let auth = Auth::find(earlier)?;
+        let from_vars = || {
+            setting(earlier, "INFISICAL_API_URL").or_else(|| setting(earlier, "INFISICAL_DOMAIN"))
         };
-        let base = self.api_url.clone().or_else(|| earlier("INFISICAL_API_URL"));
+        let base = self.api_url.clone().or_else(from_vars);
         let base = base.as_deref().unwrap_or(DEFAULT_API_URL).trim_end_matches('/');
-        let base = base.strip_suffix("/api").unwrap_or(base);
-        let base = Url::parse(base).map_err(|e| format!("the API URL is not valid: {e}"))?;
-        let http = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| format!("cannot make an HTTP client: {e}"))?;
-        let mut client = Client { http, base, auth };
-        let result = self.list(&mut client).await;
-        result.map_err(|e| client.auth.hide(&redact(&e)))
+        let base = base.strip_suffix("/api").unwrap_or(base).to_owned();
+        url(&base, &[], &[]).map_err(|e| format!("the API URL is not valid: {e}"))?;
+        self.list(&Client { http: Http::new()?, base, auth, signed_in: SignIn::default() }).await
     }
 
-    async fn list(&self, client: &mut Client) -> Result<BTreeMap<String, String>, String> {
+    async fn list(&self, client: &Client) -> Result<BTreeMap<String, String>, String> {
         let project = if is_uuid(&self.project) {
             self.project.clone()
         } else {
             let path = ["api", "v1", "projects", "slug", self.project.as_str()];
-            client.call::<Project>(Method::GET, &path, &[]).await?.id
+            client.get::<Project>(&path, &[]).await?.id
         };
         let flag = |on: bool| if on { "true" } else { "false" };
         let query = [
@@ -130,7 +119,7 @@ impl Infisical {
             ("includePersonalOverrides", "true"),
             ("viewSecretValue", "true"),
         ];
-        let listed: Listed = client.call(Method::GET, &["api", "v4", "secrets"], &query).await?;
+        let listed: Listed = client.get(&["api", "v4", "secrets"], &query).await?;
         // Imports first, so a secret defined here overrides an imported one.
         let entries = listed.imports.into_iter().flat_map(|i| i.secrets).chain(listed.secrets);
         Ok(entries.map(|e| (e.secret_key, e.secret_value)).collect())
@@ -158,161 +147,126 @@ impl SecretSource for Infisical {
     }
 }
 
+/// How this run signs in.
 enum Auth {
     /// A token given to us; it cannot be renewed.
     Token(String),
-    /// A machine identity, which logs in for a token and may log in again.
-    Universal { id: String, secret: String, token: Option<String> },
+    /// A machine identity's client id and secret.
+    Universal { id: String, secret: String },
+    /// A machine identity that trusts the platform's OIDC token.
+    Oidc { identity: String, oidc: Oidc },
 }
 
 impl Auth {
-    fn can_log_in(&self) -> bool {
-        matches!(self, Auth::Universal { .. })
-    }
-
-    fn forget_token(&mut self) {
-        if let Auth::Universal { token, .. } = self {
-            *token = None;
+    fn find(earlier: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        if let Some(token) = earlier("INFISICAL_TOKEN") {
+            hide(&token);
+            return Ok(Auth::Token(token));
         }
-    }
-
-    /// `text` without this run's credentials.
-    fn hide(&self, text: &str) -> String {
-        let secrets: Vec<&str> = match self {
-            Auth::Token(token) => vec![token],
-            Auth::Universal { secret, token, .. } => {
-                std::iter::once(secret.as_str()).chain(token.as_deref()).collect()
-            }
+        let client = (earlier("INFISICAL_CLIENT_ID"), earlier("INFISICAL_CLIENT_SECRET"));
+        if let (Some(id), Some(secret)) = client {
+            hide(&secret);
+            return Ok(Auth::Universal { id, secret });
+        }
+        let Some(identity) = setting(earlier, "INFISICAL_MACHINE_IDENTITY_ID") else {
+            return Err("no credentials: set INFISICAL_TOKEN, or INFISICAL_CLIENT_ID and \
+                        INFISICAL_CLIENT_SECRET (a machine identity's universal auth), or \
+                        INFISICAL_MACHINE_IDENTITY_ID with an OIDC token (its OIDC auth)"
+                .into());
         };
-        secrets
-            .iter()
-            .filter(|s| !s.is_empty())
-            .fold(text.to_owned(), |text, secret| text.replace(secret, "[redacted]"))
+        let audience = setting(earlier, "INFISICAL_OIDC_AUDIENCE");
+        match Oidc::find(earlier, &Wanted { token: "INFISICAL_JWT", file: None, audience }) {
+            Some(oidc) => Ok(Auth::Oidc { identity, oidc }),
+            None => Err("INFISICAL_MACHINE_IDENTITY_ID is set, but there is no OIDC token to log \
+                         in with: set INFISICAL_JWT, or give a GitHub Actions job \
+                         permissions: id-token: write"
+                .into()),
+        }
     }
 }
 
 struct Client {
-    http: reqwest::Client,
-    base: Url,
+    http: Http,
+    base: String,
     auth: Auth,
+    signed_in: SignIn<String>,
 }
 
 impl Client {
-    /// Send a request and read its JSON answer. A machine identity logs in first, and logs in
-    /// again once if its token is refused.
-    async fn call<T: DeserializeOwned>(
-        &mut self,
-        method: Method,
+    /// Read the JSON at `path`. A machine identity logs in first, and logs in again once if its
+    /// token is refused.
+    async fn get<T: DeserializeOwned>(
+        &self,
         path: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, String> {
-        let mut retried = false;
-        loop {
-            let token = match &self.auth {
-                Auth::Token(token) => token.clone(),
-                Auth::Universal { token: Some(token), .. } => token.clone(),
-                Auth::Universal { token: None, .. } => self.login().await?,
-            };
-            let request = self
-                .http
-                .request(method.clone(), self.url(path)?)
-                .query(query)
-                .header(AUTHORIZATION, format!("Bearer {token}"));
-            match self.send(request, &method, path).await {
-                Err(Refused::Unauthorized(_)) if !retried && self.auth.can_log_in() => {
-                    retried = true;
-                    self.auth.forget_token();
-                }
-                result => return result.map_err(|e| e.describe(&method, path)),
-            }
-        }
-    }
-
-    /// Log in with universal auth, keep the token and return it.
-    async fn login(&mut self) -> Result<String, String> {
-        let Auth::Universal { id, secret, .. } = &self.auth else {
-            return Err("a token cannot log in".into());
+        let url = url(&self.base, path, query)?;
+        let call = async |token: &String| {
+            self.http.send(&Request::get(url.clone()).bearer(token), transient).await
         };
-        let body = serde_json::json!({ "clientId": id, "clientSecret": secret });
-        let path = ["api", "v1", "auth", "universal-auth", "login"];
-        let request = self
-            .http
-            .post(self.url(&path)?)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body.to_string());
-        let login: Login = self
-            .send(request, &Method::POST, &path)
-            .await
-            .map_err(|e| e.describe(&Method::POST, &path))?;
-        if let Auth::Universal { token, .. } = &mut self.auth {
-            *token = Some(login.access_token.clone());
-        }
-        Ok(login.access_token)
-    }
-
-    fn url(&self, path: &[&str]) -> Result<Url, String> {
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .map_err(|()| format!("{} cannot be a base URL", self.base))?
-            .pop_if_empty()
-            .extend(path);
-        Ok(url)
-    }
-
-    async fn send<T: DeserializeOwned>(
-        &self,
-        request: reqwest::RequestBuilder,
-        method: &Method,
-        path: &[&str],
-    ) -> Result<T, Refused> {
-        let response =
-            request.send().await.map_err(|e| Refused::Other(e.without_url().to_string()))?;
-        let status = response.status();
-        let body = response.bytes().await.map_err(|e| Refused::Other(e.to_string()))?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Refused::Unauthorized(message(&body)));
-        }
-        if !status.is_success() {
-            return Err(Refused::Other(format!("answered {status}: {}", message(&body))));
-        }
-        // Never show serde's error: it can quote a value.
-        serde_json::from_slice(&body).map_err(|_| {
-            Refused::Other(format!(
-                "its answer to {method} /{} is not the expected JSON",
-                path.join("/")
-            ))
-        })
-    }
-}
-
-/// Why a request failed.
-enum Refused {
-    /// 401, with the server's message.
-    Unauthorized(String),
-    Other(String),
-}
-
-impl Refused {
-    fn describe(self, method: &Method, path: &[&str]) -> String {
-        let path = path.join("/");
-        match self {
-            Refused::Unauthorized(message) => {
-                format!("{method} /{path} answered 401 Unauthorized: {message}")
+        let answer = match &self.auth {
+            Auth::Token(token) => {
+                let answer = call(token).await?;
+                if refused(&answer) {
+                    return Err(format!("INFISICAL_TOKEN was refused: {}", error(&answer)));
+                }
+                answer
             }
-            Refused::Other(message) if message.starts_with("its answer") => message,
-            Refused::Other(message) => format!("{method} /{path} {message}"),
+            Auth::Universal { id, secret } => {
+                let log_in = async || {
+                    let body = json!({ "clientId": id, "clientSecret": secret });
+                    self.log_in("universal-auth", body).await
+                };
+                self.signed_in.call(log_in, call, refused).await?
+            }
+            Auth::Oidc { identity, oidc } => {
+                let log_in = async || {
+                    let jwt = oidc.token(&self.http).await?;
+                    self.log_in("oidc-auth", json!({ "identityId": identity, "jwt": jwt })).await
+                };
+                self.signed_in.call(log_in, call, refused).await?
+            }
+        };
+        if answer.is_success() { answer.json() } else { Err(error(&answer)) }
+    }
+
+    /// Log in with `method` for an access token.
+    async fn log_in(&self, method: &str, body: Value) -> Result<String, String> {
+        let url = url(&self.base, &["api", "v1", "auth", method, "login"], &[])?;
+        let request =
+            Request::post(url, body.to_string()).header("content-type", "application/json");
+        let answer = self.http.send(&request, transient).await?;
+        if !answer.is_success() {
+            return Err(error(&answer));
         }
+        let token = answer.json::<Login>()?.access_token;
+        hide(&token);
+        Ok(token)
     }
 }
 
-/// The `message` of an Infisical error body, at most 300 characters.
-fn message(body: &[u8]) -> String {
-    #[derive(Deserialize)]
-    struct Error {
-        message: Option<String>,
-    }
-    let text = serde_json::from_slice::<Error>(body).ok().and_then(|e| e.message);
-    text.unwrap_or_else(|| "no message".into()).chars().take(300).collect()
+fn transient(answer: &Answer) -> bool {
+    answer.status() == 429 || answer.status() >= 500
+}
+
+/// What Infisical says about a request it refuses.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Problem {
+    message: Option<String>,
+    error: Option<String>,
+}
+
+/// Whether the access token was refused: Infisical documents 401 for one that expired, and its
+/// server answers 403 with `TokenError`.
+fn refused(answer: &Answer) -> bool {
+    let error = || answer.json::<Problem>().unwrap_or_default().error;
+    answer.status() == 401 || (answer.status() == 403 && error().as_deref() == Some("TokenError"))
+}
+
+fn error(answer: &Answer) -> String {
+    let problem = answer.json::<Problem>().unwrap_or_default();
+    answer.error(&problem.message.unwrap_or_default())
 }
 
 fn is_uuid(text: &str) -> bool {
