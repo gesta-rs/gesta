@@ -176,9 +176,10 @@ with a retryable `503 Rewriting` while it is.
 cargo run -p bank-infra -- rewrite close SealNotes --run default --wait
 ```
 
-`complete` means the pass finished. It still covers late listings. Close only when you accept
-that any old instance not yet listed may miss this rewrite. The command requires the run id,
-even for `default`.
+`complete` means the pass finished: every instance it found listed is rewritten or counted as failed.
+The run still covers late listings. Close only when you accept that an old instance not yet listed,
+or listed in the last moments, may miss this rewrite. The command requires the run id, even for
+`default`.
 
 During `closing`, each directory node removes its copy of the input and stops sending this run
 to newly listed instances. A rewrite already sent can still run. At `closed`, all nodes have

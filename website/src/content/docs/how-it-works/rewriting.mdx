@@ -177,6 +177,12 @@ a SHA-256 fingerprint (`Plan::kept`), enough to refuse other input with `409`, a
 shows neither. An instance blanks its input when its rewrite ends. A directory node keeps the
 input in `gesta_run_input` until an operator closes the run.
 
+The pass visits every directory node, the ones known to be empty too. An instance can be listed at a
+leaf whose announcement is still on its way up, and a run that skipped the leaf would complete
+without it. So a pass costs up to 1,100 rows, about 4 for each of the 272 nodes below the root. A leaf
+that lists nothing answers `empty` and records nothing, so its parent remembers that the pass missed
+it, and sends the pass again when the leaf announces its first listing.
+
 A node pokes an instance listed after it served the pass with the pass and the time it served
 it. If the instance has no archived segment and its first event came more than `max_drift`
 (60 s) after that time, it reports done without taking the rewrite. A new instance is first
@@ -195,7 +201,8 @@ directory nodes. An idle or unfinished run answers `409`. An accepted close answ
 
 Each node records the close in `gesta_close` and deletes its input in the same transaction.
 A listing committed before that transaction can have queued a late poke. One committed afterwards
-cannot. An empty leaf creates only the close table. Its first listing preserves the marker, so
+cannot. Nor can one at a leaf that was empty when the pass came by, if its announcement reaches the
+parent after the close does. An empty leaf creates only the close table. Its first listing preserves the marker, so
 a delayed copy of the original pass cannot restore the input.
 
 `gesta_close_waits` records the children still to answer. A parent acknowledges only after the

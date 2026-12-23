@@ -133,11 +133,11 @@ fn a_delayed_pass_cannot_reopen_a_closed_empty_leaf() {
     assert_eq!(texts(&memory, "b"), [json!("***")]);
 }
 
-/// A node that skipped a child sends it the passes it missed once it lists something. A closed
-/// run's input is gone by then, and a pass without it reads as null, which `DropNotes` takes: the
-/// node must send nothing.
+/// A child that answered a pass `empty` is sent it again once it lists something. A closed run's
+/// input is gone by then, and a pass without it reads as null, which `DropNotes` takes: the node
+/// must send nothing.
 #[test]
-fn a_node_does_not_replay_a_closed_runs_pass_to_a_child_it_skipped() {
+fn a_node_does_not_replay_a_closed_runs_pass_to_a_child_that_was_empty() {
     let control = |control| Message::Control { control };
     let pass = |run: &str| {
         control(Control::Pass {
@@ -151,25 +151,19 @@ fn a_node_does_not_replay_a_closed_runs_pass_to_a_child_it_skipped() {
     };
     let passes = |db: &SqliteConn| {
         let sql = "SELECT COUNT(*) FROM gesta_outbox WHERE body LIKE '%\"pass\":%'
-                   AND target = 'Test.dir:Ledger/35'";
+                   AND body LIKE '%DropNotes.r2%' AND target = 'Test.dir:Ledger/35'";
         db.query(sql, &[]).unwrap()[0][0].clone()
     };
     for closed in [false, true] {
         let db = SqliteConn::open_in_memory().unwrap();
         let inner = Object::new(std::sync::Arc::new(ledgers()), node("3")).unwrap();
-        inner.receive(&db, &pass("r1"), 1_000).unwrap();
-        for child in directory::children("3") {
-            let report = Report {
-                target: "rewrite:DropNotes.r1".into(),
-                pass: 1,
-                from: format!("Test.dir:Ledger/{child}"),
-                counts: Counts::default(),
-                failures: Vec::new(),
-                empty: true,
-            };
-            inner.receive(&db, &control(Control::Report { report }), 1_000).unwrap();
+        for run in ["r1", "r2"] {
+            inner.receive(&db, &pass(run), 1_000).unwrap();
+            for child in directory::children("3") {
+                let report = empty_report(run, &child);
+                inner.receive(&db, &control(Control::Report { report }), 1_000).unwrap();
+            }
         }
-        inner.receive(&db, &pass("r2"), 1_000).unwrap();
         if closed {
             let close = Control::Close {
                 target: "rewrite:DropNotes.r2".into(),
@@ -184,10 +178,10 @@ fn a_node_does_not_replay_a_closed_runs_pass_to_a_child_it_skipped() {
     }
 }
 
-/// The same, end to end: the second run skips every leaf the first found empty, is closed, and
-/// only then does an instance list itself at one of them.
+/// The same, end to end: two runs find every leaf empty and are closed, and only then does an
+/// instance list itself at one of them.
 #[test]
-fn an_instance_listed_at_a_skipped_leaf_after_close_keeps_its_history() {
+fn an_instance_listed_at_an_empty_leaf_after_close_keeps_its_history() {
     let memory = directory(Shape { depth: 1, leaf: 256 });
     for run in ["r1", "r2"] {
         memory.rewrite_run("DropNotes", run, &Json::Null).unwrap();
@@ -200,6 +194,148 @@ fn an_instance_listed_at_a_skipped_leaf_after_close_keeps_its_history() {
     take_notes(&memory, &["a"], 1);
     assert_eq!(texts(&memory, "a"), [json!("a 1")]);
     assert!(never_rewritten(&memory, "a"));
+}
+
+/// `35` answers a pass `empty`, lists its first instance and announces itself, and the
+/// announcement overtakes the answer. The node still waits for `35`, so it sends the pass again.
+#[test]
+fn an_announcement_that_overtakes_an_empty_answer_gets_the_pass_again() {
+    let control = |control| Message::Control { control };
+    let db = SqliteConn::open_in_memory().unwrap();
+    let inner = Object::new(std::sync::Arc::new(ledgers()), node("3")).unwrap();
+    let pass = Control::Pass {
+        target: "rewrite:DropNotes.r1".into(),
+        pass: 1,
+        from: "Test.dir:Ledger/".into(),
+        go: false,
+        input: Json::Null,
+        served: 0,
+    };
+    inner.receive(&db, &control(pass), 1_000).unwrap();
+    db.exec("DELETE FROM gesta_outbox", &[]).unwrap();
+    let occupied = Control::Occupied { path: "35".into(), since: 500 };
+    inner.receive(&db, &control(occupied), 2_000).unwrap();
+    let sent = "SELECT body FROM gesta_outbox WHERE target = 'Test.dir:Ledger/35'";
+    let rows = db.query(sent, &[]).unwrap();
+    let [row] = rows.as_slice() else { panic!("{rows:?}") };
+    let [SqlValue::Text(body)] = row.as_slice() else { panic!("{row:?}") };
+    let Message::Control { control: Control::Pass { target, served, .. } } =
+        serde_json::from_str(body).unwrap()
+    else {
+        panic!("{body}")
+    };
+    assert_eq!((target.as_str(), served), ("rewrite:DropNotes.r1", 1_000));
+    // The late answer ends the wait. The second one, to the copy, is one nobody waits for.
+    let report = empty_report("r1", "35");
+    inner.receive(&db, &control(Control::Report { report }), 3_000).unwrap();
+    let waiting = db.query("SELECT waiting FROM gesta_pass", &[]).unwrap();
+    assert_eq!(waiting, vec![vec![SqlValue::Integer(0xffff & !(1 << 5))]]);
+}
+
+fn empty_report(run: &str, child: &str) -> Report {
+    Report {
+        target: format!("rewrite:DropNotes.{run}"),
+        pass: 1,
+        from: format!("Test.dir:Ledger/{child}"),
+        counts: Counts::default(),
+        failures: Vec::new(),
+        empty: true,
+    }
+}
+
+/// Run `r1` of `Redact` until only `a`'s side has work left: `settle` would deliver that too.
+fn walk(memory: &Memory) {
+    memory.rewrite_run("Redact", "r1", &secret()).unwrap();
+    let runner = Address::run("rewrite:Redact.r1").unwrap();
+    for _ in 0..4 {
+        memory.alarm(&runner).unwrap();
+        memory.alarm(&node("")).unwrap();
+    }
+}
+
+/// The root has learned that every leaf is empty. `a` lists itself at one, and the leaf's
+/// announcement is still in its outbox when the run walks. The run must not read complete, nor
+/// be closed, before it has rewritten `a`.
+#[test]
+fn a_run_waits_for_an_instance_whose_leaf_has_not_announced_it_yet() {
+    let shape = Shape { depth: 1, leaf: 256 };
+    let memory = directory(shape);
+    memory.rewrite_run("Redact", "r0", &secret()).unwrap();
+    memory.settle().unwrap();
+    memory.send(&ledger("a"), &note("a0", "secret")).unwrap();
+    memory.alarm(&ledger("a")).unwrap();
+    let leaf = node(&shape.leaf_path(&directory::hash_of("Ledger", "a")));
+    assert_eq!(memory.object_query(&leaf, "SELECT id FROM gesta_dir").unwrap().len(), 1);
+    walk(&memory);
+    assert_ne!(status(&memory).state, RunState::Complete);
+    let refused = memory.close_rewrite_run("Redact", "r1").unwrap_err();
+    assert_eq!(refused, HostError::RunNotComplete);
+
+    memory.settle().unwrap();
+    let complete = status(&memory);
+    assert_eq!((complete.state, complete.passes[0].counts.sources), (RunState::Complete, 1));
+    close(&memory);
+    memory.settle().unwrap();
+    assert_eq!(status(&memory).state, RunState::Closed);
+    assert_eq!(texts(&memory, "a"), [json!("***")]);
+}
+
+/// `a` is written before the run, and lists itself only after its leaf answered the pass
+/// `empty`. That answer left no row at the leaf, so it is the parent that must send the pass.
+#[test]
+fn an_instance_listed_late_at_a_leaf_that_answered_empty_is_rewritten() {
+    let memory = directory(Shape { depth: 1, leaf: 256 });
+    memory.send(&ledger("a"), &note("a0", "secret")).unwrap();
+    walk(&memory);
+    assert_eq!(status(&memory).state, RunState::Complete);
+    memory.settle().unwrap();
+    assert_eq!(texts(&memory, "a"), [json!("***")]);
+    assert!(memory.find("secret").unwrap().iter().all(|copy| copy.contains("gesta_run_input")));
+}
+
+/// The root knows every leaf as empty. `early` is listed at its leaf when the run starts, and
+/// `late` is only written. Any delivery may fail and be retried after the walk, `early`'s
+/// announcement and `late`'s listing among them. The run must never read complete before it has
+/// rewritten `early`, and in the end it must have rewritten both.
+#[test]
+fn no_schedule_of_a_run_misses_an_instance_written_before_it() {
+    let rewritten = |memory: &Memory, id: &str| match texts(memory, id).as_slice() {
+        [Json::Null] => Ok(()),
+        kept => Err(format!("the run reads complete, and `{id}` kept {kept:?}")),
+    };
+    let complete = |memory: &Memory| {
+        let status = memory.rewrite_run_status("DropNotes", "r1").map_err(|e| e.to_string())?;
+        Ok::<_, String>(status.state == RunState::Complete)
+    };
+    let explored = Explorer::new(ledgers())
+        .limits(Limits { directory: Shape { depth: 1, leaf: 256 }, ..Limits::default() })
+        .bounds(Bounds { deviations: 0, faults: 1, crashes: 0, depth: 400 })
+        .walks(40, Bounds { deviations: 2, faults: 2, crashes: 1, depth: 400 })
+        .seed(16)
+        .invariant(
+            move |memory| {
+                if complete(memory)? { rewritten(memory, "early") } else { Ok(()) }
+            },
+        )
+        .check(move |memory| {
+            if !complete(memory)? {
+                return Err("the run did not complete".into());
+            }
+            rewritten(memory, "early")?;
+            rewritten(memory, "late")
+        })
+        .explore(|world| {
+            let memory = world.memory();
+            memory.rewrite_run("DropNotes", "r0", &Json::Null).unwrap();
+            memory.settle().unwrap();
+            memory.send(&ledger("early"), &note("e0", "early")).unwrap();
+            memory.alarm(&ledger("early")).unwrap();
+            memory.send(&ledger("late"), &note("l0", "late")).unwrap();
+            world.run_rewrite("DropNotes", "r1", &Json::Null).unwrap();
+        })
+        .unwrap();
+    println!("a run racing first listings: {explored}");
+    assert!(explored.schedules > 40, "{explored}");
 }
 
 /// `a` and `j` split leaf 1 before the pass. `b` and `e` split 7 after it. `c` and `w` split 8

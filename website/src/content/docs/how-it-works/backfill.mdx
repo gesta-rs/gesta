@@ -77,7 +77,8 @@ and an empty leaf answers at once without writing anything.
 A walk skips what a node knows is empty. A node that forwards a pass to no one answers `empty`, and
 its parent skips it in later passes. The first time a node holds something, it announces itself to
 its parent (`Occupied`). The parent then stops skipping it. A pass costs about 4 rows per child it
-reaches, and nothing for a child it skips.
+reaches, and nothing for a child it skips. A [rewrite run](/how-it-works/rewriting/#runs) skips no
+one: a consumer's instances join its run by themselves, but only the pass reaches a rewrite's.
 
 An instance lists itself at its first commit. One written before the directory existed lists itself
 when it upgrades, on first touch. `POST /_gesta/touch` reaches the rest by Durable Object id: an

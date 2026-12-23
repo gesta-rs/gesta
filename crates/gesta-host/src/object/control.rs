@@ -221,9 +221,13 @@ impl Object {
             {
                 let bit = SqlValue::int(u64::from(child.bit));
                 let [sources, events, keys] = counts.clone();
+                // An empty child served nothing, so what it lists later still needs a rewrite
+                // run's pass: record it as skipped, for its announcement to replay.
+                let missed = report.empty && rewrite_of_target(&report.target).is_some();
+                let missed = SqlValue::int(if missed { u64::from(child.bit) } else { 0 });
                 let cleared = conn.query(
                     "UPDATE gesta_pass SET waiting = waiting & ~?1, sources = sources + ?2,
-                        events = events + ?3, keys = keys + ?4
+                        events = events + ?3, keys = keys + ?4, skipped = skipped | ?7
                      WHERE target = ?5 AND pass = ?6 AND waiting & ?1 != 0
                      RETURNING 1",
                     &[
@@ -233,6 +237,7 @@ impl Object {
                         keys,
                         report.target.as_str().into(),
                         SqlValue::int(report.pass),
+                        missed,
                     ],
                 )?;
                 counted = !cleared.is_empty();
@@ -624,6 +629,10 @@ impl Object {
     /// leaf in its reply, writing nothing; a node that records the pass, through its outbox. A
     /// rewrite run's input is kept, for instances listed later. `served`, set on a replayed pass,
     /// goes on down.
+    ///
+    /// A rewrite run skips no child. A child's announcement can still be on its way, and nothing
+    /// but the pass reaches a rewrite's instances: a consumer's join its run themselves. The run
+    /// would complete without one that was listed before it began, and could be closed.
     #[allow(clippy::too_many_arguments)]
     fn node_pass(
         &self,
@@ -686,7 +695,7 @@ impl Object {
                 served,
             },
         };
-        let skips = state.skips();
+        let skips = if rewrite_of_target(target).is_some() { 0 } else { state.skips() };
         let (mut waiting, mut skipped) = (0u16, 0u16);
         let mut outbox = Vec::new();
         for child in children {
@@ -737,7 +746,11 @@ impl Object {
     /// skipped again, and each pass that skipped it is sent to it now if an instance first
     /// written then could need it: the pass began no earlier than `max_drift` before `since`.
     /// One first written later was written by code that knew the pass's target, so the pass has
-    /// nothing for it. A closed rewrite run's pass is not sent: its input is gone from here. The announcement goes on up if `since` is older than this node announced.
+    /// nothing for it. A rewrite run's pass still waiting for the child is sent again: the child
+    /// may have answered `empty` before it listed anything, and that answer may still be on its
+    /// way. A child that served the pass takes the copy for a duplicate. A closed rewrite run's
+    /// pass is not sent: its input is gone from here. The announcement goes on up if `since` is
+    /// older than this node announced.
     /// A node that does not exist has served no pass and skipped nothing: it writes nothing.
     fn occupied(
         &self,
@@ -764,7 +777,8 @@ impl Object {
             &format!(
                 "SELECT p.target, p.pass, p.go, i.input, p.began FROM gesta_pass p
                  LEFT JOIN gesta_run_input i ON i.target = p.target
-                 WHERE p.skipped & ?1 != 0 AND ?2 <= p.began + ?3 AND {fences} = 0
+                 WHERE (p.skipped & ?1 != 0 OR (p.waiting & ?1 != 0 AND i.target IS NOT NULL))
+                   AND ?2 <= p.began + ?3 AND {fences} = 0
                  ORDER BY p.began, p.target, p.pass"
             ),
             &[bit.clone(), since_value.clone(), drift.clone()],

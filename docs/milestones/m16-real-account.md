@@ -140,6 +140,7 @@ Results:
     that first write.
   - A node waits for its child nodes by a bit of `gesta_pass.waiting`, not by a `gesta_waits`
     row: 4 rows per child per pass instead of 7.
+  - A rewrite run skips no child (Findings), so its walk costs up to 1,100 rows every time.
 - **Rehearsals with the walk**, each on a fresh stage with the knobs above (`w16*`), billed rows
   and the directory's share:
 
@@ -370,6 +371,14 @@ Results:
     fails;
   - the empty report of a node that recorded the pass answered in the delivery's reply, as first
     built: `memory_conforms_under_faults` fails (below).
+- **Mutation checks** of a rewrite run's walk, against `gesta-memory/tests/close/mod.rs`:
+  - rewrite runs skip empty children again:
+    `a_run_waits_for_an_instance_whose_leaf_has_not_announced_it_yet` fails, and so does the
+    explorer's `no_schedule_of_a_run_misses_an_instance_written_before_it`;
+  - an empty answer not recorded as missed: 3 fail, among them
+    `an_instance_listed_late_at_a_leaf_that_answered_empty_is_rewritten`;
+  - a pass still waited for not sent again:
+    `an_announcement_that_overtakes_an_empty_answer_gets_the_pass_again` fails.
 - **Mutation checks** of day 1's fixes, the same way:
   - `wss` given no connector, as before: `every_wss_watch_shares_one_tls_config` fails;
   - `Memory::upgrade` dropping a hosted object's sockets again:
@@ -488,6 +497,13 @@ Findings:
   now; it computes the same answer on every redelivery. The directory's explorers in memory had
   no tree where every child of a node was skipped.
 
+- **A rewrite run could complete without an instance.** Found by review of the pull request, not by a
+  run. As first built, a rewrite run skipped empty children as a backfill does. An instance listed at
+  a leaf whose `Occupied` was still on its way was missed: the run read `complete` with 0 sources,
+  and closing it then lost the instance for good. A backfill's instance joins the run by itself. A
+  rewrite's has only the pass. The same tests found that 0.1.1 misses an old instance whose listing
+  reaches a leaf after the leaf answered `empty`. Both are fixed. The fix ran in memory and under
+  `wrangler dev`, not on the account.
 - **A leaf replays every pass it holds to each instance listed after.** A leaf sends a late
   instance every pass it recorded, served at the pass's start, without the `since` filter the
   parent's replay uses. A rewrite run's instance then answers at once, written after the window.
@@ -550,7 +566,10 @@ Known limits:
   counts a destroyed stage's rows was not tested.
 - The row log is exact in its totals. It attributes rows to an entry point approximately when calls
   interleave.
-- An `Occupied` message dead-lettered at the parent leaves its leaf skipped by later walks.
+- An `Occupied` message dead-lettered at the parent leaves its leaf skipped by later backfill walks.
+- A leaf that splits after it served a rewrite run's pass does not pass it on. An old instance that
+  lists after the split misses the rewrite. 0.1.1 has the same gap. It takes more than 256 instances
+  at one leaf. A run under a new name reaches the instance.
 - Objects at schema 12 refuse older code, as after every bump: no rollback, and no gradual
   deployment across it.
 - Backfill at the scale M8 planned, about 2,000 accounts, waits for a paid plan.

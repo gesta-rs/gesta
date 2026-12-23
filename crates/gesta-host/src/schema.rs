@@ -604,8 +604,9 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
     ),
     // Directory nodes and runs: the passes served, where to report them, and what they found.
     // At a directory node, a bit per child node, by its last hex digit: `waiting`, those the pass
-    // went to that have not reported; `skipped`, those it did not go to (known empty), until one
-    // announces itself and is sent the pass after all.
+    // went to that have not reported; `skipped`, those it did not go to (known empty) and, of a
+    // rewrite run's pass, those that answered it empty, until one announces itself and is sent the
+    // pass after all.
     (
         TableGroup::Passes,
         "CREATE TABLE IF NOT EXISTS gesta_pass (

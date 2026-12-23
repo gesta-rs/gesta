@@ -41,7 +41,8 @@ each view key and lane it reaches writes more.
 
 Each backfill, merged view and rewrite run walks the directory once per pass. The first pass
 reaches every node, at about 4 rows per child, and learns which leaves are empty. Later passes
-reach only the leaves that list something.
+reach only the leaves that list something. A rewrite run reaches every node each time, for up to
+1,100 rows.
 
 A run that makes fewer instances fits sooner. The suites' size knobs, such as `BANK_PAYMENTS`
 and `BANK_WATCH_DEPOSITS`, shrink a run. Measure again after each change.

@@ -344,7 +344,7 @@ pub enum Control {
     /// A directory node at `path` holds something, the oldest of it first written at `since`
     /// (0: unknown). Sent to its parent the first time, and again whenever `since` gets older.
     /// The parent stops skipping it, and replays to it each pass it skipped that an instance
-    /// first written at `since` could need.
+    /// first written at `since` could need: of a rewrite run, also one it answered empty.
     Occupied { path: String, since: u64 },
     /// Pass `pass` of `target`'s run, sent down the directory to every instance; `from` is
     /// where to report. A `go` pass follows a merge target's discovery: the barrier has passed.
