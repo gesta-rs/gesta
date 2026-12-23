@@ -125,7 +125,8 @@ Results:
   M13. Still to run, on a day with quota (stage `m14`): deploy, the bank's watch e2e and the other
   suites, the rows the watches wrote (from the account's analytics), how soon an object is evicted,
   whether a deploy closes sockets with 1001 or drops them with 1006, then destroy and check that
-  nothing with the prefix remains.
+  nothing with the prefix remains. It ran on 2026-12-20 and passed, and a deploy neither closes nor
+  drops a socket: [M16's record](m16-real-account.md).
 
 Decisions and deviations:
 - **Chosen with the user:** snapshots and event streams both; no reveal in M14; a maximum age with

@@ -122,6 +122,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 - **Rewrite run**: one rewrite of every instance of a type, a pass down the directory
   (`{Model}.run:rewrite/{Rewrite}.{run}`), started by `POST /_gesta/rewrite/{rewrite}?run=` or
   `rewrite start`. Each instance rewrites under the reserved id `~run:{Rewrite}.{run}`.
+- **Table group**: tables an object creates together. A kind's eager groups come at its first write,
+  each lazy group before the first write to it (`Object::ensure`), and a read of an absent group
+  finds nothing. A new table joins a group in `schema.rs`.
 - **Generation**: an archived segment is never changed in place. A rewrite writes the next
   generation's key (`….g{n}.jsonl`), swaps it into `gesta_segments`, and queues the old key in
   `gesta_garbage`, deleted once R2 confirms.
@@ -335,7 +338,8 @@ Chaos: add `--var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to `wrangle
 `--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/gesta-conformance/tests/scale.rs`
 (its docs list the `SCALE_*` knobs).
 
-**3. The real account** (needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `BANK_ACCESS_KEY` for the bank)
+**3. The real account** (needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and for an unsealed
+bank stage `BANK_ACCESS_KEY`, `BANK_VAULT_ROOT` and `BANK_TOKEN_KEY`; read `usage` before and after)
 
 ```bash
 cargo run -p bank-infra -- deploy --stage <stage> --yes
@@ -370,6 +374,8 @@ Footguns:
 - **The account is on the free plan**: 100,000 Durable Object rows written a day, account-wide, and
   writes are refused for the rest of the day past it. Measure a run under `wrangler dev` first; it
   must fit one day with room to spare (under 50,000 rows). Work that needs more waits for a paid plan.
+  `usage` trails by up to an hour and leaves out destroyed stages: read a stage's rows before its
+  destroy, and count them against the day yourself.
 - Never commit `.env`, `.dev.vars`, access keys or `.gesta/` state.
 
 # Keeping docs current

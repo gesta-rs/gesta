@@ -1,6 +1,6 @@
 # M16 design: a walk that skips empty subtrees
 
-Status: approved 2026-12-19. Part of M16, after
+Status: approved 2026-12-19; built. Part of M16, after
 [`2026-12-19-m16-lazy-schema-design.md`](2026-12-19-m16-lazy-schema-design.md). Like that change,
 it lands before the account runs, and each run's figure is measured again after it.
 
@@ -172,7 +172,7 @@ A new account written more than 60 s after a pass replays nothing.
   skipped by later walks, and the dead letter stays in the leaf's `gesta_dead`. This is the same
   failure as a dead-lettered `List`, but it hides every instance under the leaf.
 - **No gradual deployment across the bump**, and no rollback. As with every `SCHEMA_VERSION` bump,
-  older code refuses an object at 10.
+  older code refuses an object at 12.
 
 ## Verification
 

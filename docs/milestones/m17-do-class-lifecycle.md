@@ -91,6 +91,8 @@ Results:
   - whether a binding with `script_name` to the target is accepted in the upload that commits;
   - when Cloudflare lists a tombstone in `removable_entries` while its class is still in code.
 
+  It ran on 2026-12-20 and passed, and answered all but the first: [M16's record](m16-real-account.md).
+
 Decisions and deviations:
 - **Chosen with the user:** gesta advances one declaration a step per deploy, recording the steps in attrs (not
   the user editing the program per step); gesta writes the alias; transfer peers name each other through

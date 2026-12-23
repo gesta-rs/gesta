@@ -2116,7 +2116,7 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   `m15-external-projections.md`, `m17-do-class-lifecycle.md`, `m18-rewriting-history.md`
 - Modify: `docs/superpowers/specs/2026-12-19-m16-real-account-design.md` (status)
 
-- [ ] **The record**, in the earlier records' shape:
+- [x] **The record**, in the earlier records' shape:
   - what shipped;
   - each run's results;
   - measured (`dev`, and the tail for run 2) and observed rows, broken down by group;
@@ -2125,22 +2125,22 @@ Every day follows these steps. Days 1 to 4 (Tasks 17 to 20) give each day's runs
   - the answers the earlier records left open;
   - the probes' findings;
   - decisions, deviations and known limits.
-- [ ] **The earlier records.** Each "Real account: not run" or "pending" bullet of M8, M9, M14,
+- [x] **The earlier records.** Each "Real account: not run" or "pending" bullet of M8, M9, M14,
   M15, M17 and M18 gains one sentence linking `m16-real-account.md`. The bullets themselves
   stay as written.
-- [ ] **PLAN.md.**
+- [x] **PLAN.md.**
   - M16 moves to "Milestones done" as two lines that link the record.
   - Rewrite top risk 1 from what the runs found.
   - Add the findings to Platform facts: what is billed as a row; how long an idle object lasts;
     the code a deploy closes sockets with; Hyperdrive's error codes and its seventh connection.
   - Add a decision: real-account runs are measured with `GESTA_ROW_LOG` under `dev` and observed
     with `usage`, and a day's runs stay at or under 50,000 measured rows.
-- [ ] **README** status line.
-- [ ] **The spec's status line:** "approved 2026-12-19; built".
-- [ ] **The full ladder once more.** Run the offline rung, `cargo test --workspace`, and
+- [x] **README** status line.
+- [x] **The spec's status line:** "approved 2026-12-19; built".
+- [x] **The full ladder once more.** Run the offline rung, `cargo test --workspace`, and
   `(cd website && npm run check && npm run build)`. Expected: all green.
-- [ ] **Ask the user** to commit (`M16: The real account on the free plan`, the body saying what
-  changed and how it was verified) and whether to fast-forward `main` and push.
+- [x] **Open a pull request** against `main` (`M16: The real account on the free plan`), which now moves
+  only through them: crates affected, changes users see, stored-data compatibility, checks run.
 
 ---
 

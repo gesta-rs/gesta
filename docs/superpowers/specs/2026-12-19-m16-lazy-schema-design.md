@@ -1,6 +1,6 @@
 # M16 design: tables by kind, created by group
 
-Status: approved 2026-12-19. Part of M16: it amends
+Status: approved 2026-12-19; built. Part of M16: it amends
 [`2026-12-19-m16-real-account-design.md`](2026-12-19-m16-real-account-design.md), whose scope said
 no change to the rows the runtime writes. This change lands before any of that spec's runs is
 rehearsed, and every run's figure is measured after it.

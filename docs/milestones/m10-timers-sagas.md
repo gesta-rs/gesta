@@ -127,7 +127,8 @@ Results:
   before the run began: the first command was refused with `503` ("Exceeded allowed rows written in Durable
   Objects free tier"), passed on as retryable. The stage was destroyed, and nothing with the `bank-m10-` prefix
   remains in scripts, D1 databases, queues, R2 buckets or Durable Object namespaces. The payment e2e on the real
-  account is still to run, on a day with quota to spare; M9 hit the same cap that day.
+  account is still to run, on a day with quota to spare; M9 hit the same cap that day. It has passed since, with
+  M12's and M13's runs and in [M16](m16-real-account.md).
 
 Decisions and deviations:
 - **A `Payment` saga, not a `Transfer` saga** (chosen with the user). `Transfer` stays the policy example. A

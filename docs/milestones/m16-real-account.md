@@ -1,12 +1,54 @@
 # M16: The real account on the free plan
 
-Draft, in progress. Spec: `docs/superpowers/specs/2026-12-19-m16-real-account-design.md` (approved
-2026-12-19).
+Done 2026-12-23. Specs, all approved 2026-12-19: `docs/superpowers/specs/2026-12-19-m16-real-account-design.md`,
+`2026-12-19-m16-lazy-schema-design.md` and `2026-12-19-m16-directory-walk-design.md`.
 
 *Why.* Six milestones left checks to the real account, and the account is on the free plan:
 100,000 Durable Object rows written a day, account-wide. M8's backfill blocked the account's writes
 for the rest of a day twice. M16 measures what each run writes before it runs, and reads what the
 account recorded after.
+
+What shipped:
+
+- **The row log.** With `GESTA_ROW_LOG` on, the Durable Object host and the state Worker log a line
+  for each object call that wrote rows, set an alarm or was an instance's first. It counts every
+  statement's rows, committed or rolled back, and one for each alarm, and writes no row itself.
+  `dev` turns it on and keeps each stage's totals in `rows.json`, by object type and entry point.
+- **`usage`**: a UTC day's Durable Object and D1 rows and Hyperdrive queries from Cloudflare's
+  analytics, beside the free plan's limits. `--stage` adds a stage's share.
+- **Tables by group.** An object creates its kind's tables at its first write, and each other group
+  before its first write to it. A new object writes 17 to 32 rows of schema, not 137.
+- **A walk that skips empty subtrees** of the directory, and replays to a child the passes it
+  skipped once the child announces itself.
+- **Fixes the runs found**: one TLS config for all of `gesta-client`'s watches; sockets kept across
+  a deploy in memory, as on Cloudflare; a query bound JavaScript can hold; and the fake Hyperdrive
+  API's answers.
+- **The free plan guide**, and live checks in `tests/live.rs` for the analytics schema and for
+  resources left behind.
+
+Every check the earlier milestones left to the real account has run, but for one question of M17's
+(Known limits):
+
+| run | milestone | day | what passed |
+|---|---|---|---|
+| 1 | [M17](m17-do-class-lifecycle.md), class lifecycle | 1 | a counter kept its count through a rename and a transfer |
+| 2 | [M14](m14-live-views.md), watches | 1 | 200 watchers of a key, a deploy that kept every socket, a resume past the maximum age |
+| 3 | [M15](m15-external-projections.md), Postgres | 2 | exactly once to Neon through Hyperdrive, and an endpoint disabled and restored |
+| 4 | [M9](m9-remote-state.md), remote state | 2 | a refused concurrent plan, a stack reference, a restore and its undo, a move and back |
+| 5 | [M18](m18-rewriting-history.md), rewrites | 3 | 80 notes sealed, and no plain copy left in D1 or R2 |
+| 6 | [M8](m8-explorer-backfill.md), backfill | 4 | four late consumers equal to a replay of the history |
+
+Durable Object rows written, measured before and observed after:
+
+| day | measured | observed | stages |
+|---|---|---|---|
+| 1 | about 43,900 | 66,620 | `m16w` |
+| 2 | about 29,600 | at least 29,032 | `m16pg`, `m16st` |
+| 3 | 38,450 | 35,755 | `m16rw` |
+| 4 | 47,198 | 44,964 | `m16bf` |
+
+Day 1 ran over because the watch suite ran twice and the redeploy test made 282 deposits where its
+rehearsal made about 50. Days 3 and 4 read low by about the alarms (Findings).
 
 Results:
 
@@ -41,6 +83,10 @@ Results:
   rewrites 9, backfill 6, merge 18, heard 11. A read creates nothing. A table found missing makes
   the next call create every table, logged by the Durable Object host and an error in memory.
   No `SCHEMA_VERSION` bump: an object made before keeps every table and works as it did.
+- **Rows a command.** Day 4's phase one sent 184 commands to 23 new accounts and wrote 28,307 billed
+  rows in its rehearsal, 154 a command and about 1,230 an account: opening it, 7 more commands and
+  the deliveries they cause, archiving at 4 and 5, and its part of a new directory. A deposit to an
+  account that is open writes 49. M8's figure, 36 a command, was an average over 1,993 accounts.
 - **What new objects use at once.** A view key that merges (one not keyed by source) runs a merge
   at its first event, so it creates the merge group then. A route to it starts holding on a new
   aggregate instance, whose first events wait in `gesta_held` until the directory lists it: built
@@ -477,3 +523,34 @@ Findings:
 - **`dev`'s migrations step asks for a confirmation under a TTY.** `wrangler d1 migrations apply
   --local` inherits the terminal's stdin and asks before applying a fresh stage's migrations. With
   stdin not a TTY it applies them without asking. This predates M16.
+
+Decisions and deviations:
+
+- **Measured first, then observed.** A run's rows are measured under `dev` and read with `usage`
+  after. A day's runs stay at or under 50,000 measured rows, half the limit. Day 1's 66,620 used the
+  margin.
+- **The schema's cost was cut before any run** (chosen with the user). The spec had ruled out
+  changing what the runtime writes. The base suites then measured about 165,000 rows, most of them
+  tables no object used. Tables by group were chosen over tables by kind alone and over `WITHOUT
+  ROWID` tables.
+- **The directory's cost came next** (chosen with the user): skip empty children and wait in a mask,
+  over skipping alone and over one outbox row a pass; and replay a skipped pass only for an instance
+  first written no later than `max_drift` after the pass began.
+- **Smaller runs than planned.** `BANK_BACKFILL_OWNERS=7` gave 23 accounts where the plan had about
+  50, and run 5 took 10 accounts with notes, not 25. `moves` ran on run 4's stage, not run 2's.
+- **`main` was merged before run 6**, so M8's backfill ran on M19's and M20's code. Runs 1 to 5 ran
+  before it.
+
+Known limits:
+
+- What a repeated `transferred` tombstone answers after its commit is still unknown (M17).
+- M20's outage reports and `rewrite close`, and M21's published crates, have not run on the real
+  account.
+- `usage` leaves out stages destroyed since and, it seems, alarms. Whether Cloudflare's daily limit
+  counts a destroyed stage's rows was not tested.
+- The row log is exact in its totals. It attributes rows to an entry point approximately when calls
+  interleave.
+- An `Occupied` message dead-lettered at the parent leaves its leaf skipped by later walks.
+- Objects at schema 12 refuse older code, as after every bump: no rollback, and no gradual
+  deployment across it.
+- Backfill at the scale M8 planned, about 2,000 accounts, waits for a paid plan.

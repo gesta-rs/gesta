@@ -33,8 +33,9 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   publishes the site from a green `main` to `https://gesta-rs.github.io/gesta/`. The
   `wrangler dev` and real-account rungs stay manual. Crates are not published yet (M21).
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
-  a day, account-wide. A real-account run is measured under `wrangler dev` first and fits one day with
-  room to spare. Work that needs more waits for a paid plan.
+  a day, account-wide. A real-account run is measured under `wrangler dev` first, with `GESTA_ROW_LOG`,
+  and read back with `usage` before its stage is destroyed. A day's runs stay at or under 50,000
+  measured rows (M16). Work that needs more waits for a paid plan.
 
 ### Runtime
 
@@ -162,15 +163,24 @@ Checked 2026-12-11, and added to as milestones found more; each record gives its
   - `CLICOLOR_FORCE` and `FORCE_COLOR` (non-empty) force it on.
   - Otherwise colour follows the TTY.
 - **Rows written on the free plan:** 100,000 Durable Object rows a day, account-wide, and Hyperdrive
-  100,000 queries a day. Rows written count every object, outbox row, delivery and index: the bank
-  wrote about 36 a command (M8). Past the cap, Durable Object writes answer 503 for the rest of the day.
-- **The object listing trails writes** by up to about 25 minutes (M8).
+  100,000 queries a day. Rows written count every object, outbox row, delivery and index, and each
+  `setAlarm` is billed as one. `CREATE TABLE` writes 2 or 3. Opening a bank account writes about 350,
+  and a deposit to it 49 (M16). Past the cap, Durable Object writes answer 503 for the rest of the day.
+- **Durable Object analytics** trail by up to an hour, and equivalent queries disagree until they
+  settle. They drop a stage's rows, past days' included, within an hour of its destroy, and seem to
+  leave alarms out (M16).
+- **The object listing trails writes** by up to about 25 minutes (M8); 13 minutes for 397 objects (M16).
+- **A deploy keeps hibernated sockets.** It neither closes nor drops them, and the new version's
+  instance serves them (M16).
+- **An idle object** started a fresh instance after gaps from 2 s to 815 s, 27 s at the median (M16).
 - **workerd drops an alarm that its handler re-arms for its own time.** The host arms at
   `max(at, now + 1 ms)` (M10).
 - **Durable Objects refuse `PRAGMA secure_delete`** as they refuse `VACUUM`, so a deleted row's bytes
   stay in unused page space until SQLite reuses it (M18).
 - **Hyperdrive** reaches Postgres from a Durable Object through tokio-postgres's `js` feature. Local
-  workerd does not apply Cloudflare's 6 connections per invocation (M15).
+  workerd does not apply Cloudflare's 6 connections per invocation (M15). On the account, 7 sockets
+  opened at once through one config. A taken name answers 400 `[2017]` and a missing config 404
+  `[2006]`, and a config is deleted while a Worker binds it (M16).
 
 ## Milestones done
 
@@ -241,6 +251,10 @@ Postgres through Hyperdrive exactly once, handler projections at least once, bre
 status object, and projection reads behind a hook and a cap.
 [Record](milestones/m15-external-projections.md).
 
+**M16: The real account on the free plan** — ✅ done 2026-12-23.
+The row log and `usage`, tables by group, a cheaper directory walk, and six runs that verified M8, M9,
+M14, M15, M17 and M18 on the real account. [Record](milestones/m16-real-account.md).
+
 **M17: Durable Object class lifecycle** — ✅ done 2026-12-16.
 Renames, deletes and transfers through the `exports` map, recorded references and detail lines.
 [Record](milestones/m17-do-class-lifecycle.md).
@@ -262,38 +276,6 @@ Sustained projection outages, recovery reports and explicit closure of rewrite r
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
 and fault suites, mutation checks), the bank under `wrangler dev`, a real-account run that fits one
 day of the free plan wherever Cloudflare is involved, and its record.
-
-**M16: The real account on the free plan** — planned.
-
-*Why.* Five finished milestones were verified offline and under `wrangler dev` only: the day's quota
-was spent (M9, M14, M17), M15 needed a Neon project, and M18 merged before its run. M8's backfill
-never ran there. Each run was planned as one large day.
-
-- **Measure first.** workerd counts the rows each statement writes, and the host already reads that
-  count for the push pass. M16 reports it without writing rows of its own, and each run below is
-  measured under `wrangler dev`. A run over 50,000 rows is made smaller until it fits.
-- **The runs**, each on a day whose quota is unspent, alone or beside others its count allows:
-  - class lifecycle (M17): `durable_object_classes_keep_their_data`, a counter that keeps its count
-    through an aliased rename and a transfer, six deploys; and the four questions its record leaves
-    to the real API;
-  - watches (M14): the watch e2e and the other suites, how soon an object is evicted, whether a deploy
-    closes sockets with 1001 or drops them with 1006, and the rows watches write (none, by design);
-  - Postgres on Neon (M15): the bank with its recorder and Hyperdrive, the projections e2e, SCRAM
-    against Neon, what Hyperdrive answers when the origin is down, connections past 6 per invocation,
-    and the Hyperdrive API's real error codes. Needs a Neon project's connection string from the user;
-  - remote state (M9): the bank on remote state, a concurrent plan refused, `bank-ops` reading the
-    bank's outputs, history with a restore and its undo, migrate and back, and `state destroy`;
-  - rewriting history (M18): about 25 accounts with notes on the base build, then the `sealed-notes`
-    build, the `SealNotes` run and a delete; D1 and R2 scanned for the marker through the REST API;
-  - a small backfill (M8): about 50 accounts of history, most of it archived, then the late consumers;
-    `directory seed` once the listing has caught up; runs started by traffic and by `backfill start`.
-- **What it writes.** The account's analytics give the rows written per command and per backfilled
-  event, on the stream path and the merge path.
-- Verification:
-  - every run's checks pass, and every late consumer equals a replay of the stored history;
-  - each run's measured and observed rows are recorded;
-  - every stage is destroyed, and nothing with its prefix remains in scripts, D1 databases, queues,
-    R2 buckets, Hyperdrive configs or Durable Object namespaces.
 
 **M21: First release** — planned.
 
@@ -393,15 +375,16 @@ Research:
 
 ## Top risks
 
-1. **Unverified on the real account.** M9, M14, M15, M17, M18 and M20 ran offline and under `wrangler dev`
-   only, and workerd has differed from production before (M8's listing, M10's alarms). M16.
+1. **What only the real account shows.** M16's runs found four differences that `wrangler dev` and the
+   fakes had hidden: TLS set-up per socket, sockets kept across a deploy, Hyperdrive's answers and the
+   default backoff's length. M20's outage reports and `rewrite close` have not run there.
 2. **Panics.** Worker builds take `--panic-unwind` from a floating nightly, so a nightly regression can
    break them. An abort build still traps the instance.
 3. **Legacy vaults.** Cloudflare's listing can omit holders. Without an authoritative inventory,
    keep the old roots (M19).
 4. **Hot keys.** One object bounds a hot view key's writes and watchers (M22).
-5. **The free plan's quota.** At about 36 rows a command, a busy day spends 100,000 rows, and writes
-   are then refused until the next day.
+5. **The free plan's quota.** Opening 280 bank accounts, or 2,000 deposits, spends a day's 100,000
+   rows, and writes are then refused until the next day (M16).
 6. **The cost of ordering.** Held deliveries add latency whenever a cause is late. A dead-lettered
    cause dead-letters what waits on it. A chain of reactions past 512 marks loses its guarantee. Stamps
    depend on bounded drift (60 s).

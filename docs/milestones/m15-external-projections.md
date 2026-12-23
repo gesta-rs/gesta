@@ -169,7 +169,8 @@ Results:
   from the user, and a day with Durable Object quota. Still to run (stage `m15`): deploy with the
   recorder and Hyperdrive; the projections e2e and the base suites; what Hyperdrive answers when the
   origin is down; SCRAM against Neon; connections past Cloudflare's 6 per invocation; destroy, the
-  run's tables dropped in Neon, nothing with the prefix left.
+  run's tables dropped in Neon, nothing with the prefix left. It ran on 2026-12-21 and passed:
+  [M16's record](m16-real-account.md).
 
 Decisions and deviations:
 - **Chosen with the user:** handlers take events, not rows; a dead-lettered Postgres batch moves on,

@@ -1,6 +1,6 @@
 # M16 design: the real account on the free plan
 
-Status: approved 2026-12-19. Plan: [`docs/superpowers/plans/2026-12-19-m16-real-account.md`](../plans/2026-12-19-m16-real-account.md).
+Status: approved 2026-12-19; built. Plan: [`docs/superpowers/plans/2026-12-19-m16-real-account.md`](../plans/2026-12-19-m16-real-account.md).
 Roadmap entry: `docs/PLAN.md`, **M16**. This spec refines that entry; where they differ, this spec wins and
 PLAN.md is updated to match.
 

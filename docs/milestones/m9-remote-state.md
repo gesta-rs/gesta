@@ -132,7 +132,8 @@ Results:
   `bank-m9-` or `bank-ops-m9-` prefixes remains. Still to run on the real account, on a day with Durable Object
   quota to spare (about 1,500 rows): the bank with remote state and its e2e; a concurrent plan refused; `bank-ops`
   and its e2e (including `global_fetch_strictly_public` between two workers.dev Workers); history, a restore and
-  its undo; migrate and back; destroy both; `state destroy`.
+  its undo; migrate and back; destroy both; `state destroy`. All of it ran on 2026-12-21 and passed:
+  [M16's record](m16-real-account.md).
 
 Decisions and deviations:
 - **`DurableStateStore` has its own `StateTransport`**, not the Cloudflare API's `Transport`: the store sends raw

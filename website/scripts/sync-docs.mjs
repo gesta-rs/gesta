@@ -18,6 +18,8 @@ mkdirSync(out, { recursive: true });
 const MILESTONE = /^\*\*((?:M\d+|Phase \d+)[^*]*)\*\*\s*—\s*(.*)$/;
 // A milestone's record, linked from PLAN.md as `[Record](milestones/NAME.md)`.
 const RECORD = /\]\(milestones\/([a-z0-9-]+)\.md\)/g;
+// The same record, linked from another record as `[…](NAME.md)`.
+const SIBLING = /\]\(((?:m\d+|phase-\d+)-[a-z0-9-]+)\.md\)/g;
 
 function frontmatter(fields) {
   const lines = Object.entries(fields).map(([key, value]) => `${key}: ${JSON.stringify(value)}`);
@@ -128,7 +130,7 @@ for (const file of files) {
       sidebar: { order: number ? Number(number[1]) : 0, hidden: true },
     }) +
       generated(path) +
-      body(path),
+      body(path).replace(SIBLING, "](/project/milestones/$1/)"),
   );
 }
 
