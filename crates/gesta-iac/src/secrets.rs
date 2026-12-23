@@ -116,6 +116,39 @@ impl fmt::Debug for Secrets {
     }
 }
 
+/// The secrets in a JSON object, for a source whose store keeps several values in one: a string as
+/// it is, a number or a boolean as its JSON text. An object, a list or `null` is left out.
+pub fn json_values(object: serde_json::Map<String, serde_json::Value>) -> BTreeMap<String, String> {
+    use serde_json::Value;
+    let text = |value| match value {
+        Value::String(text) => Some(text),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    };
+    object.into_iter().filter_map(|(key, value)| Some((key, text(value)?))).collect()
+}
+
+/// Hide `value` from what this run prints ([`redact`]). For a credential a source or a key service
+/// obtained itself: every value read through the run's sources is hidden already.
+pub fn hide(value: &str) {
+    secret::remember(value);
+}
+
+/// Read a setting that is not a secret (a region, an address, a role's name) through `secrets`.
+///
+/// Every value a run reads from its sources is hidden from what it prints ([`redact`]), because
+/// any of them may be a credential. A setting is not one, and hiding `bank` or `eu-west-1`
+/// wherever it appears would only make output unreadable. An address with a user or a password in
+/// it (`https://user:password@host`) stays hidden.
+pub fn setting(secrets: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    let value = secrets(key)?;
+    let names_a_user = value.split_once('@').is_some_and(|(before, _)| before.contains(':'));
+    if !names_a_user {
+        secret::show(&value);
+    }
+    Some(value)
+}
+
 /// Environment variables, read when asked for. An empty value counts as absent.
 pub struct Env {
     read: Box<Lookup>,

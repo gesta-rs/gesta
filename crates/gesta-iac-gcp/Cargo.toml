@@ -1,0 +1,21 @@
+[package]
+name = "gesta-iac-gcp"
+description = "Google Cloud for gesta-iac: Cloud KMS keys that seal state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_iac_gcp/"
+publish = true
+
+# Native only. HTTP runs on the caller's tokio runtime.
+[dependencies]
+base64 = { workspace = true }
+gesta-iac = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+fake-http = { path = "../fake-http" }
+tokio = { workspace = true, features = ["rt", "macros"] }

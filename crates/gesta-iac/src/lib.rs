@@ -36,6 +36,12 @@
 //! find what was half made (see [`Cx::physical_name`]), and providers are idempotent, so repeating
 //! a call that already took effect is harmless.
 //!
+//! ## Sealed state
+//!
+//! A stage's state can be encrypted under a data key, which key-encryption keys wrap ([`seal`]): a
+//! state key, a passphrase, or a key that a service such as AWS KMS holds ([`kms`]). [`http`] and
+//! [`oidc`] are what a service's crate sends its requests and signs in with.
+//!
 //! ## The command line
 //!
 //! An infra binary hands its program to [`run`], which provides `plan`, `deploy`, `destroy`,
@@ -51,10 +57,13 @@ mod drift;
 mod engine;
 mod generated;
 mod history;
+pub mod http;
 mod input;
+pub mod kms;
 mod migrate;
 mod names;
 mod nuke;
+pub mod oidc;
 mod outputs;
 mod plan;
 mod resource;

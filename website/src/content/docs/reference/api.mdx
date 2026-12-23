@@ -1,6 +1,6 @@
 ---
 title: API docs
-description: The rustdoc for gesta's eleven library crates, what each one holds, and how to build it locally.
+description: The rustdoc for gesta's fourteen library crates, what each one holds, and how to build it locally.
 sidebar:
   order: 7
 ---
@@ -10,8 +10,8 @@ the API. Rustdoc states each item's contract: what it takes, what it returns, th
 give and the guarantees it keeps. The rest of this site explains how the pieces fit together and
 links into rustdoc for the details.
 
-The site publishes rustdoc for the eleven library crates under `/api/`. They are built in one run,
-so the search box on any crate's page searches all eleven. The bank example, the Workers and the
+The site publishes rustdoc for the fourteen library crates under `/api/`. They are built in one run,
+so the search box on any crate's page searches all fourteen. The bank example, the Workers and the
 docs crate are not included.
 
 ## The crates
@@ -47,14 +47,26 @@ Object host, `export_model!`, the `Client` a Worker calls objects with, the `Rou
 bindings.
 
 **[`gesta_iac`](/api/gesta_iac/)** is the infrastructure engine: `Resource` and `Provider`,
-`Stack`, `Engine` and its plans, write-ahead state stores, secrets and their sources, and the CLI
-that `Runner` gives a program.
+`Stack`, `Engine` and its plans, write-ahead state stores, secrets and their sources, sealed state and
+its keys, and the CLI that `Runner` gives a program. Its `kms`, `http` and `oidc` modules are what a
+[key service](/infrastructure/key-services/) is built on.
 
 **[`gesta_iac_cloudflare`](/api/gesta_iac_cloudflare/)** is the Cloudflare providers
 (`WorkerScript`, `D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore`,
 `StoreSecret`), `DomainWorker`, the REST client and its retries, `dev`, and the state Worker's
 client (`DurableStateStore`) and commands (`state init`, `state list`, `state destroy`). The [Providers](/reference/providers/worker-script/) pages
 describe each provider.
+
+**[`gesta_iac_aws`](/api/gesta_iac_aws/)** is AWS: a KMS [key](/infrastructure/key-services/#aws-kms)
+for sealed state, and the Secrets Manager
+[secret source](/infrastructure/secrets/#aws-secrets-manager).
+
+**[`gesta_iac_gcp`](/api/gesta_iac_gcp/)** is Google Cloud: a Cloud KMS
+[key](/infrastructure/key-services/#google-cloud-kms) for sealed state.
+
+**[`gesta_iac_hashicorp_vault`](/api/gesta_iac_hashicorp_vault/)** is HashiCorp Vault: a Transit
+[key](/infrastructure/key-services/#hashicorp-vault) for sealed state, and the KV
+[secret source](/infrastructure/secrets/#hashicorp-vault).
 
 **[`gesta_infisical`](/api/gesta_infisical/)** is the Infisical
 [secret source](/infrastructure/secrets/#infisical).
@@ -67,7 +79,7 @@ SQLite, and `gesta_state::server` (the `rusqlite` feature) runs it on rusqlite f
 
 ## Building it locally
 
-From the repository root, `npm run api` in `website/` builds all eleven crates into
+From the repository root, `npm run api` in `website/` builds all fourteen crates into
 `target/site-doc` and copies the result to `website/public/api/`, where `npm run dev` serves it:
 
 ```bash
