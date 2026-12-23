@@ -13,7 +13,7 @@ class PlanTests(unittest.TestCase):
         self.tree = 'd' * 40
         self.enterContext(patch.dict(os.environ, GITHUB_SHA=self.commit))
         self.run = dict(conclusion='success', display_title='CI ' + self.commit,
-                        head_repository=dict(full_name='nrf110/gesta'))
+                        head_repository=dict(full_name='gesta-rs/gesta'))
         self.merge = dict(tree=dict(sha=self.tree), parents=[dict(sha=p) for p in self.parents])
         self.lookup = self.enterContext(patch.object(ci, 'api'))
         self.metadata = self.enterContext(patch.object(ci, 'release_only', return_value=True))

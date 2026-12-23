@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_iac_cloudflare/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_iac_cloudflare/"
 publish = true
 
 # Native only. Talks to the Cloudflare REST API directly (no wrangler); HTTP runs on the caller's

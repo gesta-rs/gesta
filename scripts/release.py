@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = "gesta-rs/gesta"
 
 
 def validate_tag(tag, version):

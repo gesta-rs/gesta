@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_infisical/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_infisical/"
 publish = true
 
 # Native only. HTTP runs on the caller's tokio runtime.

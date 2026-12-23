@@ -303,7 +303,7 @@ The other workspace tests run independently on the normal test profile.
 Require the `verified` check on `main`. A release-only PR may reuse a green base for lint, tests
 and the site build. A merge may reuse PR checks only if the tested merge has the same tree and
 parents. Missing evidence runs the full suite. Every PR and push to `main` rehearses the packages.
-Only a verified push to `main` publishes the freshly built site at https://nrf110.github.io/gesta/.
+Only a verified push to `main` publishes the freshly built site at https://gesta-rs.github.io/gesta/.
 Run CI manually for a full check without deployment. Set the repository variable `CI_NIGHTLY=true`
 for a full check at 04:23 UTC each day. The other two rungs stay manual.
 
@@ -428,7 +428,7 @@ cargo test --workspace                # includes the generated-reference test an
 ```
 
 A change is done when all three pass. `npm run dev` previews the site at http://localhost:4321.
-CI builds the site with `SITE_URL=https://nrf110.github.io/gesta/`, which serves it under `/gesta/`
+CI builds the site with `SITE_URL=https://gesta-rs.github.io/gesta/`, which serves it under `/gesta/`
 and checks the links there; set the same variable to build it that way locally.
 
 # Writing standard
@@ -454,7 +454,7 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   before merging with its record, `docs/milestones/m<N>-<slug>.md`. PLAN.md keeps the decisions and
   what comes next, never a milestone's results.
 - `main` moves by fast-forward and is pushed to `origin`, the public repository
-  `github.com/nrf110/gesta`. Never force-push it. Other branches stay local unless asked.
+  `github.com/gesta-rs/gesta`. Never force-push it. Other branches stay local unless asked.
 - Commit and push only when asked. A milestone's subject is `M<N>: <summary>`; other subjects are
   short and imperative. The body says what changed and how it was verified.
 - The repository is public: commits use a GitHub noreply address as `user.email`, never a personal
@@ -472,7 +472,7 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   only locally. Install Rust 1.91.0 with `wasm32-unknown-unknown`. Run
   `python3 -B scripts/rehearse.py --staged target/release-crates --dev` for the external project,
   local Worker and state protocol. Omit `--dev` for CI. No registry credentials are needed.
-- Install the release-plz GitHub App on `nrf110/gesta` with Contents and Pull requests read/write.
+- Install the release-plz GitHub App on `gesta-rs/gesta` with Contents and Pull requests read/write.
   Set the Actions variable `RELEASE_PLZ_APP_ID` and secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM).
   Protect `main` with review and CI. Leave `RELEASE_PUBLISH_ENABLED` unset during bootstrap.
   The App opens a `release-plz-` PR after checks pass on `main`. Review the proposed version,
@@ -484,11 +484,11 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   short-lived new-crate token. Never put a crates.io token in GitHub. Run
   `python3 -B scripts/distribute.py target/release-crates --commit <full-sha> --bootstrap`.
   Allow at least 70 minutes for twelve new crates. Revoke the token. Run
-  `python3 -B scripts/rehearse.py --published` and only then create `v0.1.0` and its GitHub
+  `python3 -B scripts/rehearse.py --published` and only then create `v0.1.1` and its GitHub
   Release at that SHA. Never move a tag.
 - For subsequent releases, protect the `release` GitHub environment with a required reviewer
   and allow only the `main` branch. Register a crates.io Trusted Publisher on **each** crate:
-  owner `nrf110`, repository `gesta`, workflow `ci.yml`, environment `release`. Only then set
+  owner `gesta-rs`, repository `gesta`, workflow `ci.yml`, environment `release`. Only then set
   the repository variable `RELEASE_PUBLISH_ENABLED=true`. A merged release PR at the tested SHA
   requests approval. release-plz obtains short-lived OIDC credentials. CI creates one workspace
   tag and GitHub Release after all checksums and the published consumer pass.

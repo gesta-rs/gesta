@@ -6,9 +6,8 @@ import re
 import subprocess
 import sys
 
+from release import REPO
 from release_delta import release_only
-
-REPO = 'nrf110/gesta'
 
 
 def api(path):

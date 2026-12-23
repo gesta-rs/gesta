@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_conformance/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_conformance/"
 publish = true
 
 # The fixture model must also compile to wasm32 (M2 deploys it in a conformance Worker).

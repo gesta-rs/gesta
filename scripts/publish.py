@@ -12,7 +12,7 @@ import tarfile
 import time
 import tomllib
 
-from release import validate_tag
+from release import REPO, validate_tag
 
 API = "crates.io"
 INDEX = "index.crates.io"
@@ -51,7 +51,7 @@ def artifacts(directory, tag, commit, workspace):
 
 
 def https(host, path):
-    headers = {"User-Agent": "gesta-release (https://github.com/nrf110/gesta)",
+    headers = {"User-Agent": f"gesta-release (https://github.com/{REPO})",
                "Accept": "application/json"}
     if host == API:
         time.sleep(1)  # crates.io API policy: one request per second.

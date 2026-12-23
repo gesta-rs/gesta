@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_state/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_state/"
 publish = true
 
 # Pure and platform-neutral (wasm and native, no I/O): the state Worker runs it on Durable Object

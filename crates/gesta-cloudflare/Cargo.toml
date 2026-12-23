@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_cloudflare/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_cloudflare/"
 publish = true
 
 [dependencies]

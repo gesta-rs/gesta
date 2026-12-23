@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://nrf110.github.io/gesta/api/gesta_iac/"
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_iac/"
 publish = true
 
 # Native only (it drives a deploy from your machine or CI). The engine is runtime-agnostic: it drives

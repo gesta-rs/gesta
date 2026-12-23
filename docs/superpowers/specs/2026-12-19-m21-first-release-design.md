@@ -3,8 +3,9 @@
 Status: approved for implementation 2026-12-19. [Roadmap](../../PLAN.md), M21.
 
 A project outside this repository must be able to build a model, test it, run it under `dev`,
-build the state Worker and deploy without a Gesta checkout. The first release is `0.1.0`, tagged
-`v0.1.0`. Preparing the release does not create the tag, publish a crate or deploy a Worker.
+build the state Worker and deploy without a Gesta checkout. The first crates.io release targets
+`0.1.1` from `gesta-rs/gesta`. Keep the GitHub prerelease `v0.1.0` at its original commit.
+Preparing the release does not create the tag, publish a crate or deploy a Worker.
 
 ## Release set
 
