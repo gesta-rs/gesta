@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/gesta-rs/gesta/compare/v0.1.1...v0.2.0) - 2026-12-23
+
+### Other
+
+- The real account on the free plan ([#7](https://github.com/gesta-rs/gesta/pull/7))
+
 ## [0.1.1](https://github.com/gesta-rs/gesta/releases/tag/v0.1.1) - 2026-12-23
 
 ### Other
