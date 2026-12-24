@@ -2,18 +2,18 @@
 //! ended and what it sent has arrived, no error anywhere quotes what it erased.
 
 use gesta_core::{
-    Address, Aggregate, Binding, Command, Compaction, Cx, Effects, Envelope, Event, Handler,
-    Handles, Keys, LaneEvent, Message, Model, ObjectKind, Policy, PolicyOf, Projection,
-    ProjectionOf, RecallOf, Recalled, Rewrite, RewriteOf, Rewritten, RollUp, SendMeta, Sql, Stored,
-    StreamId, View, ViewOf, When, bindings::D1,
+    Address, Aggregate, Binding, Combine, Command, Compaction, Control, Cx, Effects, Envelope,
+    Event, Handler, Handles, Keys, LaneEvent, Mark, Message, Model, ObjectKind, Policy, PolicyOf,
+    Projection, ProjectionOf, RecallOf, Recalled, Rewrite, RewriteOf, Rewritten, RollUp, SendMeta,
+    Sql, Steps, Stored, StreamId, View, ViewOf, When, bindings::D1, directory::partition_of, saga,
 };
 use gesta_host::{
-    CommandRequest, DeadLetter, ItemOutcome, Lane, LaneReport, Limits, Object, RewriteRequest,
-    RewriteResponse, SealKeys, SqlConn, SqlValue,
+    CommandRequest, DeadLetter, HostError, ItemOutcome, Lane, LaneReport, Limits, Note, Object,
+    RewriteRequest, RewriteResponse, SealKeys, SqlConn, SqlValue,
     compaction::{Discard, Recall},
     handlers::{Entry, HandlerOf, Handlers, RecallHandlerOf, RewriteEntry, SinkError},
 };
-use gesta_memory::{Crash, Faults, Memory, SqliteConn};
+use gesta_memory::{Bounds, Crash, Explorer, Faults, JournalEntry, Memory, SqliteConn, Story};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -187,6 +187,39 @@ impl ViewOf<Diary> for Album {
     }
 }
 
+impl Combine for Album {
+    fn combine(_: &str, parts: &[Vec<String>]) -> Vec<String> {
+        parts.concat()
+    }
+}
+
+/// Hears every entry, whoever wrote it, and panics at a torn one, quoting those before it.
+struct Digest;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Heard {
+    entries: Vec<String>,
+}
+
+#[saga(state = Heard)]
+impl Digest {
+    #[keys(Diary)]
+    fn key(_: &Envelope<Written>) -> Keys {
+        Keys::one("all")
+    }
+
+    #[start(Diary)]
+    fn first(e: &Envelope<Written>, _: &mut Steps) -> Option<Heard> {
+        Some(Heard { entries: vec![e.event.text.clone()] })
+    }
+
+    #[on(Diary)]
+    fn next(heard: &mut Heard, e: &Envelope<Written>, _: &mut Steps) {
+        assert!(!e.event.text.contains("torn"), "cannot digest after {:?}", heard.entries);
+        heard.entries.push(e.event.text.clone());
+    }
+}
+
 /// Follows each entry of diary `a` with one of diary `b` that quotes nothing: at the [`Shelf`], it
 /// waits for the entry it follows.
 struct Follower;
@@ -300,6 +333,18 @@ impl Compaction for Abridge {
     }
 }
 
+/// Rolls a diary up into the entries it has, whatever they say.
+struct Condense;
+
+impl Compaction for Condense {
+    const NAME: &'static str = "Condense";
+    type Of = Diary;
+
+    fn roll_up(state: &Vec<String>, _: &RollUp<'_>) -> Vec<Written> {
+        state.iter().map(|text| Written { text: text.clone() }).collect()
+    }
+}
+
 /// How a test erases the secret entries of diary `a`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Erase {
@@ -347,11 +392,13 @@ fn request(how: Erase) -> RewriteRequest {
     RewriteRequest { rewrite: rewrite.into(), input: json!(null), id: "e1".into() }
 }
 
-/// Erase diary `a`'s secret, and let everything that sends arrive.
+/// Erase diary `a`'s secret, and let everything that sends arrive. It takes background steps if
+/// the diary has removed events.
 fn erase(memory: &Memory, how: Erase) {
+    memory.rewrite(&diary("a"), &request(how)).unwrap();
+    memory.settle_for(10 * MINUTE).unwrap();
     let answer = memory.rewrite(&diary("a"), &request(how)).unwrap();
     assert!(matches!(answer, RewriteResponse::Done { .. }), "{how:?}: {answer:?}");
-    memory.settle_for(10 * MINUTE).unwrap();
 }
 
 /// The errors of the dead letters `at` holds.
@@ -364,8 +411,20 @@ fn nowhere(memory: &Memory, how: Erase) {
     assert_eq!(memory.find(SECRET).unwrap(), Vec::<String>::new(), "{how:?}");
 }
 
-/// The source keeps the error; the key is told why it will never apply the event; and what waits on
-/// the event dies at the key, with the reason.
+/// What a view key or a saga keeps to itself leaves this at the source.
+const IN_LOG: &str = "refused: see the Worker's log";
+
+/// Why view keys and sagas refused events, as the Worker would log it.
+fn logged(memory: &Memory) -> Vec<String> {
+    let refused = |entry| match entry {
+        JournalEntry::Refused { object, reason } => Some(format!("{object} refused {reason}")),
+        _ => None,
+    };
+    memory.journal().into_iter().filter_map(refused).collect()
+}
+
+/// The log has the error; the key is told that it will never apply the event; and what waits on
+/// the event dies at the key.
 #[test]
 fn a_view_key_that_refused_an_event_quotes_nothing_once_it_is_erased() {
     for how in BOTH {
@@ -377,8 +436,9 @@ fn a_view_key_that_refused_an_event_quotes_nothing_once_it_is_erased() {
         let memory = memory(model);
         write(&memory, "a", "1", "a secret entry");
         memory.settle_for(10 * MINUTE).unwrap();
-        // Until it is erased, an operator can read why.
-        assert_eq!(errors(&memory, &diary("a")), ["panicked: cannot shelve a secret entry"]);
+        assert_eq!(errors(&memory, &diary("a")), [IN_LOG]);
+        let why = "Test.view:Shelf/all refused Diary/a:1: panicked: cannot shelve a secret entry";
+        assert_eq!(logged(&memory), [why]);
         let shelf = Address::new(ObjectKind::View, "Shelf", "all");
         assert_eq!(errors(&memory, &shelf).len(), 1, "the follow-up waited on it");
         erase(&memory, how);
@@ -476,23 +536,222 @@ fn a_timer_that_failed_quotes_nothing_once_the_events_are_erased() {
     }
 }
 
-/// The entry a key refused is not the one that is erased: its error quotes the state.
+/// The entry a key refused is not the one that is erased, and its dead letter keeps it.
 #[test]
 fn an_error_about_an_event_that_stays_quotes_nothing_of_one_erased() {
     let memory = memory(diaries().view::<Album>(|v| v.of::<Diary>()).build().unwrap());
     write(&memory, "a", "1", "a secret entry");
     write(&memory, "a", "2", "a torn entry");
     memory.settle_for(10 * MINUTE).unwrap();
-    assert_eq!(
-        errors(&memory, &diary("a")),
-        [r#"panicked: cannot paste after ["a secret entry"]"#]
-    );
+    assert_eq!(errors(&memory, &diary("a")), [IN_LOG]);
     erase(&memory, Erase::Rewrite);
     nowhere(&memory, Erase::Rewrite);
     let dead = memory.dead_letters(&diary("a")).unwrap();
     let event = &dead[0].message["event"];
     assert_eq!((&event["seq"], &event["payload"]["text"]), (&json!(2), &json!("a torn entry")));
     assert_eq!(dead[0].error, "left out: the history was rewritten since");
+}
+
+// ---------------------------------------------------------------------------------------------
+// What refuses diary `b`'s event quotes diary `a`'s: a key or a saga that hears both.
+// ---------------------------------------------------------------------------------------------
+
+/// A diary whose events reach the same one of two partitions as diary `a`'s.
+fn beside_a() -> String {
+    let of = |id: &str| partition_of(&StreamId::new("Diary", id), 2);
+    ('b'..='z').map(String::from).find(|id| of(id) == of("a")).unwrap()
+}
+
+/// Write a secret entry in diary `a`, then a torn one in diary `other`, which is refused.
+fn tear(memory: &Memory, other: &str) {
+    write(memory, "a", "1", "a secret entry");
+    memory.settle_for(MINUTE).unwrap();
+    write(memory, other, "1", "a torn entry");
+    memory.settle_for(MINUTE).unwrap();
+    assert_eq!(errors(memory, &diary(other)), [IN_LOG]);
+    let logged = logged(memory);
+    assert!(logged.len() == 1 && logged[0].contains(r#"after ["a secret entry"]"#), "{logged:?}");
+}
+
+#[test]
+fn a_view_key_that_refused_one_diary_quotes_nothing_erased_from_another() {
+    for how in BOTH {
+        let memory = memory(diaries().view::<Album>(|v| v.of::<Diary>()).build().unwrap());
+        tear(&memory, "b");
+        erase(&memory, how);
+        nowhere(&memory, how);
+    }
+}
+
+#[test]
+fn a_partition_that_refused_one_diary_quotes_nothing_erased_from_another() {
+    for how in BOTH {
+        let model = diaries().view::<Album>(|v| v.of::<Diary>().unordered().split(2));
+        let memory = memory(model.build().unwrap());
+        tear(&memory, &beside_a());
+        erase(&memory, how);
+        nowhere(&memory, how);
+    }
+}
+
+/// Diary `b`'s entry is a harmless one. Applying it releases diary `a`'s, which waited for it, and
+/// that is the one the key refuses.
+#[test]
+fn a_key_that_refused_what_an_event_released_quotes_nothing_once_that_is_erased() {
+    for how in BOTH {
+        let memory = memory(diaries().view::<Shelf>(|v| v.of::<Diary>()).build().unwrap());
+        write(&memory, "a", "1", "a secret entry");
+        write(&memory, "b", "1", "an entry");
+        let first = |id| memory.events(&StreamId::new("Diary", id)).unwrap().remove(0);
+        let cause = Mark {
+            target: Mark::view_target("Shelf", "all"),
+            source: StreamId::new("Diary", "b"),
+            seq: 1,
+            hlc: first("b").meta.stamp(),
+        };
+        let waiting = Message::Event {
+            source: StreamId::new("Diary", "a"),
+            event: first("a"),
+            marks: vec![cause],
+            group: None,
+        };
+        let shelf = Address::view("Shelf", "all");
+        assert_eq!(memory.deliver(&shelf, &waiting).unwrap(), Note::Parked);
+        memory.settle_for(MINUTE).unwrap();
+        assert_eq!(errors(&memory, &diary("b")), [IN_LOG]);
+        erase(&memory, how);
+        nowhere(&memory, how);
+    }
+}
+
+/// The key heard events that diary `a` has since removed: it is told of the rewrite by a recall.
+#[test]
+fn a_key_that_is_recalled_quotes_nothing_erased_from_another_diary() {
+    for how in BOTH {
+        let model = diaries()
+            .view::<Album>(|v| v.of::<Diary>())
+            .compaction::<Condense>(|c| c.after_events(2))
+            .build()
+            .unwrap();
+        let handlers = Handlers::new().keeper::<Condense, _>(Discard);
+        let memory = memory(model).with_handlers(handlers).unwrap();
+        write(&memory, "a", "1", "a secret entry");
+        write(&memory, "a", "2", "another entry");
+        memory.settle_for(10 * MINUTE).unwrap();
+        let removed = memory.compaction_status(&diary("a")).unwrap();
+        assert!(removed.floor > 0 && removed.holders > 0, "{removed:?}");
+        write(&memory, "b", "1", "a torn entry");
+        memory.settle_for(MINUTE).unwrap();
+        assert_eq!(errors(&memory, &diary("b")), [IN_LOG]);
+        erase(&memory, how);
+        nowhere(&memory, how);
+    }
+}
+
+/// A saga is not told of rewrites, and its state keeps what it heard. No diary does.
+#[test]
+fn a_saga_that_refused_one_diary_leaves_nothing_of_another_at_it() {
+    for how in BOTH {
+        let memory = memory(diaries().saga::<Digest>(Digest::wire).build().unwrap());
+        tear(&memory, "b");
+        erase(&memory, how);
+        let mut found = memory.find(SECRET).unwrap();
+        found.retain(|place| place.starts_with("Test.agg:"));
+        assert_eq!(found, Vec::<String>::new(), "{how:?}");
+    }
+}
+
+/// A dead letter fails a story, which prints what the Worker would log.
+#[test]
+#[should_panic(expected = "Test.view:Shelf/all refused Diary/a:1: panicked: cannot shelve")]
+fn a_story_says_why_a_view_refused_an_event() {
+    let text = || "a secret entry".to_string();
+    Story::new(diaries().view::<Shelf>(|v| v.of::<Diary>()).build().unwrap())
+        .when::<Diary, Write>("a", Write { text: text() })
+        .then_reply(())
+        .then_events::<Diary>("a", [Written { text: text() }]);
+}
+
+/// Who withholds a reason, and what stays as it is: an error the sender retries, one that names
+/// only the model, and what a policy or an aggregate says.
+#[test]
+fn only_an_object_that_folds_several_instances_withholds_its_reason() {
+    let model = diaries()
+        .view::<Album>(|v| v.of::<Diary>().unordered().split(2))
+        .view::<Shelf>(|v| v.of::<Diary>())
+        .policy::<Critic>(|p| p.of::<Diary>())
+        .saga::<Digest>(Digest::wire)
+        .build()
+        .unwrap();
+    let model = std::sync::Arc::new(model);
+    let memory = Memory::new(diaries().build().unwrap());
+    write(&memory, "b", "1", "a torn entry");
+    let source = StreamId::new("Diary", "b");
+    let event = memory.events(&source).unwrap().remove(0);
+    let live = Message::Event {
+        source: source.clone(),
+        event: event.clone(),
+        marks: Vec::new(),
+        group: None,
+    };
+    // A backfill's, to a key that has merged already.
+    let late = Message::Control { control: Control::Feed { source: source.clone(), event } };
+    let skipped = Message::Skipped { source, seq: 1, error: String::new(), projection: None };
+    let panicked = HostError::Panicked("at a secret entry".into());
+    let answer = |at: &Address, message: &Message, error: &HostError| {
+        let refusal = Object::new(model.clone(), at.clone()).unwrap().refusal(message, error);
+        let ItemOutcome::Failed { error, retryable, .. } = refusal.outcome else { panic!() };
+        (error, retryable, refusal.withheld)
+    };
+
+    let part = Address::part("Album", 0, "all");
+    let shelf = Address::view("Shelf", "all");
+    let saga = Address::new(ObjectKind::Saga, "Digest", "all");
+    for at in [&part, &shelf, &saga] {
+        for (message, what) in [
+            (&live, "Diary/b:1"),
+            (&late, "Diary/b:1"),
+            (&skipped, "word that Diary/b:1 was dead-lettered"),
+        ] {
+            let withheld = Some(format!("{what}: panicked: at a secret entry"));
+            assert_eq!(answer(at, message, &panicked), (IN_LOG.into(), false, withheld), "{at}");
+        }
+        let full = HostError::StorageFull { size: 2, budget: 1 };
+        assert_eq!(answer(at, &live, &full), (full.to_string(), true, None), "{at}");
+        let object = at.object_name("Test");
+        let wrong = HostError::WrongMessage { object, message: "a command" };
+        assert_eq!(answer(at, &live, &wrong), (wrong.to_string(), false, None), "{at}");
+    }
+    for at in [Address::new(ObjectKind::Policy, "Critic", "c"), diary("a")] {
+        assert_eq!(answer(&at, &live, &panicked), (panicked.to_string(), false, None), "{at}");
+    }
+}
+
+/// Diary `b`'s refusal and diary `a`'s erasure in other orders, with a fault or a crash.
+#[test]
+fn whenever_a_key_refuses_an_event_it_quotes_nothing_erased_from_another() {
+    for how in BOTH {
+        let explored = Explorer::new(diaries().view::<Album>(|v| v.of::<Diary>()).build().unwrap())
+            .limits(Limits { segment_rows: 1, refold_pages: 1, ..Limits::default() })
+            .bounds(Bounds { deviations: 1, faults: 0, crashes: 0, depth: 400 })
+            .walks(100, Bounds { deviations: 6, faults: 1, crashes: 1, depth: 400 })
+            .fingerprint(|_| Ok(serde_json::Value::Null))
+            .check(|memory| match memory.find(SECRET).unwrap() {
+                left if left.is_empty() => Ok(()),
+                left => Err(format!("left {left:?}")),
+            })
+            .explore(|world| {
+                let memory = world.memory();
+                write(memory, "a", "1", "a secret entry");
+                memory.settle().unwrap();
+                world
+                    .send(&diary("b"), &command("Write", "1", json!({ "text": "a torn entry" })))
+                    .unwrap();
+                world.rewrite(&diary("a"), &request(how)).unwrap();
+            })
+            .unwrap_or_else(|failure| panic!("{how:?}: {failure}"));
+        println!("{how:?}: {explored}");
+    }
 }
 
 /// A rewrite that failed keeps its error for a sender that asks again, until one succeeds.
@@ -705,12 +964,12 @@ fn everything() -> Memory {
 }
 
 /// What tells the store of the rewrite waits behind the entry that stopped its lane, if one did.
+/// Faults can stop diary `b`'s as well.
 fn replay_press(memory: &Memory) {
-    if memory.projection_status("Press").unwrap().stopped == 0 {
-        return;
+    for lane in memory.projection_status("Press").unwrap().lanes {
+        memory.replay("Press", &lane.stream).unwrap();
+        memory.settle_for(60 * MINUTE).unwrap();
     }
-    memory.replay("Press", &StreamId::new("Diary", "a")).unwrap();
-    memory.settle_for(60 * MINUTE).unwrap();
 }
 
 fn fill(memory: &Memory) {
@@ -719,6 +978,7 @@ fn fill(memory: &Memory) {
     }
     memory.send(&diary("a"), &command("Remind", "r", json!({}))).unwrap();
     write(memory, "a", "4", "a torn entry");
+    write(memory, "b", "1", "a torn entry of its own");
     memory.advance(2_000);
 }
 
@@ -765,7 +1025,8 @@ fn crash_every_step(how: Erase) {
     let outcome = |memory: &Memory| {
         memory.settle_for(10 * MINUTE).unwrap();
         let status = |name| memory.projection_status(name).unwrap().lanes;
-        let found = (errors(memory, &diary("a")), status("Index"), status("Press"));
+        let dead = |id| errors(memory, &diary(id));
+        let found = (dead("a"), dead("b"), status("Index"), status("Press"));
         replay_press(memory);
         nowhere(memory, how);
         found

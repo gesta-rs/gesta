@@ -200,15 +200,20 @@ arrive, when the entry's first send was applied and its answer lost.
 
 ## Errors that quote an event
 
-A consumer that refuses an event can quote it: a view's panic, a handler's refusal, SQLite's
+A consumer that refuses an event can quote it: a policy's panic, a handler's refusal, SQLite's
 `bad JSON path: '…'`. The source keeps that error, and no other object or database is given it, except a
 projection's status object, for a stopped lane or an open breaker.
+
+A view key and a saga hold events of many instances, and a panic at an event of one can print what they
+hold of another. So they answer the source `refused: see the Worker's log`, and the Worker logs the
+object, the event and the error. No object keeps it. An error that names only the model, the object itself
+and sizes is answered as it is, and so is one that is retried, such as a full object's.
 
 The copies step replaces every error the instance keeps with `left out: the history was rewritten
 since`: those of its dead letters and waiting rows, of a stopped lane, and of a roll-up that failed. An
 earlier rewrite that failed keeps only
 [which kind of failure it was](/concepts/rewriting-history/#when-a-rewrite-fails). It replaces all of
-them, whichever event they are about, since a view that panics at one event can print its whole state. A
+them, whichever event they are about, since a timer that panics can print the instance's whole state. A
 dead letter keeps its message, target and attempts, so it can still be read and replayed.
 
 In the same transaction, a stopped lane and an open breaker are reported to the status object again, with
@@ -219,8 +224,7 @@ A delivery sent before the rewrite can fail during it, or after. A drain's plan 
 `gesta_meta.rewrites`. A failure of an older plan, or one that comes while the instance rewrites, is
 recorded without its error. So is a keeper's refusal of a page read before.
 
-An error at another instance is out of reach. A view key that folds several instances can panic at an
-event of one and print what it holds of another, and the first one's dead letter then quotes the second.
+Out of reach is an error of a database whose statement reads a row that another instance wrote.
 
 ## Tokens and watchers
 

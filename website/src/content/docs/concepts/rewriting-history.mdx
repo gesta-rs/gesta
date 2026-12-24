@@ -249,15 +249,17 @@ has it. A handler's panic message is also written to the Worker's log, so keep p
 
 ## Errors that quote what was erased
 
-A view, a handler or a database that refuses an event can quote it in its error. The instance keeps that
+A policy, a handler or a database that refuses an event can quote it in its error. The instance keeps that
 error with the dead letter, for you to read. A rewrite or a delete that changes the instance's history
 replaces every error it keeps with `left out: the history was rewritten since`. The dead letters
 themselves stay, with their events rewritten. Read an error you still need before you erase.
 
+A view key or a saga that refuses an event can quote other instances too, since it holds their events. Its
+error is only written to the Worker's log. The dead letter says `refused: see the Worker's log`.
+
 Two kinds of error stay as they are:
 
-- One at another instance. A view that folds many instances can panic at an event of one and print what
-  it holds of another. Do not print a view's state in a panic.
+- A database's, if the projection's statement reads a row that another instance wrote.
 - One of a policy's or a saga's own dead letters: neither is told of rewrites.
 
 [How it works](/how-it-works/rewriting/#errors-that-quote-an-event) says where each error is kept.

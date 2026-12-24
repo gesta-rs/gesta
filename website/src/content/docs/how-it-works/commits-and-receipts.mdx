@@ -104,7 +104,9 @@ back, but the request never gets an answer, and other requests in flight in that
 it. The memory runtime catches panics the same way and rolls back.
 
 A delivery that panics is not retried. It goes straight to the dead letters, so one poison message
-cannot block the lane behind it forever. Domain code must not panic.
+cannot block the lane behind it forever. A view key's or a saga's panic is written
+[only to the Worker's log](/how-it-works/rewriting/#errors-that-quote-an-event). Domain code must not
+panic.
 
 ## How long receipts last
 

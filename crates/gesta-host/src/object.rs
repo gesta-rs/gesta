@@ -42,8 +42,8 @@ pub use status::{LaneStatus, Outage, ProjectionStatus, STATUS_ROWS};
 
 use crate::{
     Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary,
-    HostError, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt, Resume, Row,
-    SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
+    HostError, ItemOutcome, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt,
+    Refusal, Resume, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
     schema::{self, INDEXES, STATEMENTS, TableGroup, TableGroups},
 };
 
@@ -980,6 +980,35 @@ impl Object {
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
         self.guard(|| self.receive_one(conn, message, now))
+    }
+
+    /// How to answer the sender of `message`, which this object could not take: with `error`,
+    /// unless that can quote another instance's events.
+    ///
+    /// A view key and a saga fold events of many instances, and a panic can print the state they
+    /// made of them. The sender would keep it, where a rewrite or a delete of those others never
+    /// reaches. It is told where to look instead, and the platform logs the error. A policy keeps
+    /// no state: its error quotes the sender's own event at most.
+    pub fn refusal(&self, message: &Message, error: &HostError) -> Refusal {
+        let folds =
+            matches!(self.address.kind, ObjectKind::View | ObjectKind::Part | ObjectKind::Saga);
+        if !folds || error.retryable() || !reasons::quotes(&self.name, error) {
+            return Refusal { outcome: ItemOutcome::from_error(error), withheld: None };
+        }
+        let what = match message {
+            Message::Event { source, event, .. }
+            | Message::Control { control: Control::Feed { source, event } } => {
+                format!("{source}:{}", event.seq)
+            }
+            Message::Skipped { source, seq, .. } => {
+                format!("word that {source}:{seq} was dead-lettered")
+            }
+            _ => "a message".into(),
+        };
+        Refusal {
+            outcome: ItemOutcome::failed(reasons::IN_LOG, false),
+            withheld: Some(format!("{what}: {error}")),
+        }
     }
 
     fn receive_one(

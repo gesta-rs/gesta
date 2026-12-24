@@ -54,7 +54,7 @@ plan, or one that comes while a rewrite runs, is recorded without its error. So 
 
 - An error at another source. A view key folds many instances. It can refuse diary `b`'s event and print a
   state that holds diary `a`'s text, and the error is then in `b`'s dead letters. Rewriting `a` does not
-  reach it. The docs say not to print a view's state in a panic.
+  reach it. `2026-12-24-cross-instance-errors-design.md` closes this.
 - A policy's and a saga's own dead letters: they are not told of rewrites.
 - The Worker's log.
 - Copies that 0.1 to 0.3 made at view keys and in databases stay, as with the change before this one. What

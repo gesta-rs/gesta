@@ -530,7 +530,7 @@ impl Host {
             };
             let outcome = match received {
                 Ok(note) => ItemOutcome::from_note(note),
-                Err(error) => ItemOutcome::from_error(&error),
+                Err(error) => self.refused(&item.message, &error),
             };
             let failed = !matches!(outcome, ItemOutcome::Delivered { .. });
             outcomes.push(outcome);
@@ -539,6 +539,19 @@ impl Host {
             }
         }
         DeliverResponse { outcomes }
+    }
+
+    /// How to answer `message`, which failed here with `error`. What the answer leaves out is
+    /// logged.
+    fn refused(&self, message: &Message, error: &HostError) -> ItemOutcome {
+        let refusal = match self.object() {
+            Ok(object) => object.refusal(message, error),
+            Err(failure) => return ItemOutcome::from_error(&failure.into_host()),
+        };
+        if let Some(reason) = refusal.withheld {
+            console_error!("{}: refused {reason}", self.label());
+        }
+        refusal.outcome
     }
 
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.

@@ -178,6 +178,12 @@ pub enum JournalEntry {
         from: String,
         dead: DeadLetter,
     },
+    /// View key or saga `object` refused an event for a `reason` that can quote another instance's
+    /// events: its source's dead letter says only that ([`gesta_host::Object::refusal`]).
+    Refused {
+        object: String,
+        reason: String,
+    },
     /// A policy's message reached its queue (again, if an acknowledgement was lost).
     Enqueued {
         queue: String,
@@ -2397,6 +2403,19 @@ impl Inner {
         Some(LaneReport::from_outcomes(lane, &outcomes))
     }
 
+    /// How `object` answers `message`, which failed there with `error`. The journal keeps what the
+    /// answer leaves out, as a Worker's log does.
+    fn refused(&mut self, object: &str, message: &Message, error: &HostError) -> ItemOutcome {
+        let refusal = match self.slot(object) {
+            Ok(slot) => slot.object.refusal(message, error),
+            Err(error) => return ItemOutcome::from_error(&error),
+        };
+        if let Some(reason) = refusal.withheld {
+            self.journal.push(JournalEntry::Refused { object: object.to_string(), reason });
+        }
+        refusal.outcome
+    }
+
     fn deliver_to_object(&mut self, from: &str, lane: &Lane) -> LaneReport {
         let now = self.clock(&lane.target);
         let overloaded = self.faults.overloaded;
@@ -2459,7 +2478,7 @@ impl Inner {
             let note = match received {
                 Ok(note) => note,
                 Err(error) => {
-                    outcomes.push(ItemOutcome::from_error(&error));
+                    outcomes.push(self.refused(&lane.target, &item.message, &error));
                     break;
                 }
             };

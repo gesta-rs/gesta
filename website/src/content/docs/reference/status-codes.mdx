@@ -174,7 +174,9 @@ separately, inside a `200`, and the sender records the outcome:
 - **Not retryable:** everything else, such as a decode error, a panic, `TooLarge`, a policy
   command whose id was already used for another command, a message sent to an object of the wrong
   kind (`WrongMessage`, `400`). Domain code is deterministic, so
-  the message is dead-lettered at once.
+  the message is dead-lettered at once. A view key or a saga answers `refused: see the Worker's log` in
+  place of an error that can
+  [quote other instances' events](/how-it-works/rewriting/#errors-that-quote-an-event).
 - **Waiting on a cause.** A view key parks an event whose cause it has not applied, and answers
   `200` (the event is delivered). A projection's D1 batch that finds a cause not applied yet fails
   its guard: the item waits 1 s without counting an attempt. A cause that was dead-lettered fails

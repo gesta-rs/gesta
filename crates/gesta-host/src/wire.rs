@@ -392,6 +392,14 @@ impl ItemOutcome {
     }
 }
 
+/// How an object answers a delivery it could not take ([`crate::Object::refusal`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub outcome: ItemOutcome,
+    /// What the outcome leaves out, for the platform to log: the event refused, and why.
+    pub withheld: Option<String>,
+}
+
 /// What a delivered message did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

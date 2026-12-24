@@ -8,8 +8,9 @@
 //! (dead letters, a run's report) is told in the words below.
 //!
 //! Why an event was not delivered: a consumer's error can quote the event, or any other it holds.
-//! Only the source keeps it. Copies elsewhere say [`AT_SOURCE`], and a rewrite of the source's
-//! history leaves [`LEFT_OUT`] in its place.
+//! One that holds events of other instances, a view key or a saga, keeps its words to itself: the
+//! source hears [`IN_LOG`]. Of any other, only the source keeps the error. Copies elsewhere say
+//! [`AT_SOURCE`], and a rewrite of the source's history leaves [`LEFT_OUT`] in its place.
 
 use gesta_core::{Control, Json, KitError, LaneEvent, Message, Outcome, RewriteFailure};
 
@@ -30,6 +31,33 @@ pub(super) const LEFT_OUT: &str = "left out: the history was rewritten since";
 
 /// In place of an event's dead letter's error, wherever else it is told that the event never came.
 pub(super) const AT_SOURCE: &str = "see its source's dead letters";
+
+/// In place of an error that can quote another instance than the one it is told
+/// ([`super::Object::refusal`]).
+pub(super) const IN_LOG: &str = "refused: see the Worker's log";
+
+/// Whether the refusal of a delivery at `object` can quote an event or a state. Not one that
+/// names only parts of the model, `object` itself and numbers. An error not listed here can.
+pub(super) fn quotes(object: &str, error: &HostError) -> bool {
+    match error {
+        HostError::Identity { .. }
+        | HostError::SchemaTooNew { .. }
+        | HostError::Kit(
+            KitError::UnknownSource { .. }
+            | KitError::Revision { .. }
+            | KitError::UndeclaredSagaSend { .. }
+            | KitError::UndeclaredDecision { .. }
+            | KitError::UndeclaredRewrite { .. },
+        ) => false,
+        HostError::UnknownObject(named)
+        | HostError::WrongMessage { object: named, .. }
+        | HostError::SplitChanged { object: named, .. }
+        | HostError::NotSplit { object: named, .. } => named != object,
+        // Its state or its commit, and not a message to another object, whose key can be data.
+        HostError::TooLarge { what, .. } => !what.starts_with(object),
+        _ => true,
+    }
+}
 
 /// What [`stopped`] says.
 const REASONS: [&str; 4] = [
@@ -204,6 +232,37 @@ mod tests {
         ] {
             assert_eq!(stopped("Redact", &error), reason, "{error}");
             assert_eq!(stopped("Redact", reason), reason, "said again");
+        }
+    }
+
+    /// What domain code says and what does not decode is withheld, and so is an error that names
+    /// another object. The rest says what is wrong with the model or the object.
+    #[test]
+    fn a_refusal_that_names_only_the_model_and_the_object_quotes_nothing() {
+        const KEY: &str = "Test.view:Notes/all";
+        let source = KitError::UnknownSource { consumer: "Notes".into(), aggregate: "Jar".into() };
+        let send = KitError::UndeclaredSagaSend {
+            saga: "Move".into(),
+            aggregate: "Jar".into(),
+            command: "Put".into(),
+        };
+        let large = |what: &str| HostError::TooLarge { what: what.into(), bytes: 2, limit: 1 };
+        let wrong =
+            |object: &str| HostError::WrongMessage { object: object.into(), message: "a command" };
+        for (error, quoting) in [
+            (HostError::Panicked("at secret".into()), true),
+            (HostError::Corrupt("column 1: invalid type: string \"secret\"".into()), true),
+            (undecodable(), true),
+            (HostError::Kit(KitError::InvalidTimerKey { key: "secret".into(), bytes: 300 }), true),
+            (large("a message to Test.agg:Jar/secret"), true),
+            (wrong("Test.agg:Jar/secret"), true),
+            (large("Test.view:Notes/all state"), false),
+            (wrong(KEY), false),
+            (HostError::UnknownObject(KEY.into()), false),
+            (HostError::Kit(source), false),
+            (HostError::Kit(send), false),
+        ] {
+            assert_eq!(quotes(KEY, &error), quoting, "{error}");
         }
     }
 
