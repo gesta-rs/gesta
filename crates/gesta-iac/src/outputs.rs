@@ -202,16 +202,15 @@ async fn read_stage<S: StateStore>(
     let ring = match store.keyring(&stage).await {
         Ok(None) => None,
         Ok(Some(bytes)) => {
-            let opened = Keyring::parse(&stage, &bytes).and_then(|keyring| {
-                let ids = keyring.wrapper_ids().join(", ");
-                OpenKeyring::open(&stage, keyring, wrappers).map_err(|e| match e {
-                    SealError::NoKey(_) => {
-                        SealError::NoKey(format!("no key opens {stage} (its keyring holds {ids})"))
-                    }
-                    other => other,
-                })
-            });
-            Some(opened.map_err(|e| one(e.to_string()))?)
+            let keyring = Keyring::parse(&stage, &bytes).map_err(|e| one(e.to_string()))?;
+            let ids = keyring.wrapper_ids().join(", ");
+            let opened = OpenKeyring::open(&stage, keyring, wrappers).await;
+            Some(opened.map_err(|e| match e {
+                SealError::NoKey(_) => {
+                    one(format!("no key opens {stage} (its keyring holds {ids})"))
+                }
+                other => one(other.to_string()),
+            })?)
         }
         Err(e) => return Err(one(format!("cannot read the keyring of {stage}: {e}"))),
     };

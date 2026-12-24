@@ -122,11 +122,13 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   comment) and derived names decide ownership.
 - **Physical names are derived** (M3) from stack, stage, id and instance id, never from time or
   randomness.
-- **State is sealed** (M7) under a per-stage data key wrapped by state keys or passphrases, and **can
-  live on a Durable Object** (M9) with leases, fencing tokens and a version log. A stack reference reads
-  another stage's sealed outputs record.
-- **Secrets come from sources in order** (M7): the environment first, then dotenv, a command or
-  Infisical. Cloudflare Secrets Store binds them to Workers.
+- **State is sealed** (M7) under a per-stage data key wrapped by state keys, passphrases or a key
+  service's keys (M26), and **can live on a Durable Object** (M9) with leases, fencing tokens and a
+  version log. A stack reference reads another stage's sealed outputs record.
+- **Secrets come from sources in order** (M7): the environment first, then dotenv, a command,
+  Infisical, HashiCorp Vault or AWS Secrets Manager. Cloudflare Secrets Store binds them to Workers.
+- **A key service's key is the one the program names** (M26), never the one a keyring names. Each
+  provider has a crate of its own, `gesta-iac-<provider>`, and `gesta_iac::http` sends its requests.
 
 ## Platform facts
 
@@ -286,6 +288,10 @@ Sustained projection outages, recovery reports and explicit closure of rewrite r
 Compaction with keepers and recalls, deliveries applied in batches, relays for a key's watchers and
 views split over partitions. [Record](milestones/m22-hot-keys-long-histories.md).
 
+**M26: Secrets and key wrappers** — ✅ done 2026-12-23.
+Sealed state under AWS KMS, Google Cloud KMS and HashiCorp Vault keys, Vault and Secrets Manager
+sources, and OIDC sign-in. [Record](milestones/m26-secrets-and-key-wrappers.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -346,17 +352,6 @@ values (M17's recorded references read only a prior run). Local state keeps no h
   store.
 - Verification: the engine's crash and fault suites over each.
 
-**M26: Secrets and key wrappers** — planned.
-
-*Why.* Sealed state's key-encryption keys are state keys or passphrases (M7), and some secret managers
-are reached only through the command source.
-
-- KMS key wrappers for sealed state (AWS KMS, GCP KMS, Azure Key Vault, Vault Transit), behind M7's
-  `KeyWrapper`.
-- Native Vault and AWS Secrets Manager sources.
-- OIDC machine identities for Infisical.
-- Verification: each against a fake server offline; opt-in live tests.
-
 ## Waiting
 
 On a paid plan:
@@ -366,6 +361,12 @@ On a paid plan:
 
 On an agreed day:
 - M22's run on the real account: a compacted account, and a split total watched through relays.
+
+On test keys in each cloud:
+- M26's live tests against AWS, Google Cloud and Infisical.
+
+On a user who asks:
+- Azure Key Vault as a key service. M26's spec has the research.
 
 On others:
 - A K2 transport for handler projections, once K2 ships keyed ordering and push consumers (M15).

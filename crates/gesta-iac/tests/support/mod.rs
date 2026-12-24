@@ -6,6 +6,8 @@
 //! that orders work wrongly, or updates what must be replaced, fails here.
 #![allow(dead_code)]
 
+pub mod service;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -867,6 +869,8 @@ pub struct World<S = MemoryStore> {
     pub unknowns: Cell<Unknowns>,
     /// The state key every engine made here opens the stage with: a sealed world.
     pub key: Option<Key>,
+    /// The key service whose key `state` every engine made here opens the stage with.
+    pub service: Option<Rc<service::Service>>,
 }
 
 impl Default for World<MemoryStore> {
@@ -879,6 +883,11 @@ impl World<MemoryStore> {
     /// A world whose state is sealed with a random key.
     pub fn sealed() -> Self {
         Self::sealed_on(MemoryStore::new())
+    }
+
+    /// A world whose state is sealed under a key service's key, and no other.
+    pub fn by_service() -> Self {
+        Self { service: Some(Rc::default()), ..Self::default() }
     }
 
     /// A plain world and a sealed one, for suites that must pass on both.
@@ -896,6 +905,7 @@ impl<S> World<S> {
             ids: Rc::default(),
             unknowns: Cell::default(),
             key: None,
+            service: None,
         }
     }
 
@@ -917,8 +927,12 @@ impl<S> World<S> {
             ids.set(ids.get() + 1);
             format!("i{:07}", ids.get())
         });
-        match &self.key {
+        let engine = match &self.key {
             Some(key) => engine.with_state_key(StateKey::new(key.clone())),
+            None => engine,
+        };
+        match &self.service {
+            Some(service) => engine.with_state_key(service.kms("state")),
             None => engine,
         }
     }

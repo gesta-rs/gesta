@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "bank-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gesta-core",
  "gesta-host",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "bank-e2e"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bank-domain",
  "futures-util",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "bank-infra"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bank-domain",
  "gesta-iac",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "bank-ops"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gesta-iac",
  "gesta-iac-cloudflare",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "bank-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bank-domain",
  "futures-util",
@@ -822,6 +822,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fake-http"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1010,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "gesta-core",
@@ -1027,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-cloudflare"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1042,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-conformance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "gesta-client",
@@ -1059,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-conformance-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gesta-cloudflare",
  "gesta-conformance",
@@ -1071,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gesta-macros",
  "serde",
@@ -1082,13 +1089,16 @@ dependencies = [
 
 [[package]]
 name = "gesta-docs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bank-domain",
  "gesta-core",
  "gesta-host",
  "gesta-iac",
+ "gesta-iac-aws",
  "gesta-iac-cloudflare",
+ "gesta-iac-gcp",
+ "gesta-iac-hashicorp-vault",
  "gesta-infisical",
  "gesta-memory",
  "pollster",
@@ -1099,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "gesta-core",
@@ -1113,27 +1123,45 @@ dependencies = [
 
 [[package]]
 name = "gesta-iac"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
  "chacha20poly1305",
+ "fake-http",
  "futures-util",
  "getrandom 0.4.4",
  "pollster",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
+ "tokio",
  "zeroize",
 ]
 
 [[package]]
-name = "gesta-iac-cloudflare"
-version = "0.2.0"
+name = "gesta-iac-aws"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
+ "fake-http",
+ "gesta-iac",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-iac-cloudflare"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "fake-http",
  "futures-util",
  "gesta-core",
  "gesta-iac",
@@ -1151,11 +1179,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "gesta-infisical"
-version = "0.2.0"
+name = "gesta-iac-gcp"
+version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
+ "fake-http",
  "gesta-iac",
- "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-iac-hashicorp-vault"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "fake-http",
+ "gesta-iac",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gesta-infisical"
+version = "0.3.0"
+dependencies = [
+ "fake-http",
+ "gesta-iac",
  "serde",
  "serde_json",
  "tokio",
@@ -1163,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1172,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-memory"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gesta-core",
  "gesta-host",
@@ -1188,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-state"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "rusqlite",
@@ -1200,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-state-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gesta-state",
  "serde_json",

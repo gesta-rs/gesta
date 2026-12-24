@@ -407,6 +407,17 @@ with `.name(..)` or `::named(..)` is used as given.
 | row and wrapping nonces | 24 random bytes each (XChaCha20-Poly1305) | fixed | — |
 | generated secret | 16 to 1024 random bytes, 32 by default | `GeneratedSecret::bytes(n)` ([`MIN_GENERATED_BYTES`](/api/gesta_iac/constant.MIN_GENERATED_BYTES.html), [`MAX_GENERATED_BYTES`](/api/gesta_iac/constant.MAX_GENERATED_BYTES.html)) | the plan is refused |
 
+Requests to a [key service](/infrastructure/key-services/), to HashiCorp Vault, to AWS Secrets Manager
+and to Infisical share these:
+
+| limit | value | set by |
+|---|---|---|
+| one request | 30 s, 10 s of it to connect | fixed ([`TIMEOUT`](/api/gesta_iac/http/constant.TIMEOUT.html)) |
+| tries | 5: a request with no answer, or one its service calls busy, is sent again | fixed ([`TRIES`](/api/gesta_iac/http/constant.TRIES.html)) |
+| wait between tries | 200 ms, doubling | fixed |
+| sign-ins after a refused credential | 1 | fixed |
+| a service's message in an error | 300 characters | fixed |
+
 A passphrase keeps the cost and salt of its first wrapping, so its id stays the same when it wraps a
 new data key.
 

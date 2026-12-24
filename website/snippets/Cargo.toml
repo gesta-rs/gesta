@@ -15,7 +15,10 @@ gesta-core = { workspace = true }
 gesta-host = { workspace = true }
 gesta-memory = { workspace = true }
 gesta-iac = { workspace = true }
+gesta-iac-aws = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
+gesta-iac-gcp = { workspace = true }
+gesta-iac-hashicorp-vault = { workspace = true }
 gesta-infisical = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true }

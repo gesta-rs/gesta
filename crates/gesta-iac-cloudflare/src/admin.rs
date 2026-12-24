@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
-use gesta_iac::seal::{Key, Passphrase, STATE_KEY, STATE_PASSPHRASE, StateKey};
+use gesta_iac::seal::{KeyWrapper, KeysFn, state_keys};
 use gesta_iac::secrets::{Env, Secrets, SourcesFn};
 use gesta_iac::style::{ColorChoice, Role, Styles};
 use gesta_iac::{Engine, Resource, ResourceState, StageId, StoreChoice};
@@ -354,11 +354,13 @@ fn target_path(target: &str) -> Result<String, String> {
 
 /// Run `directory`, `backfill` or `rewrite` with `args` (the process's arguments after the
 /// program).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     stack_name: &str,
     args: &[String],
     env: Option<Env>,
     sources: Option<&SourcesFn>,
+    keys: Option<&KeysFn>,
     admin_key: Option<&str>,
     default: &StoreChoice,
     worker: Option<&str>,
@@ -380,7 +382,7 @@ pub(crate) async fn run(
     let stderr = Styles::new(
         args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
     );
-    match command(stack_name, args, env, sources, admin_key, default).await {
+    match command(stack_name, args, env, sources, keys, admin_key, default).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -394,6 +396,7 @@ async fn command(
     args: Args,
     env: Option<Env>,
     sources: Option<&SourcesFn>,
+    keys: Option<&KeysFn>,
     admin_key: Option<&str>,
     default: &StoreChoice,
 ) -> Result<(), String> {
@@ -414,7 +417,7 @@ async fn command(
     let worker = match &args.url {
         Some(_) => None,
         None => Some(worker(
-            &read_state(&stage, &secrets, &api, args.store.as_deref(), default).await?,
+            &read_state(&stage, &secrets, keys, &api, args.store.as_deref(), default).await?,
             args.worker.as_deref(),
             &stage,
         )?),
@@ -754,25 +757,21 @@ fn state_of(status: &Json) -> Option<&str> {
     status.get("state").and_then(Json::as_str)
 }
 
-/// The stage's rows, opened with `GESTA_STATE_KEY` or `GESTA_STATE_PASSPHRASE` when the
-/// secret sources hold one. Nothing is locked or written.
+/// The stage's rows, opened with the keys any other command would use ([`state_keys`]). Nothing
+/// is locked or written.
 pub(crate) async fn read_state(
     stage: &StageId,
     secrets: &Secrets,
+    keys: Option<&KeysFn>,
     api: &Api,
     flag: Option<&str>,
     default: &StoreChoice,
 ) -> Result<Vec<ResourceState>, String> {
     let store = crate::remote::selected_store(flag, secrets, default).await?;
-    let mut engine = Engine::new(&store, providers(api));
-    if let Some(text) = secrets.get(STATE_KEY).map_err(|e| e.to_string())? {
-        let key = Key::parse(&text).map_err(|e| format!("{STATE_KEY} is not a key: {e}"))?;
-        engine = engine.with_state_key(StateKey::new(key));
-    }
-    if let Some(text) = secrets.get(STATE_PASSPHRASE).map_err(|e| e.to_string())? {
-        engine = engine.with_state_key(Passphrase::new(text));
-    }
-    engine.read(stage).await.map_err(|e| e.to_string())
+    let keys = state_keys(secrets, stage, keys).map_err(|e| e.to_string())?;
+    let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
+    let engine = Engine::new(&store, providers(api));
+    engine.read_with(stage, &keys).await.map_err(|e| e.to_string())
 }
 
 /// The model Worker among `rows`: a script with Durable Object classes, the one `fqn` names if
@@ -1274,7 +1273,7 @@ mod tests {
         let invoke = |verb: &str| {
             let words = format!("rewrite {verb} SealNotes --run r1 --stage dev --url {url} --wait");
             let args = parse(&args(&words)).unwrap();
-            command("bank", args, None, None, None, &store)
+            command("bank", args, None, None, None, None, &store)
         };
         let error = invoke("close").await.unwrap_err();
         assert!(error.contains("409") && error.contains("run not complete"), "{error}");

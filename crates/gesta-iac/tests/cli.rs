@@ -5,11 +5,14 @@ mod support;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use gesta_iac::seal::{Key, StateKey};
-use gesta_iac::secrets::{Command, DotEnv, Env, SecretSource};
+use gesta_iac::kms::{Encrypted, KeyService, ServiceError, Zeroizing};
+use gesta_iac::seal::{Context, Key, KeyWrapper, Keyring, KeysFn, StateKey};
+use gesta_iac::secrets::{Command, DotEnv, Env, LocalBoxFuture, SecretSource, redact, setting};
 use gesta_iac::{Cli, GeneratedSecret, Removal, Stack, StageId, StateStore};
 use pollster::FutureExt as _;
+use support::service::{FakeKey, Service};
 use support::*;
 
 fn program(stack: &mut Stack) {
@@ -44,6 +47,8 @@ struct Opts<'a> {
     env: &'a [(&'a str, &'a str)],
     terminal: bool,
     sources: Option<&'a Sources>,
+    /// The key wrappers the program configures.
+    keys: Option<&'a KeysFn>,
     without_env: bool,
     /// Someone at a terminal, to ask for a passphrase.
     typist: Option<&'a Typist>,
@@ -79,6 +84,9 @@ fn run_cli(world: &World, program: &dyn Fn(&mut Stack), args: &str, opts: Opts) 
     let mut cli = Cli::new("app", &engine, program).terminal(opts.terminal);
     if let Some(sources) = opts.sources {
         cli = cli.secrets(sources);
+    }
+    if let Some(keys) = opts.keys {
+        cli = cli.key_wrappers(keys);
     }
     if opts.without_env {
         cli = cli.without_env();
@@ -1025,4 +1033,248 @@ fn empty_buckets_belongs_to_nuke() {
         assert!(out.contains("--empty-buckets is for nuke"), "{args}: {out}");
     }
     assert_eq!(cli(&world, "nuke --empty-buckets", "").0, 0);
+}
+
+// ---- a key service's keys -----------------------------------------------------------------
+
+/// Options for a program that configures the service's key `state`.
+fn with_service<'a>(service: &'a KeysFn, env: &'a [(&'a str, &'a str)]) -> Opts<'a> {
+    Opts { keys: Some(service), ..with_env(env) }
+}
+
+fn keys_of(service: &Rc<Service>) -> impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static {
+    let service = service.clone();
+    move |_: &StageId| vec![service.key("state").into()]
+}
+
+fn ids(world: &World) -> Vec<String> {
+    let bytes = world.store.keyring(&stage()).block_on().unwrap().unwrap();
+    Keyring::parse(&stage(), &bytes).unwrap().wrapper_ids()
+}
+
+#[test]
+fn a_new_stage_is_sealed_under_a_configured_key_and_later_runs_open_it() {
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let keys = keys_of(&service);
+    let (code, out) = run_cli(&world, &program, "deploy --stage test -y", with_service(&keys, &[]));
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.starts_with("Sealed the state of app/test (0 rows); its keyring holds fake-kms:"),
+        "{out}"
+    );
+    assert!(out.contains("Only a key service opens it"), "{out}");
+    assert!(sealed_rows(&world));
+
+    service.take_calls();
+    for args in ["plan", "outputs", "drift", "state show", "state history"] {
+        let args = format!("{args} --stage test");
+        let (code, out) = run_cli(&world, &program, &args, with_service(&keys, &[]));
+        assert_eq!(code, 0, "{args}: {out}");
+        assert_eq!(service.take_calls(), ["decrypt state"], "{args}");
+    }
+    let (_, out) = run_cli(&world, &program, "state seal --stage test", with_service(&keys, &[]));
+    assert!(out.contains("is already sealed") && out.contains("Only a key service"), "{out}");
+
+    // Without it, the error names what the keyring holds.
+    let (code, out) = cli(&world, "plan --stage test", "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains(&ids(&world)[0]), "{out}");
+}
+
+#[test]
+fn a_run_seals_a_new_stage_under_every_key_it_holds() {
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let (keys, key) = (keys_of(&service), new_key());
+    let env = [("GESTA_STATE_KEY", key.as_str())];
+    let (code, out) =
+        run_cli(&world, &program, "deploy --stage test -y", with_service(&keys, &env));
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("Only a key service"), "{out}");
+    let held = ids(&world);
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert_eq!(held[0], key_id(&key));
+
+    // Whoever holds the state key asks no service, whether or not it answers.
+    service.take_calls();
+    let (code, out) = run_cli(&world, &program, "plan --stage test", with_service(&keys, &env));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(service.take_calls(), [""; 0]);
+
+    // While it does not, a new stage is not sealed under fewer keys than it should be.
+    service.down.set(true);
+    let (code, out) =
+        run_cli(&world, &program, "deploy --stage fresh -y", with_service(&keys, &env));
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("fake key state could not be asked: no answer"), "{out}");
+    let fresh = StageId::new("app", "fresh").unwrap();
+    assert!(world.store.keyring(&fresh).block_on().unwrap().is_none());
+}
+
+#[test]
+fn commands_that_need_no_key_build_none() {
+    let world = World::default();
+    let keys = |_: &StageId| -> Vec<Box<dyn KeyWrapper>> { panic!("built a key wrapper") };
+    for args in ["unlock --stage test", "state keygen"] {
+        let (code, out) = run_cli(&world, &program, args, with_service(&keys, &[]));
+        assert_eq!(code, 0, "{args}: {out}");
+    }
+}
+
+#[test]
+fn a_stage_moves_from_a_state_key_to_a_key_service() {
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let (keys, key) = (keys_of(&service), new_key());
+    let env = [("GESTA_STATE_KEY", key.as_str())];
+    run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
+
+    // A run never adds a key on its own.
+    let (code, out) = run_cli(&world, &program, "plan --stage test", with_service(&keys, &env));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(ids(&world), [key_id(&key)]);
+
+    let add = "state rekey --add --stage test";
+    let (code, out) = run_cli(&world, &program, add, with_service(&keys, &env));
+    assert_eq!(code, 0, "{out}");
+    let held = ids(&world);
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert_eq!(out, format!("The keyring of app/test holds {}, {}.\n", held[0], held[1]));
+    // Again, it replaces its own wrapping.
+    run_cli(&world, &program, add, with_service(&keys, &env));
+    assert_eq!(ids(&world), held);
+
+    let args = format!("state rekey --remove {} --stage test -y", held[0]);
+    let (code, out) = run_cli(&world, &program, &args, with_service(&keys, &[]));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Only a key service opens it"), "{out}");
+    assert_eq!(ids(&world), held[1..]);
+    let args = "state rekey --rotate-data-key --stage test";
+    let (code, out) = run_cli(&world, &program, args, with_service(&keys, &[]));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(ids(&world), held[1..]);
+}
+
+#[test]
+fn a_named_key_is_added_without_the_service() {
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let (keys, new) = (keys_of(&service), new_key());
+    let pass = ("GESTA_STATE_PASSPHRASE", "correct horse battery");
+    run_cli(&world, &program, "deploy --stage test -y", with_service(&keys, &[pass]));
+    let before = ids(&world);
+    service.down.set(true);
+    service.take_calls();
+    let env = [pass, ("GESTA_NEW_STATE_KEY", new.as_str())];
+    let (code, out) =
+        run_cli(&world, &program, "state rekey --add --stage test", with_service(&keys, &env));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(service.take_calls(), [""; 0]);
+    assert_eq!(ids(&world), [before, vec![key_id(&new)]].concat());
+}
+
+#[test]
+fn replacing_every_key_keeps_the_configured_ones() {
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let (keys, old, new) = (keys_of(&service), new_key(), new_key());
+    run_cli(&world, &program, "deploy --stage test -y", with_env(&[("GESTA_STATE_KEY", &old)]));
+    let env = [("GESTA_STATE_KEY", old.as_str()), ("GESTA_NEW_STATE_KEY", new.as_str())];
+    let opts = Opts { answer: "y\n", ..with_service(&keys, &env) };
+    let (code, out) = run_cli(&world, &program, "state rekey --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    let question =
+        format!("Replace every key that opens app/test with {} and fake key state?", key_id(&new));
+    assert!(out.contains(&question), "{out}");
+    let held = ids(&world);
+    assert_eq!((held.len(), &held[0]), (2, &key_id(&new)), "{held:?}");
+
+    // With no new key named, the configured ones are all that is left, and nothing is asked.
+    let typist = Typist::new(&[]);
+    let env = [("GESTA_STATE_KEY", new.as_str())];
+    let opts = Opts { typist: Some(&typist), ..with_service(&keys, &env) };
+    let (code, out) = run_cli(&world, &program, "state rekey --stage test -y", opts);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(ids(&world), held[1..]);
+}
+
+#[test]
+fn a_passphrase_is_asked_for_when_no_other_key_opens_the_stage() {
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let keys = keys_of(&service);
+    let env = [("GESTA_STATE_PASSPHRASE", "correct horse battery")];
+    run_cli(&world, &program, "deploy --stage test -y", with_service(&keys, &env));
+
+    // The service opens it: nothing is asked, and it is called once.
+    service.take_calls();
+    let typist = Typist::new(&["correct horse battery"]);
+    let opts = Opts { typist: Some(&typist), ..with_service(&keys, &[]) };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert!(typist.asked().is_empty());
+    assert_eq!(service.take_calls(), ["decrypt state"]);
+
+    // It does not: the passphrase opens it, and the service is not asked again.
+    service.down.set(true);
+    let opts = Opts { typist: Some(&typist), ..with_service(&keys, &[]) };
+    let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(typist.asked(), ["Passphrase for app/test: "]);
+    assert_eq!(service.take_calls(), ["decrypt state"]);
+
+    // With nobody to ask, the error says what every key answered.
+    let wrong = new_key();
+    let env = [("GESTA_STATE_KEY", wrong.as_str())];
+    let (code, out) = run_cli(&world, &program, "plan --stage test", with_service(&keys, &env));
+    assert_eq!(code, 1, "{out}");
+    assert!(out.starts_with("error: no key opens the state of app/test (its keyring"), "{out}");
+    assert!(out.contains(&format!("{} is not among them", key_id(&wrong))), "{out}");
+    assert!(out.contains("fake key state could not be asked: no answer"), "{out}");
+}
+
+#[test]
+fn a_configured_key_reads_its_credentials_from_the_secret_sources() {
+    struct Prepared(FakeKey, Rc<RefCell<Vec<Option<String>>>>);
+    impl KeyService for Prepared {
+        fn service(&self) -> &'static str {
+            self.0.service()
+        }
+        fn describe(&self) -> String {
+            self.0.describe()
+        }
+        fn prepare(&mut self, secrets: &dyn Fn(&str) -> Option<String>) {
+            self.1
+                .borrow_mut()
+                .extend([secrets("SERVICE_TOKEN"), setting(secrets, "SERVICE_ROLE")]);
+        }
+        fn encrypt<'a>(
+            &'a self,
+            plaintext: &'a [u8],
+            context: &'a Context<'a>,
+        ) -> LocalBoxFuture<'a, Result<Encrypted, ServiceError>> {
+            self.0.encrypt(plaintext, context)
+        }
+        fn decrypt<'a>(
+            &'a self,
+            encrypted: &'a Encrypted,
+            context: &'a Context<'a>,
+        ) -> LocalBoxFuture<'a, Result<Option<Zeroizing<Vec<u8>>>, ServiceError>> {
+            self.0.decrypt(encrypted, context)
+        }
+    }
+
+    let dir = scratch("service-credentials");
+    let file = dir.join(".env");
+    std::fs::write(&file, "SERVICE_TOKEN=a-token-from-the-file\n").unwrap();
+    let sources =
+        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+    let (world, service) = (World::default(), Rc::new(Service::default()));
+    let read = Rc::new(RefCell::new(Vec::new()));
+    let (seen, key) = (read.clone(), service.clone());
+    let keys = move |_: &StageId| -> Vec<Box<dyn KeyWrapper>> {
+        vec![Prepared(key.key("state"), seen.clone()).into()]
+    };
+    let env = [("SERVICE_ROLE", "photos")];
+    let opts = Opts { sources: Some(&sources), ..with_service(&keys, &env) };
+    let (code, out) = run_cli(&world, &program, "deploy --stage test -y", opts);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(*read.borrow(), [Some("a-token-from-the-file".into()), Some("photos".into())]);
+    // The token is hidden from what a run prints, and the role is not: it is also a row's name.
+    assert_eq!(redact("a-token-from-the-file photos"), "[redacted] photos");
 }

@@ -9,7 +9,13 @@ use sha2::{Digest, Sha256};
 
 /// Values of the secrets declared in this process, by hash. Props cross the engine as JSON, so a
 /// provider gets a [`Secret`] back without its value; it finds the value here.
-static VALUES: LazyLock<Mutex<BTreeMap<String, String>>> = LazyLock::new(Mutex::default);
+static VALUES: LazyLock<Mutex<BTreeMap<String, Known>>> = LazyLock::new(Mutex::default);
+
+struct Known {
+    value: String,
+    /// Whether [`redact`] hides it: not for a [`setting`](crate::secrets::setting).
+    hidden: bool,
+}
 
 /// A secret in a resource's props, such as an API key a Worker is given.
 ///
@@ -72,8 +78,17 @@ pub(crate) fn secret_in(output: &serde_json::Value) -> Option<Secret> {
 /// Note `value` as secret, so [`redact`] hides it. Returns its digest.
 pub(crate) fn remember(value: &str) -> String {
     let sha256 = digest(value);
-    VALUES.lock().unwrap_or_else(PoisonError::into_inner).insert(sha256.clone(), value.to_owned());
+    let known = Known { value: value.to_owned(), hidden: true };
+    VALUES.lock().unwrap_or_else(PoisonError::into_inner).insert(sha256.clone(), known);
     sha256
+}
+
+/// Let [`redact`] show `value`, until it is [remembered](remember) again.
+pub(crate) fn show(value: &str) {
+    let mut values = VALUES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = values.get_mut(&digest(value)) {
+        known.hidden = false;
+    }
 }
 
 /// `text` with every secret value this process has seen replaced by `[redacted]`, longest first
@@ -83,8 +98,8 @@ pub fn redact(text: &str) -> String {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .filter(|v| !v.is_empty())
-        .cloned()
+        .filter(|known| known.hidden && !known.value.is_empty())
+        .map(|known| known.value.clone())
         .collect();
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     values.iter().fold(text.to_owned(), |text, value| text.replace(value.as_str(), "[redacted]"))
@@ -120,7 +135,7 @@ impl Secret {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&self.sha256)
-            .cloned()
+            .map(|known| known.value.clone())
             .ok_or_else(|| SecretError::Unknown(self.name.clone()))
     }
 }
@@ -134,6 +149,25 @@ impl fmt::Debug for Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_is_shown_until_it_is_a_secret_too() {
+        let read = |key: &str| {
+            remember("a-region-of-its-own");
+            (key == "REGION").then(|| "a-region-of-its-own".to_owned())
+        };
+        assert_eq!(redact("in a-region-of-its-own"), "in a-region-of-its-own");
+        read("REGION");
+        assert_eq!(redact("in a-region-of-its-own"), "in [redacted]");
+        let region = crate::secrets::setting(&read, "REGION");
+        assert_eq!(region.as_deref(), Some("a-region-of-its-own"));
+        assert_eq!(redact("in a-region-of-its-own"), "in a-region-of-its-own");
+        // Declared as a secret, it is hidden again, and it can always be revealed.
+        let secret = Secret::new("REGION", "a-region-of-its-own");
+        assert_eq!(redact("in a-region-of-its-own"), "in [redacted]");
+        crate::secrets::setting(&read, "REGION");
+        assert_eq!(secret.reveal().unwrap(), "a-region-of-its-own");
+    }
 
     #[test]
     fn secrets_serialize_without_their_value_and_reveal_it_in_process() {

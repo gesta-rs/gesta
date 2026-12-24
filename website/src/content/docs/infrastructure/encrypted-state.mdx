@@ -66,7 +66,9 @@ error: the state of bank/prod is sealed, and no key was given: set GESTA_STATE_K
 | `GESTA_NEW_STATE_KEY`, `GESTA_NEW_STATE_PASSPHRASE` | what `state rekey` adds or replaces the keys with |
 
 A key suits CI and a secrets manager. A passphrase suits a person at a terminal. A stage can be
-opened by several of each: a team passphrase and a CI key, say.
+opened by several of each: a team passphrase and a CI key, say. A
+[key service](/infrastructure/key-services/) (AWS KMS, Google Cloud KMS, HashiCorp Vault) can hold a
+key too, and then no copy of it leaves the service.
 
 When no source holds either variable, a stage whose keyring holds a passphrase asks for it at a
 terminal: `Passphrase for bank/prod: `. Typing is not echoed. `state seal`, with neither set, asks for
@@ -146,7 +148,9 @@ an older copy plans the changes made since. Read the plan before you deploy.
 | `state rekey` | replaces every key and passphrase with the new one |
 
 Each takes the current key to open the stage, and the new one from `GESTA_NEW_STATE_KEY` or
-`GESTA_NEW_STATE_PASSPHRASE` (or asks for a new passphrase at a terminal). `--remove` and the
+`GESTA_NEW_STATE_PASSPHRASE` (or asks for a new passphrase at a terminal). A
+[key service's](/infrastructure/key-services/) keys that the program configures are kept by `state
+rekey`, and added by `--add` when neither variable is set. `--remove` and the
 replacing `state rekey` ask first, unless `--yes` is given. Each writes the keyring once, so a crash
 leaves the old keys or the new ones. Each prints what opens the stage now:
 
@@ -204,7 +208,7 @@ A program that drives the engine without the command line gives it the key direc
 ```
 
 `Engine::with_state_key` takes any [`KeyWrapper`](/api/gesta_iac/seal/trait.KeyWrapper.html):
-a `StateKey` or a `Passphrase`. `Engine::open` seals an empty stage and refuses a plaintext one with
+a `StateKey`, a `Passphrase` or a [key service's](/infrastructure/key-services/) key. `Engine::open` seals an empty stage and refuses a plaintext one with
 rows; `Engine::seal` seals it. A sealed stage opens with any key its keyring holds. `Session::rekey`, `add_keys`, `remove_key` and
 `rotate_data_key` are what the `state rekey` commands call.
 
@@ -216,6 +220,7 @@ rows; `Engine::seal` seals it. A sealed stage opens with any key its keyring hol
 | rows | XChaCha20-Poly1305 with a random 24-byte nonce, and `gesta-state-v1\0{stack}\0{stage}\0{fqn}` as associated data |
 | wrappings | XChaCha20-Poly1305, with `gesta-keyring-v1\0{stack}\0{stage}\0{data key id}` |
 | keyring `mac` | XChaCha20-Poly1305 under the active data key, over an empty message, with the keyring's fields as associated data |
+| key service's wrapping | the service's own cipher, over the data key and a SHA-256 hash of the stack, stage and data key id |
 | key id | `key:` and the first 16 hex digits of SHA-256 over a fixed prefix and the key |
 | passphrase | Argon2id, 64 MiB, 3 passes, 1 lane, a random 16-byte salt kept in the wrapping |
 | passphrase id | `passphrase:` and the first 16 hex digits of SHA-256 over a fixed prefix and the stretched key |

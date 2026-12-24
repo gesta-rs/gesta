@@ -67,6 +67,10 @@ run needs one of them. At a terminal, a sealed stage asks for its passphrase, an
 for a new one when neither is set. state rekey takes the new key from GESTA_NEW_STATE_KEY or
 GESTA_NEW_STATE_PASSPHRASE, or asks for a new passphrase. unlock and state keygen need no key.
 
+A program may also configure a key service's keys (Runner::key_wrappers). They seal a new stage
+beside the keys above, and open one when those do not. state rekey keeps them. state rekey --add
+adds them, unless a GESTA_NEW_STATE_ variable names a key: then it adds that key only.
+
 --color is auto (the default), always or never. Under auto, output is coloured when it goes to a
 terminal whose TERM is not dumb; a non-empty NO_COLOR turns colour off, and CLICOLOR_FORCE or
 FORCE_COLOR (non-empty, not 0) turns it on.

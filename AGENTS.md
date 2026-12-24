@@ -147,7 +147,7 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   generation's key (`….g{n}.jsonl`), swaps it into `gesta_segments`, and queues the old key in
   `gesta_garbage`, deleted once R2 confirms.
 
-**Infrastructure** (`gesta-iac`, `gesta-iac-cloudflare`):
+**Infrastructure** (`gesta-iac`, `gesta-iac-*`):
 
 - **Resource**: a type of thing deployed, with **props** (desired state) and **attrs** (what the cloud
   reports). **Provider**: implements `diff`, `reconcile` and `delete` for one resource type.
@@ -166,8 +166,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 - **Tombstone**: an `exports` entry for a Durable Object class that is not live (renamed, deleted,
   transferred). A Worker records it in `class_records` and sends it on every upload until
   Cloudflare reports it removable.
-- **Secret source**: where `stack.secret(key)` looks (env, dotenv, a command, Infisical); a run asks
-  its sources in order, and the first that holds the key wins.
+- **Secret source**: where `stack.secret(key)` looks (env, dotenv, a command, Infisical,
+  HashiCorp Vault, AWS Secrets Manager); a run asks its sources in order, and the first that holds
+  the key wins.
 - **Write-ahead state**: each resource's row is written before every provider call, so an
   interrupted run resumes.
 - **Removal policy**: each row's `destroy`, `protect` or `retain`. A protected resource is never
@@ -184,7 +185,10 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   derived shape and by state (the line's **evidence**); a dry run unless `--yes`.
 - **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
   The **keyring** (`.keyring.json`) holds the data key wrapped by each **key-encryption key**: a
-  state key or a passphrase.
+  state key, a passphrase or a key service's key.
+- **Key service**: AWS KMS, Google Cloud KMS or HashiCorp Vault Transit, as a `KeyService`
+  (`Runner::key_wrappers`). `Kms` makes a `KeyWrapper` of it and holds every rule of trust. A run
+  asks only the key its program names, never the one a keyring names.
 - **Store**: where a stage's state lives, chosen by `--state`, `GESTA_STATE` or
   `Runner::state`: `local` (files), `cloudflare[:NAME]` (the account's **state Worker**,
   `gesta-state[-NAME]`, one Durable Object per stage) or a state Worker's URL. `state migrate`
@@ -209,18 +213,23 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/gesta-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
 | `crates/gesta-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
+| `crates/gesta-iac-aws` | native | AWS: the KMS key service and the Secrets Manager source. |
+| `crates/gesta-iac-gcp` | native | Google Cloud: the Cloud KMS key service. |
+| `crates/gesta-iac-hashicorp-vault` | native | HashiCorp Vault: the Transit key service and the KV source. |
 | `crates/gesta-infisical` | native | The Infisical secret source. |
 | `crates/gesta-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
 | `crates/gesta-state-worker` | wasm | The state Worker: `gesta-state` on Durable Object SQLite. `state init` deploys it. |
+| `crates/fake-http` | native | Private: the localhost server the service crates' fakes run on. It can lose an answer. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `gesta-docs` crate. |
 | `spikes` | — | Experiments outside the workspace: Phase 0's, and M14's hibernatable WebSockets. Findings in `spikes/FINDINGS.md`. |
 | `.github/workflows` | — | CI: the offline rung, and the docs site published to GitHub Pages. |
 
 Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`
-(for the manifest only), `state ← {state-worker, iac-cloudflare}`, and `iac ← infisical`. The IaC
-crates never depend on the runtime crates. `core`, `host`, `state` and the bank's domain must build
-for `wasm32-unknown-unknown` with no tokio, mio or getrandom.
+(for the manifest only), `state ← {state-worker, iac-cloudflare}`, and
+`iac ← {infisical, iac-aws, iac-gcp, iac-hashicorp-vault}`. The IaC crates never depend on the
+runtime crates. `core`, `host`, `state` and the bank's domain must build for
+`wasm32-unknown-unknown` with no tokio, mio or getrandom.
 
 Tests live beside what they test: unit tests in modules, `crates/*/tests/` for suites, the bank's
 stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a running Worker.
@@ -511,6 +520,9 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
 - Keep the `release` environment restricted to `main` with a required reviewer. Each crate's
   crates.io Trusted Publisher must name owner `gesta-rs`, repository `gesta`, workflow `ci.yml`
   and environment `release`. Never put a crates.io token in GitHub.
+- A new public crate's first version is published by hand, below the shared version: Trusted
+  Publishing cannot create a crate. Then add its Trusted Publisher, and list it in
+  `release-plz.toml` and `website/scripts/build-api.mjs`.
 - With `RELEASE_PUBLISH_ENABLED=true`, a merged release PR requests environment approval
   after CI verifies the merge. Check the commit before approving. release-plz uses short-lived
   OIDC credentials. CI creates one workspace tag and GitHub Release after all checksums and

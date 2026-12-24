@@ -17,7 +17,10 @@ export const CRATES = [
   "gesta-conformance",
   "gesta-cloudflare",
   "gesta-iac",
+  "gesta-iac-aws",
   "gesta-iac-cloudflare",
+  "gesta-iac-gcp",
+  "gesta-iac-hashicorp-vault",
   "gesta-infisical",
   "gesta-state",
 ];

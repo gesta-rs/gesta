@@ -7,8 +7,9 @@
 //!   cargo test -p gesta-infisical --test live -- --ignored
 //! ```
 //!
-//! `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` work instead of `INFISICAL_TOKEN`, and
-//! `INFISICAL_API_URL` points at a self-hosted instance. The value found is never printed.
+//! `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` work instead of `INFISICAL_TOKEN`. In a CI
+//! job with an OIDC token, so does `INFISICAL_MACHINE_IDENTITY_ID`. `INFISICAL_API_URL` points at a
+//! self-hosted instance. The value found is never printed.
 
 use gesta_iac::secrets::{Env, SecretSource, Secrets};
 use gesta_infisical::Infisical;
