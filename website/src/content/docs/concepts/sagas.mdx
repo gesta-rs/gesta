@@ -45,6 +45,8 @@ Each function in the block has a role, given by its attribute:
   none.
 - `#[reply(A)]` and `#[rejected(A)]` hear the outcome of command `C`, sent to aggregate `A`. `C` is
   the type of the second parameter. A missing one of the two does nothing.
+- `#[reply(rewrite = R)]`, `#[rejected(rewrite = R)]`, `#[reply(delete = A)]` and
+  `#[rejected(delete = A)]` hear [a rewrite or delete](#rewrites-and-deletes) the saga sent.
 - `#[timeout]` hears a timer fire, with the timer's key.
 
 A `fn retention() -> Millis` in the block sets how long a finished saga stays readable.
@@ -56,7 +58,7 @@ Every handler is pure and synchronous, as `decide` is, and must not panic.
 The macro also generates `wire`. Register the saga with it:
 `.saga::<Payment>(Payment::wire)`. `wire` declares each aggregate the saga reads (one per
 `#[keys]`), each command it sends (one per `#[reply]` or `#[rejected]` command) and each
-decision it sends (one per `#[reply(decision = D)]` or `#[rejected(decision = D)]`).
+decision, rewrite and delete it sends, by their handlers.
 
 The builder refuses a saga that reads no aggregate, and one that sends a command its target does
 not handle. A step that sends a command `wire` did not declare fails with 500, and is
@@ -70,6 +72,8 @@ state:
 - `steps.send::<A, C>(id, command)` sends command `C` to aggregate `A`'s instance `id`.
 - `steps.decide::<D>(command)` sends a [decision](/concepts/decisions/). Its reply and rejection
   are heard once, as a command's are, by `#[reply(decision = D)]` and `#[rejected(decision = D)]`.
+- `steps.rewrite::<R>(id, &input)` and `steps.delete::<A>(id)` send a
+  [rewrite or delete](#rewrites-and-deletes).
 - `steps.schedule(key, when)` sets timer `key` to fire at `when`
   ([Timers](/concepts/timers/)). Scheduling a key that has a pending timer replaces it.
 - `steps.cancel(key)` cancels timer `key`. Cancelling a key with no pending timer does nothing.
@@ -99,6 +103,24 @@ acknowledgement, returns the same receipt, and the row is deleted once, so the s
 
 A command that is dead-lettered is answered by neither handler. Cover that case with a timer: the
 payment's deadline refunds the payer whatever happened to the credit.
+
+## Rewrites and deletes
+
+```rust snippet="website/snippets/tests/concepts.rs#saga-delete"
+```
+
+`steps.delete::<Member>(id)` deletes a member, and `steps.rewrite::<R>(id, &input)` runs a
+[rewrite](/concepts/rewriting-history/). Each waits in the instance's lane while it runs, and the saga
+hears one outcome once it has ended.
+
+`#[rejected(delete = Member)]` hears a delete that failed: a projection's rewrite handler panicked, or a
+rollback removed a consumer while it ran. The member keeps every event, so the data is still there.
+The macro refuses a `#[reply(delete = A)]` or `#[reply(rewrite = R)]` without its `#[rejected]`: a saga
+has to say what happens then.
+
+A delete sent again is a new one. After a rollback it waits in the outbox, without counting an attempt,
+until the consumer is back. A handler's bug stops it again at once, so `Erasure` waits 10 minutes
+between deletes. After the fifth failure it stops and keeps the reason, for someone to read.
 
 ## Causes travel with a saga's commands
 
@@ -148,7 +170,4 @@ Like a policy, a saga hears events as they are committed. Events recorded as his
 - **Private commands.** A saga's commands are ordinary commands. Any client may send the bank's
   `Credit` too.
 - **Rewrites of what it heard.** A [rewrite](/concepts/rewriting-history/) of an aggregate never
-  reaches the sagas that heard its events, and a saga's state is not rewritten. A saga can send one,
-  with `steps.rewrite::<R>(id, &input)` or `steps.delete::<A>(id)`, and hears its outcome once:
-  `#[reply(rewrite = R)]` (the receipt), `#[rejected(rewrite = R)]` (the failure) and
-  `#[reply(delete = A)]`. A delete that fails has no handler: its outcome is dead-lettered at the saga.
+  reaches the sagas that heard its events, and a saga's state is not rewritten.

@@ -10,8 +10,8 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use gesta_core::{
     Address, Aggregate, Binding, Cx, Effects, Envelope, Handler, Handles, Json, Keys, Model,
     ModelBuilder, ObjectKind, Policy, PolicyOf, Projection, ProjectionOf, RecallOf, Recalled,
-    Rewrite, RewriteDone, RewriteOf, Rewritten, Sql, Steps, Stored, StreamId, View, ViewOf,
-    bindings::D1,
+    Rewrite, RewriteDone, RewriteFailure, RewriteOf, Rewritten, Sql, Steps, Stored, StreamId, View,
+    ViewOf, When, bindings::D1,
 };
 use gesta_host::{
     BUILD_RETRY, Cursor, HostError, RewriteRequest, RewriteResponse, RunState, SqlValue,
@@ -369,7 +369,8 @@ impl PolicyOf<Jar> for Cleaner {
     }
 }
 
-/// [`Cleaner`] as a saga, of jar `sweep`: it keeps what it hears.
+/// [`Cleaner`] as a saga, of jar `sweep`: it keeps what it hears, and a minute after a delete that
+/// failed it sends another.
 struct Sweeper;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -391,6 +392,17 @@ impl Sweeper {
     #[reply(delete = Jar)]
     fn deleted(heard: &mut Heard, id: &str, done: &RewriteDone, _: &mut Steps) {
         heard.0.push(format!("deleted {id}: {} changed", done.changed));
+    }
+
+    #[rejected(delete = Jar)]
+    fn not_deleted(heard: &mut Heard, id: &str, failed: &RewriteFailure, steps: &mut Steps) {
+        heard.0.push(format!("not deleted {id} after {}: {}", failed.changed, failed.error));
+        steps.schedule(id, When::After(60_000));
+    }
+
+    #[timeout]
+    fn again(_: &mut Heard, id: &str, steps: &mut Steps) {
+        steps.delete::<Jar>(id);
     }
 }
 
@@ -439,30 +451,108 @@ fn a_policys_and_a_sagas_delete_wait_for_the_consumer() {
     }
 }
 
-/// A rollback stops a saga's delete once it runs. Its handlers have none for a delete that fails, so
-/// the outcome is dead-lettered at the saga, naming it, and never heard as done.
-#[test]
-fn a_sagas_delete_that_a_rollback_stops_is_dead_lettered_at_the_saga() {
-    let saga = Address::new(ObjectKind::Saga, "Sweeper", "sweep");
+/// A delete that `sender` sends jar `a` once `from` says so, stopped by a rollback at its next page.
+/// `faults` start with it: its answer is what they can lose.
+fn sent_and_stopped(from: &str, sender: &Address, faults: Faults) -> Memory {
     let memory = memory(with_erasers(true));
     let limits = Limits { segment_rows: 2, archive_keep: 1_000, refold_pages: 1, ..small() };
     memory.set_limits(limits).unwrap();
     label(&memory, "a", &["secret-a"; 6]);
     memory.settle().unwrap();
-    label(&memory, "sweep", &["delete a"]);
-    let state = "SELECT state FROM gesta_rewrites";
-    let asked = |memory: &Memory| memory.object_query(&jar("a"), state).unwrap_or_default();
-    while asked(&memory).is_empty() {
-        memory.alarm(&jar("sweep")).unwrap();
-        memory.alarm(&saga).unwrap();
+    label(&memory, from, &["delete a"]);
+    let asked = "SELECT 1 FROM gesta_rewrites";
+    while memory.object_query(&jar("a"), asked).unwrap_or_default().is_empty() {
+        memory.alarm(&jar(from)).unwrap();
+        memory.alarm(sender).unwrap();
     }
+    memory.set_faults(faults);
     memory.upgrade(with_erasers(false));
-    memory.settle_for(3_600_000).unwrap();
-    assert!(format!("{:?}", asked(&memory)).contains("failed"));
-    assert_eq!(memory.read(&saga).unwrap().state, json!([]));
-    let dead = memory.dead_letters(&saga).unwrap();
-    let [letter] = dead.as_slice() else { panic!("{dead:?}") };
-    assert!(letter.error.contains("a failed delete"), "{}", letter.error);
+    memory
+}
+
+/// No faults, then failed deliveries and lost acknowledgements.
+fn faults() -> impl Iterator<Item = Faults> {
+    (0..5).map(|seed| match seed {
+        0 => Faults::default(),
+        _ => Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() },
+    })
+}
+
+/// A rollback stops a saga's delete once it runs. The saga hears that it failed, once, and why. The
+/// one it sends next is a delete of its own: it waits for the consumer, and leaves no copy.
+#[test]
+fn a_saga_hears_that_a_rollback_stopped_its_delete_and_deletes_again() {
+    let saga = Address::new(ObjectKind::Saga, "Sweeper", "sweep");
+    for faults in faults() {
+        let memory = sent_and_stopped("sweep", &saga, faults);
+        memory.settle_for(3_600_000).unwrap();
+        let heard = |memory: &Memory| {
+            serde_json::from_value::<Heard>(memory.read(&saga).unwrap().state).unwrap().0
+        };
+        let [stopped] = heard(&memory).try_into().unwrap();
+        assert!(stopped.starts_with("not deleted a after "), "{stopped}");
+        assert!(stopped.contains(FIRST), "{stopped}");
+
+        // The timer's delete, sent in the same rollback, is refused and waits.
+        memory.settle_for(3_600_000).unwrap();
+        assert_eq!(heard(&memory).len(), 1);
+        let waiting = rows(&memory, &saga, "SELECT last_error FROM gesta_outbox");
+        let [row] = waiting.as_slice() else { panic!("{waiting:?}") };
+        let error = format!("{row:?}");
+        assert!(error.contains(FIRST) || error.contains("injected fault"), "{error}");
+        assert_eq!(memory.dead_letters(&saga).unwrap(), []);
+
+        memory.upgrade(with_erasers(true));
+        memory.settle().unwrap();
+        assert_eq!(heard(&memory), [stopped, "deleted a: 6 changed".into()]);
+        assert_eq!(found(&memory, "secret-a"), [""; 0]);
+        assert_eq!(memory.dead_letters(&saga).unwrap(), []);
+    }
+}
+
+/// The jar crashes before or after every background step of a delete that a rollback stopped: the
+/// saga hears one failure, and the policy has one dead letter.
+#[test]
+fn a_stopped_deletes_failure_is_told_once_around_every_crash() {
+    let saga = Address::new(ObjectKind::Saga, "Sweeper", "sweep");
+    for (from, sender) in [("sweep", saga), ("ops", Address::policy("Cleaner", "ops"))] {
+        let told = |memory: &Memory| match from {
+            "sweep" => memory.read(&sender).unwrap().state.as_array().map_or(0, Vec::len),
+            _ => memory.dead_letters(&sender).unwrap().len(),
+        };
+        let calm = sent_and_stopped(from, &sender, Faults::default());
+        let start = calm.steps();
+        calm.settle_for(600_000).unwrap();
+        let steps = calm.steps() - start;
+        assert!(steps > 2 && told(&calm) == 1, "{from}: {steps} steps, told {}", told(&calm));
+        for step in 0..steps {
+            for crash in [Crash::Before, Crash::After] {
+                let memory = sent_and_stopped(from, &sender, Faults::default());
+                memory.crash_at(memory.steps() + step, crash);
+                memory.settle_for(600_000).unwrap();
+                assert_eq!(told(&memory), 1, "{from} {crash:?} step {step}");
+            }
+        }
+    }
+}
+
+/// A policy's delete that a rollback stops is dead-lettered at the policy, once, saying why: nothing
+/// else would show that the jar is still there.
+#[test]
+fn a_policys_delete_that_a_rollback_stops_is_dead_lettered_at_the_policy() {
+    let policy = Address::policy("Cleaner", "ops");
+    for faults in faults() {
+        let memory = sent_and_stopped("ops", &policy, faults);
+        memory.settle_for(3_600_000).unwrap();
+        let dead = memory.dead_letters(&policy).unwrap();
+        let [letter] = dead.as_slice() else { panic!("{dead:?}") };
+        assert_eq!(
+            (letter.target.as_str(), &letter.message["rewrite"]),
+            ("Test.agg:Jar/a", &"$delete".into())
+        );
+        assert!(letter.error.contains(FIRST), "{}", letter.error);
+        assert_eq!(rows(&memory, &policy, "SELECT 1 FROM gesta_outbox"), [[]; 0]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -910,11 +1000,12 @@ impl<const BUG: bool> RecallOf<Jar> for Secrets<BUG> {
     fn recall(_: &StreamId, _: u64, _: &Recalled<'_>, _: &mut Sql) {}
 }
 
+fn builder_with_secrets<const BUG: bool>(late: bool) -> ModelBuilder {
+    build(late).projection::<Secrets<BUG>>(|p| p.of::<Jar>().rewrites::<Jar>().recalls::<Jar>())
+}
+
 fn with_secrets<const BUG: bool>(late: bool) -> Model {
-    build(late)
-        .projection::<Secrets<BUG>>(|p| p.of::<Jar>().rewrites::<Jar>().recalls::<Jar>())
-        .build()
-        .unwrap()
+    builder_with_secrets::<BUG>(late).build().unwrap()
 }
 
 /// [`Secrets`]' count for jar `a`.
@@ -956,6 +1047,33 @@ fn a_delete_that_stops_can_be_sent_again() {
     memory.upgrade(with_secrets::<false>(false));
     assert!(says_done(&memory, &delete("d2")));
     assert_eq!(found(&memory, "secret-a"), [""; 0]);
+}
+
+/// A saga hears each delete that a handler's bug stops, and the one that ends once it is fixed.
+#[test]
+fn a_saga_hears_each_of_its_deletes_that_a_bug_stops() {
+    let build = |late| builder_with_secrets::<true>(late).saga::<Sweeper>(Sweeper::wire);
+    let memory = memory(build(false).build().unwrap());
+    memory.set_limits(Limits { segment_rows: 2, archive_keep: 1_000, ..small() }).unwrap();
+    label(&memory, "a", &["secret-a"; 6]);
+    label(&memory, "sweep", &["delete a"]);
+    // A timer fires in the settle after its time has come.
+    for _ in 0..3 {
+        memory.settle_for(70_000).unwrap();
+    }
+    let saga = Address::new(ObjectKind::Saga, "Sweeper", "sweep");
+    let heard: Heard = serde_json::from_value(memory.read(&saga).unwrap().state).unwrap();
+    assert_eq!(heard.0.len(), 3, "one, and one more each minute: {heard:?}");
+    let stopped =
+        |heard: &String| heard.starts_with("not deleted a after 2") && heard.contains("a bug at 4");
+    assert!(heard.0.iter().all(stopped), "{heard:?}");
+
+    let fixed = builder_with_secrets::<false>(false).saga::<Sweeper>(Sweeper::wire);
+    memory.upgrade(fixed.build().unwrap());
+    memory.settle().unwrap();
+    let after: Heard = serde_json::from_value(memory.read(&saga).unwrap().state).unwrap();
+    assert_eq!(after.0, [heard.0, vec!["deleted a: 6 changed".into()]].concat());
+    assert_eq!(memory.dead_letters(&saga).unwrap(), []);
 }
 
 /// A delete that stops drops the copies of the events it told of, and no others: an event the jar

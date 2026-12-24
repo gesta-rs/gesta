@@ -2750,6 +2750,33 @@ fn a_policys_rewrite_is_sent_once_however_often_its_event_is_delivered() {
     assert_eq!(texts(&memory, "a").iter().filter(|text| text.is_null()).count(), 4);
 }
 
+/// A policy hears nothing of what it sent, so a rewrite of its that fails is dead-lettered at the
+/// policy, in place of the message: once, however often an acknowledgement is lost, and without the
+/// input, which can be what the rewrite was to erase. What it sent next still arrives.
+#[test]
+fn a_policys_failed_rewrite_is_dead_lettered_once_without_its_input() {
+    for seed in 0..5 {
+        let memory = Memory::new(model_with_janitor(true));
+        memory.set_limits(slow_pages()).unwrap();
+        if seed > 0 {
+            let faults = Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() };
+            memory.set_faults(faults);
+        }
+        ten_notes(&memory);
+        memory.send(&ledger("ops"), &note("o1", "explode a")).unwrap();
+        memory.send(&ledger("ops"), &note("o2", "erase a")).unwrap();
+        memory.settle().unwrap();
+
+        let dead = memory.dead_letters(&janitor()).unwrap();
+        let [letter] = dead.as_slice() else { panic!("seed {seed}: {dead:?}") };
+        assert_eq!(letter.target, "Test.agg:Ledger/a", "seed {seed}");
+        assert_eq!(letter.message["rewrite"], "Explode", "seed {seed}");
+        assert_eq!(letter.message["input"], Json::Null, "seed {seed}");
+        assert!(letter.error.contains("a note holds"), "seed {seed}: {}", letter.error);
+        assert_eq!(texts(&memory, "a").iter().filter(|text| text.is_null()).count(), 4);
+    }
+}
+
 /// A policy that rewrites or deletes what it did not declare fails its reaction: the event's
 /// delivery to it is dead-lettered, and nothing is rewritten.
 #[test]
@@ -2888,6 +2915,16 @@ fn a_story_fails_when_its_rewrite_does_not_finish() {
         .given::<Ledger>("a", [written("secret 0")])
         .with_limits(slow_pages())
         .rewrite::<Explode>("a", &word("secret"));
+}
+
+/// A policy's rewrite that fails is a dead letter, and no story may end with one.
+#[test]
+#[should_panic(expected = "Explode failed: ")]
+fn a_story_fails_when_a_policys_rewrite_does() {
+    Story::new(model_with_janitor(true))
+        .given::<Ledger>("a", [written("secret 0")])
+        .when::<Ledger, notes::Note>("ops", notes::Note { text: "explode a".into() })
+        .then_events::<Ledger>("ops", [written("explode a")]);
 }
 
 // ---------------------------------------------------------------------------------------------

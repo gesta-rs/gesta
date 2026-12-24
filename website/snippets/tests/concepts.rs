@@ -1329,3 +1329,180 @@ fn a_client_orders_its_next_command_after_a_receipt() {
     assert!(matches!(refused, HostError::ClockDrift { .. })); // 400
     // ANCHOR_END: after-receipt
 }
+
+// ---------------------------------------------------------------------------------------------
+// A saga that deletes
+// ---------------------------------------------------------------------------------------------
+
+mod erasure {
+    use std::cell::Cell;
+
+    use gesta_core::{
+        Aggregate, Binding, Cx, Envelope, Event, Handles, Keys, Model, ObjectKind, Projection,
+        ProjectionOf, RewriteDone, RewriteFailure, RewriteOf, Sql, Steps, When, bindings::D1, saga,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use super::{Address, Memory, request};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Event)]
+    pub enum Joined {
+        Joined { name: String },
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct Person;
+
+    /// A member, or a request to erase one: the request's `name` is the member's id.
+    macro_rules! named {
+        ($aggregate:ident, $command:ident) => {
+            pub struct $aggregate;
+
+            #[derive(Debug, Serialize, Deserialize, gesta_core::Command)]
+            pub struct $command {
+                pub name: String,
+            }
+
+            impl Aggregate for $aggregate {
+                const NAME: &'static str = stringify!($aggregate);
+                type State = Person;
+                type Event = Joined;
+
+                fn initial() -> Person {
+                    Person
+                }
+
+                fn evolve(_: &mut Person, _: &Joined) {}
+            }
+
+            impl Handles<$command> for $aggregate {
+                fn decide(_: &Person, c: &$command, _: &Cx<'_>) -> Result<Vec<Joined>, ()> {
+                    Ok(vec![Joined::Joined { name: c.name.clone() }])
+                }
+
+                fn reply(_: &Person, _: &[Joined]) {}
+            }
+        };
+    }
+    named!(Member, Join);
+    named!(Request, Erase);
+
+    const DB: Binding<D1> = Binding::new("DB");
+
+    thread_local! {
+        /// Whether [`Directory`]'s bug is still there.
+        static BUG: Cell<bool> = const { Cell::new(true) };
+    }
+
+    /// Reads members, and panics when one is deleted, until it is fixed.
+    struct Directory;
+
+    impl Projection for Directory {
+        const NAME: &'static str = "Directory";
+        type Database = D1;
+        const DATABASE: Binding<D1> = DB;
+    }
+
+    impl ProjectionOf<Member> for Directory {
+        fn project(_: &Envelope<Joined>, _: &mut Sql) {}
+    }
+
+    impl RewriteOf<Member> for Directory {
+        fn rewrite(_: &Envelope<Joined>, _: Option<&Envelope<Joined>>, _: &mut Sql) {
+            assert!(!BUG.get(), "a bug in Directory");
+        }
+    }
+
+    // ANCHOR: saga-delete
+    /// Deletes the member that a request names.
+    pub struct Erasure;
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Erasing {
+        member: String,
+        failures: u32,
+        /// Why the last delete failed.
+        error: Option<String>,
+    }
+
+    #[saga(state = Erasing)]
+    impl Erasure {
+        #[keys(Request)]
+        fn keys(e: &Envelope<Joined>) -> Keys {
+            Keys::one(&e.stream.id)
+        }
+
+        #[start(Request)]
+        fn start(e: &Envelope<Joined>, steps: &mut Steps) -> Option<Erasing> {
+            let Joined::Joined { name } = &e.event;
+            steps.delete::<Member>(name);
+            Some(Erasing { member: name.clone(), failures: 0, error: None })
+        }
+
+        #[reply(delete = Member)]
+        fn deleted(_: &mut Erasing, _: &str, _: &RewriteDone, steps: &mut Steps) {
+            steps.finish();
+        }
+
+        #[rejected(delete = Member)]
+        fn not_deleted(state: &mut Erasing, _: &str, failed: &RewriteFailure, steps: &mut Steps) {
+            state.failures += 1;
+            state.error = Some(failed.error.clone());
+            if state.failures < 5 {
+                steps.schedule("again", When::After(600_000));
+            }
+        }
+
+        #[timeout]
+        fn again(state: &mut Erasing, _: &str, steps: &mut Steps) {
+            steps.delete::<Member>(&state.member);
+        }
+    }
+    // ANCHOR_END: saga-delete
+
+    fn memory() -> Memory {
+        let model = Model::builder("Club")
+            .aggregate::<Member>(|a| a.handles::<Join>().deletable())
+            .aggregate::<Request>(|a| a.handles::<Erase>())
+            .projection::<Directory>(|p| p.of::<Member>().rewrites::<Member>())
+            .saga::<Erasure>(Erasure::wire)
+            .build()
+            .unwrap();
+        let memory = Memory::new(model);
+        let member = Address::aggregate("Member", "ann");
+        memory.send(&member, &request("c1", Join { name: "Ann".into() })).unwrap();
+        let asked = Address::aggregate("Request", "r1");
+        memory.send(&asked, &request("c2", Erase { name: "ann".into() })).unwrap();
+        memory
+    }
+
+    fn erasing(memory: &Memory) -> (Erasing, bool) {
+        let saga = memory.read(&Address::new(ObjectKind::Saga, "Erasure", "r1")).unwrap();
+        (serde_json::from_value(saga.state).unwrap(), saga.finished)
+    }
+
+    #[test]
+    fn a_saga_deletes_again_until_it_gives_up() {
+        BUG.set(true);
+        let memory = memory();
+        for _ in 0..8 {
+            memory.settle().unwrap();
+            memory.advance(600_000);
+        }
+        let (state, finished) = erasing(&memory);
+        assert_eq!((state.failures, finished), (5, false));
+        assert!(state.error.unwrap().contains("a bug in Directory"));
+    }
+
+    #[test]
+    fn a_saga_finishes_once_a_delete_does() {
+        BUG.set(true);
+        let memory = memory();
+        memory.settle().unwrap();
+        assert_eq!(erasing(&memory).0.failures, 1);
+        BUG.set(false);
+        memory.advance(600_000);
+        memory.settle().unwrap();
+        assert_eq!((erasing(&memory).0.failures, erasing(&memory).1), (1, true));
+    }
+}

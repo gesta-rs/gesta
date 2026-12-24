@@ -148,8 +148,9 @@ is an idempotency key, like a command id. Reusing one for another rewrite or inp
 `409`.
 
 Policies send them with `Effects::rewrite` and `Effects::delete`, declared with `.rewrites::<R>()`
-and `.deletes::<A>()`. Sagas send them with `Steps::rewrite` and `Steps::delete`, and hear each
-outcome once: `#[reply(rewrite = R)]`, `#[rejected(rewrite = R)]` and `#[reply(delete = A)]`.
+and `.deletes::<A>()`. Sagas send them with `Steps::rewrite` and `Steps::delete`, and
+[hear each outcome once](/concepts/sagas/#rewrites-and-deletes): `#[reply(rewrite = R)]` and
+`#[rejected(rewrite = R)]`, `#[reply(delete = A)]` and `#[rejected(delete = A)]`.
 
 Over HTTP, `POST /rewrite/{aggregate}/{id}/{rewrite}` and `POST /delete/{aggregate}/{id}` are off
 until the Worker's router allows them:
@@ -230,9 +231,9 @@ A delete that fails keeps the instance: its events, state and receipts, and its 
 Some consumers may have dropped its first events already. Send the delete again under a new id: it
 tells every consumer again, and a projection's handler still runs once per dropped event.
 
-A policy hears nothing of a rewrite or delete that fails. Neither does a saga of a delete, which has
-no `#[rejected]` handler: the failure is dead-lettered at the saga. Use a client or a run where
-someone must know.
+Whoever sent it learns of the failure. A client gets the answer, and a run lists the instance. A saga
+hears it in its `#[rejected]` handler, and can send another. A policy hears no outcomes, so the failure
+is dead-lettered at the policy, without the rewrite's input.
 
 ## Specify it with a story
 

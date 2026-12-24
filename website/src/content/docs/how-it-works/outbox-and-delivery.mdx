@@ -169,6 +169,10 @@ A delivery sent again after a lost acknowledgement finds the receipt and returns
 The row is deleted once, so the outcome is staged once. The alarm then runs it as a local step of
 its own.
 
+A rewrite or delete is answered the same way, with its receipt or its failure. A policy hears no
+outcome, so the transaction that deletes the row of one that failed records a dead letter in its place,
+also once.
+
 ### Queues: ids for consumers
 
 A queue message's id is derived the same way. A queue delivers at least once, so a consumer

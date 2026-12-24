@@ -124,8 +124,8 @@ No table, no wire change, no new step. `SCHEMA_VERSION` stays 13.
 
 ## Known limits
 
-- A policy hears nothing of a rewrite or delete that fails, and a saga nothing of a delete: the saga's
-  outcome is dead-lettered. It was so before. A rollback mid-delete is one more way to get there.
+- A policy heard nothing of a rewrite or delete that fails, and a saga nothing of a delete. A rollback
+  mid-delete was one more way to get there. `2026-12-24-failed-deletes-design.md` closes it.
 - A live event in flight to X when the rollback lands is dead-lettered at the source, unless X was
   still backfilling. The rewrite still reaches X's copies: X's cursor says that it was sent the event.
 

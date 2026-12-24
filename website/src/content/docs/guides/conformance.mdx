@@ -70,6 +70,7 @@ archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAUL
 | `a_delete_empties_an_instance_and_forgets_its_own_subject` | a delete leaves the instance initial, its version kept, its own subject forgotten |
 | `a_policy_deletes_through_the_outbox` | a policy's delete reaches the instance through the outbox |
 | `a_saga_rewrites_then_deletes_and_hears_each_outcome` | a saga's rewrite and delete each answer it once |
+| `a_failed_rewrite_is_heard_by_a_saga_and_dead_lettered_at_a_policy` | a rewrite whose handler panics answers its saga once, and leaves one dead letter at its policy |
 | `closing_a_rewrite_run_ends_late_rewrites_and_keeps_the_report` | a close keeps the pass results, survives retries and prevents a later listing from triggering another rewrite |
 | `a_handler_outage_clears_when_the_recorder_catches_up` | an unavailable recorder reports an outage, then applies the waiting entries in order and clears the report |
 | `a_handler_hears_each_stream_in_order_and_once` | the recorder holds each ledger's events once, in order, and a read after the token waits for them |

@@ -77,12 +77,14 @@ pub struct RewriteDone {
     pub changed: u64,
 }
 
-/// What a saga hears when a rewrite it sent stopped at an event it could not rewrite. Events
-/// rewritten before it stay rewritten.
+/// What a saga hears when a rewrite or delete it sent stopped: at an event a handler could not
+/// rewrite, or at a rollback past a consumer it had to tell. Events rewritten before it stay
+/// rewritten; a delete keeps every event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RewriteFailure {
     pub error: String,
-    /// How many events it had replaced or dropped.
+    /// How many events it had replaced or dropped. For a delete, how many it had told the
+    /// consumers of.
     pub changed: u64,
 }
 

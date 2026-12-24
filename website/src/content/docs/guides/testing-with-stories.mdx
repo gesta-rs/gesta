@@ -138,7 +138,8 @@ When the savings account does not exist, its `Deposit` is rejected, and the stor
 ```rust snippet="website/snippets/tests/guides.rs#rejected-by"
 ```
 
-A rejection is an answer, not a failure: it is not retried and not dead-lettered.
+A rejection is an answer, not a failure: it is not retried and not dead-lettered. A policy's rewrite or
+delete that ends failed is dead-lettered, so it fails the story.
 
 ## Rewrites and deletes
 

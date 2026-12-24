@@ -417,6 +417,9 @@ impl Effects {
     /// id derived from the event as a send's is, so a redelivered event rewrites once. It waits
     /// in the lane, counting no attempt, while the rewrite runs in the background or another
     /// holds the instance: what follows it in the lane reaches the instance once it is done.
+    ///
+    /// A policy hears no outcome. A rewrite that ends failed is dead-lettered at the policy, with
+    /// its error and without `input`, and is not sent again: use a saga where that matters.
     pub fn rewrite<R: Rewrite>(&mut self, id: impl Into<String>, input: &R::Input) {
         match PendingRewrite::new::<R>(id, input) {
             Ok(rewrite) => self.rewrites.push(rewrite),
@@ -427,7 +430,8 @@ impl Effects {
     }
 
     /// Delete aggregate `A`'s instance `id` ([`crate::DELETE_REWRITE`]); declare it with
-    /// `PolicyBuilder::deletes`. Sent, and waited for, as [`Effects::rewrite`] is.
+    /// `PolicyBuilder::deletes`. Sent, waited for, and dead-lettered if it fails, as
+    /// [`Effects::rewrite`] is.
     pub fn delete<A: crate::Aggregate>(&mut self, id: impl Into<String>) {
         self.rewrites.push(PendingRewrite::delete::<A>(id));
     }

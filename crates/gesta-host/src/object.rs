@@ -2134,7 +2134,8 @@ impl Object {
                 let mut answered = BTreeMap::<String, bool>::new();
                 for id in &report.delivered {
                     let deleted = conn.query(
-                        "DELETE FROM gesta_outbox WHERE id = ?1 RETURNING body, lane, target",
+                        "DELETE FROM gesta_outbox WHERE id = ?1
+                         RETURNING body, lane, target, attempts",
                         &[(*id).into()],
                     )?;
                     let Some(row) = deleted.first() else { continue };
@@ -2146,13 +2147,27 @@ impl Object {
                     if cols.str(1)?.starts_with(decide::DECIDED_LANE) {
                         self.told(conn, cols.str(0)?)?;
                     }
-                    // A saga hears what became of its command once: with the row.
-                    if self.address.kind == ObjectKind::Saga
-                        && let Some((_, outcome)) =
-                            report.outcomes.iter().find(|(answered, _)| answered == id)
-                    {
-                        let sent: Message = cols.decode(0)?;
-                        self.stage_outcome(conn, sent, cols.str(2)?, outcome.clone(), now)?;
+                    // A saga hears what became of its command once: with the row. A policy hears
+                    // nothing, so a rewrite of its that failed is dead-lettered, once as well.
+                    let outcome = report.outcomes.iter().find(|(answered, _)| answered == id);
+                    match (self.address.kind, outcome) {
+                        (ObjectKind::Saga, Some((_, outcome))) => {
+                            let sent: Message = cols.decode(0)?;
+                            self.stage_outcome(conn, sent, cols.str(2)?, outcome.clone(), now)?;
+                        }
+                        (ObjectKind::Policy, Some((_, Outcome::Rejected { rejection }))) => {
+                            let attempts = u32::try_from(cols.u64(3)?).unwrap_or(u32::MAX);
+                            let dead = self.dead_rewrite(
+                                conn,
+                                cols.decode(0)?,
+                                cols.str(2)?,
+                                attempts.saturating_add(1),
+                                rejection,
+                                now,
+                            )?;
+                            summary.dead.extend(dead);
+                        }
+                        _ => {}
                     }
                     // The receiver's answers (a backfill report, a `Settled`), applied once: with
                     // the row.
@@ -2199,6 +2214,39 @@ impl Object {
         }
         let record = SagaRecord::decode(&snapshot.state)?;
         Ok(Snapshot { state: record.state, finished: record.finished, ..snapshot })
+    }
+
+    /// Dead-letter the rewrite or delete `sent`, which `target` answered had failed: nobody is told
+    /// otherwise, and what it was to erase is still there. Its input is left out: it can be the
+    /// very thing to erase, and dead letters are kept. `None` for a command or a decision, whose
+    /// rejection is an answer.
+    fn dead_rewrite(
+        &self,
+        conn: &dyn SqlConn,
+        sent: Message,
+        target: &str,
+        attempts: u32,
+        rejection: &Json,
+        now: Millis,
+    ) -> Result<Option<DeadLetter>, HostError> {
+        let Message::Rewrite { rewrite, id, .. } = sent else { return Ok(None) };
+        let failure: gesta_core::RewriteFailure =
+            serde_json::from_value(rejection.clone()).map_err(HostError::corrupt)?;
+        let error = format!("{rewrite} failed: {}", failure.error);
+        let message = serde_json::to_value(Message::Rewrite { rewrite, input: Json::Null, id })
+            .map_err(HostError::corrupt)?;
+        conn.exec(
+            "INSERT INTO gesta_dead (target, body, attempts, error, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &[
+                target.into(),
+                message.to_string().into(),
+                attempts.into(),
+                error.as_str().into(),
+                SqlValue::int(now),
+            ],
+        )?;
+        Ok(Some(DeadLetter { target: target.to_string(), message, attempts, error }))
     }
 
     /// The saga's command `sent` was answered with `outcome`: stage the step that hears it.

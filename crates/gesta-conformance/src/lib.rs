@@ -262,6 +262,7 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_delete_empties_an_instance_and_forgets_its_own_subject,
         a_policy_deletes_through_the_outbox,
         a_saga_rewrites_then_deletes_and_hears_each_outcome,
+        a_failed_rewrite_is_heard_by_a_saga_and_dead_lettered_at_a_policy,
         closing_a_rewrite_run_ends_late_rewrites_and_keeps_the_report,
         a_handler_hears_each_stream_in_order_and_once,
         a_handler_outage_clears_when_the_recorder_catches_up,

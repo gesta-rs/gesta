@@ -744,9 +744,12 @@ fn build(takings: bool) -> Result<Model, Vec<gesta_core::DefinitionError>> {
                 .deletable()
         })
         .rewrite::<profile::DropNotes>()
+        .rewrite::<profile::Jam>()
         .view::<profile::Profiles>(|v| v.of::<profile::Profile>().keyed_by_source())
         .policy::<profile::Shredder>(|p| p.of::<profile::Profile>())
-        .policy::<profile::Closer>(|p| p.of::<profile::Profile>().deletes::<profile::Profile>())
+        .policy::<profile::Closer>(|p| {
+            p.of::<profile::Profile>().rewrites::<profile::Jam>().deletes::<profile::Profile>()
+        })
         .saga::<profile::Closure>(profile::Closure::wire)
         .aggregate::<till::Till>(|a| a.handles::<till::Sell>().deletable())
         .compaction::<till::CashUp>(|c| c)

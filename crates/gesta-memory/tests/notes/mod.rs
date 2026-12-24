@@ -254,8 +254,8 @@ impl PolicyOf<Ledger> for Copier {
     }
 }
 
-/// Reads ledger `ops`: a note `erase {id}` erases ledger `id`'s secret notes ([`Erase`]), and
-/// `delete {id}` deletes ledger `id`.
+/// Reads ledger `ops`: a note `erase {id}` erases ledger `id`'s secret notes ([`Erase`]),
+/// `explode {id}` runs [`Explode`] on it, and `delete {id}` deletes it.
 pub struct Janitor;
 
 impl Policy for Janitor {
@@ -274,6 +274,8 @@ impl PolicyOf<Ledger> for Janitor {
         let Noted::Noted { text } = &e.event else { return };
         if let Some(id) = text.strip_prefix("erase ") {
             effects.rewrite::<Erase>(id, &Word { word: "secret".into() });
+        } else if let Some(id) = text.strip_prefix("explode ") {
+            effects.rewrite::<Explode>(id, &Word { word: "secret".into() });
         } else if let Some(id) = text.strip_prefix("delete ") {
             effects.delete::<Ledger>(id);
         }
@@ -333,6 +335,11 @@ impl Sweeper {
     #[reply(delete = Ledger)]
     fn deleted(heard: &mut Heard, id: &str, done: &RewriteDone, _: &mut Steps) {
         heard.0.push(format!("deleted {id}: {} changed", done.changed));
+    }
+
+    #[rejected(delete = Ledger)]
+    fn not_deleted(heard: &mut Heard, id: &str, failed: &RewriteFailure, _: &mut Steps) {
+        heard.0.push(format!("deleting {id} failed: {}", failed.error));
     }
 
     fn act(e: &Envelope<Noted>, steps: &mut Steps) {
@@ -534,7 +541,11 @@ pub fn model_with_janitor(declared: bool) -> Model {
     builder(true)
         .policy::<Janitor>(|p| {
             let p = p.of::<Ledger>();
-            if declared { p.rewrites::<Erase>().deletes::<Ledger>() } else { p }
+            if declared {
+                p.rewrites::<Erase>().rewrites::<Explode>().deletes::<Ledger>()
+            } else {
+                p
+            }
         })
         .build()
         .unwrap()

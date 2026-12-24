@@ -6,7 +6,8 @@
 //! `Profiles` view keeps the boxes, so a revealed read shows what they hold.
 //!
 //! A profile is deletable, and `DropNotes` drops its notes from history. `Close` deletes it
-//! through the `Closer` policy, or through the `Closure` saga, which drops its notes first.
+//! through the `Closer` policy, or through the `Closure` saga, which drops its notes first. Asked
+//! to, either sends it a `Jam` instead, a rewrite that fails.
 
 use gesta_core::{
     Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Policy, PolicyOf, Rewrite,
@@ -34,7 +35,8 @@ pub enum ProfileEvent {
     Left {
         owner: String,
     },
-    /// `how` names who deletes the profile: `policy` ([`Closer`]) or `saga` ([`Closure`]).
+    /// `how` names who deletes the profile: `policy` ([`Closer`]) or `saga` ([`Closure`]). With
+    /// `stuck-policy` or `stuck-saga`, that one sends a [`Jam`] instead.
     Closing {
         how: String,
     },
@@ -213,7 +215,21 @@ impl Rewrite for DropNotes {
     }
 }
 
-/// Deletes a profile that asks to be closed by the policy.
+/// A bug on purpose: a rewrite that panics. It ends failed, and whoever sent it must learn of it.
+pub struct Jam;
+
+impl Rewrite for Jam {
+    const NAME: &'static str = "Jam";
+    type Of = Profile;
+    type Input = ();
+
+    #[allow(clippy::panic)]
+    fn rewrite(_: &Stored<'_, Profile>, _: &()) -> Rewritten<ProfileEvent> {
+        panic!("Jam: a deliberate bug in a rewrite")
+    }
+}
+
+/// Deletes a profile that asks to be closed by the policy, or sends it a rewrite that fails.
 pub struct Closer;
 
 impl Policy for Closer {
@@ -222,8 +238,14 @@ impl Policy for Closer {
 
 impl PolicyOf<Profile> for Closer {
     fn react(e: &Envelope<ProfileEvent>, effects: &mut Effects) {
-        if matches!(&e.event, ProfileEvent::Closing { how } if how == "policy") {
-            effects.delete::<Profile>(&e.stream.id);
+        match &e.event {
+            ProfileEvent::Closing { how } if how == "policy" => {
+                effects.delete::<Profile>(&e.stream.id);
+            }
+            ProfileEvent::Closing { how } if how == "stuck-policy" => {
+                effects.rewrite::<Jam>(&e.stream.id, &());
+            }
+            _ => {}
         }
     }
 }
@@ -243,14 +265,21 @@ impl Closure {
     #[keys(Profile)]
     fn keys(e: &Envelope<ProfileEvent>) -> Keys {
         match &e.event {
-            ProfileEvent::Closing { how } if how == "saga" => Keys::one(&e.stream.id),
+            ProfileEvent::Closing { how } if how == "saga" || how == "stuck-saga" => {
+                Keys::one(&e.stream.id)
+            }
             _ => Keys::none(),
         }
     }
 
     #[start(Profile)]
     fn start(e: &Envelope<ProfileEvent>, steps: &mut Steps) -> Option<Closed> {
-        steps.rewrite::<DropNotes>(&e.stream.id, &());
+        match &e.event {
+            ProfileEvent::Closing { how } if how == "stuck-saga" => {
+                steps.rewrite::<Jam>(&e.stream.id, &());
+            }
+            _ => steps.rewrite::<DropNotes>(&e.stream.id, &()),
+        }
         Some(Closed::default())
     }
 
@@ -275,9 +304,21 @@ impl Closure {
         steps.finish();
     }
 
+    #[rejected(rewrite = Jam)]
+    fn jammed(closed: &mut Closed, _: &str, _: &(), failed: &RewriteFailure, steps: &mut Steps) {
+        closed.heard.push(format!("jammed: {}", failed.error));
+        steps.finish();
+    }
+
     #[reply(delete = Profile)]
     fn deleted(closed: &mut Closed, _: &str, done: &RewriteDone, steps: &mut Steps) {
         closed.heard.push(format!("deleted {}", done.changed));
+        steps.finish();
+    }
+
+    #[rejected(delete = Profile)]
+    fn not_deleted(closed: &mut Closed, _: &str, failed: &RewriteFailure, steps: &mut Steps) {
+        closed.heard.push(format!("deleting failed: {}", failed.error));
         steps.finish();
     }
 }
