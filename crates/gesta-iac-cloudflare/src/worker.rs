@@ -687,6 +687,8 @@ struct Seen {
     tags: Vec<String>,
     observability: bool,
     workers_dev: bool,
+    /// Whether each version has a preview URL on workers.dev. Anything but `false` counts as on.
+    previews: bool,
     /// The version its latest deployment serves: none for a Worker made and never uploaded to.
     version_id: Option<String>,
     /// That version, which holds its bindings and compatibility settings; `null` without one.
@@ -711,6 +713,7 @@ impl Seen {
             tags,
             observability: flag("/observability/enabled"),
             workers_dev: flag("/subdomain/enabled"),
+            previews: previews(worker),
             version_id,
             version,
         }
@@ -720,6 +723,12 @@ impl Seen {
     fn serving(&self) -> Option<&Json> {
         self.version_id.as_ref().map(|_| &self.version)
     }
+}
+
+/// Whether a Worker has preview URLs. Only an explicit `false` says it has none: a Worker
+/// that does not say is treated as having them, and they are turned off.
+fn previews(worker: &Json) -> bool {
+    worker.pointer("/subdomain/previews_enabled") != Some(&Json::Bool(false))
 }
 
 fn unknown(e: &ApiError) -> bool {
@@ -1217,8 +1226,9 @@ impl Provider<WorkerScript> for WorkerScripts {
             classes::mark_committed(&mut records, &namespaces);
         }
 
-        // The workers.dev route, once there is a version to serve on it.
-        if seen.workers_dev != news.workers_dev {
+        // The workers.dev route, once there is a version to serve on it. Preview URLs are never
+        // on: each would serve a version on workers.dev, whatever `workers_dev` says.
+        if seen.workers_dev != news.workers_dev || seen.previews {
             let body = json!({
                 "subdomain": { "enabled": news.workers_dev, "previews_enabled": false },
             });
@@ -1312,6 +1322,15 @@ pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_false_says_a_worker_has_no_preview_urls() {
+        let with = |subdomain: Json| json!({ "name": "w", "subdomain": subdomain });
+        assert!(!previews(&with(json!({ "enabled": true, "previews_enabled": false }))));
+        assert!(previews(&with(json!({ "enabled": false, "previews_enabled": true }))));
+        assert!(previews(&with(json!({ "enabled": false }))));
+        assert!(previews(&json!({ "name": "w" })));
+    }
 
     #[test]
     fn the_served_version_is_the_latest_deployments_largest_share() {

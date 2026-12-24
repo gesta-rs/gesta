@@ -158,7 +158,9 @@ A version's bindings are the whole set. A secret the program no longer declares 
 the version that leaves it out, and a Worker taken over loses the secrets the program does not
 declare.
 
-Last, if the workers.dev route is not as declared, one `PATCH` sets it. With it on, the provider
+Last, if the workers.dev route is not as declared, or the Worker has preview URLs, one `PATCH`
+sets the route and turns preview URLs off. A preview URL serves one version on workers.dev,
+whatever `workers_dev` says, so the provider never leaves them on. With it on, the provider
 reads the account's workers.dev subdomain to build the `url`. An account without a workers.dev
 subdomain fails here; choose one in the Cloudflare dashboard.
 
@@ -258,7 +260,7 @@ Cloudflare has deprecated; a Worker's deployments are not among those.
 | `GET /workers/scripts/{name}/deployments` | read, and before every upload: the version it serves |
 | `GET /workers/workers/{name}/versions/{id}` | read, and before every upload; after an upload of a Worker with a vault |
 | `POST /workers/workers` | the Worker does not exist |
-| `PATCH /workers/workers/{name}` | its tags or observability differ; its workers.dev route differs |
+| `PATCH /workers/workers/{name}` | its tags or observability differ; its workers.dev route differs, or it has preview URLs |
 | `POST /workers/workers/{name}/versions?deploy=true` | every apply |
 | `GET /workers/workers` | nuke |
 | `GET /workers/subdomain` | `workers_dev` is on; cached after the first call |

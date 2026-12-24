@@ -14,7 +14,8 @@ What shipped:
   (`GET /workers/workers/{name}`), its latest deployment and the version that serves; claims it by its
   tags; makes it if it is missing (`POST /workers/workers`, with its five tags and its observability, before
   it has any code); sets tags and observability with one `PATCH` if they differ; posts one version with
-  `deploy=true`; and sets the workers.dev route with one `PATCH` if it differs.
+  `deploy=true`; and sets the workers.dev route with one `PATCH` if it differs, or if the Worker has
+  preview URLs, which the same `PATCH` turns off.
 - **Nothing is sent to the deprecated scripts API**: not the upload, the settings, the subdomain, the
   script list, the secrets route or the delete. A Worker's deployments
   (`GET /workers/scripts/{name}/deployments`) are not deprecated, and are still read.
@@ -42,9 +43,10 @@ What shipped:
   nothing left behind. All eight of the spec's questions answered, and the other bindings after them.
   Findings: `spikes/FINDINGS.md`, "M24.1".
 - **Offline.** `cargo fmt --check`, clippy (native and the wasm crates) and `cargo test --workspace`:
-  1,375 passed, 96 ignored. The site builds, with every internal link valid.
-  - New tests: `gesta-iac-cloudflare` `workers_api` (7), 1 in providers (a vault's first upload after an
-    interrupted create), 3 unit tests (the served version, a module as base64, a hidden body).
+  1,377 passed, 96 ignored. The site builds, with every internal link valid.
+  - New tests: `gesta-iac-cloudflare` `workers_api` (8), 1 in providers (a vault's first upload after an
+    interrupted create), 4 unit tests (the served version, a module as base64, a hidden body, preview
+    URLs).
     One live test, ignored.
   - Changed tests: the root retirement test (below); the drift suite's "code uploaded outside gesta"
     reports `version_id`; three assertions name the new requests.
@@ -63,7 +65,7 @@ What shipped:
 
   - Crash suites: the main script at 65 points (66 sealed), the edge script at 34 (35 sealed), the class
     transfer at 16, Hyperdrive at 20.
-  - Mutation checks, every file restored with a fresh modification time. All 16 are caught:
+  - Mutation checks, every file restored with a fresh modification time. All 18 are caught:
 
     | Broken on purpose | Caught by |
     |---|---|
@@ -83,6 +85,8 @@ What shipped:
     | a JSON body printed whole | `a_request_never_prints_what_its_body_holds` |
     | the claim skipped before a Worker is written to | `a_worker_that_appears_between_plan_and_apply_is_not_overwritten` |
     | a queue's consumer still detaching treated as a failure | `a_delete_waits_for_a_queue_consumer_that_is_still_detaching` (new: nothing covered this retry before) |
+    | preview URLs left on | `preview_urls_turned_on_outside_gesta_are_turned_off_by_the_next_upload` |
+    | a Worker that does not say whether it has preview URLs read as having none | `only_an_explicit_false_says_a_worker_has_no_preview_urls` |
 
 - **Under `wrangler dev`.** Not run: `dev` renders a wrangler config and never calls the provider.
 - **The real account**, 2026-12-23, six stages `smoke-{t,c,o,e,s,v}…`, each destroyed. Afterwards no
@@ -169,6 +173,11 @@ What shipped:
 - **A request's `Debug` would have printed secrets.** `Part` hid a multipart body's bytes; a JSON body
   was printed whole. Nothing in the crate prints a request, but a version made the gap matter.
 - **The retry for a queue consumer that is still detaching had no test.** The mutation check found it.
+- **The first cut could leave preview URLs on.** 0.3 sent `previews_enabled: false` on every apply. The
+  move sent it only when the workers.dev route differed, so a Worker whose previews were on, by a
+  default or by someone's hand, kept them. The commit's security review found it after the live run.
+  The provider now reads `subdomain.previews_enabled` and turns previews off whenever it is not
+  `false`. This fix has run on the fake account only.
 
 ## Known limits
 
@@ -176,6 +185,9 @@ What shipped:
   fake account takes one, and the spike found a version's bindings spelled as the scripts upload's.
 - **A row from 0.3 does not show code uploaded outside gesta** until its next upload records a version
   id. 0.3 saw it by the etag, which the deprecated script list gave.
+- **Preview URLs are not an attribute.** `drift` does not report them turned on outside gesta; the
+  next upload turns them off. On a new Worker the `PATCH` follows the first version, as 0.3's subdomain
+  request followed its upload. Whether Cloudflare makes a Worker with previews on was not read live.
 - **Every upload makes a version**, a repeated one included. Cloudflare keeps the 100 most recent and
   any that is deployed.
 - **Gradual deployments are not modelled.** A deploy always puts its version at 100%. A read of a split

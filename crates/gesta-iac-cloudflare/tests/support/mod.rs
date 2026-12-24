@@ -88,6 +88,8 @@ pub struct Script {
     pub exports: Json,
     pub secrets: BTreeSet<String>,
     pub workers_dev: bool,
+    /// Whether each version has a preview URL on workers.dev.
+    pub previews: bool,
     pub tags: Vec<String>,
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
@@ -108,6 +110,7 @@ impl Script {
             exports: Json::Null,
             secrets: BTreeSet::new(),
             workers_dev: false,
+            previews: false,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             compatibility_date: "2025-01-01".into(),
             compatibility_flags: Vec::new(),
@@ -810,6 +813,7 @@ impl Cloudflare {
                     exports: Json::Null,
                     secrets: BTreeSet::new(),
                     workers_dev: false,
+                    previews: false,
                     tags: Vec::new(),
                     compatibility_date: String::new(),
                     compatibility_flags: Vec::new(),
@@ -1746,6 +1750,8 @@ impl Cloudflare {
             exports: metadata["exports"].clone(),
             secrets,
             workers_dev,
+            // A version leaves a Worker's preview URLs as they are.
+            previews: existing.is_some_and(|s| s.previews),
             tags,
             compatibility_date: metadata["compatibility_date"].as_str().unwrap_or_default().into(),
             compatibility_flags: strings("compatibility_flags"),
@@ -1849,7 +1855,7 @@ fn worker_json(name: &str, script: &Script) -> Json {
         "name": name,
         "tags": script.tags,
         "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
-        "subdomain": { "enabled": script.workers_dev, "previews_enabled": false },
+        "subdomain": { "enabled": script.workers_dev, "previews_enabled": script.previews },
         "logpush": false,
         "tail_consumers": [],
     })
@@ -1865,6 +1871,9 @@ fn patch_worker(script: &mut Script, body: &Json) {
     }
     if let Some(enabled) = body["subdomain"]["enabled"].as_bool() {
         script.workers_dev = enabled;
+    }
+    if let Some(enabled) = body["subdomain"]["previews_enabled"].as_bool() {
+        script.previews = enabled;
     }
 }
 

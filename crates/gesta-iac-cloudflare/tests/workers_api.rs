@@ -249,3 +249,26 @@ fn a_delete_waits_for_a_queue_consumer_that_is_still_detaching() {
         .count();
     assert_eq!(deletes, 4);
 }
+
+#[test]
+fn preview_urls_turned_on_outside_gesta_are_turned_off_by_the_next_upload() {
+    let patches = |world: &World, from: usize| {
+        let requests = world.cloud.requests.borrow();
+        requests[from..].iter().filter(|r| r.starts_with("PATCH /workers/workers/")).count()
+    };
+    let world = World::default();
+    assert!(run(&world.engine(), Some(&site("export default {}"))).unwrap().1.succeeded());
+    let name = world.cloud.script_named("app-test-site");
+
+    // With the route as declared and no preview URLs, an upload sends no `PATCH`.
+    let before = world.cloud.request_count();
+    assert!(run(&world.engine(), Some(&site("export default { a: 1 }"))).unwrap().1.succeeded());
+    assert_eq!(patches(&world, before), 0);
+
+    world.cloud.scripts.borrow_mut().get_mut(&name).unwrap().previews = true;
+    let before = world.cloud.request_count();
+    assert!(run(&world.engine(), Some(&site("export default { a: 2 }"))).unwrap().1.succeeded());
+    assert_eq!(patches(&world, before), 1);
+    let deployed = world.cloud.scripts.borrow()[&name].clone();
+    assert!(!deployed.previews && deployed.workers_dev);
+}
