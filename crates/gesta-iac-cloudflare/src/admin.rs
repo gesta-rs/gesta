@@ -581,11 +581,12 @@ async fn inventory(
             Ok(manifest)
         })
         .transpose()?;
-    let settings = api
-        .call(&Request::get(format!("/workers/scripts/{}/settings", worker.name)))
+    let (_, version) = crate::worker::serving(api, &worker.name)
         .await
-        .map_err(|_| "cannot verify the deployed vault namespace")?;
-    let matches = settings.get("bindings").and_then(Json::as_array).is_some_and(|bindings| {
+        .ok()
+        .flatten()
+        .ok_or("cannot verify the deployed vault namespace")?;
+    let matches = version.get("bindings").and_then(Json::as_array).is_some_and(|bindings| {
         bindings.iter().any(|b| {
             b.get("namespace_id").and_then(Json::as_str) == Some(namespace)
                 && b.get("class_name")

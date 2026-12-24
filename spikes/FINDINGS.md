@@ -218,18 +218,15 @@ Consequences for M15:
 
 ## M24.1: `WorkerScript` on the Workers API ✅ (real account)
 
-Run twice on 2026-12-23 on the real account, with compatibility date 2026-11-01. The spike is the ignored
-test `the_workers_api_carries_what_the_scripts_upload_does` in `crates/gesta-iac-cloudflare/tests/live.rs`.
-It deploys the live suite's counter Worker (JavaScript, one SQLite Durable Object class, one secret) with
-`WorkerScript` as it uploads today, then sends plain requests to the Workers API. For the class lifecycle
-it wraps the transport: each multipart `PUT /workers/scripts/{name}` gesta sends goes out as
+Run twice on 2026-12-23 on the real account, with compatibility date 2026-11-01. The spike was the ignored
+test `the_workers_api_carries_what_the_scripts_upload_does` in `crates/gesta-iac-cloudflare/tests/live.rs`,
+in the commit before M24.1's. M24.1 moved the provider and removed it: the live suite now does the same.
+It deployed the live suite's counter Worker (JavaScript, one SQLite Durable Object class, one secret) with
+`WorkerScript` as 0.2 uploaded (0.3 does the same), then sent plain requests to the Workers API. For the class lifecycle
+it wrapped the transport: each multipart `PUT /workers/scripts/{name}` gesta sent went out as
 `POST /workers/workers` (once) and `POST /workers/workers/{name}/versions?deploy=true`, with the same
 bindings and the same `exports` map. Each run took under 50 s, wrote under 20 Durable Object rows and left
 nothing behind.
-
-```bash
-cargo test -p gesta-iac-cloudflare --test live the_workers_api_carries -- --ignored --nocapture
-```
 
 The spec's eight questions (`docs/superpowers/specs/2026-12-23-m24-cloudflare-coverage-design.md`, Part 2):
 
@@ -259,7 +256,7 @@ The spec's eight questions (`docs/superpowers/specs/2026-12-23-m24-cloudflare-co
    and `startup_time_ms`.
 7. **The scripts upload still works over a Worker the Workers API has versioned.** gesta's own upload
    went through afterwards, the counter kept its count and its namespace id, and `drift` reported
-   nothing. So a stage can move back to 0.2.x.
+   nothing. So a stage can move back to 0.3.x or earlier.
 8. **A delete while a queue consumes the Worker is still refused**: 403 with code 10064 from
    `DELETE /workers/workers/{name}?force=true`. Once the consumer was detached, the first retry
    succeeded.
@@ -296,6 +293,10 @@ out: a D1 database, a queue, an R2 bucket, a KV namespace, a text and a secret, 
 - An update and an unchanged plan behaved as they do on the scripts upload: one new version, then
   nothing to do.
 
-Not covered: Hyperdrive and Secrets Store bindings in a version. M24.1's live rung covers them.
+M24.1's live suite added, with the provider on the Workers API: a version carries a
+`secrets_store_secret` binding; a read of a Worker that does not exist, and of its deployments, is 404
+with code 10007; a Worker with no version lists no deployments, and its `versions/latest` is 404 with
+code 10222; a `PATCH` of `tags` or of `subdomain` changes only that. Not covered: a Hyperdrive binding
+in a version.
 
 M24.1 goes ahead.

@@ -76,7 +76,18 @@
 //!   --nocapture
 //! ```
 //!
-//! `nothing_is_left_under_the_prefixes` lists scripts, D1 databases, queues, R2 buckets, KV
+//! `workers_made_before_their_first_version_on_cloudflare` makes one Worker through the Workers
+//! API with the stage's tags and no version, and uploads another through the scripts API as 0.3
+//! did. A deploy takes both and posts a version to each, and each stays the Worker it was. A tag
+//! added and workers.dev turned off outside gesta are found by drift and repaired. It prints
+//! what Cloudflare answers for a Worker that does not exist and for one with no version. No
+//! Durable Object rows. About half a minute.
+//!
+//! ```text
+//! cargo test -p gesta-iac-cloudflare --test live workers_made -- --ignored --nocapture
+//! ```
+//!
+//! `nothing_is_left_under_the_prefixes` lists Workers, D1 databases, queues, R2 buckets, KV
 //! namespaces, custom domains, Hyperdrive configs and Durable Object namespaces whose names start with one of
 //! `GESTA_LIVE_PREFIXES` (comma-separated; each must start with `bank-`, `bank-ops-`, `smoke-` or
 //! `gesta-state-`), and fails if any remain. It reads only.
@@ -99,8 +110,8 @@ use gesta_iac::{
 };
 use gesta_iac_cloudflare::{
     Api, ApiError, Body, ConsumerSettings, CustomDomain, D1Database, Http, Hyperdrive, KvNamespace,
-    Module, Origin, Part, Queue, QueueConsumer, R2Bucket, Request, Response, Route, SecretsStore,
-    StoreSecret, Transport, WorkerScript, providers,
+    Method, Module, Origin, Part, Queue, QueueConsumer, R2Bucket, Request, Response, Route,
+    SecretsStore, StoreSecret, Transport, WorkerScript, providers,
 };
 use serde_json::{Value as Json, json};
 
@@ -240,7 +251,7 @@ fn fetch_until(url: &str, token: &str, version: &str) -> Result<Json, String> {
 async fn leftovers(api: &Api, prefix: &str) -> Vec<String> {
     let mut names = Vec::new();
     for (path, key) in [
-        ("/workers/scripts", "id"),
+        ("/workers/workers", "name"),
         ("/d1/database", "name"),
         ("/queues", "queue_name"),
         ("/hyperdrive/configs", "name"),
@@ -672,7 +683,7 @@ fn classes_program(phase: u32, access: &Secret) -> impl Fn(&mut Stack) + '_ {
 }
 
 /// Wraps the real transport and keeps what Cloudflare answered to each Worker upload (a
-/// multipart `PUT /workers/scripts/{name}`): its `exports_reconciliation`, or its errors.
+/// `POST /workers/workers/{name}/versions`): its `exports_reconciliation`, or its errors.
 struct Uploads {
     http: Http,
     answers: Rc<RefCell<Vec<String>>>,
@@ -682,11 +693,11 @@ impl Transport for Uploads {
     fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
         Box::pin(async move {
             let answer = self.http.send(request).await;
-            let upload = matches!(request.body, Body::Multipart(_))
-                && request.path.starts_with("/workers/scripts/")
-                && request.path.matches('/').count() == 3;
+            let upload = matches!(request.body, Body::Json(_))
+                && request.path.starts_with("/workers/workers/")
+                && request.path.ends_with("/versions");
             if let (true, Ok(response)) = (upload, &answer) {
-                let script = request.path.rsplit('/').next().unwrap_or_default();
+                let script = request.path.split('/').nth(3).unwrap_or_default();
                 let reconciliation = response.body.pointer("/result/exports_reconciliation");
                 let errors = response.body.get("errors").cloned().unwrap_or(Json::Null);
                 self.answers.borrow_mut().push(format!(
@@ -1279,7 +1290,7 @@ async fn edge_zone_checks(
     let route = attrs_of::<Route>(engine, stage).await.ok_or("no route in the state")?;
     let (name, route_id) =
         (worker["name"].as_str().unwrap_or_default(), route["id"].as_str().unwrap_or_default());
-    let delete = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
+    let delete = Request::delete(format!("/workers/workers/{name}")).query("force", "true");
     println!("7j. the Worker deleted under them: {}", codes(&api.send(&delete).await, shown));
     let orphan = api.send(&Request::get(format!("{routes}/{route_id}")).zoned()).await;
     println!("    its route, read by id: {}", codes(&orphan, shown));
@@ -1351,786 +1362,194 @@ async fn a_namespace_a_route_and_a_custom_domain_on_cloudflare() {
     println!("9. nothing left under {prefix}");
 }
 
-// ---- M24.1's spike: `WorkerScript` on the Workers API
-//
-// Throwaway. It answers the eight questions of M24's spec (Part 2) on the real account, and is
-// replaced by M24.1's live tests or removed with its record.
+// ---- Workers made before gesta's first version of them
 
-/// A JSON object's keys: an answer's shape without its values.
-fn keys(json: &Json) -> Vec<&str> {
-    json.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default()
-}
-
-/// Each binding of a version as its type, its name and the fields it carries. Never a value: a
-/// `secret_text` binding has one.
-fn bindings_shape(version: &Json) -> Vec<String> {
-    let bindings = version["bindings"].as_array().into_iter().flatten();
-    bindings
-        .map(|b| {
-            let text = |key: &str| b[key].as_str().unwrap_or("?").to_owned();
-            format!("{} {} {:?}", text("type"), text("name"), keys(b))
-        })
-        .collect()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-/// A version's JSON body: one module, `index.js`, and `more`.
-fn version_body(code: &str, bindings: Json, more: Vec<Json>) -> Json {
-    let mut modules = vec![json!({
-        "name": "index.js",
-        "content_type": "application/javascript+module",
-        "content_base64": base64(code.as_bytes()),
-    })];
-    modules.extend(more);
-    json!({
-        "main_module": "index.js",
-        "compatibility_date": "2026-11-01",
-        "modules": modules,
-        "bindings": bindings,
-        "exports": { "Counter": { "type": "durable-object", "storage": "sqlite" } },
-    })
-}
-
-/// The id of the Durable Object namespace `script` hosts for `class`.
-async fn namespace_id(api: &Api, script: &str, class: &str) -> Option<String> {
-    let namespaces = api.list(&Request::get("/workers/durable_objects/namespaces")).await.ok()?;
-    let found = namespaces.iter().find(|n| n["script"] == script && n["class"] == class)?;
-    found["id"].as_str().map(str::to_owned)
-}
-
-/// The version serving `script`, by its latest deployment.
-async fn deployed_version(api: &Api, script: &str) -> Option<String> {
-    let path = format!("/workers/scripts/{script}/deployments");
-    let body = api.send(&Request::get(path)).await.ok()?;
-    body.pointer("/result/deployments/0/versions/0/version_id")?.as_str().map(str::to_owned)
-}
-
-/// Fetch `url` until it answers as `version` under one of `tokens`: which, and the answer.
-fn answers_under(url: &str, tokens: &[&str], version: &str) -> Option<(usize, Json)> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into();
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(60) {
-        for (index, token) in tokens.iter().enumerate() {
-            let call = agent.get(url).header("authorization", format!("Bearer {token}")).call();
-            if let Ok(response) = call
-                && response.status().as_u16() == 200
-                && let Ok(text) = response.into_body().read_to_string()
-                && let Ok(json) = serde_json::from_str::<Json>(&text)
-                && json["version"] == version
-            {
-                return Some((index, json));
-            }
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    None
-}
-
-/// [`deploy`], without its panics: the spike must reach its cleanup whatever is refused.
-async fn try_deploy(
-    engine: &Engine<&MemoryStore>,
-    stage: &StageId,
-    program: Option<&dyn Fn(&mut Stack)>,
-) -> Result<(Plan, Report), String> {
-    let session = engine.open(stage).await.map_err(|e| e.to_string())?;
-    let plan = match program {
-        Some(program) => {
-            let mut stack = session.stack().await;
-            program(&mut stack);
-            session.plan(&stack).await.map_err(|e| e.to_string())?
-        }
-        None => session.plan_destroy().await.map_err(|e| e.to_string())?,
-    };
-    println!("{plan}");
-    let report = session.apply(&plan).await.map_err(|e| e.to_string())?;
-    for step in report.changes() {
-        println!("  {:<28} {}  {:?}", step.action.to_string(), step.fqn, step.result);
-    }
-    Ok((plan, report))
-}
-
-/// One Worker, `api`, with the counter class, as gesta uploads it today.
-fn spike_program<'a>(label: &'a str, access: &'a Secret) -> impl Fn(&mut Stack) + 'a {
-    move |stack: &mut Stack| {
-        let code = counter_js("Counter", label);
-        let api = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
-            .durable_object("COUNTER", "Counter")
-            .secret("ACCESS", access.clone())
-            .workers_dev(true);
-        let api = stack.add("api", api);
-        stack.output("url", api.output::<String>("url"));
-    }
-}
-
-/// Questions 1 and 3 to 7: a Worker the scripts API made, driven through the Workers API with
-/// plain requests, then uploaded by gesta again.
-async fn spike_plain(
-    api: &Api,
-    engine: &Engine<&MemoryStore>,
-    stage: &StageId,
-    access: &Secret,
-    token: &str,
-    answers: &RefCell<Vec<String>>,
-) -> Result<(), String> {
-    let first = spike_program("gesta first", access);
-    let (_, report) = try_deploy(engine, stage, Some(&first)).await?;
-    if !report.succeeded() {
-        return Err(format!("the first deploy failed: {report:#?}"));
-    }
-    answers.borrow_mut().clear();
-    let url = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
-    let before = fetch_until(&url, token, "gesta first")?;
-    let worker = attrs_of::<WorkerScript>(engine, stage).await.ok_or("no Worker in the state")?;
-    let name = worker["name"].as_str().ok_or("no name")?.to_owned();
-    let namespace = namespace_id(api, &name, "Counter").await;
-    let at = format!("/workers/workers/{name}");
-
-    // 1. Is it there, with its tags?
-    let seen = api.send(&Request::get(&at)).await;
-    println!("1a. a scripts-API Worker read at /workers/workers/{{name}}: {}", codes(&seen, None));
-    let seen = seen.map_err(|e| e.to_string())?;
-    let tags = seen["result"]["tags"].clone();
-    println!("    fields {:?}", keys(&seen["result"]));
-    println!("    tags {tags}");
-    println!(
-        "    subdomain fields {:?}, enabled {}; observability {}",
-        keys(&seen["result"]["subdomain"]),
-        seen["result"]["subdomain"]["enabled"],
-        seen["result"]["observability"]
-    );
-    let id = seen["result"]["id"].as_str().unwrap_or_default().to_owned();
-    let by_id = api.send(&Request::get(format!("/workers/workers/{id}"))).await;
-    println!("    read by its id: {}", codes(&by_id, None));
-
-    // 6. What a version read reports.
-    let deployed = deployed_version(api, &name).await;
-    println!("6a. the scripts upload left a deployed version: {}", deployed.is_some());
-    if let Some(version) = &deployed {
-        let read = api.send(&Request::get(format!("{at}/versions/{version}"))).await;
-        println!("6b. that version read: {}", codes(&read, None));
-        if let Ok(body) = &read {
-            let result = &body["result"];
-            println!("    fields {:?}", keys(result));
-            println!("    bindings {:?}", bindings_shape(result));
-            println!(
-                "    number {}, source {}, migration_tag {}, exports {}",
-                result["number"], result["source"], result["migration_tag"], result["exports"]
-            );
-        }
-    }
-
-    // 1 and 3. A version with the class's binding and no secret.
-    let counter = json!([
-        { "type": "durable_object_namespace", "name": "COUNTER", "class_name": "Counter" }
-    ]);
-    let mut bare = version_body(&counter_js("Counter", "spike v1"), counter.clone(), Vec::new());
-    if let Some(body) = bare.as_object_mut() {
-        body.remove("exports");
-    }
-    let refused = api.send(&Request::post(format!("{at}/versions"), bare)).await;
-    println!("1b0. a version with no `exports`, not deployed: {}", codes(&refused, None));
-    let body = version_body(&counter_js("Counter", "spike v2"), counter.clone(), Vec::new());
-    let posted =
-        api.send(&Request::post(format!("{at}/versions"), body).query("deploy", "true")).await;
-    println!("1b. a version posted with deploy=true: {}", codes(&posted, None));
-    let posted = posted.map_err(|e| e.to_string())?;
-    let result = &posted["result"];
-    println!("    fields {:?}", keys(result));
-    println!(
-        "    number {}, source {}, migration_tag {}, exports_reconciliation {}",
-        result["number"],
-        result["source"],
-        result["migration_tag"],
-        result["exports_reconciliation"]
-    );
-    println!("    bindings {:?}", bindings_shape(result));
-    let version = result["id"].as_str().unwrap_or_default().to_owned();
-    let serving = deployed_version(api, &name).await;
-    println!("    deployed by the same call: {}", serving.as_deref() == Some(version.as_str()));
-    if serving.as_deref() != Some(version.as_str()) {
-        let deployment = json!({
-            "strategy": "percentage",
-            "versions": [{ "version_id": version, "percentage": 100 }],
-        });
-        let path = format!("/workers/scripts/{name}/deployments");
-        let made = api.send(&Request::post(path, deployment)).await;
-        println!("    deployed by its own request: {}", codes(&made, None));
-    }
-    let Some((which, after)) = answers_under(&url, &[token, "undefined"], "spike v2") else {
-        return Err("the version never served".into());
-    };
-    println!(
-        "1c. the count went {} -> {}; the namespace id stayed: {}",
-        before["n"],
-        after["n"],
-        namespace.is_some() && namespace_id(api, &name, "Counter").await == namespace
-    );
-    println!("3.  a secret the version left out was {}", ["kept", "dropped"][which]);
-    if which == 1 {
-        let mut bindings = counter.clone();
-        if let Some(list) = bindings.as_array_mut() {
-            list.push(json!({ "type": "secret_text", "name": "ACCESS", "text": token }));
-        }
-        let body = version_body(&counter_js("Counter", "spike v3"), bindings, Vec::new());
-        let again =
-            api.send(&Request::post(format!("{at}/versions"), body).query("deploy", "true")).await;
-        println!("    a version carrying the secret: {}", codes(&again, None));
-        fetch_until(&url, token, "spike v3")?;
-    }
-
-    // 5. Tags after a version, and a PATCH of one field.
-    let now = api.send(&Request::get(&at)).await.map_err(|e| e.to_string())?;
-    println!("5a. the tags survived the version: {}", now["result"]["tags"] == tags);
-    let listed = api.list(&Request::get("/workers/scripts")).await.map_err(|e| e.to_string())?;
-    let script = listed.iter().find(|s| s["id"] == name.as_str());
-    println!(
-        "    the scripts list still holds it: {}, with an etag: {}",
-        script.is_some(),
-        script.is_some_and(|s| s["etag"].is_string())
-    );
-    let patch = json!({ "observability": { "enabled": true } });
-    let patched = api.send(&Request::patch(&at, patch)).await;
-    println!("5b. a PATCH of observability alone: {}", codes(&patched, None));
-    let now = api.send(&Request::get(&at)).await.map_err(|e| e.to_string())?;
-    println!(
-        "    tags kept: {}; subdomain still enabled: {}; observability {}",
-        now["result"]["tags"] == tags,
-        now["result"]["subdomain"]["enabled"],
-        now["result"]["observability"]
-    );
-    let settings = api.send(&Request::get(format!("/workers/scripts/{name}/settings"))).await;
-    if let Ok(settings) = &settings {
-        let result = &settings["result"];
-        println!(
-            "    the scripts API's settings now: tags kept {}, observability {}",
-            result["tags"] == tags,
-            result["observability"]
-        );
-    }
-
-    // 4. The bank's size: 1.5 MB of module, 2 MB as base64. Not deployed.
-    let blob = json!({
-        "name": "blob.bin",
-        "content_type": "application/octet-stream",
-        "content_base64": base64(&vec![b'x'; 1_500_000]),
-    });
-    let body = version_body(&counter_js("Counter", "spike big"), counter, vec![blob]);
-    let size = body.to_string().len();
-    let big = api.send(&Request::post(format!("{at}/versions"), body)).await;
-    println!("4.  a version of {size} bytes of JSON, not deployed: {}", codes(&big, None));
-
-    // 7. gesta's own upload over a Worker the Workers API has versioned.
-    let again = spike_program("gesta again", access);
-    let (_, report) = try_deploy(engine, stage, Some(&again)).await?;
-    for answer in answers.borrow_mut().drain(..) {
-        println!("7a. gesta's scripts upload afterwards: {answer}");
-    }
-    if !report.succeeded() {
-        return Err(format!("7. gesta could not upload again: {report:#?}"));
-    }
-    let last = fetch_until(&url, token, "gesta again")?;
-    println!(
-        "7b. it served, the count at {}; the namespace id stayed: {}",
-        last["n"],
-        namespace.is_some() && namespace_id(api, &name, "Counter").await == namespace
-    );
-    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
-    println!("7c. drift right after it: exit code {}", drift.exit_code());
-    Ok(())
-}
-
-/// Question 8: a Worker deleted through the Workers API while its queue consumer detaches.
-async fn spike_queue(
-    api: &Api,
-    engine: &Engine<&MemoryStore>,
-    stage: &StageId,
-) -> Result<(), String> {
-    let program = |stack: &mut Stack| {
-        let jobs = stack.add("jobs", Queue::default());
-        let worker = WorkerScript::new(Module::text("index.js", OPS_WORKER_JS), "2026-11-01");
-        let worker = stack.add("worker", worker);
-        stack.add("consumer", QueueConsumer::new(&jobs, &worker));
-    };
-    let (_, report) = try_deploy(engine, stage, Some(&program)).await?;
-    if !report.succeeded() {
-        return Err(format!("the queue stack failed: {report:#?}"));
-    }
-    let worker = attrs_of::<WorkerScript>(engine, stage).await.ok_or("no Worker in the state")?;
-    let consumer = attrs_of::<QueueConsumer>(engine, stage).await.ok_or("no consumer")?;
-    let name = worker["name"].as_str().unwrap_or_default();
-    let (queue, id) = (
-        consumer["queue_id"].as_str().unwrap_or_default(),
-        consumer["id"].as_str().unwrap_or_default(),
-    );
-    let delete = Request::delete(format!("/workers/workers/{name}")).query("force", "true");
-    let consumed = api.send(&delete).await;
-    println!("8a. deleted while a queue consumes it: {}", codes(&consumed, None));
-    if consumed.is_ok() {
-        return Ok(());
-    }
-    let detached = api.send(&Request::delete(format!("/queues/{queue}/consumers/{id}"))).await;
-    println!("8b. the consumer detached: {}", codes(&detached, None));
-    for attempt in 1..=8 {
-        let gone = api.send(&delete).await;
-        println!("8c. deleted right after, try {attempt}: {}", codes(&gone, None));
-        if gone.is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    Ok(())
-}
-
-/// Sends gesta's Worker upload (a multipart `PUT /workers/scripts/{name}`) through the Workers
-/// API instead: the Worker made once with its tags, then a version posted with `deploy=true`.
-/// Every other request goes through unchanged. Keeps each translated upload's answer.
-struct ViaVersions {
-    http: Http,
-    answers: Rc<RefCell<Vec<String>>>,
-}
-
-impl ViaVersions {
-    async fn translated(&self, name: &str, parts: &[Part]) -> Result<Response, String> {
-        let mut metadata = Json::Null;
-        let mut modules = Vec::new();
-        for part in parts {
-            if part.name == "metadata" {
-                metadata = serde_json::from_slice(&part.bytes).map_err(|e| e.to_string())?;
-            } else {
-                modules.push(json!({
-                    "name": part.name,
-                    "content_type": part.content_type,
-                    "content_base64": base64(&part.bytes),
-                }));
-            }
-        }
-        let at = format!("/workers/workers/{name}");
-        let found = self.http.send(&Request::get(&at)).await?;
-        if found.status == 404 {
-            let worker = json!({
-                "name": name,
-                "tags": metadata["tags"],
-                "observability": metadata["observability"],
-            });
-            let made = self.http.send(&Request::post("/workers/workers", worker)).await?;
-            self.answers.borrow_mut().push(format!(
-                "{name}: POST /workers/workers HTTP {} errors={}",
-                made.status, made.body["errors"]
-            ));
-            if made.status >= 400 {
-                return Ok(made);
-            }
-        }
-        let mut version = json!({
-            "main_module": metadata["main_module"],
-            "compatibility_date": metadata["compatibility_date"],
-            "compatibility_flags": metadata["compatibility_flags"],
-            "bindings": metadata["bindings"],
-            "modules": modules,
-        });
-        if let (Some(body), Some(exports)) = (version.as_object_mut(), metadata.get("exports")) {
-            body.insert("exports".into(), exports.clone());
-        }
-        let request =
-            Request::post(format!("{at}/versions"), version.clone()).query("deploy", "true");
-        let mut answer = self.http.send(&request).await?;
-        let d1 = |b: &Json| b["type"] == "d1" && b.get("database_id").is_some();
-        if answer.status >= 400 && version["bindings"].as_array().is_some_and(|b| b.iter().any(d1))
-        {
-            self.answers.borrow_mut().push(format!(
-                "{name}: POST versions?deploy=true with a D1 `database_id` HTTP {} errors={}",
-                answer.status, answer.body["errors"]
-            ));
-            for binding in version["bindings"].as_array_mut().into_iter().flatten() {
-                if let Some(fields) = binding.as_object_mut().filter(|f| f["type"] == "d1")
-                    && let Some(id) = fields.remove("database_id")
-                {
-                    fields.insert("id".into(), id);
-                }
-            }
-            let request = Request::post(format!("{at}/versions"), version).query("deploy", "true");
-            answer = self.http.send(&request).await?;
-        }
-        self.answers.borrow_mut().push(format!(
-            "{name}: POST versions?deploy=true HTTP {} exports sent={} exports_reconciliation={} \
-             errors={}",
-            answer.status,
-            metadata.get("exports").cloned().unwrap_or(Json::Null),
-            answer.body.pointer("/result/exports_reconciliation").cloned().unwrap_or(Json::Null),
-            answer.body.get("errors").cloned().unwrap_or(Json::Null),
-        ));
-        Ok(answer)
-    }
-}
-
-impl Transport for ViaVersions {
-    fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
-        Box::pin(async move {
-            let upload = request.path.starts_with("/workers/scripts/")
-                && request.path.matches('/').count() == 3;
-            match &request.body {
-                Body::Multipart(parts) if upload => {
-                    let name = request.path.rsplit('/').next().unwrap_or_default();
-                    self.translated(name, parts).await
-                }
-                _ => self.http.send(request).await,
-            }
-        })
-    }
-
-    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()> {
-        Box::pin(tokio::time::sleep(duration))
-    }
-}
-
-/// Two classes, each bound; without `extra`, the second is gone from the code.
-fn two_classes_js(extra: bool, version: &str) -> String {
-    let second = if extra {
-        "export class Extra extends DurableObject {\n  async fetch() { return new Response(\"extra\"); }\n}\n"
-    } else {
-        ""
-    };
-    format!("{second}{}", counter_js("Counter", version))
-}
-
-/// `lone` hosts `Counter` and `Extra`, then deletes `Extra`.
-fn delete_program(phase: u32, access: &Secret) -> impl Fn(&mut Stack) + '_ {
-    move |stack: &mut Stack| {
-        let code = two_classes_js(phase == 0, &format!("delete {phase}"));
-        let mut lone = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
-            .durable_object("COUNTER", "Counter")
-            .secret("ACCESS", access.clone())
-            .workers_dev(true);
-        lone = if phase == 0 {
-            lone.durable_object("EXTRA", "Extra")
-        } else {
-            lone.delete_class("Extra")
-        };
-        let lone = stack.add("lone", lone);
-        stack.output("url", lone.output::<String>("url"));
-    }
-}
-
-/// Question 2: gesta's class lifecycle, every upload a version. A first upload that makes a
-/// class and binds it, an aliased rename, a transfer, then a delete.
-async fn spike_classes(
-    engine: &Engine<&MemoryStore>,
-    stages: [&StageId; 2],
-    access: &Secret,
-    token: &str,
-    answers: &RefCell<Vec<String>>,
-) -> Result<(), String> {
-    let lifecycle = async {
-        let mut counts: Vec<u64> = Vec::new();
-        for (phase, deploys) in [(0, 1), (1, 3), (2, 3)] {
-            let program = classes_program(phase, access);
-            for deploy_number in 1..=deploys {
-                let outcome = try_deploy(engine, stages[0], Some(&program)).await;
-                for answer in answers.borrow_mut().drain(..) {
-                    println!("  phase {phase}, deploy {deploy_number}: {answer}");
-                }
-                let (_, report) = outcome?;
-                if !report.succeeded() {
-                    return Err(format!("phase {phase}, deploy {deploy_number} failed"));
-                }
-                let url = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
-                let answer = fetch_until(&url, token, &format!("phase {phase}"))?;
-                let n = answer["n"].as_u64().ok_or(format!("no count: {answer}"))?;
-                if counts.last().is_some_and(|last| n <= *last) {
-                    return Err(format!("the counter lost its data: {counts:?} then {n}"));
-                }
-                counts.push(n);
-            }
-        }
-        Ok(counts)
-    }
-    .await;
-    println!("2a. create, rename and transfer through versions; the counts: {lifecycle:?}");
-    let lifecycle = lifecycle.map(|_| ());
-
-    let mut counts = Vec::new();
-    for phase in [0, 1, 1] {
-        let program = delete_program(phase, access);
-        let outcome = try_deploy(engine, stages[1], Some(&program)).await;
-        for answer in answers.borrow_mut().drain(..) {
-            println!("  delete {phase}: {answer}");
-        }
-        let (_, report) = outcome?;
-        if !report.succeeded() {
-            return Err(format!("2b. the delete's phase {phase} failed: {report:#?}"));
-        }
-        let url = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
-        let answer = fetch_until(&url, token, &format!("delete {phase}"))?;
-        counts.push(answer["n"].as_u64().unwrap_or_default());
-    }
-    println!("2b. a class deleted through a version; the other class's counts: {counts:?}");
-    lifecycle
-}
-
-/// A Worker that uses each of its bindings once, without writing.
-fn bindings_js(version: &str) -> String {
+/// A Worker that answers its version to anyone: it holds nothing.
+fn plain_js(version: &str) -> String {
     format!(
-        r#"const tried = async (use) => {{
-  try {{ return {{ ok: true, got: await use() }}; }} catch (e) {{ return {{ ok: false, error: String(e) }}; }}
-}};
-export default {{
-  async fetch(request, env) {{
-    if (request.headers.get("authorization") !== `Bearer ${{env.ACCESS}}`) {{
-      return new Response("unauthorized", {{ status: 401 }});
-    }}
-    return Response.json({{
-      version: "{version}",
-      db: await tried(() => env.DB.prepare("select 1 as one").first("one")),
-      cache: await tried(() => env.CACHE.get("absent")),
-      files: await tried(() => env.FILES.head("absent")),
-      jobs: typeof env.JOBS?.send,
-      greeting: env.GREETING ?? null,
-    }});
-  }},
-}};
-"#
+        "export default {{ fetch() {{ return Response.json({{ version: \"{version}\" }}); }} }};\n"
     )
 }
 
-/// A database, a queue, a bucket, a namespace and a Worker that binds each, with a text and a
-/// secret.
-fn bindings_program<'a>(version: &'a str, access: &'a Secret) -> impl Fn(&mut Stack) + 'a {
+fn made_program(bare: &str, old: &str, version: &str) -> impl Fn(&mut Stack) {
+    let (bare, old, version) = (bare.to_owned(), old.to_owned(), version.to_owned());
     move |stack: &mut Stack| {
-        let db = stack.add("db", D1Database::default());
-        let jobs = stack.add("jobs", Queue::default());
-        let files = stack.add("files", R2Bucket::default());
-        let cache = stack.add("cache", KvNamespace::new());
-        let worker =
-            WorkerScript::new(Module::text("index.js", bindings_js(version)), "2026-11-01")
-                .d1("DB", &db)
-                .queue("JOBS", &jobs)
-                .r2("FILES", &files)
-                .kv("CACHE", &cache)
-                .var("GREETING", "hello")
-                .secret("ACCESS", access.clone())
-                .workers_dev(true);
-        let worker = stack.add("worker", worker);
-        stack.output("url", worker.output::<String>("url"));
+        for (id, name) in [("bare", &bare), ("old", &old)] {
+            let worker =
+                WorkerScript::new(Module::text("index.js", plain_js(&version)), "2026-11-01")
+                    .name(name.clone())
+                    .workers_dev(true);
+            let worker = stack.add(id, worker);
+            stack.output(id, worker.output::<String>("url"));
+        }
     }
 }
 
-/// Each binding of `bindings` whole, but never a secret's text.
-fn bindings_whole(bindings: &Json) -> Vec<String> {
-    let mut lines: Vec<String> = bindings
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|b| {
-            let mut shown = b.clone();
-            if let Some(fields) = shown.as_object_mut().filter(|f| f["type"] == "secret_text") {
-                fields.remove("text");
-            }
-            shown.to_string()
-        })
-        .collect();
-    lines.sort();
-    lines
+/// A Worker's id, tags and whether workers.dev is on, as the Workers API reports them.
+async fn worker_now(api: &Api, name: &str) -> Result<(String, Vec<String>, bool), String> {
+    let worker = api
+        .send(&Request::get(format!("/workers/workers/{name}")))
+        .await
+        .map_err(|e| e.to_string())?;
+    let worker = &worker["result"];
+    let tags = worker["tags"].as_array().cloned().unwrap_or_default();
+    Ok((
+        worker["id"].as_str().unwrap_or_default().to_owned(),
+        tags.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
+        worker["subdomain"]["enabled"] == true,
+    ))
 }
 
-/// What the spike's eight questions left out: the other bindings in a version, as gesta spells
-/// them, and as a version read and the scripts API's settings report them afterwards.
-async fn spike_bindings(
+async fn made_checks(
     api: &Api,
-    versions: &Engine<&MemoryStore>,
+    engine: &Engine<&MemoryStore>,
     stage: &StageId,
-    access: &Secret,
-    token: &str,
-    answers: &RefCell<Vec<String>>,
+    prefix: &str,
 ) -> Result<(), String> {
-    let first = bindings_program("bindings 1", access);
-    let outcome = try_deploy(versions, stage, Some(&first)).await;
-    for answer in answers.borrow_mut().drain(..) {
-        println!("10a. gesta's bindings in a version: {answer}");
-    }
-    let (_, report) = outcome?;
-    if !report.succeeded() {
-        return Err(format!("the deploy through versions failed: {report:#?}"));
-    }
-    let url = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
-    println!("10b. the Worker used each binding: {}", fetch_until(&url, token, "bindings 1")?);
+    let (bare, old) = (format!("{prefix}bare"), format!("{prefix}old"));
+    let marks =
+        json!(["gesta", format!("gesta:stack:{STACK}"), format!("gesta:stage:{}", stage.stage())]);
 
-    let worker = attrs_of::<WorkerScript>(versions, stage).await.ok_or("no Worker in the state")?;
-    let name = worker["name"].as_str().ok_or("no name")?.to_owned();
-    println!("10c. the bindings gesta stored:");
-    for binding in worker["bindings"].as_array().into_iter().flatten() {
-        println!("      {binding}");
-    }
-    let version = deployed_version(api, &name).await.ok_or("no deployed version")?;
-    let at = format!("/workers/workers/{name}");
-    let read = api.send(&Request::get(format!("{at}/versions/{version}"))).await;
-    println!("10d. the deployed version read: {}", codes(&read, None));
-    let read = read.map_err(|e| e.to_string())?;
-    for line in bindings_whole(&read["result"]["bindings"]) {
-        println!("      {line}");
-    }
+    let nobody = format!("{prefix}nobody");
+    let read = api.send(&Request::get(format!("/workers/workers/{nobody}"))).await;
+    println!("1. a read of a Worker that does not exist: {}", codes(&read, None));
+    let read = api.send(&Request::get(format!("/workers/scripts/{nobody}/deployments"))).await;
+    println!("   its deployments: {}", codes(&read, None));
+
+    // A Worker with no version: a create that stopped before its first upload.
+    let made =
+        api.send(&Request::post("/workers/workers", json!({ "name": bare, "tags": marks }))).await;
+    println!("2. a Worker made with the stage's tags and no version: {}", codes(&made, None));
+    made.map_err(|e| e.to_string())?;
+    let deployments = api.send(&Request::get(format!("/workers/scripts/{bare}/deployments"))).await;
     println!(
-        "      compatibility_date {}, compatibility_flags {}, main_module {}, modules {}",
-        read["result"]["compatibility_date"],
-        read["result"]["compatibility_flags"],
-        read["result"]["main_module"],
-        read["result"]["modules"]
+        "   its deployments: {}, {} listed",
+        codes(&deployments, None),
+        deployments
+            .as_ref()
+            .ok()
+            .and_then(|d| d["result"]["deployments"].as_array().map(Vec::len))
+            .map_or("none".to_owned(), |n| n.to_string()),
     );
-    let settings = api.send(&Request::get(format!("/workers/scripts/{name}/settings"))).await;
-    println!("10e. the scripts API's settings of it: {}", codes(&settings, None));
-    if let Ok(settings) = &settings {
-        for line in bindings_whole(&settings["result"]["bindings"]) {
-            println!("      {line}");
-        }
-    }
-    let drift = versions.drift(stage, &[]).await.map_err(|e| e.to_string())?;
-    println!("10f. drift, read through the scripts API: exit code {}", drift.exit_code());
+    let latest = api.send(&Request::get(format!("/workers/workers/{bare}/versions/latest"))).await;
+    println!("   its latest version: {}", codes(&latest, None));
 
-    // The same bindings as the version read spells them, sent back in a new version.
-    let mut bindings = read["result"]["bindings"].clone();
-    for binding in bindings.as_array_mut().into_iter().flatten() {
-        if let Some(fields) = binding.as_object_mut().filter(|f| f["type"] == "secret_text") {
-            fields.insert("text".into(), json!(token));
-        }
-    }
-    let mut body = version_body(&bindings_js("bindings 2"), bindings, Vec::new());
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("exports");
-    }
-    let again =
-        api.send(&Request::post(format!("{at}/versions"), body).query("deploy", "true")).await;
-    println!("10g. a version with the bindings as a read spells them: {}", codes(&again, None));
-    if again.is_ok() {
-        println!("      it used each binding: {}", fetch_until(&url, token, "bindings 2")?);
-    }
-
-    // A second upload by gesta: an update through a version, then nothing to do.
-    let second = bindings_program("bindings 3", access);
-    let outcome = try_deploy(versions, stage, Some(&second)).await;
-    for answer in answers.borrow_mut().drain(..) {
-        println!("10h. gesta's update through a version: {answer}");
-    }
-    let (_, report) = outcome?;
-    if !report.succeeded() {
-        return Err(format!("the update through versions failed: {report:#?}"));
-    }
-    println!("      it used each binding: {}", fetch_until(&url, token, "bindings 3")?);
-    let (plan, _) = try_deploy(versions, stage, Some(&second)).await?;
-    let s = plan.summary();
+    // A Worker as 0.3 uploaded one: the scripts API's multipart upload, with the stage's tags.
+    let metadata = json!({
+        "main_module": "index.js",
+        "compatibility_date": "2026-11-01",
+        "bindings": [],
+        "tags": marks,
+        "observability": { "enabled": true },
+    });
+    let parts = vec![
+        Part {
+            name: "metadata".into(),
+            file_name: None,
+            content_type: "application/json".into(),
+            bytes: metadata.to_string().into_bytes(),
+        },
+        Part {
+            name: "index.js".into(),
+            file_name: Some("index.js".into()),
+            content_type: "application/javascript+module".into(),
+            bytes: plain_js("v0").into_bytes(),
+        },
+    ];
+    let upload = Request::multipart(Method::Put, format!("/workers/scripts/{old}"), parts);
+    let uploaded = api.send(&upload).await;
     println!(
-        "10i. the same program planned again changes nothing: {}",
-        (s.create, s.update, s.replace, s.delete) == (0, 0, 0, 0)
+        "3. a Worker uploaded through the scripts API, as 0.3 did: {}",
+        codes(&uploaded, None)
     );
+    uploaded.map_err(|e| e.to_string())?;
+    let (old_id, _, _) = worker_now(api, &old).await?;
+    let (bare_id, _, _) = worker_now(api, &bare).await?;
+
+    // Both are the stage's by their tags: a deploy takes them and posts a version to each.
+    let v1 = made_program(&bare, &old, "v1");
+    let (_, report) = edge_deploy(engine, stage, &v1, PlanOptions::default(), None).await?;
+    for id in ["bare", "old"] {
+        let url = report.outputs[id].as_str().ok_or("no url output")?;
+        fetch_until(url, "none", "v1")?;
+    }
+    let (old_after, _, _) = worker_now(api, &old).await?;
+    let (bare_after, _, _) = worker_now(api, &bare).await?;
+    if (old_after.as_str(), bare_after.as_str()) != (old_id.as_str(), bare_id.as_str()) {
+        return Err("a Worker was made again: its id changed".into());
+    }
+    println!("4. both took a version and answer v1, each still the Worker it was");
+    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
+    if drift.exit_code() != 0 {
+        return Err(format!("a read after the deploy differs:\n{drift}"));
+    }
+
+    // Changed outside gesta: a tag more, and workers.dev off.
+    let (_, mut tags, _) = worker_now(api, &bare).await?;
+    tags.push("outsider".into());
+    let patch = Request::patch(format!("/workers/workers/{bare}"), json!({ "tags": tags }));
+    println!("5. a tag added outside gesta: {}", codes(&api.send(&patch).await, None));
+    let off = json!({ "subdomain": { "enabled": false, "previews_enabled": false } });
+    let patch = Request::patch(format!("/workers/workers/{old}"), off);
+    println!("   workers.dev turned off outside gesta: {}", codes(&api.send(&patch).await, None));
+    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
+    println!("{drift}");
+    if drift.exit_code() == 0 {
+        return Err("drift did not see the tag or the workers.dev route".into());
+    }
+    let refresh = PlanOptions { refresh: true, ..PlanOptions::default() };
+    edge_deploy(engine, stage, &v1, refresh, None).await?;
+    let (_, tags, _) = worker_now(api, &bare).await?;
+    let (_, _, on) = worker_now(api, &old).await?;
+    if tags.iter().any(|t| t == "outsider") || !on {
+        return Err(format!("not repaired: tags {tags:?}, workers.dev on: {on}"));
+    }
+    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
+    if drift.exit_code() != 0 {
+        return Err(format!("a read after the repair differs:\n{drift}"));
+    }
+    println!("6. found by drift and repaired by a refreshed deploy");
+
+    // An ordinary update: one more version each.
+    let v2 = made_program(&bare, &old, "v2");
+    let (_, report) = edge_deploy(engine, stage, &v2, PlanOptions::default(), None).await?;
+    for id in ["bare", "old"] {
+        let url = report.outputs[id].as_str().ok_or("no url output")?;
+        fetch_until(url, "none", "v2")?;
+    }
+    println!("7. both answer v2");
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "M24.1's spike: deploys to a real Cloudflare account"]
-async fn a_version_carries_every_binding() {
+#[ignore = "deploys to a real Cloudflare account"]
+async fn workers_made_before_their_first_version_on_cloudflare() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("b{now}")).unwrap();
-    let prefix = format!("{STACK}-b{now}-");
+    let stage = StageId::new(STACK, format!("v{now}")).unwrap();
+    let prefix = format!("{STACK}-v{now}-");
     println!("stage {stage} (resource names start with {prefix})");
-    let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
-    let access = Secret::new("ACCESS", token.clone());
-
     let api = Api::from_env();
     let store = MemoryStore::new();
     let engine = Engine::new(&store, providers(&api));
-    let answers = Rc::new(RefCell::new(Vec::new()));
-    let through = Api::new(ViaVersions { http: Http::from_env(), answers: answers.clone() });
-    let versions = Engine::new(&store, providers(&through));
 
-    let outcome = spike_bindings(&api, &versions, &stage, &access, &token, &answers).await;
-    if let Err(e) = &outcome {
-        println!("failed: {e}");
-    }
+    let outcome = made_checks(&api, &engine, &stage, &prefix).await;
 
-    match try_deploy(&engine, &stage, None).await {
-        Ok((_, report)) if report.succeeded() => {}
-        other => println!("destroy failed: {:?}", other.map(|(_, report)| report)),
-    }
-    sweep_workers(&api, &prefix).await;
-    let mut left = leftovers(&api, &prefix).await;
-    left.extend(bucket_leftovers(&api, &prefix).await);
-    left.extend((0..sweep_workers(&api, &prefix).await).map(|_| "a Worker".to_owned()));
+    // Whatever happened: destroy what the state holds, then nuke from no state.
+    let session = engine.open(&stage).await.unwrap();
+    let plan = session.plan_destroy().await.unwrap();
+    let destroyed = session.apply(&plan).await.unwrap();
+    drop(session);
+    let empty = MemoryStore::new();
+    let sweeper = Engine::new(&empty, providers(&api));
+    let session = sweeper.open(&stage).await.unwrap();
+    let sweep = session.plan_nuke(NukeOptions::default()).await.unwrap();
+    let swept = session.nuke(&sweep).await.unwrap();
+    drop(session);
+    let left = leftovers(&api, &prefix).await;
+    outcome.unwrap();
+    assert!(destroyed.succeeded(), "destroy failed: {destroyed:#?}");
+    assert!(swept.succeeded(), "nuke failed: {swept:#?}");
     assert!(left.is_empty(), "left behind: {left:#?}");
-    println!("11. nothing left under {prefix}; the probe: {outcome:?}");
-}
-
-/// Workers the Workers API lists under `prefix`: a Worker made there with no version may not
-/// show in the scripts listing. Deletes each, and says how many there were.
-async fn sweep_workers(api: &Api, prefix: &str) -> usize {
-    let listed = api.list(&Request::get("/workers/workers").query("per_page", 100)).await;
-    let mut swept = 0;
-    for worker in listed.unwrap_or_default() {
-        if let Some(name) = worker["name"].as_str().filter(|n| n.starts_with(prefix)) {
-            let delete = Request::delete(format!("/workers/workers/{name}")).query("force", "true");
-            println!("   swept a Worker under {prefix}: {}", codes(&api.send(&delete).await, None));
-            swept += 1;
-        }
-    }
-    swept
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "M24.1's spike: deploys to a real Cloudflare account"]
-async fn the_workers_api_carries_what_the_scripts_upload_does() {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let letters = ["w", "q", "x", "y"];
-    let stages = letters.map(|letter| StageId::new(STACK, format!("{letter}{now}")).unwrap());
-    let prefixes = letters.map(|letter| format!("{STACK}-{letter}{now}-"));
-    println!("stages {} (resource names start with {prefixes:?})", stages.len());
-    let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
-    let access = Secret::new("ACCESS", token.clone());
-
-    // Plain requests against Workers gesta uploaded as it does today.
-    let answers = Rc::new(RefCell::new(Vec::new()));
-    let api = Api::new(Uploads { http: Http::from_env(), answers: answers.clone() });
-    let store = MemoryStore::new();
-    let engine = Engine::new(&store, providers(&api));
-    let plain = spike_plain(&api, &engine, &stages[0], &access, &token, &answers).await;
-    if let Err(e) = &plain {
-        println!("failed: {e}");
-    }
-    let queue = spike_queue(&api, &engine, &stages[1]).await;
-    if let Err(e) = &queue {
-        println!("failed: {e}");
-    }
-
-    // gesta's class lifecycle with every upload sent as a version.
-    let translated = Rc::new(RefCell::new(Vec::new()));
-    let through = Api::new(ViaVersions { http: Http::from_env(), answers: translated.clone() });
-    let versions = Engine::new(&store, providers(&through));
-    let classes =
-        spike_classes(&versions, [&stages[2], &stages[3]], &access, &token, &translated).await;
-    if let Err(e) = &classes {
-        println!("failed: {e}");
-    }
-
-    // Whatever happened: destroy each stage, sweep what only the Workers API lists, and look.
-    let mut left = Vec::new();
-    for (stage, prefix) in stages.iter().zip(&prefixes) {
-        match try_deploy(&engine, stage, None).await {
-            Ok((_, report)) if report.succeeded() => {}
-            other => println!("destroy of {stage} failed: {:?}", other.map(|(_, report)| report)),
-        }
-        sweep_workers(&api, prefix).await;
-        left.extend(leftovers(&api, prefix).await);
-        left.extend(
-            (0..sweep_workers(&api, prefix).await).map(|_| format!("a Worker under {prefix}")),
-        );
-    }
-    assert!(left.is_empty(), "left behind: {left:#?}");
-    println!("9.  nothing left under {prefixes:?}");
-    println!("plain: {plain:?}; queue: {queue:?}; classes: {classes:?}");
 }
 
 /// The prefixes `nothing_is_left_under_the_prefixes` may look for: gesta's own.

@@ -199,7 +199,7 @@ cf() {
     curl -sK - "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID$1"
 }
 prefix=bank-alice-
-cf /workers/scripts | jq -r --arg p "$prefix" '.result[].id | select(startswith($p))'
+cf /workers/workers | jq -r --arg p "$prefix" '.result[].name | select(startswith($p))'
 cf /d1/database     | jq -r --arg p "$prefix" '.result[].name | select(startswith($p))'
 cf /queues          | jq -r --arg p "$prefix" '.result[].queue_name | select(startswith($p))'
 cf /r2/buckets      | jq -r --arg p "$prefix" '.result.buckets[].name | select(startswith($p))'

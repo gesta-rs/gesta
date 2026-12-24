@@ -1,4 +1,6 @@
-//! Worker scripts: their modules, bindings, Durable Object classes and workers.dev route.
+//! Workers: their modules, bindings, Durable Object classes and workers.dev route, through the
+//! Workers API (`/workers/workers`): a Worker holds its tags and settings, and each upload is a
+//! version of it, deployed by the request that posts it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
-use crate::api::{Api, ApiError, Method, Part, Request, set};
+use crate::api::{Api, ApiError, Request, set};
 use crate::classes::{
     self, ALIAS_MODULE, ClassChange, ClassRecord, ClassUpload, EXPORTS_REFUSED, Peer,
 };
@@ -300,7 +302,16 @@ pub struct WorkerScriptAttrs {
     /// Last completed epoch used to retire a root.
     #[serde(default, skip_serializing_if = "no_retirements")]
     pub vault_epoch: u64,
-    /// Changes with every upload of its code, gesta's or anyone's.
+    /// The Worker's id: a Worker made again under the name has another. A row written before
+    /// 0.4 has none until its next upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The version it serves: another after every upload of its code, gesta's or anyone's. A
+    /// row written before 0.4 has none until its next upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    /// The scripts API's mark of an upload, which 0.3 and earlier recorded. No longer read or
+    /// written: a row keeps the one it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     /// The live classes its last upload declared. Cloudflare does not report them, so a read
@@ -316,8 +327,8 @@ pub struct WorkerScriptAttrs {
     /// [`ALIAS_MODULE`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, String>,
-    /// Names of its secrets, sorted. Cloudflare keeps a secret an upload leaves out, so the next
-    /// upload deletes the ones no longer declared.
+    /// Names of its secrets, sorted. A version's bindings are the whole set: a secret an upload
+    /// leaves out is gone with it.
     #[serde(default)]
     pub secrets: Vec<String>,
     /// The workers.dev URL, if enabled.
@@ -358,8 +369,8 @@ pub struct BindingAttrs {
 }
 
 impl BindingAttrs {
-    /// The binding an upload's metadata or a script's settings describe. Settings name a D1
-    /// database by `id` where uploads say `database_id`.
+    /// The binding an upload or a version read describes. A read names a D1 database by `id`
+    /// as well as by `database_id`, which is what uploads say.
     fn of(json: &Json) -> Option<Self> {
         let field = |key: &str| json.get(key).and_then(Json::as_str).map(str::to_owned);
         let kind = field("type")?;
@@ -662,10 +673,99 @@ pub struct WorkerScripts {
 
 /// An upload binding a KV namespace Cloudflare does not know (yet).
 const KV_NAMESPACE_UNKNOWN: u32 = 10041;
+/// No Worker of this name or id.
+const WORKER_UNKNOWN: u32 = 10007;
+/// A create under a name a Worker already has.
+const NAME_TAKEN: u32 = 10040;
+/// A delete of a Worker a queue still names as its consumer.
+const CONSUMES_A_QUEUE: u32 = 10064;
+
+/// A Worker as the Workers API reports it, with the version it serves.
+struct Seen {
+    name: String,
+    id: Option<String>,
+    tags: Vec<String>,
+    observability: bool,
+    workers_dev: bool,
+    /// The version its latest deployment serves: none for a Worker made and never uploaded to.
+    version_id: Option<String>,
+    /// That version, which holds its bindings and compatibility settings; `null` without one.
+    version: Json,
+    /// Whose its tags say it is.
+    owner: Owner,
+}
+
+impl Seen {
+    /// A Worker as a read, a create or a `PATCH` answers it, serving `version`.
+    fn of(cx: &Cx, name: &str, worker: &Json, version: Option<(String, Json)>) -> Self {
+        let tags = strings(worker, "tags");
+        let flag = |path: &str| worker.pointer(path).and_then(Json::as_bool).unwrap_or(false);
+        let (version_id, version) = match version {
+            Some((id, version)) => (Some(id), version),
+            None => (None, Json::Null),
+        };
+        Self {
+            name: name.to_owned(),
+            id: worker.get("id").and_then(Json::as_str).map(str::to_owned),
+            owner: owner_of(cx, &tags),
+            tags,
+            observability: flag("/observability/enabled"),
+            workers_dev: flag("/subdomain/enabled"),
+            version_id,
+            version,
+        }
+    }
+
+    /// The version it serves, for what reads a Worker's bindings: none before its first.
+    fn serving(&self) -> Option<&Json> {
+        self.version_id.as_ref().map(|_| &self.version)
+    }
+}
+
+fn unknown(e: &ApiError) -> bool {
+    e.is_not_found() || e.has_code(WORKER_UNKNOWN)
+}
+
+/// The version `id` of the Worker `name`: none if either is gone.
+async fn version_of(api: &Api, name: &str, id: &str) -> Result<Option<Json>, ApiError> {
+    match api.call(&Request::get(format!("/workers/workers/{name}/versions/{id}"))).await {
+        Ok(version) => Ok(Some(version)),
+        Err(e) if unknown(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The version the Worker `name` serves, by its latest deployment: its id and what it holds.
+/// None for a Worker with no version, or no Worker. Of a deployment split between versions,
+/// the one with the largest share.
+pub(crate) async fn serving(api: &Api, name: &str) -> Result<Option<(String, Json)>, ApiError> {
+    let request = Request::get(format!("/workers/scripts/{name}/deployments"));
+    let deployments = match api.call(&request).await {
+        Ok(deployments) => deployments,
+        Err(e) if unknown(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(id) = served(&deployments) else { return Ok(None) };
+    Ok(version_of(api, name, id).await?.map(|version| (id.to_owned(), version)))
+}
+
+/// The version a Worker's deployments say it serves: of the latest deployment, which is listed
+/// first, the version with the largest share (the first of equals).
+fn served(deployments: &Json) -> Option<&str> {
+    let versions = deployments.pointer("/deployments/0/versions")?.as_array()?;
+    let share = |v: &Json| v.get("percentage").and_then(Json::as_f64).unwrap_or(0.0);
+    let mut most: Option<&Json> = None;
+    for version in versions {
+        if most.is_none_or(|m| share(version) > share(m)) {
+            most = Some(version);
+        }
+    }
+    most?.get("version_id")?.as_str()
+}
 
 impl WorkerScripts {
-    /// Upload, retrying while a just-created D1 database, queue, R2 bucket or KV namespace it
-    /// binds is not visible yet.
+    /// Post a version, retrying while a just-created D1 database, queue, R2 bucket or KV
+    /// namespace it binds is not visible yet.
     async fn upload(&self, request: &Request, binds_resources: bool) -> Result<Json, ApiError> {
         let mut attempt = 0;
         loop {
@@ -687,23 +787,24 @@ impl WorkerScripts {
         }
     }
 
-    /// The script's settings: none if there is no script `name`.
-    async fn settings(&self, name: &str) -> Result<Option<Json>, ApiError> {
-        match self.api.call(&Request::get(format!("/workers/scripts/{name}/settings"))).await {
-            Ok(settings) => Ok(Some(settings)),
-            Err(e) if e.is_not_found() || e.has_code(10007) => Ok(None),
-            Err(e) => Err(e),
-        }
+    /// The Worker `name` and the version it serves: none if there is no Worker `name`.
+    async fn seen(&self, cx: &Cx, name: &str) -> Result<Option<Seen>, ApiError> {
+        let worker = match self.api.call(&Request::get(format!("/workers/workers/{name}"))).await {
+            Ok(worker) => worker,
+            Err(e) if unknown(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let version = serving(&self.api, name).await?;
+        Ok(Some(Seen::of(cx, name, &worker, version)))
     }
 
-    /// The script under the name `props` (or `attrs`) gives it, as its settings report it, and
-    /// whose its tags say it is.
+    /// The Worker under the name `props` (or `attrs`) gives it, and whose its tags say it is.
     async fn observe(
         &self,
         cx: &Cx,
         props: &WorkerScript,
         attrs: Option<&WorkerScriptAttrs>,
-    ) -> Result<Option<(String, Json, Owner)>, ApiError> {
+    ) -> Result<Option<Seen>, ApiError> {
         let derived = props.name.is_none();
         if attrs.is_none() && derived && cx.fresh() {
             return Ok(None);
@@ -712,55 +813,37 @@ impl WorkerScripts {
             .map(|a| a.name.clone())
             .or_else(|| props.name.clone())
             .unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
-        let Some(settings) = self.settings(&name).await? else { return Ok(None) };
-        let owner = owner_of(cx, &strings(&settings, "tags"));
-        Ok(Some((name, settings, owner)))
+        self.seen(cx, &name).await
     }
 
-    /// The script's etag, from the account's script list.
-    async fn etag(&self, name: &str) -> Result<Option<String>, ApiError> {
-        let scripts = self.api.list(&Request::get("/workers/scripts")).await?;
-        Ok(scripts
-            .iter()
-            .find(|s| s.get("id").and_then(Json::as_str) == Some(name))
-            .and_then(|s| s.get("etag")?.as_str())
-            .map(str::to_owned))
-    }
-
-    /// Whether the script is served on workers.dev.
-    async fn on_workers_dev(&self, name: &str) -> Result<bool, ApiError> {
-        let request = Request::get(format!("/workers/scripts/{name}/subdomain"));
-        let subdomain = self.api.call(&request).await?;
-        Ok(subdomain.get("enabled").and_then(Json::as_bool).unwrap_or(false))
+    /// Make the Worker `name`, with the tags that mark it as this resource's. A name already
+    /// taken is a create whose answer was lost, or a Worker made since the read: it is read,
+    /// and claimed like any Worker found under the name.
+    async fn create(
+        &self,
+        cx: &Cx,
+        name: &str,
+        news: &WorkerScript,
+    ) -> Result<Seen, ProviderError> {
+        let body = json!({
+            "name": name,
+            "tags": tags(cx),
+            "observability": { "enabled": news.observability },
+        });
+        match self.api.call(&Request::post("/workers/workers", body)).await {
+            Ok(worker) => Ok(Seen::of(cx, name, &worker, None)),
+            Err(e) if e.has_code(NAME_TAKEN) => {
+                let seen = self.seen(cx, name).await?.ok_or(e)?;
+                cx.claim(&format!("Worker {name}"), &seen.owner)?;
+                Ok(seen)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn url(&self, name: &str) -> Result<String, ApiError> {
         let subdomain = self.api.workers_subdomain().await?;
         Ok(format!("https://{name}.{subdomain}.workers.dev"))
-    }
-
-    /// Set the script's workers.dev route to `enabled`, returning its URL if enabled.
-    async fn workers_dev(&self, name: &str, enabled: bool) -> Result<Option<String>, ApiError> {
-        let request = Request::post(
-            format!("/workers/scripts/{name}/subdomain"),
-            json!({ "enabled": enabled, "previews_enabled": false }),
-        );
-        let mut attempt = 0u32;
-        loop {
-            match self.api.call(&request).await {
-                // A script just uploaded can take a moment to be visible here.
-                Err(e) if e.has_code(10007) && attempt < 10 => {
-                    self.api.pause(Duration::from_millis(200 << attempt.min(4))).await;
-                    attempt += 1;
-                }
-                Err(e) => return Err(e),
-                Ok(_) => break,
-            }
-        }
-        if !enabled {
-            return Ok(None);
-        }
-        Ok(Some(self.url(name).await?))
     }
 }
 
@@ -770,7 +853,7 @@ fn strings(json: &Json, field: &str) -> Vec<String> {
     items.filter_map(Json::as_str).map(str::to_owned).collect()
 }
 
-/// The tags every upload sends: they mark the script as this stack, stage, resource and copy's.
+/// The tags a Worker is made with: they mark it as this stack, stage, resource and copy's.
 /// Tags cannot hold `,` or `&`, and stack, stage and fqn segments cannot either.
 fn tags(cx: &Cx) -> Vec<String> {
     vec![
@@ -782,12 +865,12 @@ fn tags(cx: &Cx) -> Vec<String> {
     ]
 }
 
-/// The account's scripts whose `gesta:stack:` and `gesta:stage:` tags name `scope`, as
-/// the script list describes them.
-pub(crate) async fn tagged_scripts(api: &Api, scope: &Scope<'_>) -> Result<Vec<Json>, ApiError> {
+/// The account's Workers whose `gesta:stack:` and `gesta:stage:` tags name `scope`, as the
+/// Workers API lists them: each with its `name`, `id` and `tags`.
+async fn tagged_scripts(api: &Api, scope: &Scope<'_>) -> Result<Vec<Json>, ApiError> {
     let stack = format!("gesta:stack:{}", scope.stack);
     let stage = format!("gesta:stage:{}", scope.stage);
-    let scripts = api.list(&Request::get("/workers/scripts")).await?;
+    let scripts = api.list(&Request::get("/workers/workers")).await?;
     Ok(scripts
         .into_iter()
         .filter(|s| {
@@ -795,6 +878,12 @@ pub(crate) async fn tagged_scripts(api: &Api, scope: &Scope<'_>) -> Result<Vec<J
             tags.contains(&stack) && tags.contains(&stage)
         })
         .collect())
+}
+
+/// The names of the stage's Workers, by their tags.
+pub(crate) async fn tagged_names(api: &Api, scope: &Scope<'_>) -> Result<Vec<String>, ApiError> {
+    let workers = tagged_scripts(api, scope).await?;
+    Ok(workers.iter().filter_map(|w| Some(w.get("name")?.as_str()?.to_owned())).collect())
 }
 
 /// Whose a script is, by its tags: this resource's when they name its stack and stage, and its
@@ -817,18 +906,24 @@ fn owner_of(cx: &Cx, tags: &[String]) -> Owner {
 
 impl Provider<WorkerScript> for WorkerScripts {
     const STABLE_ATTRS: &'static [&'static str] = &["name"];
-    const UNOBSERVED: &'static [&'static str] =
-        &["durable_object_classes", "class_records", "aliases", "vault_epoch", "vault_model"];
+    const UNOBSERVED: &'static [&'static str] = &[
+        "durable_object_classes",
+        "class_records",
+        "aliases",
+        "vault_epoch",
+        "vault_model",
+        "etag",
+    ];
     /// After the consumers that run it, before what it binds.
     const NUKE_RANK: Option<u8> = Some(1);
 
-    /// Scripts whose tags name the stage: every upload since gesta's first tags them.
+    /// Workers whose tags name the stage: gesta has tagged every Worker it made.
     async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<WorkerScript>>, ProviderError> {
         let scripts = tagged_scripts(&self.api, scope).await?;
         Ok(scripts
             .iter()
             .filter_map(|s| {
-                let name = s.get("id")?.as_str()?.to_owned();
+                let name = s.get("name")?.as_str()?.to_owned();
                 let props = WorkerScript {
                     name: Some(name.clone()),
                     main_module: String::new(),
@@ -846,7 +941,9 @@ impl Provider<WorkerScript> for WorkerScripts {
                     vault_retirement: None,
                 };
                 let attrs = WorkerScriptAttrs {
-                    etag: s.get("etag").and_then(Json::as_str).map(str::to_owned),
+                    id: s.get("id").and_then(Json::as_str).map(str::to_owned),
+                    version_id: None,
+                    etag: None,
                     vault_model: None,
                     vault_namespace: None,
                     vault_epoch: 0,
@@ -868,7 +965,7 @@ impl Provider<WorkerScript> for WorkerScripts {
             .collect())
     }
 
-    /// Deleting a script deletes its Durable Object namespaces and their data: the note names
+    /// Deleting a Worker deletes its Durable Object namespaces and their data: the note names
     /// them.
     async fn nuking(
         &self,
@@ -893,40 +990,42 @@ impl Provider<WorkerScript> for WorkerScripts {
         })
     }
 
-    /// The script by its recorded or declared name: its settings, workers.dev route and etag.
+    /// The Worker by its recorded or declared name: its tags and settings, and the bindings
+    /// and compatibility settings of the version it serves.
     async fn read(
         &self,
         cx: &Cx,
         props: &WorkerScript,
         attrs: Option<&WorkerScriptAttrs>,
     ) -> Result<Observed<WorkerScriptAttrs>, ProviderError> {
-        let Some((name, settings, owner)) = self.observe(cx, props, attrs).await? else {
+        let Some(seen) = self.observe(cx, props, attrs).await? else {
             return Ok(Observed::Gone);
         };
         let bindings =
-            settings.get("bindings").and_then(Json::as_array).cloned().unwrap_or_default();
+            seen.version.get("bindings").and_then(Json::as_array).cloned().unwrap_or_default();
         let secrets = bindings
             .iter()
             .filter(|b| b.get("type").and_then(Json::as_str) == Some("secret_text"))
             .filter_map(|b| b.get("name")?.as_str())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let workers_dev = self.on_workers_dev(&name).await?;
         let mut observed = BindingAttrs::all(&bindings);
         // A binding to one of its own classes names no other script.
-        let own = format!("{name}/");
+        let own = format!("{}/", seen.name);
         for binding in observed.iter_mut().filter(|b| b.kind == "durable_object_namespace") {
             if let Some(class) = binding.target.as_deref().and_then(|t| t.strip_prefix(&own)) {
                 binding.target = Some(class.to_owned());
             }
         }
-        let attrs = WorkerScriptAttrs {
-            etag: self.etag(&name).await?,
+        let found = WorkerScriptAttrs {
+            id: seen.id.clone(),
+            version_id: seen.version_id.clone(),
+            etag: attrs.and_then(|a| a.etag.clone()),
             vault_model: attrs.and_then(|a| a.vault_model.clone()),
             vault_namespace: props
                 .vault
                 .as_ref()
-                .and_then(|_| crate::vault::namespace(&settings, props)),
+                .and_then(|_| crate::vault::namespace(&seen.version, props)),
             vault_epoch: attrs.map_or(0, |a| a.vault_epoch),
             durable_object_classes: attrs
                 .map(|a| a.durable_object_classes.clone())
@@ -934,23 +1033,21 @@ impl Provider<WorkerScript> for WorkerScripts {
             class_records: attrs.map(|a| a.class_records.clone()).unwrap_or_default(),
             aliases: attrs.map(|a| a.aliases.clone()).unwrap_or_default(),
             secrets: sorted(&secrets),
-            url: if workers_dev { Some(self.url(&name).await?) } else { None },
-            compatibility_date: settings
+            url: if seen.workers_dev { Some(self.url(&seen.name).await?) } else { None },
+            compatibility_date: seen
+                .version
                 .get("compatibility_date")
                 .and_then(Json::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            compatibility_flags: sorted(&strings(&settings, "compatibility_flags")),
+            compatibility_flags: sorted(&strings(&seen.version, "compatibility_flags")),
             bindings: observed,
-            tags: sorted(&strings(&settings, "tags")),
-            observability: settings
-                .pointer("/observability/enabled")
-                .and_then(Json::as_bool)
-                .unwrap_or(false),
-            workers_dev,
-            name,
+            tags: sorted(&seen.tags),
+            observability: seen.observability,
+            workers_dev: seen.workers_dev,
+            name: seen.name,
         };
-        Ok(Observed::Found { attrs, owner })
+        Ok(Observed::Found { attrs: found, owner: seen.owner })
     }
 
     /// An update when the props changed (what peers recorded aside), or when a class change has
@@ -1001,38 +1098,45 @@ impl Provider<WorkerScript> for WorkerScripts {
     ) -> Result<WorkerScriptAttrs, ProviderError> {
         crate::domain::check_token_keys(news, None).map_err(ProviderError::new)?;
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
-        let base = format!("/workers/scripts/{name}");
+        let base = format!("/workers/workers/{name}");
 
         let classes = classes::plan(news, prior.as_ref().map(|p| p.attrs));
         if !classes.refused.is_empty() {
             return Err(ProviderError::new(classes.refused.join("; ")));
         }
 
-        // Observe what is under the name, and whose it is, before uploading over it.
-        let mut kept = Vec::new();
+        // Observe what is under the name, and whose it is, before writing to it.
         let observed = self.observe(cx, news, prior.as_ref().map(|p| p.attrs)).await?;
-        if let Some((_, settings, owner)) = &observed {
-            cx.claim(&format!("Worker {name}"), owner)?;
-            let bindings = settings.get("bindings").and_then(Json::as_array).into_iter().flatten();
-            kept = bindings
-                .filter(|b| b.get("type").and_then(Json::as_str) == Some("secret_text"))
-                .filter_map(|b| b.get("name")?.as_str())
-                .map(str::to_owned)
-                .collect();
+        if let Some(seen) = &observed {
+            cx.claim(&format!("Worker {name}"), &seen.owner)?;
         }
 
-        let settings = observed.as_ref().map(|(_, settings, _)| settings);
+        // Ensure the Worker exists, marked as this resource's before it has any code.
+        let seen = match observed {
+            Some(seen) => seen,
+            None => self.create(cx, &name, news).await?,
+        };
+        if sorted(&seen.tags) != sorted(&tags(cx)) || seen.observability != news.observability {
+            let body = json!({
+                "tags": tags(cx),
+                "observability": { "enabled": news.observability },
+            });
+            self.api.call(&Request::patch(base.clone(), body)).await?;
+        }
+
+        // A Worker with no version has no bindings to read: for the vault it is not there yet.
+        let settings = seen.serving();
         let mut vault_epoch = prior.as_ref().map_or(0, |p| p.attrs.vault_epoch);
-        let mut retirement = None;
         if let Some(prior) = &prior
             && let Some(pin) = crate::vault::change(news, prior.props, Some(prior.attrs), true)
                 .map_err(ProviderError::new)?
         {
+            // The version below drops the roots this retires, so the check comes first, with a
+            // live answer on every try.
             let settings = settings.ok_or_else(|| ProviderError::new("vault Worker missing"))?;
             let url = self.url(&name).await?;
             crate::vault::verify(&self.api, &url, prior, settings, pin).await?;
             vault_epoch = pin.epoch;
-            retirement = Some((prior, pin, url));
         }
 
         let mut bindings = Vec::new();
@@ -1048,40 +1152,29 @@ impl Provider<WorkerScript> for WorkerScripts {
         crate::vault::provision(cx, news, prior.as_ref(), settings, &mut bindings)?;
         let main_module =
             if classes.aliases.is_empty() { news.main_module.as_str() } else { ALIAS_MODULE };
-        let mut metadata = json!({
+        let mut modules = Vec::new();
+        for module in &news.modules {
+            modules.push(module_json(
+                &module.name,
+                &module.content_type,
+                &module.bytes().map_err(ProviderError::new)?,
+            ));
+        }
+        if !classes.aliases.is_empty() {
+            let alias = classes::alias_module(&news.main_module, &classes.aliases);
+            modules.push(module_json(ALIAS_MODULE, content_type(ALIAS_MODULE), alias.as_bytes()));
+        }
+        let mut version = json!({
             "main_module": main_module,
             "compatibility_date": news.compatibility_date,
             "compatibility_flags": news.compatibility_flags,
             "bindings": bindings,
-            "tags": tags(cx),
-            "observability": { "enabled": news.observability },
+            "modules": modules,
         });
         if !classes.exports.is_empty() {
             let exports: serde_json::Map<String, Json> =
                 classes.exports.clone().into_iter().collect();
-            set(&mut metadata, "exports", Json::Object(exports));
-        }
-        let mut parts = vec![Part {
-            name: "metadata".into(),
-            file_name: None,
-            content_type: "application/json".into(),
-            bytes: metadata.to_string().into_bytes(),
-        }];
-        for module in &news.modules {
-            parts.push(Part {
-                name: module.name.clone(),
-                file_name: Some(module.name.clone()),
-                content_type: module.content_type.clone(),
-                bytes: module.bytes().map_err(ProviderError::new)?,
-            });
-        }
-        if !classes.aliases.is_empty() {
-            parts.push(Part {
-                name: ALIAS_MODULE.into(),
-                file_name: Some(ALIAS_MODULE.into()),
-                content_type: content_type(ALIAS_MODULE).into(),
-                bytes: classes::alias_module(&news.main_module, &classes.aliases).into_bytes(),
-            });
+            set(&mut version, "exports", Json::Object(exports));
         }
         let binds_resources = news.bindings.iter().any(|b| {
             matches!(
@@ -1093,41 +1186,25 @@ impl Provider<WorkerScript> for WorkerScripts {
                     | Binding::KvNamespace { .. }
             )
         });
-        let uploaded = self
-            .upload(&Request::multipart(Method::Put, base.clone(), parts), binds_resources)
-            .await?;
+        // One request uploads the version and deploys it: Cloudflare applies the `exports` map
+        // at the deployment, and checks nothing of a version that is not deployed.
+        let request = Request::post(format!("{base}/versions"), version).query("deploy", "true");
+        let uploaded = self.upload(&request, binds_resources).await?;
+        let version_id = uploaded.get("id").and_then(Json::as_str).map(str::to_owned);
 
-        let vault_settings = if news.vault_model.is_some() {
-            Some(
-                self.settings(&name)
+        let vault_namespace = match (&news.vault_model, &version_id) {
+            (Some(_), Some(id)) => {
+                let version = version_of(&self.api, &name, id)
                     .await?
-                    .ok_or_else(|| ProviderError::new("vault Worker missing after upload"))?,
-            )
-        } else {
-            None
+                    .ok_or_else(|| ProviderError::new("vault Worker missing after upload"))?;
+                crate::vault::namespace(&version, news)
+            }
+            _ => None,
         };
-        let vault_namespace =
-            vault_settings.as_ref().and_then(|s| crate::vault::namespace(s, news));
-        if vault_settings.is_some() && !classes.live.is_empty() && vault_namespace.is_none() {
+        if news.vault_model.is_some() && !classes.live.is_empty() && vault_namespace.is_none() {
             return Err(ProviderError::new(
                 "Cloudflare did not report the model's vault namespace",
             ));
-        }
-
-        // Secrets the upload leaves out are kept until deleted: those dropped since the last
-        // upload, and any a script taken over had.
-        for old in kept.iter().filter(|s| !secrets.contains(s)) {
-            if let Some((prior, pin, url)) = &retirement
-                && let Some(settings) = &vault_settings
-                && prior.props.vault.as_ref().is_some_and(|v| v.older.contains(old))
-            {
-                crate::vault::verify(&self.api, url, prior, settings, pin).await?;
-            }
-            match self.api.call(&Request::delete(format!("{base}/secrets/{old}"))).await {
-                Ok(_) => {}
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e.into()),
-            }
         }
 
         // The answer says which tombstones need not be sent again; a transfer is committed once
@@ -1140,9 +1217,18 @@ impl Provider<WorkerScript> for WorkerScripts {
             classes::mark_committed(&mut records, &namespaces);
         }
 
-        let url = self.workers_dev(&name, news.workers_dev).await?;
+        // The workers.dev route, once there is a version to serve on it.
+        if seen.workers_dev != news.workers_dev {
+            let body = json!({
+                "subdomain": { "enabled": news.workers_dev, "previews_enabled": false },
+            });
+            self.api.call(&Request::patch(base, body)).await?;
+        }
+        let url = if news.workers_dev { Some(self.url(&name).await?) } else { None };
         Ok(WorkerScriptAttrs {
-            etag: uploaded.get("etag").and_then(Json::as_str).map(str::to_owned),
+            id: seen.id,
+            version_id,
+            etag: None,
             vault_model: news.vault_model.clone(),
             vault_namespace,
             vault_epoch,
@@ -1194,16 +1280,27 @@ fn binding_json(binding: &Binding, classes: &ClassUpload) -> Result<Option<Json>
     Ok(Some(json))
 }
 
-/// Delete the script `name` and its Durable Objects' data; one already gone is success.
+/// A module as a version carries it.
+fn module_json(name: &str, content_type: &str, bytes: &[u8]) -> Json {
+    use base64::Engine as _;
+    json!({
+        "name": name,
+        "content_type": content_type,
+        "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// Delete the Worker `name` with its versions and its Durable Objects' data; one already gone
+/// is success.
 pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError> {
-    let request = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
+    let request = Request::delete(format!("/workers/workers/{name}")).query("force", "true");
     let mut attempt = 0;
     loop {
         match api.call(&request).await {
             Ok(_) => return Ok(()),
-            Err(e) if e.is_not_found() || e.has_code(10007) => return Ok(()),
-            // A queue consumer of this script is still being removed.
-            Err(e) if e.has_code(10064) && attempt < 10 => {
+            Err(e) if unknown(&e) => return Ok(()),
+            // A queue consumer of this Worker is still being removed.
+            Err(e) if e.has_code(CONSUMES_A_QUEUE) && attempt < 10 => {
                 attempt += 1;
                 api.pause(Duration::from_secs(2)).await;
             }
@@ -1215,6 +1312,42 @@ pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_served_version_is_the_latest_deployments_largest_share() {
+        let deployments = |versions: Json| {
+            json!({ "deployments": [{ "versions": versions }, {
+            "versions": [{ "version_id": "older", "percentage": 100 }],
+        }] })
+        };
+        let whole = deployments(json!([{ "version_id": "a", "percentage": 100 }]));
+        assert_eq!(served(&whole), Some("a"));
+        let split = deployments(json!([
+            { "version_id": "a", "percentage": 10 },
+            { "version_id": "b", "percentage": 90 },
+        ]));
+        assert_eq!(served(&split), Some("b"));
+        let even = deployments(json!([
+            { "version_id": "a", "percentage": 50 },
+            { "version_id": "b", "percentage": 50 },
+        ]));
+        assert_eq!(served(&even), Some("a"));
+        assert_eq!(served(&json!({ "deployments": [] })), None);
+        assert_eq!(served(&Json::Null), None);
+    }
+
+    #[test]
+    fn a_module_goes_into_a_version_as_base64() {
+        let module = module_json("index.js", content_type("index.js"), b"export default {}");
+        assert_eq!(
+            module,
+            json!({
+                "name": "index.js",
+                "content_type": "application/javascript+module",
+                "content_base64": "ZXhwb3J0IGRlZmF1bHQge30=",
+            })
+        );
+    }
 
     #[test]
     fn content_types_follow_the_extension() {

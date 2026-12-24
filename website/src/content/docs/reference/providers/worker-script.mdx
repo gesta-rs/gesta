@@ -62,7 +62,7 @@ are ES modules, `.wasm` is WebAssembly.
 | `vault` | `Option<VaultManifest>` | none; `DomainWorker` sets it from the manifest | update; a new root value without the old one kept as an older root is refused at plan time ([DomainWorker](/reference/providers/domain-worker/#the-vault)) |
 
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
-script is created before the old one is deleted. Every other change uploads the script again.
+script is created before the old one is deleted. Every other change uploads a new version of it.
 
 A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `Hyperdrive`, `KvNamespace`,
 `PlainText` or `SecretText`. A `DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
@@ -77,7 +77,9 @@ nothing in KV.
 | attribute | type | stable | value |
 |---|---|---|---|
 | `name` | `String` | yes | the script's name |
-| `etag` | `Option<String>` | no | changes with every upload of its code, gesta's or anyone's |
+| `id` | `Option<String>` | no | the Worker's id; a Worker made again under the name has another |
+| `version_id` | `Option<String>` | no | the version it serves; another after every upload of its code, gesta's or anyone's |
+| `etag` | `Option<String>` | no | what 0.3 and earlier recorded for an upload; kept as it is, never read or written; not observed |
 | `durable_object_classes` | `Vec<String>` | no | the live classes the last upload declared; not observed |
 | `class_records` | `BTreeMap<String, ClassRecord>` | no | tombstones and expected transfers, by class; not observed |
 | `aliases` | `BTreeMap<String, String>` | no | old class names the code exports as aliases of new ones; not observed |
@@ -97,17 +99,23 @@ transfer reads `name` and `class_records` through recorded references.
 
 ## Read and ownership
 
-The provider reads the script under its recorded name, else its fixed name, else its derived
-name. A derived name for a new instance id is not looked up. The script's settings give its
-bindings, compatibility settings, tags and observability; a `404` or code 10007 means `Gone`. Its
-subdomain route says whether workers.dev is on, and the account's script list gives its `etag`.
-Secrets are compared by name: Cloudflare never returns a value.
+The provider reads the Worker under its recorded name, else its fixed name, else its derived
+name. A derived name for a new instance id is not looked up. The Worker gives its `id`, tags,
+observability and whether workers.dev is on; a `404` or code 10007 means `Gone`. Its latest
+deployment names the version it serves, and that version gives its bindings and compatibility
+settings. Secrets are compared by name: Cloudflare never returns a value.
+
+A Worker that was made and never uploaded to has no version. It reads as found, with no
+bindings, and the next deploy uploads to it.
+
+A row written by 0.3 or earlier holds no `id` and no `version_id`. `drift` lists both as unchecked
+until the Worker's next upload records them, and reports nothing for the upgrade itself.
 
 Cloudflare does not report a script's Durable Object classes, tombstones or aliases, so a read
 keeps the recorded `durable_object_classes`, `class_records` and `aliases` (`UNOBSERVED`).
 [`drift`](/infrastructure/drift/) lists them as unchecked.
 
-Every upload tags the script with five markers: `gesta`, `gesta:stack:{stack}`,
+The Worker is made with five tags that mark it: `gesta`, `gesta:stack:{stack}`,
 `gesta:stage:{stage}`, `gesta:fqn:{id}` and `gesta:instance:{instance}`. The tags decide
 whose it is:
 
@@ -122,31 +130,49 @@ the stage's.
 
 ## Reconcile
 
-Each apply first reads the script under its name and claims it: a script that is not the stage's
-is never uploaded over, unless the deploy [adopts](/infrastructure/adopting/) it. It then uploads
-the whole script with one multipart `PUT`. The metadata part carries the main module,
-compatibility date and flags, bindings, observability and the five tags. When the script has
-Durable Object classes, it also carries an `exports` map ([below](#durable-object-classes)). Each
-module is one more part.
+Each apply first reads the Worker under its name and claims it: a Worker that is not the stage's
+is never written to, unless the deploy [adopts](/infrastructure/adopting/) it.
 
-The upload declares every class each time, so uploading the same script twice changes nothing.
+If there is no Worker, the provider makes one with `POST /workers/workers`: its name, its five
+tags and its observability, before it has any code. A name that is already taken (409, code
+10040) is a create whose answer was lost, or a Worker made since the read. The provider reads it
+and claims it like any other.
+
+If the Worker's tags or observability differ, one `PATCH` sets them.
+
+Then it posts one version with `deploy=true`: the main module, compatibility date and flags,
+bindings, and each module as base64. When the script has Durable Object classes, the version
+also carries an `exports` map ([below](#durable-object-classes)). The same request deploys the
+version at 100%. Cloudflare applies the `exports` map at the deployment, and checks nothing of a
+version that is not deployed.
+
+A version declares every class each time, so uploading the same script twice changes no class.
+It makes one more version: Cloudflare keeps the 100 most recent, and any that is deployed.
 Adding a class is an ordinary update.
 
 A file module is read again at upload and must still match the hash taken when it was declared.
 If the file was rebuilt after the plan, the apply refuses it:
 `module {path} changed since it was planned (was it rebuilt?); plan again`.
 
-Cloudflare keeps a secret that an upload leaves out. After the upload, the provider deletes each
-secret the script's settings reported before the upload that is no longer declared. A script taken
-over loses the secrets the program does not declare.
+A version's bindings are the whole set. A secret the program no longer declares is gone with
+the version that leaves it out, and a Worker taken over loses the secrets the program does not
+declare.
 
-Then it sets the workers.dev route on or off, and with it on, reads the account's workers.dev
-subdomain to build the `url`. An account without a workers.dev subdomain fails here; choose one in
-the Cloudflare dashboard.
+Last, if the workers.dev route is not as declared, one `PATCH` sets it. With it on, the provider
+reads the account's workers.dev subdomain to build the `url`. An account without a workers.dev
+subdomain fails here; choose one in the Cloudflare dashboard.
+
+### A Worker deployed by 0.3 or earlier
+
+Those versions uploaded through the scripts API, which Cloudflare has deprecated. Both APIs hold
+the same Workers, so nothing is migrated. An unchanged Worker is not touched. At its next changed
+deploy the provider finds it by name, claims it by its tags and posts a version: its Durable
+Objects, their data and its workers.dev URL stay. A stage can still be deployed by 0.3 afterwards.
 
 ## Delete
 
-The script is deleted with `?force=true`. A script that is already gone is success.
+The Worker is deleted with `?force=true`, with its versions and its Durable Object namespaces. A
+Worker that is already gone is success.
 
 :::caution
 A script's name owns its Durable Objects. Deleting the script deletes every object's data, and
@@ -218,25 +244,25 @@ what they bind. Each line notes the Durable Object namespaces the delete takes w
 - A database, queue or bucket created moments before may not be visible to the upload yet. When
   the script binds one and the upload answers a `4xx` that says "not found" or "does not exist",
   the provider retries up to 10 times, 2 s apart.
-- A script just uploaded can answer code 10007 (not found) to its workers.dev request. The
-  provider retries up to 10 times, from 200 ms doubling to 3.2 s.
-- A queue consumer that is still being removed blocks the script's deletion with code 10064. The
+- A queue consumer that is still being removed blocks the Worker's deletion with code 10064. The
   provider retries up to 10 times, 2 s apart.
 
 ## Cloudflare API
 
-All paths are under `/accounts/{account_id}`.
+All paths are under `/accounts/{account_id}`. None is one of the scripts API's calls that
+Cloudflare has deprecated; a Worker's deployments are not among those.
 
 | call | when |
 |---|---|
-| `GET /workers/scripts/{name}/settings` | read, and before every upload |
-| `GET /workers/scripts/{name}/subdomain` | read |
-| `GET /workers/scripts` | read (the etag); nuke |
-| `PUT /workers/scripts/{name}` (multipart) | every apply |
-| `DELETE /workers/scripts/{name}/secrets/{secret}` | a secret was dropped |
-| `POST /workers/scripts/{name}/subdomain` | every apply |
+| `GET /workers/workers/{name}` | read, and before every upload |
+| `GET /workers/scripts/{name}/deployments` | read, and before every upload: the version it serves |
+| `GET /workers/workers/{name}/versions/{id}` | read, and before every upload; after an upload of a Worker with a vault |
+| `POST /workers/workers` | the Worker does not exist |
+| `PATCH /workers/workers/{name}` | its tags or observability differ; its workers.dev route differs |
+| `POST /workers/workers/{name}/versions?deploy=true` | every apply |
+| `GET /workers/workers` | nuke |
 | `GET /workers/subdomain` | `workers_dev` is on; cached after the first call |
-| `DELETE /workers/scripts/{name}?force=true` | delete |
+| `DELETE /workers/workers/{name}?force=true` | delete |
 | `GET /workers/durable_objects/namespaces` | after an upload that commits a class transfer; nuke: the namespaces a delete takes with it |
 
 Rustdoc: [`WorkerScript`](/api/gesta_iac_cloudflare/struct.WorkerScript.html),
