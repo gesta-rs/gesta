@@ -1,0 +1,122 @@
+---
+title: CustomDomain
+description: A hostname served by a Worker, with the DNS record and certificate Cloudflare makes for it.
+sidebar:
+  order: 12
+---
+
+`CustomDomain` attaches a hostname, such as `api.example.com`, to a Worker. It registers as
+`Cloudflare.CustomDomain`. Cloudflare makes the hostname's DNS record and issues its certificate.
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#custom-domain"
+```
+
+`CustomDomain::new(hostname, &worker)` attaches the hostname to the Worker, by the Worker's name.
+Its `url` attribute is `https://{hostname}`, here the stack's output.
+
+The hostname is a zone's apex or a name under it, in lowercase, with no scheme, path or wildcard;
+the provider checks that before any request. A hostname that already has DNS records cannot be a
+custom domain: serve it with a [`Route`](/reference/providers/route/) instead.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `hostname` | `String` | none | replace, the new domain first |
+| `service` | `Input<String>` | the Worker's `name` | update: the hostname moves |
+| `zone` | `Option<String>` | the zone the hostname is in | replace, the old domain detached first, when it names another zone |
+
+The zone is found as a [route's](/reference/providers/route/#zones) is: by the name given, or
+the longest zone of the account the hostname is in. A hostname outside every zone fails the plan.
+
+A Worker replaced under a new name moves its hostname in place: the new Worker is made, the
+hostname moves to it, and the old Worker is deleted last.
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | no | the attachment's id; a move to another Worker may change it |
+| `hostname` | `String` | yes | the hostname |
+| `service` | `String` | no | the Worker's name |
+| `zone_id` | `String` | yes | its zone's id |
+| `zone_name` | `String` | yes | its zone's name |
+| `url` | `String` | yes | `https://{hostname}` |
+
+The certificate's id is not an attribute: Cloudflare may issue another.
+
+## Read and ownership
+
+The provider reads the domain by the id recorded in state, then by its hostname. A custom domain
+carries no marker. Its Worker stands in for one:
+
+| found | whose it is |
+|---|---|
+| by its recorded id or its hostname, pointing at the Worker the props name or the one state recorded | the stage's |
+| by its recorded id or its hostname, pointing at another Worker | someone else's: `its markers name Worker {name}` |
+
+Cloudflare keeps an attachment's id when its hostname moves to another Worker, so the recorded
+id alone does not make a custom domain the stage's.
+
+Taking over a hostname another Worker serves needs [`--adopt`](/infrastructure/adopting/). A
+hostname someone moved away shows in [`drift`](/infrastructure/drift/) as no longer the stage's.
+
+## Reconcile
+
+The provider reads the domain first and claims what it finds, then attaches the hostname. A
+domain already as declared is sent nothing.
+
+The attach overrides an existing attachment only when the read found the hostname on another
+Worker and the claim allowed taking it: the stage's own earlier Worker, or an adoption. A
+hostname someone attaches between the read and the attach is never overridden; the step fails.
+
+| Cloudflare's answer | what the provider does |
+|---|---|
+| the Worker is not visible yet (10007) | tries again, 2 s apart, at most 10 times |
+| the hostname is still in use after a detach (100116) | tries again, 2 s apart, at most 8 times |
+| the hostname has DNS records of its own (100117) | fails the step: delete them, or use a `Route` |
+
+An attach whose answer was lost is recovered by finding the hostname on the stage's Worker.
+
+## Delete
+
+The attachment is read by its recorded id and detached if it still points at the stage's
+Worker. A hostname someone moved to another Worker is left attached, and the step succeeds. A
+domain that is already gone is success. Without a recorded id, or when the hostname was attached
+again under a new one, the attachment under the hostname is detached only if it points at the
+stage's Worker.
+
+Cloudflare keeps the certificate, and removes the hostname's DNS record. It also detaches a
+Worker's hostnames when the Worker is deleted: after a Worker deleted outside gesta, its custom
+domains are `missing` to [`drift`](/infrastructure/drift/), and `deploy --refresh` attaches them
+again.
+
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) lists the account's custom domains and keeps those whose Worker
+is one of the stage's tagged Workers. They rank 0, detached before the Worker is deleted. A
+domain's line ends with its hostname.
+
+## Local development
+
+[`dev`](/infrastructure/local-dev/) renders nothing for a custom domain: `wrangler dev` serves
+the Worker on localhost.
+
+## Cloudflare API
+
+Paths are under `/accounts/{account_id}`, except the zone listing. The token needs Workers
+Scripts Write, and Zone Read for the zone.
+
+| call | when |
+|---|---|
+| `GET /zones` (every page, filtered to the account) | once per run |
+| `GET /workers/domains/{id}` | read by recorded id |
+| `GET /workers/domains?hostname=` | read by hostname; after a refused attach; delete |
+| `GET /workers/domains` | nuke |
+| `PUT /workers/domains` | attach, or move |
+| `DELETE /workers/domains/{id}` | detach |
+
+Rustdoc: [`CustomDomain`](/api/gesta_iac_cloudflare/struct.CustomDomain.html),
+[`CustomDomainAttrs`](/api/gesta_iac_cloudflare/struct.CustomDomainAttrs.html).

@@ -158,11 +158,13 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   cloud) where it would be deleted.
 - **Read**: a provider's look at a resource without changing it: its attrs as the cloud reports
   them, or `Gone`, and an **owner** (`Ours`, `Unmarked`, `Other`) from its **markers** (a Worker's
-  `gesta:*` tags, a store secret's comment). A read right after a deploy equals the stored attrs.
+  `gesta:*` tags, a store secret's comment; for a route or a custom domain, the Worker it points at). A read right after a deploy equals the stored attrs.
 - **Drift**: what a read reports that differs from the stored attrs. `drift` reports it; `deploy
   --refresh` repairs it through an ordinary plan.
 - **Adopt**: take over a resource found under a declared resource's name. Markers that name the
   stage adopt without a flag; anything else needs `--adopt`.
+- **Zone**: a domain the account holds on Cloudflare. A `Route` or a `CustomDomain` lives in one,
+  found by its name and never created. Messages name a zone, never its id.
 - **Nuke**: delete what one stage made without the program, found by markers, by names of its
   derived shape and by state (the line's **evidence**); a dry run unless `--yes`.
 - **Sealed state**: a stage's rows encrypted under its **data key**, each opening only as itself.
@@ -370,15 +372,17 @@ Footguns:
 # Cloudflare account safety
 
 - **Touch only what gesta created**: resources whose names start with the stack's
-  `{stack}-{stage}-` prefix, and the state Worker `gesta-state[-NAME]` a run deployed. The account holds unrelated Workers, buckets and databases: never modify
+  `{stack}-{stage}-` prefix, routes and custom domains that point at such a Worker, and the state
+  Worker `gesta-state[-NAME]` a run deployed. The account holds unrelated Workers, buckets and databases: never modify
   them, and never print their names. `nuke` is scoped to one stage, but without state a colliding
   prefix can list another stage's resources: read its dry run before `--yes`.
 - **Never print secrets or identifiers**: not `CLOUDFLARE_API_TOKEN`, not `CLOUDFLARE_ACCOUNT_ID`, not
-  the account's workers.dev subdomain (write `<subdomain>`), not access keys, not
-  `GESTA_STATE_TOKEN`, not a state Worker's URL. Pass a token to `curl`
+  the account's workers.dev subdomain (write `<subdomain>`), not a zone's id or name (write
+  `<zone>`), not access keys, not `GESTA_STATE_TOKEN`, not a state Worker's URL. Pass a token to `curl`
   on stdin (`curl -K -`), never on the command line.
 - **Leave nothing behind**: destroy every stage a run deployed, then list scripts, D1 databases,
-  queues and R2 buckets through the REST API and confirm none with the prefix remains.
+  queues, R2 buckets, KV namespaces and custom domains through the REST API, and a zone's routes,
+  and confirm none with the prefix remains.
 - Run against the real account only as part of an agreed milestone step.
 - **The account is on the free plan**: 100,000 Durable Object rows written a day, account-wide, and
   writes are refused for the rest of the day past it. Measure a run under `wrangler dev` first; it

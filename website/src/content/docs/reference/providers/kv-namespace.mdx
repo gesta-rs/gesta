@@ -1,0 +1,95 @@
+---
+title: KvNamespace
+description: A Workers KV namespace, renamed in place and bound to a Worker by its id.
+sidebar:
+  order: 10
+---
+
+`KvNamespace` creates a Workers KV namespace. It registers as `Cloudflare.KvNamespace`. A Worker
+binds it for its own code: a model keeps nothing in KV.
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#kv-namespace"
+```
+
+`KvNamespace::new()` derives the namespace's title from the stack, stage and id.
+`KvNamespace::named("bank-flags")` fixes it instead; titles are unique per account.
+`.kv("CACHE", &cache)` binds the namespace to a `WorkerScript` or a `DomainWorker`, by its id.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `title` | `Option<String>` | derived from stack, stage and id | update: a rename in place |
+
+A fixed title has at most 512 characters; a derived one at most 63. A longer or empty title
+fails the step before any request.
+
+Nothing replaces a namespace. A rename keeps its id and its keys, and a Worker's binding names the
+id, so the Worker is not uploaded again.
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | yes | the namespace's id, which Worker bindings name |
+| `title` | `String` | no | the namespace's title |
+
+## Read and ownership
+
+The provider reads the namespace by the id recorded in state, then by its title, from the
+listing: KV has no lookup by title. A namespace carries no marker: it is the stage's when found
+by its recorded id or under a derived title, and `Unmarked` under a fixed title with no row, so
+taking it over needs [`--adopt`](/infrastructure/adopting/).
+
+## Reconcile
+
+The provider reads the namespace first and claims what it finds. It creates the namespace when
+the read finds none, and renames it when its title differs. A create whose answer was lost is
+recovered by finding the namespace by its title, and so is a rename, by reading the namespace
+again. A rename onto a title another namespace holds fails the step.
+
+A Worker uploaded right after its namespace was made waits for the namespace to be visible: the
+upload is tried again, 2 s apart, at most 10 times.
+
+## Delete
+
+The namespace is deleted by its recorded id, or found by its title. A namespace that is already
+gone is success.
+
+:::caution
+Deleting a namespace deletes every key in it. [`stack.protect`](/infrastructure/protecting-resources/)
+refuses the delete.
+:::
+
+A destroy deletes the Workers that bind a namespace before the namespace, as their references
+order them. Cloudflare itself refuses nothing here: it deletes a namespace a Worker still binds.
+One deleted outside gesta is `missing` to [`drift`](/infrastructure/drift/), and
+`deploy --refresh` makes a new, empty one and binds the Worker to its id.
+
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) finds the stage's namespaces by the derived title's shape. They
+rank 3, deleted after the Workers that bind them. A namespace's line ends with its title:
+`titled shop-dev-cache-a1b2c3d4, with its keys`.
+
+## Local development
+
+[`dev`](/infrastructure/local-dev/) renders each binding into `kv_namespaces`, and wrangler
+keeps a local namespace for it under `state`. Nothing in the account is read or written.
+
+## Cloudflare API
+
+All paths are under `/accounts/{account_id}`. The token needs Workers KV Storage Write.
+
+| call | when |
+|---|---|
+| `GET /storage/kv/namespaces/{id}` | read by recorded id |
+| `GET /storage/kv/namespaces` (every page) | read by title; nuke |
+| `POST /storage/kv/namespaces` | create |
+| `PUT /storage/kv/namespaces/{id}` | rename |
+| `DELETE /storage/kv/namespaces/{id}` | delete |
+
+Rustdoc: [`KvNamespace`](/api/gesta_iac_cloudflare/struct.KvNamespace.html),
+[`KvNamespaceAttrs`](/api/gesta_iac_cloudflare/struct.KvNamespaceAttrs.html).

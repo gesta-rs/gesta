@@ -13,10 +13,11 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use gesta_iac_cloudflare::{
-    Api, Binding, Bundle, COMPATIBILITY_DATE, ClassChange, ConsumerSettings, D1Database,
-    D1Databases, DomainWorker, Method, Module, Queue, QueueConsumer, QueueConsumers, QueueSettings,
-    Queues, R2Bucket, R2Buckets, Request, Response, SecretsStore, StoreSecret, StoreSecrets,
-    Transport, WorkerScript, WorkerScripts, providers,
+    Api, Base, Binding, Bundle, COMPATIBILITY_DATE, ClassChange, ConsumerSettings, CustomDomain,
+    CustomDomains, D1Database, D1Databases, DomainWorker, KvNamespace, KvNamespaces, Method,
+    Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues, R2Bucket, R2Buckets,
+    Request, Response, Route, Routes, SecretsStore, StoreSecret, StoreSecrets, Transport,
+    WorkerScript, WorkerScripts, providers,
 };
 use pollster::FutureExt as _;
 use serde_json::json;
@@ -38,7 +39,8 @@ fn stage() -> StageId {
     StageId::new("bank", "dev").unwrap()
 }
 
-/// An account that holds nothing: every listing is empty. It answers reads only.
+/// An account that holds nothing but the zone `example.com`: every other listing is empty. It
+/// answers reads only.
 struct EmptyAccount;
 
 impl Transport for EmptyAccount {
@@ -47,7 +49,11 @@ impl Transport for EmptyAccount {
         request: &'a Request,
     ) -> Pin<Box<dyn Future<Output = Result<Response, String>> + 'a>> {
         assert_eq!(request.method, Method::Get, "{}", request.path);
-        let body = json!({ "success": true, "errors": [], "messages": [], "result": [] });
+        let result = match (request.base, request.path.as_str()) {
+            (Base::Zones, "/zones") => json!([{ "id": "zone-1", "name": "example.com" }]),
+            _ => json!([]),
+        };
+        let body = json!({ "success": true, "errors": [], "messages": [], "result": result });
         Box::pin(async move { Ok(Response { status: 200, body, retry_after: None }) })
     }
 
@@ -95,6 +101,9 @@ fn every_provider_is_registered_under_its_type() {
     assert_eq!(R2Bucket::TYPE, "Cloudflare.R2Bucket");
     assert_eq!(SecretsStore::TYPE, "Cloudflare.SecretsStore");
     assert_eq!(StoreSecret::TYPE, "Cloudflare.StoreSecret");
+    assert_eq!(KvNamespace::TYPE, "Cloudflare.KvNamespace");
+    assert_eq!(Route::TYPE, "Cloudflare.Route");
+    assert_eq!(CustomDomain::TYPE, "Cloudflare.CustomDomain");
 }
 
 // ANCHOR: worker-script
@@ -557,4 +566,95 @@ fn a_domain_worker_received_from_another_worker() {
     ));
     // The binding is held back until the class arrives; the props still declare it.
     assert_eq!(api.bindings[0].name(), "DOMAIN");
+}
+
+#[test]
+fn a_namespace_bound_to_a_worker() {
+    let stack = declare(|stack| {
+        // ANCHOR: kv-namespace
+        let cache = stack.add("cache", KvNamespace::new());
+        let worker = WorkerScript::new(main_module(), "2026-11-01").kv("CACHE", &cache);
+        stack.add("worker", worker);
+        // ANCHOR_END: kv-namespace
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        ["+ create cache (Cloudflare.KvNamespace)", "+ create worker (Cloudflare.WorkerScript)"]
+    );
+    let worker: WorkerScript = props(&stack, "worker");
+    assert!(matches!(&worker.bindings[..], [Binding::KvNamespace { name, .. }] if name == "CACHE"));
+}
+
+#[test]
+fn a_namespace_is_renamed_never_replaced() {
+    let provider = KvNamespaces { api: api() };
+    let diff = |news: &KvNamespace, olds: &KvNamespace| provider.diff(news, olds, None);
+    let derived = KvNamespace::new();
+    assert_eq!(diff(&derived, &derived), Diff::Noop);
+    assert_eq!(diff(&KvNamespace::named("bank-flags"), &derived), Diff::Update);
+    assert_eq!(diff(&derived, &KvNamespace::named("bank-flags")), Diff::Update);
+}
+
+#[test]
+fn a_route_and_a_custom_domain_for_a_worker() {
+    let stack = declare(|stack| {
+        let worker = stack.add("worker", WorkerScript::new(main_module(), "2026-11-01"));
+        // ANCHOR: route
+        stack.add("route", Route::new("example.com/api/*", &worker));
+        // ANCHOR_END: route
+        // ANCHOR: custom-domain
+        let domain = stack.add("domain", CustomDomain::new("bank.example.com", &worker));
+        stack.output("url", domain.output::<String>("url"));
+        // ANCHOR_END: custom-domain
+    });
+    assert_eq!(
+        plan(&stack).unwrap(),
+        [
+            "+ create worker (Cloudflare.WorkerScript)",
+            "+ create route (Cloudflare.Route)",
+            "+ create domain (Cloudflare.CustomDomain)",
+        ]
+    );
+}
+
+#[test]
+fn a_route_or_a_hostname_outside_the_accounts_zones_fails_the_plan() {
+    let stack = declare(|stack| {
+        let worker = stack.add("worker", WorkerScript::new(main_module(), "2026-11-01"));
+        stack.add("route", Route::new("api.example.net/*", &worker));
+        stack.add("domain", CustomDomain::new("bank.example.net", &worker));
+    });
+    let Err(Error::Invalid(errors)) = plan(&stack) else { panic!("the plan was not refused") };
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors[0].contains("no zone on this account holds api.example.net"), "{errors:#?}");
+    assert!(errors[1].contains("no zone on this account holds bank.example.net"), "{errors:#?}");
+}
+
+#[test]
+fn a_route_is_updated_in_place_and_a_hostname_is_replaced() {
+    let stack = declare(|stack| {
+        let worker = stack.add("worker", WorkerScript::new(main_module(), "2026-11-01"));
+        stack.add("route", Route::new("example.com/api/*", &worker));
+        stack.add("moved", Route::new("example.com/v2/*", &worker));
+        stack.add("pinned", Route::new("example.com/api/*", &worker).zone("example.org"));
+        stack.add("domain", CustomDomain::new("bank.example.com", &worker));
+        stack.add("renamed", CustomDomain::new("app.example.com", &worker));
+    });
+    let routes = Routes { api: api() };
+    let route: Route = props(&stack, "route");
+    assert_eq!(routes.diff(&route, &route, None), Diff::Noop);
+    assert_eq!(routes.diff(&props(&stack, "moved"), &route, None), Diff::Update);
+    // A route cannot move between zones: naming another zone makes a new route first.
+    assert_eq!(
+        routes.diff(&props(&stack, "pinned"), &route, None),
+        Diff::Replace { delete_first: false }
+    );
+
+    let domains = CustomDomains { api: api() };
+    let domain: CustomDomain = props(&stack, "domain");
+    assert_eq!(domains.diff(&domain, &domain, None), Diff::Noop);
+    assert_eq!(
+        domains.diff(&props(&stack, "renamed"), &domain, None),
+        Diff::Replace { delete_first: false }
+    );
 }
