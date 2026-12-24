@@ -118,7 +118,7 @@ impl Object {
     /// and a view key is `done`. History before the upgrade reached the consumers that existed
     /// then.
     pub(super) fn mark_routes_live(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
-        if self.address.kind == ObjectKind::View {
+        if self.address.kind.folds_view() {
             self.ensure(conn, TableGroup::Merge)?;
             conn.exec(
                 "INSERT INTO gesta_merging (id, state) VALUES (1, 'done') ON CONFLICT DO NOTHING",
@@ -146,13 +146,22 @@ impl Object {
     /// from where it stopped. A route that turns lagging joins its run, and discovery is
     /// scheduled while any route lags. Returns the lagging routes, and whether it queued or
     /// scheduled anything (the alarm must be set).
+    ///
+    /// A route first seen on a compacted instance starts after the base: it is sent the roll-up in
+    /// place of the events before it. A retired one loses its cursor ([`gesta_core::ModelBuilder::retire`]).
     fn reconcile_routes(
         &self,
         conn: &dyn SqlConn,
         before: u64,
         now: Millis,
     ) -> Result<(BTreeSet<String>, bool), HostError> {
-        let cursors = self.read_cursors(conn)?;
+        let mut cursors = self.read_cursors(conn)?;
+        if cursors.keys().any(|target| self.model.retired(target)) {
+            for (target, _) in cursors.extract_if(.., |target, _| self.model.retired(target)) {
+                self.forget_route(conn, &target)?;
+            }
+            self.wake_compaction(conn, now)?;
+        }
         let mut lagging = BTreeSet::new();
         let mut turned = Vec::new();
         let mut holding = Vec::new();
@@ -170,11 +179,20 @@ impl Object {
                     {
                         holding.push(plan);
                     }
+                    let base = self.base(conn)?;
                     conn.exec(
                         "INSERT INTO gesta_routed (target, state, seq, through)
-                         VALUES (?1, ?2, 0, 0)",
-                        &[target.into(), state.into()],
+                         VALUES (?1, ?2, 0, ?3)",
+                        &[target.into(), state.into(), SqlValue::int(base)],
                     )?;
+                    if base > 0 {
+                        self.ensure(conn, TableGroup::Compaction)?;
+                        conn.exec(
+                            "INSERT INTO gesta_route_base (target, base) VALUES (?1, ?2)
+                             ON CONFLICT (target) DO UPDATE SET base = excluded.base",
+                            &[target.into(), SqlValue::int(base)],
+                        )?;
+                    }
                     if before > 0 {
                         turned.push(route.target.clone());
                         lagging.insert(route.target);
@@ -217,6 +235,19 @@ impl Object {
         let queued = !outbox.is_empty() || !lagging.is_empty();
         self.enqueue(conn, &outbox, now)?;
         Ok((lagging, queued))
+    }
+
+    /// Drop everything kept for route `target`, which the model retired.
+    fn forget_route(&self, conn: &dyn SqlConn, target: &str) -> Result<(), HostError> {
+        conn.exec("DELETE FROM gesta_routed WHERE target = ?1", &[target.into()])?;
+        conn.exec("DELETE FROM gesta_held WHERE route = ?1", &[target.into()])?;
+        for (group, sql) in [
+            (TableGroup::Backfill, "DELETE FROM gesta_fed WHERE target = ?1"),
+            (TableGroup::Compaction, "DELETE FROM gesta_route_base WHERE target = ?1"),
+        ] {
+            self.change_in(conn, group, sql, &[target.into()])?;
+        }
+        Ok(())
     }
 
     /// Whether `target`'s history has been delivered from here: live or holding, with everything
@@ -375,9 +406,9 @@ impl Object {
                 return Ok(Applied::new(false));
             }
             self.prepare(conn)?;
-            let queued = self.check_routes(conn, now)?;
-            let alarm = if queued { self.next_alarm(conn)? } else { None };
-            Ok(Applied { value: true, alarm })
+            self.check_routes(conn, now)?;
+            self.wake_compaction(conn, now)?;
+            Ok(Applied { value: true, alarm: self.next_alarm(conn)? })
         })
     }
 
@@ -491,6 +522,8 @@ impl Object {
             let cached =
                 fetched.filter(|(segment, _)| (segment.first..=segment.last).contains(&next));
             let entries = match cached {
+                // Nothing follows a roll-up of no events: the route is caught up as it starts.
+                _ if through >= version => Vec::new(),
                 Some((segment, bytes)) => match self.read_segment(segment, bytes, through, rows) {
                     Ok(entries) => entries,
                     // Missing or corrupt: try again later, never skip history.
@@ -507,6 +540,7 @@ impl Object {
                 },
             };
             let kit = self.aggregate_kit()?;
+            let bases = self.route_bases(conn)?;
             let mut last = through;
             let mut outbox = Vec::new();
             for entry in entries {
@@ -519,7 +553,7 @@ impl Object {
                     )));
                 }
                 let event = kit.upcast(entry.event)?;
-                for outgoing in kit.route(&route.target, &self.address.key, &event)? {
+                for outgoing in self.routed_to(&bases, &route, &event)? {
                     if route.path == Path::Merge {
                         outbox.extend(self.feed(conn, &route.target, outgoing)?);
                     } else {
@@ -528,7 +562,7 @@ impl Object {
                 }
                 last = entry.position;
             }
-            if last == through {
+            if last == through && through < version {
                 return Err(HostError::corrupt(format!(
                     "discovery for {} found no history after {through}, version {version}",
                     route.target
@@ -569,6 +603,7 @@ impl Object {
                     }
                 }
                 self.settle_pokes(conn, now)?;
+                self.wake_compaction(conn, now)?;
             } else {
                 conn.exec(
                     "UPDATE gesta_routed SET through = ?1 WHERE target = ?2",

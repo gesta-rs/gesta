@@ -153,12 +153,24 @@ pub enum HostError {
     /// A watch's mode, cursor or token cannot be used ([`crate::watch`]).
     #[error("{0}")]
     BadWatch(String),
-    /// Only view keys and aggregate instances can be watched.
-    #[error("{0} cannot be watched: only view keys and aggregate instances can")]
+    /// Only view keys and aggregate instances can be watched, and a split view's key only by its
+    /// state.
+    #[error(
+        "{0} cannot be watched: only view keys and aggregate instances can, and a split view's \
+         key only by its state"
+    )]
     NotWatchable(String),
     /// The object holds [`crate::Limits::watch_max_sockets`] sockets already.
     #[error("{object} has {limit} watchers, its most")]
     TooManyWatchers { object: String, limit: usize },
+    /// A partition or a root of a split view was reached under another number of partitions than
+    /// it recorded at its first write ([`gesta_core::ViewBuilder::split`]).
+    #[error("{object} is split into {recorded} partitions, not {found}: the number is fixed")]
+    SplitChanged { object: String, recorded: u32, found: u32 },
+    /// A view was split, or no longer is, after its first deploy: the key holds events of its
+    /// own, or its partitions' reports.
+    #[error("{object} {problem}: a view is split from its first deploy, for good")]
+    NotSplit { object: String, problem: &'static str },
     /// Another object did not answer, or answered something that is not an answer.
     #[error("{object} did not answer: {error}")]
     Unreachable { object: String, error: String },
@@ -199,9 +211,12 @@ impl HostError {
             | HostError::RotationConflict
             | HostError::CommandIdReused { .. }
             | HostError::PlanChanged { .. }
+            | HostError::SplitChanged { .. }
+            | HostError::NotSplit { .. }
             | HostError::RunNotComplete
             | HostError::NotStopped { .. } => 409,
             HostError::TooLarge { .. } => 413,
+            HostError::Kit(KitError::CompactionLossy { .. }) => 422,
             HostError::StorageFull { .. } => 507,
             HostError::Sql(_)
             | HostError::RegistrationRequired

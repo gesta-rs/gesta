@@ -8,6 +8,8 @@
 //!   by id, or one. Each row's `holder` is the box the ledger keeps, never the name;
 //! - `GET /accounts/{id}/holder`: the holder's name, `{"holder": name}`, opened by its owner's key
 //!   on request, or `{"forgotten": true}` once the owner is forgotten;
+//! - `GET /accounts/{id}/compacted`: the events account `id`'s compactions removed, which the
+//!   keeper wrote to the archive's bucket, first to last;
 //! - `GET /alerts`: what this Worker's queue consumer recorded;
 //! - `GET /movements?account={id}`: one account's rows of the [`bank_domain::Movements`]
 //!   projection, which the `late-consumers` build keeps. A deposit's `note` is as the account
@@ -30,14 +32,22 @@
 //! URL the Worker logs that its handlers are missing, and the feed's events wait in the
 //! accounts' outboxes.
 
-use bank_domain::{ACCESS_KEY, Alert, LEDGER, record_alert};
+use std::{pin::pin, time::Duration};
+
+use bank_domain::{
+    ACCESS_KEY, ARCHIVE, Account, Alert, BringForward, LEDGER, compacted, record_alert,
+};
+use futures_util::future::{Either, select};
 use gesta_cloudflare::{
     Bindings, Client, Domain, ModelFn, Revealed, Router, SecretError, consume, query, secret,
 };
-use gesta_core::{Aggregate, Json, Queued, Statement, View};
-use gesta_host::handlers::Handlers;
+use gesta_core::{Aggregate, Json, Queued, Statement, StreamId, View};
+use gesta_host::{
+    compaction::{KeepError, Keeper, Recall, Removed},
+    handlers::Handlers,
+};
 use serde_json::json;
-use worker::{Context, Env, MessageBatch, Method, Request, Response, Result, event};
+use worker::{Bucket, Context, Delay, Env, MessageBatch, Method, Request, Response, Result, event};
 
 /// The model this build deploys. The `late-consumers` feature adds consumers to a bank whose
 /// accounts already have history ([`bank_domain::late_consumers`]), which backfill fills.
@@ -52,7 +62,7 @@ gesta_cloudflare::export_model!(class = BankDomain, model = MODEL, handlers = mo
 
 // ANCHOR: handlers
 /// [`bank_domain::Feed`]'s writer: posts to the recorder at `BANK_RECORDER_URL`, with the key
-/// `BANK_RECORDER_KEY` when one is bound.
+/// `BANK_RECORDER_KEY` when one is bound. And [`BringForward`]'s keeper, [`CompactedPages`].
 fn handlers(env: &Env) -> std::result::Result<Handlers, String> {
     let url = env
         .var("BANK_RECORDER_URL")
@@ -60,9 +70,53 @@ fn handlers(env: &Env) -> std::result::Result<Handlers, String> {
         .to_string();
     let url = format!("{}/entries", url.trim_end_matches('/'));
     let key = env.secret("BANK_RECORDER_KEY").ok().map(|key| key.to_string());
-    Ok(bank_domain::feed(gesta_cloudflare::WorkerFetch::new(), &url, key.as_deref()))
+    let feed = bank_domain::feed(gesta_cloudflare::WorkerFetch::new(), &url, key.as_deref());
+    let bucket = env.bucket(ARCHIVE.name()).map_err(|e| e.to_string())?;
+    Ok(feed.keeper::<BringForward, _>(CompactedPages(bucket)))
 }
 // ANCHOR_END: handlers
+
+// ANCHOR: keeper
+/// Keeps the events [`BringForward`] removes in the archive's bucket: each page a JSON file under
+/// its account's prefix ([`compacted`]), named by its first position. A page sent again starts at
+/// the same one, so it replaces its file.
+struct CompactedPages(Bucket);
+
+impl Keeper<BringForward> for CompactedPages {
+    async fn keep(&self, page: &Removed<'_, Account>) -> std::result::Result<(), KeepError> {
+        let name = format!("{}{:016}.json", compacted(page.stream()), page.first());
+        let events = serde_json::to_string(page.stored()).map_err(|e| e.to_string())?;
+        within("put a page", self.0.put(name, events).execute()).await?;
+        Ok(())
+    }
+
+    /// The bank keeps removed events for reference alone, so a rewrite drops them as a delete
+    /// does, rather than reading each page back to rewrite it.
+    async fn recall(&self, recall: &Recall<'_>) -> std::result::Result<(), KeepError> {
+        let prefix = compacted(recall.stream);
+        loop {
+            let listed =
+                within("list pages", self.0.list().prefix(prefix.as_str()).execute()).await?;
+            let names: Vec<String> = listed.objects().iter().map(|page| page.key()).collect();
+            if names.is_empty() {
+                return Ok(());
+            }
+            within("delete pages", self.0.delete_multiple(names)).await?;
+        }
+    }
+}
+
+/// `call`, bounded: a keeper that never answers would hold its account's alarm.
+async fn within<T>(
+    what: &str,
+    call: impl Future<Output = Result<T>>,
+) -> std::result::Result<T, KeepError> {
+    match select(pin!(call), pin!(Delay::from(Duration::from_secs(10)))).await {
+        Either::Left((done, _)) => done.map_err(|e| format!("{what}: {e}").into()),
+        Either::Right(_) => Err(format!("{what}: no answer within 10 s").into()),
+    }
+}
+// ANCHOR_END: keeper
 
 /// The writers this build's model declares: [`handlers`], and with `late-consumers` the audit
 /// trail ([`bank_domain::Audit`]) too, posting to the same recorder.
@@ -132,6 +186,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
         if let Some(id) = path.strip_prefix("/accounts/").and_then(|p| p.strip_suffix("/holder")) {
             return holder(&env, id).await;
+        }
+        if let Some(id) = path.strip_prefix("/accounts/").and_then(|p| p.strip_suffix("/compacted"))
+        {
+            return removed(&env, id).await;
         }
         #[cfg(feature = "postgres")]
         if path == "/pg/accounts" {
@@ -214,6 +272,33 @@ async fn holder(env: &Env, id: &str) -> Result<Response> {
     }
 }
 // ANCHOR_END: holder
+
+/// The events account `id`'s compactions removed, as [`CompactedPages`] keeps them. A page's name
+/// is its first position, padded, so the bucket lists pages in order.
+async fn removed(env: &Env, id: &str) -> Result<Response> {
+    let bucket = env.bucket(ARCHIVE.name())?;
+    let prefix = compacted(&StreamId::new(Account::NAME, id));
+    let mut events: Vec<Json> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let list = bucket.list().prefix(prefix.as_str());
+        let listed = match cursor.take() {
+            Some(cursor) => list.cursor(cursor),
+            None => list,
+        };
+        let listed = listed.execute().await?;
+        for page in listed.objects() {
+            let page = bucket.get(page.key()).execute().await?;
+            if let Some(body) = page.as_ref().and_then(|page| page.body()) {
+                events.extend(serde_json::from_str::<Vec<Json>>(&body.text().await?)?);
+            }
+        }
+        cursor = listed.cursor().filter(|_| listed.truncated());
+        if cursor.is_none() {
+            return Response::from_json(&events);
+        }
+    }
+}
 
 // ANCHOR: queue-consumer
 /// Record each alert [`bank_domain::LargeWithdrawals`] raised, once (the queue may deliver one

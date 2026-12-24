@@ -221,6 +221,7 @@ name = "bank-worker"
 version = "0.2.0"
 dependencies = [
  "bank-domain",
+ "futures-util",
  "gesta-cloudflare",
  "gesta-core",
  "gesta-host",

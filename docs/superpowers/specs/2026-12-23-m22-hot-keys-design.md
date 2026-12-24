@@ -1,6 +1,7 @@
 # M22 design, part 2: hot view keys
 
-Status: approved 2026-12-23. Roadmap entry: `docs/PLAN.md`, **M22**. This spec
+Status: approved 2026-12-23; built, and corrected where the build differs (the
+[record](../../milestones/m22-hot-keys-long-histories.md) lists each deviation). Roadmap entry: `docs/PLAN.md`, **M22**. This spec
 refines that entry's first bullet; where they differ, this spec wins and PLAN.md is updated to
 match. Part 1, compaction, is `2026-12-23-m22-compaction-design.md`. Both parts share one branch,
 one bump of `SCHEMA_VERSION` to 13, one record and one pull request. This part is built second.
@@ -96,7 +97,7 @@ After a transaction that wrote, the key calls each registered relay with its poi
 - One push is in flight per relay. The next carries the latest state, so states a relay never
   saw are skipped, as a key skips them for a slow socket.
 - An invocation that changed the key ends only when each relay has acknowledged that point, or
-  failed. A push waits at most `GESTA_RELAY_PUSH_MS` (2,000).
+  failed. A push waits at most `GESTA_PUSH_MS` (2,000), and a report twice that.
 - A relay that failed is pushed again by the key's alarm, with backoff. This is the only row a
   push writes.
 - The first invocation after a key starts ends with a push to every registered relay. So a key
@@ -225,16 +226,17 @@ pays for `P` objects at each.
 **Schema 13**, with part 1. New lazy groups, no table altered:
 
 - `Relays` (view keys and roots): `gesta_relays`.
-- `Split` (partitions and roots): `gesta_split`, `gesta_parts`.
+- `Split` (partitions): `gesta_split`.
+- `Parts` (roots): `gesta_parts`.
 
 A relay creates no tables.
 
 **Wire.** New object routes: join, push and report. No `Message` changes.
 
-**API**, for the 0.3.0 notes:
+**API**, for the 0.4.0 notes:
 
 - New: `ViewBuilder::relays` and `split`, `Combine`, `ObjectKind::Part` and `Relay`,
-  `Object::receive_batch`, `Faults::overloaded`, `GESTA_RELAY_PUSH_MS`.
+  `Object::receive_batch`, `Faults::overloaded`, `GESTA_PUSH_MS`.
 - Breaking: `ObjectKind` gains two variants. `HostError` gains `SplitChanged` and `NotSplit`.
 - Unchanged: `Domain`, `Watch`, `Watcher`, `Http` and every client route.
 
@@ -277,7 +279,8 @@ With `GESTA_ROW_LOG`, on ports 8830 to 8832:
 
 - 1,000 sources sending 10 events each to one key, unsplit and at `split(8)`: rows an event,
   events applied a second, reports sent, attempts counted, dead letters (none).
-- 2,000 state watchers over `relays(4)` with `GESTA_WATCH_MAX_SOCKETS=500`: time to open, time
+- 2,000 state watchers over `relays(4)` with `GESTA_WATCH_MAX_SOCKETS=600` (500 leaves no room for an
+  uneven spread): time to open, time
   for one change to reach all, rows written (none).
 - The same under `GESTA_FAULT_DELIVER` and `GESTA_FAULT_ACK` at 0.3.
 

@@ -7,10 +7,11 @@
 
 use std::{future::Future, marker::PhantomData};
 
-use gesta_core::{Aggregate, Envelope, Event, Handler};
+use gesta_core::{Aggregate, DELETE_REWRITE, Envelope, Event, Handler, Recalled};
 use serde_json::{Value as Json, json};
 
-use crate::handlers::{Entry, HandlerOf, RewriteEntry, SinkError};
+use crate::compaction::Recall;
+use crate::handlers::{Entry, HandlerOf, RecallHandlerOf, RewriteEntry, SinkError};
 
 /// A POST of a JSON body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,9 @@ pub trait Fetch: 'static {
 /// ```
 ///
 /// A rewrite batch sends `"rewrites": [{key, rewrite, old, new}]`, `new` `null` for an event
-/// dropped or deleted. A 2xx is written; 408, 429, a 5xx or no answer is
+/// dropped or deleted. A recall sends `"recall": {stream, rewrite, through, name, input}`: rewrite
+/// `name` ran with `input`, or a delete did (`$delete`, `null`), on a stream that no longer holds
+/// its events through `through`. A 2xx is written; 408, 429, a 5xx or no answer is
 /// [`SinkError::Unavailable`] (no attempt counted); any other status is
 /// [`SinkError::Refused`]. Entries come again after an error: the endpoint dedupes by `key`.
 pub struct HttpHandler<F, H> {
@@ -133,6 +136,23 @@ impl<A: Aggregate, F: Fetch, H: Handler> HandlerOf<A> for HttpHandler<F, H> {
             }));
         }
         self.send(json!({ "projection": H::NAME, "rewrites": rewrites })).await
+    }
+}
+
+impl<A: Aggregate, F: Fetch, H: Handler> RecallHandlerOf<A> for HttpHandler<F, H> {
+    async fn recall(&self, recall: &Recall<'_>) -> Result<(), SinkError> {
+        let (name, input) = match recall.what {
+            Recalled::Delete => (DELETE_REWRITE, &Json::Null),
+            Recalled::Rewrite { name, input } => (name, input),
+        };
+        let recall = json!({
+            "stream": recall.stream.to_string(),
+            "rewrite": recall.rewrite,
+            "through": recall.through,
+            "name": name,
+            "input": input,
+        });
+        self.send(json!({ "projection": H::NAME, "recall": recall })).await
     }
 }
 
@@ -315,5 +335,23 @@ mod tests {
         assert_eq!(rewrites[1]["old"]["seq"], 2);
         assert_eq!(rewrites[1]["new"], Json::Null);
         assert!(body.get("entries").is_none());
+    }
+
+    #[test]
+    fn a_recall_posts_the_rewrite_and_a_delete_by_its_reserved_name() {
+        let fetch = scripted(vec![Ok(200), Ok(200)]);
+        let handler = HttpHandler::<_, Feed>::new(fetch.clone(), "https://store.test/in");
+        let (stream, input) = (StreamId::new("Tally", "a"), json!({"word": "x"}));
+        for what in [Recalled::Rewrite { name: "Relabel", input: &input }, Recalled::Delete] {
+            let recall = Recall { stream: &stream, rewrite: "r-1", through: 7, what };
+            ready(RecallHandlerOf::<Tally>::recall(&handler, &recall)).unwrap().unwrap();
+        }
+        let sent: Vec<Json> =
+            fetch.0.borrow().sent.iter().map(|r| serde_json::from_str(&r.body).unwrap()).collect();
+        let recall = |name: &str, input: Json| {
+            json!({"projection": "Feed", "recall": {"stream": "Tally/a", "rewrite": "r-1",
+                   "through": 7, "name": name, "input": input}})
+        };
+        assert_eq!(sent, [recall("Relabel", input), recall("$delete", Json::Null)]);
     }
 }

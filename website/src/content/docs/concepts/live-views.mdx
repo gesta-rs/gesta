@@ -49,7 +49,7 @@ a new revision of the same version. A [rewrite](/concepts/rewriting-history/) ch
 after its new state is swapped in, every state watcher of the instance or key gets one frame at the
 same version. Entries an events watcher already received stay with it; a new events watch replays
 the rewritten history, a dropped event as an entry of kind `$gesta:dropped`, which
-`WatcherExt::next_events` skips.
+`WatcherExt::next_events` skips. So do the positions a [compaction](/concepts/compaction/) removed.
 
 ## Watch after a token
 
@@ -72,6 +72,9 @@ A frame shows only what its target applied, so a watch keeps the guarantees of a
 - Sealed values stay boxes. A watch never reveals ([sealed values](/concepts/sealed-values/)).
 - A key still merging a backfill's history says so with `merging: true`. Its state is a prefix of
   the final one ([backfill](/concepts/backfill/)).
+
+- Frames through a [relay](/concepts/hot-keys/#relays-carry-a-key-to-more-watchers) are the same
+  frames. A cursor resumes at any relay, and at the key.
 
 ## Over HTTP
 

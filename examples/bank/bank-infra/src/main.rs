@@ -48,6 +48,13 @@
 //! `BANK_FEATURES=late-consumers,sealed-notes` seals deposits' notes and adds the `SealNotes`
 //! rewrite, which `rewrite start SealNotes --wait` runs over every account the base build wrote.
 //!
+//! `BANK_FEATURES=totals` adds `bank_domain::BankTotals`, the whole bank's totals at one key, split
+//! into partitions and watched through relays.
+//!
+//! `BANK_COMPACT_AFTER=N` builds the Worker so that an account compacts itself once it holds `N`
+//! events more than its last roll-up (`bank_domain::BringForward`). Without it, an account is
+//! compacted when asked: `POST /_gesta/compact/Account/{id}`.
+//!
 //! For testing watches: `BANK_WATCH_MAX_AGE_MS` closes sockets sooner than the hour of
 //! `GESTA_WATCH_MAX_AGE_MS` (at least 1,000), and `BANK_WATCH_MAX_SOCKETS` lowers the cap of
 //! `GESTA_WATCH_MAX_SOCKETS` (1,000 per object).
@@ -148,6 +155,12 @@ fn bank(stack: &mut Stack) {
     } else if features.iter().any(|f| f == "vault-overlap") {
         stack.error("use cargo run -p bank-infra --features vault-overlap, not BANK_FEATURES");
         return;
+    }
+    // The build reads it: a value it cannot parse would leave accounts uncompacted, silently.
+    if let Ok(after) = std::env::var("BANK_COMPACT_AFTER")
+        && !after.parse::<u64>().is_ok_and(|events| events > 0)
+    {
+        stack.error(format!("BANK_COMPACT_AFTER is {after}: give a number of events, at least 1"));
     }
     if pg.is_some() && !features.iter().any(|f| f == "postgres") {
         features.push("postgres".into());

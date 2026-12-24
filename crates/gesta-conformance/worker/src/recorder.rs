@@ -1,8 +1,12 @@
 //! The recorder: what `Recorded`'s handler posts to, kept in a Durable Object's SQLite. It reads
 //! the built-in `HttpHandler`'s body (`entries`, `rewrites`) and keeps each entry once, by key,
-//! as the endpoint in memory does (`gesta_memory::FakeEndpoint`).
+//! as the endpoint in memory does (`gesta_memory::FakeEndpoint`). The tills' keeper posts to it
+//! as well.
 
-use gesta_conformance::fixture::{self, Ledger, Recorded};
+use gesta_conformance::fixture::{
+    self, Ledger, Recorded,
+    till::{CashUp, Drawer},
+};
 use gesta_host::{
     fetch::{Fetch, HttpHandler, HttpRequest, HttpResponse},
     handlers::Handlers,
@@ -18,11 +22,13 @@ const BINDING: &str = "RECORDER";
 /// The Worker's handlers: `Recorded`'s posts go to the recorder object.
 pub fn handlers(env: &Env) -> std::result::Result<Handlers, String> {
     let namespace = env.durable_object(BINDING).map_err(|e| e.to_string())?;
-    let handler = HttpHandler::<_, Recorded>::new(ToRecorder { namespace }, fixture::RECORDER_URL);
-    Ok(Handlers::new().with::<Ledger, _>(handler))
+    let recorder = ToRecorder { namespace };
+    let handler = HttpHandler::<_, Recorded>::new(recorder.clone(), fixture::RECORDER_URL);
+    Ok(Handlers::new().with::<Ledger, _>(handler).keeper::<CashUp, _>(Drawer(recorder)))
 }
 
 /// [`Fetch`] to the recorder object: the body goes to its `/entries`, whatever the URL.
+#[derive(Clone)]
 struct ToRecorder {
     namespace: ObjectNamespace,
 }

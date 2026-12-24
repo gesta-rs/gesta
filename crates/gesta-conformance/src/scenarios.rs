@@ -19,12 +19,14 @@ mod handlers;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod rewrite;
+mod scaling;
 mod tokens;
 mod watch;
 pub(crate) use handlers::*;
 #[cfg(feature = "postgres")]
 pub(crate) use postgres::*;
 pub(crate) use rewrite::*;
+pub(crate) use scaling::*;
 pub(crate) use tokens::*;
 pub(crate) use watch::*;
 

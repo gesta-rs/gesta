@@ -63,7 +63,7 @@ fn postgres_holds_every_account_once_under_failed_deliveries_and_lost_acknowledg
     for seed in 0..4 {
         let memory = bank();
         memory.set_fault_targets(["pg:"]);
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed });
+        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() });
         trade(&memory);
         memory.settle().unwrap();
         let (d1, pg) = both(&memory);

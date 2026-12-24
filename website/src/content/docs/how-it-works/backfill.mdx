@@ -33,6 +33,9 @@ read. Every commit looks at the cursors of the targets the running build routes 
 | `live` or `holding`, behind that version | turned `lagging` from where it stopped: a build that did not route the target committed in between |
 | `lagging` | dropped: discovery will read those events from history |
 
+An instance that was [compacted](/how-it-works/compaction/#who-hears-a-roll-up) inserts a new cursor
+at its base, not at 0. Discovery reads the roll-up from there.
+
 The receipt's consistency-token marks are computed before lagging deliveries are dropped, so a read
 after the token waits for the backfill.
 
@@ -156,6 +159,9 @@ and a later [refold](/how-it-works/archive-and-refold/) work unchanged. A key bu
 per feed of history, plus live events that arrive while it waits; the buffer counts toward its
 storage budget, and at the high watermark the key defers deliveries (`507`) instead of failing them.
 A key fed by more than `hot_feeds` (1,000) instances tells the run, which lists it under `hot`.
+
+A [split view](/how-it-works/relays-and-split-views/)'s partitions merge as keys do, each its own
+sources. The root says `merging` until every partition's report says it is done.
 
 ## Crash safety, and how it was checked
 

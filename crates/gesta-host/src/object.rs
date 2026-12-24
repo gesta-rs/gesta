@@ -4,7 +4,8 @@ use gesta_core::{
     Address, AggregateKit, ConsumerKit, Control, EventMeta, HandleInput, Handled, Json, LaneEvent,
     MAX_OBJECT_NAME_LEN, Message, Millis, Model, ObjectKind, Outcome, Outgoing, Queued,
     RecordInput, SagaRecord, SendMeta, StoredEvent, StreamId, TimerOp, check_command_id,
-    directory::Shape, fingerprint, hlc,
+    directory::{Shape, partition_of},
+    fingerprint, hlc,
 };
 
 use crate::KeyAnswer;
@@ -13,18 +14,25 @@ use crate::archive::{self, HistoryEntry, Log, SegmentRef};
 use crate::ingress::{self, SealKeys, SealPlan, Site};
 use crate::vault::{DataKey, Unlocked, Wrapped};
 
+mod compact;
 mod control;
 mod decide;
 mod discover;
+mod follow;
 mod garbage;
 mod keys;
 mod merge;
 mod park;
+mod recall;
 mod rewrite;
 mod rewritten;
+mod split;
 mod status;
 mod watch;
 
+use park::Arriving;
+
+pub use compact::{CompactStep, RemovedPage};
 pub use discover::{Cursor, DiscoverStep};
 pub use merge::{MergeStep, PullStep};
 pub use rewrite::{RewriteStep, SegmentPut};
@@ -131,6 +139,9 @@ pub struct Limits {
     pub segment_bytes: usize,
     /// Refold pages per alarm: bounds an alarm's work while a long history is refolded.
     pub refold_pages: usize,
+    /// Most local events a compaction hands its keeper, and removes, at a time (1,000). A page is
+    /// also held to [`Limits::segment_bytes`]; an archived segment is a page whole.
+    pub compact_rows: u64,
     /// History rows one discovery step routes ([`Object::discover`]), or one pull reads
     /// ([`Object::pull`]); discovery also waits while a route has this many messages pending in
     /// the outbox.
@@ -201,6 +212,7 @@ impl Default for Limits {
             segment_rows: 10_000,
             segment_bytes: 16_000_000,
             refold_pages: 16,
+            compact_rows: 1_000,
             discover_rows: 1_000,
             feed_page: 100,
             merge_rows: 200,
@@ -222,7 +234,7 @@ impl Default for Limits {
 }
 
 impl Limits {
-    fn backoff(&self, attempts: u32) -> Millis {
+    pub(crate) fn backoff(&self, attempts: u32) -> Millis {
         let doublings = attempts.saturating_sub(1).min(32);
         self.base_backoff.saturating_mul(1 << doublings).min(self.max_backoff)
     }
@@ -326,6 +338,9 @@ enum Failed {
 
 /// A handler projection's lane prefix ([`crate::handlers`]).
 const SINK: &str = "sink:";
+/// A compaction's keeper's lane prefix ([`crate::compaction`]). It carries recalls, which are
+/// never dead-lettered ([`Object::must_retry`]).
+const KEEPER: &str = "keeper:";
 
 /// A `d1:` or `pg:` lane: one whose breaker counts dead letters.
 fn has_breaker(lane: &str) -> bool {
@@ -398,11 +413,14 @@ pub struct Warnings {
     pub overdue: usize,
     /// A decision's parts applied past [`Limits::max_commit_bytes`]: decided, so not refused.
     pub oversized_parts: usize,
+    /// Copies a recall dropped because the rewrite's handler could not decide them: it failed,
+    /// panicked, or made something that cannot be stored.
+    pub undecided: usize,
 }
 
 impl Warnings {
     pub fn any(&self) -> bool {
-        self.dropped_marks > 0 || self.overdue > 0 || self.oversized_parts > 0
+        self.dropped_marks > 0 || self.overdue > 0 || self.oversized_parts > 0 || self.undecided > 0
     }
 }
 
@@ -837,27 +855,7 @@ impl Object {
             return Err(HostError::Conflict { expected: before });
         };
         let clock = Cols::new(row, "meta").u64(0)?;
-        for event in &commit.events {
-            conn.exec(
-                "INSERT INTO gesta_events
-                    (seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                &[
-                    SqlValue::int(event.seq),
-                    event.kind.as_str().into(),
-                    event.rev.into(),
-                    self.encode("event", &event.payload)?.into(),
-                    event.meta.command_id.as_str().into(),
-                    event.meta.correlation_id.as_str().into(),
-                    SqlValue::int(event.meta.at),
-                    SqlValue::int(event.meta.hlc),
-                    match &event.meta.decision {
-                        Some(tag) => serde_json::to_string(tag).map_err(HostError::corrupt)?.into(),
-                        None => SqlValue::Null,
-                    },
-                ],
-            )?;
-        }
+        self.insert_events(conn, &commit.events)?;
         let events = commit.events.len() as u64;
         let timers = commit.timers;
         self.dropped_marks(commit.dropped_marks);
@@ -907,7 +905,7 @@ impl Object {
             self.stage_timers(conn, &timers, now)?;
             alarm = self.next_alarm(conn)?;
         }
-        if self.schedule_archive(conn, now)? {
+        if self.schedule_archive(conn, now)? | self.compact_if_due(conn, now)? {
             alarm = self.next_alarm(conn)?;
         }
         // Measured rather than estimated: what the platform counts, fan-out and indexes included.
@@ -942,6 +940,32 @@ impl Object {
         })
     }
 
+    /// Append `events` to the log, as they are given.
+    fn insert_events(&self, conn: &dyn SqlConn, events: &[StoredEvent]) -> Result<(), HostError> {
+        for event in events {
+            conn.exec(
+                "INSERT INTO gesta_events
+                    (seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                &[
+                    SqlValue::int(event.seq),
+                    event.kind.as_str().into(),
+                    event.rev.into(),
+                    self.encode("event", &event.payload)?.into(),
+                    event.meta.command_id.as_str().into(),
+                    event.meta.correlation_id.as_str().into(),
+                    SqlValue::int(event.meta.at),
+                    SqlValue::int(event.meta.hlc),
+                    match &event.meta.decision {
+                        Some(tag) => serde_json::to_string(tag).map_err(HostError::corrupt)?.into(),
+                        None => SqlValue::Null,
+                    },
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------------------------
     // Deliveries
     // -----------------------------------------------------------------------------------------
@@ -953,7 +977,19 @@ impl Object {
         message: &Message,
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
-        self.guard(|| match (self.address.kind, message) {
+        self.guard(|| self.receive_one(conn, message, now))
+    }
+
+    fn receive_one(
+        &self,
+        conn: &dyn SqlConn,
+        message: &Message,
+        now: Millis,
+    ) -> Result<Applied<Note>, HostError> {
+        if self.root_of().is_some() {
+            return self.not_split("was sent a message for an unsplit key");
+        }
+        match (self.address.kind, message) {
             (ObjectKind::Aggregate, Message::Command { command, payload, meta }) => {
                 let applied =
                     self.handle_parts(conn, command, Ingressing::internal(payload), meta, now)?;
@@ -971,12 +1007,18 @@ impl Object {
                 Ok(Applied { value: note, alarm: applied.alarm })
             }
             (
-                ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga,
+                ObjectKind::View | ObjectKind::Part | ObjectKind::Policy | ObjectKind::Saga,
                 Message::Event { source, event, marks, group },
-            ) => self.consume(conn, source, event, marks, group.as_ref(), now),
-            (ObjectKind::View, Message::Skipped { source, seq, error, projection: None }) => {
-                self.skipped(conn, source, *seq, error, now)
+            ) => {
+                let arriving = (source.clone(), event.clone(), marks.clone(), group.clone());
+                let applied = self.consume(conn, vec![arriving], now)?;
+                let note = applied.value.into_iter().next().unwrap_or(Note::Duplicate);
+                Ok(Applied { value: note, alarm: applied.alarm })
             }
+            (
+                ObjectKind::View | ObjectKind::Part,
+                Message::Skipped { source, seq, error, projection: None },
+            ) => self.skipped(conn, source, *seq, error, now),
             (ObjectKind::Aggregate, Message::Decided { tx, committed }) => {
                 self.decided(conn, tx, *committed, now)
             }
@@ -1027,6 +1069,23 @@ impl Object {
                     message: "projection statements",
                 })
             }
+            (
+                ObjectKind::View | ObjectKind::Part,
+                Message::Recall { source, rewrite, ordinal, name, input, through },
+            ) => {
+                let recall = recall::Recall {
+                    id: 0,
+                    source: source.clone(),
+                    rewrite: rewrite.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    through: *through,
+                };
+                self.recalled(conn, &recall, *ordinal, now)
+            }
+            (_, Message::Recall { .. }) => {
+                Err(HostError::WrongMessage { object: self.name.clone(), message: "a recall" })
+            }
             (_, Message::Sink { .. } | Message::RewriteSink { .. }) => {
                 Err(HostError::WrongMessage {
                     object: self.name.clone(),
@@ -1042,7 +1101,7 @@ impl Object {
                 message: "a lane's report to a projection",
             }),
             (
-                ObjectKind::View,
+                ObjectKind::View | ObjectKind::Part,
                 Message::Rewritten { source, rewrite, ordinal, entries, dropped_through, done },
             ) => {
                 let notice = rewritten::Notice {
@@ -1059,35 +1118,101 @@ impl Object {
                 object: self.name.clone(),
                 message: "a rewrite's notice",
             }),
+        }
+    }
+
+    /// Whether a delivery of several messages to this object is applied in one transaction
+    /// ([`Object::receive_batch`]): at a view key. What a policy or a saga does for an event is
+    /// its own transaction, and so is an aggregate's command.
+    pub fn takes_batches(&self) -> bool {
+        self.address.kind.folds_view()
+    }
+
+    /// Apply a delivery's `messages` to this view key, in order, in one transaction: a run of
+    /// events is folded over one read of the state, which is stored once. Returns what became of
+    /// each, as [`Object::receive`] would.
+    ///
+    /// If it fails, nothing was applied. Hand the messages over one at a time then, so that the
+    /// one at fault holds back only those after it.
+    pub fn receive_batch(
+        &self,
+        conn: &dyn SqlConn,
+        messages: &[Message],
+        now: Millis,
+    ) -> Result<Applied<Vec<Note>>, HostError> {
+        self.guard(|| {
+            if self.root_of().is_some() {
+                return self.not_split("was sent a message for an unsplit key");
+            }
+            let event = |message: &Message| matches!(message, Message::Event { .. });
+            let mut notes = Vec::with_capacity(messages.len());
+            let mut alarm = None;
+            for run in messages.chunk_by(|a, b| event(a) && event(b)) {
+                let mut arriving = Vec::with_capacity(run.len());
+                for message in run {
+                    if let Message::Event { source, event, marks, group } = message {
+                        arriving.push((
+                            source.clone(),
+                            event.clone(),
+                            marks.clone(),
+                            group.clone(),
+                        ));
+                        continue;
+                    }
+                    let applied = self.receive(conn, message, now)?;
+                    notes.push(applied.value);
+                    alarm = applied.alarm.or(alarm);
+                }
+                if !arriving.is_empty() {
+                    let applied = self.consume(conn, arriving, now)?;
+                    notes.extend(applied.value);
+                    alarm = applied.alarm.or(alarm);
+                }
+            }
+            Ok(Applied { value: notes, alarm })
         })
     }
 
+    /// Events reached this consumer: apply each not applied before, or buffer it. Returns what
+    /// became of each.
     fn consume(
         &self,
         conn: &dyn SqlConn,
-        source: &StreamId,
-        event: &StoredEvent,
-        marks: &[gesta_core::Mark],
-        group: Option<&gesta_core::Group>,
+        arriving: Vec<Arriving>,
         now: Millis,
-    ) -> Result<Applied<Note>, HostError> {
+    ) -> Result<Applied<Vec<Note>>, HostError> {
         let kit = self.consumer_kit()?;
         self.prepare(conn)?;
-        if self.is_duplicate(conn, source, event.seq)? {
-            return Ok(Applied::new(Note::Duplicate));
+        let mut notes = Vec::with_capacity(arriving.len());
+        let mut events = Vec::with_capacity(arriving.len());
+        let mut alarm = None;
+        for (source, event, marks, group) in arriving {
+            if self.is_duplicate(conn, &source, event.seq)? {
+                notes.push(Some(Note::Duplicate));
+                continue;
+            }
+            // Only a view key applies a decision's events together; to anyone else, a group is
+            // meaningless.
+            let group = group.filter(|_| self.address.kind.folds_view());
+            // A view key waiting for, or merging, a backfill's history buffers live deliveries.
+            if self.is_merge_key()
+                && let Some(buffered) =
+                    self.buffer_unless_done(conn, &source, &event, &marks, group.as_ref(), now)?
+            {
+                notes.push(Some(buffered.value));
+                alarm = buffered.alarm;
+                continue;
+            }
+            notes.push(None);
+            events.push((source, event, marks, group));
         }
-        // Only a view key applies a decision's events together; to anyone else, a group is
-        // meaningless.
-        let group = group.filter(|_| self.address.kind == ObjectKind::View);
-        // A view key waiting for, or merging, a backfill's history buffers live deliveries.
-        if self.is_merge_key()
-            && let Some(buffered) =
-                self.buffer_unless_done(conn, source, event, marks, group, now)?
-        {
-            return Ok(buffered);
+        if events.is_empty() {
+            return Ok(Applied { value: notes.into_iter().flatten().collect(), alarm });
         }
-        let arriving = (source.clone(), event.clone(), marks.to_vec(), group.cloned());
-        self.apply_events(conn, kit, &[arriving], now)
+        let applied = self.apply_each(conn, kit, &events, now)?;
+        let mut placed = applied.value.into_iter();
+        let notes = notes.into_iter().filter_map(|note| note.or_else(|| placed.next())).collect();
+        Ok(Applied { value: notes, alarm: applied.alarm })
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1278,7 +1403,7 @@ impl Object {
                 if self
                     .model
                     .parse_object_name(target)
-                    .is_some_and(|address| address.kind == ObjectKind::View) =>
+                    .is_some_and(|address| address.kind.folds_view()) =>
             {
                 Message::Skipped {
                     source,
@@ -1305,7 +1430,8 @@ impl Object {
     }
 
     /// Losing one of these messages would strand a participant, a close walk or a reported
-    /// outage. Inspect the body only when the row would otherwise be dead-lettered.
+    /// outage, or leave a view key or a keeper copies a rewrite should erase. Inspect the body
+    /// only when the row would otherwise be dead-lettered.
     fn must_retry(&self, lane: &str, body: &str) -> bool {
         if lane.starts_with(decide::DECIDED_LANE) {
             return true;
@@ -1328,6 +1454,9 @@ impl Object {
                         ..
                     })
                 )
+            }
+            ObjectKind::Aggregate => {
+                matches!(serde_json::from_str::<Message>(body), Ok(Message::Recall { .. }))
             }
             _ => false,
         }
@@ -1449,6 +1578,7 @@ impl Object {
             let seq = match serde_json::from_str::<Message>(&body) {
                 Ok(Message::Sink { event, .. }) => event.seq,
                 Ok(Message::RewriteSink { seq, .. }) => seq,
+                Ok(Message::Recall { through, .. }) => through,
                 _ => 0,
             };
             let stopped = LaneEvent::Stopped { seq, error: error.to_string() };
@@ -1599,6 +1729,7 @@ impl Object {
             self.remove_idle_lane(conn, lane)?;
             self.report_lane(conn, lane, LaneEvent::Resumed, now)?;
             self.schedule_drain(conn, now)?;
+            self.wake_compaction(conn, now)?;
             let change = LaneChange { lane: lane.to_string(), change: Change::Resumed };
             Ok(Applied { value: change, alarm: self.next_alarm(conn)? })
         })
@@ -2007,10 +2138,11 @@ impl Object {
             if summary.delivered > 0 || !summary.dead.is_empty() {
                 self.resume_discovery(conn, now)?;
                 self.settle_pokes(conn, now)?;
+                self.wake_compaction(conn, now)?;
             }
             summary.remaining = self.rearm_drain(conn, now)?;
             summary.pruned = self.prune_receipts(conn, now)?;
-            if self.address.kind == ObjectKind::View {
+            if self.address.kind.folds_view() {
                 self.release_if_due(conn, now)?;
             }
             if self.forget_if_due(conn, now)? {
@@ -2346,6 +2478,7 @@ impl Object {
                  )",
                 &expired,
             )?;
+            self.prune_recalls(conn)?;
         }
         // One `MIN` per subquery: each is an index seek or a small table's scan. Only the tables
         // the object holds.
@@ -2388,13 +2521,16 @@ impl Object {
     fn log(&self) -> Option<Log> {
         match self.address.kind {
             ObjectKind::Aggregate => Some(Log::Events),
-            ObjectKind::View => Some(Log::Inbox),
+            // A split view's key holds no event: its partitions do.
+            ObjectKind::View if self.root_of().is_some() => None,
+            ObjectKind::View | ObjectKind::Part => Some(Log::Inbox),
             ObjectKind::Policy
             | ObjectKind::Saga
             | ObjectKind::Directory
             | ObjectKind::Run
             | ObjectKind::Key
-            | ObjectKind::Projection => None,
+            | ObjectKind::Projection
+            | ObjectKind::Relay => None,
         }
     }
 
@@ -2657,6 +2793,7 @@ impl Object {
             if !self.schedule_archive(conn, now)? {
                 conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[ARCHIVE_JOB.into()])?;
             }
+            self.wake_compaction(conn, now)?;
             Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
         })
     }
@@ -2779,9 +2916,17 @@ impl Object {
     /// Refuse to refold inline (with [`HostError::Refolding`]) when the history is archived or
     /// longer than a page: the platform then calls [`Object::schedule_refold`], and the refold
     /// runs in the background, a page per step. Commands, deliveries and reads wait for it.
-    fn refold_inline(&self, conn: &dyn SqlConn, log: Log, meta: &Meta) -> Result<(), HostError> {
-        let (table, body) = (log.table(), log.body());
-        let segments = self.segment_count(conn, log)?;
+    ///
+    /// Only what the fold reads counts: the log after `start` ([`Object::fold_start`]).
+    fn refold_inline(
+        &self,
+        conn: &dyn SqlConn,
+        log: Log,
+        start: u64,
+        meta: &Meta,
+    ) -> Result<(), HostError> {
+        let (table, position, body) = (log.table(), log.position(), log.body());
+        let segments = self.segments_after(conn, log, start)?;
         let staged = self.sum_in(
             conn,
             TableGroup::Refold,
@@ -2789,11 +2934,12 @@ impl Object {
         )?;
         let rows = conn.query(
             &format!(
-                "SELECT (SELECT COUNT(*) FROM {table}),
-                        (SELECT COALESCE(SUM(length({body})), 0) FROM {table}),
+                "SELECT (SELECT COUNT(*) FROM {table} WHERE {position} > ?1),
+                        (SELECT COALESCE(SUM(length({body})), 0) FROM {table}
+                         WHERE {position} > ?1),
                         {staged}"
             ),
-            &[],
+            &[SqlValue::int(start)],
         )?;
         let row = rows.first().ok_or_else(|| HostError::corrupt("refold size"))?;
         let cols = Cols::new(row, "refold size");
@@ -2875,7 +3021,7 @@ impl Object {
                     (cols.json(2)?, cols.u64(1)?)
                 }
                 // None yet, or staged for another revision (a deploy during the refold).
-                _ => (self.initial_state()?, 0),
+                _ => (self.initial_state()?, self.fold_start(conn)?),
             };
             let entries = match fetched {
                 Some((segment, bytes))
@@ -2911,10 +3057,16 @@ impl Object {
                     let events: Vec<StoredEvent> = entries.into_iter().map(|e| e.event).collect();
                     state = self.aggregate_kit()?.fold(state, &events)?;
                 }
-                ObjectKind::View | ObjectKind::Policy => {
+                ObjectKind::View | ObjectKind::Part | ObjectKind::Policy => {
                     let kit = self.consumer_kit()?;
                     for entry in &entries {
-                        kit.apply(&self.address.key, &mut state, &entry.source, &entry.event, &[])?;
+                        kit.apply(
+                            self.consumer_key(),
+                            &mut state,
+                            &entry.source,
+                            &entry.event,
+                            &[],
+                        )?;
                     }
                 }
                 // Sagas and framework objects keep no log, and never refold.
@@ -2922,7 +3074,8 @@ impl Object {
                 | ObjectKind::Directory
                 | ObjectKind::Run
                 | ObjectKind::Key
-                | ObjectKind::Projection => {}
+                | ObjectKind::Projection
+                | ObjectKind::Relay => {}
             }
             self.ensure(conn, TableGroup::Refold)?;
             conn.exec(
@@ -3014,8 +3167,14 @@ impl Object {
             if token.overflowed() {
                 return Ok(false);
             }
-            let marks = token.marks_for(&self.address);
-            let rewrites = token.rewrites_for(&self.address);
+            // A partition answers for the sources that hash to it.
+            let key = self.address.viewed();
+            let mut marks = token.marks_for(&key);
+            let mut rewrites = token.rewrites_for(&key);
+            if let Some((part, parts)) = self.part_of() {
+                marks.retain(|(source, _)| partition_of(source, parts) == part);
+                rewrites.retain(|(source, _)| partition_of(source, parts) == part);
+            }
             if marks.is_empty() && rewrites.is_empty() {
                 return Ok(true);
             }
@@ -3155,6 +3314,14 @@ impl Object {
             .ok_or_else(|| HostError::UnknownObject(self.name.clone()))
     }
 
+    /// The key a consumer's functions are given: a partition's is its view key's.
+    fn consumer_key(&self) -> &str {
+        match self.address.kind {
+            ObjectKind::Part => self.address.key.split_once('/').map_or("", |(_, key)| key),
+            _ => &self.address.key,
+        }
+    }
+
     fn stream(&self) -> Result<StreamId, HostError> {
         self.address.stream().ok_or_else(|| HostError::UnknownObject(self.name.clone()))
     }
@@ -3162,19 +3329,28 @@ impl Object {
     fn initial_state(&self) -> Result<Json, HostError> {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.initial()?,
-            ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga => {
-                self.consumer_kit()?.initial(&self.address.key)?
+            ObjectKind::View if self.root_of().is_some() => self.combined(&BTreeMap::new())?,
+            ObjectKind::View | ObjectKind::Part | ObjectKind::Policy | ObjectKind::Saga => {
+                self.consumer_kit()?.initial(self.consumer_key())?
             }
             ObjectKind::Directory => serde_json::json!({ "split": false }),
-            ObjectKind::Run | ObjectKind::Key | ObjectKind::Projection => Json::Null,
+            ObjectKind::Run | ObjectKind::Key | ObjectKind::Projection | ObjectKind::Relay => {
+                Json::Null
+            }
         })
     }
 
     fn state_rev(&self) -> Result<u32, HostError> {
         Ok(match self.address.kind {
             ObjectKind::Aggregate => self.aggregate_kit()?.state_rev(),
-            ObjectKind::View | ObjectKind::Policy | ObjectKind::Saga => self.consumer_kit()?.rev(),
-            ObjectKind::Directory | ObjectKind::Run | ObjectKind::Key | ObjectKind::Projection => 0,
+            ObjectKind::View | ObjectKind::Part | ObjectKind::Policy | ObjectKind::Saga => {
+                self.consumer_kit()?.rev()
+            }
+            ObjectKind::Directory
+            | ObjectKind::Run
+            | ObjectKind::Key
+            | ObjectKind::Projection
+            | ObjectKind::Relay => 0,
         })
     }
 
@@ -3274,6 +3450,7 @@ impl Object {
                 conn.exec(statement, &[])?;
             }
         }
+        self.check_split(conn)?;
         if let Some(table) = heal {
             self.heal.set(None);
             self.healed.set(Some(table));
@@ -3370,13 +3547,19 @@ impl Object {
         Ok(if self.has(conn, group)? { subquery } else { "0" })
     }
 
-    /// How many segments `log` has archived: none before its first archive.
-    pub(crate) fn segment_count(&self, conn: &dyn SqlConn, log: Log) -> Result<u64, HostError> {
+    /// How many segments `log` has archived that hold a position after `after`: none before its
+    /// first archive.
+    pub(crate) fn segments_after(
+        &self,
+        conn: &dyn SqlConn,
+        log: Log,
+        after: u64,
+    ) -> Result<u64, HostError> {
         let rows = self.query_in(
             conn,
             TableGroup::Archive,
-            "SELECT COUNT(*) FROM gesta_segments WHERE log = ?1",
-            &[log.as_str().into()],
+            "SELECT COUNT(*) FROM gesta_segments WHERE log = ?1 AND last > ?2",
+            &[log.as_str().into(), SqlValue::int(after)],
         )?;
         rows.first().map_or(Ok(0), |row| Cols::new(row, "segments").u64(0))
     }
@@ -3422,11 +3605,12 @@ impl Object {
     ) -> Result<Meta, HostError> {
         let mut meta = self.load(conn)?;
         if meta.state_rev != kit.state_rev() {
-            self.refold_inline(conn, Log::Events, &meta)?;
+            let start = self.fold_start(conn)?;
+            self.refold_inline(conn, Log::Events, start, &meta)?;
             let rows = conn.query(
                 "SELECT seq, kind, rev, payload, command_id, correlation_id, at, hlc, decision
-                 FROM gesta_events ORDER BY seq",
-                &[],
+                 FROM gesta_events WHERE seq > ?1 ORDER BY seq",
+                &[SqlValue::int(start)],
             )?;
             let events = rows.iter().map(event_from_row).collect::<Result<Vec<_>, _>>()?;
             meta.state = kit.refold(&events)?;
@@ -3442,17 +3626,20 @@ impl Object {
     /// Load state; a view whose `REV` changed refolds from its inbox.
     fn load_consumer(&self, conn: &dyn SqlConn, kit: &dyn ConsumerKit) -> Result<Meta, HostError> {
         let mut meta = self.load(conn)?;
+        if self.root_of().is_some() {
+            return self.load_root(conn, kit, meta);
+        }
         if meta.state_rev == kit.rev() {
             return Ok(meta);
         }
         if kit.kind() == ObjectKind::View {
-            self.refold_inline(conn, Log::Inbox, &meta)?;
-            let mut state = kit.initial(&self.address.key)?;
+            self.refold_inline(conn, Log::Inbox, 0, &meta)?;
+            let mut state = kit.initial(self.consumer_key())?;
             let rows =
                 conn.query("SELECT id, source, seq, event FROM gesta_inbox ORDER BY id", &[])?;
             for row in &rows {
                 let entry = inbox_entry(row)?;
-                kit.apply(&self.address.key, &mut state, &entry.source, &entry.event, &[])?;
+                kit.apply(self.consumer_key(), &mut state, &entry.source, &entry.event, &[])?;
             }
             meta.state = state;
         }
@@ -3527,6 +3714,10 @@ impl<'a> Cols<'a> {
                 self.what
             ))
         })
+    }
+
+    pub(crate) fn u32(&self, index: usize) -> Result<u32, HostError> {
+        u32::try_from(self.u64(index)?).map_err(HostError::corrupt)
     }
 
     pub(crate) fn i64(&self, index: usize) -> Result<i64, HostError> {

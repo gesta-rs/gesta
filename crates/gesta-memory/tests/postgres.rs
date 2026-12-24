@@ -184,7 +184,7 @@ fn each_event_applies_once_under_failed_deliveries_and_lost_acknowledgements() {
     let _server = server();
     for seed in 0..4 {
         let memory = Memory::new(model());
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed });
+        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() });
         for n in 1..=6 {
             for id in ["a", "b"] {
                 add(&memory, id, n);
@@ -329,7 +329,7 @@ fn a_delete_takes_its_rows_out_of_postgres_once_under_lost_acknowledgements() {
         }
         add(&memory, "b", 5);
         memory.settle().unwrap();
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed });
+        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() });
         let delete = RewriteRequest {
             id: "d1".into(),
             rewrite: DELETE_REWRITE.into(),
@@ -364,7 +364,7 @@ fn a_rewrite_postgres_applied_already_and_sent_again_is_a_duplicate_not_a_refusa
     memory.settle().unwrap();
     // Postgres applies the delete's batch, and its acknowledgement is lost.
     memory.set_fault_targets(["pg:"]);
-    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 1.0, seed: 0 });
+    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 1.0, seed: 0, ..Faults::default() });
     let delete =
         RewriteRequest { id: "d1".into(), rewrite: DELETE_REWRITE.into(), input: json!(null) };
     memory.rewrite(&Address::aggregate("Tally", "a"), &delete).unwrap();
@@ -372,7 +372,7 @@ fn a_rewrite_postgres_applied_already_and_sent_again_is_a_duplicate_not_a_refusa
     let fence = rows(&memory, "SELECT COUNT(*) AS rows FROM gesta_rewritten");
     assert_eq!(fence, [json!({"rows": 3})], "the batch applied before its answer was lost");
     // Sent again, the batch meets its own fence rows: a duplicate, delivered.
-    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 0.0, seed: 0 });
+    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 0.0, seed: 0, ..Faults::default() });
     memory.settle().unwrap();
     assert_eq!(dead(&memory, "a"), 0);
     let totals = rows(&memory, "SELECT stream, total FROM totals ORDER BY stream");
@@ -543,7 +543,7 @@ fn a_chain_reaches_postgres_in_causal_order_under_faults_aimed_at_its_lanes() {
     for seed in 0..6 {
         let memory = Memory::new(chain());
         memory.set_fault_targets(["pg:"]);
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed });
+        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() });
         memory.send(&cell("a"), &put("t", &["b", "c", "d"])).unwrap();
         memory.settle().unwrap();
         assert_eq!(tagged_in(&memory, "t").unwrap(), ["a", "b", "c", "d"], "seed {seed}");

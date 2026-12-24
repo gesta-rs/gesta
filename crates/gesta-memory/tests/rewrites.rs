@@ -2512,7 +2512,7 @@ fn a_projection_batch_whose_answer_was_lost_is_refused_and_the_handler_applies()
     let memory = projected(false);
     ten_notes(&memory);
     memory.set_fault_targets(["d1:"]);
-    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 1.0, seed: 1 });
+    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 1.0, seed: 1, ..Faults::default() });
     memory.alarm(&ledger("a")).unwrap();
     memory.set_faults(Faults::default());
     let applied = memory.query("DB", "SELECT seq FROM gesta_projections", []).unwrap();
@@ -2742,7 +2742,7 @@ fn a_policy_rewrites_and_deletes_instances_waiting_without_counting_attempts() {
 #[test]
 fn a_policys_rewrite_is_sent_once_however_often_its_event_is_delivered() {
     let memory = Memory::new(model_with_janitor(true));
-    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 0.5, seed: 7 });
+    memory.set_faults(Faults { fail_delivery: 0.0, lose_ack: 0.5, seed: 7, ..Faults::default() });
     ten_notes(&memory);
     memory.send(&ledger("ops"), &note("o1", "erase a")).unwrap();
     memory.settle().unwrap();
@@ -2812,7 +2812,8 @@ fn a_saga_hears_each_rewrite_and_delete_it_sent_once_it_is_done_or_failed() {
 #[test]
 fn every_rewrite_outcome_is_heard_once_under_failed_deliveries_and_lost_acks() {
     for seed in 1..=4 {
-        let memory = swept(Some(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed }));
+        let memory =
+            swept(Some(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() }));
         assert_eq!(heard(&memory), SWEPT, "seed {seed}");
     }
 }

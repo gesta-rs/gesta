@@ -169,6 +169,9 @@ fn late_consumers_over_archived_history_equal_a_replay_of_it() {
                 AccountEvent::Debited { amount, .. } => ("Debited", amount, Value::Null),
                 AccountEvent::Credited { from, amount, .. } => ("Credited", amount, json!(from)),
                 AccountEvent::Refunded { amount, .. } => ("Refunded", amount, Value::Null),
+                AccountEvent::BroughtForward { balance, .. } => {
+                    ("BroughtForward", balance, Value::Null)
+                }
             };
             expected_rows.push(json!({
                 "account": id, "seq": line.seq, "kind": kind, "amount": amount,

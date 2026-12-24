@@ -145,7 +145,7 @@ fn every_effect_lands_once_through_faults() {
     // ANCHOR: effectively-once
     let memory = bank();
     // Fail 30% of deliveries, and lose the acknowledgement of 30% of those that succeed.
-    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 11 });
+    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 11, ..Faults::default() });
     memory.set_limits(Limits { max_attempts: 1_000, ..Limits::default() }).unwrap();
     for i in 0..5 {
         let open = request(&format!("open-{i}"), "Open", json!({ "owner": "ann" }));

@@ -49,23 +49,39 @@ impl Object {
         f()
     }
 
-    /// The subject this key object holds, as sealed values name it: `s:{subject}`.
-    fn key_subject(&self) -> Result<String, HostError> {
-        if self.address.kind != ObjectKind::Key {
-            return Err(HostError::WrongMessage { object: self.name.clone(), message: "a key" });
+    /// The subject this object holds the key of, as sealed values name it: `s:{subject}` for a key
+    /// object, `o:{object}` for an aggregate.
+    fn held_subject(&self, message: &'static str) -> Result<String, HostError> {
+        match self.address.kind {
+            ObjectKind::Key => Ok(format!("s:{}", self.address.key)),
+            ObjectKind::Aggregate => Ok(format!("o:{}", self.name)),
+            _ => Err(HostError::WrongMessage { object: self.name.clone(), message }),
         }
-        Ok(format!("s:{}", self.address.key))
+    }
+
+    /// The subject this key object holds.
+    fn key_subject(&self) -> Result<String, HostError> {
+        match self.address.kind {
+            ObjectKind::Key => self.held_subject("a key"),
+            _ => Err(HostError::WrongMessage { object: self.name.clone(), message: "a key" }),
+        }
     }
 
     /// The subject's wrapped key, made now if it has none: what a platform fetches before a
     /// command seals under the subject. A forgotten subject answers [`KeyAnswer::Forgotten`].
+    ///
+    /// An aggregate answers for its own subject, to a view key that seals a recall's replacement
+    /// ([`gesta_core::Message::Recall`]). One never written has none: [`KeyAnswer::Absent`].
     pub fn key_get(
         &self,
         conn: &dyn SqlConn,
         _now: Millis,
     ) -> Result<Applied<KeyAnswer>, HostError> {
-        let to = self.key_subject()?;
+        let to = self.held_subject("a key")?;
         self.guard(|| {
+            if self.address.kind == ObjectKind::Aggregate && !self.exists(conn)? {
+                return Ok(Applied::new(KeyAnswer::Absent));
+            }
             self.prepare(conn)?;
             if let Some(answer) = self.key_row(conn, &to)? {
                 return Ok(Applied::new(answer));
@@ -82,14 +98,7 @@ impl Object {
     /// for a key object, `o:{object}` for an aggregate ([`crate::reveal`]). Answers each value,
     /// or that its subject was forgotten. Never makes a key, nor any storage.
     pub fn reveal(&self, conn: &dyn SqlConn, boxes: &[String]) -> Result<Vec<Answer>, HostError> {
-        let to = match self.address.kind {
-            ObjectKind::Key => self.key_subject()?,
-            ObjectKind::Aggregate => format!("o:{}", self.name),
-            _ => {
-                let object = self.name.clone();
-                return Err(HostError::WrongMessage { object, message: "a reveal" });
-            }
-        };
+        let to = self.held_subject("a reveal")?;
         self.guard(|| {
             let answer = if self.exists(conn)? {
                 self.prepare(conn)?;

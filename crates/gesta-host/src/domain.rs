@@ -17,15 +17,15 @@ use std::{
 };
 
 use gesta_core::{
-    Address, Aggregate, Command, Context, DELETE_REWRITE, Decision, Handler, Handles, Json, Millis,
-    ObjectKind, Projection, Rewrite, Saga, SendMeta, View,
+    Address, Aggregate, Command, Compaction, Context, DELETE_REWRITE, Decision, Handler, Handles,
+    Json, Millis, ObjectKind, Projection, Rewrite, Saga, SendMeta, View,
 };
 use serde::de::DeserializeOwned;
 
 use crate::reveal::{Answer, RevealError, Revealed};
 use crate::{
-    CaughtUp, CommandRequest, CommandResponse, DecideRequest, ReadAfter, Receipt, RewriteRequest,
-    RewriteResponse, Snapshot, Token,
+    CaughtUp, CommandRequest, CommandResponse, Compacted, DecideRequest, ReadAfter, Receipt,
+    RewriteRequest, RewriteResponse, Snapshot, Token,
 };
 
 /// A typed call could not encode its command or decode an answer: the caller's types differ
@@ -107,6 +107,13 @@ pub trait Domain {
         target: &Address,
         request: &RewriteRequest,
     ) -> Result<RewriteResponse, Self::Error>;
+
+    /// Replace aggregate instance `target`'s history with a roll-up of its state
+    /// ([`gesta_core::Compaction`]): the untyped call behind [`DomainExt::compact`]. Answered
+    /// once the roll-up is stored. The events before it are removed in the background, each once
+    /// every consumer has been sent it and the keeper holds it. Asked again with nothing appended
+    /// since, it writes nothing and answers the same.
+    async fn compact_history(&self, target: &Address) -> Result<Compacted, Self::Error>;
 }
 
 /// A typed command outcome.
@@ -241,6 +248,15 @@ pub trait DomainExt: Domain {
             id: rewrite_id.into(),
             wait: true,
         }
+    }
+
+    /// Compact `C`'s aggregate instance `id` ([`Domain::compact_history`]).
+    ///
+    /// ```ignore
+    /// let compacted = domain.compact::<BringForward>("acc-1").await?;
+    /// ```
+    async fn compact<C: Compaction>(&self, id: &str) -> Result<Compacted, Self::Error> {
+        self.compact_history(&Address::aggregate(<C::Of as Aggregate>::NAME, id)).await
     }
 
     /// View `V`'s state at `key`.

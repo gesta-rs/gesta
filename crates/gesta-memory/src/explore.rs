@@ -36,8 +36,8 @@ use std::{
 
 use gesta_core::{Address, DELETE_REWRITE, Json, Millis, Model, SendMeta, StreamId};
 use gesta_host::{
-    CommandRequest, CommandResponse, DecideRequest, HostError, Limits, ReadAfter, RewriteRequest,
-    RewriteResponse, RunStatus, SealKeys, Snapshot, Token, reveal::Answer,
+    CommandRequest, CommandResponse, Compacted, DecideRequest, HostError, Limits, ReadAfter,
+    RewriteRequest, RewriteResponse, RunStatus, SealKeys, Snapshot, Token, reveal::Answer,
     watch::Mode as WatchMode,
 };
 
@@ -76,6 +76,9 @@ impl Step {
     fn faults(&self) -> &'static [Fault] {
         match self {
             Self::Deliver { .. } => &[Fault::Fail, Fault::LostAck, Fault::CrashAfter],
+            Self::Background { job, .. } if job == "follow" => {
+                &[Fault::Fail, Fault::LostAck, Fault::CrashBefore, Fault::CrashAfter]
+            }
             Self::Background { .. } => &[Fault::CrashBefore, Fault::CrashAfter],
             Self::Client | Self::Upgrade { .. } | Self::Fire { .. } => &[],
         }
@@ -83,12 +86,16 @@ impl Step {
 
     /// Whether the two steps commute: they touch disjoint objects. A client action may touch
     /// anything, moving the clock changes what every object may do, and a decision's step
-    /// (`decide`, `ask`) calls an object other than its own.
+    /// (`decide`, `ask`) or a push to followers (`follow`) calls an object other than its own.
     fn independent(&self, other: &Self) -> bool {
         let touches = |step: &Self| -> Option<Vec<String>> {
             match step {
                 Self::Client | Self::Fire { .. } => None,
-                Self::Background { job, .. } if job == "decide" || job == "ask" => None,
+                Self::Background { job, .. }
+                    if ["decide", "ask", "follow"].contains(&job.as_str()) =>
+                {
+                    None
+                }
                 Self::Deliver { from, to } => Some(vec![from.clone(), to.clone()]),
                 Self::Background { object, .. } | Self::Upgrade { object } => {
                     Some(vec![object.clone()])
@@ -725,7 +732,7 @@ impl World<'_> {
             }
         }
         let action = format!("reads {name} after a token");
-        let snapshot = self.act(&action, || self.memory.read(target))?;
+        let snapshot = self.act(&action, || self.memory.read_asking(target, &token))?;
         let caught_up = self.memory.caught_up(target, &token)?;
         Ok(ReadAfter { snapshot, caught_up })
     }
@@ -757,6 +764,12 @@ impl World<'_> {
         self.act(&format!("deletes {} ({id})", self.name(target)), || {
             self.memory.rewrite(target, &request)
         })
+    }
+
+    /// Compact `target`, as a client does ([`Memory::compact`]): the roll-up at once, the removal
+    /// by background steps.
+    pub fn compact(&self, target: &Address) -> Result<Compacted, HostError> {
+        self.act(&format!("compacts {}", self.name(target)), || self.memory.compact(target))
     }
 
     /// Start the backfill run of `target`, as the admin route does ([`Memory::backfill`]).

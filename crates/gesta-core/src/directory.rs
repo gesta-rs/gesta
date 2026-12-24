@@ -71,9 +71,36 @@ pub fn hash_of(aggregate: &str, id: &str) -> String {
     format!("{hash:08x}")
 }
 
+/// Which of `parts` partitions of a split view takes the events of `{aggregate}/{id}`
+/// ([`crate::ViewBuilder::split`]): always the same one, so its order and the partition's inbox
+/// hold.
+pub fn partition_of(stream: &crate::StreamId, parts: u32) -> u32 {
+    // Eight hex digits always parse.
+    let hash = u32::from_str_radix(&hash_of(&stream.aggregate, &stream.id), 16).unwrap_or(0);
+    hash.checked_rem(parts).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sources_spread_over_any_number_of_partitions() {
+        for parts in [2u32, 3, 4, 7, 8, 16, 60, 64] {
+            let mut counts = vec![0u32; parts as usize];
+            for n in 0..6_400 {
+                let stream = crate::StreamId::new("Account", format!("a-{n}"));
+                counts[partition_of(&stream, parts) as usize] += 1;
+            }
+            let even = 6_400 / parts;
+            let (min, max) = (*counts.iter().min().unwrap(), *counts.iter().max().unwrap());
+            assert!(
+                min * 2 >= even && max <= even * 2,
+                "{parts} parts: {min} to {max}, even {even}"
+            );
+        }
+        assert_eq!(partition_of(&crate::StreamId::new("Account", "a-1"), 0), 0);
+    }
 
     #[test]
     fn hashes_are_eight_hex_digits_and_spread_instances_over_the_leaves() {

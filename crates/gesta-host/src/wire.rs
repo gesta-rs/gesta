@@ -106,13 +106,52 @@ pub struct RewriteReceipt {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RewriteProgress {
     pub rewrite_id: String,
-    /// `waiting`, `running`, `copies` or `refold`.
+    /// `waiting`, `running`, `recall`, `copies` or `refold`.
     pub state: String,
     /// The last position handled, of the history or of the refold.
     pub cursor: u64,
     /// The version the instance had when the rewrite was accepted: it rewrites up to here.
     pub through: u64,
     pub changed: u64,
+}
+
+/// What a compaction answers ([`crate::Object::compact`]). All zero for an instance never
+/// written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compacted {
+    /// The instance's version, with the roll-up.
+    pub version: u64,
+    /// The events in its latest roll-up.
+    pub rolled: u64,
+    /// The version that roll-up was computed at: every event at or below it is removed, once each
+    /// consumer has been sent it and the keeper holds it.
+    pub base: u64,
+    /// The last position removed so far.
+    pub floor: u64,
+}
+
+/// How an instance's compaction stands ([`crate::Object::compaction_status`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionStatus {
+    pub version: u64,
+    /// The version the latest roll-up was computed at; 0 if there is none.
+    pub base: u64,
+    /// The last position removed, by a compaction or a delete.
+    pub floor: u64,
+    /// Whether removal is under way, or waits to try again after `error`.
+    pub removing: bool,
+    /// Events handed to the keeper and removed, over every compaction.
+    pub removed: u64,
+    /// Consumers that hold copies of removed events: a rewrite is recalled from each.
+    pub holders: u64,
+    /// What keeps the events up to `base` from being removed: a route (`view:{Name}`,
+    /// `projection:{Name}`), a view key still merging (`view:{Name}/{key}`), `outbox` or `held`
+    /// messages that carry one of them, or a `keeper` that has yet to take a recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
+    /// Why the last step failed, or why the instance's own roll-up was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What a decision recorded on one instance ([`Receipt::parts`]).

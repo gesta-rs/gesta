@@ -6,7 +6,8 @@ mod coins;
 
 use coins::*;
 use gesta_core::{
-    Binding, Envelope, Json, Model, Projection, ProjectionOf, SendMeta, Sql, bindings::D1,
+    Binding, Compaction, Envelope, Json, Model, Projection, ProjectionOf, RollUp, SendMeta, Sql,
+    bindings::D1,
 };
 use gesta_host::{
     CommandRequest, CommandResponse, DecisionPlan, Finished, Hold, HostError, InstanceRead, Limits,
@@ -216,6 +217,55 @@ fn a_held_instance_refuses_commands_reads_and_prepares_with_a_retryable_503() {
 
     let other = memory.decide(&shift("m-2", "a", &["c"], 1)).expect_err("contended");
     assert!(matches!(other, HostError::Contended { attempts: 8, .. }), "{other:?}");
+}
+
+/// One event that carries a pot's balance.
+struct Lump;
+
+impl Compaction for Lump {
+    const NAME: &'static str = "Lump";
+    type Of = Pot;
+
+    fn roll_up(balance: &i64, _: &RollUp<'_>) -> Vec<Coins> {
+        vec![Coins::In { n: *balance }]
+    }
+}
+
+/// A decision holds an instance at a version. A roll-up would move it: it is refused at the
+/// primary and at a participant alike, and a compaction by count waits for the outcome.
+#[test]
+fn a_held_instance_is_not_rolled_up() {
+    for after in [None, Some(2)] {
+        let model = Model::builder("Coins")
+            .aggregate::<Pot>(|a| a.handles::<Fill>())
+            .decision::<Move>(|d| d.reads::<Pot>())
+            .compaction::<Lump>(|c| match after {
+                Some(events) => c.after_events(events),
+                None => c,
+            });
+        let memory = Memory::new(model.build().expect("valid model"));
+        for id in ["a", "b"] {
+            fill(&memory, id, 12);
+            fill(&memory, id, 8);
+        }
+        // `b` has prepared, and `a` has yet to commit.
+        crashing(&memory, COMMIT, Crash::Before);
+        memory.decide(&shift("m-1", "a", &["b"], 4)).expect_err("the request died");
+        assert_eq!(held(&memory), (1, 1));
+        for id in ["a", "b"] {
+            let error = memory.compact(&pot(id)).expect_err("held");
+            assert!(matches!(error, HostError::Held { .. }), "{error}");
+            assert_eq!(balance(&memory, id), (json!(20), 2));
+        }
+        memory.settle().expect("settle");
+        for (id, left) in [("a", 16), ("b", 24)] {
+            memory.compact(&pot(id)).expect("free again");
+            memory.settle().expect("settle");
+            assert_eq!(balance(&memory, id).0, json!(left));
+            let status = memory.compaction_status(&pot(id)).expect("status");
+            assert_eq!((status.floor, status.error), (status.base, None), "{id}, by {after:?}");
+        }
+    }
 }
 
 #[test]

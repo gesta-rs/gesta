@@ -25,7 +25,9 @@ impl InMemory {
         let recorder = FakeEndpoint::new();
         let handler =
             HttpHandler::<_, fixture::Recorded>::new(recorder.clone(), fixture::RECORDER_URL);
-        let handlers = Handlers::new().with::<fixture::Ledger, _>(handler);
+        let handlers = Handlers::new()
+            .with::<fixture::Ledger, _>(handler)
+            .keeper::<fixture::till::CashUp, _>(fixture::till::Drawer(recorder.clone()));
         let memory = Memory::shared(Arc::new(model)).with_handlers(handlers).unwrap();
         memory.set_faults(faults);
         // The conformance Worker's limits (`worker/wrangler.toml`): retries come quickly, so
@@ -86,6 +88,13 @@ impl Domain for InMemory {
 
     async fn forget(&self, subject: &str) -> Result<(), MemoryError> {
         Domain::forget(&self.memory, subject).await
+    }
+
+    async fn compact_history(
+        &self,
+        target: &Address,
+    ) -> Result<gesta_host::Compacted, MemoryError> {
+        Domain::compact_history(&self.memory, target).await
     }
 
     async fn rewrite_history(
@@ -223,6 +232,17 @@ impl Harness for InMemory {
         self.memory.backfill_status(target).map_err(failure)
     }
 
+    async fn compaction_status(
+        &self,
+        target: &Address,
+    ) -> Result<gesta_host::CompactionStatus, Failure> {
+        self.memory.compaction_status(target).map_err(|e| failure(MemoryError::from(e)))
+    }
+
+    async fn hot_status(&self, target: &Address) -> Result<gesta_host::follow::HotStatus, Failure> {
+        self.memory.hot_status(target).map_err(|e| failure(MemoryError::from(e)))
+    }
+
     /// Memory reaches objects by name only: touching one by name stands in for its id.
     async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure> {
         let mut touched = Touched::default();
@@ -301,6 +321,11 @@ fn memory_conforms() {
 fn memory_conforms_under_faults() {
     let _server = server();
     for seed in [1, 2, 3, 99] {
-        check(&InMemory::new(Faults { fail_delivery: 0.35, lose_ack: 0.35, seed }));
+        check(&InMemory::new(Faults {
+            fail_delivery: 0.35,
+            lose_ack: 0.35,
+            seed,
+            ..Faults::default()
+        }));
     }
 }

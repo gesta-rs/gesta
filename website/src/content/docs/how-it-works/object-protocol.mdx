@@ -20,7 +20,9 @@ runs.
 ```
 
 An object's name is `{model}.{kind}:{name}/{key}`, where the kind is `agg`, `view`, `policy` or
-`saga` (`dir` and `run` name a backfill's directory nodes and runs). Model, aggregate, view,
+`saga` (`dir` and `run` name a backfill's directory nodes and runs). A
+[hot view key](/how-it-works/relays-and-split-views/)'s partition is
+`{model}.part:{view}/{number}/{key}` and its relay `{model}.relay:{view}/{number}/{key}`. Model, aggregate, view,
 policy and saga names may not contain `.`, `:` or `/`, so the key after the first `/` can hold any
 text.
 
@@ -69,8 +71,15 @@ groups it uses: [Limits](/reference/limits/#free-plan) gives each kind's cost.
 | decisions | `decisions`, `intents` | an aggregate, at its first decision |
 | rewrites | `rewrites`, `rewrite_changes`, `rewrite_reached` | an aggregate, at its first rewrite |
 | backfill | `pokes`, `fed` | an aggregate, when a consumer's run first reaches it |
+| compaction | `compaction`, `route_base`, `holders` | an aggregate, at its first compaction |
 | merge | `merging`, `feeds`, `gos`, `merge`, `merge_marks`, `feed_rewrites` | a view key, at its first merge |
 | heard | `rewrite_heard`, `rewrite_pending`, `rewrite_pass`, `rewritten_at` | a view key, when a rewrite first reaches it |
+| recalls | `recalls`, `recall_segments` | a view key, when a recall first reaches it |
+| relays | `relays` | a view key, when its first relay joins |
+| split | `split` | a partition, at its first write |
+| parts | `parts` | a split view's root, at its first report |
+
+A partition has a view key's groups. A relay has no tables.
 
 Each name above takes the `gesta_` prefix. The main tables:
 
@@ -87,7 +96,7 @@ Each name above takes the `gesta_` prefix. The main tables:
 | `gesta_close`, `gesta_close_waits` | directory nodes and runs | The closure of a rewrite run and children still to acknowledge |
 | `gesta_checkpoints` | views, policies | The last `seq` applied from each source stream |
 | `gesta_inbox` | views | Every event applied, by position, unique on `(source, seq)` |
-| `gesta_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask`, `rewrite`, `garbage` |
+| `gesta_jobs` | every object | Due times of the jobs sharing the object's one alarm: `drain`, `prune`, `retire`, `archive`, `refold`, `discover`, `merge`, `release`, `decide`, `ask`, `rewrite`, `compact`, `garbage` |
 | `gesta_segments` | aggregates, views | Archived ranges of the log: key, checksum, size, pending or sealed |
 | `gesta_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
 | `gesta_parked` | views | Events waiting for their causes ([Causal parking](/how-it-works/causal-parking/)) |
@@ -104,10 +113,11 @@ Backfill keeps its cursors, directory listings, runs and merge buffers in tables
 [Backfill](/how-it-works/backfill/). A rewrite's progress at the source and at each view key it
 reaches lives in `gesta_rewrite_changes`, `gesta_rewrite_reached`, `gesta_rewrite_heard`,
 `gesta_rewrite_pending`, `gesta_rewrite_pass`, `gesta_rewritten_at` and `gesta_feed_rewrites`,
-described on [Rewriting](/how-it-works/rewriting/).
+described on [Rewriting](/how-it-works/rewriting/). A compaction's base, routes and holders, and a
+key's recalls, are described on [Compaction](/how-it-works/compaction/#the-tables).
 
 An aggregate's `version` is its stream position. A view's or policy's `version` counts the events it
-has applied. A view's inbox position equals its version after applying that row, so positions stay
+has applied; a split view's root counts its partitions' reports. A view's inbox position equals its version after applying that row, so positions stay
 contiguous, and are never reused, after old rows move to the archive.
 
 The outbox, the jobs and the alarm are covered in [The outbox and delivery](/how-it-works/outbox-and-delivery/).
@@ -149,7 +159,7 @@ write.
 
 ## Schema upgrades in place
 
-The table layout has a version, `SCHEMA_VERSION`, now 12. It is stored in `gesta_meta.schema`.
+The table layout has a version, `SCHEMA_VERSION`, now 13. It is stored in `gesta_meta.schema`.
 An object checks it before the first operation that touches its tables:
 
 - **Same version:** nothing to do.
@@ -172,12 +182,16 @@ An object checks it before the first operation that touches its tables:
 | 10 | the epoch floor for vault key registration, `gesta_key_floor` |
 | 11 | the outage start and reporting flag in `gesta_lanes`, outage reports and rewrite closure |
 | 12 | table groups; a walk that skips empty subtrees: `gesta_pass.waiting` and `gesta_pass.skipped`, a bit per child node; a pass begun before keeps its wait rows |
+| 13 | compactions, recalls, relays, partitions and reports: eight tables in five groups, no column of an older one |
 
 New tables need no upgrade step. An object's first touch runs `CREATE TABLE IF NOT EXISTS` for
 every group it holds, so a table added to a held group appears then. An upgrade step runs only on
 a group the object holds, and only from the versions whose table lacks the column: a table created
 later is created in the current shape. So the lane columns are added only at versions 9 and 10,
 and the pass columns only at versions 4 to 11.
+
+Version 13 has nothing to convert. It is a new version all the same: older code folds every event
+stored, and would misread an instance whose state is the fold of the events after its base.
 
 An existing backoff count does not give a start time, so the first unavailable answer after the
 upgrade starts the clock. Completed rewrite runs keep accepting late listings until explicitly
@@ -186,4 +200,5 @@ closed.
 Upgrades add columns; they never rewrite stored history. A change to an event's shape goes through
 a revision and an upcaster, applied when the event is read. See
 [Revisions and upcasters](/concepts/revisions-and-upcasters/). Only a declared
-[rewrite or a delete](/concepts/rewriting-history/) changes stored events.
+[rewrite or a delete](/concepts/rewriting-history/) changes stored events, and only a delete or a
+declared [compaction](/concepts/compaction/) removes them.

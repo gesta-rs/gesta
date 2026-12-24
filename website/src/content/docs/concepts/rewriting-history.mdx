@@ -118,6 +118,11 @@ waits until each key it reached has swapped its new state in. A [watcher](/conce
 of the instance or a key gets one new state frame after the swap, though the version did not
 change.
 
+An instance that was [compacted](/concepts/compaction/) no longer holds every event its consumers
+copied. It remembers who holds them, and sends each a **recall**: the rewrite itself, to run over
+their own copies ([Rewrites and deletes still reach every
+copy](/concepts/compaction/#rewrites-and-deletes-still-reach-every-copy)).
+
 Out of reach:
 
 - policies and sagas: what they did has happened, and a saga's state needs a rewrite of its own;

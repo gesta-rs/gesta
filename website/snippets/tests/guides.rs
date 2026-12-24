@@ -297,7 +297,7 @@ fn the_platform_underneath_a_story() {
 fn the_bonus_is_paid_once_under_faults() {
     for seed in 1..=10 {
         bank()
-            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() })
             // Faulty deliveries use attempts; leave plenty before a dead letter.
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
@@ -325,7 +325,7 @@ fn a_queue_may_receive_a_message_more_than_once() {
     let mut duplicated = 0;
     for seed in 1..=10 {
         let then = bank()
-            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .given::<Account>("a-1", [opened("ann"), Deposited { amount: 5_000, note: None }])
             .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_000 })
@@ -646,11 +646,14 @@ async fn a_function_over_domain_runs_in_memory() {
 mod handler {
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-    use bank_domain::{Account, AccountEvent, Deposit, LEDGER, MIGRATIONS, Open, feed};
-    use gesta_core::{Address, Command, Handler, Json, Model, SendMeta};
+    use bank_domain::{
+        Account, AccountEvent, BringForward, Deposit, LEDGER, MIGRATIONS, Open, feed,
+    };
+    use gesta_core::{Address, Command, Handler, Json, Model, Recalled, SendMeta};
     use gesta_host::{
-        CommandRequest, CommandResponse,
-        handlers::{Entry, HandlerOf, RewriteEntry, SinkError},
+        CommandRequest, CommandResponse, DomainExt,
+        compaction::{Discard, Recall},
+        handlers::{Entry, HandlerOf, RecallHandlerOf, RewriteEntry, SinkError},
     };
     use gesta_memory::{FakeEndpoint, Faults, Memory};
     use serde_json::json;
@@ -712,6 +715,17 @@ mod handler {
     }
     // ANCHOR_END: index-handler
 
+    // ANCHOR: index-recall
+    impl RecallHandlerOf<Account> for Index {
+        async fn recall(&self, recall: &Recall<'_>) -> Result<(), SinkError> {
+            if recall.what == Recalled::Delete {
+                self.0.borrow_mut().remove(recall.stream.id.as_str());
+            }
+            Ok(())
+        }
+    }
+    // ANCHOR_END: index-recall
+
     fn send(memory: &Memory, id: &str, command: &str, payload: Json) {
         let meta = SendMeta { command_id: format!("{command}-{id}"), ..SendMeta::default() };
         let request = CommandRequest { command: command.into(), payload, meta };
@@ -723,12 +737,19 @@ mod handler {
     #[test]
     fn the_index_holds_each_account_once_whatever_deliveries_fail_or_lose_their_answer() {
         let index = Index::default();
-        // The bank's own `Feed` needs a writer too: every declared pair must have one.
+        // The bank's own `Feed` needs a writer too, and its compaction a keeper: every declared
+        // pair must have one.
         let handlers = feed(FakeEndpoint::new(), "https://feed.invalid/", None)
-            .with::<Account, _>(index.clone());
+            .with_recall::<Account, _>(index.clone())
+            .keeper::<BringForward, _>(Discard);
         let memory = Memory::new(model()).with_handlers(handlers).unwrap();
         memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7 });
+        memory.set_faults(Faults {
+            fail_delivery: 0.3,
+            lose_ack: 0.3,
+            seed: 7,
+            ..Faults::default()
+        });
 
         send(&memory, "ann.1", Open::NAME, json!({ "owner": "ann" }));
         send(&memory, "ann.1", Deposit::NAME, json!({ "amount": 40 }));
@@ -741,4 +762,29 @@ mod handler {
         assert_eq!(document, &json!({ "owner": "ann", "balance": 50 }));
     }
     // ANCHOR_END: index-story
+
+    // ANCHOR: index-recall-story
+    #[test]
+    fn a_compacted_account_that_is_deleted_leaves_the_index() {
+        let index = Index::default();
+        let handlers = feed(FakeEndpoint::new(), "https://feed.invalid/", None)
+            .with_recall::<Account, _>(index.clone())
+            .keeper::<BringForward, _>(Discard);
+        let memory = Memory::new(model()).with_handlers(handlers).unwrap();
+        memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
+        send(&memory, "ann.1", Open::NAME, json!({ "owner": "ann" }));
+        memory.settle().unwrap();
+
+        // The events the index was sent are gone from the account.
+        let compact = DomainExt::compact::<BringForward>(&memory, "ann.1");
+        pollster::block_on(compact).unwrap();
+        memory.settle().unwrap();
+        assert!(index.0.borrow().contains_key("ann.1"));
+
+        let delete = memory.delete::<Account>("ann.1", "delete-1").no_wait();
+        pollster::block_on(async { delete.await }).unwrap();
+        memory.settle().unwrap();
+        assert!(index.0.borrow().is_empty());
+    }
+    // ANCHOR_END: index-recall-story
 }

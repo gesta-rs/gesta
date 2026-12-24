@@ -1,0 +1,102 @@
+---
+title: Scaling a view
+description: Tell which side of a hot view key needs help, choose how many relays and partitions it gets, split a view that already exists, and measure the result.
+sidebar:
+  order: 17
+---
+
+[Hot view keys](/concepts/hot-keys/) explains relays and split views. This guide helps to choose
+them.
+
+## Find the hot side
+
+Look at the one key that worries you, not at the view as a whole.
+
+- **Watchers.** Count the clients that watch the key at once. Past about half of
+  `GESTA_WATCH_MAX_SOCKETS` (1,000), give the view relays.
+- **Events.** Count the events that reach the key in a second at its busiest. One object takes about
+  1,000 requests a second, fewer if each writes. A delivery carries up to 128 events from one
+  source, so what counts is how many sources write at once.
+- **Sources.** A [backfill run](/concepts/backfill/#runs) lists a merge key fed by more than 1,000
+  instances under `hot`.
+
+Before you split, see whether the key can be several keys: a total by region or by day is several
+keys, and needs no setting at all. An aggregate that is itself hot is not helped by either: one
+instance is one object.
+
+## Choose the number of relays
+
+Each watch goes to a relay picked at random, so relays do not fill evenly. For `w` watchers over `n`
+relays, plan for `w/n + 4 × √(w/n)` at the fullest one, and keep that under
+`GESTA_WATCH_MAX_SOCKETS`:
+
+| Watchers | `relays` | Mean at a relay | Plan for |
+|---|---|---|---|
+| 2,000 | 4 | 500 | 590 |
+| 5,000 | 8 | 625 | 725 |
+| 20,000 | 32 | 625 | 725 |
+
+2,000 watchers over `relays(4)` with room for 500 each does not work: some relay is nearly always
+over its cap. A watch that meets a full relay is refused with `503` and `Retry-After: 1`, and the
+next try is given another relay, so a few refusals heal. A cap near the mean does not.
+
+More relays cost the key more pushes, one per relay and change. `relays(8)` carries about 7,000
+watchers at the default cap. `n` may change in any deploy.
+
+## Choose the number of partitions
+
+`p` cannot change after the first deploy, so choose for the load you may reach. Divide the most
+events a second you expect at the key by 200, and round up to 4, 8, 16, 32 or 64. That figure is a
+cautious guess at what one object applies on its own, not a measured ceiling: measure your view.
+
+Each partition is an object with its own tables, about 23 rows at its first event. A view with a few
+keys that many sources feed is a good one to split. A view with many quiet keys is not: it pays for
+up to `p` objects at each.
+
+`combine` runs at each report, over every partition's whole state. Keep the state small.
+
+## Split a view that exists
+
+A view is split from its first deploy, for good. To split one that has run unsplit, or to change
+`p`, add the view again under a new name:
+
+1. Add `BankTotals2` with `.split(8)` beside `BankTotals`, and deploy.
+2. Start its run and wait: `backfill start view/BankTotals2 --wait`.
+3. Point readers at the new name.
+4. Delete the old view from the model, and retire it: `.retire("view:BankTotals")`.
+
+## Test it
+
+```rust snippet="examples/bank/bank-domain/tests/totals.rs#totals-search"
+```
+
+Test `combine` first with a story whose events come from a dozen sources, so that they spread over
+partitions. The same view without `split` must give the same state. Then let the explorer race
+deposits against reports and a watcher.
+
+## Measure it
+
+```rust snippet="examples/bank/bank-e2e/tests/totals.rs#totals-e2e"
+```
+
+The bank's test opens 400 watchers over `relays(2)`, pays money into one account, and times how
+long each watcher takes to see it. Under `wrangler dev` all 400 saw it within 31 ms. A push that
+fails is tried again after a second or more, so with injected [faults](/guides/chaos-runs/) some
+watchers wait that long.
+
+`GET /_gesta/hot/{view}/{key}` answers who the key works with:
+
+```http
+GET /_gesta/hot/BankTotals/bank
+
+{
+  "relays": [0, 1],
+  "parts": [
+    { "part": 0, "rev": 1, "version": 31, "rewrites": 0, "merging": false, "at": 1798020000000 },
+    …
+  ]
+}
+```
+
+A partition with far more events than the others has a source that is hot by itself. A partition
+whose `at` is old while its sources write cannot reach the root: see the Worker's log.

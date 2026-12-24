@@ -46,6 +46,7 @@ These are answers, not failures.
 | `202` | the rewrite is still running after `GESTA_READ_WAIT_MS`: send the same `Idempotency-Key` again for its outcome | `{"outcome": "accepted", "progress": {"state": …, "cursor": …, "through": …, "changed": …, …}}` |
 | `422` | the rewrite stopped at an event it could not rewrite: a replacement that moves the event to other view keys, one over the value cap, or one still holding a plain value. Events already rewritten stay rewritten | `{"outcome": "failed", "error": …, "changed": …}` |
 | `409` | this instance already took another rewrite or input under the same `Idempotency-Key` | `{"outcome": "rewrite_id_reused", "id": …}` |
+| `200` | `POST /_gesta/compact/{aggregate}/{id}`: the history is [rolled up](/concepts/compaction/), now or earlier; the events it stands for are removed in the background | `{"version": …, "rolled": …, "base": …, "floor": …}` |
 | `202` | `POST /_gesta/rewrite/{rewrite}?run={run}` started the run, or found it under way or complete | the run's status |
 | `202` | `POST /_gesta/rewrite/{rewrite}/close?run={run}` started or resumed a close | the original pass results with `state: closing` |
 | `200` | the same close after all directory nodes answered | `state: closed`, with `closed_at` and the original results |
@@ -81,16 +82,19 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `400` | `ClientError::BadId`, `TooMany` | `POST /_gesta/touch` named a string that is not a Durable Object id of this namespace, or more than 100 ids | no |
 | `400` | `Kit(BadRun)`, `Kit(Decode)` | a rewrite run's name outside 1 to 64 of `[a-z0-9-]`, or input the rewrite cannot read | no |
 | `400` | `InvalidRewriteName` | close named a rewrite outside 1 to 64 ASCII letters, digits, `_` or `-` | no |
-| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, a view's events watch (`mode=events`) unless it enables `watch_view_events`, `/rewrite/…` and `/delete/…` unless it enables `rewrites`, and `GET /projection/…` unless it enables `projection_reads`. A projection the model lacks, in `GET /projection/{name}` and the `/_gesta/projection/` routes. A rewrite the aggregate does not have, a delete of an aggregate not declared `.deletable()`, and a rewrite run of a rewrite the model lacks or of `$delete` | no |
-| `404` | `NotWatchable` | a watch named an object that is not a view key or an aggregate instance | no |
+| `404` | not found | no route for this method and path, or the model has no aggregate or view of that name; also every `/_gesta/*` route unless the router enables them, `/watch/aggregate/…` unless the router enables `watch_aggregates`, a view's events watch (`mode=events`) unless it enables `watch_view_events`, `/rewrite/…` and `/delete/…` unless it enables `rewrites`, and `GET /projection/…` unless it enables `projection_reads`. A projection the model lacks, in `GET /projection/{name}` and the `/_gesta/projection/` routes. A compaction of an aggregate the model declares none for. A rewrite the aggregate does not have, a delete of an aggregate not declared `.deletable()`, and a rewrite run of a rewrite the model lacks or of `$delete` | no |
+| `404` | `NotWatchable` | a watch named an object that is not a view key or an aggregate instance, or asked for the events of a [split view](/concepts/hot-keys/)'s key, which keeps none | no |
 | `403` | forbidden | the router's `reveal_views` hook refused a `?reveal=1` read, its `watch_aggregates` hook refused an aggregate's watch, its `watch_view_events` hook refused a view key's events watch, its `rewrites` hook refused a rewrite or a delete, or its `projection_reads` hook refused a read of a projection after a token | no |
 | `409` | `Conflict` | the version fence refused the commit (a second writer, which a single-writer object should never see) | yes |
 | `409` | `NotStopped` | `POST /_gesta/projection/{name}/stopped` named a stream whose lane to the handler is not stopped | no |
 | `409` | `RunNotComplete` | close named a rewrite run that has not started or whose pass is still running | after completion |
 | `409` | `PlanChanged` | a backfill run was started with another plan than the one it has: the consumer changed what it reads, or its path, under the same name. Rename it to rebuild it. A rewrite run begun again with other input | no |
+| `409` | `SplitChanged` | a split view's partition or root was reached under another number of partitions than it recorded at its first write | no |
+| `409` | `NotSplit` | a view was split, or stopped being, after its first deploy | no |
 | `410` | `Forgotten` | the command seals under a forgotten subject: a named subject after `forget`, or the aggregate's own after `forget_self`. Nothing seals under it again | no |
 | `426` | upgrade required | a `/watch/…` request without `Upgrade: websocket` | no |
 | `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB (over 120 KiB to a queue), send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `GESTA_MAX_COMMIT_BYTES` of storage; nothing was written | no |
+| `422` | `Kit(CompactionLossy)` | the roll-up does not rebuild the instance's state. Nothing was written | no |
 | `500` | `Panicked` | domain code panicked; the transaction was rolled back | no |
 | `500` | `Kit(…)`, other kinds | an encode failure, an event stored by newer code (a higher `rev`), an upcaster that failed, a projection statement over D1's limits, a policy sending or enqueuing what it did not declare | no |
 | `500` | `Unsealed` | a commit would store or send a plain sealed value: domain code built `Sealed::to` or `Sealed::own` itself. Nothing was written | no |
@@ -110,6 +114,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `503` | `Pending` | the decision under this `Idempotency-Key` is held and not decided yet; the primary finishes it | yes, `defer` 1000 (`Retry-After: 1`) |
 | `503` | `Contended` | every attempt of the decision (8) met a held instance, or one whose version moved since it was read | yes |
 | `503` | `Unreachable` | a decision's participant did not answer, or answered something that is not an answer | yes |
+| `503` | `CallError::Overloaded` | Cloudflare refused the call because the object has too many requests waiting | yes |
 | `503` | `TooManyWatchers` | the object holds `GESTA_WATCH_MAX_SOCKETS` (1,000) watch sockets already | yes, `defer` 1000 (`Retry-After: 1`) |
 | `503` | `UnknownTarget` | a backfill message named a consumer the object's build does not route to: the object still runs an older build, during a rollout | yes, `defer` 30000 |
 | `507` | `StorageFull` | the object's storage has reached `GESTA_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
@@ -157,6 +162,8 @@ An object's alarm delivers its outbox one lane per target. The target answers ea
 separately, inside a `200`, and the sender records the outcome:
 
 - **Delivered.** The row is deleted.
+- **Overloaded:** Cloudflare refused the call because the object is too busy. The lane waits 1 s,
+  doubling to 5 min, without counting an attempt.
 - **Deferred:** `StorageFull`, `Refolding` or `UnknownTarget`. The message waits `defer`
   milliseconds and is sent again without counting an attempt, so it never dead-letters.
 - **Retryable:** `Sql`, `Conflict`, `Archive`, a timeout or lost answer, a failed queue send, a
@@ -194,7 +201,7 @@ A Worker that calls objects through `gesta_cloudflare::Client`, a
 | `Encode`, `Decode` (a typed command, reply or state) | `500` | no |
 | `Sealed` (`forget` was given a malformed subject) | `400` | no |
 | `NoVault` (`forget` on a model with no vault) | `400` | no |
-| `Call(CallError::Timeout)`, `Call(CallError::Transport)` | `503` | yes |
+| `Call(CallError::Timeout)`, `Call(CallError::Transport)`, `Call(CallError::Overloaded)` | `503` | yes |
 | `Call(CallError::Status)` (the object's error) | the object's | the object's `retryable` |
 | `Call(CallError::Decode)` | `502` | no |
 

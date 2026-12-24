@@ -91,9 +91,15 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **Root retirement requires coverage** (M19). A holder registers before its first wrap commits.
   A rotation fences old writers, then visits every registered holder. An existing vault without
   proven coverage needs an authoritative inventory before retirement.
-- **History is rewritten only by a declared rewrite or a delete** (M18), never to change a shape.
-  Shapes change through revisions and upcasters. A rewrite writes a new generation of an archived
-  segment, never over the old one.
+- **History is rewritten only by a declared rewrite or a delete** (M18), never to change a shape,
+  and removed only by a delete or a declared compaction (M22). Shapes change through revisions and
+  upcasters. A rewrite writes a new generation of an archived segment, never over the old one.
+- **A compaction replaces history with events that rebuild the state** (M22). Consumers keep what
+  they built and never hear those events; one added later starts from them. An instance records who
+  holds copies of what it removed, and a later rewrite is sent to each.
+- **A hot view key gets helpers, not another name** (M22). Relays hold its watchers, and partitions,
+  picked by source, apply its events; reads, tokens and watches still name the key. Only an unordered
+  view can be split, with a number of partitions fixed by its first deploy.
 - **Completion leaves a rewrite run open** (M20). Only an explicit close ends late pokes and
   removes the input from directory nodes. A listing that wins the race can still trigger a rewrite.
 - **An outage is independent of a stop or breaker** (M20). A confirmed application clears a
@@ -175,6 +181,8 @@ Checked 2026-12-11, and added to as milestones found more; each record gives its
 - **The object listing trails writes** by up to about 25 minutes (M8); 13 minutes for 397 objects (M16).
 - **A deploy keeps hibernated sockets.** It neither closes nor drops them, and the new version's
   instance serves them (M16).
+- **An overloaded object** refuses a call with an error whose `overloaded` property is true. In
+  workers-rs 0.9 it is on `Error::UnknownJsError`'s `original` (M22).
 - **An idle object** started a fresh instance after gaps from 2 s to 815 s, 27 s at the median (M16).
 - **workerd drops an alarm that its handler re-arms for its own time.** The host arms at
   `max(at, now + 1 ms)` (M10).
@@ -274,6 +282,10 @@ Authenticated projection dependencies, signed merges and a fenced pass over vaul
 Sustained projection outages, recovery reports and explicit closure of rewrite runs.
 [Record](milestones/m20-runtime-loose-ends.md).
 
+**M22: Hot keys and long histories** — ✅ done 2026-12-23.
+Compaction with keepers and recalls, deliveries applied in batches, relays for a key's watchers and
+views split over partitions. [Record](milestones/m22-hot-keys-long-histories.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -299,20 +311,6 @@ Keep every schedule and crash check. Reuse a passing result only for the tree it
 - Separate fast feedback from exhaustive checks. Run the full suite nightly and on demand.
 - Verify release metadata against a tested base. Rehearse the actual packages before publishing.
 - Measure representative tests and check that missing or stale evidence triggers full CI.
-
-**M22: Hot keys and long histories** — planned.
-
-*Why.* One object bounds a hot view key: every event it applies writes an inbox row there, and one
-object holds 1,000 watchers by default (M6, M14). An aggregate keeps its whole history, in rows or
-archived segments. M16's figures size both.
-
-- **Hot view keys.** More writes and watchers than one object can take, by splitting a key across
-  objects or relaying its frames through others. The spec chooses.
-- **Compaction.** An instance's history replaced by events that rebuild its state, the removed events
-  handed to a handler first (Alchemy's `Compaction.ts`). Archiving (M6) moves history; compaction
-  shortens it.
-- Verification: offline and under `wrangler dev` at volume; the real-account run stays within one
-  free day.
 
 **M23: More projection targets** — planned.
 
@@ -366,6 +364,9 @@ On a paid plan:
   attempt wrote 788,392 rows on its first day.
 - Anything at volume that one day of the free plan cannot hold.
 
+On an agreed day:
+- M22's run on the real account: a compacted account, and a split total watched through relays.
+
 On others:
 - A K2 transport for handler projections, once K2 ships keyed ordering and push consumers (M15).
 - Stable `--panic-unwind`, once Rust stabilises it. Until then Worker builds use a floating nightly.
@@ -383,7 +384,8 @@ Research:
    break them. An abort build still traps the instance.
 3. **Legacy vaults.** Cloudflare's listing can omit holders. Without an authoritative inventory,
    keep the old roots (M19).
-4. **Hot keys.** One object bounds a hot view key's writes and watchers (M22).
+4. **Hot keys that cannot be split.** An ordered view's key, and an aggregate instance, are still one
+   object each for their writes (M22).
 5. **The free plan's quota.** Opening 280 bank accounts, or 2,000 deposits, spends a day's 100,000
    rows, and writes are then refused until the next day (M16).
 6. **The cost of ordering.** Held deliveries add latency whenever a cause is late. A dead-lettered
@@ -407,7 +409,6 @@ A read-only clone sits at `/Users/nickfisher/dev/opensource/alchemy`.
 - `packages/cloudflare/src/Workers/WorkerProvider.ts` (putWorkerScript ~961, DO migrations ~3356, ~6297)
 - For what remains:
   - `packages/domain/src/KeyWrap.ts`, `RootKeyWrap.ts` and `FanOut.ts` (M19);
-  - `packages/domain/src/Compaction.ts` (M22);
   - `packages/domain/src/Projection.ts` and `ExternalSystem.ts`, and `packages/cloudflare/src/Pipelines/`
     (M23);
   - `packages/cloudflare/src/KV/` and `Workers/` (M24);

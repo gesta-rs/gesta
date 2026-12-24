@@ -95,6 +95,12 @@ jobs:
             --all-targets -- -D warnings
           cargo clippy --locked -p bank-worker --features late-consumers,sealed-notes \
             --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: cargo clippy (the bank's split total, native and wasm)
+        run: |
+          cargo clippy --locked -p bank-domain -p bank-e2e --features totals \
+            --all-targets -- -D warnings
+          cargo clippy --locked -p bank-worker --features late-consumers,totals \
+            --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: core, host, state and the bank's domain build for wasm without tokio, mio or getrandom
         run: |
           found=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-state -p bank-domain \
@@ -138,11 +144,12 @@ jobs:
       # have Docker.
       - if: matrix.shard == 'gesta-memory'
         run: cargo test --locked --profile ci -p gesta-memory --features postgres --test postgres
-      # The bank's sealed-notes build: its rewrite stories and searches. Its Postgres stories, and
-      # the conformance suite with Postgres.
+      # The bank's sealed-notes build: its rewrite stories and searches, and a rewrite of compacted
+      # accounts. Its split total. Its Postgres stories, and the conformance suite with Postgres.
       - if: matrix.shard == 'bank'
         run: |
-          cargo test --locked --profile ci -p bank-domain --features sealed-notes --test rewrites
+          cargo test --locked --profile ci -p bank-domain --features sealed-notes --test rewrites --test compaction
+          cargo test --locked --profile ci -p bank-domain --features totals --test totals
           cargo test --locked --profile ci -p bank-domain --features postgres,gesta-memory/postgres --test postgres
       - if: matrix.shard == 'rest'
         run: cargo test --locked -p gesta-conformance --features postgres --test memory

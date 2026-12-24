@@ -23,12 +23,15 @@
 //! [`RECORDER_URL`] (memory: an endpoint in memory; the conformance Worker: its `Recorder`
 //! Durable Object), which keeps each entry once, by key.
 //!
+//! [`till`]'s tills are compacted, and feed a view with relays and one split into partitions.
+//!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
 //! so a Worker rebuilt with it refolds both from their history.
 
 pub mod profile;
 pub mod settle;
+pub mod till;
 
 pub use profile::VAULT_ROOT;
 
@@ -734,7 +737,15 @@ pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
         .view::<profile::Profiles>(|v| v.of::<profile::Profile>().keyed_by_source())
         .policy::<profile::Shredder>(|p| p.of::<profile::Profile>())
         .policy::<profile::Closer>(|p| p.of::<profile::Profile>().deletes::<profile::Profile>())
-        .saga::<profile::Closure>(profile::Closure::wire);
+        .saga::<profile::Closure>(profile::Closure::wire)
+        .aggregate::<till::Till>(|a| a.handles::<till::Sell>().deletable())
+        .compaction::<till::CashUp>(|c| c)
+        .rewrite::<till::Anonymize>()
+        .view::<till::Takings>(|v| v.of::<till::Till>().keyed_by_source().relays(till::RELAYS))
+        .view::<till::Desk>(|v| v.of::<till::Till>().unordered())
+        .view::<till::Shop>(|v| {
+            v.of::<till::Till>().unordered().split(till::PARTS).relays(till::RELAYS)
+        });
     // The postgres build projects ledgers to Postgres as well.
     #[cfg(feature = "postgres")]
     let fixture = fixture.projection::<Balances>(|p| p.of::<Ledger>().rewrites::<Ledger>());

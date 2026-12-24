@@ -5,10 +5,11 @@ use gesta_core::{
     StreamId, check_command_id,
 };
 use gesta_host::{
-    CaughtUp, CodecError, CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain,
-    DomainError, HostError, LaneChange, Limits, Projected, ProjectionRead, ProjectionStatus,
-    ReadAfter, Resume, RevealError, RewriteRequest, RewriteResponse, RunStatus, Snapshot, Token,
-    TokenKeys, Touched, decision,
+    CaughtUp, CodecError, CommandRequest, CommandResponse, Compacted, CompactionStatus, DeadLetter,
+    DecideRequest, Domain, DomainError, HostError, LaneChange, Limits, Projected, ProjectionRead,
+    ProjectionStatus, ReadAfter, Resume, RevealError, RewriteRequest, RewriteResponse, RunStatus,
+    Snapshot, Token, TokenKeys, Touched, decision,
+    follow::HotStatus,
     reveal::{self, Answer},
     watch::{Cursor, Mode},
 };
@@ -288,7 +289,9 @@ impl Client {
     // Watches
 
     /// Open a watch of `target`, a view key or an aggregate instance, for the client whose
-    /// upgrade request is `req`. Its object answers `101` with the socket, or refuses (`400`,
+    /// upgrade request is `req`. A state watch of a view with relays
+    /// ([`gesta_core::ViewBuilder::relays`]) opens at one of them, picked at random. The object
+    /// answers `101` with the socket, or refuses (`400`,
     /// `404`, `426`, `503`); the answer comes back as it is, for the Worker to return. The
     /// [`crate::Router`] serves it at `GET /watch/...`; a Worker with routes of its own calls it
     /// from them, after its own checks.
@@ -304,7 +307,14 @@ impl Client {
             return Err(HostError::NotWatchable(self.model.object_name(target)).into());
         }
         let after = after.map(|token| self.tokens.verify(self.model.name(), token)).transpose()?;
-        let stub = self.stub(target, None)?;
+        let at_target = self.stub(target, None)?;
+        // Below 2^32: `Math.random()` is below 1.
+        let pick = (js_sys::Math::random() * f64::from(u32::MAX)) as u32;
+        let relay = self.model.relay_of(target, pick).filter(|_| mode == Mode::State);
+        let stub = match &relay {
+            Some(relay) => self.stub(relay, None)?,
+            None => at_target,
+        };
         let mut path = format!("{}?mode={mode}", protocol::WATCH);
         if let Some(cursor) = cursor {
             path.push_str(&format!("&cursor={cursor}"));
@@ -314,6 +324,10 @@ impl Client {
             // Encoded tokens are URL-safe. The object waits up to its read wait.
             path.push_str(&format!("&after={}", token.encode()));
             timeout += self.read_wait;
+        }
+        if relay.is_some() {
+            // The relay's call to the key.
+            timeout += self.timeout;
         }
         Ok(protocol::forward(&stub, req, &path, timeout).await?)
     }
@@ -338,6 +352,31 @@ impl Client {
 
     // -----------------------------------------------------------------------------------------
     // Rewrite runs
+
+    /// View key `target`'s relays, and what its partitions last reported to it.
+    pub async fn hot_status(&self, target: &Address) -> Result<HotStatus, ClientError> {
+        let stub = self.stub(target, Some(ObjectKind::View))?;
+        Ok(call::<(), _>(&stub, Method::Get, protocol::HOT, None, self.timeout).await?)
+    }
+
+    /// How the compaction of aggregate instance `target` stands. Refused with `404` for an
+    /// aggregate the model declares no compaction for.
+    pub async fn compaction_status(
+        &self,
+        target: &Address,
+    ) -> Result<CompactionStatus, ClientError> {
+        let stub = self.compactable(target)?;
+        Ok(call::<(), _>(&stub, Method::Get, protocol::COMPACT, None, self.timeout).await?)
+    }
+
+    fn compactable(&self, target: &Address) -> Result<Stub, ClientError> {
+        let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
+        if !self.model.can_compact(&target.name) {
+            let error = format!("a compaction of {} is not part of this model", target.name);
+            return Err(ClientError::Refused { status: 404, error });
+        }
+        Ok(stub)
+    }
 
     /// Start rewrite run `run` of rewrite `rewrite` with `input`: one pass down the directory of
     /// the aggregate type it rewrites, each listed instance rewriting its history. Safe to
@@ -584,6 +623,13 @@ impl Domain for Client {
         let path = format!("{}?wait={}", protocol::REWRITE, wait.as_millis());
         let response = call(&stub, Method::Post, &path, Some(request), self.timeout + wait).await?;
         Ok(self.tokens.sign_rewrite(self.model.name(), response)?)
+    }
+
+    /// An aggregate the model declares no compaction for is refused with `404` before any object
+    /// is reached.
+    async fn compact_history(&self, target: &Address) -> Result<Compacted, ClientError> {
+        let stub = self.compactable(target)?;
+        Ok(call::<(), _>(&stub, Method::Post, protocol::COMPACT, None, self.timeout).await?)
     }
 }
 

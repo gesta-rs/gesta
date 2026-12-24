@@ -127,6 +127,11 @@ impl SealKeys {
         self.forgotten.contains(to) && !self.keys.contains_key(to)
     }
 
+    /// `to`'s key, if it is in hand.
+    pub(crate) fn held(&self, to: &str) -> Option<&DataKey> {
+        self.keys.get(to)
+    }
+
     fn get(&self, to: &str) -> Result<&DataKey, HostError> {
         self.keys
             .get(to)

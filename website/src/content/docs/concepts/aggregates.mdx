@@ -16,7 +16,8 @@ event into its state.
 
 An event is a fact. It is stored forever, so its JSON form is a contract: change it with
 [revisions and upcasters](/concepts/revisions-and-upcasters/), never in place. Only a declared
-[rewrite](/concepts/rewriting-history/) changes a stored event, and only to erase data.
+[rewrite](/concepts/rewriting-history/) changes a stored event, and only to erase data. Only a
+delete or a declared [compaction](/concepts/compaction/) removes one.
 
 `#[derive(Event)]` implements the `Event` trait. Every event is stored with a `kind` and a `rev`
 beside its payload. The kind is the variant's name (`Received`), or the name

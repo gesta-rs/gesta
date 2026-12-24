@@ -94,6 +94,10 @@ deletes a queued key from R2 and removes its row once R2 confirms; a key already
 deleted, and a failed delete is retried 30 s later. [Rewriting](/how-it-works/rewriting/#generations)
 has the steps.
 
+A [compaction](/how-it-works/compaction/#removal) removes a segment whole, by the same queue: one
+transaction deletes the segment's row, raises the floor and queues its key. A segment that holds
+events on both sides of the removal's bound stays until a later compaction passes it.
+
 ## Reading history back
 
 History is read a page at a time. For the next position, if a sealed segment covers it, the reader
@@ -125,12 +129,16 @@ deliveries and reads with `Refolding` (503, `Retry-After: 5`), and the message s
 `refolding state: 2000 of 62000 folded`. Deliveries treat it as "not yet" and do not count an
 attempt.
 
+A [compacted](/concepts/compaction/) instance starts from `initial()` at its base, and folds the
+roll-up and what followed.
+
 ## The background refold
 
 Each step of a background refold is one transaction:
 
 1. Load the staged state from `gesta_refold`, or start from the initial state at position 0 if
-   there is none, or if it was staged for another revision (a deploy during the refold).
+   there is none, or if it was staged for another revision (a deploy during the refold). A
+   compacted instance starts at its base.
 2. Read the next page: up to `segment_rows` local rows, or one archived segment. A segment is
    fetched between transactions and folded in the next step.
 3. Fold the page and save the staged state with the position it reached.

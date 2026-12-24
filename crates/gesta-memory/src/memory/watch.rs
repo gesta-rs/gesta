@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use gesta_core::{Address, Millis};
+use gesta_core::{Address, Millis, ObjectKind};
 use gesta_host::watch::{
     self as host_watch, Cursor, FAILED, Frame, LOST, Mode, PING, PONG, Pass, Push, RECONNECT,
     Reader, Socket, UNSUPPORTED, UNSUPPORTED_REASON,
@@ -39,7 +39,11 @@ pub(super) struct Sent {
 impl Slot {
     /// Whether the object holds a socket that is open.
     pub(super) fn watched(&self) -> bool {
-        self.sockets.iter().any(|sock| sock.closed.is_none())
+        self.open_sockets() > 0
+    }
+
+    pub(super) fn open_sockets(&self) -> usize {
+        self.sockets.iter().filter(|sock| sock.closed.is_none()).count()
     }
 
     /// Record the state at the object's point, while it is watched ([`Memory::state_at`]): what
@@ -47,7 +51,7 @@ impl Slot {
     /// refold refolds it inline, so the point is read second, and the oracle's read is rolled
     /// back: it records the new revision without refolding the key before a request would.
     pub(super) fn record_point(&mut self) {
-        if !self.watched() {
+        if self.object.address().kind == ObjectKind::Relay || !(self.watched() || self.relayed()) {
             return;
         }
         let read = self.peek(|db, object| {
@@ -107,7 +111,12 @@ impl Slot {
         }
         let sockets: Vec<Socket> = open.iter().map(|(_, socket)| socket.clone()).collect();
         let now = self.wall;
-        match self.read(|db, object| object.watch_plan(db, &sockets, now)) {
+        let relay = self.object.address().kind == ObjectKind::Relay;
+        let planned = match relay {
+            true => Ok(self.object.relay_plan(self.following.held.as_ref(), &sockets, now)),
+            false => self.read(|db, object| object.watch_plan(db, &sockets, now)),
+        };
+        match planned {
             Ok(pass) => {
                 for ((id, _), push) in open.iter().zip(pass.pushes.iter().cloned()) {
                     self.send(*id, push, &mut sent);
@@ -194,7 +203,7 @@ impl Slot {
 
     /// `f` in a transaction of its own that writes nothing (unless the object's schema needs
     /// its first-touch upgrade), rolled back if it fails.
-    fn read<T>(
+    pub(super) fn read<T>(
         &mut self,
         f: impl FnOnce(&SqliteConn, &Object) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
@@ -273,32 +282,53 @@ impl Inner {
         Ok(())
     }
 
-    /// Open a socket on `target`'s object, after waiting for `after` as a read does, and send
-    /// it what it is due.
+    /// Open a socket on `target`'s object, or on one of its relays (each in turn), after waiting
+    /// for `after` as a read does, and send it what it is due. The object that holds the socket,
+    /// and the socket.
     fn open_watch(
         &mut self,
-        name: &str,
+        target: &Address,
         mode: Mode,
         cursor: Option<Cursor>,
         after: Option<&Token>,
-    ) -> Result<u64, MemoryError> {
-        self.slot(name)?.object.watch_check(mode, cursor, after.is_some())?;
-        let caught_up = match after {
-            Some(token) => Some(self.wait_for(name, token)?),
-            None => None,
-        };
-        let now = self.now;
+    ) -> Result<(String, u64), MemoryError> {
         let id = self.next_socket;
         self.next_socket += 1;
-        let slot = self.slot(name)?;
-        let open = slot.sockets.iter().filter(|sock| sock.closed.is_none()).count();
+        let key = self.model.object_name(target);
+        let pick = u32::try_from(id % u64::from(u32::MAX)).unwrap_or(0);
+        let relay = self.model.relay_of(target, pick).filter(|_| mode == Mode::State);
+        let now = self.now;
+        if let Some(relay) = relay {
+            let name = self.model.object_name(&relay);
+            let number = relay.serves().map_or(0, |(number, _)| number);
+            self.slot(&name)?.object.watch_check(mode, cursor, after.is_some())?;
+            let caught_up = match after.is_some() || self.slot(&name)?.following.held.is_none() {
+                true => self.join(&name, number, &key, after)?,
+                false => None,
+            };
+            let slot = self.slot(&name)?;
+            let socket = slot.object.relay_open(cursor, caught_up, slot.open_sockets(), now)?;
+            slot.sockets.push(Sock { id, socket, sent: VecDeque::new(), closed: None });
+            slot.push_watches();
+            return Ok((name, id));
+        }
+        self.slot(&key)?.object.watch_check(mode, cursor, after.is_some())?;
+        let caught_up = match after {
+            Some(token) => Some(self.catch_up(&key, token)?),
+            None => {
+                self.ask_parts(&key, None)?;
+                None
+            }
+        };
+        let slot = self.slot(&key)?;
+        let open = slot.open_sockets();
         let socket = slot.tx(|db, object| {
             object.watch_open(db, mode, cursor, caught_up, open, now).map(Applied::new)
         })?;
         slot.sockets.push(Sock { id, socket, sent: VecDeque::new(), closed: None });
         slot.record_point();
         slot.push_watches();
-        Ok(id)
+        Ok((key, id))
     }
 
     fn sock(&mut self, name: &str, id: u64) -> Option<&mut Sock> {
@@ -355,10 +385,10 @@ impl Memory {
     ) -> Result<Watcher<'_>, MemoryError> {
         let after = after.map(|token| self.verify_token(token)).transpose()?;
         let mut inner = self.inner.borrow_mut();
-        let name = inner.model.object_name(target);
-        let id = inner.open_watch(&name, mode, cursor, after.as_ref())?;
+        let (name, id) = inner.open_watch(target, mode, cursor, after.as_ref())?;
         Ok(Watcher {
             memory: self,
+            target: target.clone(),
             name,
             mode,
             id: Some(id),
@@ -372,6 +402,8 @@ impl Memory {
 /// covers, so it never shows a repeat.
 pub struct Watcher<'a> {
     memory: &'a Memory,
+    target: Address,
+    /// The object that holds its socket: the target's, or a relay of it.
     name: String,
     mode: Mode,
     /// Its socket at the object; `None` once closed or disconnected.
@@ -449,8 +481,10 @@ impl Watcher<'_> {
     pub fn reconnect(&mut self) -> Result<(), MemoryError> {
         self.disconnect();
         let cursor = self.reader.cursor();
-        let id = self.memory.inner.borrow_mut().open_watch(&self.name, self.mode, cursor, None)?;
-        self.id = Some(id);
+        let opened =
+            self.memory.inner.borrow_mut().open_watch(&self.target, self.mode, cursor, None)?;
+        self.name = opened.0;
+        self.id = Some(opened.1);
         self.closed = None;
         Ok(())
     }
@@ -520,7 +554,11 @@ pub struct WatchId(usize);
 /// A watcher memory holds for the explorer and stories: a client that reads its socket
 /// whenever memory looks at it, and keeps every frame it kept.
 pub(super) struct Held {
+    target: Address,
+    /// The object it watches.
     name: String,
+    /// The object that holds its socket: the one it watches, or a relay of it.
+    at: String,
     mode: Mode,
     /// Its socket; `None` once closed or disconnected.
     id: Option<u64>,
@@ -536,7 +574,7 @@ impl Inner {
     fn pump(&mut self) {
         for index in 0..self.held.len() {
             let Some((name, Some(id))) =
-                self.held.get(index).map(|held| (held.name.clone(), held.id))
+                self.held.get(index).map(|held| (held.at.clone(), held.id))
             else {
                 continue;
             };
@@ -651,10 +689,12 @@ impl Memory {
     pub(crate) fn hold_watch(&self, target: &Address, mode: Mode) -> Result<WatchId, HostError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        let id = inner.open_watch(&name, mode, None, None).map_err(host_error)?;
+        let (at, id) = inner.open_watch(target, mode, None, None).map_err(host_error)?;
         let start = (mode == Mode::Events).then_some(Cursor::Events(0));
         inner.held.push(Held {
+            target: target.clone(),
             name,
+            at,
             mode,
             id: Some(id),
             reader: Reader::new(start),
@@ -670,7 +710,7 @@ impl Memory {
         let mut inner = self.inner.borrow_mut();
         inner.pump();
         let Some(held) = inner.held.get_mut(watch.0) else { return };
-        let (name, id) = (held.name.clone(), held.id.take());
+        let (name, id) = (held.at.clone(), held.id.take());
         held.closed = Some((LOST, String::new()));
         if let Some(id) = id {
             inner.drop_socket(&name, id);
@@ -685,9 +725,10 @@ impl Memory {
         if held.id.is_some() {
             return Ok(());
         }
-        let (name, mode, cursor) = (held.name.clone(), held.mode, held.reader.cursor());
-        let id = inner.open_watch(&name, mode, cursor, None).map_err(host_error)?;
+        let (target, mode, cursor) = (held.target.clone(), held.mode, held.reader.cursor());
+        let (at, id) = inner.open_watch(&target, mode, cursor, None).map_err(host_error)?;
         if let Some(held) = inner.held.get_mut(watch.0) {
+            held.at = at;
             held.id = Some(id);
             held.closed = None;
         }

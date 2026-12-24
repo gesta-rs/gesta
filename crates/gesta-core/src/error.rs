@@ -106,6 +106,13 @@ pub enum KitError {
         from: Vec<String>,
         to: Vec<String>,
     },
+    #[error(
+        "compaction {compaction} is lossy: folding its roll-up of {stream} at version {version} \
+         does not give the state back"
+    )]
+    CompactionLossy { compaction: String, stream: String, version: u64 },
+    #[error("view {view} is not split: it has no partitions to combine")]
+    NotSplit { view: String },
 }
 
 impl KitError {
@@ -155,6 +162,8 @@ pub enum DefinitionError {
         "view {view} is keyed by source but reads {aggregates:?}: a key fed by one source reads one aggregate"
     )]
     KeyedBySource { view: String, aggregates: Vec<String> },
+    #[error("view {view}: {problem}")]
+    HotView { view: String, problem: String },
     #[error("invalid decision name {name:?}: {reason}")]
     InvalidDecisionName { name: String, reason: &'static str },
     #[error("decision {decision} is registered twice")]
@@ -175,4 +184,8 @@ pub enum DefinitionError {
     UnknownSentRewrite { kind: ObjectKind, name: String, aggregate: String, rewrite: String },
     #[error("{kind} {name} deletes {aggregate}, which is not declared .deletable()")]
     NotDeletable { kind: ObjectKind, name: String, aggregate: String },
+    #[error("compaction {name}: {problem}")]
+    Compaction { name: String, problem: String },
+    #[error("cannot retire {target}: {problem}")]
+    Retire { target: String, problem: &'static str },
 }

@@ -3,7 +3,8 @@
 //!
 //! An entry whose inbox row is archived is kept as pending against each segment that may hold
 //! it (`gesta_rewrite_pending`). The pass first writes each such segment's next generation
-//! and swaps it in, as an aggregate's rewrite does, then refolds.
+//! and swaps it in, as an aggregate's rewrite does, then refolds. A recall
+//! ([`super::recall`]) goes through the same pass, before the pending rows.
 //!
 //! The pass runs as the key's `rewrite` job, a page a step, into a staged row
 //! (`gesta_rewrite_pass`), while reads answer the state as it was. The step that folds the
@@ -18,9 +19,11 @@ use std::collections::BTreeMap;
 
 use gesta_core::{Json, Message, Millis, StoredEvent, StreamId};
 
+use super::recall::{HOLDING, Recalling};
 use super::rewrite::{REWRITE_JOB, RewriteStep, SegmentPut};
 use super::{Applied, Cols, HistoryPage, Object, REFOLD_JOB};
 use crate::archive::{self, Log, SegmentRef};
+use crate::ingress::SealKeys;
 use crate::schema::TableGroup;
 use crate::{HostError, Note, SqlConn, SqlValue};
 
@@ -67,7 +70,7 @@ pub(super) struct Notice<'a> {
 
 /// The key's tables that hold events by `(source, seq)`, each in an `event` column: what it
 /// applied, what waits for a cause, what a merge buffered.
-const PATCHED: [&str; 3] = ["gesta_inbox", "gesta_parked", "gesta_merge"];
+pub(super) const PATCHED: [&str; 3] = ["gesta_inbox", "gesta_parked", "gesta_merge"];
 
 impl Object {
     /// Patch this key's copies of what `notice` says changed, wherever it holds them: an inbox
@@ -85,15 +88,7 @@ impl Object {
         self.consumer_kit()?;
         self.prepare(conn)?;
         let text = notice.source.to_string();
-        // Only a merge that feeds from the source keeps the notice: none, if no merge ran.
-        self.change_in(
-            conn,
-            TableGroup::Merge,
-            "INSERT INTO gesta_feed_rewrites (source, ordinal)
-             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM gesta_feeds WHERE source = ?1)
-             ON CONFLICT (source) DO UPDATE SET ordinal = MAX(ordinal, excluded.ordinal)",
-            &[text.as_str().into(), SqlValue::int(notice.ordinal)],
-        )?;
+        self.remember_ordinal(conn, &text, notice.ordinal)?;
         for entry in notice.entries {
             let event = serde_json::to_string(entry).map_err(HostError::corrupt)?;
             for table in PATCHED {
@@ -153,6 +148,24 @@ impl Object {
         Ok(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? })
     }
 
+    /// A merging key drops an answer to a pull that `source` gave before the rewrite with this
+    /// ordinal. Only a merge that feeds from the source keeps it: none, if no merge ran.
+    pub(super) fn remember_ordinal(
+        &self,
+        conn: &dyn SqlConn,
+        source: &str,
+        ordinal: u64,
+    ) -> Result<(), HostError> {
+        self.change_in(
+            conn,
+            TableGroup::Merge,
+            "INSERT INTO gesta_feed_rewrites (source, ordinal)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM gesta_feeds WHERE source = ?1)
+             ON CONFLICT (source) DO UPDATE SET ordinal = MAX(ordinal, excluded.ordinal)",
+            &[source.into(), SqlValue::int(ordinal)],
+        )
+    }
+
     /// Turn `source`'s events `low..=high` into dropped events wherever this key holds them
     /// locally, and keep the range pending against the archived inbox segments that may hold
     /// them.
@@ -191,8 +204,7 @@ impl Object {
     }
 
     /// Keep `source`'s `low..=high` (one event's new version `event`, or a dropped range) as
-    /// pending against every sealed inbox segment that may hold it: one whose index says it
-    /// holds the source in that range, or one with no index (sealed before segments had one).
+    /// pending against every sealed inbox segment that may hold it ([`HOLDING`]).
     fn pend(
         &self,
         conn: &dyn SqlConn,
@@ -207,15 +219,11 @@ impl Object {
         }
         self.ensure(conn, TableGroup::Heard)?;
         conn.exec(
-            "INSERT INTO gesta_rewrite_pending (segment, source, low, high, event)
-             SELECT s.first, ?1, ?2, ?3, ?4 FROM gesta_segments s
-             WHERE s.log = 'inbox' AND s.sealed = 1 AND (
-                 EXISTS (SELECT 1 FROM gesta_segment_sources x
-                         WHERE x.log = s.log AND x.first = s.first AND x.source = ?1
-                           AND x.low <= ?3 AND x.high >= ?2)
-                 OR NOT EXISTS (SELECT 1 FROM gesta_segment_sources x
-                                WHERE x.log = s.log AND x.first = s.first))
-             ON CONFLICT (segment, source, low, high) DO UPDATE SET event = excluded.event",
+            &format!(
+                "INSERT INTO gesta_rewrite_pending (segment, source, low, high, event)
+                 SELECT s.first, ?1, ?2, ?3, ?4 FROM gesta_segments s WHERE {HOLDING}
+                 ON CONFLICT (segment, source, low, high) DO UPDATE SET event = excluded.event"
+            ),
             &[source.into(), SqlValue::int(low), SqlValue::int(high), text_or_null(event)],
         )?;
         Ok(())
@@ -224,7 +232,7 @@ impl Object {
     /// A segment planned and not yet sealed records the hash of its rows: after a patch, plan
     /// it again from the rows as they are, so its write carries the new versions. A seal of
     /// the write planned before no longer matches, and is ignored.
-    fn replan_inbox(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
+    pub(super) fn replan_inbox(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
         let Some(segment) = self.pending_segment(conn, Log::Inbox)? else { return Ok(()) };
         let rows = self.log_rows(conn, Log::Inbox, segment.first, segment.last)?;
         let bytes = archive::encode(&self.name, Log::Inbox, &rows)?;
@@ -238,24 +246,48 @@ impl Object {
         Ok(())
     }
 
-    /// The pass's first stage: the next archived inbox segment with pending rows, fetched
-    /// (`fetched`) and rewritten into its next generation for the platform to write
+    /// The archived inbox segment to rewrite next: the first with a pending row or a recall.
+    fn next_pending(&self, conn: &dyn SqlConn) -> Result<Option<u64>, HostError> {
+        let mut next = None;
+        for (group, least) in [
+            (TableGroup::Heard, "SELECT MIN(segment) FROM gesta_rewrite_pending"),
+            (TableGroup::Recalls, "SELECT MIN(segment) FROM gesta_recall_segments"),
+        ] {
+            let least = self.query_in(conn, group, least, &[])?;
+            let least = least.first().and_then(|row| row.first()?.as_u64());
+            next = next.into_iter().chain(least).min();
+        }
+        Ok(next)
+    }
+
+    /// Nothing is left to change in archived inbox segment `first`.
+    fn settle_segment(&self, conn: &dyn SqlConn, first: u64) -> Result<(), HostError> {
+        let first = [SqlValue::int(first)];
+        self.change_in(
+            conn,
+            TableGroup::Heard,
+            "DELETE FROM gesta_rewrite_pending WHERE segment = ?1",
+            &first,
+        )?;
+        self.change_in(
+            conn,
+            TableGroup::Recalls,
+            "DELETE FROM gesta_recall_segments WHERE segment = ?1",
+            &first,
+        )
+    }
+
+    /// The pass's second stage: the next archived inbox segment with pending rows or recalls,
+    /// fetched (`fetched`) and rewritten into its next generation for the platform to write
     /// ([`RewriteStep::Put`]). `None` once nothing is pending.
     fn pending_stage(
         &self,
         conn: &dyn SqlConn,
         fetched: Option<(&SegmentRef, Option<&[u8]>)>,
+        keys: &SealKeys,
     ) -> Result<Option<RewriteStep>, HostError> {
         let segment = loop {
-            let min = self.query_in(
-                conn,
-                TableGroup::Heard,
-                "SELECT MIN(segment) FROM gesta_rewrite_pending",
-                &[],
-            )?;
-            let Some(row) = min.first() else { return Ok(None) };
-            let SqlValue::Integer(_) = Cols::new(row, "pending").get(0)? else { return Ok(None) };
-            let first = Cols::new(row, "pending").u64(0)?;
+            let Some(first) = self.next_pending(conn)? else { return Ok(None) };
             let rows = self.query_in(
                 conn,
                 TableGroup::Archive,
@@ -266,12 +298,7 @@ impl Object {
             match rows.first() {
                 Some(row) => break Self::segment_from_row(row)?,
                 // The segment is gone: nothing of it is left to rewrite.
-                None => self.change_in(
-                    conn,
-                    TableGroup::Heard,
-                    "DELETE FROM gesta_rewrite_pending WHERE segment = ?1",
-                    &[SqlValue::int(first)],
-                )?,
+                None => self.settle_segment(conn, first)?,
             }
         };
         let bytes = match fetched {
@@ -303,21 +330,38 @@ impl Object {
                 },
             });
         }
+        // A dropped range over an event's new version: dropped.
+        pending.sort_by_key(|row| row.event.is_some());
+        let recalls = self.segment_recalls(conn, segment.first)?;
+        let sources: Vec<String> = recalls.iter().map(|recall| recall.source.to_string()).collect();
+        let mut recalling = Recalling::new(keys);
         let (next, changed) = archive::replace_inbox(bytes, |source, seq, old| {
+            let mut new = None;
             for row in &pending {
-                if let Some(new) = row.apply(source, seq, old)? {
-                    return Ok(Some(new));
+                new = row.apply(source, seq, old)?;
+                if new.is_some() {
+                    break;
                 }
             }
-            Ok(None)
+            // An event with a new version was still at its source then. A recall of it came after.
+            for (recall, from) in recalls.iter().zip(&sources) {
+                if from != source || seq > recall.through {
+                    continue;
+                }
+                let event = serde_json::from_str(new.as_deref().unwrap_or(old));
+                let event = event.map_err(HostError::corrupt)?;
+                if let Some(event) = self.recall_event(recall, &event, &mut recalling)? {
+                    new = Some(serde_json::to_string(&event).map_err(HostError::corrupt)?);
+                }
+            }
+            Ok(new)
         })?;
+        if let Some(fetch) = recalling.fetch() {
+            return Ok(Some(fetch));
+        }
+        self.recalled_with(&recalling);
         if changed == 0 {
-            self.change_in(
-                conn,
-                TableGroup::Heard,
-                "DELETE FROM gesta_rewrite_pending WHERE segment = ?1",
-                &[SqlValue::int(segment.first)],
-            )?;
+            self.settle_segment(conn, segment.first)?;
             return Ok(Some(RewriteStep::More));
         }
         let segment = SegmentRef {
@@ -326,7 +370,7 @@ impl Object {
             bytes: next.len() as u64,
             ..segment
         };
-        Ok(Some(RewriteStep::Put(SegmentPut::pass(segment, next, pending))))
+        Ok(Some(RewriteStep::Put(SegmentPut::pass(segment, next, pending, recalls))))
     }
 
     /// Index a segment sealed before segments had an index, from its entries, so the next
@@ -364,8 +408,9 @@ impl Object {
     }
 
     /// A pass's segment write succeeded: swap the generation in, queue the old key as
-    /// garbage, and settle the pending rows it applied. A row a later notice changed stays, for
-    /// another generation. A repeated or stale swap does nothing.
+    /// garbage, and settle the pending rows and the recalls it applied. A row a later notice
+    /// changed stays, for another generation, and so does a recall heard since. A repeated or
+    /// stale swap does nothing, so no recall is applied to a segment twice.
     pub(super) fn pass_swap(
         &self,
         conn: &dyn SqlConn,
@@ -416,6 +461,14 @@ impl Object {
                 ],
             )?;
         }
+        for recall in put.recalls() {
+            self.change_in(
+                conn,
+                TableGroup::Recalls,
+                "DELETE FROM gesta_recall_segments WHERE segment = ?1 AND recall = ?2",
+                &[SqlValue::int(segment.first), SqlValue::int(recall.id)],
+            )?;
+        }
         Ok(RewriteStep::More)
     }
 
@@ -457,6 +510,7 @@ impl Object {
     /// panic the same way at every retry. The key keeps the state it had, counts what it heard
     /// as folded so the pass does not start again by itself, and leaves the rewrites uncovered,
     /// so a read after their token times out rather than pass. A later notice tries again.
+    /// Copies the key has yet to change, which it heard of during the pass, it still changes.
     pub(super) fn give_up_pass(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
         self.change_in(conn, TableGroup::Heard, "DELETE FROM gesta_rewrite_pass", &[])?;
         self.change_in(
@@ -465,7 +519,10 @@ impl Object {
             "UPDATE gesta_rewrite_heard SET folded = heard",
             &[],
         )?;
-        conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
+        self.blank_recalls(conn)?;
+        if self.next_pending(conn)?.is_none() && !self.recalls_left(conn)? {
+            conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
+        }
         Ok(())
     }
 
@@ -477,6 +534,7 @@ impl Object {
         &self,
         conn: &dyn SqlConn,
         fetched: Option<(&SegmentRef, Option<&[u8]>)>,
+        keys: &SealKeys,
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         let refolding =
@@ -495,10 +553,13 @@ impl Object {
             "SELECT through, state, rewrites FROM gesta_rewrite_pass",
             &[],
         )?;
-        if staged.is_empty()
-            && let Some(step) = self.pending_stage(conn, fetched)?
-        {
-            return Ok(step);
+        if staged.is_empty() {
+            if let Some(step) = self.recall_stage(conn, keys, now)? {
+                return Ok(step);
+            }
+            if let Some(step) = self.pending_stage(conn, fetched, keys)? {
+                return Ok(step);
+            }
         }
         let (through, mut state, rewrites) =
             match staged.first() {
@@ -512,6 +573,7 @@ impl Object {
                     &[],
                 )?;
                     if heard.is_empty() {
+                        self.blank_recalls(conn)?;
                         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
                         return Ok(RewriteStep::Done);
                     }
@@ -541,7 +603,7 @@ impl Object {
         };
         let kit = self.consumer_kit()?;
         for entry in &entries {
-            kit.apply(&self.address.key, &mut state, &entry.source, &entry.event, &[])?;
+            kit.apply(self.consumer_key(), &mut state, &entry.source, &entry.event, &[])?;
         }
         let through = entries.last().map_or(through, |entry| entry.position);
         if through < self.load(conn)?.version {
@@ -572,6 +634,7 @@ impl Object {
             )?;
         }
         self.record_covered(conn, now)?;
+        self.blank_recalls(conn)?;
         self.change_in(conn, TableGroup::Heard, "DELETE FROM gesta_rewrite_pass", &[])?;
         // Notices heard during the pass join the next one.
         Ok(RewriteStep::More)

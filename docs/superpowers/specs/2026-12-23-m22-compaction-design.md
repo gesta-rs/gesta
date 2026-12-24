@@ -1,6 +1,7 @@
 # M22 design, part 1: compaction
 
-Status: approved 2026-12-23. Roadmap entry: `docs/PLAN.md`, **M22**. This spec
+Status: approved 2026-12-23; built, and corrected where the build differs (the
+[record](../../milestones/m22-hot-keys-long-histories.md) lists each deviation). Roadmap entry: `docs/PLAN.md`, **M22**. This spec
 refines that entry's second bullet; where they differ, this spec wins and PLAN.md is updated to
 match. Part 2, hot view keys, is `2026-12-23-m22-hot-keys-design.md`. Both parts share one branch
 (`m22-hot-keys-long-histories`), one bump of `SCHEMA_VERSION` to 13, one record and one pull
@@ -148,7 +149,8 @@ base. The commit, discovery, a merge key's pull and a rewrite's notices all use 
 that pulls history is answered as discovery would have fed it. A rewrite that changes a roll-up
 event tells only the routes that heard it.
 
-A row of `gesta_route_base` goes once the floor passes its base.
+Once the floor reaches the base, the rows of `gesta_route_base` below the base go: no roll-up they
+decide about is stored any more.
 
 ### Removal
 
@@ -207,16 +209,16 @@ pub trait Keeper<C: Compaction>: 'static {
   and the event through the upcasters.
 - `Recall` gives the stream, `through` and what to apply: `Recalled::Delete`, or
   `Recalled::Rewrite { name, input }`.
-- `gesta_host::Discard` keeps nothing and recalls nothing.
+- `gesta_host::compaction::Discard` keeps nothing and recalls nothing.
 - `Handlers::check` refuses a model with a compaction that has no keeper.
 
 ### Starting one
 
-- `Domain::compact(aggregate, id)` and the typed `DomainExt::compact::<C>(id)`, answering
+- `Domain::compact_history(&address)` and the typed `DomainExt::compact::<C>(id)`, answering
   `Compacted { version, rolled, base, floor }`. `Memory`, the Worker's `Client` and
   `gesta-client`'s `Http` implement it.
 - `POST /_gesta/compact/{aggregate}/{id}` and `GET` on the same route for the status: base,
-  floor, version, `idle` or `removing`, events removed, holders, what pins the bound, the last
+  floor, version, whether it is `removing`, events removed, holders, what pins the bound, the last
   error. Admin routes take no hook.
 - **By count.** After a commit, an instance whose version is `after_events` or more past its
   last roll-up schedules the job, which rolls up first. A lossy roll-up or a panic there is
@@ -242,12 +244,14 @@ keeper is a holder of every compacted instance.
 A rewrite gains a step, `recall`, between its pages and `copies`:
 
 - For each holder, a page at a time, it stages one message in the holder's own lane.
-  - A view key: `Message::Rewritten` with a `recall { name, input, through }` and no entries.
-    For a delete, the existing `dropped_through` is enough.
+  - A view key: `Message::Recall { source, rewrite, ordinal, name, input, through }`. A message of
+    its own: a build that does not know it refuses it, and it comes again. For a delete, the
+    existing `dropped_through` is enough.
   - A SQL projection: the statements `RecallOf<A>::recall` returns, fenced in the database as a
     rewrite's statements are, so they apply once.
-  - A sink: `Message::RecallSink`, to `RecallHandlerOf<A>::recall`.
-  - The keeper: a row in the local lane `~keep`, retried without limit.
+  - A sink: the same message, to `RecallHandlerOf<A>::recall`.
+  - The keeper: the same message in lane `keeper:{Compaction}`, through the base, retried without
+    limit. The bound stays at the floor until it is taken.
 - `copies` runs the rewrite over the event in each outbox, held and dead row at or below the
   floor, since no change row exists for it. A dead-lettered `Project` of a removed event is
   blanked: it can no longer be replayed.
@@ -265,7 +269,8 @@ guide says so, and the bank's `SealNotes` shows it.
 The key records the recall, then treats it as a notice whose entries it computes: it runs
 `Rewrite::rewrite` over each copy it holds of the source at or below `through`.
 
-- Inbox, parked, merge and dead rows are patched in the transaction that takes the recall.
+- The recall is stored, and the key's `rewrite` job patches inbox, parked, merge and dead rows in one
+  transaction.
 - Archived inbox segments that may hold the source's rows become pending, and the key's pass
   rewrites each into its next generation, refolds, and swaps, as it does for a notice.
 - The ordinal dedupes a redelivery, as it does for a notice.
@@ -331,22 +336,22 @@ first listing asks its parent to replay every pass.
 **Schema 13.** No table is altered. New tables, each in a new lazy group:
 
 - `Compaction` (aggregates): `gesta_compaction`, `gesta_holders`, `gesta_route_base`.
-- `Recalls` (view keys): `gesta_recalls`.
+- `Recalls` (view keys): `gesta_recalls`, `gesta_recall_segments`.
 
 An object upgrades in place from every earlier version: it writes its new version and creates
 nothing until its first compaction or recall. An object at 13 refuses older code, which would
 fold `(floor, base]` twice.
 
-**Wire.** `Message::Rewritten` gains an optional `recall`. `Message::RecallSink` is new.
+**Wire.** `Message::Recall` and `Target::Keeper` are new.
 
-**API**, for the 0.3.0 notes:
+**API**, for the 0.4.0 notes:
 
 - New: `Compaction`, `RollUp`, `ModelBuilder::compaction` and `retire`, `Model::can_compact`,
   `EventMeta::rollup`, `Keeper`, `Removed`, `Recall`, `Recalled`, `KeepError`, `Discard`,
   `RecallOf`, `RecallHandlerOf`, `Handlers::keeper` and `with_recall`, `DomainExt::compact`.
-- Breaking: `Domain` gains `compact`, a required method. `HostError` gains `CompactionLossy`.
-  `Limits` gains `compact_rows`. `Message` gains a field and a variant.
-- Stored data: an instance compacted by 0.3.0 cannot be read by an earlier version.
+- Breaking: `Domain` gains `compact_history`, a required method. `KitError` gains `CompactionLossy`.
+  `Limits` gains `compact_rows`. `Message` and `Target` gain a variant each.
+- Stored data: an instance compacted by 0.4.0 cannot be read by an earlier version.
 
 ## Verification
 

@@ -26,7 +26,7 @@ use worker::{
     worker_sys::{WebSocketRequestResponsePair, ext::WebSocketExt},
 };
 
-use super::{Failure, Host, now};
+use super::{Failure, Host, follow::Opening, now};
 use crate::{protocol::upgrades, rows::On, tx::js_message};
 
 /// `readyState` of an open socket.
@@ -60,17 +60,27 @@ impl Host {
             .transpose()
             .map_err(|e| Failure::BadRequest(e.to_string()))?;
         self.object()?.watch_check(mode, cursor, after.is_some())?;
+        let relay = self.is_relay()?;
+        // Counted until the socket is accepted, so that a push meanwhile finds the relay in use.
+        let _opening = relay.then(|| Opening::new(&self.opening));
         let caught_up = match after {
+            after if relay => self.join_for_watch(after.as_ref()).await?,
             Some(token) => {
                 Some(self.caught_up_within(Rc::new(token), self.config.read_wait).await?)
             }
-            None => None,
+            None => {
+                self.ask_stale_parts().await?;
+                None
+            }
         };
         let open = self.open_sockets()?.len();
         let at = now();
-        let socket = self.tx(move |db, object| {
-            object.watch_open(db, mode, cursor, caught_up, open, at).map(Applied::new)
-        })?;
+        let (socket, wrote) = match relay {
+            true => (self.object()?.relay_open(cursor, caught_up, open, at)?, false),
+            false => self.tx_wrote(move |db, object| {
+                object.watch_open(db, mode, cursor, caught_up, open, at).map(Applied::new)
+            })?,
+        };
         let pair = WebSocketPair::new().map_err(|e| Failure::Internal(e.to_string()))?;
         let server: &web_sys::WebSocket = pair.server.as_ref();
         let raw = self.state.as_raw();
@@ -84,6 +94,7 @@ impl Host {
         // A socket now exists that the hint may not count.
         self.floor.set(None);
         self.push();
+        self.tell_if(wrote).await;
         Response::from_websocket(pair.client).map_err(|e| Failure::Internal(e.to_string()))
     }
 
@@ -272,7 +283,7 @@ impl Host {
     }
 
     /// The sockets `getWebSockets` lists that are still open (not closing).
-    fn open_sockets(&self) -> Result<Vec<web_sys::WebSocket>, Failure> {
+    pub(super) fn open_sockets(&self) -> Result<Vec<web_sys::WebSocket>, Failure> {
         let sockets = self.state.as_raw().get_websockets().map_err(js)?;
         Ok(sockets.into_iter().filter(|ws| ws.ready_state() == OPEN).collect())
     }
@@ -303,6 +314,9 @@ impl Host {
 
     fn plan(&self, watchers: &[Watcher], at: Millis) -> Result<Pass, Failure> {
         let sockets: Vec<Socket> = watchers.iter().map(|(_, socket)| socket.clone()).collect();
+        if self.is_relay()? {
+            return Ok(self.object()?.relay_plan(self.held.borrow().as_ref(), &sockets, at));
+        }
         let (pass, _) =
             self.transact(move |db, object| object.watch_plan(db, &sockets, at).map(Applied::new))?;
         Ok(pass)
@@ -344,7 +358,7 @@ impl Host {
 
     /// Make sure the alarm fires by `when`: set it for the earlier of `when` and the object's
     /// next job, unless the alarm this instance set already fires by then.
-    fn arm(&self, when: Millis) {
+    pub(super) fn arm(&self, when: Millis) {
         if self.armed.get().flatten().is_some_and(|at| at <= when) {
             return;
         }

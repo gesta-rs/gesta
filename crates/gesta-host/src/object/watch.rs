@@ -17,9 +17,10 @@ use crate::watch::{
 use crate::{HostError, SqlConn};
 
 impl Object {
-    /// Whether this object can be watched: a view key or an aggregate instance.
+    /// Whether this object can be watched: a view key, or a relay of one, or an aggregate
+    /// instance.
     pub fn watchable(&self) -> bool {
-        matches!(self.address.kind, ObjectKind::View | ObjectKind::Aggregate)
+        matches!(self.address.kind, ObjectKind::View | ObjectKind::Relay | ObjectKind::Aggregate)
     }
 
     /// Where this target stands. A target never written stands at version 0 under the code's
@@ -80,13 +81,20 @@ impl Object {
         after: bool,
     ) -> Result<(), HostError> {
         self.check_watchable()?;
+        // A split view's key holds no inbox, and a relay carries states only.
+        if mode == Mode::Events
+            && (self.root_of().is_some() || self.address.kind == ObjectKind::Relay)
+        {
+            return Err(HostError::NotWatchable(format!("{}'s events", self.name)));
+        }
         if let Some(cursor) = cursor
             && cursor.mode() != mode
         {
             let bad = format!("a {mode} watch cannot resume from cursor {cursor}");
             return Err(HostError::BadWatch(bad));
         }
-        if after && (mode != Mode::State || self.address.kind != ObjectKind::View) {
+        let view = matches!(self.address.kind, ObjectKind::View | ObjectKind::Relay);
+        if after && !(view && mode == Mode::State) {
             let bad = "a watch waits for a token only as a view's state watch".to_string();
             return Err(HostError::BadWatch(bad));
         }
@@ -105,12 +113,7 @@ impl Object {
     ) -> Result<Pass, HostError> {
         self.guard(|| {
             let (point, meta) = self.watch_meta(conn)?;
-            let close_before = match sockets.iter().map(|socket| socket.deadline).min() {
-                Some(earliest) if earliest <= now => {
-                    earliest.saturating_add(self.limits.watch_max_age / 10)
-                }
-                _ => now,
-            };
+            let close_before = closing_before(sockets, self.limits.watch_max_age, now);
             let mut state = None;
             let mut pages = BTreeMap::new();
             let mut pass = Pass { point, pushes: Vec::new(), again: false, deadline: None };
@@ -168,6 +171,11 @@ impl Object {
     /// The target's point, and its stored meta if it was ever written.
     fn watch_meta(&self, conn: &dyn SqlConn) -> Result<(Point, Option<Meta>), HostError> {
         self.check_watchable()?;
+        self.point(conn)
+    }
+
+    /// Where this object stands, and its stored meta if it was ever written.
+    pub(super) fn point(&self, conn: &dyn SqlConn) -> Result<(Point, Option<Meta>), HostError> {
         if !self.exists(conn)? {
             return Ok((Point { rev: self.state_rev()?, version: 0, rewrites: 0 }, None));
         }
@@ -196,16 +204,7 @@ impl Object {
         // While a staged refold runs, the stored state is the old revision's: its swap is a
         // transaction, and the pass after it pushes the new state.
         let Some(Some((state, merging))) = current.as_ref() else { return Ok(Push::Idle) };
-        let frame = Frame::State {
-            rev: point.rev,
-            version: point.version,
-            rewrites: point.rewrites,
-            state: state.clone(),
-            merging: *merging,
-            caught_up: socket.caught_up,
-        };
-        let socket = Socket { cursor: Some(at), caught_up: None, ..socket.clone() };
-        Ok(Push::Send { frames: vec![frame], socket })
+        Ok(state_push(socket, point, state, *merging))
     }
 
     /// The state to push at `point`, and whether the key is merging; `None` while the stored
@@ -272,6 +271,25 @@ impl Object {
         }
         Ok(kept)
     }
+}
+
+/// The deadline up to which a pass closes `sockets` that live `max_age`: once the earliest is
+/// due, those within a tenth of the age of it close with it.
+pub(super) fn closing_before(sockets: &[Socket], max_age: Millis, now: Millis) -> Millis {
+    match sockets.iter().map(|socket| socket.deadline).min() {
+        Some(earliest) if earliest <= now => earliest.saturating_add(max_age / 10),
+        _ => now,
+    }
+}
+
+/// `state`, at `point`, for `socket`.
+pub(super) fn state_push(socket: &Socket, point: Point, state: &Json, merging: bool) -> Push {
+    let Point { rev, version, rewrites } = point;
+    let caught_up = socket.caught_up;
+    let frame = Frame::State { rev, version, rewrites, state: state.clone(), merging, caught_up };
+    let cursor = Some(Cursor::State { rev, version, rewrites });
+    let socket = Socket { cursor, caught_up: None, ..socket.clone() };
+    Push::Send { frames: vec![frame], socket }
 }
 
 /// An events socket's position (0 before anything).

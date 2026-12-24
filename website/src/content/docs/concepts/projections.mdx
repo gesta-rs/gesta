@@ -126,3 +126,17 @@ deleted) and adds the statements that turn what `project` made of the old versio
 would make of the new. The statements run exactly once, behind a fence of their own
 (`gesta_rewritten`), and only on rows `project` made of the old version, so they may apply a
 difference (`balance = balance + ?2`).
+
+## Rows of events that are gone
+
+A [compacted](/concepts/compaction/) instance no longer holds the events some rows were made from, so
+a later rewrite cannot hand each one to `RewriteOf`. The projection implements `RecallOf<A>` too, and
+is declared with `.recalls::<A>()`. `recall` gets the stream, the last position to act on and what
+is recalled: `Recalled::Delete`, or a rewrite's name and input. It adds statements that delete or
+blank the stream's rows as they are:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#accounts-recall"
+```
+
+These statements run exactly once, behind the rewrite's fence. A model that can both compact and rewrite (or delete) an aggregate does not build until each of its
+projections declares one.

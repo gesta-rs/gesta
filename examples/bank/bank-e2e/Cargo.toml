@@ -20,8 +20,14 @@ tokio = { workspace = true, features = ["rt", "macros", "time"] }
 ureq = { workspace = true }
 
 [features]
+# Watch the whole bank's totals (`tests/totals.rs`), for a bank built with `BANK_FEATURES=totals`.
+totals = ["bank-domain/totals"]
 # Send notes as the `sealed-notes` build of the bank takes them (`tests/rewrites.rs`, phase two).
 sealed-notes = ["bank-domain/sealed-notes"]
 # The Postgres test of `tests/projections.rs`, for a bank built with its `postgres` feature
 # (`BANK_POSTGRES_LOCAL` under `dev`, `BANK_POSTGRES_URL` deployed).
 postgres = ["bank-domain/postgres"]
+
+[[test]]
+name = "totals"
+required-features = ["totals"]

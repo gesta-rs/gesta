@@ -302,6 +302,24 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         done: bool,
     },
+    /// Rewrite `name` ran on `source` with `input`, or a delete did (`$delete`), after `source`
+    /// removed its events through `through` ([`crate::Compaction`]): it cannot say what became of
+    /// each one, so whoever holds copies of them applies the rewrite to its own. Sent to a view
+    /// key, a handler projection's store, and the compaction's keeper.
+    ///
+    /// A message of its own, not a field of [`Message::Rewritten`]: a build that does not know it
+    /// refuses it, and it is sent again, where an unknown field would be passed over in silence.
+    Recall {
+        source: StreamId,
+        /// The rewrite's id.
+        rewrite: String,
+        /// As in [`Message::Rewritten`].
+        ordinal: u64,
+        /// The rewrite's name.
+        name: String,
+        input: Json,
+        through: u64,
+    },
 }
 
 /// How the aggregate answered a command a saga sent ([`Message::Outcome`]).
@@ -505,6 +523,8 @@ pub enum Target {
     },
     /// Handler projection `0`'s store ([`crate::Handler`]): lane `sink:{0}`.
     Sink(String),
+    /// What keeps the events compaction `0` removed ([`crate::Compaction`]): lane `keeper:{0}`.
+    Keeper(String),
 }
 
 impl Target {
@@ -525,7 +545,7 @@ impl Target {
     pub fn object(&self) -> Option<&Address> {
         match self {
             Self::Object(address) => Some(address),
-            Self::Binding { .. } | Self::Sink(_) => None,
+            Self::Binding { .. } | Self::Sink(_) | Self::Keeper(_) => None,
         }
     }
 
@@ -550,6 +570,7 @@ impl std::fmt::Display for Target {
             }
             Self::Binding { kind: BindingKind::Hyperdrive, name } => write!(f, "pg:{name}"),
             Self::Sink(projection) => write!(f, "sink:{projection}"),
+            Self::Keeper(compaction) => write!(f, "keeper:{compaction}"),
         }
     }
 }
@@ -620,9 +641,7 @@ impl Outgoing {
             (_, Message::Project { projection, .. } | Message::Sink { projection, .. }) => {
                 Some(Route::projection(projection))
             }
-            (Target::Object(address), Message::Event { .. })
-                if address.kind == crate::ObjectKind::View =>
-            {
+            (Target::Object(address), Message::Event { .. }) if address.kind.folds_view() => {
                 Some(Route::view(&address.name))
             }
             _ => None,
@@ -785,6 +804,16 @@ pub trait AggregateKit: Send + Sync {
         old: &StoredEvent,
         new: Option<&StoredEvent>,
     ) -> Result<Vec<crate::RewriteSql>, KitError>;
+    /// What SQL projection `projection` runs to apply `what` to the rows it made of instance
+    /// `id`'s events at or below `through`, which the instance no longer holds
+    /// ([`crate::RecallOf`]). `None` if it does not read this aggregate, or adds no statements.
+    fn recall_projection(
+        &self,
+        projection: &str,
+        id: &str,
+        through: u64,
+        what: &crate::Recalled<'_>,
+    ) -> Result<Option<crate::RewriteSql>, KitError>;
     /// The handler projections reading this aggregate ([`crate::Handler`]), by name.
     fn handlers(&self) -> Vec<&'static str>;
 
@@ -815,6 +844,12 @@ pub trait ConsumerKit: Send + Sync {
         event: &StoredEvent,
         marks: &[Mark],
     ) -> Result<Reaction, KitError>;
+
+    /// Split views: the state of `key`, from its partitions' ([`crate::Combine`]).
+    fn combine(&self, key: &str, parts: &[Json]) -> Result<Json, KitError> {
+        let _ = (key, parts);
+        Err(KitError::NotSplit { view: self.name().into() })
+    }
 
     /// Sagas: the outcome of `command` (sent with `payload`) reached saga `key`. Its sends are
     /// stamped after `hlc`. Ignored by a saga that is finished.

@@ -34,6 +34,8 @@ struct Worker {
     /// Ledger ids this run sent commands to: they and their mirrors send, so their outboxes
     /// are checked for dead letters.
     ledgers: RefCell<BTreeSet<String>>,
+    /// Tills this run sent commands to.
+    tills: RefCell<BTreeSet<String>>,
     /// Sagas this run started (each `Transfer`'s key): they send too.
     sagas: RefCell<BTreeSet<String>>,
 }
@@ -46,6 +48,7 @@ impl Worker {
             http: Http::new(base).timeout(Duration::from_secs(30)),
             run: format!("h{started}"),
             ledgers: RefCell::default(),
+            tills: RefCell::default(),
             sagas: RefCell::default(),
         }
     }
@@ -55,6 +58,7 @@ impl Worker {
         let mut senders: Vec<Address> =
             self.ledgers.borrow().iter().flat_map(|id| fixture::senders(id)).collect();
         senders.extend(self.sagas.borrow().iter().map(|key| fixture::saga(key)));
+        senders.extend(self.tills.borrow().iter().map(|id| Address::aggregate("Till", id)));
         senders
     }
 
@@ -89,6 +93,9 @@ impl Domain for Worker {
         let response = self.http.command(target, request).await?;
         if target.name == <Ledger as gesta_core::Aggregate>::NAME {
             self.ledgers.borrow_mut().insert(target.key.clone());
+        }
+        if target.name == <fixture::till::Till as gesta_core::Aggregate>::NAME {
+            self.tills.borrow_mut().insert(target.key.clone());
         }
         if request.command == "Transfer"
             && let Some(key) = request.payload.get("key").and_then(|key| key.as_str())
@@ -138,6 +145,10 @@ impl Domain for Worker {
 
     async fn forget(&self, subject: &str) -> Result<(), Error> {
         self.http.forget(subject).await
+    }
+
+    async fn compact_history(&self, target: &Address) -> Result<gesta_host::Compacted, Error> {
+        self.http.compact_history(target).await
     }
 
     async fn rewrite_history(
@@ -341,6 +352,17 @@ impl Harness for Worker {
 
     async fn backfill_status(&self, target: &str) -> Result<RunStatus, Failure> {
         self.http.backfill_status(target).await.map_err(failure)
+    }
+
+    async fn compaction_status(
+        &self,
+        target: &Address,
+    ) -> Result<gesta_host::CompactionStatus, Failure> {
+        self.http.compaction_status(target).await.map_err(failure)
+    }
+
+    async fn hot_status(&self, target: &Address) -> Result<gesta_host::follow::HotStatus, Failure> {
+        self.http.hot_status(target).await.map_err(failure)
     }
 
     async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure> {

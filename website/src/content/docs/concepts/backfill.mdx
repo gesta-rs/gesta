@@ -35,6 +35,10 @@ steps, so a long history never blocks the instance.
 A consumer that is new to an instance with no history is `live` from the first commit, or `holding`
 for a merge view (below).
 
+An instance that was [compacted](/concepts/compaction/) before it saw the consumer starts its cursor
+at the roll-up. The consumer hears that, and what followed. The events the roll-up stands for are
+not history any more, even while some are still stored.
+
 ## Two paths
 
 **The stream path** serves projections (D1, Postgres and handler projections alike) and views
@@ -158,8 +162,8 @@ A revision bump (`REV`) rebuilds each key from its own inbox, not through backfi
 - A merge key buffers at most one page per feed (100 events by default), plus the live events that
   reach it while it merges. The buffer counts toward the key's
   [storage budget](/reference/limits/#storage).
-- A merge key fed by more than 1,000 instances is a hot key. The run's status lists it under `hot`:
-  partition it, by day, region or hash, and sum the parts on read.
+- A merge key fed by more than 1,000 instances is a hot key. The run's status lists it under `hot`.
+  A [split view](/concepts/hot-keys/) spreads its feeds over partitions, each merging its own share.
 - Every event a consumer receives is a write, in the source's outbox and at the consumer. On the
   Workers free plan, Durable Objects may write 100,000 rows a day across the account; past that,
   writes are refused with `503` until 00:00 UTC. In the bank, sending one event to one consumer

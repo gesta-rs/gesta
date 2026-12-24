@@ -25,6 +25,7 @@ extern crate self as gesta_core;
 
 mod address;
 pub mod bindings;
+mod compaction;
 mod decision;
 pub mod directory;
 mod domain;
@@ -41,13 +42,16 @@ pub mod upcast;
 
 pub use address::{Address, MAX_OBJECT_NAME_LEN, ObjectKind, StreamId};
 pub use bindings::{Binding, BindingKind, Dialect, RequiredBinding, SqlDatabase};
+pub use compaction::{
+    Compaction, CompactionBuilder, CompactionKit, RecallOf, Recalled, RollUp, RollUpInput,
+};
 pub use decision::{
     DecideInput, Decided, Decision, DecisionBuilder, DecisionCx, DecisionKit, DecisionPart,
     DecisionRead, Involves, Reads, Records,
 };
 pub use domain::{
-    Aggregate, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys, MAX_TIMER_KEY_LEN,
-    Millis, Policy, PolicyOf, View, ViewOf, When,
+    Aggregate, Combine, Command, Context, Cx, Effects, Envelope, Event, Handles, Keys,
+    MAX_TIMER_KEY_LEN, Millis, Policy, PolicyOf, View, ViewOf, When,
 };
 pub use error::{CommandIdError, DefinitionError, KitError, ObjectNameTooLong};
 /// Derives for [`Event`] and [`Command`], [`macro@aggregate`] for [`Aggregate`] and
@@ -67,8 +71,8 @@ pub use kit::{
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, DEFAULT_HANDLER_BATCH, HandlerBuilder, HandlerInfo,
-    MAX_HANDLER_BATCH, Manifest, Model, ModelBuilder, PolicyBuilder, ProjectionBuilder,
-    VaultManifest, ViewBuilder, check_name, decode_stored, envelope,
+    MAX_HANDLER_BATCH, MAX_PARTS, MAX_RELAYS, Manifest, Model, ModelBuilder, PolicyBuilder,
+    ProjectionBuilder, VaultManifest, ViewBuilder, check_name, decode_stored, envelope,
 };
 pub use projection::{
     Handler, MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, PG_MAX_PARAMS, Projection,

@@ -416,7 +416,8 @@ fn faults_cause_retries_but_never_reorder_or_duplicate() {
     };
 
     let (calm, calm_alarms) = run(Faults::default());
-    let (stormy, stormy_alarms) = run(Faults { fail_delivery: 0.4, lose_ack: 0.4, seed: 7 });
+    let (stormy, stormy_alarms) =
+        run(Faults { fail_delivery: 0.4, lose_ack: 0.4, seed: 7, ..Faults::default() });
     assert!(
         stormy_alarms > calm_alarms * 3,
         "faults should force retries: {calm_alarms} vs {stormy_alarms}"
@@ -436,7 +437,12 @@ fn faults_cause_retries_but_never_reorder_or_duplicate() {
 fn the_same_seed_produces_the_same_journal() {
     let run = || {
         let memory = Memory::new(v1());
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 42 });
+        memory.set_faults(Faults {
+            fail_delivery: 0.3,
+            lose_ack: 0.3,
+            seed: 42,
+            ..Faults::default()
+        });
         memory.set_limits(Limits { max_attempts: 1_000, ..Limits::default() }).unwrap();
         for n in 0..4 {
             memory.send(&counter(&format!("c{n}")), &add(&n.to_string(), n)).unwrap();
@@ -663,7 +669,7 @@ fn effects_are_stamped_after_their_causes_across_skewed_clocks() {
         memory.set_skew(&counter(&format!("c{i}")), *skew);
         memory.set_skew(&Address::policy("Relay", format!("c{i}")), -skew);
     }
-    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7 });
+    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7, ..Faults::default() });
     memory.set_limits(Limits { max_attempts: 1_000, ..Limits::default() }).unwrap();
     memory.send(&counter("c0"), &add("start", 4)).unwrap();
     memory.settle().unwrap();

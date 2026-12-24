@@ -20,6 +20,7 @@ events it changed, a pending archive key and the staged state of its refold. Its
 |---|---|
 | `waiting` | a pending archive segment seals first |
 | `running` | history is rewritten, segment by segment, then page by page, up to `through` |
+| `recall` | a compacted instance's holders are sent the rewrite, for the events it removed |
 | `copies` | copies still at the source are rewritten |
 | `refold` | the state is folded again from the rewritten history |
 | `done`, `failed` | the hold ends; the input and fingerprint are blanked |
@@ -53,6 +54,8 @@ The `rewrite` job runs on the alarm, in position order up to `through`:
 2. **A page of local rows**, up to `segment_rows`. Run the handler to list the named subjects,
    fetch their keys, then in one transaction run it again (it is pure), seal, update the changed
    rows, stage the notices and move the cursor.
+   An instance that was [compacted](/how-it-works/compaction/#recalls) first sends the rewrite itself
+   to whoever holds copies of the events it removed (state `recall`), one holder a step.
 3. **Copies.** Rewrite, in pages, every copy of a changed event still at the source: held rows,
    outbox rows and dead letters. An `Event` message gets the new version. A `Project` message is
    projected again from it and carries the rewrite's id. Then the drain resumes, and each lane
@@ -106,7 +109,8 @@ Message::Rewritten { source, rewrite, ordinal, entries, dropped_through, done }
 ```
 
 A key hears of an event only if its route was sent it: a live or holding route everything up to
-its `seq`, a lagging route up to its `through`. Later events reach it through discovery, already
+its `seq`, a lagging route up to its `through`, and never a roll-up that stands for events the route
+was sent. Later events reach it through discovery, already
 rewritten. A delete's notice carries `dropped_through` instead of entries. A notice larger than
 `max_message_bytes` is split.
 
@@ -192,6 +196,9 @@ written within `max_drift` of that time, since the node's clock and the instance
 by that much: for about a minute after a pass, a new instance can take the rewrite and refuse its
 first commands with `Rewriting`. Skipping it sooner would risk skipping an older instance whose
 clock runs ahead.
+
+An instance that has removed events is never skipped this way while it holds an event or a holder
+does. Its first event is a roll-up, which may be newer than the run and hold what is older.
 
 ## Closing a run
 

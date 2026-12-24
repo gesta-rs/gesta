@@ -23,7 +23,11 @@ fn bank() -> Story {
 fn the_model_is_valid() {
     let manifest = model().manifest();
     assert_eq!(manifest.class_name, "BankDomain");
-    assert_eq!(manifest.views, vec!["AccountSummary", "OwnerBalance", "Payments"]);
+    let mut views = vec!["AccountSummary", "OwnerBalance", "Payments"];
+    if cfg!(feature = "totals") {
+        views.insert(1, "BankTotals");
+    }
+    assert_eq!(manifest.views, views);
     assert_eq!(manifest.policies, vec!["LargeWithdrawals", "Transfers", "WelcomeBonus"]);
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     let mut expected = vec![
@@ -55,10 +59,9 @@ fn the_model_is_valid() {
     assert_eq!(bank_domain::builder().build().unwrap().manifest(), manifest);
     // The bank with its late consumers is the same bank, plus them.
     let late = definition_with_late_consumers().unwrap().manifest();
-    assert_eq!(
-        late.views,
-        vec!["AccountSummary", "AccountTotals", "OwnerActivity", "OwnerBalance", "Payments"]
-    );
+    views.extend(["AccountTotals", "OwnerActivity"]);
+    views.sort_unstable();
+    assert_eq!(late.views, views);
     assert_eq!(late.projections, [vec!["Accounts", "Audit", "Feed", "Movements"], pg].concat());
     let late_bindings: Vec<_> = late.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     assert_eq!((late.policies, late_bindings), (manifest.policies, bindings));
@@ -98,7 +101,7 @@ fn alerts_are_enqueued_once_per_withdrawal_under_faults() {
     let mut redelivered = 0;
     for seed in 1..=8 {
         let story = bank()
-            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000, note: None }]);
         let then = story
@@ -278,7 +281,7 @@ fn the_welcome_bonus_is_paid_exactly_once_despite_faults() {
     // (policy checkpoint, then the deterministic command id at the account).
     for seed in 0..20 {
         bank()
-            .with_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed })
+            .with_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_events::<Account>(
@@ -355,7 +358,7 @@ fn projections_apply_each_event_exactly_once_despite_faults() {
     // applied twice would show in the balance. Lost acknowledgements make the drain resend.
     for seed in 1..=8 {
         let opened = bank()
-            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Account, Open>("a-1", Open { owner: "ann".into(), holder: None })
             .then_reply(())
@@ -378,7 +381,7 @@ fn projections_apply_each_event_exactly_once_despite_faults() {
 #[test]
 fn the_consumer_records_each_alert_once() {
     let then = bank()
-        .with_faults(Faults { seed: 3, fail_delivery: 0.2, lose_ack: 0.5 })
+        .with_faults(Faults { seed: 3, fail_delivery: 0.2, lose_ack: 0.5, ..Faults::default() })
         .with_limits(Limits { max_attempts: 100, ..Limits::default() })
         .given::<Account>("a-1", [opened("ann"), Deposited { amount: 10_000, note: None }])
         .when::<Account, Withdraw>("a-1", Withdraw { amount: 2_500 })

@@ -51,8 +51,9 @@ order reaches `SkuSummary/sku-1` from `Order/o-1`, and the reservation from `Ite
 ```rust snippet="website/snippets/tests/concepts.rs#read-view"
 ```
 
-A read returns a key's state and its version: the number of events the key has applied. A key no
-event has reached reads as its initial state, at version 0. Over HTTP:
+A read returns a key's state and its version: the number of events the key has applied. (A
+[split view](/concepts/hot-keys/#a-split-view-spreads-a-keys-writes)'s version counts its
+partitions' reports instead.) A key no event has reached reads as its initial state, at version 0. Over HTTP:
 
 ```http
 GET /view/SkuSummary/sku-1
@@ -97,6 +98,10 @@ patches its inbox, parked and buffered rows and dead letters, rewrites its archi
 and refolds. Until the new state is swapped in, reads answer the old one. A replacement must reach
 the same keys as the event it replaces, so a rewrite never moves an event between keys.
 
+A [compaction](/concepts/compaction/) of a source changes nothing at a key that heard the source's
+events: the key keeps its state and its inbox. A view added after a compaction hears the roll-up,
+then what followed.
+
 ## Causes before effects
 
 Events from one stream reach a key in `seq` order. An event from another stream may arrive before
@@ -129,7 +134,11 @@ A `keyed_by_source()` view's key is fed by one instance, so it sees that instanc
 ## Hot keys
 
 Each key is one object, and one object handles about 1,000 requests a second. A key fed by many
-streams, such as a warehouse-wide total, is a hot key: every event it applies is one delivery to
-that object and one inbox row. Archiving bounds the key's storage, not its throughput. Partition
-such a key, by day, region or hash, and sum the parts when you read. A backfill run lists merge keys
-fed by more than 1,000 instances under `hot` in its status.
+streams, such as a warehouse-wide total, or watched by many clients is a hot key. Two settings raise
+what one key can take, and both leave how it is read as it was:
+
+- `.split(p)` spreads its events over `p` objects, for an `unordered()` view;
+- `.relays(n)` spreads its watchers over `n` objects.
+
+[Hot view keys](/concepts/hot-keys/) explains both. A backfill run lists merge keys fed by more
+than 1,000 instances under `hot` in its status.

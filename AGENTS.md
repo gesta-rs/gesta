@@ -113,6 +113,24 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   handler. Until it ends, the instance refuses commands and decisions with 503 `Rewriting` and
   answers reads with its old state. Policies and sagas are not told. A replacement must reach the
   same view keys as its event (`RewriteMovesEvent`).
+- **Compaction**: a declared, pure handler (`Compaction`) that replaces an aggregate instance's
+  history with a **roll-up**, events that rebuild its state, refused if they do not (422). The state
+  is the fold of the events after the **base**. The `compact` job hands each older page to the
+  **keeper** (async, the platform's, like a handler), then removes it and raises the **floor**, never
+  past what a route has been sent. Consumers that heard the events never hear the roll-up; one added
+  later starts from it.
+- **Holder** and **recall**: a consumer with copies of events an instance removed (`gesta_holders`),
+  and what a rewrite or delete sends each: the rewrite itself, to run over its own copies. SQL
+  projections answer with `RecallOf`, handlers with `RecallHandlerOf`, the keeper with `recall`. A
+  recall to a view key or the keeper is never dead-lettered.
+- **Relay**: an object that holds watchers' sockets for one view key (`relays(n)`), sent the key's
+  state after each change (a **push**). It has no tables.
+- **Split view**: a view whose key's events are spread by source over `p` **partitions**
+  (`split(p)`, fixed by the first deploy), each a view key in every respect. Each **reports** its
+  state to the **root**, the key's own object, which combines them (`Combine`). Reads, tokens and
+  watches name the key.
+- **Standing** and **followers** (`gesta_host::follow`): what a push or report carries, and who is
+  sent one. One send at a time each, the latest standing, retried until taken.
 - **Dropped event**: what a rewrite's `Drop` leaves: the row keeps its `seq` and meta, with kind
   `$gesta:dropped`, revision 0 and a `null` payload. Folds and consumers skip it, so versions,
   marks, groups and segment ranges hold.
@@ -227,7 +245,9 @@ stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a run
 - **Everything a client sends is untrusted**: command ids (the `~` prefix is reserved for policies),
   tokens (capped at 16 KiB and 512 marks), stamps (refused beyond `max_drift`), sizes and counts.
   Validate in shared code (`gesta-host`), never in one platform.
-- **Stored history is rewritten only by a declared rewrite or a delete, never to change a shape.**
+- **Stored history is rewritten only by a declared rewrite or a delete, never to change a shape**,
+  and removed only by a delete or a declared compaction. Whatever removes events records who holds
+  copies of them, so a later rewrite reaches each.
   Shape changes go through revisions and upcasters; object schema changes bump `SCHEMA_VERSION` and
   upgrade in place on first touch, refusing newer schemas. A rewrite writes a new generation of an
   archived segment, never over the old one.
@@ -298,9 +318,10 @@ cargo test -p gesta-conformance --features postgres --test memory
 ```
 
 CI (`.github/workflows/ci.yml`) runs this rung on implementation PRs. It
-also clippies `bank-worker` with `late-consumers`, the bank with `sealed-notes`, whose rewrite
-stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites`), and the
-Postgres features, whose suites it runs; checks that
+also clippies `bank-worker` with `late-consumers`, the bank with `sealed-notes` and with `totals`,
+whose stories it runs (`cargo test -p bank-domain --features sealed-notes --test rewrites --test
+compaction` and `--features totals --test totals`), and the Postgres features, whose suites it runs;
+checks that
 `core`, `host`, `state` and the bank's domain bring no tokio, mio or getrandom into wasm; and builds
 the site. The memory, docs and bank domain suites use `cargo test --profile ci` in separate jobs.
 The other workspace tests run independently on the normal test profile.

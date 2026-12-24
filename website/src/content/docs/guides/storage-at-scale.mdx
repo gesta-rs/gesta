@@ -65,6 +65,9 @@ is listed in [Configuration](/reference/configuration/).
 `archive_keep` is a preference. Above 70% of the budget, the soft mark, an object archives whatever
 it can, the kept tail included.
 
+Archiving moves history. To shed it, [compact](/guides/compacting/) the aggregate: its old events, in
+the bucket and in the object alike, are replaced by a few that rebuild its state.
+
 Reading history reads the archived segments first, then the local rows: every event, once, in
 order. Each segment carries a checksum, and a segment that is missing or does not match it is an
 error, never a gap. The archive is what keeps history, so protect its bucket (see
@@ -97,7 +100,8 @@ GET /_gesta/storage/{kind}/{name}/{key}
 {"bytes": 14680064}
 ```
 
-`{kind}` is `agg`, `view`, `policy` or `saga`. The bytes are the object's database size, the number the
+`{kind}` is `agg`, `view`, `policy` or `saga`, or `part` for a partition of a
+[split view](/concepts/hot-keys/), whose key is `{number}/{key}`. The bytes are the object's database size, the number the
 budget is compared with. From Rust, `Client::storage(&address)` returns the same. The admin routes
 expose every object's state: keep them behind an access key, as the bank does, or off.
 

@@ -39,7 +39,8 @@ pub const AFTER: &str = "gesta-after";
 /// | `POST /delete/{aggregate}/{id}` + `Idempotency-Key` | the instance deleted ([`gesta_core::DELETE_REWRITE`]), answered as a rewrite. `404` for an aggregate not declared `.deletable()`. Only with [`Router::rewrites`], whose hook is asked with the rewrite `$delete` |
 ///
 /// With [`Router::admin`], also the routes below. They expose every object's state: enable them
-/// only for tests and operators. `{kind}` is `agg`, `view`, `policy` or `saga`.
+/// only for tests and operators. `{kind}` is `agg`, `view`, `policy` or `saga`, or `part` for one
+/// partition of a split view's key, whose `{key}` is `{number}/{key}`.
 ///
 /// | admin route | answers |
 /// |---|---|
@@ -62,6 +63,9 @@ pub const AFTER: &str = "gesta-after";
 /// | `GET /_gesta/vault/rotate/status` | `200` the model, namespace, run, epoch, source and target root ids, active root id and binding ids, shards advanced and scanned, completion, `inventory_unverified` and failure category. Completion alone does not authorize removing a root |
 /// | `POST /_gesta/reveal`, body `{"sealed": [...]}` | `200` `{"revealed": [...]}`: what each sealed value holds, in order ([`gesta_host::Domain::reveal`]) |
 /// | `POST /_gesta/forget/{subject}` | `200` `{}`: the named subject is forgotten, for good ([`gesta_host::Domain::forget`]); `400` for a malformed subject or a model without a vault |
+/// | `POST /_gesta/compact/{aggregate}/{id}` | `200` the instance compacted ([`gesta_core::Compaction`]): its history rolled up into events that rebuild its state, and what they stand for removed in the background. Asked again with nothing appended since, it answers the same. `422` if the roll-up does not rebuild the state, `404` for an aggregate the model declares no compaction for, `503` while the instance is held, rewriting or refolding, with `Retry-After` |
+/// | `GET /_gesta/compact/{aggregate}/{id}` | `200` how its compaction stands: `version`, `base` (the version last rolled up), `floor` (the last position removed), `removing`, `removed` (events, in all), `holders` (consumers that hold copies of them), and, if set, `pinned` (what keeps the rest) and `error` (why the last step failed) |
+/// | `GET /_gesta/hot/{view}/{key}` | `200` the key's `relays` (the numbers of those it sends its state to) and, for a split view, `parts`: each partition's last report (`part`, `rev`, `version`, `rewrites`, `merging`, and `at`, when the partition made it, in ms) |
 /// | `POST /_gesta/rewrite/{aggregate}/{id}/{rewrite}`, `POST /_gesta/delete/{aggregate}/{id}` (`Idempotency-Key`) | as `POST /rewrite` and `POST /delete`, asking no hook |
 ///
 /// Ids and keys are URL path segments: percent-encode them (they may contain `/`). An id or key
@@ -388,6 +392,12 @@ impl<'a> Router<'a> {
             {
                 self.rewrite(&req, aggregate, &id.join("/"), DELETE_REWRITE, Json::Null).await
             }
+            (Method::Post, ["_gesta", "compact", aggregate, id @ ..])
+                if self.admin && !id.is_empty() =>
+            {
+                let target = Address::aggregate(*aggregate, id.join("/"));
+                ok(&self.client.compact_history(&target).await?)
+            }
             (Method::Post, ["_gesta", "forget", subject]) if self.admin => {
                 self.client.forget(subject).await?;
                 ok(&serde_json::json!({}))
@@ -557,6 +567,13 @@ impl<'a> Router<'a> {
                 let run = query.iter().find(|(k, _)| k == "run").map(|(_, v)| v.clone());
                 let run = run.ok_or_else(|| Failure::BadRequest(RUN_NEEDED.into()))?;
                 ok(&self.client.rewrite_run_status(rewrite, &run).await?)
+            }
+            ["compact", aggregate, id @ ..] if !id.is_empty() => {
+                let target = Address::aggregate(*aggregate, id.join("/"));
+                ok(&self.client.compaction_status(&target).await?)
+            }
+            ["hot", view, key @ ..] if !key.is_empty() => {
+                ok(&self.client.hot_status(&Address::view(*view, key.join("/"))).await?)
             }
             ["events", aggregate, id @ ..] if !id.is_empty() => {
                 let stream = StreamId::new(*aggregate, id.join("/"));

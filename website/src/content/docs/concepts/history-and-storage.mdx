@@ -7,6 +7,8 @@ sidebar:
 
 An aggregate keeps every event it ever committed, and a view key every event it applied. A Durable
 Object holds at most 10 GB, so gesta guards each object's storage, and moves old history to R2.
+An aggregate whose old events nobody reads can shed them: [Compaction](/concepts/compaction/)
+replaces them with a few that rebuild the state.
 
 ## The storage budget
 
@@ -25,7 +27,8 @@ every 30 seconds without counting an attempt, so nothing is dead-lettered while 
 Reads, drains and archiving carry on, and a resent command the object already accepted still gets
 its receipt.
 
-Without an archive, a full object stays full. With one, archiving makes room.
+Without an archive, a full object stays full. With one, archiving makes room. A full aggregate may
+also be compacted, which removes its old events.
 
 ## Writes that would break a limit
 
