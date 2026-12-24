@@ -1209,7 +1209,9 @@ impl Inner {
                         match read {
                             None => return Ok(false),
                             Some(Some(Ok(bytes))) => fetched = Some((segment, bytes)),
-                            Some(_) => return self.compact_backs_off(name, "the archive is down"),
+                            Some(_) => {
+                                return self.compact_backs_off(name, "the archive is down", None);
+                            }
                         }
                     }
                     Err(error) => {
@@ -1226,7 +1228,7 @@ impl Inner {
                 return Ok(false);
             };
             if let Err(KeepError(error)) = kept {
-                return self.compact_backs_off(name, &error);
+                return self.compact_backs_off(name, &error, Some(&page));
             }
             let removed = self.step(name, |inner| {
                 inner.slot(name)?.tx(|db, object| object.compact_removed(db, &page, now))
@@ -1242,10 +1244,15 @@ impl Inner {
 
     /// A call a compaction's page needed failed: its job backs off, a step of its own. `false`
     /// if a crash ended the alarm.
-    fn compact_backs_off(&mut self, name: &str, error: &str) -> Result<bool, HostError> {
+    fn compact_backs_off(
+        &mut self,
+        name: &str,
+        error: &str,
+        page: Option<&RemovedPage>,
+    ) -> Result<bool, HostError> {
         let now = self.now;
         let failed = self.step(name, |inner| {
-            inner.slot(name)?.tx(|db, object| object.compact_retry_later(db, error, now))
+            inner.slot(name)?.tx(|db, object| object.compact_retry_later(db, error, page, now))
         })?;
         Ok(failed.is_some())
     }
@@ -2003,11 +2010,14 @@ impl Inner {
                 self.slot(name)?.tx(|db, object| object.compact_removed(db, &page, now))?;
                 None
             }
-            Some(
-                Continuation::CompactWith(_, Err(error))
-                | Continuation::CompactRemove(_, Err(KeepError(error))),
-            ) => {
-                self.slot(name)?.tx(|db, object| object.compact_retry_later(db, &error, now))?;
+            Some(Continuation::CompactWith(_, Err(error))) => {
+                self.slot(name)?
+                    .tx(|db, object| object.compact_retry_later(db, &error, None, now))?;
+                None
+            }
+            Some(Continuation::CompactRemove(page, Err(KeepError(error)))) => {
+                self.slot(name)?
+                    .tx(|db, object| object.compact_retry_later(db, &error, Some(&page), now))?;
                 None
             }
             Some(Continuation::DiscoverFetch(segment)) => {

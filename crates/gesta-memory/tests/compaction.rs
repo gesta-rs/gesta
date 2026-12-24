@@ -541,6 +541,31 @@ impl Driven {
     }
 }
 
+/// The keeper refused a page of a jar that is being rewritten, or has been since: its error can
+/// quote what the rewrite erases, and is left out. One of a jar that stands still is kept.
+#[test]
+fn a_keepers_refusal_of_a_page_rewritten_since_quotes_nothing() {
+    let error = |driven: &Driven, page: &RemovedPage| {
+        driven.jar.compact_retry_later(&driven.db, "cannot keep secret", Some(page), 1).unwrap();
+        driven.jar.compaction_status(&driven.db).unwrap().error.unwrap()
+    };
+    let calm = Driven::new();
+    assert_eq!(error(&calm, &calm.page()), "cannot keep secret");
+
+    let driven = Driven::new();
+    let page = driven.page();
+    driven.rewrite();
+    let left_out = "left out: the history was rewritten since";
+    let mut steps = 0;
+    while driven.rewriting() {
+        assert_eq!(error(&driven, &page), left_out, "after {steps} steps");
+        driven.rewrite_step();
+        steps += 1;
+    }
+    assert!(steps > 0);
+    assert_eq!(error(&driven, &page), left_out, "once it has ended");
+}
+
 /// The keeper took a page, and the jar was rewritten before the page was removed: the keeper is
 /// handed the page again, as the rewrite left it. It may have heard of the rewrite before the
 /// page arrived, and would hold what was erased.

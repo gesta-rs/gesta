@@ -1396,10 +1396,11 @@ impl Object {
         id: i64,
         target: &str,
         body: &str,
-        error: &str,
         now: Millis,
     ) -> Result<(), HostError> {
         let Ok(message) = serde_json::from_str::<Message>(body) else { return Ok(()) };
+        // The error stays here, where a rewrite of the event finds it.
+        let error = reasons::AT_SOURCE.to_string();
         let skipped = match message {
             Message::Event { source, event, .. }
                 if self
@@ -1407,19 +1408,11 @@ impl Object {
                     .parse_object_name(target)
                     .is_some_and(|address| address.kind.folds_view()) =>
             {
-                Message::Skipped {
-                    source,
-                    seq: event.seq,
-                    error: error.to_string(),
-                    projection: None,
-                }
+                Message::Skipped { source, seq: event.seq, error, projection: None }
             }
-            Message::Project { projection, source, seq, .. } => Message::Skipped {
-                source,
-                seq,
-                error: error.to_string(),
-                projection: Some(projection),
-            },
+            Message::Project { projection, source, seq, .. } => {
+                Message::Skipped { source, seq, error, projection: Some(projection) }
+            }
             _ => return Ok(()),
         };
         let body = serde_json::to_string(&skipped).map_err(HostError::corrupt)?;
@@ -1449,13 +1442,17 @@ impl Object {
                     .parse_object_name(lane)
                     .is_some_and(|address| address.kind == ObjectKind::Projection) =>
             {
-                matches!(
-                    serde_json::from_str::<Message>(body),
-                    Ok(Message::Lane {
-                        event: LaneEvent::Outage { .. } | LaneEvent::Recovered,
-                        ..
-                    })
-                )
+                match serde_json::from_str::<Message>(body) {
+                    Ok(Message::Lane { event, .. }) => match event {
+                        LaneEvent::Outage { .. } | LaneEvent::Recovered => true,
+                        // It replaces an error that quotes what a rewrite erased.
+                        LaneEvent::Stopped { error, .. } | LaneEvent::BreakerOpened { error } => {
+                            error == reasons::LEFT_OUT
+                        }
+                        LaneEvent::Resumed | LaneEvent::BreakerClosed => false,
+                    },
+                    _ => false,
+                }
             }
             ObjectKind::Aggregate => {
                 matches!(
@@ -1543,15 +1540,16 @@ impl Object {
 
     /// Record a failed attempt at outbox row `id`: wait without counting it (`defer`), back off,
     /// or dead-letter it once it is not `retryable` or out of attempts. `None` if the row is gone.
+    /// `late`: a rewrite may have changed what the error quotes ([`Object::late`]).
     fn fail_row(
         &self,
         conn: &dyn SqlConn,
         failure: &LaneFailure,
+        late: bool,
         now: Millis,
         changes: &mut Vec<LaneChange>,
     ) -> Result<Option<Failed>, HostError> {
         let LaneFailure { id, ref error, retryable, defer, unavailable, answered } = *failure;
-        let error = error.as_str();
         let rows = conn.query(
             "SELECT target, body, attempts, lane FROM gesta_outbox WHERE id = ?1",
             &[id.into()],
@@ -1559,8 +1557,10 @@ impl Object {
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "outbox row");
         let lane = cols.str(3)?;
-        if let Ok(message) = serde_json::from_str::<Message>(cols.str(1)?)
-            && let Some(absent) = self.absent(conn, cols.str(0)?, &message)?
+        let message = serde_json::from_str::<Message>(cols.str(1)?).ok();
+        let error = if late { reasons::LEFT_OUT } else { error.as_str() };
+        if let Some(message) = &message
+            && let Some(absent) = self.absent(conn, cols.str(0)?, message)?
         {
             return self.fail_absent(conn, id, lane, absent, error, now, changes);
         }
@@ -1616,12 +1616,7 @@ impl Object {
                    stopped_at = excluded.stopped_at, stopped_error = excluded.stopped_error",
                 &[lane.into(), id.into(), SqlValue::int(now), error.into()],
             )?;
-            let seq = match serde_json::from_str::<Message>(&body) {
-                Ok(Message::Sink { event, .. }) => event.seq,
-                Ok(Message::RewriteSink { seq, .. }) => seq,
-                Ok(Message::Recall { through, .. }) => through,
-                _ => 0,
-            };
+            let seq = message.as_ref().map_or(0, entry_seq);
             let stopped = LaneEvent::Stopped { seq, error: error.to_string() };
             self.report_lane(conn, lane, stopped, now)?;
             changes.push(LaneChange { lane: lane.to_string(), change: Change::Stopped });
@@ -1655,7 +1650,7 @@ impl Object {
                 ],
             )?;
             conn.exec("DELETE FROM gesta_outbox WHERE id = ?1", &[id.into()])?;
-            self.skip_in_place(conn, id, &target, &body, error, now)?;
+            self.skip_in_place(conn, id, &target, &body, now)?;
             // A refusal that ran out of attempts counts toward the lane's breaker. A message
             // refused for good (a cause dead-lettered) is the database answering, not failing.
             if retryable && has_breaker(lane) {
@@ -1695,6 +1690,13 @@ impl Object {
             ],
         )?;
         Ok(Some(Failed::Retrying))
+    }
+
+    /// Whether an error that comes now, of what this aggregate instance sent when it had folded
+    /// `rewrites` rewrites, can quote history a rewrite has changed since or is changing.
+    fn late(&self, conn: &dyn SqlConn, rewrites: u64) -> Result<bool, HostError> {
+        Ok(self.address.kind == ObjectKind::Aggregate
+            && (self.rewrites(conn)? != rewrites || self.rewriting(conn)?.is_some()))
     }
 
     /// Retry outbox row `id` at `at`, without counting an attempt.
@@ -2067,7 +2069,11 @@ impl Object {
         if items.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Lane { target, items, narrow }))
+        let rewrites = match self.address.kind {
+            ObjectKind::Aggregate => self.rewrites(conn)?,
+            _ => 0,
+        };
+        Ok(Some(Lane { target, items, narrow, rewrites }))
     }
 
     /// What this object's alarm would do at `now`, one piece at a time: for schedulers that
@@ -2188,7 +2194,8 @@ impl Object {
                     self.lane_answered(conn, lane, *applied, now, &mut summary.changes)?;
                 }
                 let Some(failure) = &report.failure else { continue };
-                match self.fail_row(conn, failure, now, &mut summary.changes)? {
+                let late = self.late(conn, report.rewrites)?;
+                match self.fail_row(conn, failure, late, now, &mut summary.changes)? {
                     None => {}
                     Some(Failed::Deferred) => summary.deferred += 1,
                     Some(Failed::Unavailable) => summary.unavailable += 1,
@@ -2528,7 +2535,7 @@ impl Object {
                 answered: false,
             };
             // A local lane has no breaker: nothing changes that a drain would report.
-            let failed = self.fail_row(conn, &failure, now, &mut Vec::new())?;
+            let failed = self.fail_row(conn, &failure, false, now, &mut Vec::new())?;
             self.rearm_drain(conn, now)?;
             let dead = match failed {
                 Some(Failed::Dead(dead)) => Some(dead),
@@ -3918,6 +3925,16 @@ fn deleted_event(seq: u64) -> StoredEvent {
             hlc: 0,
             decision: None,
         },
+    }
+}
+
+/// The entry of a handler's lane that `message` is: what a stop of the lane is reported with.
+fn entry_seq(message: &Message) -> u64 {
+    match message {
+        Message::Sink { event, .. } => event.seq,
+        Message::RewriteSink { seq, .. } => *seq,
+        Message::Recall { through, .. } => *through,
+        _ => 0,
     }
 }
 

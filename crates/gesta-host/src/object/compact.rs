@@ -28,6 +28,7 @@ use gesta_core::{
     StreamId, hlc,
 };
 
+use super::reasons::LEFT_OUT;
 use super::{Applied, Cols, Object, REFOLD_JOB};
 use crate::archive::{HistoryEntry, Log, SegmentRef};
 use crate::schema::TableGroup;
@@ -342,16 +343,19 @@ impl Object {
 
     /// A call the compaction's step needed failed with `error` (an archive read, the keeper): the
     /// step is taken again, without limit, after a wait that doubles as an outbox message's does.
-    /// Nothing is removed meanwhile, and [`Object::compaction_status`] says why.
+    /// Nothing is removed meanwhile, and [`Object::compaction_status`] says why: `error`, unless
+    /// it is the keeper's of a `page` that a rewrite has changed since, which it can quote.
     pub fn compact_retry_later(
         &self,
         conn: &dyn SqlConn,
         error: &str,
+        page: Option<&RemovedPage>,
         now: Millis,
     ) -> Result<Applied<()>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            self.compact_later(conn, error, now)
+            let late = page.map_or(Ok(false), |page| self.late(conn, page.rewrites))?;
+            self.compact_later(conn, if late { LEFT_OUT } else { error }, now)
         })
     }
 

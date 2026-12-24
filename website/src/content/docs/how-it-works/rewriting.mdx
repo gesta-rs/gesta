@@ -72,8 +72,9 @@ The `rewrite` job runs on the alarm, in position order up to `through`:
    to whoever holds copies of the events it removed (state `recall`), one holder a step.
 3. **Copies.** Rewrite, in pages, every copy of a changed event still at the source: held rows,
    outbox rows and dead letters. An `Event` message gets the new version. A `Project` message is
-   projected again from it and carries the rewrite's id. Then the drain resumes, and each lane
-   sends the rewritten deliveries ahead of the notices.
+   projected again from it and carries the rewrite's id. The
+   [errors](#errors-that-quote-an-event) the instance keeps are left out. Then the drain resumes, and
+   each lane sends the rewritten deliveries ahead of the notices.
 4. **Refold**, if anything changed: the rewritten history is folded page by page into a staged
    state, archived segments included. The swap writes the state, keeps `state_rev`, and increments
    `gesta_meta.rewrites`.
@@ -196,6 +197,30 @@ version, or the row removed when dropped), and stages `Message::RewriteSink { pr
 seq, rewrite, old, new }` for each event already sent, so the handler's `rewrite` hears the change
 at least once, in order with the stream's writes. Both the patched entry and the `RewriteSink` may
 arrive, when the entry's first send was applied and its answer lost.
+
+## Errors that quote an event
+
+A consumer that refuses an event can quote it: a view's panic, a handler's refusal, SQLite's
+`bad JSON path: '…'`. The source keeps that error, and no other object or database is given it, except a
+projection's status object, for a stopped lane or an open breaker.
+
+The copies step replaces every error the instance keeps with `left out: the history was rewritten
+since`: those of its dead letters and waiting rows, of a stopped lane, and of a roll-up that failed. An
+earlier rewrite that failed keeps only
+[which kind of failure it was](/concepts/rewriting-history/#when-a-rewrite-fails). It replaces all of
+them, whichever event they are about, since a view that panics at one event can print its whole state. A
+dead letter keeps its message, target and attempts, so it can still be read and replayed.
+
+In the same transaction, a stopped lane and an open breaker are reported to the status object again, with
+the same entry and time. That report is never dead-lettered. If the one it replaces arrives after it, the
+status object ignores it.
+
+A delivery sent before the rewrite can fail during it, or after. A drain's plan carries
+`gesta_meta.rewrites`. A failure of an older plan, or one that comes while the instance rewrites, is
+recorded without its error. So is a keeper's refusal of a page read before.
+
+An error at another instance is out of reach. A view key that folds several instances can panic at an
+event of one and print what it holds of another, and the first one's dead letter then quotes the second.
 
 ## Tokens and watchers
 

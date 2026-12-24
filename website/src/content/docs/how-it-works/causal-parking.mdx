@@ -144,8 +144,13 @@ drain tells the two apart by the error: `NOT NULL constraint failed: gesta_guard
 
 A cause can be dead-lettered on its way, and what waits on it would then wait forever. So when an
 outbox row holding an event for a view key, or a projection's statements, is dead-lettered, its
-source puts `Skipped` in its place in the lane. `Skipped` names the source, the `seq` and the
-error, and it is delivered in order, as the event would have been.
+source puts `Skipped` in its place in the lane. `Skipped` names the source and the `seq`, and it is
+delivered in order, as the event would have been.
+
+`Skipped` does not carry the error, which can quote the event. It says `see its source's dead letters`,
+and so does the dead letter of what waited: `its cause Item/a:3 was dead-lettered: see its source's
+dead letters`. The error stays in one place, where a
+[rewrite](/how-it-works/rewriting/#errors-that-quote-an-event) of the event finds it.
 
 At a view key, `Skipped` records the cause in `gesta_skipped`. The key then dead-letters every
 parked event whose marks name that cause. Each event it dead-letters is recorded as skipped too, so

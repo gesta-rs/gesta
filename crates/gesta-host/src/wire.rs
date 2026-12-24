@@ -456,6 +456,10 @@ pub struct Lane {
     /// the one that fails ([`crate::handlers`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrow: bool,
+    /// How many rewrites of its history the source had folded when it planned this. A failure
+    /// that comes after another is recorded without its error, which can quote the old history.
+    #[serde(default)]
+    pub rewrites: u64,
 }
 
 /// What an alarm should deliver now.
@@ -485,6 +489,9 @@ pub struct LaneReport {
     /// How delivered commands were answered, by message id: what a saga hears back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<(i64, Outcome)>,
+    /// The lane's ([`Lane::rewrites`]).
+    #[serde(default)]
+    pub rewrites: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -514,6 +521,7 @@ impl LaneReport {
             failure: None,
             answers: Vec::new(),
             outcomes: Vec::new(),
+            rewrites: lane.rewrites,
         };
         for (item, outcome) in lane.items.iter().zip(outcomes) {
             match outcome {
@@ -597,6 +605,7 @@ impl LaneReport {
             dropped_only: false,
             answers: Vec::new(),
             outcomes: Vec::new(),
+            rewrites: lane.rewrites,
             failure: lane.items.first().map(|item| LaneFailure {
                 id: item.id,
                 error: error.into(),

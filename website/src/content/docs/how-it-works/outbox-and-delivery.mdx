@@ -91,6 +91,10 @@ the directory are kept without the rewrite's input, and with the
 [reason in fixed words](/concepts/rewriting-history/#when-a-rewrite-fails): both can quote what the
 rewrite was to erase.
 
+An error can quote the event it is about. Only the source keeps it, and a rewrite or delete that changes
+the instance's history replaces it with `left out: the history was rewritten since`
+([Errors that quote an event](/how-it-works/rewriting/#errors-that-quote-an-event)).
+
 Some failures are final at once: a message that does not decode, a delivery whose handler
 panicked, a policy command whose id was reused for a different command, a delivery refused as
 `TooLarge` (such as a policy enqueuing a queue message over 120 KiB). They go to the dead letters on

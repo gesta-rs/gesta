@@ -247,6 +247,21 @@ Only the instance keeps the error itself, as long as its receipts (30 days by de
 the rewrite to that instance again, from a client or an [admin route](/reference/http-api/): the answer
 has it. A handler's panic message is also written to the Worker's log, so keep personal data out of it.
 
+## Errors that quote what was erased
+
+A view, a handler or a database that refuses an event can quote it in its error. The instance keeps that
+error with the dead letter, for you to read. A rewrite or a delete that changes the instance's history
+replaces every error it keeps with `left out: the history was rewritten since`. The dead letters
+themselves stay, with their events rewritten. Read an error you still need before you erase.
+
+Two kinds of error stay as they are:
+
+- One at another instance. A view that folds many instances can panic at an event of one and print what
+  it holds of another. Do not print a view's state in a panic.
+- One of a policy's or a saga's own dead letters: neither is told of rewrites.
+
+[How it works](/how-it-works/rewriting/#errors-that-quote-an-event) says where each error is kept.
+
 ## Specify it with a story
 
 ```rust snippet="examples/bank/bank-domain/tests/rewrites.rs#seal-notes-story"

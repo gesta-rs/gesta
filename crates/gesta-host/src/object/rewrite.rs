@@ -21,11 +21,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gesta_core::{
-    Address, Context, Control, DELETE_REWRITE, Json, KitError, Message, Millis, ObjectKind,
-    Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
+    Address, Context, Control, DELETE_REWRITE, Json, KitError, LaneEvent, Message, Millis,
+    ObjectKind, Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
 };
 
-use super::reasons::{NOT_DELETABLE, PANICKED, SEND_AGAIN};
+use super::reasons::{self, LEFT_OUT, NOT_DELETABLE, PANICKED, SEND_AGAIN};
 use super::recall::{Recall, Recalling};
 use super::rewritten::Pending;
 use super::{ARCHIVE_RETRY, Applied, Cols, Cursor, Object};
@@ -1322,9 +1322,10 @@ impl Object {
         Ok(())
     }
 
-    /// Rewrite a page of the copies of what changed still at the source, table by table; then
-    /// refold. A rewrite that changed nothing ends here, unless it recalled: the holders have yet
-    /// to hear that it is done, and a copy here may be of an event removed.
+    /// Rewrite a page of the copies of what changed still at the source, table by table, and leave
+    /// out the errors kept with them: one can quote any event of the history. Then refold. A
+    /// rewrite that changed nothing ends here, unless it recalled: the holders have yet to hear
+    /// that it is done, and a copy here may be of an event removed.
     fn rewrite_copies(
         &self,
         conn: &dyn SqlConn,
@@ -1341,10 +1342,17 @@ impl Object {
         };
         let page = self.page_rows();
         let column = if table == REACHED { "target" } else { "body" };
+        let error = match table {
+            "gesta_outbox" => "last_error",
+            "gesta_dead" => "error",
+            _ => "NULL",
+        };
         // A table the instance never created holds no copies.
         let rows = match self.holds(conn, table)? {
             true => conn.query(
-                &format!("SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"),
+                &format!(
+                    "SELECT id, {column}, {error} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+                ),
                 &[SqlValue::int(active.cursor), SqlValue::int(page as u64)],
             )?,
             false => Vec::new(),
@@ -1364,7 +1372,7 @@ impl Object {
         };
         let mut recalling = Recalling::new(&keys);
         let mut last = active.cursor;
-        let (mut done, mut changed) = (Vec::new(), Vec::new());
+        let (mut done, mut changed, mut quoting) = (Vec::new(), Vec::new(), Vec::new());
         for row in &rows {
             let cols = Cols::new(row, "copy");
             last = cols.u64(0)?;
@@ -1376,6 +1384,9 @@ impl Object {
             if self.rewrite_copy(conn, active, &removed, &mut recalling, &mut message)? {
                 let body = serde_json::to_string(&message).map_err(HostError::corrupt)?;
                 changed.push((last, body));
+            }
+            if cols.get(2)?.as_str().is_some_and(|error| error != LEFT_OUT) {
+                quoting.push(last);
             }
         }
         if let Some(fetch) = recalling.fetch() {
@@ -1389,6 +1400,12 @@ impl Object {
             conn.exec(
                 &format!("UPDATE {table} SET body = ?2 WHERE id = ?1"),
                 &[SqlValue::int(id), body.into()],
+            )?;
+        }
+        for id in quoting {
+            conn.exec(
+                &format!("UPDATE {table} SET {error} = ?2 WHERE id = ?1"),
+                &[SqlValue::int(id), LEFT_OUT.into()],
             )?;
         }
         self.stage(conn, &done, now)?;
@@ -1406,16 +1423,75 @@ impl Object {
                 "UPDATE gesta_rewrites SET copying = ?2, cursor = 0 WHERE id = ?1",
                 &[id.into(), (*next).into()],
             )?,
-            None => self.change_in(
-                conn,
-                TableGroup::Rewrites,
-                "UPDATE gesta_rewrites SET state = ?2, cursor = ?3, copying = NULL,
-                     state_json = NULL
-                 WHERE id = ?1",
-                &[id.into(), REFOLD.into(), SqlValue::int(self.fold_start(conn)?)],
-            )?,
+            None => {
+                self.leave_out_errors(conn, active, now)?;
+                self.change_in(
+                    conn,
+                    TableGroup::Rewrites,
+                    "UPDATE gesta_rewrites SET state = ?2, cursor = ?3, copying = NULL,
+                         state_json = NULL
+                     WHERE id = ?1",
+                    &[id.into(), REFOLD.into(), SqlValue::int(self.fold_start(conn)?)],
+                )?
+            }
         };
         Ok(RewriteStep::More)
+    }
+
+    /// Leave out the errors kept apart from the copies: a stopped lane's, a compaction's, and those
+    /// of earlier rewrites, of which the kind stays. A projection's status object was told of the
+    /// lanes in trouble, and is told again, in the same transaction.
+    fn leave_out_errors(
+        &self,
+        conn: &dyn SqlConn,
+        active: &Active,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        let lanes = conn.query(
+            "SELECT l.lane, l.open_since, l.stopped_at, o.body
+             FROM gesta_lanes l LEFT JOIN gesta_outbox o ON o.id = l.stopped_id
+             WHERE l.open_since IS NOT NULL OR l.stopped_id IS NOT NULL",
+            &[],
+        )?;
+        for row in &lanes {
+            let cols = Cols::new(row, "lane");
+            let error = LEFT_OUT.to_string();
+            let (event, at) = match cols.get(1)? {
+                SqlValue::Null => {
+                    let seq = cols.decode(3).map_or(0, |message| super::entry_seq(&message));
+                    (LaneEvent::Stopped { seq, error }, cols.u64(2)?)
+                }
+                _ => (LaneEvent::BreakerOpened { error }, cols.u64(1)?),
+            };
+            self.report_lane_at(conn, cols.str(0)?, event, at, now)?;
+        }
+        conn.exec(
+            "UPDATE gesta_lanes SET stopped_error = ?1 WHERE stopped_id IS NOT NULL",
+            &[LEFT_OUT.into()],
+        )?;
+        self.change_in(
+            conn,
+            TableGroup::Compaction,
+            "UPDATE gesta_compaction SET error = ?1 WHERE error IS NOT NULL",
+            &[LEFT_OUT.into()],
+        )?;
+        let failed = self.query_in(
+            conn,
+            TableGroup::Rewrites,
+            "SELECT id, rewrite, error FROM gesta_rewrites WHERE error IS NOT NULL AND id <> ?1",
+            &[active.id.as_str().into()],
+        )?;
+        for row in &failed {
+            let cols = Cols::new(row, "failed rewrite");
+            let (id, reason) = (cols.str(0)?, reasons::stopped(cols.str(1)?, cols.str(2)?));
+            self.change_in(
+                conn,
+                TableGroup::Rewrites,
+                "UPDATE gesta_rewrites SET error = ?2 WHERE id = ?1",
+                &[id.into(), reason.into()],
+            )?;
+        }
+        Ok(())
     }
 
     /// `keys`, and the instance's own key as a recall names it (`o:{instance}`), with the row to
@@ -1448,6 +1524,9 @@ impl Object {
         recalling: &mut Recalling<'_>,
         message: &mut Message,
     ) -> Result<bool, HostError> {
+        if reasons::blank(message) {
+            return Ok(true);
+        }
         let stream = &removed.source;
         if let Message::Project { projection, source, seq, statements, rewritten, .. } = message
             && source == stream

@@ -1129,11 +1129,12 @@ impl Host {
                     Ok(CompactStep::Fetch(_)) if fetched.is_some() => break None,
                     Ok(CompactStep::Fetch(segment)) => {
                         let Some(archive) = archive else {
-                            return self.compact_later("archived history, but no archive bound");
+                            let problem = "archived history, but no archive bound";
+                            return self.compact_later(problem, None);
                         };
                         match archive.get(&segment.key).await {
                             Ok(bytes) => fetched = Some(Rc::new((segment, bytes))),
-                            Err(error) => return self.compact_later(&error.to_string()),
+                            Err(error) => return self.compact_later(&error.to_string(), None),
                         }
                     }
                     Err(Failure::Host(error)) => {
@@ -1146,7 +1147,7 @@ impl Host {
             };
             let Some(page) = page else { continue };
             if let Err(KeepError(error)) = self.keep(&page).await {
-                return self.compact_later(&error);
+                return self.compact_later(&error, Some(page));
             }
             let at = now();
             if self.tx(move |db, object| object.compact_removed(db, &page, at))?
@@ -1177,10 +1178,10 @@ impl Host {
     }
 
     /// A call the compaction's step needed failed: the step is taken again later.
-    fn compact_later(&self, problem: &str) -> Result<(), Failure> {
+    fn compact_later(&self, problem: &str, page: Option<RemovedPage>) -> Result<(), Failure> {
         console_error!("{}: compaction step failed, retrying later: {problem}", self.label());
         let (at, problem) = (now(), problem.to_string());
-        self.tx(move |db, object| object.compact_retry_later(db, &problem, at))
+        self.tx(move |db, object| object.compact_retry_later(db, &problem, page.as_ref(), at))
     }
 
     /// Up to `rows_per_lane` local steps, oldest first, each in a transaction of its own. A step

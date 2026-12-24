@@ -44,7 +44,8 @@ No client can send an id that starts with `~`.
 
 An instance with `after_events(n)` rolls up as the job's first step. If that roll-up is lossy or
 panics, the status keeps the error, and the instance tries again after `n` more events. Commands
-carry on.
+carry on. A panic can quote the state, so a rewrite that changes the history
+[leaves the error out](/how-it-works/rewriting/#errors-that-quote-an-event).
 
 An instance at its [storage budget](/concepts/history-and-storage/#the-storage-budget) may be
 compacted, since that is what makes room.

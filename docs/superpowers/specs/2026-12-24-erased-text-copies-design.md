@@ -67,7 +67,8 @@ is sent until taken: it is never dead-lettered.
 - The Worker's log. A panic's message is printed there by the panic hook, and a refused delivery's error
   by the drain. Logs expire; the docs tell handlers to keep personal data out of a panic.
 - The error of an ordinary event's dead letter. A view that panics at a note can quote it, and a rewrite
-  patches the dead letter's body but not its error. It is older than this change, and a task of its own.
+  patches the dead letter's body but not its error. It is older than this change, and a task of its own:
+  `2026-12-24-dead-letter-errors-design.md`.
 - Rows that released builds (0.1 to 0.3) stored. They stay as they are, and the release notes say so. An
   upgrade step would reach an object only when it is next touched, which a finished run's may never be.
 

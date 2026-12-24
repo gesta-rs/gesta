@@ -1,11 +1,17 @@
-//! Why a rewrite failed, in fixed words.
+//! What is said of an error that can quote an event, in fixed words.
+//!
+//! Why a rewrite failed: [`stopped`], [`refused`] and [`dead_letter`].
 //!
 //! A rewrite's input, and the error of one that fails, can quote what it was to erase: a panic's
 //! text, a value that does not decode, a view key. Once it has ended, only the instance keeps the
 //! error, in its own record, for the retention window. What outlives that and no erasure reaches
 //! (dead letters, a run's report) is told in the words below.
+//!
+//! Why an event was not delivered: a consumer's error can quote the event, or any other it holds.
+//! Only the source keeps it. Copies elsewhere say [`AT_SOURCE`], and a rewrite of the source's
+//! history leaves [`LEFT_OUT`] in its place.
 
-use gesta_core::{Control, Json, KitError, Message, Outcome, RewriteFailure};
+use gesta_core::{Control, Json, KitError, LaneEvent, Message, Outcome, RewriteFailure};
 
 use crate::HostError;
 
@@ -19,21 +25,55 @@ pub(super) const SEND_AGAIN: &str = "then send this again under a new id";
 /// What refuses a delete of an aggregate not declared `.deletable()`.
 pub(super) const NOT_DELETABLE: &str = "a delete: it is not deletable";
 
+/// In place of an error about a source's events, once a rewrite changed its history.
+pub(super) const LEFT_OUT: &str = "left out: the history was rewritten since";
+
+/// In place of an event's dead letter's error, wherever else it is told that the event never came.
+pub(super) const AT_SOURCE: &str = "see its source's dead letters";
+
+/// What [`stopped`] says.
+const REASONS: [&str; 4] = [
+    "a handler panicked",
+    "an event would move to other view keys",
+    "a consumer that may hold copies is not declared",
+    "an event could not be rewritten",
+];
+
 /// Any refusal whose own text may not be kept.
 const REFUSED: &str = "it was refused, with an error that can quote its input";
 
-/// Why `rewrite` stopped with `error`.
+/// Why `rewrite` stopped with `error`, or with what this said of it before.
 pub(super) fn stopped(rewrite: &str, error: &str) -> &'static str {
+    let [panicked, moved, undeclared, other] = REASONS;
     // First: a panic's text can be anything, the other forms included.
     if error.starts_with(PANICKED) {
-        "a handler panicked"
+        panicked
     } else if error.starts_with(&format!("rewrite {rewrite} moves event ")) {
-        "an event would move to other view keys"
+        moved
     } else if error.ends_with(SEND_AGAIN) {
-        "a consumer that may hold copies is not declared"
+        undeclared
     } else {
-        "an event could not be rewritten"
+        REASONS.into_iter().find(|reason| *reason == error).unwrap_or(other)
     }
+}
+
+/// Take out the error `message` tells another object of: that a lane is in trouble, or that an
+/// event never came. Whether there was one.
+pub(super) fn blank(message: &mut Message) -> bool {
+    let (error, words) = match message {
+        Message::Lane {
+            event: LaneEvent::Stopped { error, .. } | LaneEvent::BreakerOpened { error },
+            ..
+        } => (error, LEFT_OUT),
+        // Only a build before this one put the error itself in it.
+        Message::Skipped { error, .. } => (error, AT_SOURCE),
+        _ => return false,
+    };
+    if error == words {
+        return false;
+    }
+    *error = words.into();
+    true
 }
 
 /// Why a rewrite was refused before it began. An error that names only parts of the model and the
@@ -163,6 +203,7 @@ mod tests {
             (String::new(), "an event could not be rewritten"),
         ] {
             assert_eq!(stopped("Redact", &error), reason, "{error}");
+            assert_eq!(stopped("Redact", reason), reason, "said again");
         }
     }
 
@@ -260,6 +301,46 @@ mod tests {
         }
         let backfill = serde_json::to_string(&pass("view:Notes", Json::Null)).unwrap();
         assert_eq!(dead_letter(TARGET, &backfill, "panicked: plain", false), None);
+    }
+
+    /// What tells another object of an error loses it, once, whichever build stored it. What
+    /// carries none is as it was.
+    #[test]
+    fn an_error_told_to_another_object_is_taken_out_once() {
+        let source = gesta_core::StreamId::new("Ledger", "a");
+        let lane = |event| Message::Lane {
+            projection: "Index".into(),
+            source: source.clone(),
+            lane: "d1:DB".into(),
+            event,
+            at: 7,
+        };
+        let skipped = |error: &str| Message::Skipped {
+            source: source.clone(),
+            seq: 1,
+            error: error.into(),
+            projection: None,
+        };
+        let quoting = || "panicked: at secret".to_string();
+        let left_out = || LEFT_OUT.to_string();
+        for (mut message, blanked) in [
+            (
+                lane(LaneEvent::Stopped { seq: 1, error: quoting() }),
+                lane(LaneEvent::Stopped { seq: 1, error: left_out() }),
+            ),
+            (
+                lane(LaneEvent::BreakerOpened { error: quoting() }),
+                lane(LaneEvent::BreakerOpened { error: left_out() }),
+            ),
+            (skipped(&quoting()), skipped(AT_SOURCE)),
+        ] {
+            assert!(blank(&mut message));
+            assert_eq!(message, blanked);
+            assert!(!blank(&mut message), "there is nothing left to take out");
+        }
+        let mut resumed = lane(LaneEvent::Resumed);
+        assert!(!blank(&mut resumed));
+        assert_eq!(resumed, lane(LaneEvent::Resumed));
     }
 
     /// Any other message is kept whole: it is sent again from its dead letter.

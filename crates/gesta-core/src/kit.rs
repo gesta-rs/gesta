@@ -266,7 +266,8 @@ pub enum Message {
     Lane { projection: String, source: StreamId, lane: String, event: LaneEvent, at: Millis },
     /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
     /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
-    /// order.
+    /// order. `error` says where the reason is, not what it is: the reason can quote the event,
+    /// and only the source keeps it, where a rewrite of the event finds it.
     Skipped {
         source: StreamId,
         seq: u64,
