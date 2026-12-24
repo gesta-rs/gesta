@@ -102,7 +102,7 @@ It is done when `floor` reaches `base`. If it stops short, `pinned` says why:
 
 | `pinned` | What holds it | What to do |
 |---|---|---|
-| `view:{Name}`, `projection:{Name}` | that consumer has not been sent every event | let its [backfill](/concepts/backfill/#runs) finish. If you deleted it from the model, [retire](/concepts/compaction/#removal-waits-for-every-consumer) it |
+| `view:{Name}`, `projection:{Name}` | that consumer has not been sent every event, or the model no longer has it | let its [backfill](/concepts/backfill/#runs) finish. If you deleted it from the model, [retire](/concepts/compaction/#removal-waits-for-every-consumer) it |
 | `view:{Name}/{key}` | that key is merging a backfill | wait for the run |
 | `outbox`, `held` | a delivery that carries an event has not landed | see what its lane waits for |
 | `keeper` | the keeper has not taken a recall | see the Worker's log |

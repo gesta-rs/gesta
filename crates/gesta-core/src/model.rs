@@ -1718,8 +1718,10 @@ impl ModelBuilder {
 
     /// Forget a view or projection the model no longer has: `view:Name` or `projection:Name`.
     /// Every instance that fed it keeps its place in that instance's history, so a rollback loses
-    /// nothing, and a compaction removes no event past that place. Retiring the target drops the
+    /// nothing, and a compaction removes no event while it does. Retiring the target drops the
     /// place, at each instance's next commit, for good: do not give its name to another consumer.
+    /// A rewrite or delete of a compacted instance no longer reaches the copies it stored, and no
+    /// longer fails for them.
     pub fn retire(mut self, target: impl Into<String>) -> Self {
         self.retired.insert(target.into());
         self

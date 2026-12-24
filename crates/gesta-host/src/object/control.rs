@@ -586,7 +586,7 @@ impl Object {
 
     /// When this instance was first written, as its rows tell: the commit time of the first
     /// event it keeps, 0 if any is archived or was removed (earlier than it can say), none with
-    /// no events, here or in the copies of what it removed.
+    /// no events, here or in the copies of what it removed: a holder's, or the keeper's.
     fn first_written(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
         let archived = self.query_in(
             conn,
@@ -605,7 +605,8 @@ impl Object {
                 "SELECT 1 FROM gesta_holders LIMIT 1",
                 &[],
             )?;
-            return Ok((!first.is_empty() || !copied.is_empty()).then_some(0));
+            let copied = !copied.is_empty() || self.base(conn)? > 0;
+            return Ok((!first.is_empty() || copied).then_some(0));
         }
         first.first().map(|row| Cols::new(row, "events").u64(0)).transpose()
     }

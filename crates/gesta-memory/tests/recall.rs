@@ -5,7 +5,7 @@ mod jars;
 
 use std::{cell::RefCell, rc::Rc};
 
-use gesta_core::{Address, Json, Recalled, StoredEvent, directory::Shape, sealed::SEALED};
+use gesta_core::{Address, Json, Model, Recalled, StoredEvent, directory::Shape, sealed::SEALED};
 use gesta_host::{
     RewriteReceipt, RewriteRequest, RewriteResponse, RunState,
     compaction::{KeepError, Keeper, Recall, Removed},
@@ -629,6 +629,143 @@ fn a_recall_handler_that_panics_fails_the_rewrite_and_spares_the_rest() {
     // Another rewrite that can reach the rows does.
     rewrite(&memory, "a", &relabel("oo", "r2"));
     assert_eq!(labels(&memory, "a"), ["b***m", "plain"]);
+}
+
+/// The model with the late consumers, and the one before it, which a rollback runs again.
+fn late() -> Model {
+    model(Build { late: true, ..Build::default() })
+}
+
+/// A consumer the running build does not declare holds copies all the same. What it was sent
+/// stays stored while a rollback compacts, so a rewrite or a delete after the roll forward finds
+/// them.
+#[test]
+fn copies_of_a_consumer_a_rollback_forgot_are_reached_once_it_is_back() {
+    for request in [relabel("secret-a", "r1"), delete("d1")] {
+        let memory = memory(late());
+        label(&memory, "a", &["secret-a", "plain"]);
+        memory.settle().unwrap();
+        memory.upgrade(model(Build::default()));
+        label(&memory, "a", &["secret-a"]);
+        compact(&memory, "a");
+        let status = memory.compaction_status(&jar("a")).unwrap();
+        assert_eq!((status.floor, status.pinned.as_deref()), (0, Some("projection:LateRows")));
+
+        memory.upgrade(late());
+        label(&memory, "a", &["plain"]);
+        memory.settle().unwrap();
+        assert!(found(&memory, "secret-a").iter().any(|at| at.contains("LateShelf")));
+        rewrite(&memory, "a", &request);
+        assert_eq!(found(&memory, "secret-a"), [""; 0], "{}", request.rewrite);
+    }
+}
+
+/// A holder the running build does not declare cannot be told, so the rewrite or delete fails and
+/// names it, with every other holder told. Sent again by a build that declares it, it reaches
+/// the copies left.
+#[test]
+fn a_rewrite_fails_while_a_holder_is_not_declared_and_reaches_it_after() {
+    let requests = [relabel("secret-a", "x1"), relabel("secret-a", "x2")];
+    for [first, second] in [requests, [delete("d1"), delete("d2")]] {
+        let memory = memory(late());
+        label(&memory, "a", &["secret-a", "plain"]);
+        compact(&memory, "a");
+        memory.upgrade(model(Build::default()));
+
+        let error = failed(&memory, &first);
+        assert!(error.contains("projection:LateRows"), "{error}");
+        let left = found(&memory, "secret-a");
+        let theirs = |at: &String| at.contains("Late") || at == "d1 DB";
+        assert!(!left.is_empty() && left.iter().all(theirs), "{left:?}");
+
+        memory.upgrade(late());
+        rewrite(&memory, "a", &second);
+        assert_eq!(found(&memory, "secret-a"), [""; 0], "{}", first.rewrite);
+    }
+}
+
+/// Retiring a consumer says its copies are not to be told: a rewrite passes over them.
+#[test]
+fn a_retired_holder_is_passed_over() {
+    let memory = memory(late());
+    label(&memory, "a", &["secret-a"]);
+    compact(&memory, "a");
+    let retired = ["view:LateShelf", "view:LateEach", "projection:LateRows"];
+    let build = retired.iter().fold(builder::<1>(Build::default()), |b, target| b.retire(*target));
+    memory.upgrade(build.build().unwrap());
+    rewrite(&memory, "a", &relabel("secret-a", "r1"));
+    let left = found(&memory, "secret-a");
+    assert!(left.iter().all(|at| at.contains("Late") || at == "d1 DB"), "{left:?}");
+}
+
+/// Jars that nothing consumes: only the keeper holds copies.
+fn bare(compacts: bool) -> Model {
+    let builder = Model::builder("Test")
+        .aggregate::<Jar>(|a| a.handles::<jars::Put>().deletable())
+        .rewrite::<jars::Relabel>();
+    let builder = if compacts { builder.compaction::<BringForward>(|c| c) } else { builder };
+    builder.build().unwrap()
+}
+
+/// A run does not pass over an instance with no event and no holder left while its keeper has
+/// pages, however late the instance is listed.
+#[test]
+fn a_run_reaches_an_instance_with_copies_only_at_the_keeper() {
+    let memory = Memory::new(bare(true));
+    let limits = Limits { directory: Shape { depth: 0, leaf: 256 }, ..Limits::default() };
+    memory.set_limits(limits).unwrap();
+    label(&memory, "b", &["plain"]);
+    memory.settle().unwrap();
+    // `a` cannot list itself for now.
+    memory.set_fault_targets(["Test.dir:Jar/"]);
+    memory.set_faults(Faults { overloaded: 1.0, ..Faults::default() });
+    label(&memory, "a", &["secret-a"]);
+    memory.compact(&jar("a")).unwrap();
+    for _ in 0..20 {
+        memory.alarm(&jar("a")).unwrap();
+    }
+    memory.upgrade(bare(false));
+    let answer = memory.rewrite_waiting(&jar("a"), &delete("d1")).unwrap();
+    assert!(matches!(answer, RewriteResponse::Failed { .. }), "{answer:?}");
+    assert_eq!(count(&memory, &jar("a"), "gesta_events"), 0);
+    assert_eq!(count(&memory, &jar("a"), "gesta_holders"), 0);
+
+    // The run completes before `a`'s next alarm lists it.
+    memory.upgrade(bare(true));
+    memory.set_faults(Faults::default());
+    memory.rewrite_run("Relabel", "r1", &json!({ "word": "secret-a" })).unwrap();
+    let driven =
+        [Address::run("rewrite:Relabel.r1").unwrap(), Address::directory("Jar", ""), jar("b")];
+    for _ in 0..50 {
+        for address in &driven {
+            memory.alarm(address).unwrap();
+        }
+    }
+    let status = memory.rewrite_run_status("Relabel", "r1").unwrap();
+    assert_eq!((status.state, status.passes[0].counts.sources), (RunState::Complete, 1));
+    memory.advance(limits.max_drift + 1);
+    memory.settle().unwrap();
+    assert_eq!(found(&memory, "secret-a"), ["Test.dir:Jar/ gesta_run_input"]);
+}
+
+/// The keeper is a holder too. A build without the compaction has no keeper to tell, so a rewrite
+/// or delete fails; one with it again reaches what was kept.
+#[test]
+fn a_rewrite_fails_while_the_keeper_is_not_declared_and_reaches_it_after() {
+    let requests = [relabel("secret-a", "x1"), relabel("secret-a", "x2")];
+    for [first, second] in [requests, [delete("d1"), delete("d2")]] {
+        let memory = Memory::new(bare(true));
+        label(&memory, "a", &["secret-a", "plain"]);
+        compact(&memory, "a");
+        memory.upgrade(bare(false));
+        let error = failed(&memory, &first);
+        assert!(error.contains("compaction"), "{error}");
+        assert_eq!(found(&memory, "secret-a"), ["kept a/1"]);
+
+        memory.upgrade(bare(true));
+        rewrite(&memory, "a", &second);
+        assert_eq!(found(&memory, "secret-a"), [""; 0], "{}", first.rewrite);
+    }
 }
 
 /// A rewrite that cannot decide a copy drops it: the copy could hold what the rewrite looks for.

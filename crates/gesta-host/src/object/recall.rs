@@ -12,6 +12,10 @@
 //! segments that may hold others, so no copy is given to the handler twice: a rewrite is pure, but
 //! need not leave its own output alone.
 //!
+//! A holder this build does not declare cannot be told. The rewrite ends failed and names it, unless
+//! the model retired it ([`gesta_core::ModelBuilder::retire`]): it never says it is done while a
+//! copy it knows of is left.
+//!
 //! A recall erases: a copy its handler cannot decide (it fails, panics, or makes something that
 //! cannot be stored) becomes a dropped event.
 
@@ -103,6 +107,16 @@ impl Object {
         for row in &holders {
             let cols = Cols::new(row, "holder");
             let (id, holder) = (cols.u64(0)?, cols.str(1)?);
+            if let Some(target) = self.undeclared(holder)? {
+                last = id;
+                if !self.model.retired(&target) {
+                    self.recall_failed(conn, active, &format!(
+                        "{target} holds copies of events this instance removed, and this build does \
+                         not declare it: declare or retire it, then send this again under a new id"
+                    ))?;
+                }
+                continue;
+            }
             if let Some(projection) = holder.strip_prefix("projection:") {
                 if last > active.cursor {
                     break;
@@ -115,7 +129,7 @@ impl Object {
                 break;
             }
             last = id;
-            messages.extend(self.recall_key(active, holder, floor)?);
+            messages.push(self.recall_key(active, holder, floor)?);
         }
         if holders.is_empty() {
             self.stage(conn, self.recall_keeper(conn, active)?.as_slice(), now)?;
@@ -173,24 +187,25 @@ impl Object {
         })
     }
 
-    /// What view key `holder` (`view:{View}/{key}`) is sent. Nothing, if the model no longer
-    /// declares the view: its keys are out of reach, as they are for any message.
-    fn recall_key(
-        &self,
-        active: &Active,
-        holder: &str,
-        floor: u64,
-    ) -> Result<Option<Outgoing>, HostError> {
-        let key = view_target(holder)?;
-        if !self.model.contains(&key) {
-            return Ok(None);
+    /// The consumer `holder` belongs to (`view:{View}` or `projection:{Name}`), if this build
+    /// does not declare it.
+    fn undeclared(&self, holder: &str) -> Result<Option<String>, HostError> {
+        if holder.starts_with("projection:") {
+            let declared = self.tracked_routes()?.iter().any(|route| route.target == holder);
+            return Ok((!declared).then(|| holder.to_string()));
         }
+        let key = view_target(holder)?;
+        Ok((!self.model.contains(&key)).then(|| format!("view:{}", key.name)))
+    }
+
+    /// What view key `holder` (`view:{View}/{key}`) is sent.
+    fn recall_key(&self, active: &Active, holder: &str, floor: u64) -> Result<Outgoing, HostError> {
         if active.deletes() {
             let source = self.stream()?;
-            return self.notice(&source, active, holder, Vec::new(), Some(floor), false).map(Some);
+            return self.notice(&source, active, holder, Vec::new(), Some(floor), false);
         }
-        let target = Target::Object(key);
-        Ok(Some(Outgoing { target, message: self.recall_of(active, floor)? }))
+        let target = Target::Object(view_target(holder)?);
+        Ok(Outgoing { target, message: self.recall_of(active, floor)? })
     }
 
     /// What projection `name` is sent: its recall handler's statements, applied once, or the
@@ -223,14 +238,27 @@ impl Object {
     }
 
     /// What the keeper is sent: the rewrite, through the base. It may hold events past the floor:
-    /// it takes a page before the instance removes it.
+    /// it takes a page before the instance removes it. A build without the compaction has no
+    /// keeper to tell, so the rewrite fails.
     fn recall_keeper(
         &self,
         conn: &dyn SqlConn,
         active: &Active,
     ) -> Result<Option<Outgoing>, HostError> {
         let base = self.base(conn)?;
-        let Some(kit) = self.model.compaction(&self.address.name).filter(|_| base > 0) else {
+        if base == 0 {
+            return Ok(None);
+        }
+        let Some(kit) = self.model.compaction(&self.address.name) else {
+            self.recall_failed(
+                conn,
+                active,
+                &format!(
+                    "a keeper was handed events this instance removed, and this build declares no \
+                 compaction of {}: declare it, then send this again under a new id",
+                    self.address.name
+                ),
+            )?;
             return Ok(None);
         };
         let target = Target::Keeper(kit.name().to_string());

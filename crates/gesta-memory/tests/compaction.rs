@@ -357,8 +357,9 @@ fn a_consumer_catching_up_finishes_from_the_events() {
 // The bound.
 // ---------------------------------------------------------------------------------------------
 
-/// A consumer the running build does not declare keeps the events it was not sent: a rollback and
-/// a roll forward lose it nothing. Retiring it lets them go.
+/// A consumer the running build does not declare keeps every event: those it was not sent, which a
+/// roll forward sends it, and those it was, whose copies only its own build can name. Retiring it
+/// lets them go.
 #[test]
 fn an_undeclared_consumer_keeps_its_events_until_it_is_retired() {
     let late = Build { late: true, ..Build::default() };
@@ -371,10 +372,10 @@ fn an_undeclared_consumer_keeps_its_events_until_it_is_retired() {
         memory.compact(&jar("a")).unwrap();
         memory.settle().unwrap();
         // Late* were sent the first six.
-        assert_eq!(stored(&memory, "a"), (7..=11).collect::<Vec<_>>());
-        assert_eq!(kept(&memory, "a"), (1..=6).collect::<Vec<_>>());
+        assert_eq!(stored(&memory, "a"), (1..=11).collect::<Vec<_>>());
+        assert_eq!(kept(&memory, "a"), [0; 0]);
         let status = status(&memory, "a");
-        assert_eq!((status.floor, status.base, status.removing), (6, 10, false));
+        assert_eq!((status.floor, status.base, status.removing), (0, 10, false));
         assert_eq!(status.pinned.as_deref(), Some("projection:LateRows"));
         memory
     };

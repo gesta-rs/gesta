@@ -163,8 +163,9 @@ The `compact` job hands events to the keeper and removes them, oldest first, up 
 - the floor itself, while `gesta_fed` holds a row: a key this instance fed has yet to answer
   `Merged`, and may still pull.
 
-A cursor of a route the running build does not declare still counts, so a rollback and a roll
-forward lose nothing. `ModelBuilder::retire(target)` deletes such a cursor for good, at an
+A cursor of a route the running build does not declare pins the bound at the floor, so a rollback
+and a roll forward lose nothing: what that route was sent has holders this build cannot name.
+`ModelBuilder::retire(target)` deletes such a cursor for good, at an
 instance's next commit. Dead letters do not count: a recall reaches them (Part 3).
 
 Steps, each a transaction or one call:
@@ -328,8 +329,8 @@ first listing asks its parent to replay every pass.
 - **Forgets.** A roll-up holds the state's boxes, and the keeper is handed boxes. A forgotten
   key opens none of them, wherever they are.
 - **Rewrites and deletes.** They reach every copy: what the instance holds as before, and each
-  holder by recall. Copies in objects of consumers the model no longer declares stay out of
-  reach, as today.
+  holder by recall. A holder or keeper the running build does not declare fails the rewrite, which
+  names it; a retired one is passed over.
 
 ## Part 5: schema, wire and API
 

@@ -91,7 +91,10 @@ Removal never passes the **bound**, the lowest of:
 
 - the base;
 - how far each route has been sent: its position if it is live or holding, how far its discovery
-  read if it is lagging. A route this build does not declare counts too, until it is retired;
+  read if it is lagging;
+- the floor itself, while a view or projection this build does not declare has a place here. Step 4
+  could not name the keys that hold its copies, so nothing goes until a build declares it again or
+  [retires](/concepts/compaction/#removal-waits-for-every-consumer) it;
 - the event before the first one an outbox row or a held row still carries;
 - the floor itself, while a view key this instance fed is still merging: it may pull any of the
   history;
@@ -144,10 +147,15 @@ recall it cannot take, as it does at any entry.
 A projection's `recall` runs at the instance. If it panics, the rewrite ends failed, and every
 other holder is still told.
 
+A rewrite also ends failed if this build does not declare a holder, or declares no compaction for an
+instance whose keeper has pages. The error names it. A retired holder is passed over. A failed
+delete still empties the instance, and keeps `gesta_holders`. Send the rewrite or delete again under
+a new id, from a build that declares the holder, and it reaches the copies left.
+
 A [rewrite run](/how-it-works/rewriting/#runs) still reaches an instance only through the
 directory's pass. The run skips an instance listed late whose history is all newer than the pass. A
 compacted instance's first event is always new, so one that has removed events is never skipped
-while it holds an event or a holder.
+while it holds an event, or a holder or the keeper may have copies.
 
 ## What each guarantee becomes
 

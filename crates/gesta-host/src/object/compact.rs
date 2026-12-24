@@ -562,7 +562,9 @@ impl Object {
 
     /// How far events may be removed: up to the base, and never past
     ///
-    /// - what a route has been sent, whether or not this build declares it: a rollback and a
+    /// - what a route has been sent;
+    /// - the floor, while a route this build does not declare has a cursor: it holds copies that
+    ///   only its own build can name as a holder's, and may have more to be sent. A rollback and a
     ///   roll forward lose nothing;
     /// - an event an outbox or held row still carries;
     /// - the floor, while a merge key this instance fed has not said that it merged: it may still
@@ -579,14 +581,14 @@ impl Object {
                 bound = Bound { at, pin: Some(what) };
             }
         };
+        let declared: BTreeSet<_> = self.tracked_routes()?.into_iter().map(|r| r.target).collect();
         for (target, cursor) in self.read_cursors(conn)? {
-            pin(
-                match cursor {
-                    Cursor::Lagging { through } => through,
-                    Cursor::Holding { seq } | Cursor::Live { seq } => seq,
-                },
-                target,
-            );
+            let sent = match cursor {
+                _ if !declared.contains(&target) => floor,
+                Cursor::Lagging { through } => through,
+                Cursor::Holding { seq } | Cursor::Live { seq } => seq,
+            };
+            pin(sent, target);
         }
         for (table, waiting) in [("gesta_outbox", "outbox"), ("gesta_held", "held")] {
             let carried = conn.query(

@@ -453,8 +453,21 @@ async fn a_read_after_a_token_waits_for_the_delivery() {
     assert_eq!(read.state.credits, 1, "{read:?}");
     assert!(started.elapsed() < Duration::from_secs(4), "it waited out the clock");
 
-    // Causal cannot apply POISON. Its wait must still allow other deliveries to that key.
+    // On a new Worker the key holds events back until the view's first backfill has passed, which
+    // can outlast a read's wait. It applies them as they come once it has applied one.
     let prefix = fixture::prefix_of(&ledger);
+    let first = Credit { amount: 1, mirror: true, of: None };
+    let sent = worker.send::<Ledger, _>(&format!("{prefix}:first"), &first, "first").await.unwrap();
+    let Sent::Accepted { receipt, .. } = sent else { panic!("expected a receipt") };
+    let live = Token::decode(&receipt.token).unwrap();
+    for wait in 1.. {
+        if worker.view_after::<fixture::Causal>(prefix, &live).await.unwrap().caught_up {
+            break;
+        }
+        assert!(wait < 12, "Causal never applied its first event");
+    }
+
+    // Causal cannot apply POISON. Its wait must still allow other deliveries to that key.
     let poison = Credit { amount: fixture::POISON, mirror: true, of: None };
     let sent = worker.send::<Ledger, _>(&ledger, &poison, "poison").await.unwrap();
     let Sent::Accepted { receipt, .. } = sent else { panic!("expected a receipt") };
@@ -470,7 +483,8 @@ async fn a_read_after_a_token_waits_for_the_delivery() {
     };
     let (read, ()) = tokio::join!(reader, writer);
     let read = read.unwrap();
-    assert!(!read.caught_up && !read.state.applied.is_empty(), "{read:?}");
+    let good = format!("{prefix}:other#1");
+    assert!(!read.caught_up && read.state.applied.contains(&good), "{read:?}");
     assert!(started.elapsed() >= Duration::from_secs(4), "the wait ended early");
 
     // A malformed token is refused.

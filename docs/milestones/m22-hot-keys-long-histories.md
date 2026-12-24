@@ -18,7 +18,8 @@ What shipped:
     added later starts from it.
   - The `compact` job hands each older page to the **keeper**, then removes it. It stops at the
     slowest route, the lowest event in an outbox or held row, a merging key that may still pull, and
-    a recall the keeper has not taken.
+    a recall the keeper has not taken. It removes nothing while a consumer the build does not declare
+    keeps its place.
   - `Domain::compact_history`, `DomainExt::compact::<C>`, `POST` and `GET /_gesta/compact/…`, and
     `after_events(n)` for an instance that compacts itself. `ModelBuilder::retire(target)` drops the
     cursor of a consumer that is gone.
@@ -58,9 +59,9 @@ What shipped:
 
 ## Results
 
-**Offline.** 1,323 tests pass and 64 are ignored, since they need a running Worker or an account. The
+**Offline.** 1,328 tests pass and 64 are ignored, since they need a running Worker or an account. The
 bank's `totals` and `sealed-notes` builds pass, and so do the Postgres suites (18 tests). Every lint
-line of CI is clean. The site builds: 127 pages, every internal link valid.
+line of CI is clean. The site builds: 129 pages, every internal link valid.
 
 Every step crashed before and after, each run ending with the uncrashed result:
 
@@ -123,8 +124,8 @@ total, 109.
 
 ## Mutation checks
 
-64 mechanisms were broken one at a time, in clones: 37 of compaction and recall, 27 of hot keys. Tests
-caught 63. The last, a rule that kept the keeper's lane from dead-lettering, changed nothing because
+70 mechanisms were broken one at a time, in clones: 43 of compaction and recall, 27 of hot keys. Tests
+caught 69. The last, a rule that kept the keeper's lane from dead-lettering, changed nothing because
 another rule already covered it, and it was removed. 24 survived at first, and each got a test or a
 stronger one.
 
@@ -147,6 +148,22 @@ named tests alone.
 
 ## Findings
 
+- **An HTTP test assumed a live view.** `a_read_after_a_token_waits_for_the_delivery` failed once under
+  faults, on a new Worker: the key held events back until the view's first backfill passed, 0.2 s
+  after the read gave up. With 60% of deliveries failing, the old test failed 4 times of 4, and one
+  that waits for the key's first event passed 4 of 4.
+- **Four ways a copy could escape.** The automated review of the commit found the first two, and
+  checking them the others. Each has a test that failed before its fix, and six mutations of the fixes
+  are each caught.
+  - Holders were worked out from the running build's routes, so events a rolled-back consumer had been
+    sent were removed with no record of its copies. Nothing is removed now while an undeclared
+    consumer has a place.
+  - A rewrite passed over a holder, or a keeper, that the build did not declare, and answered `Done`.
+    It now ends failed and names it.
+  - A delete forgot its holders even when one could not be told. It keeps them now, and the next
+    delete reaches them.
+  - A rewrite run skipped an instance listed late whose only copies were at the keeper. It counts the
+    keeper now.
 - **A search that could not fail.** The late-consumer searches passed with the bound's cursor check
   removed. A discovery page held two events, the history had two left, so the commit staged both and
   the outbox's own guard hid the missing one. Deeper random walks did not help; one event a page did.
@@ -185,5 +202,8 @@ named tests alone.
 - A view key's inbox is not compacted. No run compacts every instance of a type, and no CLI command
   starts one.
 - A retired consumer's name must not be used again.
+- A rewrite or delete run by a build that does not declare a consumer does not reach that consumer's
+  copies of events the instance still holds, and answers `Done`. It was so before M22. Only copies of
+  removed events make it fail.
 - With 30% failed deliveries and 30% lost acks, a backfill can stay unfinished when a directory message
   is dead-lettered after 10 attempts: 14 of 60 seeds, and the same on the code before M22.

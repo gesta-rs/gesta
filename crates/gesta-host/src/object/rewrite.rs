@@ -1572,7 +1572,7 @@ impl Object {
 
     /// A delete's last transaction: every event at or below `through` goes (its rows; its
     /// segments, queued as garbage), the floor rises to `through`, the state is `initial()`
-    /// again, receipts and timers go, the holders of what it removed are forgotten (each was
+    /// again, receipts and timers go, the holders of what it removed are forgotten (if each was
     /// told), and so is the instance's own subject. The version stays.
     fn finish_delete(
         &self,
@@ -1610,14 +1610,18 @@ impl Object {
             "DELETE FROM gesta_outbox WHERE lane LIKE ?1",
             &[format!("{}%", super::TIMER).into()],
         )?;
-        self.change_in(conn, TableGroup::Compaction, "DELETE FROM gesta_holders", &[])?;
-        // Nothing is left of the roll-up either.
-        self.change_in(
-            conn,
-            TableGroup::Compaction,
-            "UPDATE gesta_compaction SET base = 0, rolled = 0, refused = 0, error = NULL",
-            &[],
-        )?;
+        // A delete that could not tell every holder keeps them, and the base the keeper is told
+        // through: the next delete tells them again.
+        if active.error.is_none() {
+            self.change_in(conn, TableGroup::Compaction, "DELETE FROM gesta_holders", &[])?;
+            // Nothing is left of the roll-up either.
+            self.change_in(
+                conn,
+                TableGroup::Compaction,
+                "UPDATE gesta_compaction SET base = 0, rolled = 0, refused = 0, error = NULL",
+                &[],
+            )?;
+        }
         if self.model.vault().is_some() {
             self.tombstone(conn, &format!("o:{}", self.name), now)?;
         }
