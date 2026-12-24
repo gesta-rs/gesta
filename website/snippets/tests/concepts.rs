@@ -661,7 +661,7 @@ fn a_redelivered_reaction_takes_effect_once() {
     for seed in 1..=8 {
         warehouse()
             .given::<Item>("sku-1", [Received { quantity: 5 }])
-            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .when::<Order, Place>("o-1", Place { sku: "sku-1".into(), quantity: 2 })
             .then_events::<Order>(
@@ -701,7 +701,7 @@ fn the_stock_table_is_right_through_lost_acknowledgements() {
     // ANCHOR: projection-faults
     for seed in 1..=8 {
         warehouse()
-            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 })
+            .with_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() })
             .with_limits(Limits { max_attempts: 100, ..Limits::default() })
             .given::<Item>("sku-1", [Received { quantity: 2 }, Received { quantity: 3 }])
             .when::<Item, Receive>("sku-1", Receive { quantity: 4 })
@@ -742,7 +742,7 @@ fn a_consumer_dedupes_by_message_id() {
     let mut redelivered = false;
     for seed in 1..=8 {
         let memory = memory();
-        memory.set_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4 });
+        memory.set_faults(Faults { seed, fail_delivery: 0.3, lose_ack: 0.4, ..Faults::default() });
         memory.set_limits(Limits { max_attempts: 100, ..Limits::default() }).unwrap();
         send::<Item, _>(&memory, "sku-1", "receive-1", Receive { quantity: 5 });
         send::<Item, _>(

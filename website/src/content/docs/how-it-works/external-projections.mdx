@@ -81,7 +81,8 @@ holding events of one stream, and calls the handler:
   replay or a skip.
 
 A dropped event (a rewrite's `Drop`) is delivered without a call. A rewrite's `RewriteSink` items
-go to `rewrite`, in order with the stream's writes.
+go to `rewrite`, in order with the stream's writes. A [recall](/how-it-works/compaction/#recalls) goes
+to the handler's `recall`, in the same order, one to a call.
 
 ## The status object
 

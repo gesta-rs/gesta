@@ -8,7 +8,10 @@ use std::{pin::pin, time::Duration};
 use futures_util::future::{Either, select};
 use gesta_core::{Json, SendMeta};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use worker::{Delay, Headers, Method, Request, RequestInit, Response, Stub, wasm_bindgen::JsValue};
+use worker::{
+    Delay, Headers, Method, Request, RequestInit, Response, Stub, js_sys::Reflect,
+    wasm_bindgen::JsValue,
+};
 
 /// Origin of requests to objects. Objects ignore it; only the path matters.
 const ORIGIN: &str = "https://object.gesta";
@@ -54,12 +57,24 @@ pub(crate) const OUTCOME: &str = "/outcome";
 /// Rewrite an aggregate instance's history ([`gesta_host::Object::rewrite`]): answered as
 /// [`gesta_host::RewriteResponse`].
 pub(crate) const REWRITE: &str = "/rewrite";
+/// `POST` rolls an aggregate instance up; `GET` answers how its compaction stands.
+pub(crate) const COMPACT: &str = "/compact";
 /// A source: whether a projection has its events through `?seq=` (`?projection=`, `?wait=`),
 /// answered as [`gesta_host::Projected`] ([`gesta_host::Object::projected`]).
 pub(crate) const PROJECTED: &str = "/projected";
 /// A source: replay or skip the entry its lane to a handler stopped behind (`?projection=`,
 /// `?action=replay|skip`; [`gesta_host::Object::resume_lane`]).
 pub(crate) const RESUME: &str = "/resume";
+/// A relay joins a view key, or the root of a split view's key asks a partition where it stands
+/// ([`gesta_host::follow::Follow`]), answered as [`gesta_host::follow::Followed`].
+pub(crate) const FOLLOW: &str = "/follow";
+/// A view key sends a relay where it stands ([`gesta_host::follow::Standing`]), answered as
+/// [`gesta_host::follow::Pushed`].
+pub(crate) const PUSH: &str = "/push";
+/// A partition reports to its root ([`gesta_host::follow::Report`]).
+pub(crate) const REPORT: &str = "/report";
+/// A view key's relays and partitions ([`gesta_host::follow::HotStatus`]).
+pub(crate) const HOT: &str = "/hot";
 /// Most object ids one touch request takes.
 pub const MAX_TOUCH_IDS: usize = 100;
 
@@ -146,6 +161,9 @@ pub enum CallError {
     Timeout(u128),
     #[error("transport: {0}")]
     Transport(String),
+    /// Cloudflare refused the call: the object has more requests waiting than it takes.
+    #[error("overloaded: {0}")]
+    Overloaded(String),
     #[error("{error} (status {status})")]
     Status { status: u16, error: String, retryable: bool, defer: Option<u64> },
     #[error("unreadable response: {0}")]
@@ -153,9 +171,24 @@ pub enum CallError {
 }
 
 impl CallError {
+    /// Why the platform did not deliver a call: Cloudflare sets `overloaded` on the error it
+    /// throws for an object that has too many requests waiting.
+    fn transport(error: &worker::Error) -> Self {
+        let thrown = match error {
+            worker::Error::UnknownJsError { original, .. } => {
+                Reflect::get(original, &JsValue::from_str("overloaded")).ok()
+            }
+            _ => None,
+        };
+        match thrown.is_some_and(|overloaded| overloaded.is_truthy()) {
+            true => CallError::Overloaded(error.to_string()),
+            false => CallError::Transport(error.to_string()),
+        }
+    }
+
     pub fn retryable(&self) -> bool {
         match self {
-            CallError::Timeout(_) | CallError::Transport(_) => true,
+            CallError::Timeout(_) | CallError::Transport(_) | CallError::Overloaded(_) => true,
             CallError::Status { retryable, .. } => *retryable,
             CallError::Decode(_) => false,
         }
@@ -164,7 +197,7 @@ impl CallError {
     /// The status the front answers with.
     pub fn status(&self) -> u16 {
         match self {
-            CallError::Timeout(_) | CallError::Transport(_) => 503,
+            CallError::Timeout(_) | CallError::Transport(_) | CallError::Overloaded(_) => 503,
             CallError::Status { status, .. } => *status,
             CallError::Decode(_) => 502,
         }
@@ -214,7 +247,7 @@ pub(crate) async fn call<B: Serialize, R: DeserializeOwned>(
         Ok::<_, worker::Error>((status, text))
     };
     let (status, text) = match select(pin!(exchange), pin!(Delay::from(timeout))).await {
-        Either::Left((result, _)) => result.map_err(|e| CallError::Transport(e.to_string()))?,
+        Either::Left((result, _)) => result.map_err(|e| CallError::transport(&e))?,
         Either::Right(((), _)) => return Err(CallError::Timeout(timeout.as_millis())),
     };
     if (200..300).contains(&status) {
@@ -248,7 +281,7 @@ pub(crate) async fn forward(
     let request = Request::new_with_init(&format!("{ORIGIN}{path}"), &init)
         .map_err(|e| CallError::Transport(e.to_string()))?;
     match select(pin!(stub.fetch_with_request(request)), pin!(Delay::from(timeout))).await {
-        Either::Left((answer, _)) => answer.map_err(|e| CallError::Transport(e.to_string())),
+        Either::Left((answer, _)) => answer.map_err(|e| CallError::transport(&e)),
         Either::Right(((), _)) => Err(CallError::Timeout(timeout.as_millis())),
     }
 }

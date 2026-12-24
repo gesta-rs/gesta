@@ -58,6 +58,17 @@ explains both.
 | refold pages per alarm | 16 | var `GESTA_REFOLD_PAGES` | an alarm's work during a background refold |
 | wait after a failed archive write or refold step | 30 s | fixed | when the alarm tries again |
 
+### Compaction
+
+[Compaction](/concepts/compaction/) explains what these bound.
+
+| limit | default | set by | what it bounds |
+|---|---|---|---|
+| events per page | 1,000 | var `GESTA_COMPACT_ROWS` | local events handed to the keeper, and removed, at a time. An archived segment is one page, whole |
+| events since the last roll-up before an instance compacts itself | never | `CompactionBuilder::after_events` | without it, an instance is compacted only when asked |
+| storage a roll-up may add | `GESTA_MAX_COMMIT_BYTES` | as a commit's | `413`, nothing written |
+| wait after a keeper fails | 1 s, doubling to 5 min | `GESTA_BASE_BACKOFF_MS`, `GESTA_MAX_BACKOFF_MS` | the page is kept again; there is no last attempt |
+
 A revision bump refolds within the request only when the history has no archived segments and fits
 in one page. Otherwise commands, deliveries and reads answer `503` with `Retry-After: 5` until the
 background refold finishes.
@@ -94,7 +105,8 @@ Receipts are kept for at least the retry window plus one hour (4,111 s with the 
 `GESTA_RECEIPT_RETENTION_MS` says. A policy's command that is still being retried therefore always
 finds its receipt.
 
-A deferred refusal (`507` or `503` refolding) does not count as an attempt.
+A deferred refusal (`507` or `503` refolding) does not count as an attempt. Nor does a call that
+Cloudflare refuses because the object is overloaded.
 [Status codes](/reference/status-codes/#between-objects) lists which failures are retried.
 
 ### Backfill
@@ -135,7 +147,8 @@ instances.
 An object's name is its identity ([The object protocol](/how-it-works/object-protocol/#every-object-has-one-name)).
 A Durable Object keeps the name it was reached by only up to 1,024 bytes of UTF-8: past that, the
 object cannot learn which address it is. gesta refuses longer names on every platform, before anything
-is written. The whole name counts, so a key may be up to 1,024 bytes minus the length of
+is written. A [split view](/concepts/hot-keys/)'s partition names its number too, so a key there may
+be up to three bytes shorter. The whole name counts, so a key may be up to 1,024 bytes minus the length of
 `{model}.{kind}:{name}/`: 1,007 bytes for an account of the bank (`Bank.agg:Account/`).
 
 A view or policy key comes from `keys`, and a policy chooses the aggregate ids it sends to, so those
@@ -211,6 +224,20 @@ A state frame holds one stored value, so it is under 4 MB. The alarm closes the 
 deadlines fall within a tenth of the maximum age together, so an object wakes about 10 times per
 maximum age to close sockets. [Watching](/how-it-works/watching/) explains each limit.
 
+## Relays and split views
+
+| limit | value | set by | at the limit |
+|---|---|---|---|
+| relays of a key | 1 to 64 | `ViewBuilder::relays` ([`MAX_RELAYS`](/api/gesta_core/constant.MAX_RELAYS.html)) | the model does not build |
+| partitions of a key | 2 to 64, fixed by the first deploy | `ViewBuilder::split` ([`MAX_PARTS`](/api/gesta_core/constant.MAX_PARTS.html)) | the model does not build; another number later is refused with `409` (`SplitChanged`) |
+| sockets a relay holds | 1,000 | var `GESTA_WATCH_MAX_SOCKETS`, as for any object | `503`, `Retry-After: 1`; the next try is given another relay |
+| how long a push to a relay may take | 2,000 ms | var `GESTA_PUSH_MS`; a report to a root may take twice that | the send failed, and is tried again |
+| wait after a failed push or report | 1 s, doubling to 5 min | `GESTA_BASE_BACKOFF_MS`, `GESTA_MAX_BACKOFF_MS` | sent again with the latest state; there is no last attempt |
+| a combined state | 4,000,000 bytes | `Limits::max_value_bytes` | the report is refused with `413` |
+
+Relays do not fill evenly. [Scaling a view](/guides/scaling-a-view/#choose-the-number-of-relays) says
+how much room to leave.
+
 ## Free plan
 
 Cloudflare's free plan allows, per account and per day, reset at 00:00 UTC:
@@ -245,7 +272,9 @@ kind's groups and its identity row:
 | object | rows written creating its tables |
 |---|---|
 | aggregate | 27 |
-| view key | 20 |
+| view key, or a split view's root | 20 |
+| partition of a split view | 23 |
+| relay | 0 |
 | policy, saga | 17 |
 | directory | 32 |
 | run | 31 |
@@ -260,7 +289,9 @@ Each other group costs its rows once, at the object's first write to it:
 | park | 10 | rewrites | 9 |
 | archive | 9 | backfill | 6 |
 | refold | 2 | merge | 18 |
-| | | heard | 11 |
+| compaction | 8 | heard | 11 |
+| recalls | 6 | relays | 2 |
+| | | parts | 2 |
 
 The bank's account, under `wrangler dev`: opening one writes 352 rows over 23 calls, 7 of them a
 new object's first (the account, a directory leaf, two view keys, three policies). A deposit to it

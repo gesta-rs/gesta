@@ -38,6 +38,20 @@ before a refused one. So the store must dedupe. Two ways:
 `rewrite` hears each event the handler was sent that a rewrite changed, `old` and `new`, in order
 with the stream's writes. `new` is `None` for a dropped event or a deleted instance.
 
+## Apply a recall
+
+```rust snippet="website/snippets/tests/guides.rs#index-recall"
+```
+
+An aggregate that is [compacted](/concepts/compaction/) removes its old events. If it is then
+rewritten or deleted, it cannot hand `rewrite` the events that are gone, so it sends the rewrite
+itself: a **recall**. `recall.what` is `Recalled::Delete`, or a rewrite's name and input. Delete or
+blank what the store holds of `recall.stream` at or below `recall.through`. It may come again, with
+the same `recall.rewrite`.
+
+Only an aggregate that can be both compacted and rewritten (or deleted) needs one. Register such a
+handler with `Handlers::with_recall` in place of `with`: a platform refuses the set without it.
+
 ## Answer for the store
 
 | Answer | When | The lane |
@@ -53,7 +67,8 @@ own, such as a timeout or a 503. Return `Refused` only for what will fail again.
 
 ## Give it to the platform
 
-A Worker builds its handlers once per isolate and hands them to `export_model!`:
+A Worker builds its handlers once per isolate, with the [keeper](/concepts/compaction/#the-keeper) of
+each compaction, and hands them to `export_model!`:
 
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#handlers"
 ```
@@ -72,6 +87,11 @@ one.
 pair the model declares. The faults fail deliveries and lose acknowledgements, so entries arrive
 more than once; the index applies each once. `FakeEndpoint` stands in for an HTTP store, with its
 own faults: posts that fail, answers lost, part of a batch applied.
+
+```rust snippet="website/snippets/tests/guides.rs#index-recall-story"
+```
+
+This account's events are gone from it before it is deleted, so only the recall can reach the index.
 
 A memory given no handlers keeps what each handler projection is sent, once per key, for tests
 that are not about the handler: `Memory::sink(name)`.

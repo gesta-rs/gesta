@@ -72,6 +72,9 @@ is the outcome: a receipt when accepted, the rejection when rejected. Each recei
 | `GET /_gesta/vault/rotate/status` | `200` the model, namespace, run, epoch, source and target root ids, active root id and binding ids, shards advanced and scanned, completion, `inventory_unverified` and failure category. Completion alone does not authorize removing a root |
 | `POST /_gesta/reveal`, body `{"sealed": [...]}` | `200` `{"revealed": [...]}`: what each sealed value holds, in order (`gesta_host::Domain::reveal`) |
 | `POST /_gesta/forget/{subject}` | `200` `{}`: the named subject is forgotten, for good (`gesta_host::Domain::forget`); `400` for a malformed subject or a model without a vault |
+| `POST /_gesta/compact/{aggregate}/{id}` | `200` the instance compacted (`gesta_core::Compaction`): its history rolled up into events that rebuild its state, and what they stand for removed in the background. Asked again with nothing appended since, it answers the same. `422` if the roll-up does not rebuild the state, `404` for an aggregate the model declares no compaction for, `503` while the instance is held, rewriting or refolding, with `Retry-After` |
+| `GET /_gesta/compact/{aggregate}/{id}` | `200` how its compaction stands: `version`, `base` (the version last rolled up), `floor` (the last position removed), `removing`, `removed` (events, in all), `holders` (consumers that hold copies of them), and, if set, `pinned` (what keeps the rest) and `error` (why the last step failed) |
+| `GET /_gesta/hot/{view}/{key}` | `200` the key's `relays` (the numbers of those it sends its state to) and, for a split view, `parts`: each partition's last report (`part`, `rev`, `version`, `rewrites`, `merging`, and `at`, when the partition made it, in ms) |
 | `POST /_gesta/rewrite/{aggregate}/{id}/{rewrite}`, `POST /_gesta/delete/{aggregate}/{id}` (`Idempotency-Key`) | as `POST /rewrite` and `POST /delete`, asking no hook |
 
 {/* generated:end admin-routes */}

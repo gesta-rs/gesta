@@ -32,6 +32,13 @@ sealed-notes = []
 #   cargo test -p bank-domain --features postgres,gesta-memory/postgres --test postgres
 postgres = []
 
+# Keep the whole bank's totals at one key, split and relayed (`BankTotals`).
+totals = []
+
+[[test]]
+name = "totals"
+required-features = ["totals"]
+
 [[test]]
 name = "postgres"
 required-features = ["postgres"]

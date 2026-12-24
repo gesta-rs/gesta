@@ -1,0 +1,198 @@
+---
+title: Compaction
+description: How an instance rolls its history up in one transaction, removes the events behind the roll-up a page at a time, decides who hears the roll-up, and recalls copies of events it no longer holds.
+sidebar:
+  order: 16
+---
+
+A [compaction](/concepts/compaction/) has two parts. The **roll-up** is one transaction. The
+**removal** follows on the alarm, a page at a time. Two positions in the instance's history say how
+far each has got:
+
+| | Holds | Meaning |
+|---|---|---|
+| **Base** | `gesta_compaction.base` | the version the latest roll-up was computed at. The state is the fold of the events after it |
+| **Floor** | `gesta_meta.floor` | the last position removed, by a compaction or a delete. Every reader answers a position at or below it as a dropped event |
+
+The floor never passes the base. Events between the two are still stored, because a consumer has
+yet to be sent them, but no fold reads them again.
+
+```text
+1 ……………… floor ……………… base │ roll-up │ later events ……… version
+  removed        stored, not   the state is folded from here
+                 folded
+```
+
+## The roll-up
+
+`Object::compact` runs in one transaction:
+
+1. It refuses with `503` while a decision holds the instance (`Held`), a rewrite runs (`Rewriting`)
+   or the state refolds (`Refolding`).
+2. If no event follows the last roll-up, it writes nothing and answers as before.
+3. It calls `roll_up`, folds the result from `initial()` and compares the encoded states. A
+   difference is `422 CompactionLossy`.
+4. It appends the events at `version + 1…`, stamped as a commit's are. The state is not evolved, so
+   it stays byte for byte.
+5. It sets the base to the version before the roll-up, and drops a background refold that was half
+   done: that one started from an older base.
+6. It schedules the `compact` job.
+
+A roll-up's events carry the reserved command id `~compact:{version}`. That marks them wherever
+they are copied: in the log, in segments and in a view's inbox. `EventMeta::rollup()` reads it.
+No client can send an id that starts with `~`.
+
+An instance with `after_events(n)` rolls up as the job's first step. If that roll-up is lossy or
+panics, the status keeps the error, and the instance tries again after `n` more events. Commands
+carry on.
+
+An instance at its [storage budget](/concepts/history-and-storage/#the-storage-budget) may be
+compacted, since that is what makes room.
+
+## Who hears a roll-up
+
+A roll-up stands for events. A consumer that was sent those events, or will be, must not hear both.
+
+Each consumer an instance feeds has a **route**, with a cursor ([backfill](/how-it-works/backfill/)).
+A route has a **route base**: the instance's base when it first saw the consumer, 0 for one it
+always had. One rule decides, for event `e` and a route of base `b`:
+
+- `e` at or below `b`: not heard. It was gone, or stood for, before the route began.
+- `e` in a roll-up computed at version `v`: heard only if `v ≤ b`. That is the roll-up the route
+  starts from. Any later one stands for events the route has been sent.
+- anything else: heard.
+
+A consumer new to a compacted instance starts lagging at the base, not at 0, so its backfill reads
+the roll-up first. The commit, discovery, a merge key's pull, and the notices of a rewrite all ask
+the same rule. So a rewrite that changes a roll-up tells exactly the consumers that heard it.
+
+## Removal
+
+The `compact` job takes up to four steps a page:
+
+1. **Plan**, a transaction: the next archived segment, whole, or up to `GESTA_COMPACT_ROWS`
+   (1,000) local rows.
+2. **Fetch** the segment from the archive, if it is one, and verify it.
+3. **Keep**: hand the page to the keeper, its dropped events left out.
+4. **Remove**, a transaction: record who holds copies of the page's events, delete the rows (or the
+   segment's row, and queue its key as [garbage](/how-it-works/rewriting/#generations)), and raise
+   the floor.
+
+A crash before step 4 takes the page again, so the keeper may hear a page twice, never not at all.
+Step 4 checks that what step 1 read still holds. If the page was archived meanwhile, or rewritten,
+nothing is removed and the page is planned again.
+
+A keeper that fails is called again after a wait that doubles from 1 s to 5 minutes, without limit.
+Commands carry on.
+
+### The bound
+
+Removal never passes the **bound**, the lowest of:
+
+- the base;
+- how far each route has been sent: its position if it is live or holding, how far its discovery
+  read if it is lagging;
+- the floor itself, while a view or projection this build does not declare has a place here. Step 4
+  could not name the keys that hold its copies, so nothing goes until a build declares it again or
+  [retires](/concepts/compaction/#removal-waits-for-every-consumer) it;
+- the event before the first one an outbox row or a held row still carries;
+- the floor itself, while a view key this instance fed is still merging: it may pull any of the
+  history;
+- the floor itself, while the keeper has yet to take a recall.
+
+`GET /_gesta/compact/{aggregate}/{id}` names what sets the bound as `pinned`. Whatever moves the
+bound wakes the job. A segment that straddles the bound stays whole until a later compaction.
+
+## Recalls
+
+A rewrite tells each consumer what became of every event it changed. It cannot for an event the
+instance no longer holds. So step 4 of a removal records each **holder** in `gesta_holders`: every
+view key, projection and handler that was sent an event on the page. A rewrite of a compacted
+instance then has one more step, before its copies step: it sends each holder the rewrite itself,
+`Message::Recall`, with its name, its input and the floor.
+
+| Holder | What it does |
+|---|---|
+| A view key | runs the rewrite over each copy it holds of the instance's events at or below the floor |
+| A D1 or Postgres projection | applies the statements its `RecallOf` handler returned at the instance, once, behind the rewrite's fence |
+| A handler projection | its `RecallHandlerOf` is called, in order with its writes |
+| The keeper | its `recall` is called, for everything through the base: it may hold a page the instance has not removed yet |
+
+A delete needs no new message at a view key. Its notice already says to drop everything through a
+position.
+
+The instance's own outbox, held rows and dead letters may carry removed events as well. The copies
+step runs the rewrite over them.
+
+### At a view key
+
+The key stores the recall in `gesta_recalls` and applies it in its background pass. One transaction
+changes every local copy (inbox, parked, merge and dead-letter rows) and marks the archived inbox
+segments that may hold others. The pass then rewrites each into its next generation, refolds, and
+swaps the state, as it does for a [notice](/how-it-works/rewriting/#view-keys).
+
+- A replacement stays at the key that held the event. The instance cannot refuse one that moved,
+  since it does not hold the event.
+- A plain value in a replacement is sealed at the key, under a data key it fetches. Each holder
+  makes its own box of the value.
+- A copy on which the rewrite fails or panics becomes a dropped event. The Worker logs how many.
+- The recall's input is blanked once nothing is left to change.
+
+### None is lost
+
+A recall to a view key or the keeper is never dead-lettered. It is sent until it is taken, since a
+lost one would leave what the rewrite was sent to erase. A handler projection's lane stops at a
+recall it cannot take, as it does at any entry.
+
+A projection's `recall` runs at the instance. If it panics, the rewrite ends failed, and every
+other holder is still told.
+
+A rewrite also ends failed if this build does not declare a holder, or declares no compaction for an
+instance whose keeper has pages. The error names it. A retired holder is passed over. A failed
+delete still empties the instance, and keeps `gesta_holders`. Send the rewrite or delete again under
+a new id, from a build that declares the holder, and it reaches the copies left.
+
+A [rewrite run](/how-it-works/rewriting/#runs) still reaches an instance only through the
+directory's pass. The run skips an instance listed late whose history is all newer than the pass. A
+compacted instance's first event is always new, so one that has removed events is never skipped
+while it holds an event, or a holder or the keeper may have copies.
+
+## What each guarantee becomes
+
+- **Exactly once.** No consumer hears both a roll-up and an event it stands for. A late consumer
+  hears the roll-up once, by discovery.
+- **Tokens.** A token names events by position, and resolves at the view key. Removal waits until
+  every route was sent an event, so a token never names one that was removed undelivered.
+- **Decisions.** An outbox row that carries a member of a [group](/how-it-works/two-phase-commit/#groups)
+  holds the bound, so a group always completes at the keys it was sent to. A consumer added later
+  hears the members that remain.
+- **Watches.** Removed positions replay as dropped entries, so an events cursor there resumes
+  without a gap. A state watch is sent the same state at the new version.
+- **Refolds.** They start at the base. A `STATE_REV` bump folds the roll-up through its upcasters.
+- **Forgets.** A roll-up and the keeper's pages hold boxes. None opens once its key is gone.
+
+## The tables
+
+`gesta_compaction`, `gesta_holders` and `gesta_route_base` come with an aggregate's first
+compaction, `gesta_recalls` and `gesta_recall_segments` with a view key's first recall. An object
+that never needs them pays nothing.
+
+They came with schema 13. An older build folds every stored event, and would count the ones between
+the floor and the base twice, so it refuses an object at 13.
+
+## How it is tested
+
+- **Memory suites** (`gesta-memory/tests/compaction.rs` and `recall.rs`): the check, the bound and
+  each thing that sets it, segments and local rows, late and lagging consumers, holders, recalls at
+  every kind of holder, sealing at a key, and a delete after a compaction.
+- **Crashes** before and after every step: a compaction with consumers still catching up (276 steps,
+  552 runs), a rewrite's recalls (79 steps, 158 runs) and a delete's (68 steps, 136 runs). Every run
+  ends with the uncrashed result. A compaction leaves no archive key behind, and every removed event
+  is at the keeper.
+- **Faults**: failed and lost deliveries, archive calls and keeper calls, over many seeds.
+- **The explorer** races commands, a consumer added later, a merging key's pulls, a rewrite that
+  replaces, one that seals, and a delete against a compaction. Each consumer applies every event
+  once, and once settled no copy keeps what a rewrite erased.
+- **Conformance** scenarios run a compaction, a late consumer, a rewrite, a delete and a lossy
+  roll-up, in memory and over HTTP.
+- **Mutation checks**: each rule on this page was broken on purpose, and a named test failed.

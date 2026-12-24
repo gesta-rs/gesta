@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bank-domain = { workspace = true }
+futures-util = { workspace = true }
 gesta-cloudflare = { workspace = true }
 gesta-core = { workspace = true }
 gesta-host = { workspace = true }
@@ -25,6 +26,8 @@ vault-overlap = ["bank-domain/vault-overlap"]
 late-consumers = []
 # Seal deposits' notes, with the `SealNotes` rewrite (`BANK_FEATURES=late-consumers,sealed-notes`).
 sealed-notes = ["bank-domain/sealed-notes"]
+# Keep the whole bank's totals at one key, split and relayed (`BANK_FEATURES=totals`).
+totals = ["bank-domain/totals"]
 # Project accounts to Postgres through the `PG` Hyperdrive binding, and serve `/pg/accounts`
 # (`BANK_POSTGRES_URL`, or `BANK_POSTGRES_LOCAL` under `dev`).
 postgres = ["bank-domain/postgres", "gesta-cloudflare/postgres"]

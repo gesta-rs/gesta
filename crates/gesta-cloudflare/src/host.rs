@@ -12,11 +12,14 @@ use gesta_core::{
     Address, BindingKind, Dialect, Joiner, Json, Message, Millis, Model, Plan, Target,
 };
 use gesta_host::{
-    Applied, Archive, Change, CommandRequest, DecideRequest, DeliverItem, DeliverRequest,
-    DeliverResponse, DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane,
-    LaneChange, LaneReport, LocalStep, MergeStep, Object, Prepare, Projected, PullAnswer,
-    PullRequest, PullStep, ReadAfter, RefoldStep, Resume, RewriteRequest, RewriteResponse,
-    RewriteStep, SealKeys, SegmentPlan, SegmentRef, Token, handlers,
+    Applied, Archive, Change, CommandRequest, CompactStep, DecideRequest, DeliverItem,
+    DeliverRequest, DeliverResponse, DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer,
+    Lane, LaneChange, LaneReport, LocalStep, MergeStep, Object, Prepare, Projected, PullAnswer,
+    PullRequest, PullStep, ReadAfter, RefoldStep, RemovedPage, Resume, RewriteRequest,
+    RewriteResponse, RewriteStep, SealKeys, SegmentPlan, SegmentRef, Token,
+    compaction::{self, KeepError},
+    follow::{Followers, Report, Standing},
+    handlers::{self, Handlers},
     projections::Schema,
     vault::{KEY_CACHE_CAPACITY, KeyCache, Unlocked},
 };
@@ -33,8 +36,8 @@ use crate::{
     d1, load_model,
     models::{install_panic_hook, load_handlers},
     protocol::{
-        self, OutcomeRequest, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer, call,
-        error_response, json_response,
+        self, CallError, OutcomeRequest, Pending, RecordRequest, RevealBoxes, Storage, TouchAnswer,
+        call, error_response, json_response,
     },
     queues,
     rows::{On, RowCount, row_line},
@@ -45,6 +48,7 @@ use crate::{
 };
 
 mod decide;
+mod follow;
 mod rotate;
 mod watch;
 
@@ -77,6 +81,14 @@ pub struct Host {
     draining: Cell<bool>,
     again: Cell<bool>,
     deliveries: Deliveries,
+    /// The object's followers and what each was told, once read from its tables.
+    followers: RefCell<Option<Followers>>,
+    /// Counts ended sends, and wakes the calls waiting for one.
+    told: Deliveries,
+    /// At a relay: the key's standing, held only here.
+    held: RefCell<Option<Standing>>,
+    /// At a relay: the watches being opened.
+    opening: Cell<u64>,
     /// The earliest deadline among the object's sockets (`Some(None)`: no sockets), or `None`
     /// until read from their attachments. No alarm is set later than it.
     floor: Cell<Option<Option<Millis>>>,
@@ -96,7 +108,11 @@ pub struct Host {
 // - `vault` is set once, whole; `keys` is a cache, changed under short borrows;
 // - `draining` is reset by `DrainLease`'s `Drop`, which runs while unwinding;
 // - `again` is a hint, reset at the start of every lap;
-// - `deliveries` only counts and wakes: a stale count or waker costs a spurious re-check;
+// - `deliveries` and `told` only count and wake: a stale count or waker costs a spurious
+//   re-check;
+// - `followers` and `held` change under short borrows, each replaced whole or by a call that
+//   does not panic; a send whose end was lost is taken for lost after twice its timeout;
+// - `opening` is counted down by a guard's `Drop`, which runs while unwinding;
 // - `floor` and `armed` are hints: a stale one costs an early alarm or one more `setAlarm`;
 // - `rows` and `fresh` only count: a panic misattributes at most one call's rows.
 impl std::panic::UnwindSafe for Host {}
@@ -117,6 +133,8 @@ enum Failure {
     BadRequest(String),
     NotFound(String),
     Internal(String),
+    /// Another object of the class did not answer, or refused: answered as it was.
+    Call(CallError),
     /// A watch asked for without `Upgrade: websocket`.
     UpgradeRequired,
 }
@@ -136,6 +154,9 @@ impl Failure {
             Failure::BadRequest(error) => error_response(400, error, false, None),
             Failure::NotFound(error) => error_response(404, error, false, None),
             Failure::Internal(error) => error_response(500, error, false, None),
+            Failure::Call(error) => {
+                error_response(error.status(), &error.to_string(), error.retryable(), error.defer())
+            }
             Failure::UpgradeRequired => error_response(426, UPGRADE_REQUIRED, false, None),
         }
     }
@@ -153,6 +174,7 @@ impl Failure {
         match self {
             Failure::Host(error) => error.to_string(),
             Failure::BadRequest(e) | Failure::NotFound(e) | Failure::Internal(e) => e.clone(),
+            Failure::Call(error) => error.to_string(),
             Failure::UpgradeRequired => UPGRADE_REQUIRED.to_string(),
         }
     }
@@ -194,6 +216,10 @@ impl Host {
             draining: Cell::new(false),
             again: Cell::new(false),
             deliveries: Deliveries::default(),
+            followers: RefCell::new(None),
+            told: Deliveries::default(),
+            held: RefCell::new(None),
+            opening: Cell::new(0),
             floor: Cell::new(None),
             armed: Cell::new(None),
             rows: Rc::default(),
@@ -242,7 +268,10 @@ impl Host {
                 Ok(true) => self.rotation_alarm(started).await,
                 Ok(false) => match self.drain().await {
                     Ok(()) => match self.background().await {
-                        Ok(()) => self.watch_step(started).await,
+                        Ok(()) => {
+                            self.tell_step().await;
+                            self.watch_step(started).await
+                        }
                         failed => failed,
                     },
                     failed => failed,
@@ -311,12 +340,33 @@ impl Host {
                 };
                 ok(&self.rewrite_within(Rc::new(request), wait.min(MAX_READ_WAIT)).await?)
             }
+            (Method::Post, protocol::COMPACT) => {
+                ok(&self.tx(move |db, object| object.compact(db, now))?)
+            }
+            (Method::Get, protocol::COMPACT) => {
+                ok(&self.tx(|db, object| object.compaction_status(db).map(Applied::new))?)
+            }
             (Method::Post, protocol::DELIVER) => {
                 let request: DeliverRequest = body(req).await?;
                 // An unknown or misaddressed object fails the whole delivery, not item by item.
                 self.object()?;
                 // Each delivery that wrote woke the reads waiting here ([`Host::tx`]).
-                ok(&self.receive_all(&request.items, now).await)
+                let answer = self.receive_all(&request.items, now).await;
+                // An instance that stops before this ends answers nothing, and is sent the items
+                // again.
+                self.tell().await;
+                ok(&answer)
+            }
+            (Method::Post, protocol::FOLLOW) => ok(&self.follow(body(req).await?).await?),
+            (Method::Post, protocol::PUSH) => ok(&self.pushed(body(req).await?)?),
+            (Method::Post, protocol::REPORT) => {
+                let report: Report = body(req).await?;
+                self.tx(move |db, object| object.reported(db, &report))?;
+                self.tell().await;
+                ok(&())
+            }
+            (Method::Get, protocol::HOT) => {
+                ok(&self.tx(|db, object| object.hot_status(db).map(Applied::new))?)
             }
             (Method::Post, protocol::DECIDE) => {
                 let request: DecideRequest = body(req).await?;
@@ -336,7 +386,13 @@ impl Host {
                 })?)
             }
             (Method::Get, protocol::READ) => match query.get("after") {
-                None => ok(&self.tx(|db, object| object.read(db).map(Applied::new))?),
+                None => {
+                    self.ask_stale_parts().await?;
+                    let (snapshot, wrote) =
+                        self.tx_wrote(|db, object| object.read(db).map(Applied::new))?;
+                    self.tell_if(wrote).await;
+                    ok(&snapshot)
+                }
                 Some(token) => {
                     let token =
                         Token::decode(token).map_err(|e| Failure::BadRequest(e.to_string()))?;
@@ -408,10 +464,11 @@ impl Host {
                 ok(&self.tx(|db, object| object.run_status(db).map(Applied::new))?)
             }
             (Method::Post, protocol::TOUCH) => {
-                let touched = match self.object_if_any()? {
-                    Some(_) => self.tx(move |db, object| object.touch(db, now))?,
-                    None => false,
+                let (touched, wrote) = match self.object_if_any()? {
+                    Some(_) => self.tx_wrote(move |db, object| object.touch(db, now))?,
+                    None => (false, false),
                 };
+                self.tell_if(wrote).await;
                 ok(&TouchAnswer { touched })
             }
             (Method::Post, protocol::PULL) => {
@@ -440,9 +497,18 @@ impl Host {
         }
     }
 
-    /// Apply delivered `items` in order, each in a transaction of its own (a decision, driven
-    /// in steps of its own), stopping at the first failure.
+    /// Apply delivered `items` in order: at a view key in one transaction, and elsewhere, or if
+    /// that fails, each in a transaction of its own (a decision, driven in steps of its own),
+    /// stopping at the first failure.
     async fn receive_all(&self, items: &[DeliverItem], now: Millis) -> DeliverResponse {
+        if items.len() > 1 && self.object().is_ok_and(|object| object.takes_batches()) {
+            let messages: Vec<Message> = items.iter().map(|item| item.message.clone()).collect();
+            if let Ok(notes) = self.tx(move |db, object| object.receive_batch(db, &messages, now)) {
+                return DeliverResponse {
+                    outcomes: notes.into_iter().map(ItemOutcome::from_note).collect(),
+                };
+            }
+        }
         let mut outcomes = Vec::with_capacity(items.len());
         for item in items {
             let received = match &item.message {
@@ -471,15 +537,22 @@ impl Host {
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
     async fn read_after(&self, token: Rc<Token>, wait: Duration) -> Result<ReadAfter, Failure> {
         let caught_up = self.caught_up_within(token, wait).await?;
-        let snapshot = self.tx(|db, object| object.read(db).map(Applied::new))?;
+        let (snapshot, wrote) = self.tx_wrote(|db, object| object.read(db).map(Applied::new))?;
+        self.tell_if(wrote).await;
         Ok(ReadAfter { snapshot, caught_up })
     }
 
     /// Whether this view key applies what `token` lists within `wait`. Deliveries keep arriving
     /// meanwhile: Durable Objects interleave requests at awaits that are not storage operations,
     /// and each transaction that writes wakes the wait for a re-check ([`Host::tx`]). An
-    /// overflowed token ([`Token::overflowed`]) never catches up: it answers at once.
+    /// overflowed token ([`Token::overflowed`]) never catches up: it answers at once. A split
+    /// view's root asks the partitions the token names, which wait.
     async fn caught_up_within(&self, token: Rc<Token>, wait: Duration) -> Result<bool, Failure> {
+        if self.object()?.root_of().is_some() {
+            let overflowed = token.overflowed();
+            let named = (!overflowed).then_some(token);
+            return Ok(self.ask_parts(named, wait).await? && !overflowed);
+        }
         let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         loop {
             let applied = self.deliveries.next();
@@ -619,6 +692,14 @@ impl Host {
         }
     }
 
+    /// The handlers and keepers [`crate::export_model!`] was given, checked against the model.
+    fn load_handlers(&self, model: &Model) -> Result<Rc<Handlers>, String> {
+        match self.handlers {
+            Some(build) => load_handlers(build, &self.env, model),
+            None => Err("this Worker has no handlers: pass `handlers =` to export_model!".into()),
+        }
+    }
+
     /// Deliver one lane: to an object in one call (it applies the items in order), or to a queue.
     async fn deliver(&self, namespace: &ObjectNamespace, from: &str, lane: &Lane) -> LaneReport {
         let faults = &self.config.faults;
@@ -627,6 +708,9 @@ impl Host {
         let roll = |probability: f64| aimed && roll(probability);
         if roll(faults.fail_delivery) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
+        }
+        if roll(faults.overloaded) {
+            return LaneReport::unavailable(lane, "injected fault: the target is overloaded");
         }
         let model = self.model().ok();
         let target = model.as_ref().and_then(|model| model.parse_target(&lane.target));
@@ -660,25 +744,22 @@ impl Host {
                     report
                 };
             }
-            Some(Target::Sink(_)) => {
+            Some(to @ (Target::Sink(_) | Target::Keeper(_))) => {
                 let Some(model) = model.as_deref() else {
                     return LaneReport::unavailable(lane, "the model did not build");
                 };
-                let handlers = match self.handlers.map(|b| load_handlers(b, &self.env, model)) {
-                    Some(Ok(handlers)) => handlers,
+                let handlers = match self.load_handlers(model) {
+                    Ok(handlers) => handlers,
                     // A deployment mistake: no attempt is spent, and a fixed deploy carries on.
-                    Some(Err(error)) => {
-                        console_error!("{from}: lane {}: {error}", lane.target);
-                        return LaneReport::unavailable(lane, error);
-                    }
-                    None => {
-                        let error = "this Worker has no handlers: pass `handlers =` to \
-                                     export_model!";
+                    Err(error) => {
                         console_error!("{from}: lane {}: {error}", lane.target);
                         return LaneReport::unavailable(lane, error);
                     }
                 };
-                let report = handlers::deliver(&handlers, model, lane).await;
+                let report = match to {
+                    Target::Keeper(_) => compaction::deliver(&handlers, model, lane).await,
+                    _ => handlers::deliver(&handlers, model, lane).await,
+                };
                 return if report.failure.is_none() && roll(faults.lose_ack) {
                     LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
                 } else {
@@ -710,6 +791,9 @@ impl Host {
                 LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
             }
             Ok(response) => LaneReport::from_outcomes(lane, &response.outcomes),
+            Err(error @ CallError::Overloaded(_)) => {
+                LaneReport::unavailable(lane, error.to_string())
+            }
             Err(error) => match error.defer() {
                 Some(wait) => LaneReport::deferred(lane, error.to_string(), wait),
                 None => LaneReport::failed(lane, error.to_string(), error.retryable()),
@@ -724,23 +808,32 @@ impl Host {
         &self,
         work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<T, Failure> {
+        self.tx_wrote(work).map(|(value, _)| value)
+    }
+
+    /// [`Host::tx`], and whether it wrote.
+    fn tx_wrote<T: 'static>(
+        &self,
+        work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
+    ) -> Result<(T, bool), Failure> {
         let (value, wrote) = self.transact(work)?;
         if wrote {
             self.deliveries.applied();
+            self.moved();
             self.push();
         }
-        Ok(value)
+        Ok((value, wrote))
     }
 
     /// Run `work` in one storage transaction, its alarm no later than the earliest socket
-    /// deadline. Returns its value and whether it wrote. Runs no push pass: the pass itself
+    /// deadline, or the next try of a push that failed. Returns its value and whether it wrote. Runs no push pass: the pass itself
     /// runs in these.
     fn transact<T: 'static>(
         &self,
         work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<(T, bool), Failure> {
         let object = self.object()?;
-        let floor = self.watch_floor();
+        let floor = [self.watch_floor(), self.follow_floor()].into_iter().flatten().min();
         let db = self.sql();
         let written = db.written();
         let storage = self.raw_storage()?;
@@ -785,6 +878,13 @@ impl Host {
                  does not refuse what was decided",
                 self.label(),
                 warnings.oversized_parts
+            );
+        }
+        if result.is_ok() && warnings.undecided > 0 {
+            console_warn!(
+                "{}: dropped {} copies of removed events that a rewrite could not decide",
+                self.label(),
+                warnings.undecided
             );
         }
         if let Err(error) = &result {
@@ -896,6 +996,8 @@ impl Host {
         }
         // After archiving: a rewrite waits for a pending segment to seal.
         self.rewrite(archive.as_ref(), started, budget).await?;
+        // After a rewrite, which it waits for; before the garbage a removal leaves.
+        self.compact(archive.as_ref(), started, budget).await?;
         if let Some(archive) = archive.as_ref() {
             while now().saturating_sub(started) < budget {
                 if !self.collect_garbage(archive).await? {
@@ -989,6 +1091,89 @@ impl Host {
         console_error!("{}: rewrite step failed, retrying later: {problem}", self.label());
         let at = now();
         self.tx(move |db, object| object.rewrite_retry_later(db, at))
+    }
+
+    /// Up to `refold_pages` pages of a compaction while time is left: a page is read (an
+    /// archived segment fetched first), handed to the keeper, and then removed. A call that
+    /// fails (an archive read, the keeper) backs the job off, and nothing is removed until it
+    /// succeeds.
+    async fn compact(
+        &self,
+        archive: Option<&R2Archive>,
+        started: Millis,
+        budget: Millis,
+    ) -> Result<(), Failure> {
+        for _ in 0..self.config.limits.refold_pages.max(1) {
+            if now().saturating_sub(started) >= budget {
+                return Ok(());
+            }
+            let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
+            let page = loop {
+                let (at, page) = (now(), fetched.clone());
+                let step = self.tx(move |db, object| {
+                    let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                    object.compact_step(db, page, at)
+                });
+                match step {
+                    Ok(CompactStep::Idle | CompactStep::Done) => return Ok(()),
+                    Ok(CompactStep::More) => break None,
+                    Ok(CompactStep::Keep(page)) => break Some(page),
+                    // Another segment asked for right after one was given: the next page.
+                    Ok(CompactStep::Fetch(_)) if fetched.is_some() => break None,
+                    Ok(CompactStep::Fetch(segment)) => {
+                        let Some(archive) = archive else {
+                            return self.compact_later("archived history, but no archive bound");
+                        };
+                        match archive.get(&segment.key).await {
+                            Ok(bytes) => fetched = Some(Rc::new((segment, bytes))),
+                            Err(error) => return self.compact_later(&error.to_string()),
+                        }
+                    }
+                    Err(Failure::Host(error)) => {
+                        console_error!("{}: compaction failed: {error}", self.label());
+                        let at = now();
+                        return self.tx(move |db, object| object.compact_failed(db, &error, at));
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            };
+            let Some(page) = page else { continue };
+            if let Err(KeepError(error)) = self.keep(&page).await {
+                return self.compact_later(&error);
+            }
+            let at = now();
+            if self.tx(move |db, object| object.compact_removed(db, &page, at))?
+                == CompactStep::Done
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand `page` to the keeper. Injected faults strike it as they do the `keeper:` lane.
+    async fn keep(&self, page: &RemovedPage) -> Result<(), KeepError> {
+        let model = self.model().map_err(|failure| KeepError(failure.describe()))?;
+        let faults = &self.config.faults;
+        let aimed = model
+            .compaction(&page.stream.aggregate)
+            .is_some_and(|kit| faults.aimed_at(&Target::Keeper(kit.name().into()).to_string()));
+        if aimed && roll(faults.fail_delivery) {
+            return Err("injected fault: the keeper failed".into());
+        }
+        let handlers = self.load_handlers(&model).map_err(KeepError)?;
+        compaction::keep(&handlers, &model, page).await?;
+        match aimed && roll(faults.lose_ack) {
+            true => Err("injected fault: acknowledgement lost".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// A call the compaction's step needed failed: the step is taken again later.
+    fn compact_later(&self, problem: &str) -> Result<(), Failure> {
+        console_error!("{}: compaction step failed, retrying later: {problem}", self.label());
+        let (at, problem) = (now(), problem.to_string());
+        self.tx(move |db, object| object.compact_retry_later(db, &problem, at))
     }
 
     /// Up to `rows_per_lane` local steps, oldest first, each in a transaction of its own. A step
@@ -1257,8 +1442,9 @@ impl Host {
         Ok((self.fetch_named(&named, false).await?, plan.own()))
     }
 
-    /// The keys of named subjects `named` (`s:{subject}`), as [`Host::fetch_keys`] fetches
-    /// them. A forgotten subject answers 410, or, with `forgotten_ok`, is listed as forgotten: a
+    /// The keys of subjects `named`, as [`Host::fetch_keys`] fetches them: each `s:{subject}` from
+    /// its key object, and each `o:{instance}` from the instance, for a recall's replacements at
+    /// a view key. A forgotten subject answers 410, or, with `forgotten_ok`, is listed as forgotten: a
     /// rewrite seals under it with a key no one keeps ([`SealKeys::forgotten`]).
     async fn fetch_named(&self, named: &[String], forgotten_ok: bool) -> Result<SealKeys, Failure> {
         let mut keys = SealKeys::default();
@@ -1275,7 +1461,10 @@ impl Host {
                 keys.insert(to, key);
                 continue;
             }
-            let holder = model.object_name(&Address::key(to.strip_prefix("s:").unwrap_or(to)));
+            let holder = match to.strip_prefix("o:") {
+                Some(instance) => instance.to_string(),
+                None => model.object_name(&Address::key(to.strip_prefix("s:").unwrap_or(to))),
+            };
             let stub = namespace
                 .get_by_name(&holder)
                 .map_err(|e| HostError::VaultUnavailable(format!("{holder}: {e}")))?;

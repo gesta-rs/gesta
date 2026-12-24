@@ -23,6 +23,10 @@ first, take each step so that repeating it is harmless, and converge on retry.
 | Pruning a finished saga | The `forget` job, when the saga finishes | One transaction drops every table, and only once the outbox is empty |
 | Archiving a segment | A pending row in `gesta_segments`, with key and checksum | The segment's bytes depend only on its rows, so a second write stores the same bytes |
 | A background refold | The staged state in `gesta_refold`, with how far it got | Each page is one transaction that resumes from the staged position |
+| A roll-up | Nothing: it is one transaction | Asked again with nothing appended since, it answers as before |
+| Removing compacted history | The base, and the `compact` job, in the roll-up's transaction | The keeper takes a page again; the removal checks that the page is still the next one |
+| A recall at a view key | Its row in `gesta_recalls`, with the segments it has yet to change | A segment is changed into a new generation, swapped in once |
+| Telling a relay or a root | Nothing: the state itself is what is sent | A follower keeps what it holds if that is as new; a new instance tells every follower again |
 | An IaC change | The resource's row in an `-ing` status, with its instance id | Providers find what a crashed call made by its derived name; deletes treat "gone" as done |
 
 The details are on [The outbox and delivery](/how-it-works/outbox-and-delivery/),
@@ -92,6 +96,10 @@ transaction, and releases it in the transaction that covers it, so a crash is a 
 answer. The `release` job, which applies an event whose cause never came, is one transaction too.
 Pruning a finished saga runs inside the drain's closing transaction.
 
+Compactions, recalls, relays and split views are crashed the same way, before and after every step
+([Compaction](/how-it-works/compaction/#how-it-is-tested),
+[Relays and split views](/how-it-works/relays-and-split-views/#how-it-is-tested)).
+
 Decisions are crashed the same way.
 `crashes_before_and_after_every_step_converge_to_the_uncrashed_result` crashes a decision over two
 instances, and one over three, before and after each of its steps: each read, the hold, each
@@ -146,5 +154,9 @@ result.
 | A handler's lane advanced before its call returns | 6 tests |
 | A handler's lane moving past a dead-lettered entry | 4 tests |
 | An outage counting an attempt | the outage test: nothing dead-lettered while a database is away |
+| A compaction's removal ignoring a route that is behind | 3 tests and the explorer |
+| A recall dead-lettered like any message | 2 tests |
+| A recall passing over a holder this build does not declare | the test that sends it again from a build that does |
+| A failed push or report never sent again | the follower model, the crash runs and the explorer |
 
 Each milestone's record holds these results; the [roadmap](/project/roadmap/) links them all.

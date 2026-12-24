@@ -1,0 +1,145 @@
+---
+title: Compacting long histories
+description: Choose what a roll-up carries, teach every consumer to start from it, keep the removed events, deploy in the right order, and follow a compaction to its end.
+sidebar:
+  order: 16
+---
+
+This guide adds a [compaction](/concepts/compaction/) to an aggregate that already runs. It follows
+the bank, whose accounts are compacted into one `BroughtForward` event each.
+
+A compaction cannot be undone. Rehearse it on a stage that holds a copy of real data.
+
+## 1. Choose what the roll-up carries
+
+The roll-up must rebuild the aggregate's state, which the instance checks. It should also carry
+what a view or projection you add later will need, which nothing can check.
+
+List what your current consumers take from the events that the state does not hold. A count of
+transactions, the date of the first deposit and the largest withdrawal are gone from history once
+the events are. Existing consumers keep theirs. A consumer added later starts without them, unless
+the state, and so the roll-up, has them.
+
+## 2. Teach every consumer to start from it
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#account-summary-evolve"
+```
+
+The roll-up is an ordinary event, so every `evolve` and `project` of the aggregate handles its kind.
+No consumer that exists today will hear it. Handle it all the same: the next view key you backfill
+will.
+
+Set state from the event, as `AccountSummary` does with the balance. A view that merges several
+instances adds instead: `OwnerBalance` adds the balance to its total.
+
+## 3. Write a keeper
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#keeper"
+```
+
+A keeper gets each page before it is removed, and may get a page again. Name what you write by the
+page's first position, as here, or use `Removed::key()`. If you want nothing kept, use
+`gesta_host::compaction::Discard`.
+
+- **Bound every call.** A keeper that never answers holds its object's alarm.
+- **Escape ids you build names from.** An id may hold a `/`, and `recall` deletes by prefix.
+- **Values stay sealed.** The keeper is handed boxes, so what it stores opens only while the
+  [subject](/concepts/sealed-values/) is not forgotten.
+
+`recall` is called when an instance is rewritten or deleted after a compaction. Deleting what you
+kept is always right. Rewriting it is worth the work only if you read it again.
+
+Hand the keeper to the platform with the handlers:
+
+```rust snippet="examples/bank/bank-worker/src/lib.rs#handlers"
+```
+
+## 4. Declare recalls
+
+If the aggregate has a [rewrite](/concepts/rewriting-history/) or is `.deletable()`, each SQL
+projection of it says how to fix rows whose events are gone:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#accounts-recall"
+```
+
+Register it with `.recalls::<Account>()`. A handler projection implements `RecallHandlerOf` and is
+registered with `Handlers::with_recall`; `HttpHandler` posts the recall to its endpoint. View keys
+need nothing: they hold the events themselves.
+
+Read each rewrite you have again. It must handle the roll-up's event as it handles the others.
+
+## 5. Deploy, then compact
+
+1. **Deploy the event and its handling first**, in every `evolve` and `project`, with the
+   compaction registered without `after_events`. Objects move to a new build one at a time, and an
+   older build cannot read an event it does not know.
+2. **Compact a few instances by hand** and look at them.
+3. **Set `after_events`** and deploy again.
+
+Do not roll back past the first deploy once an instance is compacted. An older build of your code
+cannot fold the roll-up, and a gesta older than 0.4.0 refuses the object.
+
+## 6. Compact one, and follow it
+
+With the admin routes on:
+
+```http
+POST /_gesta/compact/Account/ann.1
+
+{ "version": 1003, "rolled": 1, "base": 1002, "floor": 0 }
+```
+
+The history is rolled up: event 1003 stands for the 1,002 before it. They are removed in the
+background:
+
+```http
+GET /_gesta/compact/Account/ann.1
+
+{ "version": 1003, "base": 1002, "floor": 1002, "removing": false, "removed": 1002, "holders": 4 }
+```
+
+It is done when `floor` reaches `base`. If it stops short, `pinned` says why:
+
+| `pinned` | What holds it | What to do |
+|---|---|---|
+| `view:{Name}`, `projection:{Name}` | that consumer has not been sent every event, or the model no longer has it | let its [backfill](/concepts/backfill/#runs) finish. If you deleted it from the model, [retire](/concepts/compaction/#removal-waits-for-every-consumer) it |
+| `view:{Name}/{key}` | that key is merging a backfill | wait for the run |
+| `outbox`, `held` | a delivery that carries an event has not landed | see what its lane waits for |
+| `keeper` | the keeper has not taken a recall | see the Worker's log |
+
+`error` holds the last failure: what the keeper answered, or why an instance's own roll-up was
+refused.
+
+From Rust, `DomainExt::compact::<BringForward>("ann.1")` sends the first, and
+`Http::compaction_status(&address)` reads the second.
+
+## 7. Choose `after_events`
+
+An instance compacts itself once it holds that many events since its last roll-up. Set it to the
+longest history you are content to refold and backfill: some thousands for most aggregates.
+
+It is not a way to save rows written. Each removed event costs one row, unless it was already
+archived:
+
+| Under `wrangler dev`, one account of 1,002 events | Rows written |
+|---|---|
+| Compacted with every event still local | 1,048 |
+| Compacted with most events in about 40 segments | 386 |
+
+An instance that never commits again never compacts itself. No run compacts every instance of a
+type: ask for those one at a time.
+
+## 8. Test it
+
+```rust snippet="examples/bank/bank-domain/tests/compaction.rs#late-consumer-story"
+```
+
+`Story::compact::<C>(id)` compacts an instance and waits for the removal. Write one story in which
+consumers existed before, one in which `upgrade` adds one after, and one with each rewrite and
+delete you have. `Memory::kept(&stream)` returns what the keeper was handed.
+
+Then let the [explorer](/guides/exploring-schedules/) race a compaction against commands and a late
+consumer:
+
+```rust snippet="examples/bank/bank-domain/tests/compaction.rs#compaction-search"
+```

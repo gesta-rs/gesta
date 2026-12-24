@@ -1,0 +1,135 @@
+---
+title: Relays and split views
+description: How a view key tells its relays and a partition tells its root after each change, why one send covers many changes, and how both repair themselves when a send is lost or an object stops.
+sidebar:
+  order: 17
+---
+
+[Relays and split views](/concepts/hot-keys/) add objects around a view key. Relays sit between the
+key and its watchers. Partitions sit between the sources and the key. Both rest on one mechanism:
+an object that tells its **followers** where it stands.
+
+```text
+sources ─ events ─▶ partition 0 ─┐                 ┌─▶ relay 0 ─ frames ─▶ watchers
+sources ─ events ─▶ partition 1 ─┼─ reports ─▶ root ┤
+sources ─ events ─▶ partition 2 ─┘                 └─▶ relay 1 ─ frames ─▶ watchers
+```
+
+| Object | Name | Holds |
+|---|---|---|
+| A view key, or a split view's root | `{Model}.view:{View}/{key}` | a key: its inbox and state. A root: each partition's last report and the state they combine into |
+| A relay | `{Model}.relay:{View}/{n}/{key}` | no tables: its sockets, and the key's latest state in memory |
+| A partition | `{Model}.part:{View}/{p}/{key}` | what a view key holds, and the number of partitions |
+
+All are instances of the model's one Durable Object class, so neither setting needs a migration.
+
+## Telling followers
+
+An object's **standing** is its [point](/how-it-works/watching/#the-point) (`rev`, `version`,
+`rewrites`), its state, and whether it is merging a backfill. After a change, the object calls each
+follower with its latest standing: a key its relays (a **push**), a partition its root (a
+**report**). `gesta_host::follow` decides whom to call and when, for memory and Cloudflare alike:
+
+- **One send at a time per follower.** The next carries the latest standing. So one send covers
+  every change since the last, and a busy key sends fewer states than it applies events.
+- **The caller waits.** A delivery or an alarm that changed the object ends once each follower has
+  the change, or its send failed. A push may take `GESTA_PUSH_MS` (2,000 ms), a report twice that,
+  because the root pushes to its relays before it answers.
+- **A failed send is tried again** by the object's alarm, after a wait that doubles from 1 s to 5
+  minutes. That alarm is the only row a send writes.
+- **A new instance tells everyone.** Which follower holds what is kept in memory only. An object
+  that stopped between its commit and its sends answered nobody, so its sender retries, and that
+  call sends.
+
+A standing that arrives late is ignored: a follower keeps what it holds if that is newer. Within a
+revision the point only grows. Across revisions the later reading wins.
+
+## Joining a relay
+
+The Worker opens a state watch at one of the key's relays, picked at random. A relay that holds the
+key's standing accepts the socket at once. One that does not **joins**: it calls the key, which
+records it in `gesta_relays` (one row, once) and answers its standing. A watch
+[after a token](/concepts/live-views/#watch-after-a-token) joins too, and the key waits for the token
+as a read does.
+
+A relay plans each socket's frame with the code a key uses, from the cursor in the socket's
+attachment. So a cursor resumes at any relay, and at the key.
+
+A relay holds the standing in memory only. After it hibernates, its sockets are still open, and the
+next push brings the standing back. A push it answers with no sockets, open or opening, ends the
+arrangement: the relay forgets the standing, and the key removes the relay's row. If the relay
+joined again while that push was on its way, the row stays: each join is counted, and the answer
+applies only to the joins it saw.
+
+## Partitions
+
+A source sends its events for a key to partition `hash(stream) mod p`, with the hash the
+[directory](/how-it-works/backfill/) uses. A source always reaches the same partition, so the
+checkpoint and the inbox there hold what they hold at a key: order, and each event once. Backfill,
+archiving, refolds, rewrites and recalls treat a partition as a view key.
+
+That holds only while `p` stays the same. A partition records `p` at its first write, and refuses to
+run under another with `409 SplitChanged`. The root checks each report against its own `p`, and
+against the reports it holds. A root refuses events, and a key that has applied events refuses
+reports, with `409 NotSplit`. None of these is retried: a build that changes the split fails loudly
+in dead letters instead of applying a source's events in two places.
+
+## The root
+
+A report the root holds already is acknowledged and writes nothing. Any other replaces the
+partition's row in `gesta_parts`, combines the states again and adds 1 to the root's version. So a
+root's version counts reports, not events. Its `rewrites` is the sum of its partitions'.
+
+Before the root answers a read it may ask partitions where they stand, and takes each answer as a
+report:
+
+- **After a token**, it asks the partition of each source the token names. The partition waits
+  until it has applied its own sources' events, then answers.
+- **After a `REV` bump**, it asks each partition whose report is of another revision. Until every
+  row is current the root answers `503 Refolding`, never a combination of two revisions.
+
+Every other read is one read of the root's stored state.
+
+## Batches and overload
+
+A delivery to a view key or a partition is applied in one transaction. The state is decoded once,
+folded over the batch and encoded once, and each source's checkpoint is written once: 2 rows an
+event and 2 a batch. If an event fails, the whole batch rolls back, and its events are taken one by
+one, so the one at fault holds back only those after it.
+
+Cloudflare refuses a call to an object that is too busy. The sender takes that as "not yet": it
+counts no attempt, and waits 1 s, doubling to 5 minutes. A call that times out still counts one,
+because it may have landed.
+
+## What it costs
+
+| | Rows written |
+|---|---|
+| A push, or a frame through a relay | 0 |
+| A relay's join | 1, the first time |
+| A report | 0 at the partition, 2 at the root |
+| An event at a partition | as at a view key |
+| A key's first event at a partition | 23, for its tables |
+
+Under `wrangler dev`, 1,000 sources sent 10 events each to one key, 64 at a time. Unsplit, the key
+wrote 4.1 rows an event. With `split(8)`, the partitions wrote 4.1 and the root 0.7: 3,670 of its
+calls wrote, for 10,000 events.
+
+With `relays(4)`, 2,000 watchers were shown a change after 40 to 73 ms (median, over several
+changes). The relays wrote no rows, and each set one alarm, for its sockets' maximum age.
+
+## How it is tested
+
+- **A unit model** (`gesta_host::follow`) runs 2,000 random schedules of changes, sends and joins,
+  each cut into its halves, with lost calls, lost answers and restarts of either side. Every one
+  ends with each watcher at the key's last state.
+- **Crashes** before and after every step of a session with watchers (67 steps, 134 runs) and of one
+  with partitions (85 steps, 170 runs).
+- **The explorer** checks, under every schedule within its bounds, that each state read at a split
+  key combines a prefix of each source's events, that a read after a token shows them, and that a
+  watcher never goes back and ends at the last state.
+- **Rewrites, deletes and recalls** at a split key: once settled, no partition, root or relay holds
+  what was erased.
+- **Conformance** scenarios run a fan-in to an unsplit and a split key and a fan-out over relays, in
+  memory and over HTTP.
+- **Mutation checks**: each rule on this page was broken on purpose, and a named test failed.

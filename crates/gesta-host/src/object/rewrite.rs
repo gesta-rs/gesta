@@ -2,9 +2,10 @@
 //!
 //! A rewrite is accepted into a `gesta_rewrites` row and then runs in steps, each one
 //! transaction, by the `rewrite` job: its history in position order up to the version it was
-//! accepted at (`running`), then the copies of what changed (`copies`), then a refold of the
-//! state from the rewritten history (`refold`), then `done`. A history that is all local and fits
-//! one page runs every step inside the request that sent it.
+//! accepted at (`running`), then, for a compacted instance, every holder of events it removed
+//! (`recall`, [`super::recall`]), then the copies of what changed (`copies`), then a refold of the
+//! state from the rewritten history (`refold`), then `done`. A history that is all local, fits
+//! one page and was never compacted runs every step inside the request that sent it.
 //!
 //! A rewrite that cannot rewrite an event (it moves the event to other view keys, its
 //! replacement is too large or holds a plain value) stops there: what it already rewrote stays,
@@ -13,14 +14,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gesta_core::{
-    Address, Context, Control, DELETE_REWRITE, Json, KitError, Mark, Message, Millis, ObjectKind,
+    Address, Context, Control, DELETE_REWRITE, Json, KitError, Message, Millis, ObjectKind,
     Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
 };
 
+use super::recall::{Recall, Recalling};
 use super::rewritten::Pending;
 use super::{ARCHIVE_RETRY, Applied, Cols, Cursor, Object};
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
-use crate::ingress::{self, SealKeys, SealPlan, Site};
+use crate::ingress::{self, SealKeys, SealPlan};
 use crate::object::HistoryPage;
 use crate::schema::TableGroup;
 use crate::token::Token;
@@ -37,8 +39,10 @@ pub(super) const REWRITE_JOB: &str = "rewrite";
 const WAITING: &str = "waiting";
 /// Rewriting the history, page by page and segment by segment.
 const RUNNING: &str = "running";
+/// Telling the holders of events the instance removed.
+pub(super) const RECALL: &str = "recall";
 /// Rewriting the copies of the changed events still at the source.
-const COPIES: &str = "copies";
+pub(super) const COPIES: &str = "copies";
 /// Folding the rewritten history into a staged state.
 const REFOLD: &str = "refold";
 pub(super) const DONE: &str = "done";
@@ -89,8 +93,10 @@ pub struct SegmentPut {
     changes: Vec<StoredEvent>,
     /// What to tell the view keys of them, staged at the swap.
     notices: Vec<Outgoing>,
-    /// At a view key: the pending rows the generation applied, settled at the swap.
+    /// At a view key: the pending rows and the recalls the generation applied, settled at the
+    /// swap.
     pending: Vec<Pending>,
+    recalls: Vec<Recall>,
 }
 
 impl SegmentPut {
@@ -99,19 +105,28 @@ impl SegmentPut {
         archive::sha256(&self.bytes)
     }
 
-    /// A view key's generation of an inbox segment, applying `pending`.
-    pub(super) fn pass(segment: SegmentRef, bytes: Vec<u8>, pending: Vec<Pending>) -> Self {
-        SegmentPut { segment, bytes, changes: Vec::new(), notices: Vec::new(), pending }
+    /// A view key's generation of an inbox segment, applying `pending` and `recalls`.
+    pub(super) fn pass(
+        segment: SegmentRef,
+        bytes: Vec<u8>,
+        pending: Vec<Pending>,
+        recalls: Vec<Recall>,
+    ) -> Self {
+        SegmentPut { segment, bytes, changes: Vec::new(), notices: Vec::new(), pending, recalls }
     }
 
     pub(super) fn pending(&self) -> &[Pending] {
         &self.pending
     }
+
+    pub(super) fn recalls(&self) -> &[Recall] {
+        &self.recalls
+    }
 }
 
 impl Active {
     /// Whether this is a delete ([`DELETE_REWRITE`]): its pages are read, not rewritten.
-    fn deletes(&self) -> bool {
+    pub(super) fn deletes(&self) -> bool {
         self.rewrite == DELETE_REWRITE
     }
 }
@@ -126,6 +141,10 @@ enum Pass {
     Keys(Vec<String>),
 }
 
+/// The instance's own data key, unless its subject is forgotten, and the row to store if the key
+/// was made now.
+type OwnKey = (Option<DataKey>, Option<(String, Wrapped)>);
+
 /// What a page's replacements are, and what sealing them takes.
 enum Planned {
     Ready { changes: Vec<StoredEvent>, plans: Vec<SealPlan> },
@@ -134,13 +153,13 @@ enum Planned {
 }
 
 /// The rewrite in progress: a `gesta_rewrites` row not yet done or failed.
-struct Active {
-    id: String,
-    rewrite: String,
-    input: Json,
-    state: String,
+pub(super) struct Active {
+    pub(super) id: String,
+    pub(super) rewrite: String,
+    pub(super) input: Json,
+    pub(super) state: String,
     through: u64,
-    cursor: u64,
+    pub(super) cursor: u64,
     changed: u64,
     error: Option<String>,
     /// The refold's staged state, with the `STATE_REV` it was folded under.
@@ -151,7 +170,7 @@ struct Active {
     /// last row of it rewritten.
     copying: Option<String>,
     /// One more than the instance's rewrites before this one ([`Message::Rewritten`]).
-    ordinal: u64,
+    pub(super) ordinal: u64,
 }
 
 impl Object {
@@ -331,7 +350,7 @@ impl Object {
     ) -> Result<Applied<RewriteStep>, HostError> {
         self.guard(|| {
             let kind = self.address.kind;
-            if !matches!(kind, ObjectKind::Aggregate | ObjectKind::View) || !self.exists(conn)? {
+            if !(kind == ObjectKind::Aggregate || kind.folds_view()) || !self.exists(conn)? {
                 return Ok(Applied::new(RewriteStep::Idle));
             }
             self.prepare(conn)?;
@@ -342,7 +361,9 @@ impl Object {
                 _ => return Ok(Applied::new(RewriteStep::Idle)),
             }
             let step = match kind {
-                ObjectKind::View => self.rewrite_pass(conn, fetched, now)?,
+                ObjectKind::View | ObjectKind::Part => {
+                    self.rewrite_pass(conn, fetched, keys, now)?
+                }
                 _ => self.rewrite_once(conn, fetched, keys, now)?,
             };
             Ok(Applied { value: step, alarm: self.next_alarm(conn)? })
@@ -527,6 +548,9 @@ impl Object {
 
     /// How many rewrites of its history this object has folded.
     pub(super) fn rewrites(&self, conn: &dyn SqlConn) -> Result<u64, HostError> {
+        if self.root_of().is_some() {
+            return self.parts_rewrites(conn);
+        }
         let rows = conn.query("SELECT rewrites FROM gesta_meta WHERE id = 1", &[])?;
         rows.first().map_or(Ok(0), |row| Cols::new(row, "meta").u64(0))
     }
@@ -539,9 +563,10 @@ impl Object {
     }
 
     /// Whether the rewrite can run to its end inside the request: the history is all local and
-    /// one page, and its copies at the source are one page.
+    /// one page, its copies at the source are one page, and it was never compacted: nothing the
+    /// instance removed is to be recalled.
     fn fits_inline(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
-        if self.segment_count(conn, Log::Events)? > 0 {
+        if self.segments_after(conn, Log::Events, 0)? > 0 || self.base(conn)? > 0 {
             return Ok(false);
         }
         let rows = conn.query(
@@ -568,7 +593,7 @@ impl Object {
         Ok(())
     }
 
-    fn set_rewrite(
+    pub(super) fn set_rewrite(
         &self,
         conn: &dyn SqlConn,
         active: &Active,
@@ -599,7 +624,8 @@ impl Object {
         match active.state.as_str() {
             WAITING => self.rewrite_waiting(conn, &active),
             RUNNING => self.rewrite_history(conn, &active, fetched, keys, now),
-            COPIES => self.rewrite_copies(conn, &active, now),
+            RECALL => self.rewrite_recall(conn, &active, now),
+            COPIES => self.rewrite_copies(conn, &active, keys, now),
             REFOLD => self.rewrite_refold(conn, &active, fetched, now),
             other => Err(HostError::corrupt(format!("rewrite {} is {other}", active.id))),
         }
@@ -625,7 +651,13 @@ impl Object {
         Ok(RewriteStep::More)
     }
 
-    /// The next page of history, or on to the copies once it reaches `through`.
+    /// Where a rewrite goes after its history: the recall, for a compacted instance, or the
+    /// copies. The cursor of either is a row id.
+    fn after_history(&self, conn: &dyn SqlConn) -> Result<&'static str, HostError> {
+        Ok(if self.base(conn)? > 0 { RECALL } else { COPIES })
+    }
+
+    /// The next page of history, or on to the recall or the copies once it reaches `through`.
     fn rewrite_history(
         &self,
         conn: &dyn SqlConn,
@@ -635,8 +667,7 @@ impl Object {
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         if active.cursor >= active.through {
-            // The copies step's cursor is a row id.
-            self.set_rewrite(conn, active, COPIES, 0)?;
+            self.set_rewrite(conn, active, self.after_history(conn)?, 0)?;
             return Ok(RewriteStep::More);
         }
         let entries = match self.history_page(conn, active.cursor, self.page_rows())? {
@@ -734,6 +765,7 @@ impl Object {
             changes,
             notices,
             pending: Vec::new(),
+            recalls: Vec::new(),
         }))
     }
 
@@ -757,7 +789,8 @@ impl Object {
         Ok(())
     }
 
-    /// The rewrite stops at an event: it goes on to its copies, and ends failed. A segment
+    /// The rewrite stops at an event: it goes on as after its last page, and ends failed. What
+    /// the instance removed came before every event it holds, so it is recalled. A segment
     /// generation written and not swapped in is garbage.
     fn stop_rewrite(
         &self,
@@ -774,7 +807,7 @@ impl Object {
             TableGroup::Rewrites,
             "UPDATE gesta_rewrites SET state = ?2, error = ?3, pending_key = NULL, cursor = 0
              WHERE id = ?1",
-            &[active.id.as_str().into(), COPIES.into(), error.into()],
+            &[active.id.as_str().into(), self.after_history(conn)?.into(), error.into()],
         )?;
         Ok(())
     }
@@ -791,7 +824,7 @@ impl Object {
     ) -> Result<Applied<RewriteStep>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            if self.address.kind == ObjectKind::View {
+            if self.address.kind.folds_view() {
                 let step = self.pass_swap(conn, put, now)?;
                 return Ok(Applied { value: step, alarm: self.next_alarm(conn)? });
             }
@@ -859,7 +892,7 @@ impl Object {
     ) -> Result<Applied<()>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            if self.address.kind == ObjectKind::View {
+            if self.address.kind.folds_view() {
                 self.give_up_pass(conn)?;
                 return Ok(Applied { value: (), alarm: self.next_alarm(conn)? });
             }
@@ -869,6 +902,7 @@ impl Object {
             let error = format!("the rewrite panicked: {panic}");
             match active.state.as_str() {
                 WAITING | RUNNING => self.stop_rewrite(conn, &active, &error, now)?,
+                RECALL => self.recall_panicked(conn, &active, &error)?,
                 _ => {
                     self.change_in(
                         conn,
@@ -975,9 +1009,8 @@ impl Object {
         Ok(Planned::Ready { changes, plans })
     }
 
-    /// Seal each replacement's plain values, as a command's are sealed at ingress. A subject
-    /// that was forgotten gets a key made for the one value and dropped at once: the box never
-    /// opens. Returns the own key made for them, to store with them.
+    /// Seal each replacement's plain values ([`Object::seal_replacement`]). Returns the own key
+    /// made for them, to store with them.
     fn seal_changes(
         &self,
         conn: &dyn SqlConn,
@@ -986,41 +1019,33 @@ impl Object {
         plans: &[SealPlan],
         keys: &SealKeys,
     ) -> Result<Option<(String, Wrapped)>, HostError> {
+        let (own, made) = match plans.iter().any(SealPlan::own) {
+            false => (None, None),
+            true => self.own_key(conn)?,
+        };
+        for (new, plan) in changes.iter_mut().zip(plans).filter(|(_, plan)| plan.seals()) {
+            self.seal_replacement(&active.id, &self.name, own.as_ref(), new, plan, keys)?;
+        }
+        Ok(made)
+    }
+
+    /// The instance's own data key, `None` once its subject is forgotten; made now if it has
+    /// none, and then also returned as the row to store with what it seals.
+    fn own_key(&self, conn: &dyn SqlConn) -> Result<OwnKey, HostError> {
         let vault = self.unlocked()?;
         let model = self.model.name();
         let own = format!("o:{}", self.name);
-        let mut made = None;
-        let own_key = match plans.iter().any(SealPlan::own) {
-            false => None,
-            true => match self.key_row(conn, &own)? {
-                Some(KeyAnswer::Forgotten) => None,
-                Some(KeyAnswer::Key(wrapped)) => Some(vault.roots().unwrap(&wrapped, model, &own)?),
-                Some(KeyAnswer::Absent) | None => {
-                    let key = DataKey::generate(model, &own, vault.entropy())?;
-                    let wrapped = vault.roots().wrap(&key, model, &own, vault.entropy())?;
-                    made = Some((own.clone(), wrapped));
-                    Some(key)
-                }
-            },
-        };
-        for (new, plan) in changes.iter_mut().zip(plans).filter(|(_, plan)| plan.seals()) {
-            let place = format!("{}\0{}\0{}", self.name, active.id, new.seq);
-            let mut sealing = keys.clone();
-            if plan.own() {
-                let key = match &own_key {
-                    Some(key) => key.clone(),
-                    None => DataKey::discarded(model, &own, &place, vault.entropy())?,
-                };
-                sealing.insert("own", key);
+        Ok(match self.key_row(conn, &own)? {
+            Some(KeyAnswer::Forgotten) => (None, None),
+            Some(KeyAnswer::Key(wrapped)) => {
+                (Some(vault.roots().unwrap(&wrapped, model, &own)?), None)
             }
-            for to in plan.named().filter(|to| keys.is_forgotten(to)) {
-                sealing.insert(to, DataKey::discarded(model, to, &place, vault.entropy())?);
+            Some(KeyAnswer::Absent) | None => {
+                let key = DataKey::generate(model, &own, vault.entropy())?;
+                let wrapped = vault.roots().wrap(&key, model, &own, vault.entropy())?;
+                (Some(key), Some((own, wrapped)))
             }
-            let command_id = format!("{}\0{}", active.id, new.seq);
-            let site = Site { model, object: &self.name, command_id: &command_id };
-            ingress::seal(&mut new.payload, &site, &sealing, vault.entropy())?;
-        }
-        Ok(made)
+        })
     }
 
     /// What to tell of the events a step changed: each view key the old version of a changed
@@ -1054,6 +1079,10 @@ impl Object {
             Some(Cursor::Lagging { through }) => seq <= *through,
             None => false,
         };
+        // Nor was a route sent what a roll-up stands for there, or a roll-up of what it was sent.
+        let bases = self.route_bases(conn)?;
+        let sent =
+            |route: &str, event: &StoredEvent| sent(route, event.seq) && bases.hears(route, event);
         let kit = self.aggregate_kit()?;
         let dead = self.dead_projections(conn)?;
         let source = self.stream()?;
@@ -1065,7 +1094,7 @@ impl Object {
                 continue;
             }
             for fix in kit.rewrite_projections(&self.address.key, old, new.copied())? {
-                if !sent(&Route::projection(&fix.projection), old.seq)
+                if !sent(&Route::projection(&fix.projection), old)
                     || dead.contains(&(fix.projection.clone(), old.seq))
                 {
                     continue;
@@ -1082,7 +1111,7 @@ impl Object {
                 });
             }
             for projection in kit.handlers() {
-                if !sent(&Route::projection(projection), old.seq)
+                if !sent(&Route::projection(projection), old)
                     || dead.contains(&(projection.to_string(), old.seq))
                 {
                     continue;
@@ -1100,8 +1129,7 @@ impl Object {
                 });
             }
             for target in kit.view_keys(&self.address.key, old)? {
-                let route = target.split_once('/').map_or(target.as_str(), |(route, _)| route);
-                if !sent(route, old.seq) {
+                if !sent(&Route::view(&view_target(&target)?.name), old) {
                     continue;
                 }
                 let (entries, dropped) = told.entry(target).or_default();
@@ -1147,10 +1175,7 @@ impl Object {
         entries: Vec<StoredEvent>,
         dropped_through: Option<u64>,
     ) -> Result<Vec<Outgoing>, HostError> {
-        let Some(empty) = self.notice(source, active, target, Vec::new(), dropped_through, false)
-        else {
-            return Ok(Vec::new());
-        };
+        let empty = self.notice(source, active, target, Vec::new(), dropped_through, false)?;
         let base = serde_json::to_string(&empty.message).map_err(HostError::corrupt)?.len();
         let limit = self.limits.max_message_bytes;
         let mut runs: Vec<Vec<StoredEvent>> = Vec::new();
@@ -1167,18 +1192,18 @@ impl Object {
         }
         runs.push(run);
         let last = runs.len().saturating_sub(1);
-        Ok(runs
-            .into_iter()
+        runs.into_iter()
             .enumerate()
-            .filter_map(|(at, run)| {
+            .map(|(at, run)| {
                 let dropped = dropped_through.filter(|_| at == last);
                 self.notice(source, active, target, run, dropped, false)
             })
-            .collect())
+            .collect()
     }
 
-    /// A notice of rewrite `active` to view key `target` (`view:{View}/{key}`).
-    fn notice(
+    /// A notice of rewrite `active` to view key or partition `target`
+    /// ([`Address::view_target`]).
+    pub(super) fn notice(
         &self,
         source: &StreamId,
         active: &Active,
@@ -1186,10 +1211,9 @@ impl Object {
         entries: Vec<StoredEvent>,
         dropped_through: Option<u64>,
         done: bool,
-    ) -> Option<Outgoing> {
-        let (view, key) = target.strip_prefix("view:")?.split_once('/')?;
-        Some(Outgoing {
-            target: Target::Object(Address::view(view, key)),
+    ) -> Result<Outgoing, HostError> {
+        Ok(Outgoing {
+            target: Target::Object(view_target(target)?),
             message: Message::Rewritten {
                 source: source.clone(),
                 rewrite: active.id.clone(),
@@ -1203,19 +1227,19 @@ impl Object {
 
     /// Stage `notices` in their keys' lanes, and remember each key, to tell it when the rewrite
     /// is done.
-    fn stage_notices(
+    pub(super) fn stage_notices(
         &self,
         conn: &dyn SqlConn,
         notices: &[Outgoing],
         now: Millis,
     ) -> Result<(), HostError> {
         for notice in notices {
-            if let Target::Object(address) = &notice.target {
+            if let Some(target) = notice.target.object().and_then(Address::view_target) {
                 self.ensure(conn, TableGroup::Rewrites)?;
                 conn.exec(
                     "INSERT INTO gesta_rewrite_reached (target) VALUES (?1)
                      ON CONFLICT (target) DO NOTHING",
-                    &[Mark::view_target(&address.name, &address.key).into()],
+                    &[target.into()],
                 )?;
             }
         }
@@ -1224,7 +1248,7 @@ impl Object {
 
     /// Stage `messages` in the outbox. The drain is due only if one can go now: a lane whose
     /// head the hold keeps back waits for its end, which makes the drain due anyway.
-    fn stage(
+    pub(super) fn stage(
         &self,
         conn: &dyn SqlConn,
         messages: &[Outgoing],
@@ -1263,14 +1287,16 @@ impl Object {
     }
 
     /// Rewrite a page of the copies of what changed still at the source, table by table; then
-    /// refold. A rewrite that changed nothing ends here.
+    /// refold. A rewrite that changed nothing ends here, unless it recalled: the holders have yet
+    /// to hear that it is done, and a copy here may be of an event removed.
     fn rewrite_copies(
         &self,
         conn: &dyn SqlConn,
         active: &Active,
+        keys: &SealKeys,
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
-        if active.changed == 0 {
+        if active.changed == 0 && self.base(conn)? == 0 {
             return self.finish_rewrite(conn, active, now);
         }
         let table = active.copying.as_deref().unwrap_or(COPY_TABLES[0]);
@@ -1288,23 +1314,46 @@ impl Object {
             false => Vec::new(),
         };
         let stream = self.stream()?;
+        let removed = Recall {
+            id: 0,
+            source: stream.clone(),
+            rewrite: active.id.clone(),
+            name: active.rewrite.clone(),
+            input: active.input.clone(),
+            through: self.floor(conn)?,
+        };
+        let (keys, made) = match removed.through > 0 && self.model.vault().is_some() {
+            true => self.with_own_key(conn, keys)?,
+            false => (keys.clone(), None),
+        };
+        let mut recalling = Recalling::new(&keys);
         let mut last = active.cursor;
-        let mut done = Vec::new();
+        let (mut done, mut changed) = (Vec::new(), Vec::new());
         for row in &rows {
             let cols = Cols::new(row, "copy");
             last = cols.u64(0)?;
             if table == REACHED {
-                done.extend(self.notice(&stream, active, cols.str(1)?, Vec::new(), None, true));
+                done.push(self.notice(&stream, active, cols.str(1)?, Vec::new(), None, true)?);
                 continue;
             }
             let mut message: Message = cols.decode(1)?;
-            if self.rewrite_copy(conn, active, &stream, &mut message)? {
+            if self.rewrite_copy(conn, active, &removed, &mut recalling, &mut message)? {
                 let body = serde_json::to_string(&message).map_err(HostError::corrupt)?;
-                conn.exec(
-                    &format!("UPDATE {table} SET body = ?2 WHERE id = ?1"),
-                    &[SqlValue::int(last), body.into()],
-                )?;
+                changed.push((last, body));
             }
+        }
+        if let Some(fetch) = recalling.fetch() {
+            return Ok(fetch);
+        }
+        if let Some((to, wrapped)) = made.filter(|_| recalling.sealed_own) {
+            self.insert_key(conn, &to, &wrapped)?;
+        }
+        self.recalled_with(&recalling);
+        for (id, body) in changed {
+            conn.exec(
+                &format!("UPDATE {table} SET body = ?2 WHERE id = ?1"),
+                &[SqlValue::int(id), body.into()],
+            )?;
         }
         self.stage(conn, &done, now)?;
         let id = active.id.as_str();
@@ -1327,24 +1376,51 @@ impl Object {
                 "UPDATE gesta_rewrites SET state = ?2, cursor = ?3, copying = NULL,
                      state_json = NULL
                  WHERE id = ?1",
-                &[id.into(), REFOLD.into(), SqlValue::int(self.floor(conn)?)],
+                &[id.into(), REFOLD.into(), SqlValue::int(self.fold_start(conn)?)],
             )?,
         };
         Ok(RewriteStep::More)
     }
 
+    /// `keys`, and the instance's own key as a recall names it (`o:{instance}`), with the row to
+    /// store if it was made now.
+    fn with_own_key(
+        &self,
+        conn: &dyn SqlConn,
+        keys: &SealKeys,
+    ) -> Result<(SealKeys, Option<(String, Wrapped)>), HostError> {
+        let (own, made) = self.own_key(conn)?;
+        let mut keys = keys.clone();
+        let to = format!("o:{}", self.name);
+        match own {
+            Some(key) => keys.insert(to, key),
+            None => keys.forgotten(to),
+        }
+        Ok((keys, made))
+    }
+
     /// Put the rewritten version of the event `message` carries in its place, if the rewrite
-    /// changed it; a projection batch is projected again from it. Whether it changed.
+    /// changed it; a projection batch is projected again from it. An event the instance removed
+    /// (`removed`: a dead letter's) has no change recorded, so the rewrite is applied to the copy
+    /// itself; a projection batch of one can no longer be made again, and is left empty. Whether
+    /// it changed.
     fn rewrite_copy(
         &self,
         conn: &dyn SqlConn,
         active: &Active,
-        stream: &StreamId,
+        removed: &Recall,
+        recalling: &mut Recalling<'_>,
         message: &mut Message,
     ) -> Result<bool, HostError> {
+        let stream = &removed.source;
         if let Message::Project { projection, source, seq, statements, rewritten, .. } = message
             && source == stream
         {
+            if *seq <= removed.through && !rewritten.contains(&active.id) {
+                statements.clear();
+                rewritten.push(active.id.clone());
+                return Ok(true);
+            }
             return self.project_again(conn, active, projection, *seq, statements, rewritten);
         }
         let event = match message {
@@ -1364,6 +1440,12 @@ impl Object {
             }
             *event = event.dropped();
             return Ok(true);
+        }
+        if event.seq <= removed.through {
+            let new = self.recall_event(removed, event, recalling)?;
+            let changed = new.is_some();
+            *event = new.unwrap_or_else(|| event.clone());
+            return Ok(changed);
         }
         let rows = self.query_in(
             conn,
@@ -1448,7 +1530,7 @@ impl Object {
         let staged = active.staged.as_ref().filter(|staged| staged["rev"] == rev);
         let (state, cursor) = match staged {
             Some(staged) => (staged["state"].clone(), active.cursor),
-            None => (kit.initial()?, self.floor(conn)?),
+            None => (kit.initial()?, self.fold_start(conn)?),
         };
         if cursor >= active.through {
             conn.exec(
@@ -1490,8 +1572,8 @@ impl Object {
 
     /// A delete's last transaction: every event at or below `through` goes (its rows; its
     /// segments, queued as garbage), the floor rises to `through`, the state is `initial()`
-    /// again, receipts and timers go, and the instance's own subject is forgotten. The version
-    /// stays.
+    /// again, receipts and timers go, the holders of what it removed are forgotten (if each was
+    /// told), and so is the instance's own subject. The version stays.
     fn finish_delete(
         &self,
         conn: &dyn SqlConn,
@@ -1528,6 +1610,18 @@ impl Object {
             "DELETE FROM gesta_outbox WHERE lane LIKE ?1",
             &[format!("{}%", super::TIMER).into()],
         )?;
+        // A delete that could not tell every holder keeps them, and the base the keeper is told
+        // through: the next delete tells them again.
+        if active.error.is_none() {
+            self.change_in(conn, TableGroup::Compaction, "DELETE FROM gesta_holders", &[])?;
+            // Nothing is left of the roll-up either.
+            self.change_in(
+                conn,
+                TableGroup::Compaction,
+                "UPDATE gesta_compaction SET base = 0, rolled = 0, refused = 0, error = NULL",
+                &[],
+            )?;
+        }
         if self.model.vault().is_some() {
             self.tombstone(conn, &format!("o:{}", self.name), now)?;
         }
@@ -1560,10 +1654,9 @@ impl Object {
             "SELECT target FROM gesta_rewrite_reached",
             &[],
         )? {
-            let target = Cols::new(row, "reached").str(0)?.to_string();
-            if let Some((view, key)) = target.strip_prefix("view:").and_then(|t| t.split_once('/'))
-            {
-                token.add_rewrite(view, key, &stream, &active.id);
+            let reached = Address::parse_view_target(Cols::new(row, "reached").str(0)?);
+            if let Some(key) = reached.map(|reached| reached.viewed()) {
+                token.add_rewrite(&key.name, &key.key, &stream, &active.id);
             }
         }
         self.change_in(
@@ -1587,6 +1680,8 @@ impl Object {
         self.schedule_drain(conn, now)?;
         // A rewrite run's poke reports, in this transaction.
         self.settle_pokes(conn, now)?;
+        // A compaction waited for the history to stand still.
+        self.wake_compaction(conn, now)?;
         Ok(RewriteStep::Done)
     }
 }
@@ -1600,4 +1695,11 @@ fn upto(mut entries: Vec<HistoryEntry>, through: u64) -> Vec<HistoryEntry> {
 /// Whether `error`, met storing a replacement, stops the rewrite rather than waiting for a retry.
 fn stops(error: &HostError) -> bool {
     matches!(error, HostError::TooLarge { .. } | HostError::Unsealed { .. } | HostError::Sealed(_))
+}
+
+/// The view key or partition that `target` names. A copy whose holder cannot be told fails the
+/// rewrite: it is never passed over.
+pub(super) fn view_target(target: &str) -> Result<Address, HostError> {
+    Address::parse_view_target(target)
+        .ok_or_else(|| HostError::corrupt(format!("view target {target}")))
 }

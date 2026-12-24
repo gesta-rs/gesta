@@ -53,6 +53,8 @@ const LAZY: &[(&str, &[&str])] = &[
     ("decisions", &["gesta_decisions", "gesta_intents"]),
     ("rewrites", &["gesta_rewrite_changes", "gesta_rewrite_reached", "gesta_rewrites"]),
     ("backfill", &["gesta_fed", "gesta_pokes"]),
+    ("compaction", &["gesta_compaction", "gesta_holders", "gesta_route_base"]),
+    ("recalls", &["gesta_recall_segments", "gesta_recalls"]),
     (
         "merge",
         &[
@@ -78,8 +80,17 @@ const LAZY: &[(&str, &[&str])] = &[
 /// The lazy groups a kind may create.
 fn lazy(kind: &str) -> &'static [&'static str] {
     match kind {
-        "agg" => &["keys", "key_floor", "archive", "refold", "decisions", "rewrites", "backfill"],
-        "view" => &["park", "archive", "refold", "merge", "heard"],
+        "agg" => &[
+            "keys",
+            "key_floor",
+            "archive",
+            "refold",
+            "decisions",
+            "rewrites",
+            "backfill",
+            "compaction",
+        ],
+        "view" => &["park", "archive", "refold", "merge", "heard", "recalls"],
         "policy" | "saga" => &["park"],
         "dir" | "run" => &["close"],
         "key" => &["key_floor"],

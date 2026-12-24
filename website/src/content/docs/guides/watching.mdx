@@ -120,6 +120,14 @@ events watches of view keys are off too, until `Router::watch_view_events(hook)`
 hook gets the request, the view's name and the key. A view key's state watch needs no hook: it
 shows what a read shows. The bank enables none.
 
+## Many watchers
+
+An object refuses a socket past `GESTA_WATCH_MAX_SOCKETS`. A view declared with
+[`.relays(n)`](/concepts/hot-keys/#relays-carry-a-key-to-more-watchers) spreads its state watches over
+`n` objects, and the client changes nothing. Each connect is given a relay at random, so one refused
+with 503 may succeed at its next try. [Scaling a view](/guides/scaling-a-view/) says how many relays
+to declare.
+
 ## In tests
 
 `Memory` implements `Watch` too: code written against `Watch` runs in a test and against a Worker

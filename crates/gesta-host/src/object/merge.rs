@@ -62,7 +62,7 @@ impl Object {
     /// the last is applied.
     pub fn merge_buffer(&self, conn: &dyn SqlConn) -> Result<u64, HostError> {
         self.guard(|| {
-            if self.address.kind != ObjectKind::View || !self.exists(conn)? {
+            if !self.address.kind.folds_view() || !self.exists(conn)? {
                 return Ok(0);
             }
             self.prepare(conn)?;
@@ -94,21 +94,24 @@ impl Object {
 
     /// Whether reads of this view key see a prefix: it waits for, or is merging, history.
     pub(super) fn merging(&self, conn: &dyn SqlConn) -> Result<bool, HostError> {
-        if self.address.kind != ObjectKind::View {
+        if self.root_of().is_some() {
+            return self.parts_merging(conn);
+        }
+        if !self.address.kind.folds_view() {
             return Ok(false);
         }
         Ok(matches!(self.merge_state(conn)?.as_deref(), Some(WAITING | MERGING)))
     }
 
     /// The route target this view key belongs to.
-    fn view_target(&self) -> String {
+    fn route_target(&self) -> String {
         format!("view:{}", self.address.name)
     }
 
     /// Whether this object is a key of a merge view: one not keyed by source.
     pub(super) fn is_merge_key(&self) -> bool {
-        self.address.kind == ObjectKind::View
-            && self.model.plan(&self.view_target()).is_some_and(|plan| plan.path == Path::Merge)
+        self.address.kind.folds_view()
+            && self.model.plan(&self.route_target()).is_some_and(|plan| plan.path == Path::Merge)
     }
 
     /// Wake a merging key's job: what it waits for may have arrived.
@@ -297,7 +300,7 @@ impl Object {
             "UPDATE gesta_merging SET hot = 1 WHERE id = 1 AND hot = 0 RETURNING hot",
             &[],
         )?;
-        let Some(run) = Address::run(&self.view_target()) else { return Ok(Vec::new()) };
+        let Some(run) = Address::run(&self.route_target()) else { return Ok(Vec::new()) };
         if first.is_empty() {
             return Ok(Vec::new());
         }
@@ -311,7 +314,7 @@ impl Object {
         Outgoing {
             target: Address::aggregate(source.aggregate.as_str(), source.id.as_str()).into(),
             message: Message::Control {
-                control: Control::Merged { target: self.view_target(), key: self.name.clone() },
+                control: Control::Merged { target: self.route_target(), key: self.name.clone() },
             },
         }
     }
@@ -329,7 +332,7 @@ impl Object {
         now: Millis,
     ) -> Result<Applied<MergeStep>, HostError> {
         self.guard(|| {
-            if self.address.kind != ObjectKind::View || !self.exists(conn)? {
+            if !self.address.kind.folds_view() || !self.exists(conn)? {
                 return Ok(Applied::new(MergeStep::Idle));
             }
             self.prepare(conn)?;
@@ -431,7 +434,7 @@ impl Object {
         let source =
             StreamId::parse(cols.str(0)?).ok_or_else(|| HostError::corrupt("a feed's source"))?;
         Ok(Some(Blocked::Pull(PullRequest {
-            target: self.view_target(),
+            target: self.route_target(),
             key: self.name.clone(),
             source,
             after: cols.u64(1)?,
@@ -533,6 +536,9 @@ impl Object {
                 },
             };
             let kit = self.aggregate_kit()?;
+            let bases = self.route_bases(conn)?;
+            let routes = self.tracked_routes()?;
+            let route = routes.iter().find(|route| route.target == request.target);
             let mut events = Vec::new();
             let mut reached = after;
             for entry in entries {
@@ -540,7 +546,11 @@ impl Object {
                     break;
                 }
                 let event = kit.upcast(entry.event)?;
-                for outgoing in kit.route(&request.target, &self.address.key, &event)? {
+                let routed = match route {
+                    Some(route) => self.routed_to(&bases, route, &event)?,
+                    None => Vec::new(),
+                };
+                for outgoing in routed {
                     if self.model.target_name(&outgoing.target) == request.key
                         && let Message::Event { event, .. } = outgoing.message
                     {
@@ -608,18 +618,41 @@ impl Object {
         events: &[Arriving],
         now: Millis,
     ) -> Result<Applied<Note>, HostError> {
+        let applied = self.apply_each(conn, kit, events, now)?;
+        let mut notes = applied.value.into_iter();
+        let note = notes.find(|note| *note != Note::Duplicate).unwrap_or(Note::Duplicate);
+        Ok(Applied { value: note, alarm: applied.alarm })
+    }
+
+    /// As [`Object::apply_events`]. Returns what became of each event: applied (or dead-lettered
+    /// here), parked, or a duplicate.
+    pub(super) fn apply_each(
+        &self,
+        conn: &dyn SqlConn,
+        kit: &dyn ConsumerKit,
+        events: &[Arriving],
+        now: Millis,
+    ) -> Result<Applied<Vec<Note>>, HostError> {
         self.check_storage(conn)?;
         let mut current = self.load_consumer(conn, kit)?;
         let before = current.state.clone();
         let mut staged = Staged::default();
+        let mut notes = Vec::with_capacity(events.len());
         for (source, event, marks, group) in events {
+            let (applied, parked, dead) = (staged.applied, staged.parked, staged.dead);
             let group = group.as_ref();
             self.place(conn, kit, &mut current, &mut staged, source, event, marks, group, now)?;
+            notes.push(match () {
+                () if staged.applied > applied || staged.dead > dead => Note::Applied,
+                () if staged.parked > parked => Note::Parked,
+                () => Note::Duplicate,
+            });
         }
         if staged.applied > 0 {
             self.release_parked(conn, kit, &mut current, &mut staged, now)?;
         }
-        self.finish_applying(conn, &current, &before, staged, now)
+        let applied = self.finish_applying(conn, &current, &before, staged, now)?;
+        Ok(Applied { value: notes, alarm: applied.alarm })
     }
 }
 
@@ -646,7 +679,7 @@ impl Object {
             let (cursor, until, more) = (cols.u64(0)?, cols.u64(1)?, cols.u64(2)? == 1);
             if more && cursor < span.last {
                 return Ok(Err(Blocked::Pull(PullRequest {
-                    target: self.view_target(),
+                    target: self.route_target(),
                     key: self.name.clone(),
                     source: span.stream.clone(),
                     after: cursor,

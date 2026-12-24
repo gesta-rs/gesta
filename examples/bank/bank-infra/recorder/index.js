@@ -1,7 +1,8 @@
 // The bank's recorder: the store `Feed` (and the late build's `Audit`) posts every account event
 // to, kept by entry key in one Durable Object. It answers:
-//   POST /entries                 a batch from gesta's HTTP handler: {"projection", "entries"} or
-//                                 {"projection", "rewrites"}; 422 if a key in it is refused;
+//   POST /entries                 a batch from gesta's HTTP handler: {"projection", "entries"},
+//                                 {"projection", "rewrites"} or {"projection", "recall"}; 422 if
+//                                 a key in it is refused;
 //   GET  /entries?stream=S&projection=P
 //                                 S's entries from projection P (default Feed), in the order they
 //                                 first arrived;
@@ -116,7 +117,24 @@ export class Recorder {
         );
       }
     }
+    if (body.recall) this.recall(body.projection, body.recall);
     return Response.json({ written: entries.length, rewritten: rewrites.length });
+  }
+
+  // A rewrite or a delete of an account whose history was compacted, for the entries of the events
+  // it no longer holds. A delete drops them. A rewrite cannot be run here: any rewrite drops the
+  // notes still plain, which is what the bank's rewrites are for.
+  recall(projection, { stream, through, name }) {
+    const which = "projection = ? AND stream = ? AND seq <= ?";
+    if (name === "$delete") {
+      this.exec(`DELETE FROM entries WHERE ${which}`, projection, stream, through);
+    } else {
+      this.exec(
+        `UPDATE entries SET event = json_remove(event, '$.note')
+         WHERE ${which} AND json_type(event, '$.note') = 'text'`,
+        projection, stream, through,
+      );
+    }
   }
 }
 

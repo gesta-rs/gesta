@@ -13,14 +13,16 @@ use gesta_core::{
     ObjectKind, Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
 };
 use gesta_host::{
-    Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, Cursor, DeadLetter,
-    DiscoverStep, HistoryEntry, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport,
-    Limits, LocalStep, MergeStep, Note, Object, ProjectionRead, ProjectionStatus, PullAnswer,
-    PullRequest, PullStep, ReadAfter, Receipt, RefoldStep, Resume, RevealError, RewriteRequest,
-    RewriteResponse, RewriteStep, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn,
-    SqlValue, Token, TokenKeys, Work,
+    Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, CompactStep,
+    Compacted, CompactionStatus, Cursor, DeadLetter, DiscoverStep, HistoryEntry, HistoryPage,
+    HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, Limits, LocalStep, MergeStep, Note,
+    Object, ProjectionRead, ProjectionStatus, PullAnswer, PullRequest, PullStep, ReadAfter,
+    Receipt, RefoldStep, RemovedPage, Resume, RevealError, RewriteRequest, RewriteResponse,
+    RewriteStep, RunStatus, SealKeys, SegmentPlan, SegmentRef, Snapshot, SqlConn, SqlValue, Token,
+    TokenKeys, Work,
+    compaction::{self, KeepError},
     handlers::{self, Handlers},
-    projections,
+    ingress, projections,
     projections::Schema,
     reveal::Answer,
     vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
@@ -28,9 +30,11 @@ use gesta_host::{
 use sha2::{Digest, Sha256};
 
 mod decide;
+mod follow;
 mod rotation;
 mod watch;
 
+use follow::FOLLOW;
 pub use watch::{WatchId, Watcher};
 
 use crate::{
@@ -113,6 +117,9 @@ pub struct Faults {
     pub fail_delivery: f64,
     /// Probability that the receiver commits but the sender never hears back (so it redelivers).
     pub lose_ack: f64,
+    /// Probability that a delivery to an object is refused because the object is overloaded: no
+    /// attempt is counted.
+    pub overloaded: f64,
     pub seed: u64,
 }
 
@@ -195,6 +202,12 @@ pub enum JournalEntry {
         object: String,
         count: usize,
     },
+    /// `object` dropped `count` copies of events their instance has removed: a rewrite reached
+    /// them, and its handler could not decide them.
+    RecallDropped {
+        object: String,
+        count: usize,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -240,6 +253,14 @@ impl gesta_host::DomainError for MemoryError {
 /// until it ends ([`Memory::rewrite_waiting`]).
 impl gesta_host::Domain for Memory {
     type Error = MemoryError;
+
+    async fn compact_history(&self, target: &Address) -> Result<Compacted, MemoryError> {
+        // As the Worker's front does: a compaction the model lacks is not found.
+        if !self.inner.borrow().model.can_compact(&target.name) {
+            return Err(HostError::UnknownObject(format!("compaction of {}", target.name)).into());
+        }
+        Ok(Memory::compact(self, target)?)
+    }
 
     async fn command(
         &self,
@@ -339,6 +360,9 @@ struct Slot {
     /// When its alarm's watch step is next due: now while a socket is behind, else the earliest
     /// deadline, as its last pass found.
     watch_at: Option<Millis>,
+    /// Its followers and what they were told, or a relay's standing ([`gesta_host::follow`]): the
+    /// instance's memory.
+    following: follow::Following,
 }
 
 /// The rest of a background job that spans steps: a fetch the refold asked for, a segment
@@ -367,6 +391,14 @@ enum Continuation {
     RewritePut(gesta_host::SegmentPut),
     /// Swap the new generation in if it was written, else back off.
     RewriteSwap(gesta_host::SegmentPut, bool),
+    /// Read the segment a compaction is about to remove.
+    CompactFetch(SegmentRef),
+    /// Take the compaction's next step with the segment read, or back off if the read failed.
+    CompactWith(SegmentRef, Result<Option<Vec<u8>>, String>),
+    /// Hand a page to the keeper.
+    CompactKeep(RemovedPage),
+    /// Remove the page if the keeper took it, else back off.
+    CompactRemove(RemovedPage, Result<(), KeepError>),
     /// Delete a key queued as garbage from the archive.
     GarbageDelete(String),
     /// Remove the key's row if the delete succeeded, else back off.
@@ -395,11 +427,13 @@ const MERGE: &str = "merge";
 const RELEASE: &str = "release";
 const GARBAGE: &str = "garbage";
 const REWRITE: &str = "rewrite";
+const COMPACT: &str = "compact";
 /// The alarm's watch step ([`Inner::run_watch`]), as the explorer names it.
 const WATCH: &str = "watch";
 
 /// The order an alarm runs background jobs in: decisions, refold, discover, merge, archive, then
-/// a rewrite (which waits for a pending segment to seal).
+/// a rewrite (which waits for a pending segment to seal), then a compaction (which waits for the
+/// rewrite).
 fn job_rank(job: &str) -> u8 {
     match job {
         decide::DECIDE => 0,
@@ -408,6 +442,7 @@ fn job_rank(job: &str) -> u8 {
         DISCOVER => 3,
         MERGE => 4,
         REWRITE => 6,
+        COMPACT => 7,
         _ => 5,
     }
 }
@@ -424,6 +459,10 @@ impl Continuation {
             | Self::RewriteWith(..)
             | Self::RewritePut(_)
             | Self::RewriteSwap(..) => REWRITE,
+            Self::CompactFetch(_)
+            | Self::CompactWith(..)
+            | Self::CompactKeep(_)
+            | Self::CompactRemove(..) => COMPACT,
             Self::DecidePrepare(..) | Self::DecideFinish(..) => decide::DECIDE,
             Self::AskPrimary { .. } | Self::AskAnswer { .. } => decide::ASK,
             Self::MergePull(_) | Self::MergeApply(_) => MERGE,
@@ -479,9 +518,10 @@ impl Slot {
         &mut self,
         f: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
     ) -> Result<T, HostError> {
+        let writes = self.db.total_changes();
         match transaction(&self.db, |db| f(db, &self.object)) {
             Ok(applied) => {
-                if self.object.address().kind == ObjectKind::View {
+                if self.object.address().kind.folds_view() {
                     let held = self.object.merge_buffer(&self.db).unwrap_or(0);
                     self.merge_peak = self.merge_peak.max(held);
                 }
@@ -490,6 +530,7 @@ impl Slot {
                 }
                 self.record_point();
                 self.push_watches();
+                self.moved(self.db.total_changes() != writes);
                 // Memory is for tests: a group created too late fails the call that healed it,
                 // where a retried delivery would hide it.
                 match self.object.take_healed() {
@@ -611,6 +652,31 @@ impl Slot {
     }
 }
 
+/// An entry of memory's own record of a handler projection: when it first arrived, and the event
+/// it holds.
+struct Sunk {
+    order: u64,
+    entry: SinkEntry,
+    event: StoredEvent,
+}
+
+/// Apply rewrite `name` (or a delete) to `event`, a copy a store of memory's own holds. Whether
+/// the store keeps it: not one dropped, that the handler cannot decide, or whose replacement
+/// would have to be sealed, which a store's own handler would do.
+fn recall_kept(model: &Model, name: &str, input: &Json, event: &mut StoredEvent) -> bool {
+    let new =
+        catch_unwind(AssertUnwindSafe(|| model.rewrite(name).map(|kit| kit.rewrite(input, event))));
+    match new {
+        Ok(Some(Ok(None))) => true,
+        Ok(Some(Ok(Some(new)))) if !new.is_dropped() => {
+            let sealed = ingress::plan_stored(&new.payload, usize::MAX);
+            *event = new;
+            sealed.is_ok_and(|plan| !plan.seals())
+        }
+        _ => false,
+    }
+}
+
 struct Inner {
     model: Arc<Model>,
     token_keys: TokenKeys,
@@ -619,9 +685,15 @@ struct Inner {
     handlers: Option<Rc<Handlers>>,
     /// What each handler projection was sent, when no handlers were given: its entries by key,
     /// with the order each first arrived in.
-    sinks: BTreeMap<String, BTreeMap<String, (u64, SinkEntry)>>,
+    sinks: BTreeMap<String, BTreeMap<String, Sunk>>,
     /// The order of the next entry to arrive in `sinks`.
     next_sink: u64,
+    /// What each instance's compactions removed, by stream and position, when no handlers were
+    /// given ([`Memory::kept`]).
+    kept: BTreeMap<String, BTreeMap<u64, StoredEvent>>,
+    /// The recalls memory's own records applied: `(lane, stream, rewrite)`. A store applies each
+    /// once.
+    recalled: BTreeSet<(String, String, String)>,
     objects: BTreeMap<String, Slot>,
     /// Objects the running build no longer hosts, storage and all, as Cloudflare keeps an
     /// orphaned Durable Object's: a later build that hosts them again finds them as they were.
@@ -705,6 +777,7 @@ impl Inner {
                             wall,
                             points: BTreeMap::new(),
                             watch_at: None,
+                            following: follow::Following::default(),
                         }
                     }
                 };
@@ -724,8 +797,9 @@ impl Inner {
         self.fetch_named(&named, false)
     }
 
-    /// The keys of named subjects `named` (each `s:{subject}`), from the cache or their key
-    /// objects. A forgotten subject refuses a command with 410; for a rewrite
+    /// The keys of subjects `named`, from the cache or their holders: each `s:{subject}` from its
+    /// key object, and each `o:{instance}` from the instance, for a recall's replacements at a
+    /// view key. A forgotten subject refuses a command with 410; for a rewrite
     /// (`forgotten_ok`), it is recorded in the keys instead ([`SealKeys::forgotten`]).
     fn fetch_named(&mut self, named: &[String], forgotten_ok: bool) -> Result<SealKeys, HostError> {
         let mut keys = SealKeys::default();
@@ -736,8 +810,13 @@ impl Inner {
                 keys.insert(to, key);
                 continue;
             }
-            let subject = to.strip_prefix("s:").unwrap_or(to);
-            let holder = self.model.object_name(&Address::key(subject));
+            let holder = match to.strip_prefix("o:") {
+                Some(instance) => instance.to_string(),
+                None => {
+                    let subject = to.strip_prefix("s:").unwrap_or(to);
+                    self.model.object_name(&Address::key(subject))
+                }
+            };
             let clock = self.clock(&holder);
             let wrapped = match self.key_call(&holder, |db, object| object.key_get(db, clock))? {
                 KeyAnswer::Key(wrapped) => wrapped,
@@ -869,8 +948,9 @@ impl Inner {
                 return Some(name);
             }
             let Ok(work) = self.slot(&name).and_then(Slot::work) else { continue };
-            let next = work.lanes.iter().chain(&work.background).map(|(_, at)| *at).min();
-            if let Some(next) = next
+            let next = work.lanes.iter().chain(&work.background).map(|(_, at)| *at);
+            let push = self.objects.get(&name).and_then(Slot::follow_at);
+            if let Some(next) = next.chain(push).min()
                 && until.is_none_or(|until| next <= until)
                 && waiting.as_ref().is_none_or(|(earliest, _)| next < *earliest)
             {
@@ -1016,7 +1096,7 @@ impl Inner {
             loop {
                 let step = self.step(name, |inner| {
                     let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                    inner.sealing_tx(name, |db, o| o.rewrite_step(db, page, &keys, now))
+                    inner.rewrite_tx(name, page, &keys, now)
                 });
                 let step = match step {
                     Ok(None) => return Ok(false),
@@ -1098,6 +1178,139 @@ impl Inner {
         Ok(failed.is_some())
     }
 
+    /// The instance's compaction, a page at a time while its job is due, at most
+    /// [`Limits::refold_pages`] pages an alarm, each transaction and call a step. `false` if a
+    /// crash ended the alarm.
+    fn run_compact(&mut self, name: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        // No step (and no crash point) unless the job is due.
+        let work = self.slot(name)?.work()?;
+        if !work.background.iter().any(|(job, at)| job == COMPACT && *at <= now) {
+            return Ok(true);
+        }
+        for _ in 0..self.limits.refold_pages.max(1) {
+            let mut fetched: Option<Fetched> = None;
+            let page = loop {
+                let step = self.step(name, |inner| {
+                    let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+                    inner.slot(name)?.tx(|db, object| object.compact_step(db, page, now))
+                });
+                match step {
+                    Ok(None) => return Ok(false),
+                    Ok(Some(CompactStep::Idle | CompactStep::Done)) => return Ok(true),
+                    Ok(Some(CompactStep::More)) => break None,
+                    Ok(Some(CompactStep::Keep(page))) => break Some(page),
+                    // Asked for another segment right after one was given: carry on next page.
+                    Ok(Some(CompactStep::Fetch(_))) if fetched.is_some() => break None,
+                    Ok(Some(CompactStep::Fetch(segment))) => {
+                        let read = self.step(name, |inner| {
+                            Ok(projections::ready(inner.archive.get(&segment.key)))
+                        })?;
+                        match read {
+                            None => return Ok(false),
+                            Some(Some(Ok(bytes))) => fetched = Some((segment, bytes)),
+                            Some(_) => return self.compact_backs_off(name, "the archive is down"),
+                        }
+                    }
+                    Err(error) => {
+                        let failed = self.step(name, |inner| {
+                            let slot = inner.slot(name)?;
+                            slot.tx(|db, object| object.compact_failed(db, &error, now))
+                        })?;
+                        return Ok(failed.is_some());
+                    }
+                }
+            };
+            let Some(page) = page else { continue };
+            let Some(kept) = self.step(name, |inner| Ok(inner.keep(&page)))? else {
+                return Ok(false);
+            };
+            if let Err(KeepError(error)) = kept {
+                return self.compact_backs_off(name, &error);
+            }
+            let removed = self.step(name, |inner| {
+                inner.slot(name)?.tx(|db, object| object.compact_removed(db, &page, now))
+            })?;
+            match removed {
+                None => return Ok(false),
+                Some(CompactStep::Done) => return Ok(true),
+                Some(_) => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// A call a compaction's page needed failed: its job backs off, a step of its own. `false`
+    /// if a crash ended the alarm.
+    fn compact_backs_off(&mut self, name: &str, error: &str) -> Result<bool, HostError> {
+        let now = self.now;
+        let failed = self.step(name, |inner| {
+            inner.slot(name)?.tx(|db, object| object.compact_retry_later(db, error, now))
+        })?;
+        Ok(failed.is_some())
+    }
+
+    /// Hand a page to the keeper [`Memory::with_handlers`] gave, or into memory's own record of
+    /// what was removed. Its faults are those of target `keeper:{compaction}`.
+    fn keep(&mut self, page: &RemovedPage) -> Result<(), KeepError> {
+        let name = self.model.compaction(&page.stream.aggregate).map_or("", |kit| kit.name());
+        let target = Target::Keeper(name.to_string()).to_string();
+        if self.fails(&target) {
+            return Err("injected fault: the keeper failed".into());
+        }
+        match self.handlers.clone() {
+            Some(handlers) => {
+                let model = self.model.clone();
+                let kept = projections::ready(compaction::keep(&handlers, &model, page));
+                kept.unwrap_or_else(|| {
+                    Err("the keeper waited on something memory does not drive".into())
+                })?;
+            }
+            None => {
+                let kept = self.kept.entry(page.stream.to_string()).or_default();
+                kept.extend(page.events.iter().map(|event| (event.seq, event.clone())));
+            }
+        }
+        match self.loses_ack(&target) {
+            true => Err("injected fault: acknowledgement lost".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// One step of a compaction's job, for the explorer: what it continues with, if anything.
+    fn compact_job_step(
+        &mut self,
+        name: &str,
+        fetched: Option<Fetched>,
+    ) -> Result<Option<Continuation>, HostError> {
+        let now = self.now;
+        let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
+        Ok(match self.slot(name)?.tx(|db, object| object.compact_step(db, page, now)) {
+            Ok(CompactStep::Fetch(_)) if fetched.is_some() => None,
+            Ok(CompactStep::Fetch(segment)) => Some(Continuation::CompactFetch(segment)),
+            Ok(CompactStep::Keep(page)) => Some(Continuation::CompactKeep(page)),
+            Ok(CompactStep::Idle | CompactStep::More | CompactStep::Done) => None,
+            Err(error) => {
+                self.slot(name)?.tx(|db, object| object.compact_failed(db, &error, now))?;
+                None
+            }
+        })
+    }
+
+    /// One transaction of a rewrite's job, journalling what it warns of.
+    fn rewrite_tx(
+        &mut self,
+        name: &str,
+        page: Option<(&SegmentRef, Option<&[u8]>)>,
+        keys: &SealKeys,
+        now: Millis,
+    ) -> Result<RewriteStep, HostError> {
+        let step = self.sealing_tx(name, |db, object| object.rewrite_step(db, page, keys, now))?;
+        let warnings = self.slot(name)?.object.take_warnings();
+        self.journal_warnings(name, warnings);
+        Ok(step)
+    }
+
     /// One step of a rewrite's job, for the explorer: what it continues with, if anything.
     fn rewrite_job_step(
         &mut self,
@@ -1107,7 +1320,7 @@ impl Inner {
     ) -> Result<Option<Continuation>, HostError> {
         let now = self.now;
         let page = fetched.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-        let step = self.sealing_tx(name, |db, object| object.rewrite_step(db, page, keys, now));
+        let step = self.rewrite_tx(name, page, keys, now);
         Ok(match step {
             Err(HostError::Archive(_) | HostError::VaultUnavailable(_)) => {
                 self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
@@ -1182,7 +1395,11 @@ impl Inner {
         }
         if warnings.oversized_parts > 0 {
             let count = warnings.oversized_parts;
-            self.journal.push(JournalEntry::OversizedParts { object, count });
+            self.journal.push(JournalEntry::OversizedParts { object: object.clone(), count });
+        }
+        if warnings.undecided > 0 {
+            let count = warnings.undecided;
+            self.journal.push(JournalEntry::RecallDropped { object, count });
         }
     }
 
@@ -1233,6 +1450,17 @@ impl Inner {
         Ok(summary)
     }
 
+    /// Read object `name`: a root asks the partitions `token` names first, and those of another
+    /// revision. A refold it caused is told to its followers.
+    fn read(&mut self, name: &str, token: Option<&Token>) -> Result<Snapshot, HostError> {
+        self.ask_parts(name, token)?;
+        let snapshot = self.slot(name)?.tx(|db, object| object.read(db).map(Applied::new))?;
+        if !self.stepwise && self.slot(name)?.follow_moved() {
+            self.tell(name)?;
+        }
+        Ok(snapshot)
+    }
+
     fn run_alarm(&mut self, name: &str) -> Result<usize, HostError> {
         let now = self.now;
         let slot = self.slot(name)?;
@@ -1249,6 +1477,7 @@ impl Inner {
                             | Message::RewriteProject { .. }
                             | Message::Sink { .. }
                             | Message::RewriteSink { .. }
+                            | Message::Recall { .. }
                             | Message::Skipped { projection: Some(_), .. }
                     )
             })
@@ -1275,8 +1504,9 @@ impl Inner {
             && self.run_merge(name)?
         {
             self.run_archive(name)?;
-            if self.run_rewrite(name)? && self.run_garbage(name)? {
+            if self.run_rewrite(name)? && self.run_compact(name)? && self.run_garbage(name)? {
                 self.run_watch(name)?;
+                self.tell(name)?;
             }
         }
         Ok(summary.delivered)
@@ -1511,6 +1741,9 @@ impl Inner {
                     earliest = Some((*at, name.clone(), lane.clone()));
                 }
             }
+            if slot.follow_due(now) {
+                steps.push((Step::Background { object: name.clone(), job: FOLLOW.into() }, now));
+            }
             if let Some(at) = slot.watch_at.filter(|at| *at <= now)
                 && slot.watched()
             {
@@ -1542,6 +1775,7 @@ impl Inner {
             let work = slot.work()?;
             let times =
                 work.lanes.iter().chain(&work.background).chain(&work.timers).map(|(_, at)| *at);
+            let times = times.chain(slot.follow_at());
             if let Some(at) = times.filter(|at| *at > now).min() {
                 next = Some(next.map_or(at, |next| next.min(at)));
             }
@@ -1559,7 +1793,10 @@ impl Inner {
                 if fault == Some(Fault::CrashBefore) {
                     return self.restart(object);
                 }
-                self.background_step(object, job)?;
+                self.forced = fault.filter(|fault| matches!(fault, Fault::Fail | Fault::LostAck));
+                let ran = self.background_step(object, job);
+                self.forced = None;
+                ran?;
                 if fault == Some(Fault::CrashAfter) {
                     self.restart(object)?;
                 }
@@ -1582,6 +1819,7 @@ impl Inner {
                         slot.object = next;
                         slot.model = model;
                         slot.next = None;
+                        slot.following = follow::Following::default();
                     }
                     // The new build no longer hosts it: orphaned, as on Cloudflare.
                     Err(_) => {
@@ -1634,6 +1872,9 @@ impl Inner {
         if job == WATCH {
             return self.run_watch(name);
         }
+        if job == FOLLOW {
+            return self.tell(name).map(|_| ());
+        }
         let now = self.now;
         let next = self.slot(name)?.next.take();
         if job == decide::DECIDE || job == decide::ASK {
@@ -1665,6 +1906,8 @@ impl Inner {
                     }
                 } else if job == REWRITE {
                     self.rewrite_job_step(name, &SealKeys::default(), None)?
+                } else if job == COMPACT {
+                    self.compact_job_step(name, None)?
                 } else if job == GARBAGE {
                     self.slot(name)?
                         .tx(|db, object| object.plan_garbage(db, now))?
@@ -1738,6 +1981,30 @@ impl Inner {
                 self.slot(name)?.tx(|db, object| object.rewrite_retry_later(db, now))?;
                 None
             }
+            Some(Continuation::CompactFetch(segment)) => {
+                let read = projections::ready(self.archive.get(&segment.key))
+                    .unwrap_or_else(|| Err(ArchiveError("would wait".into())))
+                    .map_err(|error| error.to_string());
+                Some(Continuation::CompactWith(segment, read))
+            }
+            Some(Continuation::CompactWith(segment, Ok(bytes))) => {
+                self.compact_job_step(name, Some((segment, bytes)))?
+            }
+            Some(Continuation::CompactKeep(page)) => {
+                let kept = self.keep(&page);
+                Some(Continuation::CompactRemove(page, kept))
+            }
+            Some(Continuation::CompactRemove(page, Ok(()))) => {
+                self.slot(name)?.tx(|db, object| object.compact_removed(db, &page, now))?;
+                None
+            }
+            Some(
+                Continuation::CompactWith(_, Err(error))
+                | Continuation::CompactRemove(_, Err(KeepError(error))),
+            ) => {
+                self.slot(name)?.tx(|db, object| object.compact_retry_later(db, &error, now))?;
+                None
+            }
             Some(Continuation::DiscoverFetch(segment)) => {
                 let read = projections::ready(self.archive.get(&segment.key));
                 Some(Continuation::DiscoverRoute(segment, read.and_then(Result::ok).flatten()))
@@ -1805,7 +2072,14 @@ impl Inner {
     fn deliver_lane(&mut self, from: &str, lane: &Lane) -> LaneReport {
         let model = self.objects.get(from).map_or_else(|| self.model.clone(), |s| s.model.clone());
         match model.parse_target(&lane.target) {
-            Some(Target::Object(_)) => self.deliver_to_object(from, lane),
+            Some(Target::Object(_)) => {
+                let report = self.deliver_to_object(from, lane);
+                // The key tells its followers before it answers.
+                match self.stepwise || self.tell(&lane.target).unwrap_or(true) {
+                    true => report,
+                    false => LaneReport::failed(lane, "crash during a push".to_string(), true),
+                }
+            }
             Some(Target::Binding { kind: BindingKind::Queue, name }) => {
                 self.deliver_to_queue(from, &name, lane)
             }
@@ -1818,6 +2092,7 @@ impl Inner {
                 self.deliver_to_postgres(&name, &schema, lane)
             }
             Some(Target::Sink(_)) => self.deliver_to_sink(&model, lane),
+            Some(Target::Keeper(_)) => self.deliver_to_keeper(&model, lane),
             _ => LaneReport::failed(lane, format!("unknown target {}", lane.target), false),
         }
     }
@@ -1925,11 +2200,71 @@ impl Inner {
         report
     }
 
+    /// A keeper's lane, to the keeper [`Memory::with_handlers`] gave, or memory's own record.
+    fn deliver_to_keeper(&mut self, model: &Model, lane: &Lane) -> LaneReport {
+        // As on Cloudflare, an injected fault is a plain failure, and counts an attempt.
+        if self.fails(&lane.target) {
+            return LaneReport::failed(lane, "injected fault: the keeper failed", true);
+        }
+        let report = match self.handlers.clone() {
+            Some(handlers) => projections::ready(compaction::deliver(&handlers, model, lane))
+                .unwrap_or_else(|| {
+                    let error = "the keeper waited on something memory does not drive";
+                    LaneReport::unavailable(lane, error)
+                }),
+            None => {
+                for item in &lane.items {
+                    if let Message::Recall { source, rewrite, name, input, through, .. } =
+                        &item.message
+                        && self.first_recall(&lane.target, source, rewrite)
+                    {
+                        let kept = self.kept.entry(source.to_string()).or_default();
+                        kept.retain(|seq, event| {
+                            *seq > *through || recall_kept(model, name, input, event)
+                        });
+                    }
+                }
+                let applied = || ItemOutcome::Delivered { note: Note::Applied };
+                LaneReport::from_outcomes(
+                    lane,
+                    &lane.items.iter().map(|_| applied()).collect::<Vec<_>>(),
+                )
+            }
+        };
+        if report.failure.is_none() && self.loses_ack(&lane.target) {
+            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+        }
+        report
+    }
+
+    /// Whether memory's own record in `lane` has yet to apply `rewrite` to `source`'s events.
+    fn first_recall(&mut self, lane: &str, source: &StreamId, rewrite: &str) -> bool {
+        self.recalled.insert((lane.to_string(), source.to_string(), rewrite.to_string()))
+    }
+
     /// Keep a handler projection's lane in `sinks`, as a store that dedupes by key would: an
     /// entry once, a rewrite replacing or removing it. Events arrive upcast, as a handler's do.
     fn record_sink(&mut self, model: &Model, lane: &Lane) -> LaneReport {
         let mut outcomes = Vec::with_capacity(lane.items.len());
         for item in &lane.items {
+            if let Message::Recall { source, rewrite, name, input, through, .. } = &item.message {
+                outcomes.push(ItemOutcome::Delivered { note: Note::Applied });
+                if !self.first_recall(&lane.target, source, rewrite) {
+                    continue;
+                }
+                let projection = lane.target.strip_prefix("sink:").unwrap_or(&lane.target);
+                let entries = self.sinks.entry(projection.to_string()).or_default();
+                entries.retain(|_, sunk| {
+                    if sunk.entry.stream != *source || sunk.entry.seq > *through {
+                        return true;
+                    }
+                    let kept = recall_kept(model, name, input, &mut sunk.event);
+                    sunk.entry.kind.clone_from(&sunk.event.kind);
+                    sunk.entry.event.clone_from(&sunk.event.payload);
+                    kept
+                });
+                continue;
+            }
             let (projection, source, event, removed) = match &item.message {
                 Message::Sink { event, .. } if event.kind == gesta_core::DROPPED_KIND => {
                     outcomes.push(ItemOutcome::Delivered { note: Note::Applied });
@@ -1968,17 +2303,20 @@ impl Inner {
                 key: key.clone(),
                 stream: source.clone(),
                 seq: event.seq,
-                kind: event.kind,
-                event: event.payload,
+                kind: event.kind.clone(),
+                event: event.payload.clone(),
             };
             let rewrite = matches!(item.message, Message::RewriteSink { .. });
             match entries.entry(key) {
-                btree_map::Entry::Occupied(mut held) if rewrite => held.get_mut().1 = entry,
+                btree_map::Entry::Occupied(mut held) if rewrite => {
+                    let held = held.get_mut();
+                    (held.entry, held.event) = (entry, event);
+                }
                 btree_map::Entry::Occupied(_) => {}
                 // A rewrite of an entry never written writes nothing: the store never held it.
                 btree_map::Entry::Vacant(_) if rewrite => {}
                 btree_map::Entry::Vacant(slot) => {
-                    slot.insert((self.next_sink, entry));
+                    slot.insert(Sunk { order: self.next_sink, entry, event });
                     self.next_sink += 1;
                 }
             }
@@ -2016,8 +2354,46 @@ impl Inner {
         LaneReport::from_outcomes(lane, &outcomes)
     }
 
+    /// Deliver `lane` to a view key in one transaction, as the Worker does. The first item
+    /// struck by a failed delivery ends the batch; one whose acknowledgement is lost, and those
+    /// after it, were applied all the same, and come again. `None` if an item failed: nothing was
+    /// applied.
+    fn deliver_batch(&mut self, lane: &Lane, now: Millis) -> Option<LaneReport> {
+        let mut sent = 0;
+        while sent < lane.items.len() && !self.fails(&lane.target) {
+            sent += 1;
+        }
+        let messages: Vec<Message> =
+            lane.items.iter().take(sent).map(|item| item.message.clone()).collect();
+        let received = self.traced(&lane.target, &Causes::new(), |inner| {
+            inner.slot(&lane.target)?.tx(|db, object| object.receive_batch(db, &messages, now))
+        });
+        let mut outcomes = Vec::with_capacity(lane.items.len());
+        for note in received.ok()? {
+            if self.loses_ack(&lane.target) {
+                outcomes.push(ItemOutcome::failed("injected fault: acknowledgement lost", true));
+                return Some(LaneReport::from_outcomes(lane, &outcomes));
+            }
+            outcomes.push(ItemOutcome::from_note(note));
+        }
+        if sent < lane.items.len() {
+            outcomes.push(ItemOutcome::failed("injected fault: delivery failed", true));
+        }
+        Some(LaneReport::from_outcomes(lane, &outcomes))
+    }
+
     fn deliver_to_object(&mut self, from: &str, lane: &Lane) -> LaneReport {
         let now = self.clock(&lane.target);
+        let overloaded = self.faults.overloaded;
+        if self.aimed(&lane.target) && self.roll(overloaded) {
+            return LaneReport::unavailable(lane, "injected fault: the target is overloaded");
+        }
+        if lane.items.len() > 1
+            && self.slot(&lane.target).is_ok_and(|slot| slot.object.takes_batches())
+            && let Some(report) = self.deliver_batch(lane, now)
+        {
+            return report;
+        }
         let mut outcomes = Vec::with_capacity(lane.items.len());
         for item in &lane.items {
             if self.fails(&lane.target) {
@@ -2180,6 +2556,8 @@ impl Memory {
                 held: Vec::new(),
                 token_keys: TokenKeys::for_tests(),
                 handlers: None,
+                kept: BTreeMap::new(),
+                recalled: BTreeSet::new(),
                 sinks: BTreeMap::new(),
                 next_sink: 0,
                 model,
@@ -2205,8 +2583,8 @@ impl Memory {
         inner.token_keys.verify(inner.model.name(), token)
     }
 
-    /// Hand memory the model's handler projections' implementations. Refused when the set misses
-    /// a `(projection, aggregate)` the model declares.
+    /// Hand memory the model's handler projections' implementations, and its compactions'
+    /// keepers. Refused when the set misses one the model declares.
     pub fn with_handlers(self, handlers: Handlers) -> Result<Self, String> {
         handlers.check(&self.model())?;
         self.inner.borrow_mut().handlers = Some(Rc::new(handlers));
@@ -2219,10 +2597,19 @@ impl Memory {
     /// Memory accepts every call, failing only where [`Faults`] say.
     pub fn sink(&self, projection: &str) -> Vec<SinkEntry> {
         let inner = self.inner.borrow();
-        let mut entries: Vec<(u64, SinkEntry)> =
-            inner.sinks.get(projection).into_iter().flat_map(|e| e.values().cloned()).collect();
-        entries.sort_by_key(|(order, _)| *order);
-        entries.into_iter().map(|(_, entry)| entry).collect()
+        let mut entries: Vec<&Sunk> =
+            inner.sinks.get(projection).into_iter().flat_map(BTreeMap::values).collect();
+        entries.sort_by_key(|sunk| sunk.order);
+        entries.into_iter().map(|sunk| sunk.entry.clone()).collect()
+    }
+
+    /// The events `stream`'s compactions have removed, as stored, when memory was given no
+    /// handlers ([`Memory::with_handlers`]). Memory keeps every page, failing only where
+    /// [`Faults`] say (target `keeper:{compaction}`), and applies a rewrite or a delete of the
+    /// instance to what it holds.
+    pub fn kept(&self, stream: &StreamId) -> Vec<StoredEvent> {
+        let inner = self.inner.borrow();
+        inner.kept.get(&stream.to_string()).into_iter().flat_map(|e| e.values().cloned()).collect()
     }
 
     /// Give the entry that stopped `projection`'s lane at `stream` fresh attempts, and drop its
@@ -2328,6 +2715,7 @@ impl Memory {
         let orphans = std::mem::take(&mut inner.orphans);
         for (name, mut slot) in objects.into_iter().chain(orphans) {
             slot.next = None;
+            slot.following = follow::Following::default();
             match host(model.clone(), &name, limits, &vault) {
                 Ok(object) => {
                     slot.object = object;
@@ -2406,6 +2794,33 @@ impl Memory {
         })?;
         inner.journal_response(&name, target, &request.command, &response, Origin::Client)?;
         inner.token_keys.sign_response(inner.model.name(), response)
+    }
+
+    /// Replace aggregate instance `target`'s history with a roll-up of its state
+    /// ([`gesta_core::Compaction`]). The roll-up is stored when this returns; the events before
+    /// it are handed to the keeper and removed as the instance's alarms come
+    /// ([`Memory::settle`]).
+    pub fn compact(&self, target: &Address) -> Result<Compacted, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let now = inner.clock(&name);
+        inner.traced(&name, &Causes::new(), |inner| {
+            inner.slot(&name)?.tx(|db, object| object.compact(db, now))
+        })
+    }
+
+    /// View key `target`'s relays, and what its partitions last reported to it.
+    pub fn hot_status(&self, target: &Address) -> Result<gesta_host::follow::HotStatus, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.hot_status(db).map(Applied::new))
+    }
+
+    /// How aggregate instance `target`'s compaction stands.
+    pub fn compaction_status(&self, target: &Address) -> Result<CompactionStatus, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.slot(&name)?.tx(|db, object| object.compaction_status(db).map(Applied::new))
     }
 
     /// Rewrite an aggregate instance's stored history, or delete it ([`RewriteRequest`]), as a
@@ -2517,7 +2932,30 @@ impl Memory {
     pub fn read(&self, target: &Address) -> Result<Snapshot, HostError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new))
+        inner.read(&name, None)
+    }
+
+    /// Read `target`, a split view's key once it has asked the partitions `token` names, running
+    /// nothing.
+    pub(crate) fn read_asking(
+        &self,
+        target: &Address,
+        token: &Token,
+    ) -> Result<Snapshot, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        inner.read(&name, Some(token))
+    }
+
+    /// Evict `target`'s object, as the platform does to an idle one: its memory is lost, its
+    /// storage, its alarm and its sockets stay. A relay forgets the state it held.
+    pub fn evict(&self, target: &Address) -> Result<(), HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let alarm = inner.slot(&name)?.alarm;
+        inner.restart(&name)?;
+        inner.slot(&name)?.alarm = alarm;
+        Ok(())
     }
 
     /// Read a view key after `token` (see [`Token`]): run alarms, earliest first, only until the
@@ -2528,8 +2966,8 @@ impl Memory {
         let token = self.verify_token(token)?;
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        let caught_up = inner.wait_for(&name, &token)?;
-        let snapshot = inner.slot(&name)?.tx(|db, object| object.read(db).map(Applied::new))?;
+        let caught_up = inner.catch_up(&name, &token)?;
+        let snapshot = inner.read(&name, None)?;
         Ok(ReadAfter { snapshot, caught_up })
     }
 
@@ -3033,9 +3471,28 @@ impl Memory {
             }
             _ => Causes::new(),
         };
-        inner.traced(&name, &input, |inner| {
+        let note = inner.traced(&name, &input, |inner| {
             inner.slot(&name)?.tx(|db, object| object.receive(db, message, now))
-        })
+        })?;
+        inner.tell(&name)?;
+        Ok(note)
+    }
+
+    /// Deliver `messages` to view key `target` in one transaction, as a lane does
+    /// ([`Object::receive_batch`]), outside any outbox. If it fails, nothing was applied.
+    pub fn deliver_all(
+        &self,
+        target: &Address,
+        messages: &[Message],
+    ) -> Result<Vec<Note>, HostError> {
+        let mut inner = self.inner.borrow_mut();
+        let name = inner.model.object_name(target);
+        let now = inner.clock(&name);
+        let notes = inner.traced(&name, &Causes::new(), |inner| {
+            inner.slot(&name)?.tx(|db, object| object.receive_batch(db, messages, now))
+        })?;
+        inner.tell(&name)?;
+        Ok(notes)
     }
 
     /// What `target` dead-lettered: deliveries it gave up on, and (a view key) events whose
@@ -3069,7 +3526,7 @@ impl Memory {
         let mut violations = Vec::new();
         for name in names {
             let address = inner.slot(&name)?.object.address().clone();
-            if address.kind != ObjectKind::View {
+            if !address.kind.folds_view() {
                 continue;
             }
             let ordered = inner.model.ordered(&format!("view:{}", address.name));
@@ -3151,7 +3608,7 @@ impl Memory {
     pub(crate) fn caught_up(&self, target: &Address, token: &Token) -> Result<bool, HostError> {
         let mut inner = self.inner.borrow_mut();
         let name = inner.model.object_name(target);
-        inner.slot(&name)?.tx(|db, object| object.caught_up(db, token).map(Applied::new))
+        inner.has_caught_up(&name, token)
     }
 
     /// Read every object, as clients eventually do: one whose new build must refold first

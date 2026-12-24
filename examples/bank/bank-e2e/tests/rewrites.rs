@@ -15,6 +15,9 @@
 //! # a note, and the control, an account id, is found.
 //! ```
 //!
+//! With `BANK_NOTES_COMPACT=1` in both phases, phase one also compacts every second account: its
+//! plain notes are gone from its history, and phase two must reach the copies.
+//!
 //! `BANK_NOTES_ACCOUNTS` (default 200) sets how many accounts phase one opens, each with
 //! [`NOTES`] deposits whose notes start with [`MARKER`]; `BANK_NOTES_RUN` (default `n1`) names
 //! the accounts (`{run}a{i}`) and the rewrite run. `BANK_PATIENCE_SECS` (default 600) bounds the
@@ -78,6 +81,11 @@ fn note(text: String) -> Option<NoteText> {
 #[cfg(feature = "sealed-notes")]
 fn note(text: String) -> Option<NoteText> {
     Some(gesta_core::Sealed::own(text))
+}
+
+/// Whether phase one compacts account `i` once its notes are written.
+fn compacts(i: u64) -> bool {
+    env("BANK_NOTES_COMPACT", 0) == 1 && i % 2 == 1
 }
 
 fn note_text(run: &str, account: u64, n: u64) -> String {
@@ -165,6 +173,16 @@ async fn write_notes() {
         })
         .await;
     println!("{accounts} accounts with {NOTES} notes each in {:?}", started.elapsed());
+    for id in (0..accounts).filter(|i| compacts(*i)).map(|i| format!("{run}a{i}")) {
+        // Its events go once every consumer has them.
+        let compacted = bank.compact::<bank_domain::BringForward>(&id).await.unwrap();
+        let account = gesta_core::Address::aggregate("Account", &id);
+        let deadline = Instant::now() + patience();
+        while bank.compaction_status(&account).await.unwrap().floor != compacted.base {
+            assert!(Instant::now() < deadline, "{id} still holds its events");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     let rows = deposits(&format!("{run}a0"), NOTES as usize + 1);
     let notes: Vec<Value> =
         rows.iter().map(|row| row["note"].clone()).filter(|n| !n.is_null()).collect();
@@ -208,6 +226,16 @@ async fn seal_notes() {
         }
         // The ledger: each note a box, which the account opens to the note written.
         let rows = deposits(&id, NOTES as usize + 1);
+        if compacts(i) {
+            // Their events are gone, so their rows are blanked; the keeper's copies are deleted.
+            get_until(&format!("/movements?account={id}"), |_, rows| {
+                rows.as_array().is_some_and(|rows| rows.iter().all(|row| row["note"].is_null()))
+            });
+            get_until(&format!("/accounts/{id}/compacted"), |_, kept| {
+                kept == &Value::Array(vec![])
+            });
+            continue;
+        }
         let boxes: Vec<Value> = rows
             .iter()
             .filter_map(|row| row["note"].as_str())

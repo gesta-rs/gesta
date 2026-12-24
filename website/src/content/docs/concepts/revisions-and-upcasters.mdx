@@ -13,7 +13,8 @@ Stored history is never rewritten to change a shape. Two tools change how it is 
   read.
 
 Only a declared [rewrite or a delete](/concepts/rewriting-history/) changes stored events, and only
-to erase data.
+to erase data. A [compaction](/concepts/compaction/) removes them, and appends events that rebuild
+the state.
 
 ## `STATE_REV`
 
@@ -38,6 +39,9 @@ Bump `STATE_REV` whenever the state's type or `evolve` changes. Without the bump
 its old snapshot. If the snapshot no longer decodes as the new type, every command fails (500) and
 writes nothing. If it still decodes, it is kept as it is, and the change never sees the history
 before it.
+
+A compacted instance refolds from its [roll-up](/concepts/compaction/): the events before it are not
+history any more. So a new `evolve` learns from them only what the roll-up carries.
 
 ## A view's `REV`
 

@@ -20,6 +20,8 @@
 //! never times out (only a decision's primary makes one), and a member dead-lettered on its way
 //! dead-letters the rest: the key shows none of the decision rather than part of it.
 
+use std::collections::BTreeMap;
+
 use gesta_core::{
     ConsumerKit, Group, Json, Mark, Message, Millis, ObjectKind, StoredEvent, StreamId,
 };
@@ -44,6 +46,8 @@ pub(super) struct Staged {
     pub parked: usize,
     pub dead: usize,
     pub dropped_marks: usize,
+    /// The last event applied of each source: its checkpoint, written once, with the rest.
+    pub reached: BTreeMap<String, u64>,
 }
 
 impl Object {
@@ -63,10 +67,12 @@ impl Object {
         group: Option<&Group>,
         now: Millis,
     ) -> Result<(), HostError> {
-        if self.is_duplicate(conn, source, event.seq)? || self.is_parked(conn, source, event.seq)? {
+        if self.is_applied(conn, staged, source, event.seq)?
+            || self.is_parked(conn, source, event.seq)?
+        {
             return Ok(());
         }
-        if self.address.kind == ObjectKind::View {
+        if self.address.kind.folds_view() {
             let marks = self.own_marks(marks);
             if let Some(error) = self.dead_reason(conn, &marks, group, source, event.seq)? {
                 self.dead_at_key(conn, source, event, &marks, &error, now)?;
@@ -80,7 +86,9 @@ impl Object {
                 self.release_group(conn, kit, current, staged, group)?;
                 return Ok(());
             }
-            if self.parked_before(conn, source, event.seq)? || !self.covered(conn, &marks)? {
+            if self.parked_before(conn, source, event.seq)?
+                || !self.covered(conn, staged, &marks)?
+            {
                 self.park(conn, source, event, &marks, true, now)?;
                 staged.parked += 1;
                 return Ok(());
@@ -110,7 +118,7 @@ impl Object {
                 &[member.source.to_string().into(), SqlValue::int(member.seq)],
             )?;
             let Some(row) = rows.first() else {
-                if self.is_duplicate(conn, &member.source, member.seq)? {
+                if self.is_applied(conn, staged, &member.source, member.seq)? {
                     continue;
                 }
                 return Ok(false);
@@ -120,7 +128,7 @@ impl Object {
             let marks: Vec<Mark> = cols.decode(1)?;
             let outside: Vec<Mark> =
                 marks.iter().filter(|mark| !group.has(&mark.source, mark.seq)).cloned().collect();
-            if !self.covered(conn, &outside)? {
+            if !self.covered(conn, staged, &outside)? {
                 return Ok(false);
             }
             let before = self.query_in(
@@ -232,7 +240,7 @@ impl Object {
         marks: &[Mark],
     ) -> Result<(), HostError> {
         let source_text = source.to_string();
-        let reaction = kit.apply(&self.address.key, &mut current.state, source, event, marks)?;
+        let reaction = kit.apply(self.consumer_key(), &mut current.state, source, event, marks)?;
         staged.outgoing.extend(reaction.outbox);
         staged.timers.extend(reaction.timers);
         staged.dropped_marks += reaction.dropped_marks;
@@ -258,11 +266,7 @@ impl Object {
                 &[source_text.as_str().into(), SqlValue::int(event.seq)],
             )?;
         }
-        conn.exec(
-            "INSERT INTO gesta_checkpoints (source, seq) VALUES (?1, ?2)
-             ON CONFLICT (source) DO UPDATE SET seq = excluded.seq",
-            &[source_text.into(), SqlValue::int(event.seq)],
-        )?;
+        staged.reached.insert(source_text, event.seq);
         staged.stamp = staged.stamp.max(event.meta.stamp());
         staged.applied += 1;
         Ok(())
@@ -280,7 +284,7 @@ impl Object {
         staged: &mut Staged,
         now: Millis,
     ) -> Result<(), HostError> {
-        if self.address.kind != ObjectKind::View {
+        if !self.address.kind.folds_view() {
             return Ok(());
         }
         let cap = self.limits.merge_rows.max(1);
@@ -315,7 +319,7 @@ impl Object {
                     self.dead_at_key(conn, &source, &event, &marks, &error, now)?;
                     staged.dead += 1;
                     progress = true;
-                } else if self.covered(conn, &marks)? {
+                } else if self.covered(conn, staged, &marks)? {
                     self.unpark(conn, &source, event.seq)?;
                     self.apply_one(conn, kit, current, staged, &source, &event, &marks)?;
                     released += 1;
@@ -445,25 +449,34 @@ impl Object {
 
     /// The marks addressed to this key: the only ones it can cover.
     fn own_marks(&self, marks: &[Mark]) -> Vec<Mark> {
-        let target = Mark::view_target(&self.address.name, &self.address.key);
-        marks.iter().filter(|mark| mark.target == target).cloned().collect()
+        let target = self.address.view_target();
+        marks.iter().filter(|mark| Some(&mark.target) == target.as_ref()).cloned().collect()
     }
 
-    fn checkpoint(&self, conn: &dyn SqlConn, source: &StreamId) -> Result<u64, HostError> {
-        let rows = conn.query(
-            "SELECT seq FROM gesta_checkpoints WHERE source = ?1",
-            &[source.to_string().into()],
-        )?;
-        match rows.first() {
-            Some(row) => Cols::new(row, "checkpoint").u64(0),
-            None => Ok(0),
+    /// Whether event `seq` of `source` is applied here: before this batch, or in it.
+    fn is_applied(
+        &self,
+        conn: &dyn SqlConn,
+        staged: &Staged,
+        source: &StreamId,
+        seq: u64,
+    ) -> Result<bool, HostError> {
+        match staged.reached.get(&source.to_string()) {
+            Some(reached) if seq <= *reached => Ok(true),
+            _ => self.is_duplicate(conn, source, seq),
         }
     }
 
-    /// Whether every cause in `marks` is applied.
-    fn covered(&self, conn: &dyn SqlConn, marks: &[Mark]) -> Result<bool, HostError> {
+    /// Whether every cause in `marks` is applied: before this batch, or in it.
+    fn covered(
+        &self,
+        conn: &dyn SqlConn,
+        staged: &Staged,
+        marks: &[Mark],
+    ) -> Result<bool, HostError> {
         for mark in marks {
-            if self.checkpoint(conn, &mark.source)? < mark.seq {
+            // A mark of `seq` 0 names no event.
+            if mark.seq > 0 && !self.is_applied(conn, staged, &mark.source, mark.seq)? {
                 return Ok(false);
             }
         }
@@ -655,6 +668,13 @@ impl Object {
                 _ => Note::Parked,
             };
             return Ok(Applied { value: note, alarm: self.next_alarm(conn)? });
+        }
+        for (source, seq) in &staged.reached {
+            conn.exec(
+                "INSERT INTO gesta_checkpoints (source, seq) VALUES (?1, ?2)
+                 ON CONFLICT (source) DO UPDATE SET seq = excluded.seq",
+                &[source.as_str().into(), SqlValue::int(*seq)],
+            )?;
         }
         conn.exec(
             "UPDATE gesta_meta SET version = ?1, state = ?2, hlc = MAX(hlc, ?3) WHERE id = 1",

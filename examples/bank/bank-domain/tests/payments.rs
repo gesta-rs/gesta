@@ -231,7 +231,7 @@ fn a_credit_in_flight_at_the_deadline_is_refunded_when_it_is_refused() {
     memory.settle().unwrap();
     // Every delivery to zed.1 fails until the deadline has passed.
     memory.set_fault_targets(["Bank.agg:Account/zed.1"]);
-    memory.set_faults(Faults { fail_delivery: 1.0, lose_ack: 0.0, seed: 1 });
+    memory.set_faults(Faults { fail_delivery: 1.0, lose_ack: 0.0, seed: 1, ..Faults::default() });
     send(&memory, &ann, "pay-1", &Pay { to: "zed.1".into(), amount: 5, memo: None });
     memory.settle_for(1_000).unwrap();
     // Settling never jumps to a timer: time travel does.
@@ -284,7 +284,7 @@ fn held(held: &str, sender: &Address) -> Vec<(String, usize, usize)> {
     memory.settle().unwrap();
     memory.set_limits(Limits { max_attempts: 1, ..Limits::default() }).unwrap();
     memory.set_fault_targets([held]);
-    memory.set_faults(Faults { fail_delivery: 1.0, lose_ack: 0.0, seed: 1 });
+    memory.set_faults(Faults { fail_delivery: 1.0, lose_ack: 0.0, seed: 1, ..Faults::default() });
     send(&memory, &ann, "pay-1", &Pay { to: "bob.1".into(), amount: 5, memo: None });
     memory.settle().unwrap();
     let letters = memory.dead_letters(sender).unwrap();

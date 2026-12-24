@@ -132,6 +132,8 @@ report success. An overflowed token answers 202 at once.
 - A rewrite reaches both tiers: Postgres through the projection's `RewriteOf` handler, a handler
   through `rewrite`, which hears each event it was sent that changed, old and new
   ([Rewriting history](/concepts/rewriting-history/)).
+- A rewrite of a [compacted](/concepts/compaction/) instance cannot name the events it no longer
+  holds. Postgres hears a recall through `RecallOf`, a handler through `RecallHandlerOf`.
 - [Sealed values](/concepts/sealed-values/) leave as boxes, so `forget` makes the store's copy
   unreadable too.
 

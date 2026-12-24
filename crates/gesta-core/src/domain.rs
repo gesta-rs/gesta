@@ -251,6 +251,18 @@ pub trait View: 'static {
     fn initial(key: &str) -> Self::State;
 }
 
+/// How a split view's key is read ([`crate::ViewBuilder::split`]): each partition folds the
+/// events of the sources that hash to it, and the key's state combines theirs.
+///
+/// Combining the partitions' states must equal folding every event at one key. Sums, counts,
+/// sets, maps by source and the top N hold. Whatever depends on the order of two sources' events
+/// does not.
+pub trait Combine: View {
+    /// The state of `key`, from every partition's in order: `initial(key)` for one that has
+    /// applied nothing. Pure, like `evolve`, and it must not panic.
+    fn combine(key: &str, parts: &[Self::State]) -> Self::State;
+}
+
 /// How a view folds events of aggregate `A`.
 pub trait ViewOf<A: Aggregate>: View {
     /// Which keys of this view an event updates. Defaults to the aggregate id.

@@ -34,6 +34,8 @@ struct Worker {
     /// Ledger ids this run sent commands to: they and their mirrors send, so their outboxes
     /// are checked for dead letters.
     ledgers: RefCell<BTreeSet<String>>,
+    /// Tills this run sent commands to.
+    tills: RefCell<BTreeSet<String>>,
     /// Sagas this run started (each `Transfer`'s key): they send too.
     sagas: RefCell<BTreeSet<String>>,
 }
@@ -46,6 +48,7 @@ impl Worker {
             http: Http::new(base).timeout(Duration::from_secs(30)),
             run: format!("h{started}"),
             ledgers: RefCell::default(),
+            tills: RefCell::default(),
             sagas: RefCell::default(),
         }
     }
@@ -55,6 +58,7 @@ impl Worker {
         let mut senders: Vec<Address> =
             self.ledgers.borrow().iter().flat_map(|id| fixture::senders(id)).collect();
         senders.extend(self.sagas.borrow().iter().map(|key| fixture::saga(key)));
+        senders.extend(self.tills.borrow().iter().map(|id| Address::aggregate("Till", id)));
         senders
     }
 
@@ -89,6 +93,9 @@ impl Domain for Worker {
         let response = self.http.command(target, request).await?;
         if target.name == <Ledger as gesta_core::Aggregate>::NAME {
             self.ledgers.borrow_mut().insert(target.key.clone());
+        }
+        if target.name == <fixture::till::Till as gesta_core::Aggregate>::NAME {
+            self.tills.borrow_mut().insert(target.key.clone());
         }
         if request.command == "Transfer"
             && let Some(key) = request.payload.get("key").and_then(|key| key.as_str())
@@ -138,6 +145,10 @@ impl Domain for Worker {
 
     async fn forget(&self, subject: &str) -> Result<(), Error> {
         self.http.forget(subject).await
+    }
+
+    async fn compact_history(&self, target: &Address) -> Result<gesta_host::Compacted, Error> {
+        self.http.compact_history(target).await
     }
 
     async fn rewrite_history(
@@ -343,6 +354,17 @@ impl Harness for Worker {
         self.http.backfill_status(target).await.map_err(failure)
     }
 
+    async fn compaction_status(
+        &self,
+        target: &Address,
+    ) -> Result<gesta_host::CompactionStatus, Failure> {
+        self.http.compaction_status(target).await.map_err(failure)
+    }
+
+    async fn hot_status(&self, target: &Address) -> Result<gesta_host::follow::HotStatus, Failure> {
+        self.http.hot_status(target).await.map_err(failure)
+    }
+
     async fn touch(&self, targets: &[Address]) -> Result<Touched, Failure> {
         let mut ids = Vec::with_capacity(targets.len());
         for target in targets {
@@ -431,8 +453,21 @@ async fn a_read_after_a_token_waits_for_the_delivery() {
     assert_eq!(read.state.credits, 1, "{read:?}");
     assert!(started.elapsed() < Duration::from_secs(4), "it waited out the clock");
 
-    // Causal cannot apply POISON. Its wait must still allow other deliveries to that key.
+    // On a new Worker the key holds events back until the view's first backfill has passed, which
+    // can outlast a read's wait. It applies them as they come once it has applied one.
     let prefix = fixture::prefix_of(&ledger);
+    let first = Credit { amount: 1, mirror: true, of: None };
+    let sent = worker.send::<Ledger, _>(&format!("{prefix}:first"), &first, "first").await.unwrap();
+    let Sent::Accepted { receipt, .. } = sent else { panic!("expected a receipt") };
+    let live = Token::decode(&receipt.token).unwrap();
+    for wait in 1.. {
+        if worker.view_after::<fixture::Causal>(prefix, &live).await.unwrap().caught_up {
+            break;
+        }
+        assert!(wait < 12, "Causal never applied its first event");
+    }
+
+    // Causal cannot apply POISON. Its wait must still allow other deliveries to that key.
     let poison = Credit { amount: fixture::POISON, mirror: true, of: None };
     let sent = worker.send::<Ledger, _>(&ledger, &poison, "poison").await.unwrap();
     let Sent::Accepted { receipt, .. } = sent else { panic!("expected a receipt") };
@@ -448,7 +483,8 @@ async fn a_read_after_a_token_waits_for_the_delivery() {
     };
     let (read, ()) = tokio::join!(reader, writer);
     let read = read.unwrap();
-    assert!(!read.caught_up && !read.state.applied.is_empty(), "{read:?}");
+    let good = format!("{prefix}:other#1");
+    assert!(!read.caught_up && read.state.applied.contains(&good), "{read:?}");
     assert!(started.elapsed() >= Duration::from_secs(4), "the wait ended early");
 
     // A malformed token is refused.

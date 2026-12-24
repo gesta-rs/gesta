@@ -155,11 +155,13 @@ impl Token {
         for outgoing in outbox {
             match (outgoing.target.object(), &outgoing.message) {
                 (Some(target), Message::Event { source, event, .. })
-                    if target.kind == ObjectKind::View =>
+                    if target.kind.folds_view() =>
                 {
+                    // A reader knows a split view's key, not its partitions.
+                    let key = target.viewed();
                     token.add(Mark {
-                        view: target.name.clone(),
-                        key: target.key.clone(),
+                        view: key.name,
+                        key: key.key,
                         source: source.clone(),
                         seq: event.seq,
                     });

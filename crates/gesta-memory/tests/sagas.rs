@@ -366,7 +366,12 @@ fn every_outcome_is_heard_once_under_failed_deliveries_and_lost_acks() {
         let calm = run(&Memory::new(model()), n);
         for seed in 0..20 {
             let memory = Memory::new(model());
-            memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed });
+            memory.set_faults(Faults {
+                fail_delivery: 0.3,
+                lose_ack: 0.3,
+                seed,
+                ..Faults::default()
+            });
             assert_eq!(run(&memory, n), calm, "n {n}, seed {seed}");
         }
     }

@@ -75,6 +75,7 @@ impl Slot {
             &old
         };
         self.object = host(self.model.clone(), self.object.name(), limits, loaded)?;
+        self.following = super::follow::Following::default();
         Ok(())
     }
 }

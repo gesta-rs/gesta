@@ -21,6 +21,7 @@ injects both, on purpose, and checks that.
 |---|---|
 | `fail_delivery` | a delivery fails before the receiver sees it |
 | `lose_ack` | the receiver applies a delivery and the sender never hears back, so it delivers again |
+| `overloaded` | the receiver is too busy to take a delivery, which counts no attempt |
 | `seed` | (the seed of the random choices) |
 
 The faults are drawn from the seed, so a seed always produces the same run. A failing seed can be
@@ -37,6 +38,8 @@ The story above asserts exactly what it would without faults. Under any seed:
 - each command's events are committed once;
 - a policy's command takes effect once, however often it is delivered: the receiver keeps its
   receipt and answers a redelivery with it;
+- a [split view](/concepts/hot-keys/) shows what the same view unsplit would, and a watcher through a
+  relay ends at the key's last state;
 - views and projections apply each event once, in each stream's order. The bank's projection adds
   to a balance (`balance = balance + ?`), so an event applied twice would show;
 - an effect reaches a view key or projection after its cause, however the deliveries race
@@ -62,7 +65,8 @@ deliveries and 35% lost acknowledgements over four seeds.
 Archiving and refolding are multi-step operations that call R2 between transactions. A run must
 reach the same result wherever the process dies. `Memory::crash_at(step, crash)` kills the object
 at one background step: every archive or refold transaction, every archive read or write, every
-local step (a timer firing, a saga hearing a reply) and every release of parked events is a step.
+local step (a timer firing, a saga hearing a reply), every release of parked events, every step of
+a compaction and a recall, and every push and report is a step.
 The object restarts with its storage intact, and its alarm runs again.
 
 ```rust snippet="website/snippets/tests/guides.rs#crash-everywhere"
@@ -79,14 +83,16 @@ error, never a gap in history.
 
 ## Under `wrangler dev`
 
-The Worker runtime has the same two faults, set by vars:
+The Worker runtime has the same faults, set by vars:
 
 | var | probability that |
 |---|---|
 | `GESTA_FAULT_DELIVER` | a delivery fails before it is sent |
 | `GESTA_FAULT_ACK` | a delivery's acknowledgement is lost after the target applied it |
+| `GESTA_FAULT_OVERLOAD` | a delivery is refused as Cloudflare refuses a call to an object that is too busy |
 
-Both default to 0. They apply to every lane: deliveries to objects, to queues and to D1. Unlike
+All default to 0. They apply to every lane: deliveries to objects, to queues and to D1, and to the
+pushes and reports of [relays and split views](/how-it-works/relays-and-split-views/). Unlike
 memory, they are not seeded: each run differs. They are for chaos testing only.
 
 `GESTA_FAULT_TARGETS` aims them: a comma-separated list of prefixes of target names, such as

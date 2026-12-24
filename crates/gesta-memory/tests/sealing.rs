@@ -317,7 +317,7 @@ fn a_key_made_and_forgotten_in_one_commit_leaves_only_its_tombstone() {
 fn a_policy_forgets_a_named_subject_through_the_outbox_however_often_it_is_delivered() {
     let memory = Memory::new(model());
     no_cache(&memory);
-    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7 });
+    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 7, ..Faults::default() });
     accepted(send(&memory, "m-1", "c-1", &join("Ada")));
     accepted(send(&memory, "m-1", "c-2", &note_for("owner-1", "alpha")));
     accepted(send(&memory, "m-1", "c-3", &Leave { owner: "owner-1".into() }));

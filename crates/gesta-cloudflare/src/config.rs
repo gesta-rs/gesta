@@ -24,16 +24,19 @@ use worker::Env;
 /// | `GESTA_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
 /// | `GESTA_SEGMENT_ROWS` / `GESTA_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
 /// | `GESTA_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
+/// | `GESTA_COMPACT_ROWS` | 1000 | events a compaction hands to its keeper, and then removes, at a time |
 /// | `GESTA_DISCOVER_ROWS` | 1000 | history rows one backfill discovery step routes; discovery also pauses while a view key or projection it fills has this many messages pending |
 /// | `GESTA_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
 /// | `GESTA_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 /// | `GESTA_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
 /// | `GESTA_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
 /// | `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000); a watch opened with `after` waits as long |
-/// | `GESTA_WATCH_MAX_SOCKETS` | 1000 | WebSockets one object holds open for watches; past it, a watch is refused with 503 and `Retry-After: 1` |
+/// | `GESTA_WATCH_MAX_SOCKETS` | 1000 | WebSockets one object holds open for watches; past it, a watch is refused with 503 and `Retry-After: 1`. Each relay of a view key ([`gesta_core::ViewBuilder::relays`]) holds as many |
 /// | `GESTA_WATCH_MAX_AGE_MS` | 3600000 (1 h) | how long a watch stays open before it closes with `4001` `reauthorize`, so its client passes the Worker's checks again and resumes from its cursor; 1000 to 86400000. Sockets due within a tenth of it close together |
+/// | `GESTA_PUSH_MS` | 2000 | how long a view key waits for one relay to take its state, and a split view's partition for its root; a push that fails is tried again after the lanes' backoff |
 /// | `GESTA_FAULT_DELIVER` / `GESTA_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
-/// | `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
+/// | `GESTA_FAULT_OVERLOAD` | 0 | chaos testing only: probability that a lane delivery is refused as if its target were overloaded: no attempt is counted |
+/// | `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the faults above reach |
 /// | `GESTA_ROW_LOG` | (off) | log one line per object call that wrote rows (`{"gesta":"rows",…}`), for measuring a run; any value but empty, `0` or `false` turns it on. `dev` turns it on |
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -41,6 +44,8 @@ pub struct Config {
     pub call_timeout: Duration,
     pub drain_budget: Duration,
     pub read_wait: Duration,
+    /// How long one push to a relay, or one report to a root, may take.
+    pub push_timeout: Duration,
     pub faults: Faults,
     /// Log one line per object call that wrote rows (`GESTA_ROW_LOG`).
     pub row_log: bool,
@@ -49,11 +54,13 @@ pub struct Config {
 /// The longest a read after a token may wait.
 pub const MAX_READ_WAIT: Duration = Duration::from_secs(30);
 
-/// Injected transport faults, for chaos tests. Both are probabilities in `0.0..=1.0`.
+/// Injected transport faults, for chaos tests. Each is a probability in `0.0..=1.0`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Faults {
     pub fail_delivery: f64,
     pub lose_ack: f64,
+    /// The target refuses the delivery as an overloaded object does.
+    pub overloaded: f64,
     /// Prefixes of the target names whose lanes the faults reach; every lane when empty.
     pub targets: Vec<String>,
 }
@@ -72,6 +79,7 @@ impl Default for Config {
             call_timeout: Duration::from_secs(10),
             drain_budget: Duration::from_secs(10),
             read_wait: Duration::from_secs(5),
+            push_timeout: Duration::from_secs(2),
             faults: Faults::default(),
             row_log: false,
         }
@@ -116,6 +124,8 @@ impl Config {
                 .unwrap_or(defaults.limits.segment_bytes),
             refold_pages: parse(&read, "GESTA_REFOLD_PAGES")
                 .unwrap_or(defaults.limits.refold_pages),
+            compact_rows: parse(&read, "GESTA_COMPACT_ROWS")
+                .unwrap_or(defaults.limits.compact_rows),
             discover_rows: parse(&read, "GESTA_DISCOVER_ROWS")
                 .unwrap_or(defaults.limits.discover_rows),
             feed_page: parse(&read, "GESTA_FEED_PAGE").unwrap_or(defaults.limits.feed_page),
@@ -141,9 +151,11 @@ impl Config {
             call_timeout: millis("GESTA_CALL_TIMEOUT_MS", defaults.call_timeout),
             drain_budget: millis("GESTA_DRAIN_BUDGET_MS", defaults.drain_budget),
             read_wait: millis("GESTA_READ_WAIT_MS", defaults.read_wait).min(MAX_READ_WAIT),
+            push_timeout: millis("GESTA_PUSH_MS", defaults.push_timeout),
             faults: Faults {
                 fail_delivery: probability("GESTA_FAULT_DELIVER"),
                 lose_ack: probability("GESTA_FAULT_ACK"),
+                overloaded: probability("GESTA_FAULT_OVERLOAD"),
                 targets: read("GESTA_FAULT_TARGETS")
                     .map(|targets| {
                         targets
@@ -188,7 +200,7 @@ mod tests {
         assert_eq!(config.limits.lanes, 6);
         assert_eq!(config.call_timeout, Duration::from_millis(2500));
         let targets = vec!["Bank.view:Payments/".to_string(), "Bank.agg:".to_string()];
-        assert_eq!(config.faults, Faults { fail_delivery: 0.3, lose_ack: 0.0, targets });
+        assert_eq!(config.faults, Faults { fail_delivery: 0.3, targets, ..Faults::default() });
         assert!(config.faults.aimed_at("Bank.view:Payments/p1"));
         assert!(!config.faults.aimed_at("Bank.view:AccountSummary/a1"));
         assert!(Faults::default().aimed_at("anything"));

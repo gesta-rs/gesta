@@ -43,16 +43,19 @@ This table is generated from the docs of `gesta_cloudflare::Config`.
 | `GESTA_ARCHIVE_KEEP` | 1000 | with an archive: history rows (events, a view's inbox) an object keeps locally; it archives a segment once it has a whole one more; above 70% of the storage budget, at once and these rows too |
 | `GESTA_SEGMENT_ROWS` / `GESTA_SEGMENT_BYTES` | 10000 / 16000000 | most rows and bytes in one archive segment or history page; a longer (or archived) history is refolded in the background |
 | `GESTA_REFOLD_PAGES` | 16 | history pages a background refold folds per alarm |
+| `GESTA_COMPACT_ROWS` | 1000 | events a compaction hands to its keeper, and then removes, at a time |
 | `GESTA_DISCOVER_ROWS` | 1000 | history rows one backfill discovery step routes; discovery also pauses while a view key or projection it fills has this many messages pending |
 | `GESTA_FEED_PAGE` | 100 | backfill of a view not keyed by source: events of a key's share a source pushes during discovery; the key pulls the rest, this many per pull |
 | `GESTA_MERGE_ROWS` | 200 | buffered events a merging view key applies per step |
 | `GESTA_KEY_CACHE_MS` | 60000 | with a vault: how long an object keeps a named subject's key for sealing after fetching it from the subject's key object; a command sealing under a subject forgotten meanwhile is accepted until it expires (its value never opens). `0` fetches the key for every command. Reveals never use it |
 | `GESTA_HOLD_TIMEOUT_MS` | 10000 | how long a decision's participant keeps its intent before asking the primary for the outcome; it asks again each time this passes until it has one. No clock decides an outcome: this only sets when a participant asks |
 | `GESTA_READ_WAIT_MS` | 5000 | how long a read after a consistency token waits for the view key to catch up (at most 30000); a watch opened with `after` waits as long |
-| `GESTA_WATCH_MAX_SOCKETS` | 1000 | WebSockets one object holds open for watches; past it, a watch is refused with 503 and `Retry-After: 1` |
+| `GESTA_WATCH_MAX_SOCKETS` | 1000 | WebSockets one object holds open for watches; past it, a watch is refused with 503 and `Retry-After: 1`. Each relay of a view key (`gesta_core::ViewBuilder::relays`) holds as many |
 | `GESTA_WATCH_MAX_AGE_MS` | 3600000 (1 h) | how long a watch stays open before it closes with `4001` `reauthorize`, so its client passes the Worker's checks again and resumes from its cursor; 1000 to 86400000. Sockets due within a tenth of it close together |
+| `GESTA_PUSH_MS` | 2000 | how long a view key waits for one relay to take its state, and a split view's partition for its root; a push that fails is tried again after the lanes' backoff |
 | `GESTA_FAULT_DELIVER` / `GESTA_FAULT_ACK` | 0 / 0 | chaos testing only: probability that a lane delivery fails before sending, or that its acknowledgement is lost after the target applied it |
-| `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the two faults above reach |
+| `GESTA_FAULT_OVERLOAD` | 0 | chaos testing only: probability that a lane delivery is refused as if its target were overloaded: no attempt is counted |
+| `GESTA_FAULT_TARGETS` | (every lane) | chaos testing only: comma-separated prefixes of target names (`Bank.view:Payments/`) whose lanes the faults above reach |
 | `GESTA_ROW_LOG` | (off) | log one line per object call that wrote rows (`{"gesta":"rows",…}`), for measuring a run; any value but empty, `0` or `false` turns it on. `dev` turns it on |
 
 {/* generated:end configuration */}

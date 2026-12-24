@@ -146,6 +146,7 @@ impl Object {
                     &[target.as_str().into(), key.as_str().into()],
                 )?;
                 self.settle_pokes(conn, now)?;
+                self.wake_compaction(conn, now)?;
                 Ok(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? })
             }
             (ObjectKind::Directory | ObjectKind::Run, Control::Report { report }) => {
@@ -167,7 +168,7 @@ impl Object {
                 Ok(Applied::new(Note::Applied))
             }
             (
-                ObjectKind::View,
+                ObjectKind::View | ObjectKind::Part,
                 Control::Feed { .. } | Control::FeedEnd { .. } | Control::Go { .. },
             ) => self.merge_control(conn, control, now),
             _ => Err(HostError::WrongMessage {
@@ -584,7 +585,8 @@ impl Object {
     }
 
     /// When this instance was first written, as its rows tell: the commit time of the first
-    /// event it keeps, 0 if any is archived (earlier than it can say), none with no events.
+    /// event it keeps, 0 if any is archived or was removed (earlier than it can say), none with
+    /// no events, here or in the copies of what it removed: a holder's, or the keeper's.
     fn first_written(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
         let archived = self.query_in(
             conn,
@@ -596,6 +598,16 @@ impl Object {
             return Ok(Some(0));
         }
         let first = conn.query("SELECT at FROM gesta_events ORDER BY seq LIMIT 1", &[])?;
+        if self.floor(conn)? > 0 {
+            let copied = self.query_in(
+                conn,
+                TableGroup::Compaction,
+                "SELECT 1 FROM gesta_holders LIMIT 1",
+                &[],
+            )?;
+            let copied = !copied.is_empty() || self.base(conn)? > 0;
+            return Ok((!first.is_empty() || copied).then_some(0));
+        }
         first.first().map(|row| Cols::new(row, "events").u64(0)).transpose()
     }
 

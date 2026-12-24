@@ -12,7 +12,8 @@ use std::fmt;
 
 use gesta_core::{Address, Json, Millis, StreamId};
 use gesta_host::{
-    DeadLetter, Domain, DomainError, ProjectionStatus, RunStatus, Snapshot, Touched, watch::Watch,
+    CompactionStatus, DeadLetter, Domain, DomainError, ProjectionStatus, RunStatus, Snapshot,
+    Touched, follow::HotStatus, watch::Watch,
 };
 
 pub mod fixture;
@@ -61,6 +62,12 @@ pub trait Harness: Domain + Watch {
 
     /// Close a completed rewrite run to late listings.
     async fn close_rewrite_run(&self, rewrite: &str, run: &str) -> Result<RunStatus, Failure>;
+
+    /// How aggregate instance `target`'s compaction stands. Over HTTP: `GET /_gesta/compact/…`.
+    async fn compaction_status(&self, target: &Address) -> Result<CompactionStatus, Failure>;
+
+    /// View key `target`'s relays and partitions. Over HTTP: `GET /_gesta/hot/…`.
+    async fn hot_status(&self, target: &Address) -> Result<HotStatus, Failure>;
 
     /// Wake objects by their platform id, not by name: over HTTP, each address's Durable
     /// Object id posted to `/_gesta/touch`. An address with no object behind it is missing,
@@ -238,6 +245,12 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         a_handler_outage_clears_when_the_recorder_catches_up,
         a_refused_entry_stops_its_lane_until_replayed_or_skipped,
         a_projection_read_asks_at_most_32_streams,
+        a_compaction_keeps_what_was_built_and_hands_over_what_it_removes,
+        a_compaction_that_loses_state_is_refused,
+        a_rewrite_and_a_delete_reach_what_a_compaction_removed,
+        a_split_view_reads_as_one_key,
+        relayed_watchers_all_reach_the_last_state,
+        a_relayed_watch_after_a_token_starts_caught_up,
     );
     #[cfg(feature = "postgres")]
     run!(postgres_applies_each_event_once);

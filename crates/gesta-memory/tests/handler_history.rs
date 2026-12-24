@@ -79,7 +79,7 @@ fn kept(memory: &Memory, id: &str) -> Vec<(u64, Json)> {
 fn without_a_handler_memory_keeps_each_entry_once_and_applies_rewrites_and_deletes() {
     let memory = Memory::new(model_with_copies(true));
     memory.set_limits(limits()).unwrap();
-    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 1 });
+    memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed: 1, ..Faults::default() });
     write(&memory, "a", &["secret 0", "plain 1", "secret 2"]);
     write(&memory, "b", &["kept"]);
     memory.settle().unwrap();

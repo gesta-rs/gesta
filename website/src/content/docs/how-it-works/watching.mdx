@@ -41,10 +41,17 @@ page.
 
 An events watch behind its point gets the next page of its log: 100 entries or 1 MiB, whichever
 comes first. A dropped event is an entry like any other, so positions stay contiguous. An events
-watch of a deleted instance starts after its floor. Archived entries come from their segment in R2. A segment is fetched between
+watch of a deleted instance starts after its floor. One of a compacted instance replays the removed
+positions as dropped events, which cost no read. Archived entries come from their segment in R2. A segment is fetched between
 transactions, never inside one, and the page is planned from it. One pass sends a socket one page, so
 a long replay advances one page per pass, and the alarm runs the next pass while a socket is still
 behind.
+
+## Through a relay
+
+A view key with [relays](/how-it-works/relays-and-split-views/#joining-a-relay) sends its point and
+state to each relay after a change, and each relay runs the push pass over its own sockets. Both plan
+with the same code, from the cursor in the socket's attachment.
 
 ## At least once
 

@@ -4,9 +4,10 @@ use gesta_core::ObjectKind;
 ///
 /// Which tables an object holds is not part of it: an object creates its kind's eager groups of
 /// tables on first touch and each lazy group before its first write to it, every table with
-/// `CREATE TABLE IF NOT EXISTS`. Version 12 added `gesta_pass.waiting` and `gesta_pass.skipped`:
-/// the child nodes a directory node waits for in a pass, and those it skipped.
-pub const SCHEMA_VERSION: u32 = 12;
+/// `CREATE TABLE IF NOT EXISTS`. Version 13 added the tables of a compaction, and what they say of
+/// the ones before: the state of a compacted instance is the fold of the events after its base, so
+/// older code, which folds every event stored, must not open it.
+pub const SCHEMA_VERSION: u32 = 13;
 
 /// The first version whose objects hold only the groups they need. An older object holds every
 /// table of its version, so there a missing one is damage; here it is a group never written.
@@ -74,10 +75,21 @@ pub(crate) enum TableGroup {
     /// `rewrite_heard`, `rewrite_pending`, `rewrite_pass`, `rewritten_at`: the rewrites a view key
     /// heard of.
     Heard,
+    /// `compaction`, `route_base`, `holders`: an aggregate's compactions.
+    Compaction,
+    /// `recalls`, `recall_segments`: rewrites a view key applies to copies of events their
+    /// instance removed.
+    Recalls,
+    /// `relays`: the relays a view key sends its changes to.
+    Relays,
+    /// `split`: how many partitions a partition's key has.
+    Split,
+    /// `parts`: what a split view's root holds of each partition.
+    Parts,
 }
 
 impl TableGroup {
-    pub(crate) const ALL: [TableGroup; 19] = [
+    pub(crate) const ALL: [TableGroup; 24] = [
         TableGroup::Core,
         TableGroup::Log,
         TableGroup::Consumer,
@@ -97,6 +109,11 @@ impl TableGroup {
         TableGroup::Backfill,
         TableGroup::Merge,
         TableGroup::Heard,
+        TableGroup::Compaction,
+        TableGroup::Recalls,
+        TableGroup::Relays,
+        TableGroup::Split,
+        TableGroup::Parts,
     ];
 
     fn bit(self) -> u32 {
@@ -144,10 +161,19 @@ impl TableGroups {
 pub(crate) fn groups(kind: ObjectKind) -> (TableGroups, TableGroups) {
     use TableGroup::*;
     let (eager, lazy): (&[TableGroup], &[TableGroup]) = match kind {
-        ObjectKind::Aggregate => {
-            (&[Core, Log], &[Keys, KeyFloor, Archive, Refold, Decisions, Rewrites, Backfill])
+        ObjectKind::Aggregate => (
+            &[Core, Log],
+            &[Keys, KeyFloor, Archive, Refold, Decisions, Rewrites, Backfill, Compaction],
+        ),
+        ObjectKind::View => (
+            &[Core, Consumer, Inbox],
+            &[Park, Archive, Refold, Merge, Heard, Recalls, Relays, Parts],
+        ),
+        ObjectKind::Part => {
+            (&[Core, Consumer, Inbox, Split], &[Park, Archive, Refold, Merge, Heard, Recalls])
         }
-        ObjectKind::View => (&[Core, Consumer, Inbox], &[Park, Archive, Refold, Merge, Heard]),
+        // Its sockets' attachments and its memory are all it keeps.
+        ObjectKind::Relay => (&[], &[]),
         ObjectKind::Policy | ObjectKind::Saga => (&[Core, Consumer], &[Park]),
         ObjectKind::Directory => (&[Core, Directory, Passes], &[Close]),
         ObjectKind::Run => (&[Core, Run, Passes], &[Close]),
@@ -787,6 +813,67 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
         target TEXT NOT NULL UNIQUE
     )",
     ),
+    // Aggregates: the instance's compactions. `base`: the version the latest roll-up was computed
+    // at; the state is the fold of the events after it. `rolled`: that roll-up's last position.
+    // `removed`: the events handed to the keeper and removed. `attempts`, `error`: the keeper's
+    // failures in a row, or why the last automatic roll-up was refused, at version `refused`.
+    (
+        TableGroup::Compaction,
+        "CREATE TABLE IF NOT EXISTS gesta_compaction (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        base INTEGER NOT NULL DEFAULT 0,
+        rolled INTEGER NOT NULL DEFAULT 0,
+        removed INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        refused INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+    )",
+    ),
+    // Aggregates: the base each route started from, for a route first seen on an instance already
+    // compacted. It never hears an event at or below it, and hears the roll-up computed there.
+    (
+        TableGroup::Compaction,
+        "CREATE TABLE IF NOT EXISTS gesta_route_base (
+        target TEXT PRIMARY KEY,
+        base INTEGER NOT NULL
+    )",
+    ),
+    // Aggregates: the consumers that hold copies of events the instance removed, each a view key
+    // (`view:{View}/{key}`) or a projection (`projection:{Name}`). A rewrite recalls from each.
+    (
+        TableGroup::Compaction,
+        "CREATE TABLE IF NOT EXISTS gesta_holders (
+        id INTEGER PRIMARY KEY,
+        target TEXT NOT NULL UNIQUE
+    )",
+    ),
+    // View keys: the rewrites of a source to apply to the copies of events it removed, through
+    // `through` (`Message::Recall`), in the order heard. `applied`: every copy here was changed,
+    // and the segments that may hold others marked. `input` is NULL once nothing is left to
+    // change. The row stays while the rewrite is remembered, so one heard again is ignored.
+    (
+        TableGroup::Recalls,
+        "CREATE TABLE IF NOT EXISTS gesta_recalls (
+        id INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        rewrite TEXT NOT NULL,
+        name TEXT NOT NULL,
+        input TEXT,
+        through INTEGER NOT NULL,
+        applied INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (source, rewrite)
+    )",
+    ),
+    // View keys: the archived inbox segments (`segment`: its `first`) a recall is still to be
+    // applied to.
+    (
+        TableGroup::Recalls,
+        "CREATE TABLE IF NOT EXISTS gesta_recall_segments (
+        segment INTEGER NOT NULL,
+        recall INTEGER NOT NULL,
+        PRIMARY KEY (segment, recall)
+    )",
+    ),
     // Objects with an archive: keys of segment generations nothing refers to any more, deleted
     // by the `garbage` job. A row goes only once the archive confirms the delete.
     (
@@ -912,6 +999,36 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
         PRIMARY KEY (stream, lane)
     )",
     ),
+    // View keys: the relays that joined and are sent each change, until one holds no socket.
+    (
+        TableGroup::Relays,
+        "CREATE TABLE IF NOT EXISTS gesta_relays (
+        relay INTEGER PRIMARY KEY
+    )",
+    ),
+    // Partitions: how many partitions the key has, fixed at the first write.
+    (
+        TableGroup::Split,
+        "CREATE TABLE IF NOT EXISTS gesta_split (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        parts INTEGER NOT NULL
+    )",
+    ),
+    // Roots of split views: each partition's last report. The root's own version counts the
+    // reports it took.
+    (
+        TableGroup::Parts,
+        "CREATE TABLE IF NOT EXISTS gesta_parts (
+        part INTEGER PRIMARY KEY,
+        parts INTEGER NOT NULL,
+        rev INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        rewrites INTEGER NOT NULL,
+        merging INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        at INTEGER NOT NULL
+    )",
+    ),
     // Everyone: messages that could not be delivered.
     (
         TableGroup::Core,
@@ -930,7 +1047,8 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
 mod tests {
     use super::*;
 
-    const KINDS: [ObjectKind; 8] = [
+    /// Every kind that stores anything.
+    const KINDS: [ObjectKind; 9] = [
         ObjectKind::Aggregate,
         ObjectKind::View,
         ObjectKind::Policy,
@@ -939,6 +1057,7 @@ mod tests {
         ObjectKind::Saga,
         ObjectKind::Key,
         ObjectKind::Projection,
+        ObjectKind::Part,
     ];
 
     /// The table an index is on.

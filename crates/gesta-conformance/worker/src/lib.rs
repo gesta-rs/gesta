@@ -5,8 +5,8 @@
 //! Durable Object id, so the suite can wake objects by id (`POST /_gesta/touch`). Every view
 //! reads revealed with `?reveal=1`, which a real Worker allows only to callers it trusts. Every
 //! aggregate but `Profile` can be watched, and the events of every view but `Profiles`, so the
-//! suite sees each hook refuse one with `403`. Ledgers and profiles may be rewritten, and
-//! profiles deleted: a ledger's delete is refused.
+//! suite sees each hook refuse one with `403`. Ledgers, profiles and tills may be rewritten, and
+//! profiles and tills deleted: a ledger's delete is refused.
 //!
 //! The `Recorded` handler projection posts through the built-in `HttpHandler` to the `Recorder`
 //! Durable Object (one object, every stream), never over the network. `GET /recorder/held?stream=`
@@ -54,15 +54,16 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let profile = <Profile as Aggregate>::NAME;
     let profiles = <Profiles as View>::NAME;
     let ledger = <fixture::Ledger as Aggregate>::NAME;
+    let till = <fixture::till::Till as Aggregate>::NAME;
     Router::new(&client)
         .admin(true)
         .reveal_views(|_, _, _| true)
         .watch_aggregates(|_, aggregate, _| aggregate != profile)
         .watch_view_events(|_, view, _| view != profiles)
-        // Every rewrite and delete of a ledger or a profile, but none of an id ending
+        // Every rewrite and delete of a ledger, a profile or a till, but none of an id ending
         // `:refused`: the model answers what the hook lets through, `404` for a ledger's delete.
         .rewrites(|_, aggregate, id, _| {
-            (aggregate == ledger || aggregate == profile) && !id.ends_with(":refused")
+            [ledger, profile, till].contains(&aggregate) && !id.ends_with(":refused")
         })
         // Every projection read but one naming a ledger whose id ends `:hidden` (`403`).
         .projection_reads(|_, _, streams| streams.iter().all(|s| !s.id.ends_with(":hidden")))

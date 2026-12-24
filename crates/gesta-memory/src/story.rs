@@ -7,8 +7,8 @@
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 
 use gesta_core::{
-    Address, Aggregate, Command, DELETE_REWRITE, Decision, Handles, Json, Migration, Millis, Model,
-    Rewrite, SendMeta, StreamId, View,
+    Address, Aggregate, Command, Compaction, DELETE_REWRITE, Decision, Handles, Json, Migration,
+    Millis, Model, Rewrite, SendMeta, StreamId, View,
     bindings::{Binding, D1, Queue},
     sealed::{self, SEALED},
 };
@@ -249,6 +249,19 @@ impl Story {
             other => panic!("story: {what}: {other:?}"),
         }
         self.settle(what);
+        self
+    }
+
+    /// Compact `C::Of`'s instance `id`, as a client does ([`Memory::compact`]), then settle: what
+    /// the roll-up stands for is removed, unless something still needs it. A roll-up that is
+    /// refused fails the story, as does one that loses part of the state. Assert what is stored
+    /// with [`Then::then_history`].
+    pub fn compact<C: Compaction>(self, id: &str) -> Self {
+        let address = Address::aggregate(<C::Of as Aggregate>::NAME, id);
+        self.memory
+            .compact(&address)
+            .unwrap_or_else(|e| panic!("story: compact {address} ({}): {e}", C::NAME));
+        self.settle("compact");
         self
     }
 

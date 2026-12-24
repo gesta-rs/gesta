@@ -1,0 +1,103 @@
+---
+title: Hot view keys
+description: One view key is one object. Relays let a key have more watchers than one object can hold, and a split view spreads a key's writes over several objects while it is still read as one.
+sidebar:
+  order: 21
+---
+
+Each view key is one object. One object takes about 1,000 requests a second, and holds up to
+`GESTA_WATCH_MAX_SOCKETS` (1,000) watchers. Most keys never come near either. A key that every
+source feeds, or that every client watches, is a **hot key**.
+
+Two settings on a view change that, each for one side:
+
+| The key has | Declare | What changes |
+|---|---|---|
+| too many watchers | `.relays(n)` | `n` objects hold the watchers' sockets |
+| too many events | `.split(p)` | `p` objects apply the events |
+
+The bank's total over all accounts has both problems at one key, `bank`:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#register-totals"
+```
+
+## Relays carry a key to more watchers
+
+A **relay** is an object that holds watchers' sockets for one key and stores nothing. With
+`.relays(n)`, 1 to 64, the Worker opens each state watch at one of the key's `n` relays, picked at
+random. After each change the key sends its state to its relays, and each relay sends it to its
+watchers.
+
+Nothing changes for a client. The URL, the frames and the
+[cursor](/concepts/live-views/#resume-from-a-cursor) are the same, and a watch resumes at whichever
+relay it is given next. An events watch goes to the key itself.
+
+`n` may change in any deploy.
+
+## A split view spreads a key's writes
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#bank-totals"
+```
+
+With `.split(p)`, 2 to 64, each key has `p` **partitions**. Each source's events for the key go to
+one of them, picked by the source's hash, always the same one. A partition is a view key in every
+respect: it has an inbox, a state, an archive and a revision.
+
+The key's own object is the **root**. Each partition **reports** its state to the root, and the root
+combines them:
+
+```rust snippet="examples/bank/bank-domain/src/lib.rs#bank-totals-combine"
+```
+
+Reads, [tokens](/concepts/consistency-tokens/) and watches name the key, as for any view:
+
+```rust snippet="examples/bank/bank-domain/tests/totals.rs#totals-story"
+```
+
+One report covers every event since the last, so the busier a partition is, the fewer reports the
+root takes for each event.
+
+## What `combine` must hold
+
+Combining the partitions' states must equal folding every event at one key. `combine` gets every
+partition's state, in order: `initial(key)` for one that has applied nothing. It is pure and must
+not panic.
+
+Sums, counts, sets, maps by source and the top `N` hold. Anything that depends on the order of two
+sources' events does not: "the last deposit in the bank" cannot be split.
+
+## What a split view gives up
+
+- **Order between sources.** A split view must be `unordered()`, or the model does not build. Each
+  source's events are still applied in order, once.
+- **Whole decisions.** A [decision](/concepts/decisions/)'s events on two accounts may reach two
+  partitions, and a read may show one before the other, as at any `unordered()` view.
+- **Its log.** A root keeps no inbox, so an events watch of the key is refused.
+- **A second choice of `p`.** The number of partitions is fixed by the first deploy, and so is
+  whether the view is split at all. A change is refused with `409` (`SplitChanged`, `NotSplit`),
+  because it would send a source's events to another partition. To split a view that exists, add a
+  new view with a new name and let [backfill](/concepts/backfill/) fill it.
+
+## What holds as before
+
+- A read after a token shows the token's events: the root asks the partition they went to.
+- An event is applied once, whatever is lost or repeated on the way.
+- A watcher is never shown an older state after a newer one. Once the key is quiet, its last frame
+  is the key's state.
+- A [rewrite or a delete](/concepts/rewriting-history/) reaches the partition its events went to. The
+  root and the relays hold only states made from a partition's, and follow it.
+
+## Every key gains from batches
+
+Two things hold for every view, with nothing declared. A delivery of several events is applied in
+one transaction, for 2 rows an event and 2 a batch where single events cost 4. And a key too busy to
+answer is tried again later without counting an attempt, so load alone never dead-letters an event.
+
+## See how a key stands
+
+`GET /_gesta/hot/{view}/{key}`, an [admin route](/reference/http-api/), answers the relays a key
+sends to, and for a split view each partition's last report.
+
+[Scaling a view](/guides/scaling-a-view/) helps to choose `n` and `p`.
+[Relays and split views](/how-it-works/relays-and-split-views/) covers what happens when a push is
+lost or an object stops.

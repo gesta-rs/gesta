@@ -10,8 +10,8 @@ use gesta_core::{
     directory::{self, Shape},
 };
 use gesta_host::{
-    CommandRequest, CommandResponse, Cursor, HostError, Note, Object, RunState, SqlConn, SqlValue,
-    Token,
+    CommandRequest, CommandResponse, Cursor, HostError, Note, Object, RunState, SCHEMA_VERSION,
+    SqlConn, SqlValue, Token,
 };
 use gesta_memory::{ArchiveFaults, Bounds, Crash, Explorer, Limits, Memory, SqliteConn, World};
 use serde::{Deserialize, Serialize};
@@ -997,7 +997,7 @@ fn a_pass_begun_at(schema: i64) {
     let [(_, Control::Report { report })] = sent.as_slice() else { panic!("{sent:?}") };
     assert_eq!(report.counts.sources, 16);
     let schema = db.query("SELECT schema FROM gesta_meta", &[]).unwrap();
-    assert_eq!(schema, vec![vec![SqlValue::Integer(12)]]);
+    assert_eq!(schema, vec![vec![SqlValue::int(u64::from(SCHEMA_VERSION))]]);
 }
 
 /// The leaves under the root (depth 1) that list nothing of `ids`, as a mask.

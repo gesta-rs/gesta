@@ -413,7 +413,7 @@ fn place_and_wait(memory: &Memory) -> Json {
 fn timers_fire_once_under_failed_deliveries_and_lost_acks() {
     for seed in 0..20 {
         let memory = Memory::new(model());
-        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed });
+        memory.set_faults(Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() });
         let end = place_and_wait(&memory);
         assert_eq!(end["dead"], json!({}), "seed {seed}");
         // A reminder's delivery may be retried past the order's own expiry: the order of the

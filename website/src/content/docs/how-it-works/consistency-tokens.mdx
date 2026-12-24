@@ -114,6 +114,10 @@ the read answers 202 with the state at once. Otherwise:
 When the wait runs out first, the read answers 202 with the state so far. The wait is
 `GESTA_READ_WAIT_MS` (5 s by default, at most 30 s); HTTP callers cannot choose it.
 
+A [split view](/how-it-works/relays-and-split-views/#the-root)'s root has no checkpoints. It passes
+the marks to the partitions of the sources they name. Each waits as above and answers its state, and
+the root answers once it has applied those answers.
+
 The wait does not hold the object. Durable Objects interleave requests at awaits that are not
 storage operations, so deliveries keep arriving while a read waits. Each waiting read holds one
 waker, removed when the read ends; a read that times out leaves nothing behind.

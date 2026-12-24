@@ -25,15 +25,24 @@
 //! rewrite seals the notes stored before. Accounts are deletable: a delete drops an account's
 //! history, and its rows in the ledger.
 //!
+//! [`BringForward`] compacts an account: one [`AccountEvent::BroughtForward`] stands for its
+//! history, whose events go to a keeper (the Worker's writes them to the archive's bucket, under
+//! [`compacted`]) and leave the account. The ledger's recall handlers ([`RecallOf`]) reach the
+//! rows those events made when the account is rewritten or deleted afterwards.
+//!
+//! The `totals` feature adds [`BankTotals`]: one key every account's events reach, split into
+//! partitions and watched through relays.
+//!
 //! [`Feed`] posts every account event to a store outside Gesta, at least once and in order per
 //! account; the Worker gives it a writer with [`feed`]. The `postgres` feature also projects
 //! accounts to Postgres ([`PgAccounts`]), exactly once.
 
 use gesta_core::{
-    Command, Cx, Decision, DecisionCx, DefinitionError, Effects, Envelope, Event, Handler,
-    Involves, Keys, Migration, Millis, Model, ModelBuilder, Policy, PolicyOf, Projection,
-    ProjectionOf, Queued, Reads, Records, RewriteOf, Sealed, Sql, SqlArg, Statement, Steps,
-    Subject, Vault, View, ViewOf, When, aggregate,
+    Command, Compaction, CompactionBuilder, Cx, Decision, DecisionCx, DefinitionError, Effects,
+    Envelope, Event, Handler, Involves, Keys, Migration, Millis, Model, ModelBuilder, Policy,
+    PolicyOf, Projection, ProjectionOf, Queued, Reads, RecallOf, Recalled, Records, RewriteOf,
+    RollUp, Sealed, Sql, SqlArg, Statement, Steps, StreamId, Subject, Vault, View, ViewOf, When,
+    aggregate,
     bindings::{Binding, D1, Queue, R2, StoreSecret},
     saga,
 };
@@ -132,6 +141,17 @@ pub enum AccountEvent {
     },
     /// The account's own subject was forgotten in this commit: its memos no longer open.
     Erased,
+    /// The account as it was when its history was compacted ([`BringForward`]). It stands for
+    /// every event before it.
+    BroughtForward {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<Sealed<String>>,
+        balance: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        erased: bool,
+    },
 }
 // ANCHOR_END: account-events
 
@@ -300,6 +320,14 @@ impl Account {
             }
             AccountEvent::PaymentRequested { .. } => {}
             AccountEvent::Erased => state.erased = true,
+            AccountEvent::BroughtForward { owner, holder, balance, erased } => {
+                *state = AccountState {
+                    owner: owner.clone(),
+                    holder: holder.clone(),
+                    balance: *balance,
+                    erased: *erased,
+                }
+            }
         }
     }
     // ANCHOR_END: evolve
@@ -515,6 +543,51 @@ pub fn rewrites(bank: ModelBuilder) -> ModelBuilder {
 // ANCHOR_END: register-rewrites
 
 // ---------------------------------------------------------------------------------------------
+// Compacting an account
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: bring-forward
+/// Compacts an account into one event that carries it.
+pub struct BringForward;
+
+impl Compaction for BringForward {
+    const NAME: &'static str = "BringForward";
+    type Of = Account;
+
+    fn roll_up(account: &AccountState, _: &RollUp<'_>) -> Vec<AccountEvent> {
+        // Never opened, or deleted: no event rebuilds it.
+        if *account == AccountState::default() {
+            return Vec::new();
+        }
+        let AccountState { owner, holder, balance, erased } = account.clone();
+        vec![AccountEvent::BroughtForward { owner, holder, balance, erased }]
+    }
+}
+// ANCHOR_END: bring-forward
+
+// ANCHOR: compact-after
+/// How many events after its last roll-up an account compacts itself: `BANK_COMPACT_AFTER` when
+/// the bank is built. Without it, an account is compacted only when asked.
+const COMPACT_AFTER: Option<&str> = option_env!("BANK_COMPACT_AFTER");
+
+fn compact_after(compaction: CompactionBuilder<BringForward>) -> CompactionBuilder<BringForward> {
+    match COMPACT_AFTER.and_then(|events| events.parse().ok()) {
+        Some(events) => compaction.after_events(events),
+        None => compaction,
+    }
+}
+// ANCHOR_END: compact-after
+
+// ANCHOR: compacted
+/// What the names of `stream`'s compacted pages start with, in the bucket the keeper writes them
+/// to. An id may hold a `/`: escaped, one account's prefix never covers another's pages.
+pub fn compacted(stream: &StreamId) -> String {
+    let id = stream.id.replace('%', "%25").replace('/', "%2F");
+    format!("compacted/{}/{id}/", stream.aggregate)
+}
+// ANCHOR_END: compacted
+
+// ---------------------------------------------------------------------------------------------
 // AccountSummary view
 // ---------------------------------------------------------------------------------------------
 
@@ -556,6 +629,11 @@ impl ViewOf<Account> for AccountSummary {
             | AccountEvent::Debited { amount, .. } => {
                 summary.balance = summary.balance.saturating_sub(*amount);
                 summary.transactions += 1;
+            }
+            // The count of transactions is not the account's to carry: it starts again here.
+            AccountEvent::BroughtForward { owner, balance, .. } => {
+                summary.owner = owner.clone();
+                summary.balance = *balance;
             }
             AccountEvent::PaymentRequested { .. } | AccountEvent::Erased => {}
         }
@@ -724,7 +802,8 @@ impl ViewOf<Account> for OwnerBalance {
             AccountEvent::Deposited { amount, .. }
             | AccountEvent::TransferredIn { amount, .. }
             | AccountEvent::Credited { amount, .. }
-            | AccountEvent::Refunded { amount, .. } => {
+            | AccountEvent::Refunded { amount, .. }
+            | AccountEvent::BroughtForward { balance: amount, .. } => {
                 total.balance = total.balance.saturating_add(*amount);
             }
             AccountEvent::Withdrew { amount }
@@ -847,7 +926,15 @@ impl ProjectionOf<Account> for Accounts {
                  WHERE id = ?1",
                 [id.into(), (*amount).into()],
             ),
-            AccountEvent::PaymentRequested { .. } | AccountEvent::Erased => {}
+            // Heard only by a projection added after the account was compacted: its first event.
+            AccountEvent::BroughtForward { owner: Some(owner), holder, balance, .. } => sql.exec(
+                "INSERT INTO accounts (id, owner, opened_at, holder, balance)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                [id.into(), owner.into(), e.at.into(), boxed(holder), (*balance).into()],
+            ),
+            AccountEvent::BroughtForward { owner: None, .. }
+            | AccountEvent::PaymentRequested { .. }
+            | AccountEvent::Erased => {}
         }
     }
 }
@@ -863,6 +950,7 @@ fn moved(event: &AccountEvent) -> (i64, i64) {
         AccountEvent::Withdrew { amount }
         | AccountEvent::TransferredOut { amount, .. }
         | AccountEvent::Debited { amount, .. } => (-signed(amount), 1),
+        AccountEvent::BroughtForward { balance, .. } => (signed(balance), 0),
         AccountEvent::Opened { .. }
         | AccountEvent::PaymentRequested { .. }
         | AccountEvent::Erased => (0, 0),
@@ -870,14 +958,14 @@ fn moved(event: &AccountEvent) -> (i64, i64) {
 }
 
 // ANCHOR: accounts-rewrite
-/// A rewritten or deleted account's row: a deleted opening takes the row with it; any other
-/// event moves the balance and the count by what the new version moves less what the old one
-/// did.
+/// A rewritten or deleted account's row: a deleted opening, or a deleted roll-up, takes the row
+/// with it; any other event moves the balance and the count by what the new version moves less
+/// what the old one did.
 impl RewriteOf<Account> for Accounts {
     fn rewrite(old: &Envelope<AccountEvent>, new: Option<&Envelope<AccountEvent>>, sql: &mut Sql) {
         let id = old.stream.id.as_str();
         match (&old.event, new.map(|new| &new.event)) {
-            (AccountEvent::Opened { .. }, None) => {
+            (AccountEvent::Opened { .. } | AccountEvent::BroughtForward { .. }, None) => {
                 sql.exec("DELETE FROM accounts WHERE id = ?1", [id.into()]);
             }
             (AccountEvent::Opened { .. }, Some(AccountEvent::Opened { owner, holder })) => sql
@@ -899,6 +987,18 @@ impl RewriteOf<Account> for Accounts {
     }
 }
 // ANCHOR_END: accounts-rewrite
+
+// ANCHOR: accounts-recall
+/// A rewrite or a delete of an account whose history was compacted: the events that made its row
+/// are gone. A delete takes the row. No rewrite of the bank's changes one: it holds no note.
+impl RecallOf<Account> for Accounts {
+    fn recall(stream: &StreamId, _through: u64, what: &Recalled<'_>, sql: &mut Sql) {
+        if *what == Recalled::Delete {
+            sql.exec("DELETE FROM accounts WHERE id = ?1", [stream.id.as_str().into()]);
+        }
+    }
+}
+// ANCHOR_END: accounts-recall
 
 /// A sealed value as a ledger column: its box as JSON text, or `NULL`.
 fn boxed(value: &Option<Sealed<String>>) -> SqlArg {
@@ -936,7 +1036,7 @@ pub fn feed<F: Fetch>(fetch: F, url: &str, key: Option<&str>) -> Handlers {
         Some(key) => handler.bearer(key),
         None => handler,
     };
-    Handlers::new().with::<Account, _>(handler)
+    Handlers::new().with_recall::<Account, _>(handler)
 }
 // ANCHOR_END: feed
 
@@ -957,7 +1057,7 @@ pub fn audit<F: Fetch>(handlers: Handlers, fetch: F, url: &str, key: Option<&str
         Some(key) => handler.bearer(key),
         None => handler,
     };
-    handlers.with::<Account, _>(handler)
+    handlers.with_recall::<Account, _>(handler)
 }
 
 // ANCHOR: pg-accounts
@@ -991,6 +1091,11 @@ impl ProjectionOf<Account> for PgAccounts {
                  VALUES ($1, $2, to_timestamp($3 / 1000.0), $4)",
                 [id.into(), owner.into(), e.at.into(), boxed(holder)],
             ),
+            AccountEvent::BroughtForward { owner: Some(owner), holder, balance, .. } => sql.exec(
+                "INSERT INTO pg_accounts (id, owner, opened_at, holder, balance)
+                 VALUES ($1, $2, to_timestamp($3 / 1000.0), $4, $5)",
+                [id.into(), owner.into(), e.at.into(), boxed(holder), (*balance).into()],
+            ),
             event => {
                 let (amount, count) = moved(event);
                 if count != 0 {
@@ -1005,14 +1110,14 @@ impl ProjectionOf<Account> for PgAccounts {
     }
 }
 
-/// As [`Accounts`]'s: a deleted opening takes the row; any other event moves the row by what
-/// its new version moves less what the old one did.
+/// As [`Accounts`]'s: a deleted opening or roll-up takes the row; any other event moves the row
+/// by what its new version moves less what the old one did.
 #[cfg(feature = "postgres")]
 impl RewriteOf<Account> for PgAccounts {
     fn rewrite(old: &Envelope<AccountEvent>, new: Option<&Envelope<AccountEvent>>, sql: &mut Sql) {
         let id = old.stream.id.as_str();
         match (&old.event, new.map(|new| &new.event)) {
-            (AccountEvent::Opened { .. }, None) => {
+            (AccountEvent::Opened { .. } | AccountEvent::BroughtForward { .. }, None) => {
                 sql.exec("DELETE FROM pg_accounts WHERE id = $1", [id.into()]);
             }
             (AccountEvent::Opened { .. }, Some(AccountEvent::Opened { owner, holder })) => sql
@@ -1034,13 +1139,94 @@ impl RewriteOf<Account> for PgAccounts {
     }
 }
 
+/// As [`Accounts`]'s: a delete takes the row.
+#[cfg(feature = "postgres")]
+impl RecallOf<Account> for PgAccounts {
+    fn recall(stream: &StreamId, _through: u64, what: &Recalled<'_>, sql: &mut Sql) {
+        if *what == Recalled::Delete {
+            sql.exec("DELETE FROM pg_accounts WHERE id = $1", [stream.id.as_str().into()]);
+        }
+    }
+}
+
 /// A bank with [`PgAccounts`] (the `postgres` feature), or the bank as it is.
 pub fn postgres(bank: ModelBuilder) -> ModelBuilder {
     #[cfg(feature = "postgres")]
-    let bank = bank.projection::<PgAccounts>(|p| p.of::<Account>().rewrites::<Account>());
+    let bank = bank
+        .projection::<PgAccounts>(|p| p.of::<Account>().rewrites::<Account>().recalls::<Account>());
     bank
 }
 // ANCHOR_END: pg-accounts
+
+// ---------------------------------------------------------------------------------------------
+// The whole bank at one key
+// ---------------------------------------------------------------------------------------------
+
+// ANCHOR: bank-totals
+/// The accounts open and the money they hold, over the whole bank: one key, `bank`, that every
+/// account's events reach.
+#[cfg(feature = "totals")]
+pub struct BankTotals;
+
+#[cfg(feature = "totals")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankTotal {
+    pub accounts: u64,
+    pub held: u64,
+}
+
+#[cfg(feature = "totals")]
+impl View for BankTotals {
+    const NAME: &'static str = "BankTotals";
+    type State = BankTotal;
+
+    fn initial(_: &str) -> BankTotal {
+        BankTotal::default()
+    }
+}
+
+#[cfg(feature = "totals")]
+impl ViewOf<Account> for BankTotals {
+    fn keys(_: &Envelope<AccountEvent>) -> Keys {
+        Keys::one("bank")
+    }
+
+    fn evolve(total: &mut BankTotal, envelope: &Envelope<AccountEvent>) {
+        match &envelope.event {
+            AccountEvent::Opened { .. }
+            | AccountEvent::BroughtForward { owner: Some(_), erased: false, .. } => {
+                total.accounts += 1;
+            }
+            // An erased account is open no longer; what it holds, it holds.
+            AccountEvent::Erased => total.accounts = total.accounts.saturating_sub(1),
+            _ => {}
+        }
+        total.held = total.held.saturating_add_signed(moved(&envelope.event).0);
+    }
+}
+// ANCHOR_END: bank-totals
+
+// ANCHOR: bank-totals-combine
+/// Each partition holds the total of its own accounts: the key's is their sum.
+#[cfg(feature = "totals")]
+impl gesta_core::Combine for BankTotals {
+    fn combine(_: &str, parts: &[BankTotal]) -> BankTotal {
+        BankTotal {
+            accounts: parts.iter().map(|part| part.accounts).sum(),
+            held: parts.iter().fold(0, |held, part| held.saturating_add(part.held)),
+        }
+    }
+}
+// ANCHOR_END: bank-totals-combine
+
+// ANCHOR: register-totals
+/// A bank with [`BankTotals`] (the `totals` feature), or the bank as it is.
+pub fn totals(bank: ModelBuilder) -> ModelBuilder {
+    #[cfg(feature = "totals")]
+    let bank = bank.view::<BankTotals>(|v| v.of::<Account>().unordered().split(4).relays(2));
+    bank
+}
+// ANCHOR_END: register-totals
 
 // ---------------------------------------------------------------------------------------------
 // Payment saga
@@ -1289,7 +1475,7 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
         // ANCHOR: projection-rewrites
-        .projection::<Accounts>(|p| p.of::<Account>().rewrites::<Account>())
+        .projection::<Accounts>(|p| p.of::<Account>().rewrites::<Account>().recalls::<Account>())
         // ANCHOR_END: projection-rewrites
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
@@ -1298,9 +1484,12 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         .view::<OwnerBalance>(|v| v.of::<Account>())
         // ANCHOR_END: register-move
         // ANCHOR: register-feed
-        .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH));
-    // ANCHOR_END: register-feed
-    postgres(rewrites(bank)).build()
+        .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH))
+        // ANCHOR_END: register-feed
+        // ANCHOR: register-compaction
+        .compaction::<BringForward>(compact_after);
+    // ANCHOR_END: register-compaction
+    totals(postgres(rewrites(bank))).build()
 }
 // ANCHOR_END: model
 
@@ -1315,7 +1504,7 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
 pub fn late_consumers(bank: ModelBuilder) -> ModelBuilder {
     bank.view::<OwnerActivity>(|v| v.of::<Account>())
         .view::<AccountTotals>(|v| v.of::<Account>().keyed_by_source())
-        .projection::<Movements>(|p| p.of::<Account>().rewrites::<Account>())
+        .projection::<Movements>(|p| p.of::<Account>().rewrites::<Account>().recalls::<Account>())
         .handler::<Audit>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH))
 }
 // ANCHOR_END: late-consumers
@@ -1336,13 +1525,14 @@ pub fn builder() -> ModelBuilder {
         .policy::<WelcomeBonus>(|p| p.of::<Account>().sends::<Account, Deposit>())
         .policy::<Transfers>(|p| p.of::<Account>().sends::<Account, ReceiveTransfer>())
         .policy::<LargeWithdrawals>(|p| p.of::<Account>().enqueues(ALERTS))
-        .projection::<Accounts>(|p| p.of::<Account>().rewrites::<Account>())
+        .projection::<Accounts>(|p| p.of::<Account>().rewrites::<Account>().recalls::<Account>())
         .saga::<Payment>(Payment::wire)
         .view::<Payments>(|v| v.of::<Account>())
         .decision::<Move>(|d| d.reads::<Account>())
         .view::<OwnerBalance>(|v| v.of::<Account>())
-        .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH));
-    postgres(rewrites(bank))
+        .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH))
+        .compaction::<BringForward>(compact_after);
+    totals(postgres(rewrites(bank)))
 }
 
 /// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
@@ -1407,6 +1597,8 @@ pub struct Totals {
     pub paid: u64,
     pub received: u64,
     pub refunded: u64,
+    /// What a compacted account held before the events counted above.
+    pub brought_forward: u64,
 }
 
 impl View for AccountTotals {
@@ -1430,6 +1622,7 @@ impl ViewOf<Account> for AccountTotals {
             AccountEvent::Debited { amount, .. } => totals.paid += amount,
             AccountEvent::Credited { amount, .. } => totals.received += amount,
             AccountEvent::Refunded { amount, .. } => totals.refunded += amount,
+            AccountEvent::BroughtForward { balance, .. } => totals.brought_forward += balance,
         }
     }
 }
@@ -1452,7 +1645,8 @@ impl ProjectionOf<Account> for Movements {
             AccountEvent::Deposited { amount, .. }
             | AccountEvent::Withdrew { amount }
             | AccountEvent::Debited { amount, .. }
-            | AccountEvent::Refunded { amount, .. } => (*amount, None),
+            | AccountEvent::Refunded { amount, .. }
+            | AccountEvent::BroughtForward { balance: amount, .. } => (*amount, None),
             AccountEvent::TransferredOut { to: other, amount, .. }
             | AccountEvent::TransferredIn { from: other, amount }
             | AccountEvent::Credited { from: other, amount, .. } => (*amount, Some(other.as_str())),
@@ -1488,6 +1682,23 @@ impl RewriteOf<Account> for Movements {
     }
 }
 // ANCHOR_END: movements-rewrite
+
+// ANCHOR: movements-recall
+/// A rewrite or a delete of an account whose history was compacted, for the rows of the events it
+/// removed. A delete takes them. A rewrite cannot be run on a row, which is not the event: any
+/// rewrite blanks their notes, so no note it would have sealed stays plain.
+impl RecallOf<Account> for Movements {
+    fn recall(stream: &StreamId, through: u64, what: &Recalled<'_>, sql: &mut Sql) {
+        let statement = match what {
+            Recalled::Delete => "DELETE FROM movements WHERE account = ?1 AND seq <= ?2",
+            Recalled::Rewrite { .. } => {
+                "UPDATE movements SET note = NULL WHERE account = ?1 AND seq <= ?2"
+            }
+        };
+        sql.exec(statement, [stream.id.as_str().into(), through.into()]);
+    }
+}
+// ANCHOR_END: movements-recall
 
 /// A deposit's note as the ledger keeps it, as stored: the text in the base build, the box as
 /// JSON in the `sealed-notes` build. `NULL` without one.

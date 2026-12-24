@@ -22,6 +22,7 @@ message is written if and only if the commit that produced it is.
 | A timer | aggregate, policy or saga | itself, or the aggregate a policy's timer sends to | the object's name |
 | A saga's outcome | saga | itself | the object's name |
 | `Skipped` | aggregate | a view key, or a D1 or Postgres binding, in place of a dead-lettered event | as the event's |
+| A recall | aggregate | each holder of events a compaction removed: a view key, a projection's lane, the compaction's keeper | as the holder's, or `keeper:NAME` |
 | A stop or a breaker's change | aggregate | a projection's status object | the object's name |
 
 Fan-out happens at commit time. An event routed to three view keys is three outbox rows, written
@@ -45,6 +46,11 @@ alarm
 Lanes run concurrently. An object applies a lane's messages in order, one transaction each, and
 stops at the first failure. The messages after it are not attempted, and their attempts are not
 counted.
+
+A view key applies a delivery's messages in one transaction instead. It decodes its state once,
+folds each event into it, and writes the state and each source's checkpoint once: 2 rows an event
+and 2 a delivery, where single events cost 4. If a message fails, the transaction rolls back and the
+messages are applied one by one, so the outcome is the one above.
 
 A lane is due only when its head is due. A message whose delivery failed waits out its backoff,
 and the messages behind it wait too. So each target sees each source's messages in the order the
@@ -89,6 +95,9 @@ statements. So the source puts `Skipped` in the lane in its place, and delivers 
 target then dead-letters what waits on it, rather than wait forever
 ([Causal parking](/how-it-works/causal-parking/#a-cause-that-is-dead-lettered)).
 
+A [recall](/how-it-works/compaction/#recalls) to a view key or a keeper is never dead-lettered. It is
+sent until it is taken: a lost one would leave data a rewrite was sent to erase.
+
 Calls between objects have a timeout (`GESTA_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
 retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's
 deduplication decides.
@@ -98,7 +107,11 @@ deduplication decides.
 A target can answer "not yet": 507 when its storage is full, or 503 while it refolds its state.
 The message waits (30 s or 5 s) and tries again, but the wait is not counted as an attempt. A
 database or a handler's store that does not answer is "not yet" too: its lane waits 1 s, doubling
-to 5 min, without counting an attempt. A
+to 5 min, without counting an attempt.
+
+An object too busy to take a call is "not yet" as well. Cloudflare refuses the call with an error
+marked `overloaded`; the lane waits as for an unreachable database. A call that times out counts an
+attempt, because it may have landed. A
 message deferred this way never reaches the dead letters, however long the target takes.
 
 A projection's batch whose cause is not applied yet waits the same way, 1 s at a time. A view key
@@ -187,7 +200,7 @@ the breaker and stopped lanes.
 ## One drain at a time
 
 The alarm drains, then runs the object's due local steps, then its background work: a pending
-refold, backfill discovery, a view key's merge, then archiving. A drain repeats while it makes
+refold, backfill discovery, a view key's merge, archiving, then a compaction's removals. A drain repeats while it makes
 progress: messages remain, the last lap delivered some and retried none,
 and less than `GESTA_DRAIN_BUDGET_MS` (10 s) has passed. Otherwise it re-arms the alarm for the
 next due message and returns.

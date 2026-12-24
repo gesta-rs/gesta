@@ -18,6 +18,10 @@ use crate::{
     Policy, PolicyOf, Projection, ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder,
     SendMeta, Sql, StoredEvent, StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
     bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
+    compaction::{
+        Compaction, CompactionBuilder, CompactionKit, CompactionKitImpl, ProjectRecallFn, RecallOf,
+        Recalled,
+    },
     decision::{Decision, DecisionBuilder, DecisionKit, DecisionKitImpl},
     domain::{PendingTimer, SelfTimers},
     json::reserved_id,
@@ -127,6 +131,8 @@ struct Subscription {
     keyed_by_source: bool,
     /// A view declared [`ViewBuilder::unordered`]: commits make no marks for it.
     unordered: bool,
+    /// A view declared [`ViewBuilder::split`]: each key is this many partitions.
+    split: Option<u32>,
 }
 
 impl Subscription {
@@ -155,8 +161,15 @@ impl Subscription {
                     key: key.into(),
                 });
             }
+            let target = match self.split {
+                Some(parts) => {
+                    let part = crate::directory::partition_of(stream, parts);
+                    Address::part(self.name, part, key)
+                }
+                None => Address::new(self.kind, self.name, key),
+            };
             outbox.push(Outgoing {
-                target: Address::new(self.kind, self.name, key).into(),
+                target: target.into(),
                 message: Message::Event {
                     source: stream.clone(),
                     event: event.clone(),
@@ -182,6 +195,9 @@ struct ProjectionSub {
     /// A SQL projection's [`RewriteOf`] handler, if it declared one
     /// ([`ProjectionBuilder::rewrites`]).
     rewrite: Option<ProjectRewriteFn>,
+    /// A SQL projection's [`RecallOf`] handler, if it declared one
+    /// ([`ProjectionBuilder::recalls`]).
+    recall: Option<ProjectRecallFn>,
     /// Declared [`ProjectionBuilder::unordered`], or a handler projection: commits make no marks
     /// for it.
     unordered: bool,
@@ -689,7 +705,7 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
         let keys: BTreeSet<String> = outbox
             .iter()
             .filter_map(|out| out.target.object())
-            .map(|address| Mark::view_target(&address.name, &address.key))
+            .filter_map(Address::view_target)
             .collect();
         Ok(keys.into_iter().collect())
     }
@@ -725,6 +741,31 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
         Ok(fixes)
     }
 
+    fn recall_projection(
+        &self,
+        projection: &str,
+        id: &str,
+        through: u64,
+        what: &Recalled<'_>,
+    ) -> Result<Option<RewriteSql>, KitError> {
+        let sql = self.projections.iter().find(|p| p.name == projection && p.project.is_some());
+        let Some(sub) = sql else { return Ok(None) };
+        let failed = |error: String| KitError::Projection { projection: sub.name.into(), error };
+        let recall = sub
+            .recall
+            .as_ref()
+            .ok_or_else(|| failed(format!("declares no recall handler for {}", A::NAME)))?;
+        let sql = recall(&StreamId::new(A::NAME, id), through, what);
+        if let Some(error) = sql.error {
+            return Err(failed(error));
+        }
+        Ok((!sql.statements.is_empty()).then(|| RewriteSql {
+            projection: sub.name.into(),
+            target: sub.target.clone(),
+            statements: sql.statements,
+        }))
+    }
+
     fn handlers(&self) -> Vec<&'static str> {
         self.projections.iter().filter(|p| p.project.is_none()).map(|p| p.name).collect()
     }
@@ -752,11 +793,20 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
 type ViewApplyFn =
     Box<dyn Fn(&mut Json, &StreamId, &StoredEvent) -> Result<(), KitError> + Send + Sync>;
 
+type CombineFn = Box<dyn Fn(&str, &[Json]) -> Result<Json, KitError> + Send + Sync>;
+
+/// The most relays a view's keys have ([`ViewBuilder::relays`]).
+pub const MAX_RELAYS: u32 = 64;
+/// The most partitions a split view's keys have ([`ViewBuilder::split`]).
+pub const MAX_PARTS: u32 = 64;
+
 /// Registers the aggregates a view reads. See [`ModelBuilder::view`].
 pub struct ViewBuilder<V: View> {
     sources: Vec<(&'static str, KeysFn, ViewApplyFn)>,
     keyed_by_source: bool,
     unordered: bool,
+    relays: Option<u32>,
+    split: Option<(u32, CombineFn)>,
     _marker: PhantomData<fn() -> V>,
 }
 
@@ -776,6 +826,34 @@ impl<V: View> ViewBuilder<V> {
     /// (500, naming the view).
     pub fn keyed_by_source(mut self) -> Self {
         self.keyed_by_source = true;
+        self
+    }
+
+    /// Give each key `n` relays, 1 to [`MAX_RELAYS`]: objects that hold its state watchers'
+    /// sockets, each up to `GESTA_WATCH_MAX_SOCKETS`. The Worker opens a state watch at one
+    /// picked at random, and the key sends each its state after every change. The URL, the
+    /// frames and the cursor do not change, and `n` may change in any deploy.
+    pub fn relays(mut self, n: u32) -> Self {
+        self.relays = Some(n);
+        self
+    }
+
+    /// Spread each key's writes over `parts` partitions, 2 to [`MAX_PARTS`]. Each source's
+    /// events go to one of them, picked by its hash, and the key is read as its partitions'
+    /// states [combined](crate::Combine). The view must be [`unordered`](Self::unordered), and is split
+    /// from its first deploy with a fixed `parts`: a change of it is refused.
+    pub fn split(mut self, parts: u32) -> Self
+    where
+        V: crate::Combine,
+    {
+        let combine: CombineFn = Box::new(|key, parts| {
+            let states = parts
+                .iter()
+                .map(|part| decode(format_args!("{} state", V::NAME), part))
+                .collect::<Result<Vec<V::State>, _>>()?;
+            encode(format_args!("{} state", V::NAME), &V::combine(key, &states))
+        });
+        self.split = Some((parts, combine));
         self
     }
 
@@ -801,6 +879,7 @@ impl<V: View> ViewBuilder<V> {
 
 struct ViewKit<V: View> {
     sources: BTreeMap<&'static str, ViewApplyFn>,
+    combine: Option<CombineFn>,
     _marker: PhantomData<fn() -> V>,
 }
 
@@ -823,6 +902,13 @@ impl<V: View> ConsumerKit for ViewKit<V> {
 
     fn initial(&self, key: &str) -> Result<Json, KitError> {
         encode(format_args!("{} state", V::NAME), &V::initial(key))
+    }
+
+    fn combine(&self, key: &str, parts: &[Json]) -> Result<Json, KitError> {
+        match &self.combine {
+            Some(combine) => combine(key, parts),
+            None => Err(KitError::NotSplit { view: V::NAME.into() }),
+        }
     }
 
     fn apply(
@@ -1085,6 +1171,7 @@ impl<P: Policy> PolicyKit<P> {
 pub struct ProjectionBuilder<P: Projection> {
     sources: Vec<(&'static str, ProjectFn)>,
     rewrites: Vec<(&'static str, ProjectRewriteFn)>,
+    recalls: Vec<(&'static str, ProjectRecallFn)>,
     unordered: bool,
     _marker: PhantomData<fn() -> P>,
 }
@@ -1122,6 +1209,19 @@ impl<P: Projection> ProjectionBuilder<P> {
         P: RewriteOf<A>,
     {
         self.rewrites.push((A::NAME, crate::rewrite::project_rewrite::<P, A>()));
+        self
+    }
+
+    /// Fix what this projection made of events an instance of `A` has since removed
+    /// ([`Compaction`]) when the instance is rewritten or deleted, with
+    /// `<P as RecallOf<A>>::recall`. It must also read `A` ([`Self::of`]). The model refuses a
+    /// projection of an aggregate that can be both compacted and rewritten without it.
+    pub fn recalls<A>(mut self) -> Self
+    where
+        A: Aggregate,
+        P: RecallOf<A>,
+    {
+        self.recalls.push((A::NAME, crate::compaction::project_recall::<P, A>()));
         self
     }
 }
@@ -1190,6 +1290,7 @@ struct ProjectionReg {
     /// What each aggregate's events project to; `None` for a handler projection.
     sources: Vec<(&'static str, Option<ProjectFn>)>,
     rewrites: Vec<(&'static str, Option<ProjectRewriteFn>)>,
+    recalls: Vec<(&'static str, ProjectRecallFn)>,
     /// A SQL projection's [`Projection::SETUP`].
     setup: &'static [&'static str],
     /// A handler projection's batch.
@@ -1202,6 +1303,12 @@ struct RewriteReg {
     kit: Arc<dyn RewriteKit>,
 }
 
+struct CompactionReg {
+    name: &'static str,
+    aggregate: &'static str,
+    kit: Arc<dyn CompactionKit>,
+}
+
 type MakeAggregate =
     Box<dyn FnOnce(Vec<Subscription>, Vec<ProjectionSub>) -> Arc<dyn AggregateKit>>;
 
@@ -1212,11 +1319,19 @@ struct AggregateReg {
     make: MakeAggregate,
 }
 
+/// How a view's keys are spread over objects ([`ViewBuilder::relays`], [`ViewBuilder::split`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Hot {
+    relays: Option<u32>,
+    split: Option<u32>,
+}
+
 struct ConsumerReg {
     kind: ObjectKind,
     name: &'static str,
     keyed_by_source: bool,
     unordered: bool,
+    hot: Hot,
     sources: Vec<(&'static str, KeysFn)>,
     sends: Vec<(&'static str, &'static str)>,
     decides: Vec<&'static str>,
@@ -1235,6 +1350,9 @@ pub struct ModelBuilder {
     projections: Vec<ProjectionReg>,
     decisions: Vec<DecisionReg>,
     rewrites: Vec<RewriteReg>,
+    compactions: Vec<CompactionReg>,
+    /// Consumers the model no longer has ([`ModelBuilder::retire`]).
+    retired: BTreeSet<String>,
     /// Bindings objects use: (name, kind, what uses it).
     bindings: Vec<(&'static str, BindingKind, String)>,
     archive: Option<&'static str>,
@@ -1340,8 +1458,37 @@ impl ModelBuilder {
             sources: Vec::new(),
             keyed_by_source: false,
             unordered: false,
+            relays: None,
+            split: None,
             _marker: PhantomData,
         });
+        let mut problem = |problem: String| {
+            self.errors.push(DefinitionError::HotView { view: V::NAME.into(), problem });
+        };
+        if let Some(n) = builder.relays.filter(|n| !(1..=MAX_RELAYS).contains(n)) {
+            problem(format!("has {n} relays (1 to {MAX_RELAYS})"));
+        }
+        if let Some((parts, combine)) = &builder.split {
+            if !(2..=MAX_PARTS).contains(parts) {
+                problem(format!("is split into {parts} partitions (2 to {MAX_PARTS})"));
+            } else if let Ok(initial) = serde_json::to_value(V::initial("")) {
+                // Combining nothing must be nothing: the contract, where it can be checked.
+                let count = usize::try_from(*parts).unwrap_or(0);
+                match combine("", &vec![initial.clone(); count]) {
+                    Ok(state) if state == initial => {}
+                    Ok(state) => problem(format!(
+                        "combines {parts} initial states into {state}, not the initial {initial}"
+                    )),
+                    Err(error) => problem(error.to_string()),
+                }
+            }
+            if !builder.unordered {
+                problem("is split, so it must be unordered()".into());
+            }
+            if builder.keyed_by_source {
+                problem("is split and keyed by source: each key has one source".into());
+            }
+        }
         if let Err(error) = round_trip(&V::initial("")) {
             self.errors.push(DefinitionError::InitialState {
                 kind: ObjectKind::View,
@@ -1367,11 +1514,16 @@ impl ModelBuilder {
             name: V::NAME,
             keyed_by_source: builder.keyed_by_source,
             unordered: builder.unordered,
+            hot: Hot { relays: builder.relays, split: builder.split.as_ref().map(|(n, _)| *n) },
             sources,
             sends: Vec::new(),
             decides: Vec::new(),
             rewrites: Vec::new(),
-            kit: Arc::new(ViewKit::<V> { sources: applies, _marker: PhantomData }),
+            kit: Arc::new(ViewKit::<V> {
+                sources: applies,
+                combine: builder.split.map(|(_, combine)| combine),
+                _marker: PhantomData,
+            }),
         });
         self
     }
@@ -1409,6 +1561,7 @@ impl ModelBuilder {
             name: P::NAME,
             keyed_by_source: false,
             unordered: true,
+            hot: Hot::default(),
             sources,
             sends: builder.sends.clone(),
             decides: builder.decides.clone(),
@@ -1467,6 +1620,7 @@ impl ModelBuilder {
             name: S::NAME,
             keyed_by_source: false,
             unordered: true,
+            hot: Hot::default(),
             sources,
             sends: sends.clone(),
             decides: decides.clone(),
@@ -1491,6 +1645,7 @@ impl ModelBuilder {
         let builder = configure(ProjectionBuilder {
             sources: Vec::new(),
             rewrites: Vec::new(),
+            recalls: Vec::new(),
             unordered: false,
             _marker: PhantomData,
         });
@@ -1501,6 +1656,7 @@ impl ModelBuilder {
             target: Target::Binding { kind: database.kind(), name: database.name().into() },
             sources: builder.sources.into_iter().map(|(a, f)| (a, Some(f))).collect(),
             rewrites: builder.rewrites.into_iter().map(|(a, f)| (a, Some(f))).collect(),
+            recalls: builder.recalls,
             unordered: builder.unordered,
             setup: P::SETUP,
             batch: None,
@@ -1525,6 +1681,7 @@ impl ModelBuilder {
             target: Target::Sink(H::NAME.into()),
             sources: builder.sources.into_iter().map(|a| (a, None)).collect(),
             rewrites: builder.rewrites.into_iter().map(|a| (a, None)).collect(),
+            recalls: Vec::new(),
             unordered: true,
             setup: &[],
             batch: Some(builder.batch),
@@ -1540,6 +1697,33 @@ impl ModelBuilder {
             aggregate: <R::Of as Aggregate>::NAME,
             kit: Arc::new(RewriteKitImpl::<R>::new()),
         });
+        self
+    }
+
+    /// Register compaction `C` ([`Compaction`]), which replaces the history of an instance of
+    /// `C::Of` with events that rebuild its state. The platform must be given a keeper for the
+    /// removed events. If `C::Of` can also be rewritten or deleted, every SQL projection of it
+    /// must declare a recall handler ([`ProjectionBuilder::recalls`]).
+    pub fn compaction<C: Compaction>(
+        mut self,
+        configure: impl FnOnce(CompactionBuilder<C>) -> CompactionBuilder<C>,
+    ) -> Self {
+        self.compactions.push(CompactionReg {
+            name: C::NAME,
+            aggregate: <C::Of as Aggregate>::NAME,
+            kit: Arc::new(CompactionKitImpl::<C>::new(configure(CompactionBuilder::new()))),
+        });
+        self
+    }
+
+    /// Forget a view or projection the model no longer has: `view:Name` or `projection:Name`.
+    /// Every instance that fed it keeps its place in that instance's history, so a rollback loses
+    /// nothing, and a compaction removes no event while it does. Retiring the target drops the
+    /// place, at each instance's next commit, for good: do not give its name to another consumer.
+    /// A rewrite or delete of a compacted instance no longer reaches the copies it stored, and no
+    /// longer fails for them.
+    pub fn retire(mut self, target: impl Into<String>) -> Self {
+        self.retired.insert(target.into());
         self
     }
 
@@ -1569,6 +1753,8 @@ impl ModelBuilder {
         self.check_projections(&catalogue, &mut errors);
         self.check_decisions(&catalogue, &mut errors);
         self.check_rewrites(&catalogue, &mut errors);
+        self.check_compactions(&catalogue, &mut errors);
+        self.check_retired(&mut errors);
         let bindings = self.check_bindings(&mut errors);
         if errors.is_empty() { Ok(self.assemble(bindings)) } else { Err(errors) }
     }
@@ -1656,6 +1842,57 @@ impl ModelBuilder {
                     rewrite: reg.name.into(),
                     aggregate: reg.aggregate.into(),
                 });
+            }
+        }
+    }
+
+    /// Check each compaction's name and threshold, that it is registered once and alone for its
+    /// aggregate, and that it compacts an aggregate the model hosts.
+    fn check_compactions(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
+        let (mut names, mut aggregates) = (BTreeSet::new(), BTreeSet::new());
+        for reg in &self.compactions {
+            let mut problem = |problem: String| {
+                errors.push(DefinitionError::Compaction { name: reg.name.into(), problem });
+            };
+            if let Err(reason) = check_name(reg.name) {
+                problem(format!("invalid name: {reason}"));
+            }
+            if !names.insert(reg.name) {
+                problem("is registered twice".into());
+            }
+            if !aggregates.insert(reg.aggregate) {
+                problem(format!("{} already has a compaction", reg.aggregate));
+            }
+            if !catalogue.has(reg.aggregate) {
+                problem(format!(
+                    "compacts {}, which is not registered in the model",
+                    reg.aggregate
+                ));
+            }
+            if reg.kit.after_events() == Some(0) {
+                problem("compacts after 0 events (at least 1)".into());
+            }
+        }
+    }
+
+    /// Check that each retired target names a consumer, and one the model no longer has.
+    fn check_retired(&self, errors: &mut Vec<DefinitionError>) {
+        for target in &self.retired {
+            let view = target.strip_prefix("view:");
+            let projection = target.strip_prefix("projection:");
+            let problem = match view.or(projection) {
+                Some(name) if check_name(name).is_ok() => {
+                    let views = self.consumers.iter().filter(|reg| reg.kind == ObjectKind::View);
+                    let declared = match view {
+                        Some(name) => views.map(|reg| reg.name).any(|n| n == name),
+                        None => self.projections.iter().any(|reg| reg.name == name),
+                    };
+                    declared.then_some("the model still declares it")
+                }
+                _ => Some("name a consumer as view:Name or projection:Name"),
+            };
+            if let Some(problem) = problem {
+                errors.push(DefinitionError::Retire { target: target.clone(), problem });
             }
         }
     }
@@ -1769,6 +2006,7 @@ impl ModelBuilder {
 
     fn check_projections(&self, catalogue: &Catalogue, errors: &mut Vec<DefinitionError>) {
         let rewritable = self.rewritable();
+        let compacted: BTreeSet<_> = self.compactions.iter().map(|reg| reg.aggregate).collect();
         let mut seen = BTreeSet::new();
         for reg in &self.projections {
             let mut problem = |problem: String| {
@@ -1816,6 +2054,26 @@ impl ModelBuilder {
                     });
                 }
             }
+            let mut recalls = BTreeSet::new();
+            for &(aggregate, _) in &reg.recalls {
+                if !recalls.insert(aggregate) {
+                    problem(format!("recalls {aggregate} twice"));
+                }
+                if !sources.contains(aggregate) {
+                    problem(format!("recalls {aggregate}, which it does not read (add .of())"));
+                }
+            }
+            // A handler projection's recall handler is the platform's to check: it supplies them.
+            let recalled = sources.iter().filter(|a| rewritable.contains(*a));
+            for aggregate in recalled.filter(|a| compacted.contains(*a)) {
+                if reg.batch.is_none() && !recalls.contains(aggregate) {
+                    problem(format!(
+                        "reads {aggregate}, which can be compacted and rewritten, without a \
+                         recall handler (implement RecallOf<{aggregate}> and add \
+                         .recalls::<{aggregate}>())"
+                    ));
+                }
+            }
             if let Some(batch) = reg.batch.filter(|n| !(1..=MAX_HANDLER_BATCH).contains(n)) {
                 problem(format!("batches {batch} events (1 to {MAX_HANDLER_BATCH})"));
             }
@@ -1827,6 +2085,7 @@ impl ModelBuilder {
     fn assemble(self, bindings: Vec<RequiredBinding>) -> Model {
         let mut subscriptions: BTreeMap<&'static str, Vec<Subscription>> = BTreeMap::new();
         let mut views = BTreeMap::new();
+        let mut hot = BTreeMap::new();
         let mut policies = BTreeMap::new();
         let mut sagas = BTreeMap::new();
         for reg in self.consumers {
@@ -1837,18 +2096,24 @@ impl ModelBuilder {
                     keys,
                     keyed_by_source: reg.keyed_by_source,
                     unordered: reg.unordered,
+                    split: reg.hot.split,
                 };
                 subscriptions.entry(aggregate).or_default().push(subscription);
             }
             match reg.kind {
-                ObjectKind::View => views.insert(reg.name, reg.kit),
+                ObjectKind::View => {
+                    hot.insert(reg.name, reg.hot);
+                    views.insert(reg.name, reg.kit)
+                }
                 ObjectKind::Policy => policies.insert(reg.name, reg.kit),
                 ObjectKind::Saga => sagas.insert(reg.name, reg.kit),
                 ObjectKind::Aggregate
                 | ObjectKind::Directory
                 | ObjectKind::Run
                 | ObjectKind::Key
-                | ObjectKind::Projection => None,
+                | ObjectKind::Projection
+                | ObjectKind::Part
+                | ObjectKind::Relay => None,
             };
         }
         let mut projecting: BTreeMap<&'static str, Vec<ProjectionSub>> = BTreeMap::new();
@@ -1876,12 +2141,15 @@ impl ModelBuilder {
             }
             let mut rewrites: BTreeMap<&'static str, ProjectRewriteFn> =
                 reg.rewrites.into_iter().filter_map(|(a, f)| Some((a, f?))).collect();
+            let mut recalls: BTreeMap<&'static str, ProjectRecallFn> =
+                reg.recalls.into_iter().collect();
             for (aggregate, project) in reg.sources {
                 let sub = ProjectionSub {
                     name: reg.name,
                     target: reg.target.clone(),
                     project,
                     rewrite: rewrites.remove(aggregate),
+                    recall: recalls.remove(aggregate),
                     unordered: reg.unordered,
                 };
                 projecting.entry(aggregate).or_default().push(sub);
@@ -1905,6 +2173,7 @@ impl ModelBuilder {
             binding: self.binding.unwrap_or_else(|| DEFAULT_BINDING.to_string()),
             aggregates,
             views,
+            hot,
             policies,
             sagas,
             projections,
@@ -1912,6 +2181,8 @@ impl ModelBuilder {
             setups,
             decisions: self.decisions.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
             rewrites: self.rewrites.into_iter().map(|reg| (reg.name, reg.kit)).collect(),
+            compactions: self.compactions.into_iter().map(|reg| (reg.aggregate, reg.kit)).collect(),
+            retired: self.retired,
             bindings,
             archive: self.archive.map(str::to_string),
             vault: self.vault,
@@ -1957,6 +2228,8 @@ pub struct Model {
     binding: String,
     aggregates: BTreeMap<&'static str, Arc<dyn AggregateKit>>,
     views: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
+    /// Each view's relays and partitions.
+    hot: BTreeMap<&'static str, Hot>,
     policies: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     sagas: BTreeMap<&'static str, Arc<dyn ConsumerKit>>,
     projections: Vec<&'static str>,
@@ -1965,6 +2238,9 @@ pub struct Model {
     setups: BTreeMap<String, Vec<&'static str>>,
     decisions: BTreeMap<&'static str, Arc<dyn DecisionKit>>,
     rewrites: BTreeMap<&'static str, Arc<dyn RewriteKit>>,
+    /// Each aggregate's compaction, by the aggregate's name.
+    compactions: BTreeMap<&'static str, Arc<dyn CompactionKit>>,
+    retired: BTreeSet<String>,
     bindings: Vec<RequiredBinding>,
     archive: Option<String>,
     vault: Option<crate::Vault>,
@@ -1981,6 +2257,8 @@ impl Model {
             projections: Vec::new(),
             decisions: Vec::new(),
             rewrites: Vec::new(),
+            compactions: Vec::new(),
+            retired: BTreeSet::new(),
             bindings: Vec::new(),
             archive: None,
             vault: None,
@@ -2041,6 +2319,37 @@ impl Model {
         self.rewrites.keys().copied().collect()
     }
 
+    /// Aggregate `aggregate`'s compaction, if it has one ([`ModelBuilder::compaction`]).
+    pub fn compaction(&self, aggregate: &str) -> Option<&dyn CompactionKit> {
+        self.compactions.get(aggregate).map(|kit| kit.as_ref())
+    }
+
+    /// Whether an instance of `aggregate` can be compacted. Fronts answer `404` to any other,
+    /// before the instance is reached.
+    pub fn can_compact(&self, aggregate: &str) -> bool {
+        self.compactions.contains_key(aggregate)
+    }
+
+    /// Whether an instance of `aggregate` can be both compacted and rewritten (or deleted): a
+    /// rewrite then recalls the copies of events it has removed from whoever holds them, and a
+    /// projection of it needs a recall handler ([`crate::RecallOf`]).
+    pub fn recalls(&self, aggregate: &str) -> bool {
+        self.can_compact(aggregate)
+            && (self.can_rewrite(aggregate, crate::DELETE_REWRITE)
+                || self.rewrites.values().any(|kit| kit.aggregate() == aggregate))
+    }
+
+    /// Every compaction, by its aggregate's name.
+    pub fn compactions(&self) -> impl Iterator<Item = &dyn CompactionKit> {
+        self.compactions.values().map(|kit| kit.as_ref())
+    }
+
+    /// Whether `target` (`view:Name` or `projection:Name`) was retired
+    /// ([`ModelBuilder::retire`]).
+    pub fn retired(&self, target: &str) -> bool {
+        self.retired.contains(target)
+    }
+
     /// What rewrite `name` makes of `event` of instance `id`, as stored: `None` to keep it, or
     /// the row to store in its place, a dropped event or a replacement at its kind's current
     /// revision (its sealed values still plain). A replacement that reaches other view keys than
@@ -2075,23 +2384,44 @@ impl Model {
         Ok(Some(new))
     }
 
+    /// How many partitions each key of view `view` has, if it is [split](ViewBuilder::split).
+    pub fn split(&self, view: &str) -> Option<u32> {
+        self.hot.get(view)?.split
+    }
+
+    /// How many relays each key of view `view` has ([`ViewBuilder::relays`]).
+    pub fn relays(&self, view: &str) -> Option<u32> {
+        self.hot.get(view)?.relays
+    }
+
+    /// The relay a state watch of view key `key` opens at, `pick` being any number. None for a
+    /// view without relays, and for a key too long to have one: it holds its watchers itself.
+    pub fn relay_of(&self, key: &Address, pick: u32) -> Option<Address> {
+        let relays = self.relays(&key.name).filter(|_| key.kind == ObjectKind::View)?;
+        let relay = Address::relay(key.name.as_str(), pick.checked_rem(relays)?, &key.key);
+        self.check_object_name(&relay).is_ok().then_some(relay)
+    }
+
+    /// The view, policy or saga that objects of `kind` named `name` run. A partition runs its
+    /// view.
     pub fn consumer(&self, kind: ObjectKind, name: &str) -> Option<&dyn ConsumerKit> {
         match kind {
-            ObjectKind::View => self.views.get(name),
+            ObjectKind::View | ObjectKind::Part => self.views.get(name),
             ObjectKind::Policy => self.policies.get(name),
             ObjectKind::Saga => self.sagas.get(name),
             ObjectKind::Aggregate
             | ObjectKind::Directory
             | ObjectKind::Run
             | ObjectKind::Key
-            | ObjectKind::Projection => None,
+            | ObjectKind::Projection
+            | ObjectKind::Relay => None,
         }
         .map(|kit| kit.as_ref())
     }
 
     /// Whether `address` names something this model hosts: an aggregate, a consumer, an
-    /// aggregate type's directory node, the run of a view or projection, or a run of one of its
-    /// rewrites.
+    /// aggregate type's directory node, the run of a view or projection, a run of one of its
+    /// rewrites, or a partition or relay of a view key.
     pub fn contains(&self, address: &Address) -> bool {
         match address.kind {
             ObjectKind::Aggregate | ObjectKind::Directory => {
@@ -2112,6 +2442,16 @@ impl Model {
             }
             ObjectKind::Projection => {
                 address.key == "status" && self.projections.iter().any(|p| *p == address.name)
+            }
+            ObjectKind::Part => {
+                let parts = self.split(&address.name);
+                parts.zip(address.serves()).is_some_and(|(parts, (part, _))| part < parts)
+            }
+            // Whatever the view declares now: a relay it no longer has keeps its sockets until
+            // their maximum age.
+            ObjectKind::Relay => {
+                self.views.contains_key(address.name.as_str())
+                    && address.serves().is_some_and(|(relay, _)| relay < MAX_RELAYS)
             }
             kind => self.consumer(kind, &address.name).is_some(),
         }
@@ -2188,7 +2528,7 @@ impl Model {
         match target {
             Target::Object(address) => self.object_name(address),
             Target::Binding { kind, name } => format!("{}:{name}", binding_tag(*kind)),
-            Target::Sink(projection) => format!("sink:{projection}"),
+            Target::Sink(_) | Target::Keeper(_) => target.to_string(),
         }
     }
 
@@ -2196,6 +2536,10 @@ impl Model {
     pub fn parse_target(&self, text: &str) -> Option<Target> {
         if let Some(projection) = text.strip_prefix("sink:") {
             return self.handlers.contains_key(projection).then(|| Target::Sink(projection.into()));
+        }
+        if let Some(name) = text.strip_prefix("keeper:") {
+            let declared = self.compactions.values().any(|kit| kit.name() == name);
+            return declared.then(|| Target::Keeper(name.into()));
         }
         for kind in [BindingKind::Queue, BindingKind::D1, BindingKind::Hyperdrive] {
             if let Some(name) =
@@ -2501,6 +2845,59 @@ mod tests {
         }
     }
 
+    /// One total, kept by partitions.
+    struct Sum;
+
+    impl View for Sum {
+        const NAME: &'static str = "Sum";
+        type State = u32;
+
+        fn initial(_: &str) -> u32 {
+            0
+        }
+    }
+
+    impl ViewOf<Counter> for Sum {
+        fn keys(_: &Envelope<CounterEvent>) -> Keys {
+            Keys::one("all")
+        }
+
+        fn evolve(state: &mut u32, e: &Envelope<CounterEvent>) {
+            let CounterEvent::Added { n } = e.event;
+            *state += n;
+        }
+    }
+
+    impl crate::Combine for Sum {
+        fn combine(_: &str, parts: &[u32]) -> u32 {
+            parts.iter().sum()
+        }
+    }
+
+    /// Combines how many partitions there are, not what they hold.
+    struct Parts;
+
+    impl View for Parts {
+        const NAME: &'static str = "Parts";
+        type State = usize;
+
+        fn initial(_: &str) -> usize {
+            0
+        }
+    }
+
+    impl ViewOf<Counter> for Parts {
+        fn evolve(state: &mut usize, _: &Envelope<CounterEvent>) {
+            *state += 1;
+        }
+    }
+
+    impl crate::Combine for Parts {
+        fn combine(_: &str, parts: &[usize]) -> usize {
+            parts.len()
+        }
+    }
+
     struct Tally;
 
     impl Projection for Tally {
@@ -2761,6 +3158,86 @@ mod tests {
         assert!(model.contains(&Address::directory("Other", "3f")));
         assert!(!model.contains(&Address::directory("Nope", "")));
         assert_eq!(model.object_name(&run("projection:Tally")), "Test.run:projection/Tally");
+    }
+
+    #[test]
+    fn a_split_view_routes_each_source_to_one_partition() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .view::<Sum>(|v| v.of::<Counter>().unordered().split(4).relays(2))
+            .build()
+            .unwrap();
+        let kit = model.aggregate("Counter").unwrap();
+        let event = StoredEvent {
+            seq: 1,
+            kind: "Added".into(),
+            rev: 1,
+            payload: json!({ "type": "Added", "n": 2 }),
+            meta: EventMeta {
+                command_id: "x".into(),
+                correlation_id: "corr".into(),
+                at: 0,
+                hlc: 77,
+                decision: None,
+            },
+        };
+        let mut reached = BTreeSet::new();
+        for id in 0..40 {
+            let id = format!("c-{id}");
+            let routed = kit.route("view:Sum", &id, &event).unwrap();
+            let [out] = routed.as_slice() else { panic!("{routed:?}") };
+            let part = crate::directory::partition_of(&StreamId::new("Counter", &id), 4);
+            assert_eq!(out.target.object(), Some(&Address::part("Sum", part, "all")));
+            assert_eq!(out.route().as_deref(), Some("view:Sum"));
+            assert_eq!(kit.view_keys(&id, &event).unwrap(), [format!("part:Sum/{part}/all")]);
+            reached.insert(part);
+        }
+        assert_eq!(reached.len(), 4);
+        let key = Address::view("Sum", "all");
+        assert_eq!(model.split("Sum"), Some(4));
+        assert_eq!(model.relay_of(&key, 5), Some(Address::relay("Sum", 1, "all")));
+        assert_eq!(model.relay_of(&Address::view("Sum", "k".repeat(1_012)), 5), None);
+        for (address, hosted) in [
+            (Address::part("Sum", 3, "all"), true),
+            (Address::part("Sum", 4, "all"), false),
+            (Address::part("Other", 0, "all"), false),
+            (Address::relay("Sum", 63, "all"), true),
+            (Address::relay("Sum", 64, "all"), false),
+            (key, true),
+        ] {
+            assert_eq!(model.contains(&address), hosted, "{address}");
+        }
+        let view = model.consumer(ObjectKind::Part, "Sum").unwrap();
+        assert_eq!(view.combine("all", &[json!(1), json!(2)]).unwrap(), json!(3));
+    }
+
+    #[test]
+    fn a_split_view_is_checked_as_it_is_declared() {
+        let problems = |configure: fn(ViewBuilder<Sum>) -> ViewBuilder<Sum>| {
+            let built = Model::builder("Test")
+                .aggregate::<Counter>(|a| a.handles::<Add>())
+                .view::<Sum>(|v| configure(v.of::<Counter>()))
+                .build();
+            built.err().unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(problems(|v| v.unordered().split(2).relays(64)), Vec::<String>::new());
+        assert_eq!(problems(|v| v.split(2)), ["view Sum: is split, so it must be unordered()"]);
+        assert_eq!(
+            problems(|v| v.unordered().keyed_by_source().split(65).relays(0)),
+            [
+                "view Sum: has 0 relays (1 to 64)",
+                "view Sum: is split into 65 partitions (2 to 64)",
+                "view Sum: is split and keyed by source: each key has one source",
+            ]
+        );
+        let built = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .view::<Parts>(|v| v.of::<Counter>().unordered().split(2))
+            .build();
+        assert_eq!(
+            built.err().unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["view Parts: combines 2 initial states into 2, not the initial 0"],
+        );
     }
 
     #[test]

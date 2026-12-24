@@ -4,10 +4,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bank_domain::{Deposit, Feed, LEDGER, MIGRATIONS, Open, Transfer, Withdraw, feed};
+use bank_domain::{
+    BringForward, Deposit, Feed, LEDGER, MIGRATIONS, Open, Transfer, Withdraw, feed,
+};
 use gesta_core::{Address, Command, DELETE_REWRITE, Handler, SendMeta, StreamId};
 use gesta_host::{
     CommandRequest, CommandResponse, DomainExt, RewriteRequest, RewriteResponse, Token,
+    compaction::Discard,
 };
 use gesta_memory::{EndpointFaults, FakeEndpoint, Faults, Memory};
 use serde_json::{Value, json};
@@ -16,10 +19,12 @@ const RECORDER: &str = "https://recorder.bank.invalid/entries";
 const HOUR: u64 = 3_600_000;
 
 // ANCHOR: feed-memory
-/// The bank, with `Feed` posting to `recorder`.
+/// The bank, with `Feed` posting to `recorder`. No story here compacts an account, so the keeper
+/// the model asks for keeps nothing.
 fn bank(recorder: &FakeEndpoint) -> Memory {
+    let handlers = feed(recorder.clone(), RECORDER, None).keeper::<BringForward, _>(Discard);
     let memory = Memory::new(bank_domain::model())
-        .with_handlers(feed(recorder.clone(), RECORDER, None))
+        .with_handlers(handlers)
         .unwrap_or_else(|error| panic!("{error}"));
     memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
     memory
@@ -67,7 +72,7 @@ fn every_accounts_events_reach_the_recorder_in_order_whatever_posts_fail_or_lose
         let recorder = FakeEndpoint::new().with_faults(faults);
         let memory = bank(&recorder);
         memory.set_fault_targets(["sink:"]);
-        memory.set_faults(Faults { fail_delivery: 0.2, lose_ack: 0.2, seed });
+        memory.set_faults(Faults { fail_delivery: 0.2, lose_ack: 0.2, seed, ..Faults::default() });
         trade(&memory);
         memory.settle().unwrap();
         for id in ["ann.1", "bob.1"] {

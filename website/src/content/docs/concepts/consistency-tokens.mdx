@@ -60,6 +60,9 @@ If the key has not caught up within `GESTA_READ_WAIT_MS` (5,000 ms by default, a
 the read answers 202 with the state so far. A malformed token is refused with 400. A read after an
 overflowed token (`token_overflowed` in its receipt) answers 202 at once.
 
+At a [split view](/concepts/hot-keys/), the token still names the key. The key's root asks the
+partition each of the token's sources goes to, and answers once they have applied the events.
+
 A delivery that is dead-lettered never arrives, so a read waiting for it answers 202 when the wait
 runs out.
 

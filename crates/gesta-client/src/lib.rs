@@ -36,6 +36,8 @@
 //! | [`Domain::reveal`] | `POST /_gesta/reveal` (admin), `{"sealed": [...]}` |
 //! | [`Http::read_revealed`] | `GET /view/{view}/{key}?reveal=1`, where the Worker allows it |
 //! | [`Domain::forget`] | `POST /_gesta/forget/{subject}` (admin) |
+//! | [`Domain::compact_history`], [`Http::compaction_status`] | `POST` and `GET /_gesta/compact/{aggregate}/{id}` (admin) |
+//! | [`Http::hot_status`] | `GET /_gesta/hot/{view}/{key}` (admin) |
 //! | [`Http::rewrite_run`], [`Http::rewrite_run_status`] | `POST` and `GET /_gesta/rewrite/{rewrite}?run={run}` (admin) |
 //! | [`Http::close_rewrite_run`] | `POST /_gesta/rewrite/{rewrite}/close?run={run}` (admin) |
 //!
@@ -56,14 +58,15 @@ pub use gesta_host::{
     CaughtUp, CodecError, Domain, DomainError, DomainExt, LaneChange, LaneStatus, Outage,
     ProjectionStatus, RevealError, Revealed, RewriteReceipt, RewriteResponse, RunState, RunStatus,
     SagaState, SendCommand, SendDecision, SendRewrite, Sent, Token, Versioned,
+    follow::{HotStatus, PartStatus},
     watch::{Cursor, Frame, Mode, Watch, WatchExt, Watcher, WatcherExt},
 };
 pub use watch::HttpWatcher;
 
 mod watch;
 use gesta_host::{
-    CommandRequest, CommandResponse, DeadLetter, DecideRequest, ReadAfter, RevealRequest,
-    RevealResponse, RewriteRequest, Snapshot, Touched, reveal,
+    CommandRequest, CommandResponse, Compacted, CompactionStatus, DeadLetter, DecideRequest,
+    ReadAfter, RevealRequest, RevealResponse, RewriteRequest, Snapshot, Touched, reveal,
 };
 use reqwest::{Method, header::HeaderValue};
 use serde::de::DeserializeOwned;
@@ -245,6 +248,19 @@ impl Http {
     /// Where the backfill run of `target` stands.
     pub async fn backfill_status(&self, target: &str) -> Result<RunStatus, Error> {
         self.get(&run_path(target)?).await
+    }
+
+    /// View key `target`'s relays, and what its partitions last reported to it.
+    pub async fn hot_status(&self, target: &Address) -> Result<HotStatus, Error> {
+        if target.kind != ObjectKind::View {
+            return Err(Error::Request(format!("{target} is not a view key")));
+        }
+        self.get(&format!("/_gesta/hot/{}/{}", segment(&target.name), segment(&target.key))).await
+    }
+
+    /// How the compaction of aggregate instance `target` stands.
+    pub async fn compaction_status(&self, target: &Address) -> Result<CompactionStatus, Error> {
+        self.get(&compact_path(target)?).await
     }
 
     /// Start rewrite run `run` of rewrite `rewrite` with `input`:
@@ -511,6 +527,19 @@ impl Domain for Http {
         }
         Err(failed(answer, &path))
     }
+
+    /// `POST /_gesta/compact/{aggregate}/{id}` (admin).
+    async fn compact_history(&self, target: &Address) -> Result<Compacted, Error> {
+        self.post(&compact_path(target)?, &Json::Object(Default::default()), &[200]).await
+    }
+}
+
+/// An aggregate instance's compaction route.
+fn compact_path(target: &Address) -> Result<String, Error> {
+    if target.kind != ObjectKind::Aggregate {
+        return Err(Error::Request(format!("{target} is not an aggregate")));
+    }
+    Ok(format!("/_gesta/compact/{}/{}", segment(&target.name), segment(&target.key)))
 }
 
 /// An opaque credential must survive a URL or header verbatim. In particular, a fragment,
