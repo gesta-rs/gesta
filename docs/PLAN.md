@@ -293,6 +293,10 @@ views split over partitions. [Record](milestones/m22-hot-keys-long-histories.md)
 KV namespaces, routes and custom domains as resources, with drift, adoption and nuke, on the fake
 account and the real one. [Record](milestones/m24-cloudflare-coverage.md).
 
+**M24.1: `WorkerScript` on the Workers API** — ✅ done 2026-12-24.
+A Worker made once and uploaded as versions, with nothing sent to the deprecated scripts API, on the
+fake account and the real one. [Record](milestones/m24-1-workers-api.md).
+
 **M26: Secrets and key wrappers** — ✅ done 2026-12-23.
 Sealed state under AWS KMS, Google Cloud KMS and HashiCorp Vault keys, Vault and Secrets Manager
 sources, and OIDC sign-in. [Record](milestones/m26-secrets-and-key-wrappers.md).
@@ -334,20 +338,6 @@ schema changes and per-key read models need more.
   object per key.
 - Pipelines and R2 Data Catalog as built-in targets.
 - Verification: MySQL through testcontainers; the conformance suite in memory and over HTTP.
-
-**M24.1: `WorkerScript` on the Workers API** — planned.
-
-*Why.* `WorkerScript` uses the scripts API, which Cloudflare marks deprecated, with no end date. The
-Workers API's own docs disagree on whether a version can carry a Durable Object class change (M24's
-spec lists where).
-
-- A spike on the real account first: a Worker the scripts API made, driven through the Workers API,
-  class changes included. Under 100 Durable Object rows.
-- If it passes: `WorkerScript` creates the Worker once and uploads versions, and a Worker deployed by
-  0.1.x moves at its next changed deploy. If it fails: the scripts upload stays, and the finding goes
-  under "Waiting: on others". Never two upload paths.
-- Verification: the fake account's sweeps; the providers' live tests, the class lifecycle test and
-  the bank's deploy, sized under `wrangler dev` first.
 
 **M25: The IaC engine** — planned.
 
@@ -402,8 +392,8 @@ Research:
    depend on bounded drift (60 s).
 7. **The limits of erasure.** Point-in-time recovery and D1 Time Travel keep old rows for 30 days, and
    SQLite keeps a deleted row's bytes in unused pages (M12, M18).
-8. **Betas and new APIs.** Secrets Store is in open beta, the `exports` map is new (2026-06-30), and the
-   scripts API is marked deprecated (M24.1).
+8. **Betas and new APIs.** Secrets Store is in open beta, and the `exports` map (2026-06-30) and the
+   Workers API that `WorkerScript` uploads through (M24.1) are new.
 9. **SQLite parity.** rusqlite and Durable Object SQLite differ (no `BEGIN`, limited `PRAGMA`). Shared
    SQL stays plain, and the conformance suite runs on both.
 
