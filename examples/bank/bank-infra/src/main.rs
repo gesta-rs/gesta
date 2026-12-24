@@ -73,6 +73,10 @@
 //! config, binds it as `PG` and builds the Worker with `postgres`, which projects accounts to it
 //! (`bank_domain::PgAccounts`). Under `dev`, `BANK_POSTGRES_LOCAL` does the same with a local
 //! database.
+//!
+//! `BANK_HOSTNAME` (a hostname in a zone of the account, such as `bank.example.com`) adds the
+//! `domain` custom domain, which serves the bank's Worker there beside workers.dev, and the
+//! `domain_url` output. `dev` ignores it.
 
 use std::process::ExitCode;
 
@@ -80,8 +84,9 @@ use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
 use gesta_iac::secrets::DotEnv;
 use gesta_iac::{GeneratedSecret, Input, Secret, Stack};
 use gesta_iac_cloudflare::{
-    BuildOptions, COMPATIBILITY_DATE, ConsumerSettings, D1Database, DomainWorker, Hyperdrive,
-    Module, Queue, QueueConsumer, R2Bucket, Runner, SecretsStore, StoreSecret, WorkerScript,
+    BuildOptions, COMPATIBILITY_DATE, ConsumerSettings, CustomDomain, D1Database, DomainWorker,
+    Hyperdrive, Module, Queue, QueueConsumer, R2Bucket, Runner, SecretsStore, StoreSecret,
+    WorkerScript,
 };
 
 const WORKER_CRATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../bank-worker");
@@ -287,6 +292,15 @@ fn bank(stack: &mut Stack) {
     stack.add("alert-consumer", QueueConsumer::new(&alerts, &api).settings(settings));
     stack.output("url", api.output::<String>("url"));
     // ANCHOR_END: consumer
+    // ANCHOR: hostname
+    // A hostname of the account's own, beside workers.dev.
+    if let Ok(hostname) = std::env::var("BANK_HOSTNAME")
+        && !stack.is_dev()
+    {
+        let domain = stack.add("domain", CustomDomain::new(hostname, &api));
+        stack.output("domain_url", domain.output::<String>("url"));
+    }
+    // ANCHOR_END: hostname
 }
 
 // ANCHOR: access-key-source

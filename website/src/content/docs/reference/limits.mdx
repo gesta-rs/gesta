@@ -394,6 +394,12 @@ Worker scripts, D1 databases, queues, R2 buckets, Secrets Stores and store secre
 [`MAX_STORE_SECRET_NAME`](/api/gesta_iac_cloudflare/constant.MAX_STORE_SECRET_NAME.html)). A name you fix
 with `.name(..)` or `::named(..)` is used as given.
 
+A KV namespace's derived title has the same 63-character cap
+([`MAX_DERIVED_TITLE`](/api/gesta_iac_cloudflare/constant.MAX_DERIVED_TITLE.html)); a fixed one
+has at most 512 characters
+([`MAX_NAMESPACE_TITLE`](/api/gesta_iac_cloudflare/constant.MAX_NAMESPACE_TITLE.html)). A route's
+pattern and a custom domain's hostname are yours, in lowercase, and are never derived.
+
 ## Sealed state
 
 [Encrypted state](/infrastructure/encrypted-state/) keys and their costs:
@@ -449,8 +455,12 @@ The [state Worker](/infrastructure/remote-state/)'s limits, and its client's:
 | retry delay | 250 ms, doubling, capped at 5 s, plus up to 1/8 jitter | `Retry` |
 | longest `Retry-After` honoured | 60 s | `Retry` |
 | one API request | 120 s timeout | fixed |
-| listing | 100 per page, at most 200 pages | fixed |
+| listing | 100 per page (zones: 50), at most 200 pages | fixed |
+| zone listings | 1 per run | fixed: every route and custom domain of a run shares it |
+
+Cloudflare caps what a stack can declare: 1,000 KV namespaces an account, and 1,000 routes and 100
+custom domains a zone. At a cap the create is refused and the step fails.
 
 The API client retries requests that got no answer, `429`, `5xx`, and Cloudflare error codes 971
-(throttled) and 10013. Each provider adds its own bounded retries for eventual consistency; its
+(throttled) and 10013 (outside `/storage/kv/`, where 10013 means the namespace is not found). Each provider adds its own bounded retries for eventual consistency; its
 page under [Providers](/reference/providers/worker-script/) lists them.

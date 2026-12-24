@@ -24,6 +24,18 @@ stack creates: Workers scripts and their workers.dev routes, D1 databases, queue
 must also be able to read the account's workers.dev subdomain, which the Worker's URL is built
 from.
 
+A stack with more needs more:
+
+| resource | permission |
+|---|---|
+| [`KvNamespace`](/reference/providers/kv-namespace/) | Workers KV Storage: Edit |
+| [`Route`](/reference/providers/route/) | Zone: Read, and Workers Routes: Edit on the zone |
+| [`CustomDomain`](/reference/providers/custom-domain/) | Zone: Read |
+| [`SecretsStore`](/reference/providers/secrets-store/), `StoreSecret` | Secrets Store: Edit |
+
+A route or a custom domain is looked up in its zone when it is planned, so `plan` needs the token
+too.
+
 The account needs a workers.dev subdomain before a Worker can be served on it. Without one, the
 deploy fails with `this account has no workers.dev subdomain; choose one in the Cloudflare dashboard
 (Workers & Pages), then deploy again`.
@@ -66,6 +78,20 @@ Outputs:
 ```
 
 A first deploy's workers.dev URL can answer 404 for a few seconds while its route propagates.
+
+## A hostname of your own
+
+```rust snippet="examples/bank/bank-infra/src/main.rs#hostname"
+```
+
+`BANK_HOSTNAME=bank.example.com` attaches the hostname to the bank's Worker as a
+[`CustomDomain`](/reference/providers/custom-domain/). The hostname must be in a zone of the
+account and have no DNS record yet: Cloudflare makes the record and the certificate. The stage
+gains a `domain_url` output, and workers.dev keeps serving the Worker. Without the variable the
+stack is as before.
+
+A [`Route`](/reference/providers/route/) serves part of a hostname instead, such as
+`example.com/api/*`, and leaves DNS to you.
 
 ## Secrets
 
@@ -177,6 +203,8 @@ cf /workers/scripts | jq -r --arg p "$prefix" '.result[].id | select(startswith(
 cf /d1/database     | jq -r --arg p "$prefix" '.result[].name | select(startswith($p))'
 cf /queues          | jq -r --arg p "$prefix" '.result[].queue_name | select(startswith($p))'
 cf /r2/buckets      | jq -r --arg p "$prefix" '.result.buckets[].name | select(startswith($p))'
+cf /storage/kv/namespaces | jq -r --arg p "$prefix" '.result[].title | select(startswith($p))'
+cf /workers/domains | jq -r --arg p "$prefix" '.result[].service | select(startswith($p))'
 ```
 
 Each command should print nothing. The lists come in pages: in an account with many resources,

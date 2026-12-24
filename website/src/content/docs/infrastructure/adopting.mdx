@@ -60,8 +60,14 @@ the stage made.
 |---|---|
 | `WorkerScript` | the tags `gesta:stack:{stack}`, `gesta:stage:{stage}`, `gesta:fqn:{id}` and `gesta:instance:{instance}` |
 | `StoreSecret` | the comment `gesta {stack}/{stage} {id}` |
-| `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive` | none; a derived name carries the instance id, so only a fixed name needs `--adopt` |
+| `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive`, `KvNamespace` | none; a derived name carries the instance id, so only a fixed name needs `--adopt` |
 | `QueueConsumer` | none; it is the stage's when its queue and script are |
+| `Route`, `CustomDomain` | none; the Worker it points at stands in: it is the stage's when that is the Worker the program names |
+
+A route or a custom domain that points at another Worker is refused, and the error names the
+Worker: `its markers name Worker shop-prod-api`. While its own Worker is being created or adopted
+in the same run, the Worker's name is not known to the plan, so a route or a hostname found then
+needs `--adopt` too.
 
 A Worker made before these tags existed carries only the stack and stage tags. It still counts as
 the stage's.

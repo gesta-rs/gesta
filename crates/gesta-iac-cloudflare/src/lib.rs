@@ -9,6 +9,9 @@
 //! - [`D1Database`] (with migrations), [`Queue`], [`QueueConsumer`] and [`R2Bucket`].
 //! - [`Hyperdrive`]: a config in front of a Postgres database, for projections on a
 //!   `Binding<Postgres>`.
+//! - [`KvNamespace`]: a Workers KV namespace, bound with [`WorkerScript::kv`].
+//! - [`Route`] and [`CustomDomain`]: a pattern or a hostname of one of the account's zones,
+//!   served by a Worker.
 //! - [`SecretsStore`] (the account's one store, adopted or created) and [`StoreSecret`] (a value in
 //!   it, bound into Workers with [`WorkerScript::store_secret`]).
 //!
@@ -36,26 +39,32 @@ mod admin;
 mod api;
 mod bundle;
 mod classes;
+mod custom_domain;
 mod d1;
 mod dev;
 mod domain;
 mod hyperdrive;
+mod kv;
 mod names;
 mod queue;
 mod r2;
 mod remote;
+mod route;
 mod rows;
 mod secrets_store;
 mod state;
 mod usage;
 mod vault;
 mod worker;
+mod zones;
 
 pub use api::{
-    API_BASE, Api, ApiError, Body, Http, Message, Method, Part, Request, Response, Retry, Transport,
+    API_BASE, Api, ApiError, Base, Body, Http, Message, Method, Part, Request, Response, Retry,
+    Transport,
 };
 pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
 pub use classes::{ALIAS_MODULE, ClassChange, ClassRecord, Peer};
+pub use custom_domain::{CustomDomain, CustomDomainAttrs, CustomDomains};
 pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME, MigrationFile};
 pub use dev::{
     DEV_DIR, DevConfig, Runner, WRANGLER, dev_dir, local_connection_env, render as render_dev, run,
@@ -66,6 +75,7 @@ pub use hyperdrive::{
     Caching, DEFAULT_MAX_AGE, DEFAULT_STALE_WHILE_REVALIDATE, Hyperdrive, HyperdriveAttrs,
     HyperdriveConfigs, MAX_CONFIG_NAME, Origin, OriginAttrs,
 };
+pub use kv::{KvNamespace, KvNamespaceAttrs, KvNamespaces, MAX_DERIVED_TITLE, MAX_NAMESPACE_TITLE};
 pub use names::{AnyQueue, BindingName};
 pub use queue::{
     ConsumerSettings, MAX_QUEUE_NAME, Queue, QueueAttrs, QueueConsumer, QueueConsumerAttrs,
@@ -77,6 +87,7 @@ pub use remote::{
     deploy_state_worker, destroy_refusal, probe, stage_summaries, state_script_name, state_url,
     state_worker,
 };
+pub use route::{Route, RouteAttrs, Routes};
 pub use rows::{Counts, ROWS_FILE, Tally};
 pub use secrets_store::{
     MAX_STORE_SECRET_BYTES, MAX_STORE_SECRET_NAME, SecretsStore, SecretsStoreAttrs, SecretsStores,
@@ -93,6 +104,7 @@ pub use worker::{
     Binding, MAX_SCRIPT_NAME, Module, Source, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     content_type,
 };
+pub use zones::Zone;
 
 use gesta_iac::Providers;
 
@@ -105,6 +117,9 @@ pub fn providers(api: &Api) -> Providers {
         .with::<QueueConsumer>(QueueConsumers { api: api.clone() })
         .with::<R2Bucket>(R2Buckets { api: api.clone() })
         .with::<Hyperdrive>(HyperdriveConfigs { api: api.clone() })
+        .with::<KvNamespace>(KvNamespaces { api: api.clone() })
+        .with::<Route>(Routes { api: api.clone() })
+        .with::<CustomDomain>(CustomDomains { api: api.clone() })
         .with::<SecretsStore>(SecretsStores { api: api.clone() })
         .with::<StoreSecret>(StoreSecrets { api: api.clone() })
 }

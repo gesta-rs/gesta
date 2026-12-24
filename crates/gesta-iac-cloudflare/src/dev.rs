@@ -5,8 +5,8 @@
 //! `wrangler.jsonc` into the Worker's directory ([`dev_dir`]: `.gesta/dev/{stage}/` for the
 //! default Worker, `.gesta/dev/{stage}/workers/{fqn}/` for another): the Worker's main module, its Durable Object classes,
 //! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
-//! stack's consumers of those queues, R2 buckets, Secrets Store secrets, Hyperdrive bindings and
-//! vars; Worker secrets that have a value go to `.dev.vars`. A Hyperdrive config's local
+//! stack's consumers of those queues, R2 buckets, KV namespaces, Secrets Store secrets, Hyperdrive
+//! bindings and vars; Worker secrets that have a value go to `.dev.vars`. A Hyperdrive config's local
 //! connection string ([`Hyperdrive::local`](crate::Hyperdrive::local)) goes to wrangler in its
 //! environment, never to a file. For a model, `dev` makes and keeps any unbound signing key in
 //! `token-key` and vault root in `vault-root`. It then applies the migrations to the local databases,
@@ -30,8 +30,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, Hyperdrive, MigrationFile, Opener, Queue, QueueConsumer, R2Bucket,
-    SecretsStore, Source, StoreSecret, WorkerScript,
+    Api, Binding, D1Database, Hyperdrive, KvNamespace, MigrationFile, Opener, Queue, QueueConsumer,
+    R2Bucket, SecretsStore, Source, StoreSecret, WorkerScript,
     api::set,
     providers,
     rows::{ROW_LOG_VAR, ROWS_FILE},
@@ -152,6 +152,18 @@ fn bucket_name(stack: &Stack, input: &Input<String>) -> Result<String, String> {
     }
 }
 
+/// The local id of the KV namespace `input` names: a declared [`KvNamespace`]'s fixed title or a
+/// local name, or the literal id. Wrangler keeps a local namespace per id it is given.
+fn namespace_id(stack: &Stack, input: &Input<String>) -> Result<String, String> {
+    match referenced::<KvNamespace>(stack, input)? {
+        Some(declared) => {
+            let namespace: KvNamespace = props(declared)?;
+            Ok(namespace.title.unwrap_or_else(|| local_name(stack.stage(), &declared.fqn)))
+        }
+        None => input.get().cloned().map_err(|e| e.to_string()),
+    }
+}
+
 /// The local id of the Secrets Store `input` names: a declared [`SecretsStore`]'s fixed name or a
 /// local one, or the literal id.
 fn store_id(stack: &Stack, input: &Input<String>) -> Result<String, String> {
@@ -212,6 +224,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     let (mut buckets, mut store_bindings, mut store_secrets) = (Vec::new(), Vec::new(), Vec::new());
     let (mut vars, mut dev_vars, mut migrations) = (Map::new(), Vec::new(), Vec::new());
     let (mut hyperdrives, mut hyperdrive) = (Vec::new(), Vec::new());
+    let mut namespaces = Vec::new();
     for binding in &script.bindings {
         match binding {
             Binding::DurableObjectNamespace { name, class_name, script_name } => {
@@ -257,6 +270,9 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
             Binding::R2 { name, bucket_name: bucket } => {
                 buckets
                     .push(json!({ "binding": name, "bucket_name": bucket_name(stack, bucket)? }));
+            }
+            Binding::KvNamespace { name, namespace_id: namespace } => {
+                namespaces.push(json!({ "binding": name, "id": namespace_id(stack, namespace)? }));
             }
             // Wrangler wants an id, which only a deploy knows; locally it connects to the
             // string in its environment instead.
@@ -379,6 +395,9 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     }
     if !buckets.is_empty() {
         set(&mut config, "r2_buckets", json!(buckets));
+    }
+    if !namespaces.is_empty() {
+        set(&mut config, "kv_namespaces", json!(namespaces));
     }
     if !hyperdrives.is_empty() {
         set(&mut config, "hyperdrive", json!(hyperdrives));
@@ -1112,6 +1131,32 @@ mod tests {
         let shown = format!("{rendered:?}");
         assert!(!shown.contains("local-pw") && !shown.contains("cloud-pw"), "{shown}");
         assert_eq!(local_connection_env("PG"), "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_PG");
+    }
+
+    /// Wrangler simulates a KV namespace per id: the fixed title, or the local name.
+    #[test]
+    fn a_kv_binding_renders_under_a_local_id() {
+        let mut stack = Stack::for_dev(StageId::new("app", "dev").unwrap());
+        let cache = stack.add("cache", crate::KvNamespace::new());
+        let flags = stack.add("flags", crate::KvNamespace::named("bank-flags"));
+        let script = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+            .kv("CACHE", &cache)
+            .kv("FLAGS", &flags);
+        let api = stack.add("api", script);
+        // A route and a custom domain render nothing: wrangler serves the Worker on localhost.
+        stack.add("route", crate::Route::new("api.example.com/*", &api));
+        stack.add("domain", crate::CustomDomain::new("www.example.com", &api));
+        let rendered = render(&stack, None, Path::new("/tmp/dev")).unwrap();
+        for key in ["routes", "route", "custom_domain", "workers_dev"] {
+            assert!(rendered.config.get(key).is_none(), "{key}: {}", rendered.config);
+        }
+        assert_eq!(
+            rendered.config["kv_namespaces"],
+            json!([
+                { "binding": "CACHE", "id": "app-dev-cache" },
+                { "binding": "FLAGS", "id": "bank-flags" },
+            ])
+        );
     }
 
     #[test]

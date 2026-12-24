@@ -135,8 +135,8 @@ A program registers its providers, one per type:
 ```
 
 `gesta_iac_cloudflare::run` registers the Cloudflare providers for you: `WorkerScript`,
-`D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore` and `StoreSecret`. `DomainWorker` is not a resource type of its
-own: it builds a gesta Worker and declares a `WorkerScript`. Each has a page under
+`D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore`, `StoreSecret`, `Hyperdrive`,
+`KvNamespace`, `Route` and `CustomDomain`. `DomainWorker` is not a resource type of its own: it builds a gesta Worker and declares a `WorkerScript`. Each has a page under
 [Providers](/reference/providers/worker-script/). The engine's side of the contract is described in
 [The IaC engine](/how-it-works/iac-engine/).
 
@@ -159,7 +159,7 @@ same across updates and across a resumed run. A replace gets a new one, so the o
 copy can exist side by side.
 
 A resource can have a fixed name instead: `D1Database::named("orders")`, `Queue::named(..)`,
-`R2Bucket::named(..)`, or `.name(..)` on a `WorkerScript`. A fixed name cannot be held by two copies
+`R2Bucket::named(..)`, `KvNamespace::named(..)`, or `.name(..)` on a `WorkerScript`. A fixed name cannot be held by two copies
 at once, so a replace that keeps it deletes the old copy first.
 
 Names never come from the time or from randomness alone. A run that dies after a create can find

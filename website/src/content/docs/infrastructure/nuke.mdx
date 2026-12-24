@@ -91,13 +91,15 @@ Deletes run one at a time, by rank, then by name, so what uses a resource goes b
 
 | rank | Cloudflare resources |
 |---|---|
-| 0 | `QueueConsumer` |
+| 0 | `QueueConsumer`, `Route`, `CustomDomain` |
 | 1 | `WorkerScript` |
 | 2 | `StoreSecret` |
-| 3 | `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive` |
+| 3 | `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive`, `KvNamespace` |
 
 A Worker's line notes the Durable Object namespaces deleted with it, such as
-`with Durable Object namespace BankDomain (its data)`.
+`with Durable Object namespace BankDomain (its data)`. A KV namespace, a route and a custom domain
+have no name of their own, so each line starts with the resource's id in state, or its id in the
+account when there is no state, and ends with its title, pattern or hostname.
 
 :::caution
 Deleting a Worker deletes every Durable Object its classes host, with their data. A protected or
@@ -111,8 +113,10 @@ tags name the stage.
 |---|---|
 | `WorkerScript` | its `gesta:stack:` and `gesta:stage:` tags name the stage |
 | `StoreSecret` | its comment starts with `gesta {stack}/{stage} `, in every store |
-| `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive` | a name of the derived shape: the stage's prefix, a readable part, `-` and an 8-character suffix, at most 63 characters |
+| `D1Database`, `Queue`, `R2Bucket`, `Hyperdrive`, `KvNamespace` | a name (a namespace's title) of the derived shape: the stage's prefix, a readable part, `-` and an 8-character suffix, at most 63 characters |
 | `QueueConsumer` | on a listed queue: its script is tagged for the stage, or its queue has a derived name |
+| `Route` | in any zone of the account: its script is tagged for the stage |
+| `CustomDomain` | its Worker is tagged for the stage |
 | `SecretsStore` | never |
 
 The stage's prefix is `{stack}-{stage}-`, cleaned as [physical names](/infrastructure/stacks-and-resources/#physical-names)
@@ -123,8 +127,8 @@ are. R2 buckets are listed in the default jurisdiction, the only one gesta creat
 When the stage has no rows, the header says `(no state)`, and only markers and name shapes find
 resources. Two things follow:
 
-- Fixed names cannot be found. A `D1Database::named`, `Queue::named` or `R2Bucket::named` resource
-  has no marker, so it is left. A fixed-name Worker or store secret is still found by its markers.
+- Fixed names cannot be found. A `D1Database::named`, `Queue::named`, `R2Bucket::named` or
+  `KvNamespace::named` resource has no marker, so it is left. A fixed-name Worker or store secret is still found by its markers.
 - Names can collide. Stack `a-b`, stage `c` and stack `a`, stage `b-c` share the prefix `a-b-c-`,
   so one's nuke lists the other's databases, queues and buckets. The `name` evidence on each line
   says so; read the dry run before `--yes`. Workers are matched by tags and are never confused.

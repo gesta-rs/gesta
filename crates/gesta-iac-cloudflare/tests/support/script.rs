@@ -1,13 +1,14 @@
 //! The script the providers' suites deploy: v1, v2 and v3 of a stack using every provider, v4
 //! three times (an aliased rename of a Durable Object class, a step a deploy), v5 (a class
 //! deleted), then a destroy. And [`TRANSFER`]: a class moving between two Workers; and
-//! [`POSTGRES`]: a Hyperdrive config a Worker binds, changed in place, then renamed.
+//! [`POSTGRES`]: a Hyperdrive config a Worker binds, changed in place, then renamed. And
+//! [`EDGE`]: a KV namespace a Worker binds, and a route and a custom domain that point at it.
 
 use gesta_core::Migration;
 use gesta_iac::{Secret, Stack};
 use gesta_iac_cloudflare::{
-    Caching, ConsumerSettings, D1Database, Hyperdrive, Module, Queue, QueueConsumer, QueueSettings,
-    R2Bucket, SecretsStore, StoreSecret, WorkerScript,
+    Caching, ConsumerSettings, CustomDomain, D1Database, Hyperdrive, KvNamespace, Module, Queue,
+    QueueConsumer, QueueSettings, R2Bucket, Route, SecretsStore, StoreSecret, WorkerScript,
 };
 
 use super::{World, run};
@@ -230,6 +231,55 @@ pub fn pg_v4(stack: &mut Stack) {
 }
 
 pub const POSTGRES: [Program; 5] = [Some(pg_v1), Some(pg_v2), Some(pg_v3), Some(pg_v4), None];
+
+/// A Worker binding `cache` as `CACHE`, under a fixed name if given.
+fn edge_worker(
+    stack: &mut Stack,
+    cache: &gesta_iac::Handle<KvNamespace>,
+    name: Option<&str>,
+) -> gesta_iac::Handle<WorkerScript> {
+    let api = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+        .kv("CACHE", cache);
+    stack.add(
+        "api",
+        match name {
+            Some(name) => api.name(name),
+            None => api,
+        },
+    )
+}
+
+/// A KV namespace, a Worker binding it, a route and a custom domain that point at the Worker.
+pub fn edge_v1(stack: &mut Stack) {
+    let cache = stack.add("cache", KvNamespace::new());
+    let api = edge_worker(stack, &cache, None);
+    stack.add("route", Route::new("api.example.com/*", &api));
+    let domain = stack.add("domain", CustomDomain::new("www.example.com", &api));
+    stack.output("url", domain.output::<String>("url"));
+}
+
+/// The namespace takes a fixed title (a rename in place: the Worker binds its id), the route a
+/// new pattern (an update), and the Worker a fixed name: a create-first replace the route and
+/// the custom domain follow, before the old Worker is deleted.
+pub fn edge_v2(stack: &mut Stack) {
+    let cache = stack.add("cache", KvNamespace::named("edge-cache"));
+    let api = edge_worker(stack, &cache, Some("edge-api"));
+    stack.add("route", Route::new("api.example.com/v2/*", &api));
+    let domain = stack.add("domain", CustomDomain::new("www.example.com", &api));
+    stack.output("url", domain.output::<String>("url"));
+}
+
+/// The route moves to another zone, named because its host is a wildcard's (a replace), and
+/// the custom domain to a hostname in a zone under another of the account's (a replace).
+pub fn edge_v3(stack: &mut Stack) {
+    let cache = stack.add("cache", KvNamespace::named("edge-cache"));
+    let api = edge_worker(stack, &cache, Some("edge-api"));
+    stack.add("route", Route::new("*.example.org/v1/*", &api).zone("example.org"));
+    let domain = stack.add("domain", CustomDomain::new("api.eu.example.com", &api));
+    stack.output("url", domain.output::<String>("url"));
+}
+
+pub const EDGE: [Program; 4] = [Some(edge_v1), Some(edge_v2), Some(edge_v3), None];
 
 pub fn program(p: &Program) -> Option<&dyn Fn(&mut Stack)> {
     p.as_ref().map(|f| f as &dyn Fn(&mut Stack))

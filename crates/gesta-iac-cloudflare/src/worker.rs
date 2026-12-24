@@ -159,6 +159,11 @@ pub enum Binding {
         name: String,
         id: Input<String>,
     },
+    /// A [`KvNamespace`](crate::KvNamespace), by id.
+    KvNamespace {
+        name: String,
+        namespace_id: Input<String>,
+    },
 }
 
 impl Binding {
@@ -171,7 +176,8 @@ impl Binding {
             | Self::PlainText { name, .. }
             | Self::SecretText { name, .. }
             | Self::StoreSecret { name, .. }
-            | Self::Hyperdrive { name, .. } => name,
+            | Self::Hyperdrive { name, .. }
+            | Self::KvNamespace { name, .. } => name,
         }
     }
 
@@ -220,6 +226,11 @@ impl Binding {
             Self::Hyperdrive { name, id } => {
                 json!({ "type": "hyperdrive", "name": name, "id": id.get()? })
             }
+            Self::KvNamespace { name, namespace_id } => json!({
+                "type": "kv_namespace",
+                "name": name,
+                "namespace_id": namespace_id.get()?,
+            }),
         })
     }
 }
@@ -361,6 +372,7 @@ impl BindingAttrs {
             "queue" => field("queue_name"),
             "r2_bucket" => field("bucket_name"),
             "hyperdrive" => field("id"),
+            "kv_namespace" => field("namespace_id"),
             "plain_text" => field("text"),
             "secrets_store_secret" => {
                 field("store_id").zip(field("secret_name")).map(|(s, n)| format!("{s}/{n}"))
@@ -574,6 +586,21 @@ impl WorkerScript {
         self
     }
 
+    /// Bind a [`KvNamespace`](crate::KvNamespace). The binding names the namespace by id, which
+    /// a rename keeps, so a new title leaves the Worker alone.
+    #[must_use]
+    pub fn kv(
+        mut self,
+        binding: impl Into<String>,
+        namespace: &Handle<crate::KvNamespace>,
+    ) -> Self {
+        self.bindings.push(Binding::KvNamespace {
+            name: binding.into(),
+            namespace_id: namespace.output("id"),
+        });
+        self
+    }
+
     /// Bind a secret from the account's Secrets Store. The Worker reads it with
     /// `gesta_cloudflare::secret(&env, BINDING).await`.
     #[must_use]
@@ -633,9 +660,12 @@ pub struct WorkerScripts {
     pub api: Api,
 }
 
+/// An upload binding a KV namespace Cloudflare does not know (yet).
+const KV_NAMESPACE_UNKNOWN: u32 = 10041;
+
 impl WorkerScripts {
-    /// Upload, retrying while a just-created D1 database, queue or R2 bucket it binds is not
-    /// visible yet.
+    /// Upload, retrying while a just-created D1 database, queue, R2 bucket or KV namespace it
+    /// binds is not visible yet.
     async fn upload(&self, request: &Request, binds_resources: bool) -> Result<Json, ApiError> {
         let mut attempt = 0;
         loop {
@@ -645,7 +675,9 @@ impl WorkerScripts {
                         && !e.has_code(EXPORTS_REFUSED)
                         && attempt < 10
                         && (400..500).contains(&e.status)
-                        && (e.mentions("not found") || e.mentions("does not exist")) =>
+                        && (e.mentions("not found")
+                            || e.mentions("does not exist")
+                            || e.has_code(KV_NAMESPACE_UNKNOWN)) =>
                 {
                     attempt += 1;
                     self.api.pause(Duration::from_secs(2)).await;
@@ -1058,6 +1090,7 @@ impl Provider<WorkerScript> for WorkerScripts {
                     | Binding::Queue { .. }
                     | Binding::R2 { .. }
                     | Binding::StoreSecret { .. }
+                    | Binding::KvNamespace { .. }
             )
         });
         let uploaded = self

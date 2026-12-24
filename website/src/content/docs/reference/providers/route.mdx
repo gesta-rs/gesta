@@ -1,0 +1,144 @@
+---
+title: Route
+description: A route in one of the account's zones, sending a pattern's requests to a Worker.
+sidebar:
+  order: 11
+---
+
+`Route` sends the requests that match a pattern, such as `api.example.com/*`, to a Worker. It
+registers as `Cloudflare.Route`. The pattern's host is in a zone of the account: a domain the
+account holds on Cloudflare.
+
+## Declaring one
+
+```rust snippet="website/snippets/tests/providers.rs#route"
+```
+
+`Route::new(pattern, &worker)` points the pattern at the Worker, by the Worker's name.
+`.zone("example.org")` names the zone. Without it, the zone is the one the pattern's host is in.
+
+A route makes no DNS record. The host needs a proxied record of its own to receive requests. A
+[`CustomDomain`](/reference/providers/custom-domain/) makes one, and serves a whole hostname.
+
+## Props
+
+| field | type | default | on change |
+|---|---|---|---|
+| `pattern` | `String` | none | update |
+| `script` | `Input<String>` | the Worker's `name` | update |
+| `zone` | `Option<String>` | the zone the pattern's host is in | replace, the new route first, when it names another zone |
+
+A Worker replaced under a new name updates its routes in place: the new Worker is made, the
+routes move to it, and the old Worker is deleted last.
+
+## Patterns
+
+A pattern is a host and a path, with an optional `http://` or `https://`. The provider checks it
+before any request:
+
+| rule | example refused |
+|---|---|
+| a `*` only starts the host or ends the path | `api.*.example.com/*`, `example.com/*/users` |
+| no query and no fragment | `example.com/a?b=1` |
+| a lowercase host | `API.example.com/*` |
+
+Cloudflare checks that the pattern names its zone.
+
+## Zones
+
+The provider lists the account's zones once per run and picks one by name:
+
+- `.zone(name)`: the zone of that name.
+- Otherwise the zone whose name is the pattern's host, or the longest one the host ends with at
+  a `.`. A leading `*` or `*.` of the host is left out first. `api.eu.example.com/*` is in
+  `eu.example.com` when the account holds that zone, and in `example.com` otherwise.
+
+A pattern outside every zone of the account fails the plan:
+`no zone on this account holds api.example.net, or the token cannot read it (Zone Read)`. Messages
+name a zone by its name, never by its id.
+
+A route cannot move between zones. Naming another zone plans a replace. A pattern whose host now
+falls in another zone, while the route's zone still holds it, fails the step and says which zone
+to name.
+
+## Attributes
+
+| attribute | type | stable | value |
+|---|---|---|---|
+| `id` | `String` | yes | the route's id |
+| `zone_id` | `String` | yes | its zone's id |
+| `zone_name` | `String` | yes | its zone's name |
+| `pattern` | `String` | no | the pattern |
+| `script` | `String` | no | the Worker's name; empty for a route that serves none |
+
+## Read and ownership
+
+The provider reads the route by the id recorded in state, in its recorded zone, then by its
+pattern, in the zone the props name. A route carries no marker. Its Worker stands in for one:
+
+| found | whose it is |
+|---|---|
+| by its recorded id, pointing at the Worker the props name or the one state recorded, or at no Worker | the stage's |
+| by its recorded id, pointing at another Worker | someone else's: `its markers name Worker {name}` |
+| by its pattern, pointing at the Worker the props name or the one state recorded | the stage's: adopted without a flag |
+| by its pattern, pointing at another Worker | someone else's: `its markers name Worker {name}` |
+| by its pattern, pointing at no Worker | `Unmarked` |
+
+Cloudflare keeps a route's id when someone points it at another Worker, so the recorded id alone
+does not make a route the stage's. Such a route shows in [`drift`](/infrastructure/drift/) as no
+longer the stage's.
+
+Taking over anything that is not the stage's needs [`--adopt`](/infrastructure/adopting/). While
+the Worker is being created its name is not known, so a route found under the pattern is never
+the stage's in that plan.
+
+## Reconcile
+
+The provider reads the route first and claims what it finds, then creates it or updates its
+pattern and Worker. A route already as declared is sent nothing.
+
+A create that is refused reads the zone again. If the route is there and points at the stage's
+Worker, an earlier attempt made it, and the step takes it. If it points elsewhere, someone made
+it since the read, and the step fails.
+
+A route made right after its Worker was uploaded waits for the Worker to be visible: the write is
+tried again, 2 s apart, at most 10 times.
+
+## Delete
+
+The route is read by its recorded id, in its recorded zone, and deleted if it still points at
+the stage's Worker or at none. One that someone pointed at another Worker is left where it is,
+and the step succeeds. A route that is already gone is success. Without a recorded id, the route
+under the pattern is deleted only if it points at the stage's Worker.
+
+Cloudflare deletes a Worker's routes with the Worker. A Worker deleted outside gesta leaves its
+routes `missing` to [`drift`](/infrastructure/drift/), and `deploy --refresh` makes both again.
+
+## Nuke
+
+[`nuke`](/infrastructure/nuke/) lists the routes of every zone of the account and keeps those
+whose script is one of the stage's tagged Workers. They rank 0, deleted before the Worker. A
+route's line ends with its pattern and zone: `api.example.com/* in example.com`. A token that
+cannot read zones lists none.
+
+## Local development
+
+[`dev`](/infrastructure/local-dev/) renders nothing for a route: `wrangler dev` serves the Worker
+on localhost.
+
+## Cloudflare API
+
+Zone paths are not under `/accounts/{account_id}`. The token needs Zone Read and, on the zone,
+Workers Routes Write.
+
+| call | when |
+|---|---|
+| `GET /zones` (every page, filtered to the account) | once per run |
+| `GET /zones/{zone_id}/workers/routes/{id}` | read by recorded id |
+| `GET /zones/{zone_id}/workers/routes` | read by pattern; after a refused create; nuke |
+| `POST /zones/{zone_id}/workers/routes` | create |
+| `PUT /zones/{zone_id}/workers/routes/{id}` | update |
+| `DELETE /zones/{zone_id}/workers/routes/{id}` | delete |
+
+Rustdoc: [`Route`](/api/gesta_iac_cloudflare/struct.Route.html),
+[`RouteAttrs`](/api/gesta_iac_cloudflare/struct.RouteAttrs.html).
