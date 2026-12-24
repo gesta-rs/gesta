@@ -182,7 +182,7 @@ fn nuke_finds_configs_by_name_and_deletes_them_after_the_workers_that_bind_them(
         .cloned()
         .collect();
     assert_eq!(deletes.len(), 2, "{deletes:#?}");
-    assert!(deletes[0].starts_with("DELETE /workers/scripts/"), "{deletes:#?}");
+    assert!(deletes[0].starts_with("DELETE /workers/workers/"), "{deletes:#?}");
     assert!(deletes[1].starts_with("DELETE /hyperdrive/configs/"), "{deletes:#?}");
     let names: Vec<String> =
         world.cloud.hyperdrives.borrow().values().map(|c| c.name.clone()).collect();

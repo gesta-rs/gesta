@@ -50,7 +50,7 @@ impl fmt::Debug for Part {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Body {
     Empty,
     Json(Json),
@@ -61,6 +61,19 @@ pub enum Body {
         query: String,
         variables: Json,
     },
+}
+
+impl fmt::Debug for Body {
+    // Never what it holds: a Worker's version carries its secrets as JSON, as other bodies
+    // carry passwords and keys.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "Empty"),
+            Self::Json(json) => write!(f, "Json({} bytes)", json.to_string().len()),
+            Self::Multipart(parts) => write!(f, "Multipart({parts:?})"),
+            Self::GraphQl { query, .. } => write!(f, "GraphQl({} bytes)", query.len()),
+        }
+    }
 }
 
 /// What a request's `path` follows.
@@ -675,6 +688,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_request_never_prints_what_its_body_holds() {
+        let version =
+            json!({ "bindings": [{ "type": "secret_text", "name": "KEY", "text": "s3cret" }] });
+        let request = Request::post("/workers/workers/w/versions", version);
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("s3cret") && !shown.contains("KEY"), "{shown}");
+        assert!(shown.contains("Json(") && shown.contains("bytes"), "{shown}");
+    }
 
     #[test]
     fn an_exports_refusal_shows_each_class_reason() {

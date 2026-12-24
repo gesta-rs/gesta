@@ -758,8 +758,10 @@ fn a_new_vault_root_is_refused_unless_the_old_one_stays_bound_as_an_older_root()
     assert_ne!(world.cloud.scripts.borrow().values().next().unwrap().etag, first.etag);
 }
 
+/// The version that leaves an older root out drops it, so the live check comes before that
+/// upload, and again before every retry of it.
 #[test]
-fn retiring_a_root_rechecks_live_coverage_after_an_interrupted_upload() {
+fn retiring_a_root_needs_a_live_check_before_the_upload_that_drops_it() {
     use serde_json::json;
     let dir = BuildDir::new("retirement as TestDomain");
     let bundle = Bundle::read(&dir.0).unwrap();
@@ -816,25 +818,32 @@ fn retiring_a_root_rechecks_live_coverage_after_an_interrupted_upload() {
         answer(status);
         assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded(), "{field}");
         assert_eq!(deployed().etag, initial.etag);
+        assert!(deployed().secrets.contains("OLD"));
     }
-    // A successful upload is followed by a separate deletion of omitted Worker secrets.
-    // Lose access to status in between: no deletion until a fresh check on resume.
-    answer(complete.clone());
+    // With no answer at all, nothing is uploaded either.
     assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded());
+    assert_eq!(deployed().etag, initial.etag);
+    assert!(deployed().secrets.contains("OLD"));
+    // Lose the upload's answer: the version is live and the root is gone with it. The resume
+    // uploads again only after a fresh check.
+    answer(complete.clone());
+    world.cloud.fail_on("POST /workers/workers/", When::After);
+    assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded());
+    world.cloud.calm();
     let interrupted = deployed();
     assert_ne!(interrupted.etag, initial.etag);
-    assert!(interrupted.secrets.contains("OLD"));
+    assert!(!interrupted.secrets.contains("OLD"));
     let mut stale = complete.clone();
     stale["epoch"] = json!(2);
     answer(stale);
     assert!(!run(&engine, Some(&retire)).unwrap().1.succeeded());
     assert_eq!(deployed().etag, interrupted.etag);
-    assert!(deployed().secrets.contains("OLD"));
-    answer(complete.clone());
     answer(complete);
     let (_, report) = run(&engine, Some(&retire)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
+    assert_ne!(deployed().etag, interrupted.etag);
     assert!(!deployed().secrets.contains("OLD"));
+    assert!(world.cloud.rotations.borrow().is_empty(), "one check for each upload");
     assert!(run(&engine, Some(&both)).unwrap().1.succeeded());
     assert!(run(&engine, Some(&retire)).unwrap_err().to_string().contains("stale"));
 
@@ -853,6 +862,41 @@ fn retiring_a_root_rechecks_live_coverage_after_an_interrupted_upload() {
     let generation =
         restored.bindings.iter().find(|b| b["name"] == "GESTA_VAULT_NAMESPACE").unwrap();
     assert_ne!(generation["text"], namespace);
+}
+
+/// A first deploy that stops between making the Worker and its first version leaves a Worker
+/// with no code. The resume's upload is still the vault's first: its coverage is fresh.
+#[test]
+fn a_vault_is_fresh_when_its_first_upload_follows_an_interrupted_create() {
+    let dir = BuildDir::new("fresh as TestDomain");
+    let bundle = Bundle::read(&dir.0).unwrap();
+    let vaulted = |stack: &mut Stack| {
+        DomainWorker::from_bundle(vault_manifest(&[]), bundle.clone())
+            .workers_dev(true)
+            .secret("GESTA_TOKEN_KEY", token_key())
+            .secret("VAULT_ROOT", Secret::new("VAULT_ROOT", ROOT_A))
+            .add(stack, "api");
+    };
+    let text = |script: &Script, name: &str| {
+        script.bindings.iter().find(|b| b["name"] == name).map(|b| b["text"].clone())
+    };
+    let calm = World::default();
+    assert!(run(&calm.engine(), Some(&vaulted)).unwrap().1.succeeded());
+    let calm_name = calm.cloud.script_named("app-test-api");
+    let expected = calm.cloud.scripts.borrow()[&calm_name].clone();
+    assert_eq!(text(&expected, "GESTA_VAULT_FRESH"), Some("1".into()));
+
+    let world = World::default();
+    world.cloud.fail_on("POST /workers/workers/", When::Before);
+    assert!(!run(&world.engine(), Some(&vaulted)).unwrap().1.succeeded());
+    world.cloud.calm();
+    let name = world.cloud.script_named("app-test-api");
+    assert_eq!(world.cloud.scripts.borrow()[&name].version, None);
+    let (_, report) = run(&world.engine(), Some(&vaulted)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    let deployed = world.cloud.scripts.borrow()[&name].clone();
+    assert_eq!(text(&deployed, "GESTA_VAULT_FRESH"), Some("1".into()));
+    assert_eq!(text(&deployed, "GESTA_VAULT_NAMESPACE"), text(&expected, "GESTA_VAULT_NAMESPACE"));
 }
 
 #[test]

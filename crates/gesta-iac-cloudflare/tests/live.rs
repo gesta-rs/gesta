@@ -76,7 +76,18 @@
 //!   --nocapture
 //! ```
 //!
-//! `nothing_is_left_under_the_prefixes` lists scripts, D1 databases, queues, R2 buckets, KV
+//! `workers_made_before_their_first_version_on_cloudflare` makes one Worker through the Workers
+//! API with the stage's tags and no version, and uploads another through the scripts API as 0.3
+//! did. A deploy takes both and posts a version to each, and each stays the Worker it was. A tag
+//! added and workers.dev turned off outside gesta are found by drift and repaired. It prints
+//! what Cloudflare answers for a Worker that does not exist and for one with no version. No
+//! Durable Object rows. About half a minute.
+//!
+//! ```text
+//! cargo test -p gesta-iac-cloudflare --test live workers_made -- --ignored --nocapture
+//! ```
+//!
+//! `nothing_is_left_under_the_prefixes` lists Workers, D1 databases, queues, R2 buckets, KV
 //! namespaces, custom domains, Hyperdrive configs and Durable Object namespaces whose names start with one of
 //! `GESTA_LIVE_PREFIXES` (comma-separated; each must start with `bank-`, `bank-ops-`, `smoke-` or
 //! `gesta-state-`), and fails if any remain. It reads only.
@@ -99,8 +110,8 @@ use gesta_iac::{
 };
 use gesta_iac_cloudflare::{
     Api, ApiError, Body, ConsumerSettings, CustomDomain, D1Database, Http, Hyperdrive, KvNamespace,
-    Module, Origin, Queue, QueueConsumer, R2Bucket, Request, Response, Route, SecretsStore,
-    StoreSecret, Transport, WorkerScript, providers,
+    Method, Module, Origin, Part, Queue, QueueConsumer, R2Bucket, Request, Response, Route,
+    SecretsStore, StoreSecret, Transport, WorkerScript, providers,
 };
 use serde_json::{Value as Json, json};
 
@@ -240,7 +251,7 @@ fn fetch_until(url: &str, token: &str, version: &str) -> Result<Json, String> {
 async fn leftovers(api: &Api, prefix: &str) -> Vec<String> {
     let mut names = Vec::new();
     for (path, key) in [
-        ("/workers/scripts", "id"),
+        ("/workers/workers", "name"),
         ("/d1/database", "name"),
         ("/queues", "queue_name"),
         ("/hyperdrive/configs", "name"),
@@ -672,7 +683,7 @@ fn classes_program(phase: u32, access: &Secret) -> impl Fn(&mut Stack) + '_ {
 }
 
 /// Wraps the real transport and keeps what Cloudflare answered to each Worker upload (a
-/// multipart `PUT /workers/scripts/{name}`): its `exports_reconciliation`, or its errors.
+/// `POST /workers/workers/{name}/versions`): its `exports_reconciliation`, or its errors.
 struct Uploads {
     http: Http,
     answers: Rc<RefCell<Vec<String>>>,
@@ -682,11 +693,11 @@ impl Transport for Uploads {
     fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
         Box::pin(async move {
             let answer = self.http.send(request).await;
-            let upload = matches!(request.body, Body::Multipart(_))
-                && request.path.starts_with("/workers/scripts/")
-                && request.path.matches('/').count() == 3;
+            let upload = matches!(request.body, Body::Json(_))
+                && request.path.starts_with("/workers/workers/")
+                && request.path.ends_with("/versions");
             if let (true, Ok(response)) = (upload, &answer) {
-                let script = request.path.rsplit('/').next().unwrap_or_default();
+                let script = request.path.split('/').nth(3).unwrap_or_default();
                 let reconciliation = response.body.pointer("/result/exports_reconciliation");
                 let errors = response.body.get("errors").cloned().unwrap_or(Json::Null);
                 self.answers.borrow_mut().push(format!(
@@ -1279,7 +1290,7 @@ async fn edge_zone_checks(
     let route = attrs_of::<Route>(engine, stage).await.ok_or("no route in the state")?;
     let (name, route_id) =
         (worker["name"].as_str().unwrap_or_default(), route["id"].as_str().unwrap_or_default());
-    let delete = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
+    let delete = Request::delete(format!("/workers/workers/{name}")).query("force", "true");
     println!("7j. the Worker deleted under them: {}", codes(&api.send(&delete).await, shown));
     let orphan = api.send(&Request::get(format!("{routes}/{route_id}")).zoned()).await;
     println!("    its route, read by id: {}", codes(&orphan, shown));
@@ -1349,6 +1360,196 @@ async fn a_namespace_a_route_and_a_custom_domain_on_cloudflare() {
     assert!(destroyed.succeeded() && swept.succeeded(), "the stage was not destroyed");
     assert!(left.is_empty(), "9. left behind: {left:#?}");
     println!("9. nothing left under {prefix}");
+}
+
+// ---- Workers made before gesta's first version of them
+
+/// A Worker that answers its version to anyone: it holds nothing.
+fn plain_js(version: &str) -> String {
+    format!(
+        "export default {{ fetch() {{ return Response.json({{ version: \"{version}\" }}); }} }};\n"
+    )
+}
+
+fn made_program(bare: &str, old: &str, version: &str) -> impl Fn(&mut Stack) {
+    let (bare, old, version) = (bare.to_owned(), old.to_owned(), version.to_owned());
+    move |stack: &mut Stack| {
+        for (id, name) in [("bare", &bare), ("old", &old)] {
+            let worker =
+                WorkerScript::new(Module::text("index.js", plain_js(&version)), "2026-11-01")
+                    .name(name.clone())
+                    .workers_dev(true);
+            let worker = stack.add(id, worker);
+            stack.output(id, worker.output::<String>("url"));
+        }
+    }
+}
+
+/// A Worker's id, tags and whether workers.dev is on, as the Workers API reports them.
+async fn worker_now(api: &Api, name: &str) -> Result<(String, Vec<String>, bool), String> {
+    let worker = api
+        .send(&Request::get(format!("/workers/workers/{name}")))
+        .await
+        .map_err(|e| e.to_string())?;
+    let worker = &worker["result"];
+    let tags = worker["tags"].as_array().cloned().unwrap_or_default();
+    Ok((
+        worker["id"].as_str().unwrap_or_default().to_owned(),
+        tags.iter().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
+        worker["subdomain"]["enabled"] == true,
+    ))
+}
+
+async fn made_checks(
+    api: &Api,
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    prefix: &str,
+) -> Result<(), String> {
+    let (bare, old) = (format!("{prefix}bare"), format!("{prefix}old"));
+    let marks =
+        json!(["gesta", format!("gesta:stack:{STACK}"), format!("gesta:stage:{}", stage.stage())]);
+
+    let nobody = format!("{prefix}nobody");
+    let read = api.send(&Request::get(format!("/workers/workers/{nobody}"))).await;
+    println!("1. a read of a Worker that does not exist: {}", codes(&read, None));
+    let read = api.send(&Request::get(format!("/workers/scripts/{nobody}/deployments"))).await;
+    println!("   its deployments: {}", codes(&read, None));
+
+    // A Worker with no version: a create that stopped before its first upload.
+    let made =
+        api.send(&Request::post("/workers/workers", json!({ "name": bare, "tags": marks }))).await;
+    println!("2. a Worker made with the stage's tags and no version: {}", codes(&made, None));
+    made.map_err(|e| e.to_string())?;
+    let deployments = api.send(&Request::get(format!("/workers/scripts/{bare}/deployments"))).await;
+    println!(
+        "   its deployments: {}, {} listed",
+        codes(&deployments, None),
+        deployments
+            .as_ref()
+            .ok()
+            .and_then(|d| d["result"]["deployments"].as_array().map(Vec::len))
+            .map_or("none".to_owned(), |n| n.to_string()),
+    );
+    let latest = api.send(&Request::get(format!("/workers/workers/{bare}/versions/latest"))).await;
+    println!("   its latest version: {}", codes(&latest, None));
+
+    // A Worker as 0.3 uploaded one: the scripts API's multipart upload, with the stage's tags.
+    let metadata = json!({
+        "main_module": "index.js",
+        "compatibility_date": "2026-11-01",
+        "bindings": [],
+        "tags": marks,
+        "observability": { "enabled": true },
+    });
+    let parts = vec![
+        Part {
+            name: "metadata".into(),
+            file_name: None,
+            content_type: "application/json".into(),
+            bytes: metadata.to_string().into_bytes(),
+        },
+        Part {
+            name: "index.js".into(),
+            file_name: Some("index.js".into()),
+            content_type: "application/javascript+module".into(),
+            bytes: plain_js("v0").into_bytes(),
+        },
+    ];
+    let upload = Request::multipart(Method::Put, format!("/workers/scripts/{old}"), parts);
+    let uploaded = api.send(&upload).await;
+    println!(
+        "3. a Worker uploaded through the scripts API, as 0.3 did: {}",
+        codes(&uploaded, None)
+    );
+    uploaded.map_err(|e| e.to_string())?;
+    let (old_id, _, _) = worker_now(api, &old).await?;
+    let (bare_id, _, _) = worker_now(api, &bare).await?;
+
+    // Both are the stage's by their tags: a deploy takes them and posts a version to each.
+    let v1 = made_program(&bare, &old, "v1");
+    let (_, report) = edge_deploy(engine, stage, &v1, PlanOptions::default(), None).await?;
+    for id in ["bare", "old"] {
+        let url = report.outputs[id].as_str().ok_or("no url output")?;
+        fetch_until(url, "none", "v1")?;
+    }
+    let (old_after, _, _) = worker_now(api, &old).await?;
+    let (bare_after, _, _) = worker_now(api, &bare).await?;
+    if (old_after.as_str(), bare_after.as_str()) != (old_id.as_str(), bare_id.as_str()) {
+        return Err("a Worker was made again: its id changed".into());
+    }
+    println!("4. both took a version and answer v1, each still the Worker it was");
+    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
+    if drift.exit_code() != 0 {
+        return Err(format!("a read after the deploy differs:\n{drift}"));
+    }
+
+    // Changed outside gesta: a tag more, and workers.dev off.
+    let (_, mut tags, _) = worker_now(api, &bare).await?;
+    tags.push("outsider".into());
+    let patch = Request::patch(format!("/workers/workers/{bare}"), json!({ "tags": tags }));
+    println!("5. a tag added outside gesta: {}", codes(&api.send(&patch).await, None));
+    let off = json!({ "subdomain": { "enabled": false, "previews_enabled": false } });
+    let patch = Request::patch(format!("/workers/workers/{old}"), off);
+    println!("   workers.dev turned off outside gesta: {}", codes(&api.send(&patch).await, None));
+    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
+    println!("{drift}");
+    if drift.exit_code() == 0 {
+        return Err("drift did not see the tag or the workers.dev route".into());
+    }
+    let refresh = PlanOptions { refresh: true, ..PlanOptions::default() };
+    edge_deploy(engine, stage, &v1, refresh, None).await?;
+    let (_, tags, _) = worker_now(api, &bare).await?;
+    let (_, _, on) = worker_now(api, &old).await?;
+    if tags.iter().any(|t| t == "outsider") || !on {
+        return Err(format!("not repaired: tags {tags:?}, workers.dev on: {on}"));
+    }
+    let drift = engine.drift(stage, &[]).await.map_err(|e| e.to_string())?;
+    if drift.exit_code() != 0 {
+        return Err(format!("a read after the repair differs:\n{drift}"));
+    }
+    println!("6. found by drift and repaired by a refreshed deploy");
+
+    // An ordinary update: one more version each.
+    let v2 = made_program(&bare, &old, "v2");
+    let (_, report) = edge_deploy(engine, stage, &v2, PlanOptions::default(), None).await?;
+    for id in ["bare", "old"] {
+        let url = report.outputs[id].as_str().ok_or("no url output")?;
+        fetch_until(url, "none", "v2")?;
+    }
+    println!("7. both answer v2");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "deploys to a real Cloudflare account"]
+async fn workers_made_before_their_first_version_on_cloudflare() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let stage = StageId::new(STACK, format!("v{now}")).unwrap();
+    let prefix = format!("{STACK}-v{now}-");
+    println!("stage {stage} (resource names start with {prefix})");
+    let api = Api::from_env();
+    let store = MemoryStore::new();
+    let engine = Engine::new(&store, providers(&api));
+
+    let outcome = made_checks(&api, &engine, &stage, &prefix).await;
+
+    // Whatever happened: destroy what the state holds, then nuke from no state.
+    let session = engine.open(&stage).await.unwrap();
+    let plan = session.plan_destroy().await.unwrap();
+    let destroyed = session.apply(&plan).await.unwrap();
+    drop(session);
+    let empty = MemoryStore::new();
+    let sweeper = Engine::new(&empty, providers(&api));
+    let session = sweeper.open(&stage).await.unwrap();
+    let sweep = session.plan_nuke(NukeOptions::default()).await.unwrap();
+    let swept = session.nuke(&sweep).await.unwrap();
+    drop(session);
+    let left = leftovers(&api, &prefix).await;
+    outcome.unwrap();
+    assert!(destroyed.succeeded(), "destroy failed: {destroyed:#?}");
+    assert!(swept.succeeded(), "nuke failed: {swept:#?}");
+    assert!(left.is_empty(), "left behind: {left:#?}");
 }
 
 /// The prefixes `nothing_is_left_under_the_prefixes` may look for: gesta's own.

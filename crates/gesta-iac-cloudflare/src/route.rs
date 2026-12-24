@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::api::{Api, ApiError, Request};
-use crate::worker::{WorkerScript, tagged_scripts};
+use crate::worker::{WorkerScript, tagged_names};
 use crate::zones::{Zone, holds, pick};
 
 /// Workers: "route not found".
@@ -251,11 +251,7 @@ impl Provider<Route> for Routes {
     /// Routes, in every zone of the account, whose script is one of the stage's Workers (by
     /// tags). A zone the token cannot read lists none.
     async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Route>>, ProviderError> {
-        let scripts: Vec<String> = tagged_scripts(&self.api, scope)
-            .await?
-            .iter()
-            .filter_map(|s| Some(s.get("id")?.as_str()?.to_owned()))
-            .collect();
+        let scripts = tagged_names(&self.api, scope).await?;
         if scripts.is_empty() {
             return Ok(Vec::new());
         }

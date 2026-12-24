@@ -123,7 +123,7 @@ Cloudflare refuses an exports map it cannot apply with error code 100402. The st
 lists each class, Cloudflare's scenario for it, its reason and any suggestion:
 
 ```text
-PUT /workers/scripts/{name}: HTTP 400: [100402] {message}; [{scenario}] {class}: {reason} ({suggestion})
+POST /workers/workers/{name}/versions: HTTP 400: [100402] {message}; [{scenario}] {class}: {reason} ({suggestion})
 ```
 
 For example, `tombstone_delete_blocked_by_external_bindings` means another Worker still binds a

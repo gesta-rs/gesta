@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 
 use crate::api::{Api, ApiError, Request, set};
 use crate::route::{VISIBILITY_ATTEMPTS, owner_by_record, owner_by_worker, worker_not_visible};
-use crate::worker::{WorkerScript, tagged_scripts};
+use crate::worker::{WorkerScript, tagged_names};
 use crate::zones::holds;
 
 /// Workers: "domain not found".
@@ -225,11 +225,7 @@ impl Provider<CustomDomain> for CustomDomains {
 
     /// Custom domains whose Worker is one of the stage's (by tags).
     async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<CustomDomain>>, ProviderError> {
-        let scripts: Vec<String> = tagged_scripts(&self.api, scope)
-            .await?
-            .iter()
-            .filter_map(|s| Some(s.get("id")?.as_str()?.to_owned()))
-            .collect();
+        let scripts = tagged_names(&self.api, scope).await?;
         if scripts.is_empty() {
             return Ok(Vec::new());
         }
