@@ -23,6 +23,7 @@ mod garbage;
 mod keys;
 mod merge;
 mod park;
+mod reasons;
 mod recall;
 mod rewrite;
 mod rewritten;
@@ -1635,14 +1636,21 @@ impl Object {
             && !self.must_retry(lane, cols.str(1)?)
         {
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
+            // Kept for good, and logged: a rewrite's own input and error are left out.
+            let (kept, why) = match reasons::dead_letter(&target, &body, error, retryable) {
+                Some((message, why)) => {
+                    (serde_json::to_string(&message).map_err(HostError::corrupt)?, why)
+                }
+                None => (body.clone(), error.to_string()),
+            };
             conn.exec(
                 "INSERT INTO gesta_dead (target, body, attempts, error, at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 &[
                     target.as_str().into(),
-                    body.as_str().into(),
+                    kept.as_str().into(),
                     attempts.into(),
-                    error.into(),
+                    why.as_str().into(),
                     SqlValue::int(now),
                 ],
             )?;
@@ -1672,9 +1680,9 @@ impl Object {
             }
             return Ok(Some(Failed::Dead(DeadLetter {
                 target,
-                message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
+                message: serde_json::from_str(&kept).unwrap_or(Json::String(kept)),
                 attempts,
-                error: error.to_string(),
+                error: why,
             })));
         }
         conn.exec(
@@ -2235,7 +2243,7 @@ impl Object {
         let error = format!(
             "{rewrite} failed after {} events: {}",
             failure.changed,
-            rewrite::stop_reason(&rewrite, &failure.error)
+            reasons::stopped(&rewrite, &failure.error)
         );
         let message = serde_json::to_value(Message::Rewrite { rewrite, input: Json::Null, id })
             .map_err(HostError::corrupt)?;

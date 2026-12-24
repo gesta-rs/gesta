@@ -284,7 +284,7 @@ impl PolicyOf<Ledger> for Janitor {
 
 /// Reads ledger `sweep`: a note `erase {id}` erases ledger `id`'s secret notes ([`Erase`]),
 /// `explode {id}` runs [`Explode`] on it, and `delete {id}` deletes it. It keeps each outcome it
-/// hears.
+/// hears, but for a failed [`Explode`] of ledger `clumsy`, which it panics at.
 pub struct Sweeper;
 
 /// What the [`Sweeper`] heard, in order.
@@ -329,6 +329,7 @@ impl Sweeper {
 
     #[rejected(rewrite = Explode)]
     fn not_exploded(heard: &mut Heard, id: &str, _: &Word, failed: &RewriteFailure, _: &mut Steps) {
+        assert!(id != "clumsy", "cannot hear that {}", failed.error);
         heard.0.push(format!("exploding {id} failed after {} changed", failed.changed));
     }
 
@@ -503,6 +504,29 @@ impl Rewrite for Explode {
             _ => Rewritten::Keep,
         }
     }
+}
+
+/// [`Redact`] in a build that reads its input as another shape.
+pub struct RedactCounted;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Counted {
+    pub word: u64,
+}
+
+impl Rewrite for RedactCounted {
+    const NAME: &'static str = "Redact";
+    type Of = Ledger;
+    type Input = Counted;
+
+    fn rewrite(_: &Stored<'_, Ledger>, _: &Counted) -> Rewritten<Noted> {
+        Rewritten::Keep
+    }
+}
+
+/// [`model_deletable`], with [`RedactCounted`] for [`Redact`] and no other rewrite.
+pub fn model_with_redact_reshaped() -> Model {
+    without_rewrites(true).rewrite::<RedactCounted>().build().unwrap()
 }
 
 /// Ledgers, the notes view and the rewrites, archived, with a vault.
@@ -680,6 +704,19 @@ pub fn model_deletable() -> Model {
 }
 
 fn builder(deletable: bool) -> ModelBuilder {
+    without_rewrites(deletable)
+        .rewrite::<Redact>()
+        .rewrite::<Erase>()
+        .rewrite::<SealText>()
+        .rewrite::<Explode>()
+}
+
+/// [`model_with_janitor`] in a build from before its rewrites.
+pub fn model_before_rewrites() -> Model {
+    without_rewrites(true).policy::<Janitor>(|p| p.of::<Ledger>()).build().unwrap()
+}
+
+fn without_rewrites(deletable: bool) -> ModelBuilder {
     Model::builder("Test")
         .archive(ARCHIVE)
         .vault(Vault::root(ROOT))
@@ -690,10 +727,6 @@ fn builder(deletable: bool) -> ModelBuilder {
         .view::<Notes>(|v| v.of::<Ledger>())
         .policy::<Copier>(|p| p.of::<Ledger>().sends::<Ledger, Note>())
         .decision::<Pair>(|d| d.reads::<Ledger>())
-        .rewrite::<Redact>()
-        .rewrite::<Erase>()
-        .rewrite::<SealText>()
-        .rewrite::<Explode>()
 }
 
 pub fn stream(id: &str) -> StreamId {

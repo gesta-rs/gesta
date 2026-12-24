@@ -1,0 +1,232 @@
+//! Why a rewrite failed, in fixed words.
+//!
+//! A rewrite's input, and the error of one that fails, can quote what it was to erase: a panic's
+//! text, a value that does not decode, a view key. Once it has ended, only the instance keeps the
+//! error, in its own record, for the retention window. What outlives that and no erasure reaches
+//! (dead letters, a run's report) is told in the words below.
+
+use gesta_core::{Json, KitError, Message, Outcome, RewriteFailure};
+
+use crate::HostError;
+
+/// How the error of a rewrite that a panic stopped begins. The panic's own text follows.
+pub(super) const PANICKED: &str = "the rewrite panicked: ";
+
+/// How the error of a rewrite that this build cannot finish ends: it does not declare a consumer
+/// or a compaction whose copies have to be told.
+pub(super) const SEND_AGAIN: &str = "then send this again under a new id";
+
+/// What refuses a delete of an aggregate not declared `.deletable()`.
+pub(super) const NOT_DELETABLE: &str = "a delete: it is not deletable";
+
+/// Any refusal whose own text may not be kept.
+const REFUSED: &str = "it was refused, with an error that can quote its input";
+
+/// Why `rewrite` stopped with `error`.
+pub(super) fn stopped(rewrite: &str, error: &str) -> &'static str {
+    // First: a panic's text can be anything, the other forms included.
+    if error.starts_with(PANICKED) {
+        "a handler panicked"
+    } else if error.starts_with(&format!("rewrite {rewrite} moves event ")) {
+        "an event would move to other view keys"
+    } else if error.ends_with(SEND_AGAIN) {
+        "a consumer that may hold copies is not declared"
+    } else {
+        "an event could not be rewritten"
+    }
+}
+
+/// Why a rewrite was refused before it began. An error that names only parts of the model and the
+/// instance says so itself.
+pub(super) fn refused(error: &HostError) -> String {
+    match error {
+        HostError::Undeclared { .. }
+        | HostError::WrongMessage { .. }
+        | HostError::UnknownObject(_)
+        | HostError::Kit(KitError::UnknownRewrite { .. }) => error.to_string(),
+        _ => REFUSED.into(),
+    }
+}
+
+/// What a dead letter keeps of `body`, which `target` failed to take with `error`, and of that
+/// error, if it is a rewrite or the outcome of one: neither its input nor an error that can quote
+/// it. `None` for any other message, which is kept whole. A `retryable` failure is the platform's,
+/// and so is its text.
+pub(super) fn dead_letter(
+    target: &str,
+    body: &str,
+    error: &str,
+    retryable: bool,
+) -> Option<(Message, String)> {
+    let (message, reason) = match serde_json::from_str(body).ok()? {
+        Message::Rewrite { rewrite, id, .. } => {
+            let reason = refusal(target, &rewrite, error);
+            (Message::Rewrite { rewrite, input: Json::Null, id }, reason)
+        }
+        Message::Outcome { command, payload, outcome } => {
+            let rewrite = gesta_core::rewrite_of_outcome(&command)?;
+            let outcome = match outcome {
+                Outcome::Rejected { rejection } => {
+                    let failure = serde_json::from_value::<RewriteFailure>(rejection).ok();
+                    let error = failure.as_ref().map_or("", |failure| &failure.error);
+                    let changed = failure.as_ref().map_or(0, |failure| failure.changed);
+                    let error = stopped(rewrite, error);
+                    let rejection = serde_json::json!({ "error": error, "changed": changed });
+                    Outcome::Rejected { rejection }
+                }
+                accepted => accepted,
+            };
+            let payload = serde_json::json!({ "id": payload.get("id"), "input": Json::Null });
+            let reason = unheard(error).to_string();
+            (Message::Outcome { command, payload, outcome }, reason)
+        }
+        _ => return None,
+    };
+    Some((message, if retryable { error.to_string() } else { reason }))
+}
+
+/// [`refused`], of an error that crossed the wire as text: kept only if it is, word for word, one
+/// that names no data.
+fn refusal(target: &str, rewrite: &str, error: &str) -> String {
+    let plain = [
+        HostError::Kit(KitError::UnknownRewrite { rewrite: rewrite.into() }),
+        HostError::UnknownObject(target.into()),
+        HostError::WrongMessage { object: target.into(), message: NOT_DELETABLE },
+    ];
+    match plain.iter().any(|plain| plain.to_string() == error) {
+        true => error.into(),
+        false => REFUSED.into(),
+    }
+}
+
+/// Why a saga's step failed that was to hear a rewrite's outcome.
+fn unheard(error: &str) -> &'static str {
+    match error.starts_with("panicked: ") {
+        true => "the saga's handler panicked",
+        false => "the saga could not hear the outcome",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gesta_core::SendMeta;
+    use serde_json::json;
+
+    use super::*;
+
+    const TARGET: &str = "Test.agg:Ledger/a";
+
+    /// Each way a rewrite stops has its own words, and none quotes the error.
+    #[test]
+    fn a_stopped_rewrites_reason_is_one_of_four_fixed_sentences() {
+        let moves = KitError::RewriteMovesEvent {
+            rewrite: "Redact".into(),
+            stream: "Ledger/a".into(),
+            seq: 7,
+            from: vec!["view:ByEmail/ann@example.com".into()],
+            to: vec![],
+        };
+        let absent = format!("view:Late may hold copies: declare or retire it, {SEND_AGAIN}");
+        for (error, reason) in [
+            (format!("{PANICKED}a note holds secret"), "a handler panicked"),
+            (format!("{PANICKED}secret, {SEND_AGAIN}"), "a handler panicked"),
+            (moves.to_string(), "an event would move to other view keys"),
+            (absent, "a consumer that may hold copies is not declared"),
+            (undecodable().to_string(), "an event could not be rewritten"),
+            (String::new(), "an event could not be rewritten"),
+        ] {
+            assert_eq!(stopped("Redact", &error), reason, "{error}");
+        }
+    }
+
+    fn undecodable() -> HostError {
+        HostError::Kit(KitError::Decode {
+            what: "Redact input".into(),
+            error: "invalid type: string \"secret\", expected u64".into(),
+        })
+    }
+
+    /// A refusal is kept as it is only if it names no data, given as an error or as its text.
+    #[test]
+    fn a_refusal_is_kept_only_if_it_names_no_data() {
+        let body = |rewrite: &str| {
+            let input = json!({ "word": "secret" });
+            serde_json::to_string(&Message::Rewrite {
+                rewrite: rewrite.into(),
+                input,
+                id: "1".into(),
+            })
+            .unwrap()
+        };
+        for (error, kept) in [
+            (HostError::Kit(KitError::UnknownRewrite { rewrite: "Redact".into() }), true),
+            (HostError::UnknownObject(TARGET.into()), true),
+            (HostError::WrongMessage { object: TARGET.into(), message: NOT_DELETABLE }, true),
+            (undecodable(), false),
+            (HostError::Panicked("no rewrite Redact: secret".into()), false),
+        ] {
+            let text = error.to_string();
+            let expected = if kept { text.as_str() } else { REFUSED };
+            assert_eq!(refused(&error), expected);
+            let (message, reason) = dead_letter(TARGET, &body("Redact"), &text, false).unwrap();
+            assert_eq!(reason, expected);
+            assert!(!format!("{message:?}").contains("secret"), "{message:?}");
+        }
+        // The platform's own failures are told as they are.
+        let (_, reason) = dead_letter(TARGET, &body("Redact"), "unreachable", true).unwrap();
+        assert_eq!(reason, "unreachable");
+    }
+
+    /// A saga's step: what it was to hear is kept, but for the input and the failure's text.
+    #[test]
+    fn a_dead_outcome_keeps_the_instance_and_the_count() {
+        let command = gesta_core::outcome_name("Ledger", "Redact");
+        let payload = json!({ "id": "a", "input": { "word": "secret" } });
+        let rejection = json!({ "error": format!("{PANICKED}secret"), "changed": 3 });
+        let done = json!({ "stream": "Ledger/a", "rewrite_id": "1", "changed": 4 });
+        for (outcome, kept) in [
+            (
+                Outcome::Rejected { rejection },
+                json!({ "type": "rejected",
+                        "rejection": { "error": "a handler panicked", "changed": 3 } }),
+            ),
+            (
+                Outcome::Accepted { reply: done.clone(), hlc: 0, marks: Vec::new() },
+                json!({ "type": "accepted", "reply": done }),
+            ),
+        ] {
+            let sent =
+                Message::Outcome { command: command.clone(), payload: payload.clone(), outcome };
+            let body = serde_json::to_string(&sent).unwrap();
+            for (error, words) in [
+                ("panicked: at secret", "the saga's handler panicked"),
+                ("cannot decode Heard state: \"secret\"", "the saga could not hear the outcome"),
+            ] {
+                let (message, reason) =
+                    dead_letter("Test.saga:Sweeper/s", &body, error, false).unwrap();
+                assert_eq!(reason, words);
+                let message = serde_json::to_value(message).unwrap();
+                assert_eq!(message["payload"], json!({ "id": "a", "input": null }));
+                assert_eq!(message["outcome"], kept);
+            }
+        }
+    }
+
+    /// Any other message is kept whole: it is sent again from its dead letter.
+    #[test]
+    fn a_command_and_its_outcome_are_kept_whole() {
+        let payload = json!({ "text": "plain" });
+        let command = Message::Command {
+            command: "Note".into(),
+            payload: payload.clone(),
+            meta: SendMeta::default(),
+        };
+        let outcome = Outcome::Rejected { rejection: json!("no") };
+        let heard = Message::Outcome { command: "Note".into(), payload, outcome };
+        for message in [command, heard] {
+            let body = serde_json::to_string(&message).unwrap();
+            assert_eq!(dead_letter(TARGET, &body, "panicked: plain", false), None);
+        }
+        assert_eq!(dead_letter(TARGET, "not JSON", "corrupt", false), None);
+    }
+}

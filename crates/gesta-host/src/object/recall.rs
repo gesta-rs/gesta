@@ -28,7 +28,8 @@ use gesta_core::{
     StreamId, Target,
 };
 
-use super::rewrite::{Active, COPIES, REWRITE_JOB, RewriteStep, SEND_AGAIN, view_target};
+use super::reasons::SEND_AGAIN;
+use super::rewrite::{Active, COPIES, REWRITE_JOB, RewriteStep, view_target};
 use super::rewritten::PATCHED;
 use super::{Applied, Cols, Cursor, Object};
 use crate::ingress::{self, SealKeys, SealPlan, Site};

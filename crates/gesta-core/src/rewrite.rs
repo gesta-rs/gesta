@@ -97,6 +97,12 @@ pub fn outcome_name(aggregate: &str, rewrite: &str) -> String {
     format!("$rewrite:{aggregate}/{rewrite}")
 }
 
+/// The rewrite an [`outcome_name`] names. `None` for a command's name.
+#[doc(hidden)]
+pub fn rewrite_of_outcome(name: &str) -> Option<&str> {
+    name.strip_prefix("$rewrite:")?.split_once('/').map(|(_, rewrite)| rewrite)
+}
+
 /// The longest name of a rewrite run.
 pub const MAX_RUN_LEN: usize = 64;
 

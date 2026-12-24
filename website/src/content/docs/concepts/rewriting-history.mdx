@@ -163,8 +163,8 @@ until the Worker's router allows them:
 A **rewrite run** rewrites every instance of a type, through the aggregate's
 [directory](/concepts/backfill/): `rewrite start SealNotes --wait`, or
 `POST /_gesta/rewrite/{rewrite}?run={run}` with the input as the body. Each instance rewrites under
-the run, and the run counts what each changed and lists up to 20 that failed. Runs carry
-rewrites, never deletes.
+the run, and the run counts what each changed and lists up to 20 that failed, each with the
+[reason in fixed words](#when-a-rewrite-fails). Runs carry rewrites, never deletes.
 
 A run's input is the same for every instance, so it never names a person: erasing one person's
 data is a rewrite of their instances. Each directory node keeps the input until the run closes
@@ -233,8 +233,19 @@ tells every consumer again, and a projection's handler still runs once per dropp
 
 Whoever sent it learns of the failure. A client gets the answer, and a run lists the instance. A saga
 hears it in its `#[rejected]` handler, and can send another. A policy hears no outcomes, so the failure
-is dead-lettered at the policy, with its kind and [without the error](/concepts/policies/), which can
-quote what was to be erased.
+is dead-lettered at the policy.
+
+The error can quote what was to be erased. A run's report and a dead letter are kept for good, and no
+later erasure reaches them, so they give one of four reasons instead:
+
+- a handler panicked
+- an event would move to other view keys
+- a consumer that may hold copies is not declared
+- an event could not be rewritten
+
+Only the instance keeps the error itself, as long as its receipts (30 days by default). To read it, send
+the rewrite to that instance again, from a client or an [admin route](/reference/http-api/): the answer
+has it. A handler's panic message is also written to the Worker's log, so keep personal data out of it.
 
 ## Specify it with a story
 

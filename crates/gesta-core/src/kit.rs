@@ -451,6 +451,8 @@ pub const MAX_RUN_FAILURES: usize = 20;
 pub struct RunFailure {
     /// The instance's id.
     pub id: String,
+    /// Why, in fixed words: a run keeps its failures for good, and the error itself can quote an
+    /// event. The same rewrite of the instance alone answers with it.
     pub error: String,
 }
 

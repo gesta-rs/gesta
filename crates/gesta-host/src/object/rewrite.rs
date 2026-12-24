@@ -25,6 +25,7 @@ use gesta_core::{
     Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
 };
 
+use super::reasons::{NOT_DELETABLE, PANICKED, SEND_AGAIN};
 use super::recall::{Recall, Recalling};
 use super::rewritten::Pending;
 use super::{ARCHIVE_RETRY, Applied, Cols, Cursor, Object};
@@ -400,7 +401,7 @@ impl Object {
         if request.rewrite == DELETE_REWRITE {
             return match kit.deletable() {
                 true => Ok(()),
-                false => Err(wrong("a delete: it is not deletable")),
+                false => Err(wrong(NOT_DELETABLE)),
             };
         }
         let rewrite = self
@@ -1748,66 +1749,9 @@ fn stops(error: &HostError) -> bool {
     matches!(error, HostError::TooLarge { .. } | HostError::Unsealed { .. } | HostError::Sealed(_))
 }
 
-/// How the error of a rewrite that a panic stopped begins. The panic's own text follows.
-const PANICKED: &str = "the rewrite panicked: ";
-
-/// How the error of a rewrite that this build cannot finish ends: it does not declare a consumer
-/// or a compaction whose copies have to be told.
-pub(super) const SEND_AGAIN: &str = "then send this again under a new id";
-
-/// Why `rewrite` stopped with `error`, in fixed words. The error itself can quote what the rewrite
-/// was to erase (a panic's text, a value that does not decode, a view key), so it is not copied to
-/// where a later erasure would not reach.
-pub(super) fn stop_reason(rewrite: &str, error: &str) -> &'static str {
-    // First: a panic's text can be anything, the other forms included.
-    if error.starts_with(PANICKED) {
-        "a handler panicked"
-    } else if error.starts_with(&format!("rewrite {rewrite} moves event ")) {
-        "an event would move to other view keys"
-    } else if error.ends_with(SEND_AGAIN) {
-        "a consumer that may hold copies is not declared"
-    } else {
-        "an event could not be rewritten"
-    }
-}
-
 /// The view key or partition that `target` names. A copy whose holder cannot be told fails the
 /// rewrite: it is never passed over.
 pub(super) fn view_target(target: &str) -> Result<Address, HostError> {
     Address::parse_view_target(target)
         .ok_or_else(|| HostError::corrupt(format!("view target {target}")))
-}
-
-#[cfg(test)]
-mod tests {
-    use gesta_core::KitError;
-
-    use super::{PANICKED, SEND_AGAIN, stop_reason};
-
-    /// Each way a rewrite stops has its own words, and none quotes the error.
-    #[test]
-    fn a_stopped_rewrites_reason_is_one_of_four_fixed_sentences() {
-        let moves = KitError::RewriteMovesEvent {
-            rewrite: "Redact".into(),
-            stream: "Ledger/a".into(),
-            seq: 7,
-            from: vec!["view:ByEmail/ann@example.com".into()],
-            to: vec![],
-        };
-        let decode = KitError::Decode {
-            what: "event Noted".into(),
-            error: "invalid type: string \"secret\", expected u64".into(),
-        };
-        let absent = format!("view:Late may hold copies: declare or retire it, {SEND_AGAIN}");
-        for (error, reason) in [
-            (format!("{PANICKED}a note holds secret"), "a handler panicked"),
-            (format!("{PANICKED}secret, {SEND_AGAIN}"), "a handler panicked"),
-            (moves.to_string(), "an event would move to other view keys"),
-            (absent, "a consumer that may hold copies is not declared"),
-            (decode.to_string(), "an event could not be rewritten"),
-            (String::new(), "an event could not be rewritten"),
-        ] {
-            assert_eq!(stop_reason("Redact", &error), reason, "{error}");
-        }
-    }
 }

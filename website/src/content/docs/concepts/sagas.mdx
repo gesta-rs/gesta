@@ -169,7 +169,9 @@ Like a policy, a saga hears events as they are committed. Events recorded as his
 
 - **Revisions.** A saga keeps no event log, so it has no `REV` and never refolds. Its state must
   stay decodable as its type changes: give new fields serde defaults.
-- **Dead letters.** A saga hears nothing of a command that was dead-lettered. A timer covers it.
+- **Dead letters.** A saga hears nothing of a command that was dead-lettered. A timer covers it. A step
+  that fails to hear a rewrite or delete is dead-lettered without the rewrite's input and error, which
+  can quote [what was to be erased](/concepts/rewriting-history/#when-a-rewrite-fails).
 - **Private commands.** A saga's commands are ordinary commands. Any client may send the bank's
   `Credit` too.
 - **Rewrites of what it heard.** A [rewrite](/concepts/rewriting-history/) of an aggregate never

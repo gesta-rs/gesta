@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Applied, Cols, Object,
     discover::{DISCOVER_JOB, HOLDING, LIVE},
+    reasons,
 };
 use crate::schema::TableGroup;
 use crate::{
@@ -1068,8 +1069,10 @@ impl Object {
             // One this build cannot run is the instance's failure, not a delivery to retry.
             let failed = |error: HostError| {
                 let counts = Counts { sources: 1, failed: 1, ..Counts::default() };
-                let failures =
-                    vec![RunFailure { id: self.address.key.clone(), error: error.to_string() }];
+                let failures = vec![RunFailure {
+                    id: self.address.key.clone(),
+                    error: reasons::refused(&error),
+                }];
                 let report = Report {
                     target: target.into(),
                     pass,
@@ -1179,8 +1182,8 @@ impl Object {
         Ok(match cols.str(0)? {
             super::rewrite::DONE => Some((counts, Vec::new())),
             super::rewrite::FAILED => {
-                let error = cols.str(2).unwrap_or("").to_string();
-                let failure = RunFailure { id: self.address.key.clone(), error };
+                let error = reasons::stopped(rewrite, cols.str(2).unwrap_or(""));
+                let failure = RunFailure { id: self.address.key.clone(), error: error.into() };
                 Some((Counts { failed: 1, ..counts }, vec![failure]))
             }
             _ => None,
