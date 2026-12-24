@@ -113,9 +113,9 @@ applied. The member that completes the group releases them all in one transactio
 `(stamp, stream, seq)` order.
 
 An event parked behind a member, a later event of its source, waits for the whole group. A group
-has no park timeout: only a decision's primary writes groups, so a client cannot make one wait
-forever, and a member still on its way is retried until it arrives or is dead-lettered. A member
-dead-lettered on its way dead-letters the rest of its group at the key.
+has no park timeout: only a decision's primary, or a merge at the key, writes groups, so a client
+cannot make one wait forever, and a member still on its way is retried until it arrives or is
+dead-lettered. A member dead-lettered on its way dead-letters the rest of its group at the key.
 
 ## Waiting in a projection
 
@@ -162,6 +162,31 @@ is applied after all, as a later backfill round can, deletes its skipped row.
 Dead-lettering at a key is idempotent. A waiting event that is delivered again is dead-lettered
 once.
 
+## An event the view cannot apply
+
+An event a key holds, parked or buffered for a merge, is the key's to give up: its source's lane has
+moved on. The view cannot apply one if its `evolve` panics, if the event does not decode, or if the
+state it makes cannot be stored. The likeliest is an event applied out of order after the timeout below.
+
+The key catches the failure around the one call to the view, inside the transaction. That call has no
+SQL, and nothing is written for the event until it has folded, so there is nothing to undo. In the same
+transaction, the key:
+
+1. puts the event in its own dead letters;
+2. records it in `gesta_skipped`, so what waits on it is dead-lettered too;
+3. carries on, applying the event that was delivered and whatever else is ready.
+
+A decision's events are given up together, whichever came last. Delivered again, because its
+acknowledgement was lost, an event the key gave up is acknowledged and not tried again.
+
+The dead letter says `refused: see the Worker's log`. A panic can print the view's state, which holds
+other instances' events, and no rewrite of theirs would find it there. The Worker logs the reason:
+`refused Account/a-1:7: panicked: …`. In memory, the journal records `Refused`, and a story fails on it.
+
+An event that fails as it is delivered is still its source's: the source dead-letters it, and sends
+`Skipped`. A trap cannot be caught: a stack overflow, running out of memory or CPU, or a Worker built
+without `--panic-unwind`. A held event that traps still stops its key.
+
 ## A cause that never comes
 
 A signed mark proves an event was routed, not that its delivery succeeded. A
@@ -195,3 +220,7 @@ a saga, into a projection, and racing a backfill merge, under every schedule the
 shows part of a decision. A happens-before oracle,
 recorded from the transactions themselves, checks that no target applies an effect before its
 cause.
+
+The parking suite also puts an event the view cannot apply in a chain and in a backfill. Under every
+schedule, with failed deliveries, lost acknowledgements and crashes, the event ends in exactly one dead
+letter, the rest is applied, and nothing stays parked.

@@ -111,7 +111,9 @@ to write to:
 ```rust snippet="website/snippets/tests/guides.rs#dead-letter"
 ```
 
-The failure names the sender, the target, the number of attempts and the last error.
+The failure names the sender, the target, the number of attempts and the last error. A story also fails
+on an event a view key held and [could not
+apply](/how-it-works/causal-parking/#an-event-the-view-cannot-apply), with the reason.
 
 ## Several steps
 

@@ -449,6 +449,9 @@ impl Window {
                         "{target} rejected {command} sent by {from} with {rejection} (assert it with then_rejected_by)"
                     ));
                 }
+                JournalEntry::Refused { object, reason } => {
+                    problems.push(format!("{object} refused {reason}"));
+                }
                 JournalEntry::DeadLettered { from, dead } => problems.push(format!(
                     "{from} dead-lettered a message to {} after {} attempts: {}",
                     dead.target, dead.attempts, dead.error

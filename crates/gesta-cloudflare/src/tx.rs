@@ -10,7 +10,7 @@ use std::{
 };
 
 use gesta_core::Millis;
-use gesta_host::{Applied, HostError, SqlError};
+use gesta_host::{Applied, HostError, SqlError, panic_message};
 use worker::{
     js_sys,
     wasm_bindgen::{JsCast, JsValue, closure::Closure},
@@ -98,14 +98,4 @@ pub(crate) fn js_message(value: &JsValue) -> String {
 
 fn sql_error(message: impl Into<String>) -> HostError {
     HostError::Sql(SqlError(message.into()))
-}
-
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    if let Some(text) = panic.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = panic.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "non-string panic".to_string()
-    }
 }

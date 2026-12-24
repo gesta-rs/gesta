@@ -11,12 +11,15 @@
 //! - The first `Go` (a source past the barrier) makes it `merging`: a background job applies the
 //!   buffer in `(hlc, source, seq)` order, pulling a feed's next page from its source whenever a
 //!   feed with history left has nothing buffered.
+//! - A decision's events are one entry of that order, applied together. An entry one of whose
+//!   events must wait (its cause is late, or an earlier event of its source is parked) is parked
+//!   whole, as a group ([`super::park`]).
 //! - Once every feed's history is applied and the buffer is empty, it is `done`: it answers
 //!   `Merged` to every source that sent `Go`, and applies deliveries as they arrive.
 
 use gesta_core::{
-    Address, ConsumerKit, Control, DecisionTag, Group, Mark, Message, Millis, ObjectKind, Outgoing,
-    Path, StoredEvent, StreamId,
+    Address, ConsumerKit, Control, DecisionTag, Group, Mark, Member, Message, Millis, ObjectKind,
+    Outgoing, Path, StoredEvent, StreamId,
 };
 
 use super::{
@@ -132,7 +135,8 @@ impl Object {
     }
 
     /// Buffer `event` of `source`, at its stamp: a decision's events all stand at its last
-    /// stamp, so the merge reaches them together.
+    /// stamp, so the merge reaches them together. An event the merge took and parked is left
+    /// parked: buffered again (its ack was lost), it would be merged apart from its group.
     fn buffer(
         &self,
         conn: &dyn SqlConn,
@@ -142,6 +146,9 @@ impl Object {
         group: Option<&Group>,
         history: bool,
     ) -> Result<(), HostError> {
+        if self.is_parked(conn, source, event.seq)? {
+            return Ok(());
+        }
         if let Some(group) = group {
             self.keep_group(conn, source, event.seq, group)?;
         }
@@ -350,9 +357,10 @@ impl Object {
                 self.store_pull(conn, answer)?;
             }
             let kit = self.consumer_kit()?;
-            let mut batch: Vec<Arriving> = Vec::new();
+            let mut batch: Vec<Entry> = Vec::new();
+            let mut taken = 0usize;
             let mut blocked = None;
-            while batch.len() < self.limits.merge_rows.max(1) {
+            while taken < self.limits.merge_rows.max(1) {
                 if let Some(feed) = self.blocking_feed(conn)? {
                     blocked = Some(feed);
                     break;
@@ -373,7 +381,10 @@ impl Object {
                 let event: StoredEvent = cols.decode(2)?;
                 if let Some(decision) = &event.meta.decision {
                     match self.entry(conn, decision)? {
-                        Ok(entry) => batch.extend(entry),
+                        Ok(entry) => {
+                            taken = taken.saturating_add(entry.events.len());
+                            batch.push(entry);
+                        }
                         Err(why) => {
                             blocked = Some(why);
                             break;
@@ -381,13 +392,14 @@ impl Object {
                     }
                     continue;
                 }
-                let Some(taken) = self.unbuffer(conn, &source, seq)? else { break };
-                batch.push(taken);
+                let Some(single) = self.unbuffer(conn, &source, seq)? else { break };
+                taken = taken.saturating_add(1);
+                batch.push(Entry { events: vec![single], group: None, held: false });
             }
             let mut alarm = if batch.is_empty() {
                 None
             } else {
-                self.apply_events(conn, kit, &batch, now)?.alarm
+                self.apply_entries(conn, kit, &batch, now)?.alarm
             };
             let step = match blocked {
                 Some(Blocked::Pull(request)) => MergeStep::Pull(request),
@@ -396,7 +408,7 @@ impl Object {
                     conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[MERGE_JOB.into()])?;
                     MergeStep::Idle
                 }
-                None if batch.len() >= self.limits.merge_rows.max(1) => MergeStep::More,
+                None if taken >= self.limits.merge_rows.max(1) => MergeStep::More,
                 None => {
                     self.finish_merge(conn, now)?;
                     MergeStep::Done
@@ -641,32 +653,97 @@ impl Object {
         for (source, event, marks, group) in events {
             let (applied, parked, dead) = (staged.applied, staged.parked, staged.dead);
             let group = group.as_ref();
-            self.place(conn, kit, &mut current, &mut staged, source, event, marks, group, now)?;
+            let staged = &mut staged;
+            self.place(conn, kit, &mut current, staged, source, event, marks, group, false, now)?;
             notes.push(match () {
                 () if staged.applied > applied || staged.dead > dead => Note::Applied,
                 () if staged.parked > parked => Note::Parked,
                 () => Note::Duplicate,
             });
         }
-        if staged.applied > 0 {
+        if staged.applied > 0 || staged.dead > 0 {
             self.release_parked(conn, kit, &mut current, &mut staged, now)?;
         }
         let applied = self.finish_applying(conn, &current, &before, staged, now)?;
         Ok(Applied { value: notes, alarm: applied.alarm })
     }
+
+    /// Apply the merge's `entries` in order, in this transaction, as [`Object::apply_each`] does
+    /// deliveries, but the key holds them: it gives up what the view cannot apply. A decision's
+    /// events are applied without their group, and so never parked, if all of them are ready;
+    /// else each carries it, and the key applies, parks or dead-letters them together.
+    fn apply_entries(
+        &self,
+        conn: &dyn SqlConn,
+        kit: &dyn ConsumerKit,
+        entries: &[Entry],
+        now: Millis,
+    ) -> Result<Applied<Note>, HostError> {
+        self.check_storage(conn)?;
+        let mut current = self.load_consumer(conn, kit)?;
+        let before = current.state.clone();
+        let mut staged = Staged::default();
+        for entry in entries {
+            let staged = &mut staged;
+            if let Some(group) = &entry.group {
+                if !entry.held && self.ready(conn, staged, &entry.events)? {
+                    let mut events = Vec::with_capacity(entry.events.len());
+                    for (source, event, marks, _) in &entry.events {
+                        if !self.is_applied(conn, staged, source, event.seq)? {
+                            events.push((source.clone(), event.clone(), marks.clone()));
+                        }
+                    }
+                    let tx = Some(group.tx.as_str());
+                    self.apply_held(conn, kit, &mut current, staged, events, tx, now)?;
+                    continue;
+                }
+                self.regroup(conn, &entry.events, group)?;
+            }
+            let group = entry.group.as_ref();
+            for (source, event, marks, _) in &entry.events {
+                self.place(
+                    conn,
+                    kit,
+                    &mut current,
+                    staged,
+                    source,
+                    event,
+                    marks,
+                    group,
+                    true,
+                    now,
+                )?;
+            }
+        }
+        // An event dead-lettered here can leave parked ones of its decision to give up.
+        if staged.applied > 0 || staged.dead > 0 {
+            self.release_parked(conn, kit, &mut current, &mut staged, now)?;
+        }
+        self.finish_applying(conn, &current, &before, staged, now)
+    }
+}
+
+/// What the merge takes from the buffer at once: one event, or a decision's events here.
+struct Entry {
+    /// In `(hlc, stream, seq)` order.
+    events: Vec<Arriving>,
+    /// A decision's: its events here, with those of it the key parked or was told are dead.
+    group: Option<Group>,
+    /// Some of the group is parked or dead already, so the events cannot be applied by
+    /// themselves.
+    held: bool,
 }
 
 impl Object {
     /// The decision `decision`'s events buffered here, in `(hlc, stream, seq)` order, once every
     /// one of them that reaches this key is here; else why not. A part's events are all here
     /// once its source's feed is past them (or holds no more history, or does not exist), and
-    /// every member a live delivery's group names is here, applied or dead-lettered. With a dead
-    /// member, every event of the entry carries the group, so the key dead-letters it too.
+    /// every member a live delivery's group names is here, parked, applied or dead-lettered.
     fn entry(
         &self,
         conn: &dyn SqlConn,
         decision: &DecisionTag,
-    ) -> Result<Result<Vec<Arriving>, Blocked>, HostError> {
+    ) -> Result<Result<Entry, Blocked>, HostError> {
         for span in &decision.parts {
             let feed = self.query_in(
                 conn,
@@ -704,10 +781,11 @@ impl Object {
                 members.push((source, cols.u64(1)?));
             }
         }
-        let mut dead = None;
+        // Members a live delivery names that are not in the buffer, but parked or dead.
+        let mut others: Vec<Member> = Vec::new();
         for (source, seq) in &members {
             let Some(group) = self.group_of(conn, source, *seq)? else { continue };
-            for member in &group.members {
+            for member in group.members {
                 let (source, seq) = (&member.source, member.seq);
                 let buffered = self.query_in(
                     conn,
@@ -715,29 +793,34 @@ impl Object {
                     "SELECT 1 FROM gesta_merge WHERE source = ?1 AND seq = ?2",
                     &[source.to_string().into(), SqlValue::int(seq)],
                 )?;
-                if !buffered.is_empty() || self.is_duplicate(conn, source, seq)? {
+                if !buffered.is_empty()
+                    || self.is_duplicate(conn, source, seq)?
+                    || others.contains(&member)
+                {
                     continue;
                 }
-                let skipped = self.query_in(
-                    conn,
-                    TableGroup::Park,
-                    "SELECT 1 FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
-                    &[source.to_string().into(), SqlValue::int(seq)],
-                )?;
-                if skipped.is_empty() {
+                if !self.is_parked(conn, source, seq)? && !self.is_skipped(conn, source, seq)? {
                     return Ok(Err(Blocked::Member));
                 }
-                dead = Some(group.clone());
+                others.push(member);
             }
         }
-        let mut entry = Vec::with_capacity(members.len());
+        let mut events = Vec::with_capacity(members.len());
         for (source, seq) in &members {
-            if let Some((source, event, marks, _)) = self.unbuffer(conn, source, *seq)? {
-                entry.push((source, event, marks, dead.clone()));
+            if let Some(event) = self.unbuffer(conn, source, *seq)? {
+                events.push(event);
             }
         }
-        entry.sort_by(|(a, x, ..), (b, y, ..)| (x.meta.hlc, a, x.seq).cmp(&(y.meta.hlc, b, y.seq)));
-        Ok(Ok(entry))
+        events
+            .sort_by(|(a, x, ..), (b, y, ..)| (x.meta.hlc, a, x.seq).cmp(&(y.meta.hlc, b, y.seq)));
+        let held = !others.is_empty();
+        let here = events
+            .iter()
+            .map(|(source, event, ..)| Member { source: source.clone(), seq: event.seq });
+        let members: Vec<Member> = here.chain(others).collect();
+        // An event alone here has nothing to wait for but its own causes.
+        let group = (members.len() > 1).then(|| Group { tx: decision.tx.clone(), members });
+        Ok(Ok(Entry { events, group, held }))
     }
 
     /// Take event `seq` of `source` out of the merge buffer, with its marks and its group.

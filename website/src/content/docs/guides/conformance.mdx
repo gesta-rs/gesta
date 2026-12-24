@@ -56,6 +56,7 @@ archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAUL
 | `a_policy_forgets_through_the_outbox` | a policy's `forget` reaches the key object through the outbox |
 | `a_view_reads_revealed` | `?reveal=1` shows a view's values, and forgotten ones in their `forgotten` form |
 | `a_decision_commits_at_every_instance_and_a_key_applies_it_whole` | a decision records at both ledgers under one receipt; a view key shows both parts or neither, and a read after the token waits for both |
+| `a_key_gives_up_a_decision_its_view_cannot_apply_and_carries_on` | a view key dead-letters both events of a decision its view cannot apply, without the reason, and applies what other ledgers send it |
 | `a_resent_decision_answers_its_receipt_and_a_rejection_writes_nothing` | a resent decision answers its receipt, another decision under its id is refused, and a rejection writes nothing at any ledger |
 | `a_policy_and_a_saga_send_decisions_and_the_saga_hears_each_outcome` | a policy's decision commits once; a saga hears its decision's reply, and its rejection |
 | `racing_decisions_each_commit_whole_or_not_at_all` | decisions and commands racing at one ledger each commit whole or answer 503, and no read shows part of a decision |

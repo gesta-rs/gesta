@@ -95,6 +95,9 @@ statements. So the source puts `Skipped` in the lane in its place, and delivers 
 target then dead-letters what waits on it, rather than wait forever
 ([Causal parking](/how-it-works/causal-parking/#a-cause-that-is-dead-lettered)).
 
+A view key keeps dead letters of its own: events that waited on a dead-lettered one, and events it
+held that the view [could not apply](/how-it-works/causal-parking/#an-event-the-view-cannot-apply).
+
 A [recall](/how-it-works/compaction/#recalls) to a view key or a keeper is never dead-lettered. It is
 sent until it is taken: a lost one would leave data a rewrite was sent to erase.
 

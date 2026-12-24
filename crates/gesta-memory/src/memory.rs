@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, btree_map},
@@ -22,7 +21,7 @@ use gesta_host::{
     TokenKeys, Work,
     compaction::{self, KeepError},
     handlers::{self, Handlers},
-    ingress, projections,
+    ingress, panic_message, projections,
     projections::Schema,
     reveal::Answer,
     vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
@@ -207,6 +206,12 @@ pub enum JournalEntry {
     RecallDropped {
         object: String,
         count: usize,
+    },
+    /// View key `object` gave up an event it held, which the view cannot apply: `reason` is
+    /// `{source}:{seq}: {error}`. Its dead letter at the key does not say why.
+    Refused {
+        object: String,
+        reason: String,
     },
 }
 
@@ -467,16 +472,6 @@ impl Continuation {
             Self::AskPrimary { .. } | Self::AskAnswer { .. } => decide::ASK,
             Self::MergePull(_) | Self::MergeApply(_) => MERGE,
         }
-    }
-}
-
-fn panic_message(panic: &(dyn Any + Send)) -> String {
-    if let Some(text) = panic.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = panic.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "non-string panic".to_string()
     }
 }
 
@@ -1306,8 +1301,7 @@ impl Inner {
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         let step = self.sealing_tx(name, |db, object| object.rewrite_step(db, page, keys, now))?;
-        let warnings = self.slot(name)?.object.take_warnings();
-        self.journal_warnings(name, warnings);
+        self.journal_warnings(name)?;
         Ok(step)
     }
 
@@ -1376,15 +1370,20 @@ impl Inner {
         if let Ok(slot) = self.slot(name) {
             let saga = slot.object.address().kind == ObjectKind::Saga;
             let traced = slot.trace_end(&start);
-            let warnings = slot.object.take_warnings();
             self.oracle.record(name, saga, input, traced);
-            self.journal_warnings(name, warnings);
+            self.journal_warnings(name)?;
         }
         result
     }
 
-    fn journal_warnings(&mut self, name: &str, warnings: gesta_host::Warnings) {
+    /// Journal what the last transactions of `name` warned of, and the events it gave up.
+    fn journal_warnings(&mut self, name: &str) -> Result<(), HostError> {
+        let slot = self.slot(name)?;
+        let (warnings, refused) = (slot.object.take_warnings(), slot.object.take_refused());
         let object = name.to_string();
+        for reason in refused {
+            self.journal.push(JournalEntry::Refused { object: object.clone(), reason });
+        }
         if warnings.dropped_marks > 0 {
             let count = warnings.dropped_marks;
             self.journal.push(JournalEntry::MarksDropped { object: object.clone(), count });
@@ -1401,6 +1400,19 @@ impl Inner {
             let count = warnings.undecided;
             self.journal.push(JournalEntry::RecallDropped { object, count });
         }
+        Ok(())
+    }
+
+    /// One transaction of a merging key's job, journalling what it warns of.
+    fn merge_tx(
+        &mut self,
+        name: &str,
+        pulled: Option<&PullAnswer>,
+        now: Millis,
+    ) -> Result<MergeStep, HostError> {
+        let step = self.slot(name)?.tx(|db, object| object.merge(db, pulled, now))?;
+        self.journal_warnings(name)?;
+        Ok(step)
     }
 
     /// Complete a drain of `name`, tracing the outcomes it stages for a saga: each follows the
@@ -1431,7 +1443,6 @@ impl Inner {
         }
         let start = slot.trace_start();
         let summary = slot.tx(|db, object| object.complete_drain(db, reports, now))?;
-        let warnings = slot.object.take_warnings();
         let staged = ints(
             &slot.db,
             "SELECT id FROM gesta_outbox WHERE id > ?1 AND lane = '~local' ORDER BY id",
@@ -1446,7 +1457,7 @@ impl Inner {
                 self.oracle.delivered(name, *id);
             }
         }
-        self.journal_warnings(name, warnings);
+        self.journal_warnings(name)?;
         Ok(summary)
     }
 
@@ -1600,9 +1611,7 @@ impl Inner {
         let mut pulled: Option<PullAnswer> = None;
         loop {
             let answer = pulled.take();
-            let step = self.step(name, |inner| {
-                inner.slot(name)?.tx(|db, object| object.merge(db, answer.as_ref(), now))
-            })?;
+            let step = self.step(name, |inner| inner.merge_tx(name, answer.as_ref(), now))?;
             match step {
                 None => return Ok(false),
                 Some(MergeStep::Pull(request)) => {
@@ -1896,11 +1905,10 @@ impl Inner {
                     }
                 } else if job == RELEASE {
                     self.slot(name)?.tx(|db, object| object.release_job(db, now))?;
-                    let warnings = self.slot(name)?.object.take_warnings();
-                    self.journal_warnings(name, warnings);
+                    self.journal_warnings(name)?;
                     None
                 } else if job == MERGE {
-                    match self.slot(name)?.tx(|db, object| object.merge(db, None, now))? {
+                    match self.merge_tx(name, None, now)? {
                         MergeStep::Pull(request) => Some(Continuation::MergePull(request)),
                         _ => None,
                     }
@@ -2025,7 +2033,7 @@ impl Inner {
                 }
             },
             Some(Continuation::MergeApply(answer)) => {
-                match self.slot(name)?.tx(|db, object| object.merge(db, Some(&answer), now))? {
+                match self.merge_tx(name, Some(&answer), now)? {
                     MergeStep::Pull(request) => Some(Continuation::MergePull(request)),
                     _ => None,
                 }

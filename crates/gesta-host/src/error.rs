@@ -292,3 +292,14 @@ impl crate::DomainError for HostError {
         HostError::defer(self)
     }
 }
+
+/// What a caught panic said.
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic".to_string()
+    }
+}

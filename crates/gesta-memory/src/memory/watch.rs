@@ -12,10 +12,11 @@ use gesta_host::watch::{
     Reader, Socket, UNSUPPORTED, UNSUPPORTED_REASON,
 };
 use gesta_host::{
-    Applied, Archive, HistoryEntry, HostError, Object, SegmentRef, Token, projections,
+    Applied, Archive, HistoryEntry, HostError, Object, SegmentRef, Token, panic_message,
+    projections,
 };
 
-use super::{Inner, MAX_ALARMS, Memory, MemoryError, Slot, panic_message};
+use super::{Inner, MAX_ALARMS, Memory, MemoryError, Slot};
 use crate::SqliteConn;
 
 /// How long the alarm waits before fetching a segment again after a failed read.

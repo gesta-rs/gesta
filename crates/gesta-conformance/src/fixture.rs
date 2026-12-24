@@ -215,6 +215,10 @@ pub struct Credit {
     pub of: Option<String>,
 }
 
+/// A credit of this amount cannot be applied by `Activity` (its `evolve` panics): settled by a
+/// decision, it is an event the key holds and has to give up.
+pub const UNCOUNTED: u64 = 13_014;
+
 /// A credit of this amount cannot be applied by `Causal` (its `evolve` panics): the cause in the
 /// stuck-cause scenario.
 pub const POISON: u64 = 13_013;
@@ -492,7 +496,11 @@ impl ViewOf<Ledger> for Activity {
         Keys::one(prefix_of(&e.stream.id))
     }
 
-    fn evolve(activity: &mut ActivityState, _: &Envelope<LedgerEvent>) {
+    #[allow(clippy::panic)]
+    fn evolve(activity: &mut ActivityState, e: &Envelope<LedgerEvent>) {
+        if matches!(e.event, LedgerEvent::Credited { amount: UNCOUNTED, .. }) {
+            panic!("Activity cannot apply a credit of {UNCOUNTED}: a deliberate bug");
+        }
         activity.events += 1;
     }
 }

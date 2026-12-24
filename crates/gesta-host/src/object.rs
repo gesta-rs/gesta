@@ -1,4 +1,10 @@
-use std::{borrow::Cow, cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gesta_core::{
     Address, AggregateKit, ConsumerKit, Control, EventMeta, HandleInput, Handled, Json, LaneEvent,
@@ -400,6 +406,9 @@ pub struct Object {
     healed: Cell<Option<&'static str>>,
     /// What to warn of since [`Object::take_warnings`] last asked.
     warnings: Cell<Warnings>,
+    /// Events given up because the view could not apply them, and why, since
+    /// [`Object::take_refused`] last asked.
+    refused: RefCell<Vec<String>>,
 }
 
 /// What a platform logs after a transaction ([`Object::take_warnings`]).
@@ -466,6 +475,7 @@ impl Object {
             heal: Cell::new(None),
             healed: Cell::new(None),
             warnings: Cell::new(Warnings::default()),
+            refused: RefCell::default(),
         })
     }
 
@@ -525,6 +535,7 @@ impl Object {
         self.ready.set(false);
         self.present.set(None);
         self.warnings.set(Warnings::default());
+        self.refused.take();
     }
 
     /// Forget cached knowledge about storage after rolling back a call that failed with `error`.
@@ -553,6 +564,14 @@ impl Object {
     /// transaction that commits.
     pub fn take_warnings(&self) -> Warnings {
         self.warnings.take()
+    }
+
+    /// The events this view key held and gave up since the last call, because the view could not
+    /// apply them, and why: `{source}:{seq}: {error}`. Platforms ask after a committed
+    /// transaction, and log each: the error can quote other instances' events, so the key's dead
+    /// letter does not have it.
+    pub fn take_refused(&self) -> Vec<String> {
+        self.refused.take()
     }
 
     fn dropped_marks(&self, count: usize) {
@@ -1187,7 +1206,9 @@ impl Object {
         let mut events = Vec::with_capacity(arriving.len());
         let mut alarm = None;
         for (source, event, marks, group) in arriving {
-            if self.is_duplicate(conn, &source, event.seq)? {
+            if self.is_duplicate(conn, &source, event.seq)?
+                || self.gave_up(conn, &source, event.seq)?
+            {
                 notes.push(Some(Note::Duplicate));
                 continue;
             }
