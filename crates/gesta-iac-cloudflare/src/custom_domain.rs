@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::api::{Api, ApiError, Request, set};
-use crate::route::{VISIBILITY_ATTEMPTS, owner_by_worker, worker_not_visible};
+use crate::route::{VISIBILITY_ATTEMPTS, owner_by_record, owner_by_worker, worker_not_visible};
 use crate::worker::{WorkerScript, tagged_scripts};
 use crate::zones::holds;
 
@@ -156,11 +156,13 @@ impl CustomDomains {
         attrs: Option<&CustomDomainAttrs>,
     ) -> Result<Observed<CustomDomainAttrs>, ProviderError> {
         check_hostname(&props.hostname).map_err(ProviderError::new)?;
+        let named = props.service.get().ok().map(String::as_str);
         if let Some(attrs) = attrs
             && let Some(found) = self.by_id(&attrs.id).await?
             && found.hostname == props.hostname
         {
-            return Ok(Observed::Found { attrs: found, owner: Owner::Ours });
+            let owner = owner_by_record(&found.service, named, &attrs.service);
+            return Ok(Observed::Found { attrs: found, owner });
         }
         // Before a create, a hostname outside the account's zones fails the plan, as a route's
         // pattern does, instead of the attach.
@@ -169,7 +171,6 @@ impl CustomDomains {
         }
         Ok(match self.by_hostname(&props.hostname).await? {
             Some(found) => {
-                let named = props.service.get().ok().map(String::as_str);
                 let owner =
                     owner_by_worker(&found.service, named, attrs.map(|a| a.service.as_str()));
                 Observed::Found { attrs: found, owner }
@@ -248,9 +249,9 @@ impl Provider<CustomDomain> for CustomDomains {
             .collect())
     }
 
-    /// A domain by its recorded id is this stage's. One found under its hostname is this
-    /// stage's if it points at the Worker the props name, and someone else's if it points at
-    /// another.
+    /// A domain is this stage's if it points at the Worker the props name or the one state
+    /// recorded, and someone else's if it points at another, also when it is found by its
+    /// recorded id: Cloudflare keeps the id when a hostname moves to another Worker.
     async fn read(
         &self,
         _cx: &Cx,
@@ -357,18 +358,22 @@ impl Provider<CustomDomain> for CustomDomains {
         props: &CustomDomain,
         attrs: Option<&CustomDomainAttrs>,
     ) -> Result<(), ProviderError> {
-        if let Some(attrs) = attrs {
-            match self.api.call(&Request::delete(format!("/workers/domains/{}", attrs.id))).await {
-                Ok(_) => return Ok(()),
-                Err(e) if gone(&e) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        // No recorded id, or one a move replaced: the attachment under the hostname, if it
-        // points at this stage's Worker.
+        // The attachment under the recorded id, else the one under the hostname (no id was
+        // recorded, or the hostname was attached again): detached only if it still points at
+        // this stage's Worker. Cloudflare keeps the id when a hostname moves to another Worker.
         let named = props.service.get().ok().map(String::as_str);
         let recorded = attrs.map(|a| a.service.as_str());
-        let Some(found) = self.by_hostname(&props.hostname).await? else { return Ok(()) };
+        let by_id = match attrs {
+            Some(attrs) => self.by_id(&attrs.id).await?.filter(|d| d.hostname == props.hostname),
+            None => None,
+        };
+        let found = match by_id {
+            Some(found) => found,
+            None => match self.by_hostname(&props.hostname).await? {
+                Some(found) => found,
+                None => return Ok(()),
+            },
+        };
         if owner_by_worker(&found.service, named, recorded) != Owner::Ours {
             return Ok(());
         }

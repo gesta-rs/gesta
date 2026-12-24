@@ -31,12 +31,11 @@
 //! - a custom domain's hostname is in a zone of the account and has no DNS record of its own
 //!   (100117); a hostname takes one Worker (100116 unless `override_existing_origin`), which
 //!   exists (10007); attaching makes the hostname's DNS record, detaching removes it; an attach
-//!   of the same hostname and Worker answers the same id, and a move a new one; an unknown id is
+//!   of the same hostname and Worker answers the same id, and so does a move; an unknown id is
 //!   100114.
 //!
 //! As the account does (M24, live): a namespace is deleted while a Worker binds it, and a
-//! deleted Worker takes its routes and its custom domains with it. Stricter than the account:
-//! a hostname moved to another Worker gets a new id, where the account kept it.
+//! deleted Worker takes its routes and its custom domains with it.
 //!
 //! Tests change it out-of-band through its fields, as someone with the dashboard would.
 //!
@@ -477,13 +476,13 @@ impl Cloudflare {
         }
     }
 
-    /// The id of the KV namespace whose title without its instance suffix is `base`.
     /// Delete Worker `name` as the dashboard would: its routes and its hostnames go with it.
     pub fn delete_script(&self, name: &str) {
         let request = Request::delete(format!("/workers/scripts/{name}"));
         assert!(self.handle(&request).is_ok(), "no Worker {name} to delete");
     }
 
+    /// The id of the KV namespace whose title without its instance suffix is `base`.
     pub fn kv_named(&self, base_name: &str) -> String {
         let kv = self.kv.borrow();
         kv.iter().find(|(_, n)| base(&n.title) == base_name).map(|(id, _)| id.clone()).unwrap()
@@ -1426,8 +1425,11 @@ impl Cloudflare {
                     "hostname already has externally managed origin",
                 ));
             }
-            // A move: the attachment is another one.
-            domains.remove(id);
+            // A move keeps the attachment's id, as the account does (M24, live).
+            if let Some(domain) = domains.get_mut(id) {
+                domain.service = service;
+            }
+            return Ok(domain_json(id, &domains[id], &zones));
         } else {
             if self.detach_lag.get() > 0 {
                 self.detach_lag.set(self.detach_lag.get() - 1);

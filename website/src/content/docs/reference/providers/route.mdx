@@ -78,10 +78,15 @@ pattern, in the zone the props name. A route carries no marker. Its Worker stand
 
 | found | whose it is |
 |---|---|
-| by its recorded id | the stage's |
+| by its recorded id, pointing at the Worker the props name or the one state recorded, or at no Worker | the stage's |
+| by its recorded id, pointing at another Worker | someone else's: `its markers name Worker {name}` |
 | by its pattern, pointing at the Worker the props name or the one state recorded | the stage's: adopted without a flag |
 | by its pattern, pointing at another Worker | someone else's: `its markers name Worker {name}` |
 | by its pattern, pointing at no Worker | `Unmarked` |
+
+Cloudflare keeps a route's id when someone points it at another Worker, so the recorded id alone
+does not make a route the stage's. Such a route shows in [`drift`](/infrastructure/drift/) as no
+longer the stage's.
 
 Taking over anything that is not the stage's needs [`--adopt`](/infrastructure/adopting/). While
 the Worker is being created its name is not known, so a route found under the pattern is never
@@ -101,9 +106,10 @@ tried again, 2 s apart, at most 10 times.
 
 ## Delete
 
-The route is deleted by its recorded id, in its recorded zone. A route that is already gone is
-success. Without a recorded id, the route under the pattern is deleted only if it points at the
-stage's Worker.
+The route is read by its recorded id, in its recorded zone, and deleted if it still points at
+the stage's Worker or at none. One that someone pointed at another Worker is left where it is,
+and the step succeeds. A route that is already gone is success. Without a recorded id, the route
+under the pattern is deleted only if it points at the stage's Worker.
 
 Cloudflare deletes a Worker's routes with the Worker. A Worker deleted outside gesta leaves its
 routes `missing` to [`drift`](/infrastructure/drift/), and `deploy --refresh` makes both again.

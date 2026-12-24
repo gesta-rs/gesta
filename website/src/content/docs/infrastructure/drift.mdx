@@ -116,9 +116,10 @@ its bindings, compatibility settings, tags and etag, so code uploaded by anyone 
 changed `etag`. Each provider's page lists its attributes, and the ones it cannot observe, under
 [Providers](/reference/providers/worker-script/).
 
-A route's attributes include its pattern and the Worker it points at, so a route edited in the
-dashboard is drifted, and a deleted one missing. A custom domain's hostname moved to another
-Worker is `not ours`: the hostname is still attached, to something that is not the stage's.
+A route's attributes include its pattern, so a route whose pattern was edited in the dashboard
+is drifted, and a deleted one missing. A route pointed at another Worker, or a custom domain's
+hostname moved to one, is `not ours`: it is still there, serving something that is not the
+stage's.
 
 Paths a provider cannot observe are declared in its `UNOBSERVED` list. They are never reported as
 drift, only as unchecked.

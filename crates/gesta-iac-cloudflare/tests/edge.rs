@@ -271,10 +271,27 @@ fn a_custom_domain_that_follows_its_worker_overrides_only_its_own_attachment() {
     let (_, report) = run(&world.engine(), Some(&edge_v2)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
     let moved = world.cloud.domain_at("www.example.com").unwrap();
-    assert_ne!(moved, old, "the fake gives a moved hostname a new id");
+    assert_eq!(moved, old, "a move keeps the attachment's id, as the account does");
     assert_eq!(world.cloud.domains.borrow()[&moved].service, "edge-api");
-    // The stored attributes follow the new id: a read finds it, and a destroy detaches it.
+    // The stored attributes follow the move: a read finds it, and a destroy detaches it.
     assert_eq!(world.drift().exit_code(), 0, "{}", world.drift());
+    assert!(run(&world.engine(), None).unwrap().1.succeeded());
+    assert!(world.cloud.domains.borrow().is_empty() && world.cloud.dns.borrow().is_empty());
+}
+
+#[test]
+fn a_hostname_attached_again_under_a_new_id_is_still_the_stages() {
+    // Detached and attached again by hand, to the same Worker: the recorded id is gone.
+    let world = World::default();
+    assert!(run(&world.engine(), Some(&edge_v1)).unwrap().1.succeeded());
+    let service = world.cloud.script_named("app-test-api");
+    world.cloud.domains.borrow_mut().clear();
+    world.cloud.dns.borrow_mut().clear();
+    world.cloud.add_domain("www.example.com", &service);
+
+    let drift = world.drift();
+    let row = drift.rows.iter().find(|r| r.fqn == "domain").unwrap();
+    assert!(matches!(row.verdict, Verdict::Drifted(_)), "{drift}");
     assert!(run(&world.engine(), None).unwrap().1.succeeded());
     assert!(world.cloud.domains.borrow().is_empty() && world.cloud.dns.borrow().is_empty());
 }
@@ -441,14 +458,14 @@ const CHANGES: &[Change] = &[
         make: |cloud| cloud.kv.borrow_mut().clear(),
     },
     Change {
-        what: "a route pointed at another Worker",
+        // It takes nothing from anyone, so it is still the stage's to point back.
+        what: "a route pointed at no Worker",
         fqn: "route",
         paths: &["script"],
         repair: &[("route", Action::Update)],
         make: |cloud| {
-            their_worker(cloud);
             let id = cloud.route_at("api.example.com/*").unwrap();
-            cloud.routes.borrow_mut().get_mut(&id).unwrap().script = Some("theirs".into());
+            cloud.routes.borrow_mut().get_mut(&id).unwrap().script = None;
         },
     },
     Change {
@@ -555,39 +572,85 @@ fn a_worker_deleted_outside_gesta_takes_its_route_and_its_hostname_and_all_three
     assert!(world.cloud.shape().is_empty(), "{:#?}", world.cloud.shape());
 }
 
+/// Point the stage's route and hostname at `theirs`, as someone with the dashboard would.
+/// Cloudflare keeps both ids.
+fn point_at_theirs(cloud: &Cloudflare) {
+    let id = cloud.route_at("api.example.com/*").unwrap();
+    cloud.routes.borrow_mut().get_mut(&id).unwrap().script = Some("theirs".into());
+    let id = cloud.domain_at("www.example.com").unwrap();
+    cloud.domains.borrow_mut().get_mut(&id).unwrap().service = "theirs".into();
+}
+
+const THEIRS: [&str; 2] = [
+    "domain www.example.com in example.com -> theirs",
+    "route api.example.com/* in example.com -> theirs",
+];
+
+fn pointing_at_theirs(cloud: &Cloudflare) -> Vec<String> {
+    cloud.shape().into_iter().filter(|line| THEIRS.contains(&line.as_str())).collect()
+}
+
 #[test]
-fn a_hostname_someone_moved_to_another_worker_is_no_longer_the_stages() {
+fn a_route_and_a_hostname_someone_pointed_at_another_worker_are_no_longer_the_stages() {
     let world = World::default();
     assert!(run(&world.engine(), Some(&edge_v1)).unwrap().1.succeeded());
     their_worker(&world.cloud);
-    // Moved by hand: Cloudflare made it another attachment.
-    world.cloud.domains.borrow_mut().clear();
-    world.cloud.add_domain("www.example.com", "theirs");
+    point_at_theirs(&world.cloud);
 
     let drift = world.drift();
-    let domain = drift.rows.iter().find(|r| r.fqn == "domain").unwrap();
-    assert_eq!(domain.verdict, Verdict::NotOurs(Owner::Other("Worker theirs".into())), "{drift}");
+    for fqn in ["domain", "route"] {
+        let row = drift.rows.iter().find(|r| r.fqn == fqn).unwrap();
+        assert_eq!(row.verdict, Verdict::NotOurs(Owner::Other("Worker theirs".into())), "{drift}");
+    }
     let errors = refused(run_with(&world.engine(), Some(&edge_v1), REFRESH));
-    assert!(errors[0].contains("is no longer this stage's"), "{errors:#?}");
-    assert!(errors[0].contains("--adopt to take it back"), "{errors:#?}");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    for error in &errors {
+        assert!(error.contains("is no longer this stage's"), "{errors:#?}");
+        assert!(error.contains("--adopt to take it back"), "{errors:#?}");
+    }
+    assert_eq!(pointing_at_theirs(&world.cloud), THEIRS, "a refused plan changes nothing");
 
     let both = PlanOptions { refresh: true, adopt: true };
     let (_, report) = run_with(&world.engine(), Some(&edge_v1), both).unwrap();
     assert!(report.succeeded(), "{report:#?}");
-    let shape = world.cloud.shape();
-    assert!(
-        shape.contains(&"domain www.example.com in example.com -> app-test-api".to_owned()),
-        "{shape:#?}"
-    );
-    // A destroy leaves the other Worker's hostname alone if it is moved away again.
-    world.cloud.domains.borrow_mut().clear();
-    world.cloud.add_domain("www.example.com", "theirs");
-    assert!(run(&world.engine(), None).unwrap().1.succeeded());
-    let shape = world.cloud.shape();
-    assert!(
-        shape.contains(&"domain www.example.com in example.com -> theirs".to_owned()),
-        "{shape:#?}"
-    );
+    assert!(pointing_at_theirs(&world.cloud).is_empty(), "{:#?}", world.cloud.shape());
+    assert_eq!(world.drift().exit_code(), 0);
+}
+
+#[test]
+fn a_destroy_leaves_a_route_and_a_hostname_someone_pointed_at_another_worker() {
+    let world = World::default();
+    assert!(run(&world.engine(), Some(&edge_v1)).unwrap().1.succeeded());
+    their_worker(&world.cloud);
+    point_at_theirs(&world.cloud);
+
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!(pointing_at_theirs(&world.cloud), THEIRS);
+    assert!(world.cloud.dns.borrow().contains_key("www.example.com"), "their DNS record stays");
+}
+
+/// What someone does to the account between two requests.
+type Meddling = fn(&Cloudflare);
+
+/// A delete reads before it deletes. What vanishes in between is already gone.
+#[test]
+fn a_route_or_a_hostname_that_vanishes_between_a_destroys_read_and_its_delete_is_gone() {
+    let vanishing: [(&str, Meddling); 2] = [
+        ("DELETE /zones/zone-com/workers/routes/", |cloud| cloud.routes.borrow_mut().clear()),
+        ("DELETE /workers/domains/", |cloud| {
+            cloud.domains.borrow_mut().clear();
+            cloud.dns.borrow_mut().clear();
+        }),
+    ];
+    for (request, vanish) in vanishing {
+        let world = World::default();
+        assert!(run(&world.engine(), Some(&edge_v1)).unwrap().1.succeeded());
+        world.cloud.before(request, vanish);
+        let (_, report) = run(&world.engine(), None).unwrap();
+        assert!(report.succeeded(), "{request}: {report:#?}");
+        assert!(world.cloud.shape().is_empty(), "{request}: {:#?}", world.cloud.shape());
+    }
 }
 
 #[test]

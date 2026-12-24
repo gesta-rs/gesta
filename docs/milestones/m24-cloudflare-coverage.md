@@ -24,10 +24,11 @@ What shipped:
   name given, or as the longest zone the host is in. A request has a base (`Base::Account` or
   `Base::Zones`), the transport adds the `account.id` filter to a zone listing, and an error shows a zone's
   id as `{zone}`.
-- **Ownership without markers.** A route or a custom domain found by its recorded id is the stage's. Found
-  by pattern or hostname, it is the stage's only if it points at the Worker the props name or the one
-  state recorded; pointing at another Worker it is `Other("Worker {name}")`, and a route
-  with no Worker is `Unmarked`. Taking either needs `--adopt`.
+- **Ownership without markers.** A route or a custom domain is the stage's only if it points at the
+  Worker the props name or the one state recorded, whether it is found by its recorded id or by its
+  pattern or hostname. Pointing at another Worker it is `Other("Worker {name}")`: `drift` reports it
+  as not the stage's, a deploy needs `--adopt` to take it back, and a destroy leaves it. A route with
+  no Worker is the stage's by its recorded id and `Unmarked` by its pattern.
 - **A hostname is never taken by accident.** The attach sends `override_existing_origin` only when the read
   found the hostname on another Worker and the claim allowed it. One attached between the read and the
   attach fails the step.
@@ -55,8 +56,8 @@ What shipped:
 
 Results:
 - **Offline.** `cargo fmt --check` and clippy (native, and wasm for the five wasm crates) are clean.
-  `cargo test --workspace`, on `main` with M26 merged: 1,361 passed, 95 ignored. The site builds, with `SITE_URL` as CI sets it: 126 pages, every internal link valid.
-  - New tests: `gesta-iac-cloudflare` edge (22), 5 in providers, 3 in nuke, and 16 unit tests (the API
+  `cargo test --workspace`, on `main` with M26 merged: 1,364 passed, 95 ignored. The site builds, with `SITE_URL` as CI sets it: 126 pages, every internal link valid.
+  - New tests: `gesta-iac-cloudflare` edge (25), 5 in providers, 3 in nuke, and 16 unit tests (the API
     client 4, zones 4, routes 3, namespaces 2, custom domains 2, `dev` 1); 5 in the docs' provider snippets.
     One live test, ignored.
   - Fault suites, each request failed before and after it takes effect, every run converging on the
@@ -64,22 +65,22 @@ Results:
 
     | Suite | Requests | Runs |
     |---|---|---|
-    | the edge script, v1 → v2 (namespace renamed, Worker replaced, route's pattern changed) → v3 (new hostname, pinned zone) → destroy, plain | 35 | 70 |
-    | the same, sealed | 35 | 70 |
-    | nuke of a stage with a namespace, a route and a custom domain, beside a neighbouring stage and an outsider's | 35 | 70 |
+    | the edge script, v1 → v2 (namespace renamed, Worker replaced, route's pattern changed) → v3 (new hostname, pinned zone) → destroy, plain | 39 | 78 |
+    | the same, sealed | 39 | 78 |
+    | nuke of a stage with a namespace, a route and a custom domain, beside a neighbouring stage and an outsider's | 37 | 74 |
     | M11's nuke sweep, now also listing namespaces, zones, routes and domains | 52 | 104 |
 
-    In 7 of the edge script's 70 runs the faulted step recovered inside its own run: a create or an attach
+    In 7 of the edge script's 78 runs the faulted step recovered inside its own run: a create or an attach
     whose answer was lost was found again by title, pattern or hostname.
   - Crash suites: the edge script at 34 points (35 sealed).
-  - Mutation checks, every file restored with a fresh modification time. All 18 were caught at the first run, and again after the fake was corrected to the account's answers:
+  - Mutation checks, every file restored with a fresh modification time. All 23 are caught on the final code. The first 18 were caught at the first run; the review's fix added five, and moved one to a new test:
 
     | Mutation | Caught by |
     |---|---|
     | a namespace under a fixed title counted as the stage's | `a_namespace_someone_made_under_a_fixed_title_is_refused_then_adopted_with_adopt` |
     | a route or hostname found by name counted as the stage's whatever its Worker | `a_route_and_a_hostname_another_worker_holds_are_refused_then_taken_with_adopt` |
     | `override_existing_origin` always sent | `a_hostname_taken_between_the_read_and_the_attach_is_not_overridden` |
-    | a route's 404 on delete treated as an error | the edge fault sweep, plain and sealed |
+    | a route's 404 on delete treated as an error | `a_route_or_a_hostname_that_vanishes_between_a_destroys_read_and_its_delete_is_gone` (the fault sweep caught it until a delete read first) |
     | zone inference taking the shortest match | `the_longest_zone_wins_when_one_zones_name_ends_another` |
     | zones listed without the account filter | `a_zoned_request_leaves_the_account_and_a_zone_listing_is_filtered_to_it` |
     | a rename planned as a replace | `a_new_title_is_an_update_never_a_replace` |
@@ -95,7 +96,14 @@ Results:
     | a route moved between zones inside an update | `a_route_whose_host_falls_in_a_zone_under_its_own_is_refused_until_the_zone_is_named` |
     | a hostname outside the account's zones left to the attach | `a_route_or_a_hostname_outside_the_accounts_zones_fails_the_plan_and_names_no_zone` |
 
-    The spec listed the first ten. The other eight cover mechanisms added while building.
+    | a custom domain found by its recorded id counted as the stage's whatever its Worker | `a_route_and_a_hostname_someone_pointed_at_another_worker_are_no_longer_the_stages` |
+    | a route found by its recorded id counted as the stage's whatever its Worker | the same |
+    | a destroy deleting the recorded route whatever its Worker | `a_destroy_leaves_a_route_and_a_hostname_someone_pointed_at_another_worker` |
+    | a recorded route that points at no Worker counted as unmarked | `every_change_made_outside_gesta_is_found_and_repaired_by_a_refreshed_deploy` |
+    | a hostname's 404 on detach treated as an error | `a_route_or_a_hostname_that_vanishes_between_a_destroys_read_and_its_delete_is_gone` |
+
+    The spec listed the first ten. The other thirteen cover mechanisms added while building, the last
+    five after the review under "A recorded id is not ownership".
 - **Under `wrangler dev`.** M24 changes no runtime code. Under `bank-infra dev` (port 8810, its recorder on
   8811): base e2e 7/7 in 3.1 s, moves 4/4 in 1.1 s, payments 6/6 in 22.3 s, sealing 4/4 in 0.7 s,
   projections 2/2 in 51.4 s. `ops` needs a deployed `bank-ops`, and `backfill` and `rewrites` their own
@@ -149,8 +157,14 @@ Decisions and deviations:
 - **Hosts and hostnames must be lowercase**, checked before any request, so a pattern compares equal to the
   one Cloudflare stores.
 - **A custom domain's `id` is not a stable attr.** The spec listed it. The account kept the id across a
-  move in each of four runs, but nothing in the API reference promises it. The fake answers a move with a
-  new id, so a delete's fallback to the hostname stays tested.
+  move in each of four runs, and the fake now does too, but nothing in the API reference promises it. A
+  delete still falls back to the hostname, tested by a hostname attached again under a new id.
+- **A recorded id is not ownership.** The spec, and the first version, counted a route or a custom domain
+  found by its recorded id as the stage's. The live runs showed Cloudflare keeps the id when a hostname
+  moves to another Worker, and a review of the commit followed that through: a hostname or a route that
+  someone pointed at their own Worker was `drifted`, taken back by `deploy --refresh` without `--adopt`,
+  and removed by a destroy. The fake had hidden it by giving a moved hostname a new id. Now the Worker
+  decides in every case, and a delete reads before it deletes (one more request each).
 - **A hostname outside the account's zones fails the plan**, as a route's pattern does. The spec left it to
   the attach.
 - **A route never moves between zones inside an update.** `diff` is synchronous and cannot list zones, so
@@ -177,10 +191,11 @@ Findings:
   titles need none.
 - **Routes and hostnames are found by nuke only through a tagged Worker**, and none outlives its
   Worker: Cloudflare deletes a Worker's routes and detaches its hostnames with it.
-- **The fake was stricter than the account in two places**, and now matches it. It refused the delete of
-  a namespace a Worker binds, and of a Worker a route or a hostname points at; the account accepts both.
+- **The fake differed from the account in three places**, and now matches it. It gave a hostname moved
+  to another Worker a new id, where the account keeps it. It refused the delete of a namespace a Worker
+  binds, and of a Worker a route or a hostname points at; the account accepts both.
   `a_worker_deleted_outside_gesta_takes_its_route_and_its_hostname_and_all_three_come_back` covers the
-  second: three resources `missing`, made again by `deploy --refresh`, and a destroy that finds them gone.
+  last: three resources `missing`, made again by `deploy --refresh`, and a destroy that finds them gone.
 - **A read of a missing route answers code 10007**, "this Worker does not exist", where an update or a
   delete answers 10009. Both are 404, which is what the provider goes by. Only a write waits on 10007 or
   10019 as "the Worker is not visible yet", so a missing route is never waited on.
@@ -190,6 +205,11 @@ Known limits:
   domain's certificate is left in the account (the spec's rejected list).
 - A custom domain is never a wildcard, and a hostname that already has DNS records needs a `Route`.
 - Nuke lists no routes when the token cannot read zones.
+- A namespace under a fixed title whose create never reached state is found by its title alone. The
+  step that resumes the create takes it, and a destroy deletes it with its keys, as for a D1 database,
+  a queue or a Hyperdrive config under a fixed name (`Cx::claim`'s rule for an interrupted create). If
+  someone made a namespace under that title between the plan and the create, it is theirs. Derived
+  titles carry the instance id and are not exposed to this.
 
 Not observed on the account:
 - The waits. No run needed one that could be seen: an upload binding a namespace made a moment before,

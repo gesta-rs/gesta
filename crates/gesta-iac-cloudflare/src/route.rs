@@ -130,6 +130,13 @@ pub(crate) fn owner_by_worker(found: &str, named: Option<&str>, recorded: Option
     }
 }
 
+/// Whose a route or custom domain found by its recorded id is. Cloudflare keeps the id when
+/// someone points it at another Worker, so the id alone does not make it this stage's. One
+/// that points at no Worker takes nothing from anyone, and stays the stage's.
+pub(crate) fn owner_by_record(found: &str, named: Option<&str>, recorded: &str) -> Owner {
+    if found.is_empty() { Owner::Ours } else { owner_by_worker(found, named, Some(recorded)) }
+}
+
 /// Whether a write failed because a Worker just uploaded is not visible yet.
 pub(crate) fn worker_not_visible(error: &ApiError) -> bool {
     error.has_code(ROUTE_SCRIPT_NOT_FOUND) || error.has_code(SCRIPT_NOT_FOUND)
@@ -192,16 +199,17 @@ impl Routes {
         attrs: Option<&RouteAttrs>,
     ) -> Result<Observed<RouteAttrs>, ProviderError> {
         let host = check_pattern(&props.pattern).map_err(ProviderError::new)?;
+        let named = props.script.get().ok().map(String::as_str);
         if let Some(attrs) = attrs {
             let zone = Zone { id: attrs.zone_id.clone(), name: attrs.zone_name.clone() };
             if let Some(found) = self.by_id(&zone, &attrs.id).await? {
-                return Ok(Observed::Found { attrs: found, owner: Owner::Ours });
+                let owner = owner_by_record(&found.script, named, &attrs.script);
+                return Ok(Observed::Found { attrs: found, owner });
             }
         }
         let zone = self.api.zone_for(host, props.zone.as_deref()).await?;
         Ok(match self.by_pattern(&zone, &props.pattern).await? {
             Some(found) => {
-                let named = props.script.get().ok().map(String::as_str);
                 let owner = owner_by_worker(&found.script, named, attrs.map(|a| a.script.as_str()));
                 Observed::Found { attrs: found, owner }
             }
@@ -275,9 +283,10 @@ impl Provider<Route> for Routes {
         Ok(found)
     }
 
-    /// A route by its recorded id is this stage's. One found under its pattern is this stage's
-    /// if it points at the Worker the props name, someone else's if it points at another, and
-    /// [`Owner::Unmarked`] if it points at none.
+    /// A route is this stage's if it points at the Worker the props name or the one state
+    /// recorded, and someone else's if it points at another, also when it is found by its
+    /// recorded id: Cloudflare keeps the id when a route is pointed elsewhere. One that points
+    /// at no Worker is this stage's by its recorded id, and [`Owner::Unmarked`] by its pattern.
     async fn read(
         &self,
         _cx: &Cx,
@@ -363,7 +372,19 @@ impl Provider<Route> for Routes {
         attrs: Option<&RouteAttrs>,
     ) -> Result<(), ProviderError> {
         let (zone_id, id) = match attrs {
-            Some(attrs) => (attrs.zone_id.clone(), attrs.id.clone()),
+            // The recorded route, unless someone has pointed it at another Worker since.
+            Some(attrs) => {
+                let zone = Zone { id: attrs.zone_id.clone(), name: attrs.zone_name.clone() };
+                let named = props.script.get().ok().map(String::as_str);
+                match self.by_id(&zone, &attrs.id).await? {
+                    Some(found)
+                        if owner_by_record(&found.script, named, &attrs.script) == Owner::Ours =>
+                    {
+                        (attrs.zone_id.clone(), attrs.id.clone())
+                    }
+                    _ => return Ok(()),
+                }
+            }
             // A create that never recorded its route: the one under the pattern, if it points
             // at this Worker. A zone the account no longer has holds nothing of this stage's.
             None => {

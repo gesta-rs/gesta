@@ -54,9 +54,11 @@ carries no marker. Its Worker stands in for one:
 
 | found | whose it is |
 |---|---|
-| by its recorded id | the stage's |
-| by its hostname, pointing at the Worker the props name or the one state recorded | the stage's |
-| by its hostname, pointing at another Worker | someone else's: `its markers name Worker {name}` |
+| by its recorded id or its hostname, pointing at the Worker the props name or the one state recorded | the stage's |
+| by its recorded id or its hostname, pointing at another Worker | someone else's: `its markers name Worker {name}` |
+
+Cloudflare keeps an attachment's id when its hostname moves to another Worker, so the recorded
+id alone does not make a custom domain the stage's.
 
 Taking over a hostname another Worker serves needs [`--adopt`](/infrastructure/adopting/). A
 hostname someone moved away shows in [`drift`](/infrastructure/drift/) as no longer the stage's.
@@ -80,9 +82,11 @@ An attach whose answer was lost is recovered by finding the hostname on the stag
 
 ## Delete
 
-The hostname is detached by its recorded id. A domain that is already gone is success. Without a
-recorded id, or when a move changed it, the attachment under the hostname is detached only if it
-points at the stage's Worker.
+The attachment is read by its recorded id and detached if it still points at the stage's
+Worker. A hostname someone moved to another Worker is left attached, and the step succeeds. A
+domain that is already gone is success. Without a recorded id, or when the hostname was attached
+again under a new one, the attachment under the hostname is detached only if it points at the
+stage's Worker.
 
 Cloudflare keeps the certificate, and removes the hostname's DNS record. It also detaches a
 Worker's hostnames when the Worker is deleted: after a Worker deleted outside gesta, its custom
