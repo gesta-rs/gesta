@@ -1,13 +1,16 @@
 //! `nuke` on the fake account: a stage's Workers found by their tags, store secrets by their
 //! comment, D1 databases, queues and buckets by the shape of their names, consumers through their
-//! queues and scripts, and everything the stage's state holds. Beside it are a stage whose names
-//! share its text (`app/testing`) and resources gesta never made, which nuke must not touch.
+//! queues and scripts, KV namespaces by the shape of their titles, routes and custom domains
+//! through the tagged Workers they point at, and everything the stage's state holds. Beside it
+//! are a stage whose names share its text (`app/testing`) and resources gesta never made, which
+//! nuke must not touch.
 
 mod support;
 
 use std::collections::BTreeSet;
 
 use gesta_iac::{Engine, Nuke, NukeOptions, NukeReport, Stack, StageId, StateStore, Verdict};
+use gesta_iac_cloudflare::{CustomDomain, KvNamespace, Module, Route, WorkerScript};
 use serde_json::json;
 use support::*;
 
@@ -279,8 +282,127 @@ fn a_stage_whose_names_extend_the_prefix_is_found_by_name_and_says_so() {
     );
 }
 
+/// app/testing's namespace, Worker, route and custom domain: as [`edge_v1`], on other hosts.
+fn edge_testing(stack: &mut Stack) {
+    let cache = stack.add("cache", KvNamespace::new());
+    let api = WorkerScript::new(Module::text("index.js", "export default {}"), "2026-11-01")
+        .kv("CACHE", &cache);
+    let api = stack.add("api", api);
+    stack.add("route", Route::new("testing.example.org/*", &api));
+    stack.add("domain", CustomDomain::new("testing.example.org", &api));
+}
+
+/// app/test at [`edge_v1`] beside app/testing and what gesta never made: a namespace, and a
+/// Worker with a route in the same zone and a custom domain.
+fn edge_neighbours() -> World {
+    let world = World::default();
+    deploy_on(&world, &stage(), edge_v1);
+    deploy_on(&world, &testing(), edge_testing);
+    world.cloud.scripts.borrow_mut().insert("outside-script".into(), Script::outside(&[]));
+    world.cloud.add_kv("sessions");
+    world.cloud.add_route("example.com", "shop.example.com/*", Some("outside-script"));
+    world.cloud.add_domain("shop.example.com", "outside-script");
+    world
+}
+
+/// What [`edge_neighbours`] holds that is not app/test's.
+const EDGE_NEIGHBOURS: [&str; 10] = [
+    "dns shop.example.com (custom domain)",
+    "dns testing.example.org (custom domain)",
+    "domain shop.example.com in example.com -> outside-script",
+    "domain testing.example.org in example.org -> app-testing-api",
+    "kv app-testing-cache keys=2",
+    "kv sessions keys=1",
+    "route shop.example.com/* in example.com -> outside-script",
+    "route testing.example.org/* in example.org -> app-testing-api",
+    "script app-testing-api main=17b classes={} bindings=[\"CACHE->kv app-testing-cache\"] \
+     secrets={} workers_dev=false tags=[\"gesta\", \"gesta:stack:app\", \"gesta:stage:testing\", \
+     \"gesta:fqn:api\"]",
+    "script outside-script main=17b classes={} bindings=[] secrets={} workers_dev=false tags=[]",
+];
+
+#[test]
+fn a_namespace_a_route_and_a_custom_domain_are_found_with_state_and_without() {
+    let world = edge_neighbours();
+    let before = world.cloud.request_count();
+    let (listed, _) = nuke(&world, NukeOptions::default(), false);
+    // A line is named by its row; the note says what it is in the account.
+    let title = world.cloud.kv.borrow()[&world.cloud.kv_named("app-test-cache")].title.clone();
+    let keys = format!("(titled {title}, with its keys)");
+    assert_eq!(
+        found(&world.cloud, &listed),
+        [
+            "Cloudflare.CustomDomain domain delete: tags, state (www.example.com)",
+            "Cloudflare.Route route delete: tags, state (api.example.com/* in example.com)",
+            "Cloudflare.WorkerScript app-test-api delete: tags, state",
+            &format!("Cloudflare.KvNamespace cache delete: name, state {keys}"),
+        ]
+    );
+    // Nothing that is not the stage's is printed, nor any zone's id.
+    let rendered = listed.to_string();
+    for name in ["testing", "outside-script", "sessions", "shop.example.com", "zone-"] {
+        assert!(!rendered.contains(name), "{name} in {rendered}");
+    }
+    let requests = world.cloud.requests.borrow()[before..].to_vec();
+    assert!(requests.iter().all(|r| reads(r)), "{requests:#?}");
+
+    // The state is lost: the Worker's tags still lead to its route and its hostname, and the
+    // namespace's title has the stage's shape. A line is named by its id now.
+    let (domain, route) = (
+        world.cloud.domain_at("www.example.com").unwrap(),
+        world.cloud.route_at("api.example.com/*").unwrap(),
+    );
+    let namespace = world.cloud.kv_named("app-test-cache");
+    let lost = World::on(world.cloud.clone());
+    let (listed, report) = nuke(&lost, NukeOptions::default(), true);
+    assert_eq!(
+        found(&world.cloud, &listed),
+        [
+            format!("Cloudflare.CustomDomain {domain} delete: tags (www.example.com)"),
+            format!("Cloudflare.Route {route} delete: tags (api.example.com/* in example.com)"),
+            "Cloudflare.WorkerScript app-test-api delete: tags".to_owned(),
+            format!("Cloudflare.KvNamespace {namespace} delete: name {keys}"),
+        ]
+    );
+    assert_eq!(report.unwrap().to_string(), "Deleted 4 resources and removed 0 rows.\n");
+    assert_eq!(world.cloud.shape(), EDGE_NEIGHBOURS);
+    let drift = pollster::block_on(world.engine().drift(&testing(), &[])).unwrap();
+    assert!(drift.rows.iter().all(|r| r.verdict == Verdict::InSync), "{drift}");
+}
+
+#[test]
+fn a_token_that_cannot_read_zones_still_nukes_what_needs_none() {
+    let world = World::default();
+    deploy_on(&world, &stage(), edge_v1);
+    let lost = World::on(world.cloud.clone());
+    // Zone Read is missing: every zone is the fake's other account's.
+    for zone in world.cloud.zones.borrow_mut().0.values_mut() {
+        zone.account = "another";
+    }
+    let (listed, _) = nuke(&lost, NukeOptions::default(), false);
+    let types: Vec<&str> = listed.entries().iter().map(|e| e.resource_type.as_str()).collect();
+    assert_eq!(
+        types,
+        ["Cloudflare.CustomDomain", "Cloudflare.WorkerScript", "Cloudflare.KvNamespace"]
+    );
+}
+
 #[test]
 fn every_request_of_nuke_fails_before_and_after_and_the_next_run_converges() {
+    let count = nuke_converges_after_every_failed_request(neighbours);
+    assert!(count > 20, "{count}");
+}
+
+#[test]
+fn every_request_of_a_nuke_of_a_namespace_a_route_and_a_custom_domain_fails_and_converges() {
+    let count = nuke_converges_after_every_failed_request(edge_neighbours);
+    assert!(count > 15, "{count}");
+}
+
+/// Each request of a nuke of app/test in `new_world` failing, before and after it takes
+/// effect, then a nuke that ends as an unfaulted one does. The requests of an unfaulted nuke.
+fn nuke_converges_after_every_failed_request(new_world: fn() -> World) -> usize {
+    let neighbours = new_world;
     let reference = neighbours();
     let before = reference.cloud.request_count();
     let (_, report) = nuke(&reference, EMPTY, true);
@@ -313,6 +435,6 @@ fn every_request_of_nuke_fails_before_and_after_and_the_next_run_converges() {
         }
     }
     assert_eq!(runs, 2 * count);
-    assert!(count > 20, "{count}");
     println!("{runs} faulted runs of nuke ({count} requests)");
+    count
 }

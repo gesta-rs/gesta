@@ -106,7 +106,15 @@ local consumer, with its settings mapped to wrangler's names:
 | `retry_delay` | `retry_delay` |
 | `.dead_letter_queue(&q)` | `dead_letter_queue` |
 
-Every R2 bucket the Worker binds is a local bucket.
+Every R2 bucket the Worker binds is a local bucket, and every
+[KV namespace](/reference/providers/kv-namespace/) a local namespace, listed under
+`kv_namespaces` with the resource's local name as its id.
+
+## Routes and custom domains
+
+A [`Route`](/reference/providers/route/) and a
+[`CustomDomain`](/reference/providers/custom-domain/) render nothing: `wrangler dev` serves the
+Worker on localhost. `dev` lists no zones and needs no credentials for them.
 
 ## Vars and `is_dev`
 

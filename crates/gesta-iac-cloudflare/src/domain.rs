@@ -230,6 +230,21 @@ impl DomainWorker {
         self
     }
 
+    /// Bind a [`KvNamespace`](crate::KvNamespace), for the Worker's own code: a model reads
+    /// and writes none.
+    #[must_use]
+    pub fn kv(
+        mut self,
+        binding: impl Into<String>,
+        namespace: &Handle<crate::KvNamespace>,
+    ) -> Self {
+        self.bindings.push(Binding::KvNamespace {
+            name: binding.into(),
+            namespace_id: namespace.output("id"),
+        });
+        self
+    }
+
     /// Bind a secret from the account's Secrets Store
     /// ([`WorkerScript::store_secret`]).
     #[must_use]

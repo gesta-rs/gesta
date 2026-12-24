@@ -20,7 +20,23 @@
 //!   are unique in a store, at most 100 secrets per account; values are written and never read
 //!   back; a created or edited secret is `pending` until it has been read once, and an upload
 //!   binding a secret that is not `active` is refused;
-//! - a database's `d1_migrations` cannot be read before something creates it.
+//! - a database's `d1_migrations` cannot be read before something creates it;
+//! - KV titles are unique per account (10014), present and at most 512 characters (10019,
+//!   10010); a rename keeps the id and the keys and answers nothing; an unknown id is 10013; an
+//!   upload binding an unknown namespace is refused (10041);
+//! - zones are reached outside the account's path, and a listing holds only the account's zones;
+//! - a route's pattern includes its zone's name and breaks no wildcard rule (10022), is unique in
+//!   its zone (10020), and names a script that exists (10019); `PUT` replaces both fields; an
+//!   unknown id is 10009 to a write and 10007 to a read;
+//! - a custom domain's hostname is in a zone of the account and has no DNS record of its own
+//!   (100117); a hostname takes one Worker (100116 unless `override_existing_origin`), which
+//!   exists (10007); attaching makes the hostname's DNS record, detaching removes it; an attach
+//!   of the same hostname and Worker answers the same id, and a move a new one; an unknown id is
+//!   100114.
+//!
+//! As the account does (M24, live): a namespace is deleted while a Worker binds it, and a
+//! deleted Worker takes its routes and its custom domains with it. Stricter than the account:
+//! a hostname moved to another Worker gets a new id, where the account kept it.
 //!
 //! Tests change it out-of-band through its fields, as someone with the dashboard would.
 //!
@@ -41,7 +57,9 @@ pub mod exports;
 pub mod script;
 // Not every suite uses the shared script.
 use futures_util::future::LocalBoxFuture;
-use gesta_iac_cloudflare::{Api, Body, Method, Request, Response, Retry, Transport, providers};
+use gesta_iac_cloudflare::{
+    Api, Base, Body, Method, Request, Response, Retry, Transport, providers,
+};
 #[allow(unused_imports)]
 pub use script::*;
 use serde_json::{Value as Json, json};
@@ -131,6 +149,73 @@ pub struct PgOrigin {
     pub database: String,
 }
 
+/// A KV namespace: its title and its keys. A new one holds two keys, as if a Worker had written
+/// to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KvNamespace {
+    pub title: String,
+    pub keys: BTreeSet<String>,
+}
+
+/// A zone: its name, and the account it belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Zone {
+    pub name: String,
+    pub account: &'static str,
+}
+
+/// The fake's account, as zones name it.
+pub const ACCOUNT: &str = "acct";
+
+/// Zone id → zone. The account has three (so a listing takes two pages), one under another;
+/// a fourth belongs to another account, and nothing here may reach it.
+#[derive(Debug)]
+pub struct Zones(pub BTreeMap<String, Zone>);
+
+impl Default for Zones {
+    fn default() -> Self {
+        let zone =
+            |id: &str, name: &str, account| (id.to_owned(), Zone { name: name.into(), account });
+        Self(BTreeMap::from([
+            zone("zone-com", "example.com", ACCOUNT),
+            zone("zone-eu", "eu.example.com", ACCOUNT),
+            zone("zone-org", "example.org", ACCOUNT),
+            zone("zone-net", "elsewhere.net", "another"),
+        ]))
+    }
+}
+
+/// A route: a pattern in a zone, and the script it sends requests to (none: Workers are off
+/// for the pattern).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    pub zone: String,
+    pub pattern: String,
+    pub script: Option<String>,
+}
+
+/// A custom domain: a hostname in a zone, served by a Worker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Domain {
+    pub zone: String,
+    pub hostname: String,
+    pub service: String,
+}
+
+/// Something done to the account just before a request, as if someone got in between a
+/// provider's read and its write.
+#[derive(Default)]
+pub struct Interference(RefCell<Option<Planned>>);
+
+/// A request's prefix, and what happens to the account just before the next request with it.
+type Planned = (String, Box<dyn FnOnce(&Cloudflare)>);
+
+impl std::fmt::Debug for Interference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.borrow().is_some() { "Interference(armed)" } else { "Interference" })
+    }
+}
+
 /// The real account's limit while Secrets Store is in beta.
 pub const MAX_STORE_SECRETS: usize = 100;
 
@@ -172,6 +257,25 @@ pub struct Cloudflare {
     /// Hosts whose credentials the fake checks when a config is made or updated. Any other host
     /// takes any credentials, except one ending `.invalid`, which does not resolve.
     pub pg_origins: RefCell<BTreeMap<String, PgOrigin>>,
+    /// KV namespace id → namespace.
+    pub kv: RefCell<BTreeMap<String, KvNamespace>>,
+    /// Uploads binding a KV namespace that are refused (10041) as if a namespace just made
+    /// were not visible yet, counting down.
+    pub kv_lag: Cell<u32>,
+    pub zones: RefCell<Zones>,
+    /// Route id → route.
+    pub routes: RefCell<BTreeMap<String, Route>>,
+    /// Custom domain id → domain.
+    pub domains: RefCell<BTreeMap<String, Domain>>,
+    /// Hostname → what made its DNS record: `custom domain`, or whoever a test says.
+    pub dns: RefCell<BTreeMap<String, String>>,
+    /// Attaches of a free hostname that are refused (100116) as if a detach had not settled,
+    /// counting down.
+    pub detach_lag: Cell<u32>,
+    /// Writes naming a script that are refused as if a Worker just uploaded were not visible
+    /// yet (10019 for a route, 10007 for a custom domain), counting down.
+    pub script_lag: Cell<u32>,
+    interference: Interference,
     next_id: Cell<u32>,
     /// Requests received, in order: `"PUT /workers/scripts/x"`.
     pub requests: RefCell<Vec<String>>,
@@ -359,6 +463,94 @@ impl Cloudflare {
         id
     }
 
+    /// Run `act` on the account just before the next request whose line (`"PUT /workers/…"`)
+    /// starts with `request`.
+    pub fn before(&self, request: &str, act: impl FnOnce(&Cloudflare) + 'static) {
+        *self.interference.0.borrow_mut() = Some((request.to_owned(), Box::new(act)));
+    }
+
+    fn interfere(&self, line: &str) {
+        let armed =
+            self.interference.0.borrow().as_ref().is_some_and(|(at, _)| line.starts_with(at));
+        if armed && let Some((_, act)) = self.interference.0.borrow_mut().take() {
+            act(self);
+        }
+    }
+
+    /// The id of the KV namespace whose title without its instance suffix is `base`.
+    /// Delete Worker `name` as the dashboard would: its routes and its hostnames go with it.
+    pub fn delete_script(&self, name: &str) {
+        let request = Request::delete(format!("/workers/scripts/{name}"));
+        assert!(self.handle(&request).is_ok(), "no Worker {name} to delete");
+    }
+
+    pub fn kv_named(&self, base_name: &str) -> String {
+        let kv = self.kv.borrow();
+        kv.iter().find(|(_, n)| base(&n.title) == base_name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// A KV namespace made outside gesta, holding one key. Its id.
+    pub fn add_kv(&self, title: &str) -> String {
+        let id = self.id("kv");
+        let namespace =
+            KvNamespace { title: title.into(), keys: BTreeSet::from(["theirs".into()]) };
+        self.kv.borrow_mut().insert(id.clone(), namespace);
+        id
+    }
+
+    /// The id of the account's zone `name`.
+    pub fn zone_id(&self, name: &str) -> String {
+        let zones = self.zones.borrow();
+        zones.0.iter().find(|(_, z)| z.name == name).map(|(id, _)| id.clone()).unwrap()
+    }
+
+    /// A route made outside gesta in the zone `zone`. Its id.
+    pub fn add_route(&self, zone: &str, pattern: &str, script: Option<&str>) -> String {
+        let id = self.id("route");
+        let route = Route {
+            zone: self.zone_id(zone),
+            pattern: pattern.into(),
+            script: script.map(str::to_owned),
+        };
+        self.routes.borrow_mut().insert(id.clone(), route);
+        id
+    }
+
+    /// The id of the route under `pattern`, in whichever zone.
+    pub fn route_at(&self, pattern: &str) -> Option<String> {
+        let routes = self.routes.borrow();
+        routes.iter().find(|(_, r)| r.pattern == pattern).map(|(id, _)| id.clone())
+    }
+
+    /// A custom domain attached outside gesta, with its DNS record. Its id.
+    pub fn add_domain(&self, hostname: &str, service: &str) -> String {
+        let id = self.id("domain");
+        let zone = self.zone_holding(hostname).unwrap();
+        let domain = Domain { zone, hostname: hostname.into(), service: service.into() };
+        self.domains.borrow_mut().insert(id.clone(), domain);
+        self.dns.borrow_mut().insert(hostname.into(), "custom domain".into());
+        id
+    }
+
+    /// The id of the custom domain at `hostname`.
+    pub fn domain_at(&self, hostname: &str) -> Option<String> {
+        let domains = self.domains.borrow();
+        domains.iter().find(|(_, d)| d.hostname == hostname).map(|(id, _)| id.clone())
+    }
+
+    /// The id of the account's zone `host` is in: the longest whose name it is or ends with at
+    /// a dot.
+    fn zone_holding(&self, host: &str) -> Option<String> {
+        let zones = self.zones.borrow();
+        zones
+            .0
+            .iter()
+            .filter(|(_, z)| z.account == ACCOUNT)
+            .filter(|(_, z)| host == z.name || host.ends_with(&format!(".{}", z.name)))
+            .max_by_key(|(_, z)| z.name.len())
+            .map(|(id, _)| id.clone())
+    }
+
     /// The account's contents with ids and instance suffixes left out: equal for two runs that
     /// built the same infrastructure.
     pub fn shape(&self) -> Vec<String> {
@@ -407,6 +599,14 @@ impl Cloudflare {
                             format!(
                                 "{name}->hyperdrive {}",
                                 configs.get(id).map_or("?".into(), |c| base(&c.name))
+                            )
+                        }
+                        "kv_namespace" => {
+                            let id = b["namespace_id"].as_str().unwrap_or_default();
+                            let kv = self.kv.borrow();
+                            format!(
+                                "{name}->kv {}",
+                                kv.get(id).map_or("?".into(), |n| base(&n.title))
                             )
                         }
                         other => format!("{name}:{other}"),
@@ -488,6 +688,26 @@ impl Cloudflare {
                 consumer.settings
             ));
         }
+        for namespace in self.kv.borrow().values() {
+            shape.push(format!("kv {} keys={}", base(&namespace.title), namespace.keys.len()));
+        }
+        let zones = self.zones.borrow();
+        let zone = |id: &str| zones.0.get(id).map_or("?".to_owned(), |z| z.name.clone());
+        for route in self.routes.borrow().values() {
+            let script = route.script.as_deref().map_or("nothing".into(), base);
+            shape.push(format!("route {} in {} -> {script}", route.pattern, zone(&route.zone)));
+        }
+        for domain in self.domains.borrow().values() {
+            shape.push(format!(
+                "domain {} in {} -> {}",
+                domain.hostname,
+                zone(&domain.zone),
+                base(&domain.service)
+            ));
+        }
+        for (hostname, made_by) in self.dns.borrow().iter() {
+            shape.push(format!("dns {hostname} ({made_by})"));
+        }
         shape.sort();
         shape
     }
@@ -498,6 +718,11 @@ impl Cloudflare {
             Body::Json(json) => json.clone(),
             _ => Json::Null,
         };
+        // Zones are not under an account: a request for one that is sent under the account's
+        // path (or the other way round) reaches nothing.
+        if (segments.first() == Some(&"zones")) != (request.base == Base::Zones) {
+            return Err(refusal(404, 7003, format!("could not route to {}", request.path)));
+        }
         match (request.method, segments.as_slice()) {
             (Method::Get, ["workers", "subdomain"]) => Ok(json!({ "subdomain": "acme" })),
             (Method::Get, ["workers", "scripts"]) => Ok(Json::Array(
@@ -542,6 +767,18 @@ impl Cloudflare {
                 if self.consumers.borrow().values().any(|c| c.script == *name) {
                     return bad(10064, "script is a queue consumer");
                 }
+                // The account deletes a Worker's routes and detaches its hostnames with it
+                // (M24, live, with `force`).
+                self.routes.borrow_mut().retain(|_, r| r.script.as_deref() != Some(*name));
+                let mut dns = self.dns.borrow_mut();
+                self.domains.borrow_mut().retain(|_, d| {
+                    let kept = d.service != *name;
+                    if !kept {
+                        dns.remove(&d.hostname);
+                    }
+                    kept
+                });
+                drop(dns);
                 self.scripts.borrow_mut().remove(*name);
                 self.namespaces.borrow_mut().drop_script(name);
                 Ok(Json::Null)
@@ -980,8 +1217,240 @@ impl Cloudflare {
                 secrets.remove(*id);
                 Ok(Json::Null)
             }
+            (Method::Get, ["storage", "kv", "namespaces"]) => Ok(Json::Array(
+                self.kv.borrow().iter().map(|(id, n)| kv_json(id, n)).collect(),
+            )),
+            (Method::Post, ["storage", "kv", "namespaces"]) => {
+                let title = kv_title(&body)?;
+                if self.kv.borrow().values().any(|n| n.title == title) {
+                    return bad(10014, "a namespace with this account ID and title already exists");
+                }
+                let id = self.id("kv");
+                let keys = (1..=2).map(|i| format!("seed/{i}")).collect();
+                let namespace = KvNamespace { title, keys };
+                let answer = kv_json(&id, &namespace);
+                self.kv.borrow_mut().insert(id, namespace);
+                Ok(answer)
+            }
+            (Method::Get, ["storage", "kv", "namespaces", id]) => match self.kv.borrow().get(*id) {
+                Some(namespace) => Ok(kv_json(id, namespace)),
+                None => not_found(10013, "namespace"),
+            },
+            // A rename: the id and the keys stay. It answers nothing.
+            (Method::Put, ["storage", "kv", "namespaces", id]) => {
+                let title = kv_title(&body)?;
+                let mut kv = self.kv.borrow_mut();
+                if !kv.contains_key(*id) {
+                    return not_found(10013, "namespace");
+                }
+                if kv.iter().any(|(other, n)| other != id && n.title == title) {
+                    return bad(10014, "a namespace with this account ID and title already exists");
+                }
+                if let Some(namespace) = kv.get_mut(*id) {
+                    namespace.title = title;
+                }
+                Ok(Json::Null)
+            }
+            (Method::Delete, ["storage", "kv", "namespaces", id]) => {
+                if !self.kv.borrow().contains_key(*id) {
+                    return not_found(10013, "namespace");
+                }
+                // The account deletes a namespace a Worker is still bound to (M24, live).
+                self.kv.borrow_mut().remove(*id);
+                Ok(Json::Null)
+            }
+            // The transport filters a listing to the account, as `Http` does.
+            (Method::Get, ["zones"]) => {
+                let name = request.query.iter().find(|(k, _)| k == "name").map(|(_, v)| v.clone());
+                let zones = self.zones.borrow();
+                Ok(Json::Array(
+                    zones
+                        .0
+                        .iter()
+                        .filter(|(_, z)| z.account == ACCOUNT)
+                        .filter(|(_, z)| name.as_ref().is_none_or(|n| *n == z.name))
+                        .map(|(id, z)| {
+                            json!({ "id": id, "name": z.name, "status": "active",
+                                    "account": { "id": "(the account's)" } })
+                        })
+                        .collect(),
+                ))
+            }
+            (Method::Get, ["zones", zone, "workers", "routes"]) => {
+                self.own_zone(zone)?;
+                Ok(Json::Array(
+                    self.routes
+                        .borrow()
+                        .iter()
+                        .filter(|(_, r)| r.zone == *zone)
+                        .map(|(id, r)| route_json(id, r))
+                        .collect(),
+                ))
+            }
+            (Method::Post, ["zones", zone, "workers", "routes"]) => {
+                let route = self.route_of(zone, None, &body)?;
+                let id = self.id("route");
+                let answer = route_json(&id, &route);
+                self.routes.borrow_mut().insert(id, route);
+                Ok(answer)
+            }
+            (Method::Get, ["zones", zone, "workers", "routes", id]) => {
+                self.own_zone(zone)?;
+                match self.routes.borrow().get(*id).filter(|r| r.zone == *zone) {
+                    Some(route) => Ok(route_json(id, route)),
+                    // The account's answer to a read, where a write says 10009 (M24, live).
+                    None => not_found(10007, "route"),
+                }
+            }
+            (Method::Put, ["zones", zone, "workers", "routes", id]) => {
+                self.own_zone(zone)?;
+                if self.routes.borrow().get(*id).is_none_or(|r| r.zone != *zone) {
+                    return not_found(10009, "route");
+                }
+                let route = self.route_of(zone, Some(id), &body)?;
+                let answer = route_json(id, &route);
+                self.routes.borrow_mut().insert((*id).to_owned(), route);
+                Ok(answer)
+            }
+            (Method::Delete, ["zones", zone, "workers", "routes", id]) => {
+                self.own_zone(zone)?;
+                let mut routes = self.routes.borrow_mut();
+                if routes.get(*id).is_none_or(|r| r.zone != *zone) {
+                    return not_found(10009, "route");
+                }
+                routes.remove(*id);
+                Ok(json!({ "id": id }))
+            }
+            (Method::Get, ["workers", "domains"]) => {
+                let query = |key: &str| request.query.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                let zones = self.zones.borrow();
+                Ok(Json::Array(
+                    self.domains
+                        .borrow()
+                        .iter()
+                        .filter(|(_, d)| query("hostname").is_none_or(|h| *h == d.hostname))
+                        .filter(|(_, d)| query("service").is_none_or(|s| *s == d.service))
+                        .filter(|(_, d)| query("zone_id").is_none_or(|z| *z == d.zone))
+                        .map(|(id, d)| domain_json(id, d, &zones))
+                        .collect(),
+                ))
+            }
+            (Method::Get, ["workers", "domains", id]) => match self.domains.borrow().get(*id) {
+                Some(domain) => Ok(domain_json(id, domain, &self.zones.borrow())),
+                None => not_found(100_114, "domain"),
+            },
+            (Method::Put, ["workers", "domains"]) => self.attach(&body),
+            (Method::Delete, ["workers", "domains", id]) => {
+                let Some(domain) = self.domains.borrow_mut().remove(*id) else {
+                    return not_found(100_114, "domain");
+                };
+                self.dns.borrow_mut().remove(&domain.hostname);
+                Ok(Json::Null)
+            }
             _ => Err(refusal(404, 7000, format!("no route for {} {}", request.method, request.path))),
         }
+    }
+
+    /// Refuses a zone that is not the account's.
+    fn own_zone(&self, zone: &str) -> Result<(), Refusal> {
+        match self.zones.borrow().0.get(zone) {
+            Some(found) if found.account == ACCOUNT => Ok(()),
+            _ => Err(refusal(403, 9109, "unauthorized to access requested resource")),
+        }
+    }
+
+    /// The route a create or an update of route `id` in `zone` describes, if the zone takes it.
+    fn route_of(&self, zone: &str, id: Option<&str>, body: &Json) -> Result<Route, Refusal> {
+        self.own_zone(zone)?;
+        let pattern = body["pattern"].as_str().unwrap_or_default().to_owned();
+        let name = self.zones.borrow().0.get(zone).map(|z| z.name.clone()).unwrap_or_default();
+        let bare = pattern
+            .strip_prefix("https://")
+            .or_else(|| pattern.strip_prefix("http://"))
+            .unwrap_or(&pattern);
+        let (host, path) = bare.split_at(bare.find('/').unwrap_or(bare.len()));
+        let in_zone = host.strip_prefix('*').unwrap_or(host).ends_with(&name);
+        let wild_inside =
+            host.chars().skip(1).any(|c| c == '*') || path.chars().rev().skip(1).any(|c| c == '*');
+        if host.is_empty() || !in_zone || wild_inside || bare.contains('?') {
+            return Err(refusal(400, 10022, format!("invalid route pattern for zone {name}")));
+        }
+        let taken = |(other, r): (&String, &Route)| {
+            r.zone == zone && r.pattern == pattern && Some(other.as_str()) != id
+        };
+        if self.routes.borrow().iter().any(taken) {
+            return Err(refusal(409, 10020, "a route with the same pattern already exists"));
+        }
+        let script = body["script"].as_str().map(str::to_owned);
+        if let Some(script) = &script {
+            let lagging = self.script_lag.get() > 0;
+            if lagging {
+                self.script_lag.set(self.script_lag.get() - 1);
+            }
+            if lagging || !self.scripts.borrow().contains_key(script) {
+                let message = "cannot configure a route for a Worker which does not exist";
+                return Err(refusal(400, 10019, message));
+            }
+        }
+        Ok(Route { zone: zone.to_owned(), pattern, script })
+    }
+
+    /// `PUT /workers/domains`: attach a hostname to a Worker.
+    fn attach(&self, body: &Json) -> Answer {
+        let hostname = body["hostname"].as_str().unwrap_or_default().to_owned();
+        let service = body["service"].as_str().unwrap_or_default().to_owned();
+        let lagging = self.script_lag.get() > 0;
+        if lagging {
+            self.script_lag.set(self.script_lag.get() - 1);
+        }
+        if lagging || !self.scripts.borrow().contains_key(&service) {
+            return Err(refusal(404, 10007, "this Worker does not exist on your account"));
+        }
+        let Some(zone) = self.zone_holding(&hostname).filter(|_| !hostname.contains('*')) else {
+            return bad(100_115, "the hostname is not in a zone of this account");
+        };
+        if body["zone_id"].as_str().is_some_and(|sent| sent != zone) {
+            return bad(100_115, "the hostname does not belong to that zone");
+        }
+        let held = self.domain_at(&hostname);
+        let zones = self.zones.borrow();
+        if let Some(id) = &held {
+            let mut domains = self.domains.borrow_mut();
+            if domains.get(id).is_some_and(|d| d.service == service) {
+                return Ok(domain_json(id, &domains[id], &zones));
+            }
+            if !body["override_existing_origin"].as_bool().unwrap_or(false) {
+                return Err(refusal(
+                    409,
+                    100_116,
+                    "hostname already has externally managed origin",
+                ));
+            }
+            // A move: the attachment is another one.
+            domains.remove(id);
+        } else {
+            if self.detach_lag.get() > 0 {
+                self.detach_lag.set(self.detach_lag.get() - 1);
+                return Err(refusal(
+                    409,
+                    100_116,
+                    "hostname already has externally managed origin",
+                ));
+            }
+            if self.dns.borrow().contains_key(&hostname) {
+                return Err(refusal(
+                    409,
+                    100_117,
+                    "hostname already has externally managed DNS records",
+                ));
+            }
+        }
+        let id = self.id("domain");
+        let domain = Domain { zone, hostname: hostname.clone(), service };
+        let answer = domain_json(&id, &domain, &zones);
+        self.domains.borrow_mut().insert(id, domain);
+        self.dns.borrow_mut().insert(hostname, "custom domain".into());
+        Ok(answer)
     }
 
     fn bound(&self, matches: impl Fn(&Json) -> bool) -> bool {
@@ -1031,6 +1500,17 @@ impl Cloudflare {
                         .contains_key(binding["bucket_name"].as_str().unwrap_or_default()) =>
                 {
                     return bad(10085, "R2 bucket binding: bucket not found");
+                }
+                "kv_namespace" => {
+                    let lagging = self.kv_lag.get() > 0;
+                    if lagging {
+                        self.kv_lag.set(self.kv_lag.get() - 1);
+                    }
+                    let id = binding["namespace_id"].as_str().unwrap_or_default();
+                    if lagging || !self.kv.borrow().contains_key(id) {
+                        // Not "not found": the code is what says so.
+                        return bad(10041, "KV namespace binding: the namespace is not valid");
+                    }
                 }
                 "secret_text" => {
                     secrets.insert(binding["name"].as_str().unwrap_or_default().to_owned());
@@ -1216,6 +1696,37 @@ fn hyperdrive_json(id: &str, config: &HyperdriveConfig) -> Json {
     })
 }
 
+fn kv_json(id: &str, namespace: &KvNamespace) -> Json {
+    json!({ "id": id, "title": namespace.title, "supports_url_encoding": true })
+}
+
+/// The title a create or a rename sends, if KV takes it.
+fn kv_title(body: &Json) -> Result<String, Refusal> {
+    let title = body["title"].as_str().unwrap_or_default();
+    if title.is_empty() {
+        return Err(refusal(400, 10019, "a namespace must have a title"));
+    }
+    if title.chars().count() > 512 {
+        return Err(refusal(400, 10010, "the title is too long"));
+    }
+    Ok(title.to_owned())
+}
+
+fn route_json(id: &str, route: &Route) -> Json {
+    let mut json = json!({ "id": id, "pattern": route.pattern });
+    if let Some(script) = &route.script {
+        json["script"] = json!(script);
+    }
+    json
+}
+
+fn domain_json(id: &str, domain: &Domain, zones: &Zones) -> Json {
+    let zone_name = zones.0.get(&domain.zone).map(|z| z.name.clone()).unwrap_or_default();
+    json!({ "id": id, "hostname": domain.hostname, "service": domain.service,
+            "zone_id": domain.zone, "zone_name": zone_name, "environment": "production",
+            "cert_id": format!("cert-{}", domain.hostname) })
+}
+
 fn store_json(id: &str, name: &str) -> Json {
     json!({ "id": id, "name": name, "account_id": "acct", "created": "", "modified": "" })
 }
@@ -1299,6 +1810,7 @@ impl Transport for Fake {
         } else if fault == Some(When::Before) {
             Err("connection refused".to_owned())
         } else {
+            cloud.interfere(&format!("{} {}", request.method, request.path));
             let answer = cloud.handle(request);
             if fault == Some(When::After) {
                 Err("connection reset (the request took effect)".to_owned())

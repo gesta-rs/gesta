@@ -58,8 +58,26 @@
 //!   -- --ignored --nocapture
 //! ```
 //!
-//! `nothing_is_left_under_the_prefixes` lists scripts, D1 databases, queues, R2 buckets,
-//! Hyperdrive configs and Durable Object namespaces whose names start with one of
+//! `a_namespace_a_route_and_a_custom_domain_on_cloudflare` needs Workers KV Storage Write and
+//! Zone Read on the token. It deploys a KV namespace bound to a Worker, which writes a key and
+//! reads it back; renames the namespace and reads the key again; and plans a route in a zone the
+//! account does not hold, which must fail the plan. It writes one KV key and no Durable Object
+//! rows. With `GESTA_LIVE_ZONE` (a zone of the account; Workers Routes Write on it) it also
+//! attaches a custom domain and a route on `{stage}.{zone}`, fetches the Worker there once its
+//! certificate is issued, repairs a route changed outside gesta, replaces the Worker so both
+//! follow it, nukes the stage without its state, makes it again from the state with
+//! `--refresh`, and deletes the Worker under its route and its hostname. It prints each answer
+//! Cloudflare gave where the docs are silent (the codes the providers' waits rest on, a delete
+//! of a bound namespace, what a deleted Worker takes with it), and the zone only as `<zone>`.
+//! About a minute.
+//!
+//! ```text
+//! GESTA_LIVE_ZONE=… cargo test -p gesta-iac-cloudflare --test live a_namespace -- --ignored \
+//!   --nocapture
+//! ```
+//!
+//! `nothing_is_left_under_the_prefixes` lists scripts, D1 databases, queues, R2 buckets, KV
+//! namespaces, custom domains, Hyperdrive configs and Durable Object namespaces whose names start with one of
 //! `GESTA_LIVE_PREFIXES` (comma-separated; each must start with `bank-`, `bank-ops-`, `smoke-` or
 //! `gesta-state-`), and fails if any remain. It reads only.
 //!
@@ -80,9 +98,9 @@ use gesta_iac::{
     Action, Engine, MemoryStore, NukeOptions, Plan, PlanOptions, Report, Secret, Stack, StageId,
 };
 use gesta_iac_cloudflare::{
-    Api, ApiError, Body, ConsumerSettings, D1Database, Http, Hyperdrive, Module, Origin, Queue,
-    QueueConsumer, R2Bucket, Request, Response, SecretsStore, StoreSecret, Transport, WorkerScript,
-    providers,
+    Api, ApiError, Body, ConsumerSettings, CustomDomain, D1Database, Http, Hyperdrive, KvNamespace,
+    Module, Origin, Queue, QueueConsumer, R2Bucket, Request, Response, Route, SecretsStore,
+    StoreSecret, Transport, WorkerScript, providers,
 };
 use serde_json::{Value as Json, json};
 
@@ -217,7 +235,8 @@ fn fetch_until(url: &str, token: &str, version: &str) -> Result<Json, String> {
 }
 
 /// Names under `prefix` that are still in the account: scripts, databases, queues, Hyperdrive
-/// configs, and Durable Object namespaces by their script.
+/// configs, KV namespaces, custom domains by their Worker, and Durable Object namespaces by
+/// their script.
 async fn leftovers(api: &Api, prefix: &str) -> Vec<String> {
     let mut names = Vec::new();
     for (path, key) in [
@@ -225,6 +244,8 @@ async fn leftovers(api: &Api, prefix: &str) -> Vec<String> {
         ("/d1/database", "name"),
         ("/queues", "queue_name"),
         ("/hyperdrive/configs", "name"),
+        ("/storage/kv/namespaces", "title"),
+        ("/workers/domains", "service"),
         ("/workers/durable_objects/namespaces", "script"),
     ] {
         for item in api.list(&Request::get(path)).await.unwrap() {
@@ -927,6 +948,407 @@ async fn hyperdrive_configs_on_cloudflare() {
     assert!(report.succeeded(), "destroy failed: {report:#?}");
     assert!(left.is_empty(), "8. left behind: {left:#?}");
     println!("8. nothing left under {prefix}");
+}
+
+/// Reads and writes one key of its KV namespace, and says which version answered.
+const KV_JS: &str = r#"export default {
+  async fetch(request, env) {
+    const given = new TextEncoder().encode(request.headers.get("authorization") ?? "");
+    const wanted = new TextEncoder().encode(`Bearer ${env.ACCESS}`);
+    if (given.byteLength !== wanted.byteLength || !crypto.subtle.timingSafeEqual(given, wanted)) {
+      return new Response("unauthorized", { status: 401 });
+    }
+    const url = new URL(request.url);
+    const put = url.searchParams.get("put");
+    if (put !== null) await env.CACHE.put("greeting", put);
+    return Response.json({
+      version: env.VERSION, path: url.pathname, greeting: await env.CACHE.get("greeting"),
+    });
+  },
+};
+"#;
+
+/// The edge stack. v1: a namespace under a derived title, bound to a Worker. v2: the namespace
+/// renamed. v3, with a zone: the Worker replaced under a fixed name. With a zone, every version
+/// has a custom domain on `host` and a route on `host/routed/*`.
+fn edge_program<'a>(
+    version: u32,
+    prefix: &'a str,
+    access: &'a Secret,
+    host: Option<&'a str>,
+) -> impl Fn(&mut Stack) + 'a {
+    move |stack: &mut Stack| {
+        let cache = match version {
+            1 => KvNamespace::new(),
+            _ => KvNamespace::named(format!("{prefix}renamed")),
+        };
+        let cache = stack.add("cache", cache);
+        let mut worker = WorkerScript::new(Module::text("index.js", KV_JS), "2026-11-01")
+            .kv("CACHE", &cache)
+            .var("VERSION", format!("v{version}"))
+            .secret("ACCESS", access.clone())
+            .workers_dev(true);
+        if version == 3 {
+            worker = worker.name(format!("{prefix}moved"));
+        }
+        let worker = stack.add("edge", worker);
+        stack.output("url", worker.output::<String>("url"));
+        if let Some(host) = host {
+            stack.add("domain", CustomDomain::new(host, &worker));
+            stack.add("route", Route::new(format!("{host}/routed/*"), &worker));
+        }
+    }
+}
+
+/// `text` with the zone's name taken out.
+fn masked(text: impl std::fmt::Display, zone: Option<&str>) -> String {
+    let text = text.to_string();
+    match zone {
+        Some(zone) => text.replace(zone, "<zone>"),
+        None => text,
+    }
+}
+
+/// An answer's status and codes, or what the result names.
+fn codes(result: &Result<Json, ApiError>, zone: Option<&str>) -> String {
+    match result {
+        Ok(_) => "ok".into(),
+        Err(e) => {
+            let codes: Vec<String> =
+                e.errors.iter().map(|m| format!("[{}] {}", m.code, m.message)).collect();
+            masked(format!("HTTP {} {}", e.status, codes.join("; ")), zone)
+        }
+    }
+}
+
+/// Plan and apply `program`, printing the plan and each step with the zone taken out.
+async fn edge_deploy(
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    program: &dyn Fn(&mut Stack),
+    options: PlanOptions,
+    zone: Option<&str>,
+) -> Result<(Plan, Report), String> {
+    let session = engine.open(stage).await.map_err(|e| e.to_string())?;
+    let mut stack = session.stack().await;
+    program(&mut stack);
+    let plan =
+        session.plan_with_options(&stack, &[], options).await.map_err(|e| masked(e, zone))?;
+    println!("{}", masked(&plan, zone));
+    let report = session.apply(&plan).await.map_err(|e| masked(e, zone))?;
+    for step in report.changes() {
+        let result = masked(format!("{:?}", step.result), zone);
+        println!("  {:<28} {}  {result}", step.action.to_string(), step.fqn);
+    }
+    if !report.succeeded() {
+        return Err("the deploy failed".into());
+    }
+    Ok((plan, report))
+}
+
+/// The stored attrs of the stage's resource of type `R`.
+async fn attrs_of<R: Resource>(engine: &Engine<&MemoryStore>, stage: &StageId) -> Option<Json> {
+    let rows = engine.read(stage).await.ok()?;
+    rows.iter().find(|row| row.resource_type == R::TYPE).and_then(|row| row.attrs.clone())
+}
+
+async fn edge_checks(
+    api: &Api,
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    prefix: &str,
+    access: &Secret,
+    token: &str,
+    zone: Option<&str>,
+) -> Result<(), String> {
+    let host = zone.map(|zone| format!("{}.{zone}", prefix.trim_end_matches('-')));
+    let host = host.as_deref();
+    let plain = PlanOptions::default();
+
+    // A route in a zone the account does not hold fails the plan, before anything is made.
+    let outside = |stack: &mut Stack| {
+        let worker = WorkerScript::new(Module::text("index.js", KV_JS), "2026-11-01");
+        let worker = stack.add("edge", worker);
+        stack.add("route", Route::new("gesta-live-test.invalid/*", &worker));
+    };
+    match edge_deploy(engine, stage, &outside, plain, zone).await {
+        Err(e) if e.contains("no zone on this account holds") => println!("1. refused: {e}"),
+        other => return Err(format!("a route outside the account's zones: {:?}", other.err())),
+    }
+
+    let v1 = edge_program(1, prefix, access, host);
+    let (_, report) = edge_deploy(engine, stage, &v1, plain, zone).await?;
+    let url = report.outputs["url"].as_str().ok_or("no url output")?.to_owned();
+    fetch_until(&format!("{url}/?put=hello"), token, "v1")?;
+    let seen = fetch_until(&url, token, "v1")?;
+    println!("2. the Worker read its key back: {}", seen["greeting"]);
+    let cache = attrs_of::<KvNamespace>(engine, stage).await.ok_or("no namespace in the state")?;
+    let (id, title) = (cache["id"].as_str().unwrap_or_default(), cache["title"].clone());
+    let drift = engine.drift(stage, &[]).await.map_err(|e| masked(e, zone))?;
+    if drift.exit_code() != 0 {
+        return Err(format!("a read after the deploy differs:\n{}", masked(&drift, zone)));
+    }
+    println!("3. every read equals the stored attributes");
+
+    // Where the docs are silent: a second namespace under the title, by create and by rename.
+    let second =
+        api.send(&Request::post("/storage/kv/namespaces", json!({ "title": title }))).await;
+    println!("4. create under the taken title: {}", codes(&second, zone));
+    if let Ok(body) = &second
+        && let Some(extra) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        // Not expected; if it happened, leave nothing behind.
+        let removed = api.send(&Request::delete(format!("/storage/kv/namespaces/{extra}"))).await;
+        println!("   removed the second namespace: {}", codes(&removed, zone));
+    }
+    let spare = json!({ "title": format!("{prefix}spare") });
+    if let Ok(body) = api.send(&Request::post("/storage/kv/namespaces", spare)).await
+        && let Some(spare) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        let path = format!("/storage/kv/namespaces/{spare}");
+        let renamed = api.send(&Request::put(&path, json!({ "title": title }))).await;
+        println!("5. rename onto the taken title: {}", codes(&renamed, zone));
+        println!("   removed the spare: {}", codes(&api.send(&Request::delete(&path)).await, zone));
+    }
+
+    let v2 = edge_program(2, prefix, access, host);
+    let (plan, _) = edge_deploy(engine, stage, &v2, plain, zone).await?;
+    let renamed = plan.steps().iter().find(|s| s.fqn == "cache").map(|s| s.action);
+    let cache = attrs_of::<KvNamespace>(engine, stage).await.ok_or("no namespace in the state")?;
+    if renamed != Some(Action::Update) || cache["id"] != id {
+        return Err(format!("a rename should update in place and keep the id: {renamed:?}"));
+    }
+    let seen = fetch_until(&url, token, "v2")?;
+    if seen["greeting"] != "hello" {
+        return Err(format!("the key did not survive the rename: {}", seen["greeting"]));
+    }
+    println!("6. renamed in place: the id and the key stayed");
+
+    if let (Some(zone_name), Some(host)) = (zone, host) {
+        edge_zone_checks(api, engine, stage, prefix, access, token, zone_name, host, id).await?;
+    } else {
+        println!("7. skipped the route and the custom domain: GESTA_LIVE_ZONE is not set");
+        // Last, since it may take the namespace away: a delete while a Worker binds it.
+        let bound = api.send(&Request::delete(format!("/storage/kv/namespaces/{id}"))).await;
+        println!("8. delete while bound: {}", codes(&bound, zone));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn edge_zone_checks(
+    api: &Api,
+    engine: &Engine<&MemoryStore>,
+    stage: &StageId,
+    prefix: &str,
+    access: &Secret,
+    token: &str,
+    zone: &str,
+    host: &str,
+    namespace: &str,
+) -> Result<(), String> {
+    let shown = Some(zone);
+    // The certificate takes a while: fetch_until gives each address two minutes.
+    let custom = (0..3).find_map(|_| fetch_until(&format!("https://{host}/"), token, "v2").ok());
+    println!("7a. the custom domain served: {}", custom.is_some());
+    let routed = fetch_until(&format!("https://{host}/routed/x"), token, "v2");
+    println!("7b. the route served on the same host: {}", routed.is_ok());
+
+    let route = attrs_of::<Route>(engine, stage).await.ok_or("no route in the state")?;
+    let (route_id, zone_id) =
+        (route["id"].as_str().unwrap_or_default(), route["zone_id"].as_str().unwrap_or_default());
+    let routes = format!("/zones/{zone_id}/workers/routes");
+    let service = route["script"].clone();
+    let twin = json!({ "pattern": route["pattern"], "script": service });
+    let duplicate = api.send(&Request::post(&routes, twin).zoned()).await;
+    println!("7c0. a second route under the pattern: {}", codes(&duplicate, shown));
+    if let Ok(body) = &duplicate
+        && let Some(extra) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        let removed = api.send(&Request::delete(format!("{routes}/{extra}")).zoned()).await;
+        println!("   removed the second route: {}", codes(&removed, shown));
+    }
+    // The codes the providers' waits and "already gone" checks rest on.
+    let nobody = format!("{prefix}nobody");
+    let stray = json!({ "pattern": format!("{host}/nowhere/*"), "script": nobody });
+    let stray = api.send(&Request::post(&routes, stray).zoned()).await;
+    println!("7c. a route to a Worker that does not exist: {}", codes(&stray, shown));
+    if let Ok(body) = &stray
+        && let Some(extra) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        let removed = api.send(&Request::delete(format!("{routes}/{extra}")).zoned()).await;
+        println!("   removed it: {}", codes(&removed, shown));
+    }
+    let unknown = format!("{routes}/{}", "0".repeat(32));
+    let body = json!({ "pattern": format!("{host}/unknown/*"), "script": service });
+    let put = api.send(&Request::put(&unknown, body).zoned()).await;
+    println!("   an update of a route id that never existed: {}", codes(&put, shown));
+    if let Ok(body) = &put
+        && let Some(extra) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        let removed = api.send(&Request::delete(format!("{routes}/{extra}")).zoned()).await;
+        println!("   removed it: {}", codes(&removed, shown));
+    }
+    let delete = api.send(&Request::delete(&unknown).zoned()).await;
+    println!("   a delete of it: {}", codes(&delete, shown));
+    let attach =
+        json!({ "hostname": format!("nobody-{host}"), "service": nobody, "zone_id": zone_id });
+    let attach = api.send(&Request::put("/workers/domains", attach)).await;
+    println!("   a hostname for a Worker that does not exist: {}", codes(&attach, shown));
+    if let Ok(body) = &attach
+        && let Some(extra) = body.pointer("/result/id").and_then(Json::as_str)
+    {
+        let removed = api.send(&Request::delete(format!("/workers/domains/{extra}"))).await;
+        println!("   detached it: {}", codes(&removed, shown));
+    }
+    let unknown = format!("/workers/domains/{}", "0".repeat(32));
+    println!(
+        "   a read of a domain id that never existed: {}",
+        codes(&api.send(&Request::get(&unknown)).await, shown)
+    );
+    println!("   a detach of it: {}", codes(&api.send(&Request::delete(&unknown)).await, shown));
+    let unknown = format!("/storage/kv/namespaces/{}", "0".repeat(32));
+    println!(
+        "   a read of a namespace id that never existed: {}",
+        codes(&api.send(&Request::get(&unknown)).await, shown)
+    );
+    println!("   a delete of it: {}", codes(&api.send(&Request::delete(&unknown)).await, shown));
+
+    let other = json!({ "pattern": format!("{host}/elsewhere/*"), "script": service });
+    let edited = api.send(&Request::put(format!("{routes}/{route_id}"), other).zoned()).await;
+    println!("7d. the route changed outside gesta: {}", codes(&edited, shown));
+    let drift = engine.drift(stage, &[]).await.map_err(|e| masked(e, shown))?;
+    if drift.exit_code() == 0 {
+        return Err("drift did not see the changed route".into());
+    }
+    let refresh = PlanOptions { refresh: true, ..PlanOptions::default() };
+    let v2 = edge_program(2, prefix, access, Some(host));
+    edge_deploy(engine, stage, &v2, refresh, shown).await?;
+    println!("7e. found by drift and repaired by a refreshed deploy");
+
+    // The Worker is replaced under a new name: the route and the hostname follow it.
+    let attached = attrs_of::<CustomDomain>(engine, stage).await.ok_or("no custom domain")?;
+    let v3 = edge_program(3, prefix, access, Some(host));
+    let (plan, _) = edge_deploy(engine, stage, &v3, PlanOptions::default(), shown).await?;
+    let action = |fqn: &str| plan.steps().iter().find(|s| s.fqn == fqn).map(|s| s.action);
+    if action("route") != Some(Action::Update) || action("domain") != Some(Action::Update) {
+        return Err("a replaced Worker should update its route and its custom domain".into());
+    }
+    let moved = fetch_until(&format!("https://{host}/"), token, "v3");
+    let followed = attrs_of::<CustomDomain>(engine, stage).await.ok_or("no custom domain")?;
+    println!(
+        "7f. the hostname followed the new Worker: {}; its id changed: {}",
+        moved.is_ok(),
+        attached["id"] != followed["id"]
+    );
+
+    // It may take the namespace away: a delete while a Worker binds it.
+    let bound = api.send(&Request::delete(format!("/storage/kv/namespaces/{namespace}"))).await;
+    println!("7g. delete while bound: {}", codes(&bound, shown));
+
+    // Without state, nuke finds the route and the hostname through the Worker's tags.
+    let empty = MemoryStore::new();
+    let lost = Engine::new(&empty, providers(api));
+    let session = lost.open(stage).await.map_err(|e| e.to_string())?;
+    let nuke = session.plan_nuke(NukeOptions::default()).await.map_err(|e| masked(e, shown))?;
+    println!("{}", masked(&nuke, shown));
+    let found: Vec<&str> = nuke.entries().iter().map(|e| e.resource_type.as_str()).collect();
+    for wanted in [Route::TYPE, CustomDomain::TYPE, WorkerScript::TYPE] {
+        if !found.contains(&wanted) {
+            return Err(format!("nuke did not find the stage's {wanted}"));
+        }
+    }
+    let report = session.nuke(&nuke).await.map_err(|e| masked(e, shown))?;
+    if !report.succeeded() {
+        return Err(format!("nuke failed: {}", masked(&report, shown)));
+    }
+    let left = api.list(&Request::get(&routes).zoned()).await.map_err(|e| masked(e, shown))?;
+    let left = left.iter().filter(|r| r["pattern"].as_str().is_some_and(|p| p.contains(host)));
+    println!("7h. nuked without state; routes left on the host: {}", left.count());
+
+    // The state still names what the nuke deleted: a refreshed deploy makes it again, on a
+    // hostname detached a moment ago.
+    let started = Instant::now();
+    edge_deploy(engine, stage, &v3, refresh, shown).await?;
+    let took = started.elapsed().as_secs();
+    let again = fetch_until(&format!("https://{host}/"), token, "v3");
+    println!("7i. made again after the nuke, in {took} s; the hostname served: {}", again.is_ok());
+
+    // Where the fake refuses: a Worker deleted while a route and a hostname point at it.
+    let worker = attrs_of::<WorkerScript>(engine, stage).await.ok_or("no Worker in the state")?;
+    let route = attrs_of::<Route>(engine, stage).await.ok_or("no route in the state")?;
+    let (name, route_id) =
+        (worker["name"].as_str().unwrap_or_default(), route["id"].as_str().unwrap_or_default());
+    let delete = Request::delete(format!("/workers/scripts/{name}")).query("force", "true");
+    println!("7j. the Worker deleted under them: {}", codes(&api.send(&delete).await, shown));
+    let orphan = api.send(&Request::get(format!("{routes}/{route_id}")).zoned()).await;
+    println!("    its route, read by id: {}", codes(&orphan, shown));
+    let listed = api.list(&Request::get(&routes).zoned()).await.map_err(|e| masked(e, shown))?;
+    let listed = listed.iter().filter(|r| r["pattern"].as_str().is_some_and(|p| p.contains(host)));
+    println!("    routes still listed on the host: {}", listed.count());
+    let unknown = format!("{routes}/{}", "0".repeat(32));
+    let unknown = api.send(&Request::get(unknown).zoned()).await;
+    println!("    a route id that never existed: {}", codes(&unknown, shown));
+    let domains =
+        api.list(&Request::get("/workers/domains")).await.map_err(|e| masked(e, shown))?;
+    let held = domains.iter().filter(|d| d["hostname"] == host).count();
+    println!("    hostnames still attached: {held}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "deploys to a real Cloudflare account, and needs KV and Zone Read permissions"]
+async fn a_namespace_a_route_and_a_custom_domain_on_cloudflare() {
+    let zone = std::env::var("GESTA_LIVE_ZONE").ok().filter(|z| !z.is_empty());
+    let zone = zone.as_deref();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let stage = StageId::new(STACK, format!("e{now}")).unwrap();
+    let prefix = format!("{STACK}-e{now}-");
+    println!("stage {stage} (resource names start with {prefix})");
+    let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
+    let access = Secret::new("ACCESS", token.clone());
+    let api = Api::from_env();
+    let store = MemoryStore::new();
+    let engine = Engine::new(&store, providers(&api));
+
+    let outcome = edge_checks(&api, &engine, &stage, &prefix, &access, &token, zone).await;
+
+    // Whatever happened: destroy what the state holds, then nuke from no state.
+    let session = engine.open(&stage).await.unwrap();
+    let plan = session.plan_destroy().await.unwrap();
+    let destroyed = session.apply(&plan).await.unwrap();
+    drop(session);
+    let empty = MemoryStore::new();
+    let sweeper = Engine::new(&empty, providers(&api));
+    let session = sweeper.open(&stage).await.unwrap();
+    let sweep = session.plan_nuke(NukeOptions::default()).await.unwrap();
+    let swept = session.nuke(&sweep).await.unwrap();
+    drop(session);
+    let mut left = leftovers(&api, &prefix).await;
+    if let Some(zone) = zone {
+        // A route or a hostname can outlive its Worker: look for them by the stage's host.
+        let label = prefix.trim_end_matches('-');
+        let zones = api.zones().await.unwrap();
+        let id = &zones.iter().find(|z| z.name == zone).unwrap().id;
+        let routes = Request::get(format!("/zones/{id}/workers/routes")).zoned();
+        for route in api.list(&routes).await.unwrap() {
+            if route["pattern"].as_str().is_some_and(|p| p.starts_with(label)) {
+                left.push(format!("a route on {label}.<zone>"));
+            }
+        }
+        for domain in api.list(&Request::get("/workers/domains")).await.unwrap() {
+            if domain["hostname"].as_str().is_some_and(|h| h.starts_with(label)) {
+                left.push(format!("a custom domain on {label}.<zone>"));
+            }
+        }
+    }
+    if let Err(e) = &outcome {
+        println!("failed: {}", masked(e, zone));
+    }
+    assert!(outcome.is_ok(), "a check failed (printed above)");
+    assert!(destroyed.succeeded() && swept.succeeded(), "the stage was not destroyed");
+    assert!(left.is_empty(), "9. left behind: {left:#?}");
+    println!("9. nothing left under {prefix}");
 }
 
 /// The prefixes `nothing_is_left_under_the_prefixes` may look for: gesta's own.

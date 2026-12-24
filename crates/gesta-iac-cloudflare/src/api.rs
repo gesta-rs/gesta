@@ -63,19 +63,51 @@ pub enum Body {
     },
 }
 
-/// A request to an account-scoped endpoint. `path` follows `/accounts/{account}`, so the
-/// account id never appears in requests or errors built from them.
+/// What a request's `path` follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Base {
+    /// `/accounts/{account}`: every endpoint but a zone's.
+    #[default]
+    Account,
+    /// The API's root, for `/zones` and `/zones/{zone}/…`. The transport filters a listing of
+    /// zones to the account.
+    Zones,
+}
+
+/// A request to the API. `path` follows `/accounts/{account}` unless the request is
+/// [`zoned`](Request::zoned), so the account id never appears in requests or errors built from
+/// them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub method: Method,
     pub path: String,
     pub query: Vec<(String, String)>,
     pub body: Body,
+    pub base: Base,
 }
 
 impl Request {
     fn new(method: Method, path: impl Into<String>, body: Body) -> Self {
-        Self { method, path: path.into(), query: Vec::new(), body }
+        Self { method, path: path.into(), query: Vec::new(), body, base: Base::Account }
+    }
+
+    /// A request whose path follows the API's root and starts with `/zones`: zones are not
+    /// under an account.
+    #[must_use]
+    pub fn zoned(mut self) -> Self {
+        self.base = Base::Zones;
+        self
+    }
+
+    /// The path as errors show it: a zone's id left out.
+    fn shown_path(&self) -> String {
+        match (self.base, self.path.strip_prefix("/zones/")) {
+            (Base::Zones, Some(rest)) => match rest.split_once('/') {
+                Some((_, tail)) => format!("/zones/{{zone}}/{tail}"),
+                None => "/zones/{zone}".to_owned(),
+            },
+            _ => self.path.clone(),
+        }
     }
 
     pub fn get(path: impl Into<String>) -> Self {
@@ -285,13 +317,20 @@ pub(crate) fn set(object: &mut Json, key: &str, value: Json) {
     }
 }
 
-fn retryable(response: Option<&Response>) -> bool {
+/// Workers' "an unknown error occurred", which a retry gets past.
+const UNKNOWN_ERROR: u32 = 10013;
+
+fn retryable(request: &Request, response: Option<&Response>) -> bool {
+    // Workers KV numbers its own errors: there, 10013 is "namespace not found".
+    let kv = request.path.starts_with("/storage/kv/");
     match response {
         None => true,
         Some(r) => {
             r.status == 429
                 || r.status >= 500
-                || errors_of(&r.body).iter().any(|e| e.code == 971 || e.code == 10013)
+                || errors_of(&r.body)
+                    .iter()
+                    .any(|e| e.code == 971 || (e.code == UNKNOWN_ERROR && !kv))
         }
     }
 }
@@ -307,6 +346,8 @@ struct Inner {
     retry: Retry,
     /// The account's workers.dev subdomain, once looked up (Cloudflare throttles repeats).
     subdomain: RefCell<Option<String>>,
+    /// The account's zones, once listed: a run reads them for each route and custom domain.
+    zones: RefCell<Option<Vec<crate::zones::Zone>>>,
     admin_key: RefCell<Option<gesta_iac::Secret>>,
 }
 
@@ -333,6 +374,7 @@ impl Api {
                 transport: Box::new(transport),
                 retry,
                 subdomain: RefCell::new(None),
+                zones: RefCell::new(None),
                 admin_key: RefCell::new(None),
             }),
         }
@@ -374,7 +416,7 @@ impl Api {
             {
                 return Ok(r.body.clone());
             }
-            if attempt < retry.retries && retryable(ok) {
+            if attempt < retry.retries && retryable(request, ok) {
                 unanswered |= response.is_err();
                 let delay = retry.delay(attempt, ok.and_then(|r| r.retry_after));
                 self.inner.transport.sleep(delay).await;
@@ -384,14 +426,14 @@ impl Api {
             return Err(match response {
                 Ok(r) => ApiError {
                     method: request.method,
-                    path: request.path.clone(),
+                    path: request.shown_path(),
                     status: r.status,
                     errors: errors_of(&r.body),
                     unanswered,
                 },
                 Err(message) => ApiError {
                     method: request.method,
-                    path: request.path.clone(),
+                    path: request.shown_path(),
                     status: 0,
                     errors: vec![Message { code: 0, message, meta: None }],
                     unanswered,
@@ -406,16 +448,19 @@ impl Api {
         Ok(body.get_mut("result").map(Json::take).unwrap_or(Json::Null))
     }
 
-    /// Every item of a list endpoint, following page numbers or cursors.
+    /// Every item of a list endpoint, following page numbers or cursors. Pages hold 100 items
+    /// unless `request` sets its own `per_page` (zones take at most 50).
     pub async fn list(&self, request: &Request) -> Result<Vec<Json>, ApiError> {
         let mut items = Vec::new();
         let mut page = 1u32;
         let mut cursor: Option<String> = None;
+        let sized = request.query.iter().any(|(name, _)| name == "per_page");
         // A bound, in case an endpoint keeps answering with a next page.
         for _ in 0..200 {
             let mut paged = request.clone();
             match &cursor {
                 Some(cursor) => paged = paged.query("cursor", cursor),
+                None if sized => paged = paged.query("page", page),
                 None => paged = paged.query("page", page).query("per_page", 100),
             }
             let body = self.send(&paged).await?;
@@ -466,6 +511,11 @@ impl Api {
         };
         *self.inner.subdomain.borrow_mut() = Some(subdomain.clone());
         Ok(subdomain)
+    }
+
+    /// The zones a run already listed, kept for its later lookups.
+    pub(crate) fn listed_zones(&self) -> &RefCell<Option<Vec<crate::zones::Zone>>> {
+        &self.inner.zones
     }
 
     pub(crate) async fn pause(&self, duration: Duration) {
@@ -520,7 +570,11 @@ impl Http {
             Method::Patch => reqwest::Method::PATCH,
             Method::Delete => reqwest::Method::DELETE,
         };
-        let mut builder = self.client.request(method, url).bearer_auth(token).query(&request.query);
+        let mut builder = self
+            .client
+            .request(method, url)
+            .bearer_auth(token)
+            .query(&Self::query(account, request));
         match &request.body {
             Body::Empty => {}
             Body::Json(json) => {
@@ -563,12 +617,23 @@ impl Http {
 }
 
 impl Http {
-    /// The URL `request` goes to: account-scoped, except a GraphQL query.
+    /// The URL `request` goes to: account-scoped, except a GraphQL query and a zone's.
     fn url(&self, account: &str, request: &Request) -> String {
-        match request.body {
-            Body::GraphQl { .. } => format!("{}/graphql", self.base),
-            _ => format!("{}/accounts/{account}{}", self.base, request.path),
+        match (&request.body, request.base) {
+            (Body::GraphQl { .. }, _) => format!("{}/graphql", self.base),
+            (_, Base::Zones) => format!("{}{}", self.base, request.path),
+            (_, Base::Account) => format!("{}/accounts/{account}{}", self.base, request.path),
         }
+    }
+
+    /// The query `request` goes with. A listing of zones is filtered to the account here, so
+    /// the request itself never holds the account id.
+    fn query(account: &str, request: &Request) -> Vec<(String, String)> {
+        let mut query = request.query.clone();
+        if request.base == Base::Zones && request.path == "/zones" {
+            query.push(("account.id".to_owned(), account.to_owned()));
+        }
+        query
     }
 }
 
@@ -778,5 +843,83 @@ mod tests {
     fn a_query_that_names_no_account_gets_no_tag() {
         let body = graphql_body("{ __schema { types { name } } }", &json!({}), "acct");
         assert_eq!(body["variables"], json!({}));
+    }
+
+    #[test]
+    fn a_zoned_request_leaves_the_account_and_a_zone_listing_is_filtered_to_it() {
+        let http = Http::new(Some("token".into()), Some("acct".into()));
+        let listing = Request::get("/zones").query("per_page", 50).zoned();
+        assert_eq!(http.url("acct", &listing), format!("{API_BASE}/zones"));
+        assert_eq!(
+            Http::query("acct", &listing),
+            [
+                ("per_page".to_owned(), "50".to_owned()),
+                ("account.id".to_owned(), "acct".to_owned())
+            ]
+        );
+        // The request itself never holds the account id.
+        assert!(!format!("{listing:?}").contains("acct"));
+
+        let routes = Request::get("/zones/z1/workers/routes").zoned();
+        assert_eq!(http.url("acct", &routes), format!("{API_BASE}/zones/z1/workers/routes"));
+        assert!(Http::query("acct", &routes).is_empty());
+        // An account's own endpoint is not filtered, whatever its path.
+        assert!(Http::query("acct", &Request::get("/zones")).is_empty());
+    }
+
+    #[test]
+    fn an_error_from_a_zone_leaves_its_id_out() {
+        let t = Scripted::default();
+        t.answers.borrow_mut().extend([
+            status(
+                404,
+                json!({ "success": false, "errors": [{ "code": 10009, "message": "gone" }] }),
+            ),
+            status(
+                403,
+                json!({ "success": false, "errors": [{ "code": 10000, "message": "no" }] }),
+            ),
+        ]);
+        let api = Api::with_retry(t, Retry::none());
+        let route = Request::get("/zones/0123abcd/workers/routes/r1").zoned();
+        let error = pollster::block_on(api.call(&route)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "GET /zones/{zone}/workers/routes/r1: HTTP 404: [10009] gone"
+        );
+        let error = pollster::block_on(api.call(&Request::get("/zones").zoned())).unwrap_err();
+        assert_eq!(error.to_string(), "GET /zones: HTTP 403: [10000] no");
+    }
+
+    #[test]
+    fn a_missing_kv_namespace_is_not_retried_as_workers_unknown_error_is() {
+        let missing = || {
+            status(404, json!({ "success": false, "errors": [{ "code": 10013, "message": "x" }] }))
+        };
+        let t = Scripted::default();
+        let seen = t.seen.clone();
+        t.answers.borrow_mut().extend([missing(), missing(), ok(json!({ "success": true }))]);
+        let api = Api::new(t);
+        let error =
+            pollster::block_on(api.call(&Request::get("/storage/kv/namespaces/n1"))).unwrap_err();
+        assert!(error.is_not_found() && error.has_code(10013));
+        assert_eq!(seen.borrow().len(), 1, "KV's 10013 is an answer");
+        pollster::block_on(api.call(&Request::get("/workers/scripts/s/settings"))).unwrap();
+        assert_eq!(seen.borrow().len(), 3, "Workers' 10013 is retried");
+    }
+
+    #[test]
+    fn a_list_keeps_the_page_size_its_request_sets() {
+        let t = Scripted::default();
+        let seen = t.seen.clone();
+        t.answers.borrow_mut().extend([ok(json!({ "success": true, "result": [] }))]);
+        let api = Api::new(t);
+        pollster::block_on(api.list(&Request::get("/zones").query("per_page", 50).zoned()))
+            .unwrap();
+        let sent = seen.borrow()[0].query.clone();
+        assert_eq!(
+            sent,
+            [("per_page".to_owned(), "50".to_owned()), ("page".to_owned(), "1".to_owned())]
+        );
     }
 }

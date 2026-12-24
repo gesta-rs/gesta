@@ -207,6 +207,144 @@ fn a_hyperdrive_config_recovers_from_every_crash_point() {
     assert!(writes > 10, "{writes}");
 }
 
+#[test]
+fn a_namespace_a_route_and_a_custom_domain_deploy_change_and_destroy() {
+    let world = World::default();
+    let (plan, report) = run(&world.engine(), Some(&edge_v1)).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(steps(&plan).iter().all(|(_, a)| *a == Action::Create), "{plan}");
+    assert_eq!(report.outputs["url"], "https://www.example.com");
+    assert_eq!(
+        world.cloud.shape(),
+        [
+            "dns www.example.com (custom domain)",
+            "domain www.example.com in example.com -> app-test-api",
+            "kv app-test-cache keys=2",
+            "route api.example.com/* in example.com -> app-test-api",
+            "script app-test-api main=17b classes={} bindings=[\"CACHE->kv app-test-cache\"] \
+             secrets={} workers_dev=false tags=[\"gesta\", \"gesta:stack:app\", \
+             \"gesta:stage:test\", \"gesta:fqn:api\"]",
+        ]
+    );
+    // The zones were listed once, for the route and the custom domain alike.
+    let requests = world.cloud.requests.borrow().clone();
+    assert_eq!(requests.iter().filter(|r| *r == "GET /zones").count(), 2, "two pages, once");
+
+    // An unchanged redeploy plans nothing and sends nothing.
+    let before = world.cloud.request_count();
+    let (plan, _) = run(&world.engine(), Some(&edge_v1)).unwrap();
+    assert!(!plan.has_changes(), "{plan}");
+    assert_eq!(world.cloud.request_count(), before);
+
+    // The namespace's id, a key someone wrote, and the route's id: all kept by v2.
+    let namespace = world.cloud.kv_named("app-test-cache");
+    world.cloud.kv.borrow_mut().get_mut(&namespace).unwrap().keys.insert("session/1".into());
+    let route = world.cloud.route_at("api.example.com/*").unwrap();
+    let old_worker = world.cloud.script_named("app-test-api");
+
+    let (plan, report) = run(&world.engine(), Some(&edge_v2)).unwrap();
+    assert_eq!(
+        steps(&plan),
+        [
+            // A rename: nothing replaces a namespace.
+            ("cache", Action::Update),
+            ("api", Action::Replace { delete_first: false }),
+            // The new Worker's name is not known yet: an update either way.
+            ("route", Action::Update),
+            ("domain", Action::Update),
+        ]
+    );
+    assert!(report.succeeded(), "{report:#?}");
+    // The old Worker went last, once nothing pointed at it.
+    assert_eq!(cleanups(&report), ["api"]);
+    assert!(!world.cloud.scripts.borrow().contains_key(&old_worker));
+    assert_eq!(
+        world.cloud.shape(),
+        [
+            "dns www.example.com (custom domain)",
+            "domain www.example.com in example.com -> edge-api",
+            "kv edge-cache keys=3",
+            "route api.example.com/v2/* in example.com -> edge-api",
+            "script edge-api main=17b classes={} bindings=[\"CACHE->kv edge-cache\"] secrets={} \
+             workers_dev=false tags=[\"gesta\", \"gesta:stack:app\", \"gesta:stage:test\", \
+             \"gesta:fqn:api\"]",
+        ]
+    );
+    assert_eq!(world.cloud.kv_named("edge-cache"), namespace, "renamed in place");
+    assert_eq!(world.cloud.route_at("api.example.com/v2/*"), Some(route), "updated in place");
+
+    let (plan, report) = run(&world.engine(), Some(&edge_v3)).unwrap();
+    assert_eq!(
+        steps(&plan),
+        [
+            ("cache", Action::Noop),
+            ("api", Action::Noop),
+            ("route", Action::Replace { delete_first: false }),
+            ("domain", Action::Replace { delete_first: false }),
+        ]
+    );
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!(cleanups(&report), ["domain", "route"]);
+    assert_eq!(report.outputs["url"], "https://api.eu.example.com");
+    let shape = world.cloud.shape();
+    assert_eq!(
+        shape[..4],
+        [
+            "dns api.eu.example.com (custom domain)",
+            // The longest of the account's zones that holds the hostname.
+            "domain api.eu.example.com in eu.example.com -> edge-api",
+            "kv edge-cache keys=3",
+            "route *.example.org/v1/* in example.org -> edge-api",
+        ]
+    );
+
+    let (_, report) = run(&world.engine(), None).unwrap();
+    assert!(report.succeeded(), "{report:#?}");
+    assert!(world.cloud.shape().is_empty(), "{:#?}", world.cloud.shape());
+}
+
+#[test]
+fn a_namespace_a_route_and_a_custom_domain_recover_from_every_failed_request() {
+    edge_recovers_from_every_failed_request_in(World::default);
+}
+
+#[test]
+fn a_namespace_a_route_and_a_custom_domain_recover_from_every_failed_request_sealed() {
+    edge_recovers_from_every_failed_request_in(World::sealed);
+}
+
+fn edge_recovers_from_every_failed_request_in(new_world: fn() -> World) {
+    let faulted = fault_sweep(&EDGE, new_world, Pacing::Exact);
+    let has = |prefix: &str| faulted.iter().any(|r| r.starts_with(prefix));
+    // Among them each create, the rename, the updates that follow the new Worker, and each
+    // delete, whose lost answer the next run meets as "not found".
+    for request in [
+        "POST /storage/kv/namespaces",
+        "PUT /storage/kv/namespaces/",
+        "DELETE /storage/kv/namespaces/",
+        "GET /zones",
+        "POST /zones/zone-com/workers/routes",
+        "PUT /zones/zone-com/workers/routes/",
+        "DELETE /zones/zone-com/workers/routes/",
+        "POST /zones/zone-org/workers/routes",
+        "PUT /workers/domains",
+        "DELETE /workers/domains/",
+    ] {
+        assert!(has(request), "{request}: {faulted:#?}");
+    }
+}
+
+#[test]
+fn a_namespace_a_route_and_a_custom_domain_recover_from_every_crash_point() {
+    let writes = crash_sweep(&EDGE, World::default);
+    assert!(writes > 20, "{writes}");
+}
+
+#[test]
+fn a_namespace_a_route_and_a_custom_domain_recover_from_every_crash_point_sealed() {
+    crash_sweep(&EDGE, World::sealed);
+}
+
 /// How closely a faulted script must follow an unfaulted one.
 #[derive(Clone, Copy, PartialEq)]
 enum Pacing {
@@ -250,11 +388,12 @@ fn fault_sweep(script: &[Program], new_world: fn() -> World, pacing: Pacing) -> 
                 faulted.push(request.clone());
                 let succeeded = match outcome {
                     Ok((_, report)) => report.succeeded(),
-                    // A plan reads before it creates: only a read can fail it, and nothing is
-                    // sent after it.
+                    // A plan reads before it creates: only a read can fail it, and nothing but
+                    // another resource's read is sent after it.
                     Err(e) => {
                         assert!(request.starts_with("GET "), "{request} failed the plan: {e:?}");
-                        assert_eq!(world.cloud.request_count(), index + 1, "{request}");
+                        let later = world.cloud.requests.borrow()[index..].to_vec();
+                        assert!(later.iter().all(|r| r.starts_with("GET ")), "{later:#?}");
                         false
                     }
                 };

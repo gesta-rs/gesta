@@ -64,11 +64,13 @@ are ES modules, `.wasm` is WebAssembly.
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
 script is created before the old one is deleted. Every other change uploads the script again.
 
-A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `Hyperdrive`, `PlainText` or
-`SecretText`. A `DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
+A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `Hyperdrive`, `KvNamespace`,
+`PlainText` or `SecretText`. A `DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
 The `.d1`, `.queue`, `.r2` and `.hyperdrive` builders accept the model's typed constants
 (`Binding<D1>`, `Binding<Queue<M>>`, `Binding<R2>`, `Binding<Postgres>`) or a plain string, so a
-queue's binding cannot bind a database.
+queue's binding cannot bind a database. `.kv(binding, &namespace)` binds a
+[KV namespace](/reference/providers/kv-namespace/) by its id, under a plain name: a model keeps
+nothing in KV.
 
 ## Attributes
 
@@ -83,13 +85,14 @@ queue's binding cannot bind a database.
 | `url` | `Option<String>` | no | the workers.dev URL, when `workers_dev` is on |
 | `compatibility_date` | `String` | no | as the script reports it |
 | `compatibility_flags` | `Vec<String>` | no | sorted |
-| `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class (`{script}/{class}` for another Worker's), database id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
+| `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class (`{script}/{class}` for another Worker's), database or namespace id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
 | `tags` | `Vec<String>` | no | sorted: gesta's markers and any others |
 | `observability` | `bool` | no | whether Workers Logs is on |
 | `workers_dev` | `bool` | no | whether the workers.dev route is on |
 
-Other resources reference the script by `output("name")`. A
-[`QueueConsumer`](/reference/providers/queue-consumer/) does. A Worker on the other side of a class
+Other resources reference the script by `output("name")`: a
+[`QueueConsumer`](/reference/providers/queue-consumer/), a [`Route`](/reference/providers/route/)
+and a [`CustomDomain`](/reference/providers/custom-domain/) do. A Worker on the other side of a class
 transfer reads `name` and `class_records` through recorded references.
 
 ## Read and ownership
