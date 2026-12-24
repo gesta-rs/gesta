@@ -59,9 +59,9 @@ What shipped:
 
 ## Results
 
-**Offline.** 1,328 tests pass and 64 are ignored, since they need a running Worker or an account. The
-bank's `totals` and `sealed-notes` builds pass, and so do the Postgres suites (18 tests). Every lint
-line of CI is clean. The site builds: 129 pages, every internal link valid.
+**Offline**, on `main` with M24 and M26 merged: 1,494 tests and 3 doc tests pass. 70 tests are ignored,
+since they need a running Worker or an account. The bank's `totals` and `sealed-notes` builds pass, and so do the Postgres suites (18 tests). Every lint
+line of CI is clean. The site builds: 133 pages, every internal link valid.
 
 Every step crashed before and after, each run ending with the uncrashed result:
 
