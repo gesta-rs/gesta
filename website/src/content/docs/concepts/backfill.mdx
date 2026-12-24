@@ -138,7 +138,7 @@ A run records its **plan**: the target, its path, and the aggregates it reads. A
 definition changes under the same name (it reads another aggregate, or gains or drops
 `keyed_by_source()`) no longer matches it, and starting its run answers `409`. To rebuild a consumer
 from history, give it a new name: a new name is a new consumer, with its own run. Remove the old one
-once the new one is complete.
+once the new one is complete, and [retire](#rules-for-a-rollout) it.
 
 A revision bump (`REV`) rebuilds each key from its own inbox, not through backfill
 ([Revisions and upcasters](/concepts/revisions-and-upcasters/)).
@@ -152,9 +152,16 @@ A revision bump (`REV`) rebuilds each key from its own inbox, not through backfi
   since is not in the directory yet. `POST /_gesta/touch` with `{"ids": [...]}` wakes objects by
   Durable Object id, at most 100 per request. Each object that exists upgrades, and an aggregate
   instance lists itself. An id with no object behind it counts as `missing` and writes nothing.
-- **Objects move to a new build one at a time.** One still on the older build refuses a backfill
-  message for a consumer it does not know with `503`, and the sender retries 30 seconds later
-  without counting an attempt.
+- **Objects move to a new build one at a time.** An instance still on the older build cannot fill a
+  consumer it does not know. It records what the run asked of it, and looks for the consumer 30
+  seconds later.
+- **A rollback pauses a backfill; it does not cancel it.** If you roll back while a new consumer
+  backfills, its messages wait, and every other consumer is delivered to as before. Roll forward,
+  and the run finishes with the counts it would have had. An instance that still owes the run a
+  report looks for the consumer every 5 minutes, so the run can take that long to move on.
+- **Retire a consumer you remove for good.** Until you do, the instances that owe its run a report
+  keep looking for it, and so does every instance created since.
+  `ModelBuilder::retire("view:OwnerActivity")` drops what they owe.
 
 ## What it costs
 

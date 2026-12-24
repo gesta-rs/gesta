@@ -349,7 +349,14 @@ impl Host {
             (Method::Post, protocol::DELIVER) => {
                 let request: DeliverRequest = body(req).await?;
                 // An unknown or misaddressed object fails the whole delivery, not item by item.
-                self.object()?;
+                match self.object() {
+                    Ok(_) => {}
+                    Err(Failure::Host(HostError::UnknownObject(name))) => {
+                        let outcomes = vec![ItemOutcome::not_hosted(&name)];
+                        return ok(&DeliverResponse { outcomes });
+                    }
+                    Err(failure) => return Err(failure),
+                }
                 // Each delivery that wrote woke the reads waiting here ([`Host::tx`]).
                 let answer = self.receive_all(&request.items, now).await;
                 // An instance that stops before this ends answers nothing, and is sent the items

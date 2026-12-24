@@ -1624,7 +1624,8 @@ impl Inner {
     }
 
     /// A merge key's pull, made at its source: `None` if an archived segment it needs cannot be
-    /// read, or the source is rewriting its history (the merge waits, as on Cloudflare).
+    /// read, the source is rewriting its history, or its build has no such view (the merge waits,
+    /// as on Cloudflare).
     fn pull(&mut self, request: &PullRequest) -> Result<Option<PullAnswer>, HostError> {
         let source =
             Address::aggregate(request.source.aggregate.as_str(), request.source.id.as_str());
@@ -1648,9 +1649,13 @@ impl Inner {
                     }
                     fetched = Some((segment, bytes));
                 }
-                // A rewriting source answers when it is done: the merge waits, as it does for
-                // the archive.
-                Err(HostError::Archive(_) | HostError::Rewriting { .. }) => return Ok(None),
+                // A rewriting source answers when it is done, and one on a build without the view
+                // once it moves: the merge waits, as it does for the archive.
+                Err(
+                    HostError::Archive(_)
+                    | HostError::Rewriting { .. }
+                    | HostError::UnknownTarget { .. },
+                ) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -2387,6 +2392,9 @@ impl Inner {
         let overloaded = self.faults.overloaded;
         if self.aimed(&lane.target) && self.roll(overloaded) {
             return LaneReport::unavailable(lane, "injected fault: the target is overloaded");
+        }
+        if let Err(HostError::UnknownObject(name)) = self.slot(&lane.target) {
+            return LaneReport::from_outcomes(lane, &[ItemOutcome::not_hosted(&name)]);
         }
         if lane.items.len() > 1
             && self.slot(&lane.target).is_ok_and(|slot| slot.object.takes_batches())
@@ -3597,10 +3605,21 @@ impl Memory {
     }
 
     /// Start rolling out `model`: objects created from now on run it, and each existing one
-    /// moves to it at its own `Upgrade` step ([`crate::Explorer`]).
+    /// moves to it at its own `Upgrade` step ([`crate::Explorer`]). An orphan it hosts again is
+    /// back at once, its alarm with it: on Cloudflare an alarm fires whatever the build.
     pub(crate) fn begin_rollout(&self, model: Arc<Model>) {
         let mut inner = self.inner.borrow_mut();
         inner.reload_vault(&model);
+        let (limits, vault) = (inner.limits, inner.vault.clone());
+        for (name, slot) in std::mem::take(&mut inner.orphans) {
+            match host(model.clone(), &name, limits, &vault) {
+                Ok(object) => {
+                    let slot = Slot { object, model: model.clone(), ..slot };
+                    inner.objects.insert(name, slot);
+                }
+                Err(_) => drop(inner.orphans.insert(name, slot)),
+            }
+        }
         inner.model = model;
     }
 

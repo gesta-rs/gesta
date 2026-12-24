@@ -116,7 +116,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `503` | `Unreachable` | a decision's participant did not answer, or answered something that is not an answer | yes |
 | `503` | `CallError::Overloaded` | Cloudflare refused the call because the object has too many requests waiting | yes |
 | `503` | `TooManyWatchers` | the object holds `GESTA_WATCH_MAX_SOCKETS` (1,000) watch sockets already | yes, `defer` 1000 (`Retry-After: 1`) |
-| `503` | `UnknownTarget` | a backfill message named a consumer the object's build does not route to: the object still runs an older build, during a rollout | yes, `defer` 30000 |
+| `503` | `UnknownTarget` | a backfill message or a merging key's pull named a consumer the object's build does not route to: the object still runs an older build, during a rollout | yes, `defer` 30000 |
 | `507` | `StorageFull` | the object's storage has reached `GESTA_STORAGE_BUDGET`; it refuses commands and deliveries until archiving makes room, and still serves reads | yes, `defer` 30000 (`Retry-After: 30`) |
 
 The router answers `404`, never `405`, for a known path with the wrong method. A `Refolding` object

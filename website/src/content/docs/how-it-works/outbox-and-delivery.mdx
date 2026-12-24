@@ -114,6 +114,11 @@ marked `overloaded`; the lane waits as for an unreachable database. A call that 
 attempt, because it may have landed. A
 message deferred this way never reaches the dead letters, however long the target takes.
 
+During a rollout or a rollback, the build that answers for an object may not host it. It answers "not
+yet", and the message waits 30 s. A [backfill](/how-it-works/backfill/#a-build-without-the-consumer)
+message for a consumer the sender's own build does not declare waits 1 s, doubling to 5 min. If the
+build retired the consumer, the message is dropped.
+
 A projection's batch whose cause is not applied yet waits the same way, 1 s at a time. A view key
 never says "not yet" to an event waiting for a cause: it parks the event and answers `Parked`, so
 the lane moves on.

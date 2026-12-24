@@ -1720,6 +1720,8 @@ impl ModelBuilder {
     /// Every instance that fed it keeps its place in that instance's history, so a rollback loses
     /// nothing, and a compaction removes no event while it does. Retiring the target drops the
     /// place, at each instance's next commit, for good: do not give its name to another consumer.
+    /// What is still on its way to the target is dropped, as are the reports instances owe its
+    /// backfill, which otherwise wait for a build that declares it.
     /// A rewrite or delete of a compacted instance no longer reaches the copies it stored, and no
     /// longer fails for them.
     pub fn retire(mut self, target: impl Into<String>) -> Self {

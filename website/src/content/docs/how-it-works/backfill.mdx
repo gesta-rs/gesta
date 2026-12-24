@@ -138,7 +138,7 @@ A key of a merge view is `new`, `waiting`, `merging` or `done`:
 | `new` | (start) | a feed: buffers it, turns `waiting`; a plain delivery: applies it, turns `done` |
 | `waiting` | its first feed | buffers it |
 | `merging` | its first `Go` | buffers it; the merge applies it in turn |
-| `done` | the merge finishing | applies it at once |
+| `done` | the merge finishing | applies it at once; a `FeedEnd` with history left to pull turns it `merging` again |
 
 The **barrier** is the `discover` pass completing: by then every feed is in every key's buffer. Only
 then does any instance send `Go`, and until then every instance that fed a key holds its new events
@@ -160,8 +160,43 @@ per feed of history, plus live events that arrive while it waits; the buffer cou
 storage budget, and at the high watermark the key defers deliveries (`507`) instead of failing them.
 A key fed by more than `hot_feeds` (1,000) instances tells the run, which lists it under `hot`.
 
+A `done` key can still be fed: by an instance listed late, or by one that committed under a build
+without the view and finds the gap later. It applies the pushed page at once. If the feed is longer
+than a page, the `FeedEnd` says so, and the key merges again to pull the rest: `merging` until it
+has, with live events buffered meanwhile. Within a source, order holds. Between sources it does
+not: what the key applied before may have later stamps.
+
 A [split view](/how-it-works/relays-and-split-views/)'s partitions merge as keys do, each its own
 sources. The root says `merging` until every partition's report says it is done.
+
+## A build without the consumer
+
+A rollback, or a rollout half done, leaves objects whose build does not declare the consumer a run is
+filling. Nothing about the backfill may be lost there, and nothing else may stop for it.
+
+- **A report is owed until it is true.** An instance on a build without the consumer cannot tell
+  whether its history was delivered, so it does not report. It keeps the poke in `gesta_pokes`, and
+  its discovery job looks for the consumer: 30 s later, then every `max_backoff` (5 min). No message
+  says that a build is back.
+- **A pass is taken, not refused.** A leaf replays its recorded passes to every instance listed late,
+  in one lane, and a consumer removed long ago may be among them. The instance records the pass as
+  a poke it owes, so the passes of later runs behind it still arrive.
+- **Backfill's messages wait.** A report, a `Begin`, a feed or a `Go` for a consumer the sender's
+  build does not declare stays in the outbox. Its lane backs off from 1 s to 5 min and counts no
+  attempt. The consumer's history waits too, while the instance owes its run a report. Every other
+  lane goes on.
+- **An object the receiver's build does not host answers "not yet".** The sender's build knows the
+  object, so one of the two still has to move. The sender tries again 30 s later.
+- **A source without the view refuses a pull** with `503` `UnknownTarget`: it cannot tell which events
+  are the key's. The merge waits and asks again.
+
+`ModelBuilder::retire` ends the wait. A build that retires the consumer drops what is on its way to
+it, the reports owed to its run, and the passes a leaf would replay to an instance listed late.
+
+`gesta-memory/tests/rollbacks.rs` checks it. It rolls back after every alarm of a run in turn, commits
+more events on the older build, rolls forward, and requires every run complete and every event
+applied once. The explorer also races a rollout, a rollback and a roll forward against commits, with
+crashes.
 
 ## Crash safety, and how it was checked
 

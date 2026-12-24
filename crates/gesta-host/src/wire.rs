@@ -371,6 +371,17 @@ impl ItemOutcome {
         }
     }
 
+    /// What a delivery to `object` answers where the running build does not host it. The sender's
+    /// build does, so one of the two still runs another build, during a rollout or a rollback:
+    /// sent again after [`crate::BUILD_RETRY`], without counting an attempt.
+    pub fn not_hosted(object: &str) -> Self {
+        ItemOutcome::Failed {
+            error: format!("{object} is not in the build that answers for it"),
+            retryable: true,
+            defer: Some(crate::BUILD_RETRY),
+        }
+    }
+
     pub fn from_error(error: &HostError) -> Self {
         ItemOutcome::Failed {
             error: error.to_string(),

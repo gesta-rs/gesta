@@ -30,6 +30,7 @@ mod split;
 mod status;
 mod watch;
 
+use control::Absent;
 use park::Arriving;
 
 pub use compact::{CompactStep, RemovedPage};
@@ -328,7 +329,7 @@ pub enum LocalStep {
 enum Failed {
     /// "Not yet": retried later, no attempt counted.
     Deferred,
-    /// The target was away: backing off, no attempt counted.
+    /// The target was away, or this build does not declare it: backing off, no attempt counted.
     Unavailable,
     Retrying,
     /// Refused while the lane's breaker is open: tried again in `max_backoff`, no attempt.
@@ -1505,6 +1506,37 @@ impl Object {
         Ok(self.limits.backoff(away))
     }
 
+    /// A message for a consumer this build does not declare failed ([`Object::absent`]): back its
+    /// lane off without counting an attempt, or drop it if the consumer was retired. No outage is
+    /// reported: the build is what is missing, not a store.
+    #[allow(clippy::too_many_arguments)]
+    fn fail_absent(
+        &self,
+        conn: &dyn SqlConn,
+        id: i64,
+        lane: &str,
+        absent: Absent,
+        error: &str,
+        now: Millis,
+        changes: &mut Vec<LaneChange>,
+    ) -> Result<Option<Failed>, HostError> {
+        if absent == Absent::Retired {
+            conn.exec("DELETE FROM gesta_outbox WHERE id = ?1", &[id.into()])?;
+            self.lane_answered(conn, lane, false, now, changes)?;
+            return Ok(None);
+        }
+        let rows = conn.query(
+            "INSERT INTO gesta_lanes (lane, unavailable) VALUES (?1, 1)
+             ON CONFLICT (lane) DO UPDATE SET unavailable = unavailable + 1
+             RETURNING unavailable",
+            &[lane.into()],
+        )?;
+        let row = rows.first().ok_or_else(|| HostError::corrupt("absent consumer's lane"))?;
+        let away = u32::try_from(Cols::new(row, "lane").u64(0)?).unwrap_or(u32::MAX);
+        self.put_off(conn, id, error, now.saturating_add(self.limits.backoff(away)))?;
+        Ok(Some(Failed::Unavailable))
+    }
+
     /// Record a failed attempt at outbox row `id`: wait without counting it (`defer`), back off,
     /// or dead-letter it once it is not `retryable` or out of attempts. `None` if the row is gone.
     fn fail_row(
@@ -1523,6 +1555,11 @@ impl Object {
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "outbox row");
         let lane = cols.str(3)?;
+        if let Ok(message) = serde_json::from_str::<Message>(cols.str(1)?)
+            && let Some(absent) = self.absent(conn, cols.str(0)?, &message)?
+        {
+            return self.fail_absent(conn, id, lane, absent, error, now, changes);
+        }
         if answered && (has_breaker(lane) || lane.starts_with(SINK)) {
             // A refusal or a wait for a cause breaks an unreported streak. It changes neither
             // the backoff counter nor an outage the source has already reported.
