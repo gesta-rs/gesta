@@ -51,6 +51,16 @@ pub enum Cursor {
     Live { seq: u64 },
 }
 
+impl Cursor {
+    /// The last position the route may have been sent.
+    pub(super) fn sent(self) -> u64 {
+        match self {
+            Cursor::Lagging { through } => through,
+            Cursor::Holding { seq } | Cursor::Live { seq } => seq,
+        }
+    }
+}
+
 /// What one discovery step did ([`Object::discover`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DiscoverStep {
@@ -64,7 +74,8 @@ pub enum DiscoverStep {
     Done,
     /// Paused, the job due again later: every lagging route has [`crate::Limits::discover_rows`]
     /// messages pending (a drain resumes it), the instance is above [`crate::Limits::soft_mark`],
-    /// or an archived page could not be read.
+    /// an archived page could not be read, or a consumer the instance was filling is not declared
+    /// by this build.
     Waiting,
 }
 
@@ -250,16 +261,14 @@ impl Object {
         Ok(())
     }
 
-    /// Whether `target`'s history has been delivered from here: live or holding, with everything
+    /// Whether `route`'s history has been delivered from here: live or holding, with everything
     /// discovery staged for it delivered. Its counts if so.
     pub(super) fn route_settled(
         &self,
         conn: &dyn SqlConn,
-        target: &str,
+        route: &Route,
     ) -> Result<Option<Counts>, HostError> {
-        let Some(route) = self.tracked_routes()?.into_iter().find(|r| r.target == target) else {
-            return Ok(Some(Counts { sources: 1, ..Counts::default() }));
-        };
+        let target = route.target.as_str();
         let rows = conn.query(
             "SELECT state, staged, discovered FROM gesta_routed WHERE target = ?1",
             &[target.into()],
@@ -271,7 +280,7 @@ impl Object {
         }
         let staged = cols.u64(1)?;
         if staged > 0 {
-            if self.pending_through(conn, &route, staged)? > 0 {
+            if self.pending_through(conn, route, staged)? > 0 {
                 return Ok(None);
             }
             conn.exec("UPDATE gesta_routed SET staged = 0 WHERE target = ?1", &[target.into()])?;
@@ -504,8 +513,12 @@ impl Object {
             let version = self.version(conn)?;
             let (lagging, _) = self.reconcile_routes(conn, version, now)?;
             if lagging.is_empty() {
+                if self.settle_pokes(conn, now)? {
+                    // What it owes is for a consumer of another build: look again later.
+                    let again = now.saturating_add(self.limits.max_backoff);
+                    return self.wait_discovery(conn, again);
+                }
                 conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DISCOVER_JOB.into()])?;
-                self.settle_pokes(conn, now)?;
                 return Ok(Applied { value: DiscoverStep::Done, alarm: self.next_alarm(conn)? });
             }
             // Backfill never takes an object to where commands are refused: above the soft mark
@@ -583,6 +596,11 @@ impl Object {
                 )?;
             }
             let caught_up = last >= version;
+            let done = caught_up && lagging.len() == 1;
+            if done {
+                // Before the pokes settle: one that waits for another build sets it again.
+                conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DISCOVER_JOB.into()])?;
+            }
             if caught_up {
                 // A merge route holds until its run's barrier has passed; each fed key learns
                 // where this source's history ends.
@@ -609,10 +627,6 @@ impl Object {
                     "UPDATE gesta_routed SET through = ?1 WHERE target = ?2",
                     &[SqlValue::int(last), target.into()],
                 )?;
-            }
-            let done = caught_up && lagging.len() == 1;
-            if done {
-                conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DISCOVER_JOB.into()])?;
             }
             let step = if done { DiscoverStep::Done } else { DiscoverStep::More };
             Ok(Applied { value: step, alarm: self.next_alarm(conn)? })

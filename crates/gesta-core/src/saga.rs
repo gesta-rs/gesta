@@ -101,10 +101,21 @@ pub trait SagaRewrites<R: Rewrite>: Saga {
     );
 }
 
-/// What a saga does once a delete of aggregate `A`'s instance `id`, which it sent with
-/// [`Steps::delete`], is done. A delete does not fail.
+/// What a saga does with the outcome of a delete of aggregate `A`'s instance `id`, which it sends
+/// with [`Steps::delete`]. Each is answered once, finished, by exactly one of the two.
 pub trait SagaDeletes<A: Aggregate>: Saga {
     fn on_deleted(state: &mut Self::State, id: &str, done: &RewriteDone, steps: &mut Steps);
+
+    /// The delete stopped: a projection's rewrite handler panicked, or a rollback removed a
+    /// consumer it had to tell. The instance keeps its events and state. Another
+    /// [`Steps::delete`] is a new delete. Send it from a timer, and give up after some: one that
+    /// a handler's bug stops fails again at once.
+    fn on_delete_failed(
+        state: &mut Self::State,
+        id: &str,
+        failure: &RewriteFailure,
+        steps: &mut Steps,
+    );
 }
 
 /// What a saga's step wants done: commands to send, timers to set or cancel, and whether the saga
@@ -175,7 +186,7 @@ impl Steps {
     }
 
     /// Delete aggregate `A`'s instance `id` ([`crate::DELETE_REWRITE`]; declare it with
-    /// [`SagaBuilder::deletes`]), heard through [`SagaDeletes`] once it is done.
+    /// [`SagaBuilder::deletes`]), heard through [`SagaDeletes`] once it is done or has failed.
     pub fn delete<A: Aggregate>(&mut self, id: impl Into<String>) {
         self.rewrites.push(PendingRewrite::delete::<A>(id));
     }
@@ -357,8 +368,8 @@ impl<S: Saga> SagaBuilder<S> {
         self
     }
 
-    /// Declare that this saga deletes `A`'s instances ([`Steps::delete`]), and hears each with
-    /// `<S as SagaDeletes<A>>`. `A` must be declared `.deletable()`.
+    /// Declare that this saga deletes `A`'s instances ([`Steps::delete`]), and hears each outcome
+    /// with `<S as SagaDeletes<A>>`. `A` must be declared `.deletable()`.
     pub fn deletes<A>(mut self) -> Self
     where
         A: Aggregate,
@@ -388,6 +399,11 @@ fn decode_done(name: &str, reply: &Json) -> Result<RewriteDone, KitError> {
         .map_err(|error| KitError::decode(format!("{name} receipt"), error))
 }
 
+fn decode_failure(name: &str, rejection: &Json) -> Result<RewriteFailure, KitError> {
+    serde_json::from_value(rejection.clone())
+        .map_err(|error| KitError::decode(format!("{name} failure"), error))
+}
+
 /// How saga `S` hears the outcome of rewrite `R`.
 fn rewrite_outcome<S, R>() -> OutcomeFn<S>
 where
@@ -402,8 +418,7 @@ where
                 <S as SagaRewrites<R>>::on_rewritten(state, &sent.id, &sent.input, &done, steps);
             }
             Outcome::Rejected { rejection } => {
-                let failure: RewriteFailure = serde_json::from_value(rejection.clone())
-                    .map_err(|error| KitError::decode(format!("{} failure", R::NAME), error))?;
+                let failure = decode_failure(R::NAME, rejection)?;
                 <S as SagaRewrites<R>>::on_rewrite_failed(
                     state,
                     &sent.id,
@@ -417,7 +432,7 @@ where
     })
 }
 
-/// How saga `S` hears that a delete of an instance of `A` is done.
+/// How saga `S` hears the outcome of a delete of an instance of `A`.
 fn delete_outcome<S, A>() -> OutcomeFn<S>
 where
     S: SagaDeletes<A>,
@@ -429,13 +444,13 @@ where
             Outcome::Accepted { reply, .. } => {
                 let done = decode_done(crate::DELETE_REWRITE, reply)?;
                 <S as SagaDeletes<A>>::on_deleted(state, &sent.id, &done, steps);
-                Ok(())
             }
-            Outcome::Rejected { .. } => Err(KitError::UnknownOutcome {
-                saga: S::NAME.into(),
-                command: crate::outcome_name(A::NAME, "a failed delete"),
-            }),
+            Outcome::Rejected { rejection } => {
+                let failure = decode_failure(crate::DELETE_REWRITE, rejection)?;
+                <S as SagaDeletes<A>>::on_delete_failed(state, &sent.id, &failure, steps);
+            }
         }
+        Ok(())
     })
 }
 

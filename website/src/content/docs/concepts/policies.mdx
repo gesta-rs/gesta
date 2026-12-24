@@ -86,6 +86,15 @@ A policy can send rewrites and deletes itself, with `effects.rewrite::<R>(id, &i
 `effects.delete::<A>(id)`, declared with `.rewrites::<R>()` and `.deletes::<A>()`. Each travels in
 the target instance's lane and waits, without counting an attempt, while the instance is busy.
 
+One that ends failed is dead-lettered at the policy: what it was to erase is still there, and nothing
+else would show it. The dead letter names the rewrite, the instance, how many events it had passed on
+or changed, and the [reason in fixed words](/concepts/rewriting-history/#when-a-rewrite-fails). It
+leaves out the rewrite's input and the error, which can both quote the text to erase. One the instance
+refuses for good, such as a rewrite the running build lacks, is dead-lettered without its input too.
+
+Nothing is sent again. Where that must be automatic, use a
+[saga](/concepts/sagas/#rewrites-and-deletes).
+
 ## Decisions reach a policy in parts
 
 A [decision](/concepts/decisions/) records events on several instances. A policy reacts to each

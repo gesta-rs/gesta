@@ -29,7 +29,8 @@ command and correlation ids of the command that produced it.
 
 Register the view with one `of::<A>()` per aggregate it reads:
 `.view::<SkuSummary>(|v| v.of::<Item>().of::<Order>())`. Like `decide`, `keys` and `evolve` are
-pure and must not panic.
+pure and must not panic. A panic refuses the event for good, and its message goes to the Worker's log, so
+keep personal data out of it.
 
 A view that reads one aggregate and keeps the default `keys`, so each key is fed by one instance,
 should say so: `.view::<AccountSummary>(|v| v.of::<Account>().keyed_by_source())`. Backfill then

@@ -12,9 +12,10 @@
 //! segments that may hold others, so no copy is given to the handler twice: a rewrite is pure, but
 //! need not leave its own output alone.
 //!
-//! A holder this build does not declare cannot be told. The rewrite ends failed and names it, unless
-//! the model retired it ([`gesta_core::ModelBuilder::retire`]): it never says it is done while a
-//! copy it knows of is left.
+//! A holder this build does not declare cannot be told, unless the model retired it
+//! ([`gesta_core::ModelBuilder::retire`]). A rewrite is refused while there is one, as it is for any
+//! consumer out of reach ([`Object::out_of_reach`]), and ends failed if a rollback comes once it
+//! runs: it never says it is done while a copy it knows of is left.
 //!
 //! A recall erases: a copy its handler cannot decide (it fails, panics, or makes something that
 //! cannot be stored) becomes a dropped event.
@@ -27,9 +28,10 @@ use gesta_core::{
     StreamId, Target,
 };
 
+use super::reasons::SEND_AGAIN;
 use super::rewrite::{Active, COPIES, REWRITE_JOB, RewriteStep, view_target};
 use super::rewritten::PATCHED;
-use super::{Applied, Cols, Object};
+use super::{Applied, Cols, Cursor, Object};
 use crate::ingress::{self, SealKeys, SealPlan, Site};
 use crate::schema::TableGroup;
 use crate::vault::DataKey;
@@ -112,7 +114,7 @@ impl Object {
                 if !self.model.retired(&target) {
                     self.recall_failed(conn, active, &format!(
                         "{target} holds copies of events this instance removed, and this build does \
-                         not declare it: declare or retire it, then send this again under a new id"
+                         not declare it: declare or retire it, {SEND_AGAIN}"
                     ))?;
                 }
                 continue;
@@ -198,6 +200,49 @@ impl Object {
         Ok((!self.model.contains(&key)).then(|| format!("view:{}", key.name)))
     }
 
+    /// A consumer that may hold copies of this instance's events and that this build cannot tell of
+    /// a rewrite: it was sent events, the build does not declare that it reads them, and the
+    /// model has not retired it. Which of its keys hold a copy, only its own code can say, from
+    /// the events as they are now: while there is one, no rewrite or delete may start.
+    pub(super) fn out_of_reach(&self, conn: &dyn SqlConn) -> Result<Option<String>, HostError> {
+        if let Some(target) = self.events_out_of_reach(conn)? {
+            return Ok(Some(target));
+        }
+        let holders = self.query_in(
+            conn,
+            TableGroup::Compaction,
+            "SELECT target FROM gesta_holders ORDER BY id",
+            &[],
+        )?;
+        for row in &holders {
+            let undeclared = self.undeclared(Cols::new(row, "holder").str(0)?)?;
+            if let Some(target) = undeclared.filter(|target| !self.model.retired(target)) {
+                return Ok(Some(target));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Object::out_of_reach`], for the events the instance still has. A rewrite asks again
+    /// before each page: a rollback may have come since the last. The holders of events removed
+    /// are its recall's to tell, or to fail for ([`Object::rewrite_recall`]).
+    pub(super) fn events_out_of_reach(
+        &self,
+        conn: &dyn SqlConn,
+    ) -> Result<Option<String>, HostError> {
+        let declared: BTreeSet<_> = self.tracked_routes()?.into_iter().map(|r| r.target).collect();
+        let mut missing = self.read_cursors(conn)?;
+        missing.retain(|target, _| !declared.contains(target) && !self.model.retired(target));
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let (floor, bases) = (self.floor(conn)?, self.route_bases(conn)?);
+        // At the floor, it was told of the delete, or is a holder; at its base, sent nothing yet.
+        let holds =
+            |(target, cursor): &(String, Cursor)| cursor.sent() > floor.max(bases.of(target));
+        Ok(missing.into_iter().find(holds).map(|(target, _)| target))
+    }
+
     /// What view key `holder` (`view:{View}/{key}`) is sent.
     fn recall_key(&self, active: &Active, holder: &str, floor: u64) -> Result<Outgoing, HostError> {
         if active.deletes() {
@@ -255,7 +300,7 @@ impl Object {
                 active,
                 &format!(
                     "a keeper was handed events this instance removed, and this build declares no \
-                 compaction of {}: declare it, then send this again under a new id",
+                 compaction of {}: declare it, {SEND_AGAIN}",
                     self.address.name
                 ),
             )?;

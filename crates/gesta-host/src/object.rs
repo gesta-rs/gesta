@@ -23,6 +23,7 @@ mod garbage;
 mod keys;
 mod merge;
 mod park;
+mod reasons;
 mod recall;
 mod rewrite;
 mod rewritten;
@@ -30,6 +31,7 @@ mod split;
 mod status;
 mod watch;
 
+use control::Absent;
 use park::Arriving;
 
 pub use compact::{CompactStep, RemovedPage};
@@ -40,8 +42,8 @@ pub use status::{LaneStatus, Outage, ProjectionStatus, STATUS_ROWS};
 
 use crate::{
     Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary,
-    HostError, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt, Resume, Row,
-    SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
+    HostError, ItemOutcome, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt,
+    Refusal, Resume, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
     schema::{self, INDEXES, STATEMENTS, TableGroup, TableGroups},
 };
 
@@ -328,7 +330,7 @@ pub enum LocalStep {
 enum Failed {
     /// "Not yet": retried later, no attempt counted.
     Deferred,
-    /// The target was away: backing off, no attempt counted.
+    /// The target was away, or this build does not declare it: backing off, no attempt counted.
     Unavailable,
     Retrying,
     /// Refused while the lane's breaker is open: tried again in `max_backoff`, no attempt.
@@ -980,6 +982,35 @@ impl Object {
         self.guard(|| self.receive_one(conn, message, now))
     }
 
+    /// How to answer the sender of `message`, which this object could not take: with `error`,
+    /// unless that can quote another instance's events.
+    ///
+    /// A view key and a saga fold events of many instances, and a panic can print the state they
+    /// made of them. The sender would keep it, where a rewrite or a delete of those others never
+    /// reaches. It is told where to look instead, and the platform logs the error. A policy keeps
+    /// no state: its error quotes the sender's own event at most.
+    pub fn refusal(&self, message: &Message, error: &HostError) -> Refusal {
+        let folds =
+            matches!(self.address.kind, ObjectKind::View | ObjectKind::Part | ObjectKind::Saga);
+        if !folds || error.retryable() || !reasons::quotes(&self.name, error) {
+            return Refusal { outcome: ItemOutcome::from_error(error), withheld: None };
+        }
+        let what = match message {
+            Message::Event { source, event, .. }
+            | Message::Control { control: Control::Feed { source, event } } => {
+                format!("{source}:{}", event.seq)
+            }
+            Message::Skipped { source, seq, .. } => {
+                format!("word that {source}:{seq} was dead-lettered")
+            }
+            _ => "a message".into(),
+        };
+        Refusal {
+            outcome: ItemOutcome::failed(reasons::IN_LOG, false),
+            withheld: Some(format!("{what}: {error}")),
+        }
+    }
+
     fn receive_one(
         &self,
         conn: &dyn SqlConn,
@@ -1394,10 +1425,11 @@ impl Object {
         id: i64,
         target: &str,
         body: &str,
-        error: &str,
         now: Millis,
     ) -> Result<(), HostError> {
         let Ok(message) = serde_json::from_str::<Message>(body) else { return Ok(()) };
+        // The error stays here, where a rewrite of the event finds it.
+        let error = reasons::AT_SOURCE.to_string();
         let skipped = match message {
             Message::Event { source, event, .. }
                 if self
@@ -1405,19 +1437,11 @@ impl Object {
                     .parse_object_name(target)
                     .is_some_and(|address| address.kind.folds_view()) =>
             {
-                Message::Skipped {
-                    source,
-                    seq: event.seq,
-                    error: error.to_string(),
-                    projection: None,
-                }
+                Message::Skipped { source, seq: event.seq, error, projection: None }
             }
-            Message::Project { projection, source, seq, .. } => Message::Skipped {
-                source,
-                seq,
-                error: error.to_string(),
-                projection: Some(projection),
-            },
+            Message::Project { projection, source, seq, .. } => {
+                Message::Skipped { source, seq, error, projection: Some(projection) }
+            }
             _ => return Ok(()),
         };
         let body = serde_json::to_string(&skipped).map_err(HostError::corrupt)?;
@@ -1447,16 +1471,23 @@ impl Object {
                     .parse_object_name(lane)
                     .is_some_and(|address| address.kind == ObjectKind::Projection) =>
             {
-                matches!(
-                    serde_json::from_str::<Message>(body),
-                    Ok(Message::Lane {
-                        event: LaneEvent::Outage { .. } | LaneEvent::Recovered,
-                        ..
-                    })
-                )
+                match serde_json::from_str::<Message>(body) {
+                    Ok(Message::Lane { event, .. }) => match event {
+                        LaneEvent::Outage { .. } | LaneEvent::Recovered => true,
+                        // It replaces an error that quotes what a rewrite erased.
+                        LaneEvent::Stopped { error, .. } | LaneEvent::BreakerOpened { error } => {
+                            error == reasons::LEFT_OUT
+                        }
+                        LaneEvent::Resumed | LaneEvent::BreakerClosed => false,
+                    },
+                    _ => false,
+                }
             }
             ObjectKind::Aggregate => {
-                matches!(serde_json::from_str::<Message>(body), Ok(Message::Recall { .. }))
+                matches!(
+                    serde_json::from_str::<Message>(body),
+                    Ok(Message::Recall { .. } | Message::Rewritten { .. })
+                )
             }
             _ => false,
         }
@@ -1505,17 +1536,49 @@ impl Object {
         Ok(self.limits.backoff(away))
     }
 
+    /// A message for a consumer this build does not declare failed ([`Object::absent`]): back its
+    /// lane off without counting an attempt, or drop it if the consumer was retired. No outage is
+    /// reported: the build is what is missing, not a store.
+    #[allow(clippy::too_many_arguments)]
+    fn fail_absent(
+        &self,
+        conn: &dyn SqlConn,
+        id: i64,
+        lane: &str,
+        absent: Absent,
+        error: &str,
+        now: Millis,
+        changes: &mut Vec<LaneChange>,
+    ) -> Result<Option<Failed>, HostError> {
+        if absent == Absent::Retired {
+            conn.exec("DELETE FROM gesta_outbox WHERE id = ?1", &[id.into()])?;
+            self.lane_answered(conn, lane, false, now, changes)?;
+            return Ok(None);
+        }
+        let rows = conn.query(
+            "INSERT INTO gesta_lanes (lane, unavailable) VALUES (?1, 1)
+             ON CONFLICT (lane) DO UPDATE SET unavailable = unavailable + 1
+             RETURNING unavailable",
+            &[lane.into()],
+        )?;
+        let row = rows.first().ok_or_else(|| HostError::corrupt("absent consumer's lane"))?;
+        let away = u32::try_from(Cols::new(row, "lane").u64(0)?).unwrap_or(u32::MAX);
+        self.put_off(conn, id, error, now.saturating_add(self.limits.backoff(away)))?;
+        Ok(Some(Failed::Unavailable))
+    }
+
     /// Record a failed attempt at outbox row `id`: wait without counting it (`defer`), back off,
     /// or dead-letter it once it is not `retryable` or out of attempts. `None` if the row is gone.
+    /// `late`: a rewrite may have changed what the error quotes ([`Object::late`]).
     fn fail_row(
         &self,
         conn: &dyn SqlConn,
         failure: &LaneFailure,
+        late: bool,
         now: Millis,
         changes: &mut Vec<LaneChange>,
     ) -> Result<Option<Failed>, HostError> {
         let LaneFailure { id, ref error, retryable, defer, unavailable, answered } = *failure;
-        let error = error.as_str();
         let rows = conn.query(
             "SELECT target, body, attempts, lane FROM gesta_outbox WHERE id = ?1",
             &[id.into()],
@@ -1523,6 +1586,13 @@ impl Object {
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "outbox row");
         let lane = cols.str(3)?;
+        let message = serde_json::from_str::<Message>(cols.str(1)?).ok();
+        let error = if late { reasons::LEFT_OUT } else { error.as_str() };
+        if let Some(message) = &message
+            && let Some(absent) = self.absent(conn, cols.str(0)?, message)?
+        {
+            return self.fail_absent(conn, id, lane, absent, error, now, changes);
+        }
         if answered && (has_breaker(lane) || lane.starts_with(SINK)) {
             // A refusal or a wait for a cause breaks an unreported streak. It changes neither
             // the backoff counter nor an outage the source has already reported.
@@ -1575,12 +1645,7 @@ impl Object {
                    stopped_at = excluded.stopped_at, stopped_error = excluded.stopped_error",
                 &[lane.into(), id.into(), SqlValue::int(now), error.into()],
             )?;
-            let seq = match serde_json::from_str::<Message>(&body) {
-                Ok(Message::Sink { event, .. }) => event.seq,
-                Ok(Message::RewriteSink { seq, .. }) => seq,
-                Ok(Message::Recall { through, .. }) => through,
-                _ => 0,
-            };
+            let seq = message.as_ref().map_or(0, entry_seq);
             let stopped = LaneEvent::Stopped { seq, error: error.to_string() };
             self.report_lane(conn, lane, stopped, now)?;
             changes.push(LaneChange { lane: lane.to_string(), change: Change::Stopped });
@@ -1595,19 +1660,26 @@ impl Object {
             && !self.must_retry(lane, cols.str(1)?)
         {
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
+            // Kept for good, and logged: a rewrite's own input and error are left out.
+            let (kept, why) = match reasons::dead_letter(&target, &body, error, retryable) {
+                Some((message, why)) => {
+                    (serde_json::to_string(&message).map_err(HostError::corrupt)?, why)
+                }
+                None => (body.clone(), error.to_string()),
+            };
             conn.exec(
                 "INSERT INTO gesta_dead (target, body, attempts, error, at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 &[
                     target.as_str().into(),
-                    body.as_str().into(),
+                    kept.as_str().into(),
                     attempts.into(),
-                    error.into(),
+                    why.as_str().into(),
                     SqlValue::int(now),
                 ],
             )?;
             conn.exec("DELETE FROM gesta_outbox WHERE id = ?1", &[id.into()])?;
-            self.skip_in_place(conn, id, &target, &body, error, now)?;
+            self.skip_in_place(conn, id, &target, &body, now)?;
             // A refusal that ran out of attempts counts toward the lane's breaker. A message
             // refused for good (a cause dead-lettered) is the database answering, not failing.
             if retryable && has_breaker(lane) {
@@ -1632,9 +1704,9 @@ impl Object {
             }
             return Ok(Some(Failed::Dead(DeadLetter {
                 target,
-                message: serde_json::from_str(&body).unwrap_or(Json::String(body)),
+                message: serde_json::from_str(&kept).unwrap_or(Json::String(kept)),
                 attempts,
-                error: error.to_string(),
+                error: why,
             })));
         }
         conn.exec(
@@ -1647,6 +1719,13 @@ impl Object {
             ],
         )?;
         Ok(Some(Failed::Retrying))
+    }
+
+    /// Whether an error that comes now, of what this aggregate instance sent when it had folded
+    /// `rewrites` rewrites, can quote history a rewrite has changed since or is changing.
+    fn late(&self, conn: &dyn SqlConn, rewrites: u64) -> Result<bool, HostError> {
+        Ok(self.address.kind == ObjectKind::Aggregate
+            && (self.rewrites(conn)? != rewrites || self.rewriting(conn)?.is_some()))
     }
 
     /// Retry outbox row `id` at `at`, without counting an attempt.
@@ -2019,7 +2098,11 @@ impl Object {
         if items.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Lane { target, items, narrow }))
+        let rewrites = match self.address.kind {
+            ObjectKind::Aggregate => self.rewrites(conn)?,
+            _ => 0,
+        };
+        Ok(Some(Lane { target, items, narrow, rewrites }))
     }
 
     /// What this object's alarm would do at `now`, one piece at a time: for schedulers that
@@ -2094,7 +2177,8 @@ impl Object {
                 let mut answered = BTreeMap::<String, bool>::new();
                 for id in &report.delivered {
                     let deleted = conn.query(
-                        "DELETE FROM gesta_outbox WHERE id = ?1 RETURNING body, lane, target",
+                        "DELETE FROM gesta_outbox WHERE id = ?1
+                         RETURNING body, lane, target, attempts",
                         &[(*id).into()],
                     )?;
                     let Some(row) = deleted.first() else { continue };
@@ -2106,13 +2190,27 @@ impl Object {
                     if cols.str(1)?.starts_with(decide::DECIDED_LANE) {
                         self.told(conn, cols.str(0)?)?;
                     }
-                    // A saga hears what became of its command once: with the row.
-                    if self.address.kind == ObjectKind::Saga
-                        && let Some((_, outcome)) =
-                            report.outcomes.iter().find(|(answered, _)| answered == id)
-                    {
-                        let sent: Message = cols.decode(0)?;
-                        self.stage_outcome(conn, sent, cols.str(2)?, outcome.clone(), now)?;
+                    // A saga hears what became of its command once: with the row. A policy hears
+                    // nothing, so a rewrite of its that failed is dead-lettered, once as well.
+                    let outcome = report.outcomes.iter().find(|(answered, _)| answered == id);
+                    match (self.address.kind, outcome) {
+                        (ObjectKind::Saga, Some((_, outcome))) => {
+                            let sent: Message = cols.decode(0)?;
+                            self.stage_outcome(conn, sent, cols.str(2)?, outcome.clone(), now)?;
+                        }
+                        (ObjectKind::Policy, Some((_, Outcome::Rejected { rejection }))) => {
+                            let attempts = u32::try_from(cols.u64(3)?).unwrap_or(u32::MAX);
+                            let dead = self.dead_rewrite(
+                                conn,
+                                cols.decode(0)?,
+                                cols.str(2)?,
+                                attempts.saturating_add(1),
+                                rejection,
+                                now,
+                            )?;
+                            summary.dead.extend(dead);
+                        }
+                        _ => {}
                     }
                     // The receiver's answers (a backfill report, a `Settled`), applied once: with
                     // the row.
@@ -2125,7 +2223,8 @@ impl Object {
                     self.lane_answered(conn, lane, *applied, now, &mut summary.changes)?;
                 }
                 let Some(failure) = &report.failure else { continue };
-                match self.fail_row(conn, failure, now, &mut summary.changes)? {
+                let late = self.late(conn, report.rewrites)?;
+                match self.fail_row(conn, failure, late, now, &mut summary.changes)? {
                     None => {}
                     Some(Failed::Deferred) => summary.deferred += 1,
                     Some(Failed::Unavailable) => summary.unavailable += 1,
@@ -2159,6 +2258,43 @@ impl Object {
         }
         let record = SagaRecord::decode(&snapshot.state)?;
         Ok(Snapshot { state: record.state, finished: record.finished, ..snapshot })
+    }
+
+    /// Dead-letter the rewrite or delete `sent`, which `target` answered had failed: nobody is told
+    /// otherwise, and what it was to erase is still there. Its input and its error are left out:
+    /// both can quote the very thing to erase, dead letters are kept and logged, and no erasure
+    /// reaches them. `None` for a command or a decision, whose rejection is an answer.
+    fn dead_rewrite(
+        &self,
+        conn: &dyn SqlConn,
+        sent: Message,
+        target: &str,
+        attempts: u32,
+        rejection: &Json,
+        now: Millis,
+    ) -> Result<Option<DeadLetter>, HostError> {
+        let Message::Rewrite { rewrite, id, .. } = sent else { return Ok(None) };
+        let failure: gesta_core::RewriteFailure =
+            serde_json::from_value(rejection.clone()).map_err(HostError::corrupt)?;
+        let error = format!(
+            "{rewrite} failed after {} events: {}",
+            failure.changed,
+            reasons::stopped(&rewrite, &failure.error)
+        );
+        let message = serde_json::to_value(Message::Rewrite { rewrite, input: Json::Null, id })
+            .map_err(HostError::corrupt)?;
+        conn.exec(
+            "INSERT INTO gesta_dead (target, body, attempts, error, at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &[
+                target.into(),
+                message.to_string().into(),
+                attempts.into(),
+                error.as_str().into(),
+                SqlValue::int(now),
+            ],
+        )?;
+        Ok(Some(DeadLetter { target: target.to_string(), message, attempts, error }))
     }
 
     /// The saga's command `sent` was answered with `outcome`: stage the step that hears it.
@@ -2428,7 +2564,7 @@ impl Object {
                 answered: false,
             };
             // A local lane has no breaker: nothing changes that a drain would report.
-            let failed = self.fail_row(conn, &failure, now, &mut Vec::new())?;
+            let failed = self.fail_row(conn, &failure, false, now, &mut Vec::new())?;
             self.rearm_drain(conn, now)?;
             let dead = match failed {
                 Some(Failed::Dead(dead)) => Some(dead),
@@ -3818,6 +3954,16 @@ fn deleted_event(seq: u64) -> StoredEvent {
             hlc: 0,
             decision: None,
         },
+    }
+}
+
+/// The entry of a handler's lane that `message` is: what a stop of the lane is reported with.
+fn entry_seq(message: &Message) -> u64 {
+    match message {
+        Message::Sink { event, .. } => event.seq,
+        Message::RewriteSink { seq, .. } => *seq,
+        Message::Recall { through, .. } => *through,
+        _ => 0,
     }
 }
 

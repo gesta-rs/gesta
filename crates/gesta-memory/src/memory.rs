@@ -178,6 +178,12 @@ pub enum JournalEntry {
         from: String,
         dead: DeadLetter,
     },
+    /// View key or saga `object` refused an event for a `reason` that can quote another instance's
+    /// events: its source's dead letter says only that ([`gesta_host::Object::refusal`]).
+    Refused {
+        object: String,
+        reason: String,
+    },
     /// A policy's message reached its queue (again, if an acknowledgement was lost).
     Enqueued {
         queue: String,
@@ -1209,7 +1215,9 @@ impl Inner {
                         match read {
                             None => return Ok(false),
                             Some(Some(Ok(bytes))) => fetched = Some((segment, bytes)),
-                            Some(_) => return self.compact_backs_off(name, "the archive is down"),
+                            Some(_) => {
+                                return self.compact_backs_off(name, "the archive is down", None);
+                            }
                         }
                     }
                     Err(error) => {
@@ -1226,7 +1234,7 @@ impl Inner {
                 return Ok(false);
             };
             if let Err(KeepError(error)) = kept {
-                return self.compact_backs_off(name, &error);
+                return self.compact_backs_off(name, &error, Some(&page));
             }
             let removed = self.step(name, |inner| {
                 inner.slot(name)?.tx(|db, object| object.compact_removed(db, &page, now))
@@ -1242,10 +1250,15 @@ impl Inner {
 
     /// A call a compaction's page needed failed: its job backs off, a step of its own. `false`
     /// if a crash ended the alarm.
-    fn compact_backs_off(&mut self, name: &str, error: &str) -> Result<bool, HostError> {
+    fn compact_backs_off(
+        &mut self,
+        name: &str,
+        error: &str,
+        page: Option<&RemovedPage>,
+    ) -> Result<bool, HostError> {
         let now = self.now;
         let failed = self.step(name, |inner| {
-            inner.slot(name)?.tx(|db, object| object.compact_retry_later(db, error, now))
+            inner.slot(name)?.tx(|db, object| object.compact_retry_later(db, error, page, now))
         })?;
         Ok(failed.is_some())
     }
@@ -1624,7 +1637,8 @@ impl Inner {
     }
 
     /// A merge key's pull, made at its source: `None` if an archived segment it needs cannot be
-    /// read, or the source is rewriting its history (the merge waits, as on Cloudflare).
+    /// read, the source is rewriting its history, or its build has no such view (the merge waits,
+    /// as on Cloudflare).
     fn pull(&mut self, request: &PullRequest) -> Result<Option<PullAnswer>, HostError> {
         let source =
             Address::aggregate(request.source.aggregate.as_str(), request.source.id.as_str());
@@ -1648,9 +1662,13 @@ impl Inner {
                     }
                     fetched = Some((segment, bytes));
                 }
-                // A rewriting source answers when it is done: the merge waits, as it does for
-                // the archive.
-                Err(HostError::Archive(_) | HostError::Rewriting { .. }) => return Ok(None),
+                // A rewriting source answers when it is done, and one on a build without the view
+                // once it moves: the merge waits, as it does for the archive.
+                Err(
+                    HostError::Archive(_)
+                    | HostError::Rewriting { .. }
+                    | HostError::UnknownTarget { .. },
+                ) => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
@@ -1998,11 +2016,14 @@ impl Inner {
                 self.slot(name)?.tx(|db, object| object.compact_removed(db, &page, now))?;
                 None
             }
-            Some(
-                Continuation::CompactWith(_, Err(error))
-                | Continuation::CompactRemove(_, Err(KeepError(error))),
-            ) => {
-                self.slot(name)?.tx(|db, object| object.compact_retry_later(db, &error, now))?;
+            Some(Continuation::CompactWith(_, Err(error))) => {
+                self.slot(name)?
+                    .tx(|db, object| object.compact_retry_later(db, &error, None, now))?;
+                None
+            }
+            Some(Continuation::CompactRemove(page, Err(KeepError(error)))) => {
+                self.slot(name)?
+                    .tx(|db, object| object.compact_retry_later(db, &error, Some(&page), now))?;
                 None
             }
             Some(Continuation::DiscoverFetch(segment)) => {
@@ -2382,11 +2403,27 @@ impl Inner {
         Some(LaneReport::from_outcomes(lane, &outcomes))
     }
 
+    /// How `object` answers `message`, which failed there with `error`. The journal keeps what the
+    /// answer leaves out, as a Worker's log does.
+    fn refused(&mut self, object: &str, message: &Message, error: &HostError) -> ItemOutcome {
+        let refusal = match self.slot(object) {
+            Ok(slot) => slot.object.refusal(message, error),
+            Err(error) => return ItemOutcome::from_error(&error),
+        };
+        if let Some(reason) = refusal.withheld {
+            self.journal.push(JournalEntry::Refused { object: object.to_string(), reason });
+        }
+        refusal.outcome
+    }
+
     fn deliver_to_object(&mut self, from: &str, lane: &Lane) -> LaneReport {
         let now = self.clock(&lane.target);
         let overloaded = self.faults.overloaded;
         if self.aimed(&lane.target) && self.roll(overloaded) {
             return LaneReport::unavailable(lane, "injected fault: the target is overloaded");
+        }
+        if let Err(HostError::UnknownObject(name)) = self.slot(&lane.target) {
+            return LaneReport::from_outcomes(lane, &[ItemOutcome::not_hosted(&name)]);
         }
         if lane.items.len() > 1
             && self.slot(&lane.target).is_ok_and(|slot| slot.object.takes_batches())
@@ -2441,7 +2478,7 @@ impl Inner {
             let note = match received {
                 Ok(note) => note,
                 Err(error) => {
-                    outcomes.push(ItemOutcome::from_error(&error));
+                    outcomes.push(self.refused(&lane.target, &item.message, &error));
                     break;
                 }
             };
@@ -3597,10 +3634,21 @@ impl Memory {
     }
 
     /// Start rolling out `model`: objects created from now on run it, and each existing one
-    /// moves to it at its own `Upgrade` step ([`crate::Explorer`]).
+    /// moves to it at its own `Upgrade` step ([`crate::Explorer`]). An orphan it hosts again is
+    /// back at once, its alarm with it: on Cloudflare an alarm fires whatever the build.
     pub(crate) fn begin_rollout(&self, model: Arc<Model>) {
         let mut inner = self.inner.borrow_mut();
         inner.reload_vault(&model);
+        let (limits, vault) = (inner.limits, inner.vault.clone());
+        for (name, slot) in std::mem::take(&mut inner.orphans) {
+            match host(model.clone(), &name, limits, &vault) {
+                Ok(object) => {
+                    let slot = Slot { object, model: model.clone(), ..slot };
+                    inner.objects.insert(name, slot);
+                }
+                Err(_) => drop(inner.orphans.insert(name, slot)),
+            }
+        }
         inner.model = model;
     }
 

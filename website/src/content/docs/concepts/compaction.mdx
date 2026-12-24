@@ -101,8 +101,10 @@ So a consumer that is behind never loses an event to a compaction. `GET
 
 A view or projection you delete from the model keeps its place in every instance, so that a
 rollback loses nothing. While it does, those instances remove nothing.
+Rewrites and deletes of those instances are [refused](/concepts/rewriting-history/#when-a-consumer-is-missing)
+too, since the consumer still holds what they would erase.
 `ModelBuilder::retire("view:OldTotals")` gives the place up, at each instance's next commit. A later
-rewrite or delete no longer reaches a retired consumer's copies, so delete what it stored yourself.
+rewrite or delete passes over a retired consumer's copies, so delete what it stored yourself.
 Never use a retired name for another consumer.
 
 ## Rewrites and deletes still reach every copy
@@ -130,12 +132,10 @@ projection of it declares a recall. A platform refuses handlers without one.
 A recall erases. A copy that a rewrite cannot decide, because it fails on it, becomes a dropped
 event.
 
-If the build that runs does not declare a consumer or a keeper that holds copies of removed events,
-the rewrite or delete **fails** and names it. Deploy a build that declares it, or retire the
-consumer, and send the rewrite again under a new id.
-
-For events the instance still holds, a rewrite or delete tells the consumers the running build
-declares, and no others. So never send one from a build that was rolled back past a consumer.
+If the build that runs does not declare a consumer that may hold copies, the rewrite or delete is
+[refused](/concepts/rewriting-history/#when-a-consumer-is-missing), compacted or not. If the build
+declares no compaction for an instance whose keeper has pages, the rewrite or delete **fails** and
+says so. Deploy a build that declares it, and send the rewrite again under a new id.
 
 The roll-up holds what the removed events held. A rewrite must handle its events as it handles the
 others, or the value it erases stays in the roll-up.

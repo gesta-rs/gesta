@@ -80,6 +80,11 @@ accounts:
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#rewrites-hook"
 ```
 
+When you delete a view or projection of the aggregate from the model for good,
+[retire](/concepts/compaction/#removal-waits-for-every-consumer) it and delete what it stored. Until then it
+still holds people's data, and every delete of an instance that fed it is
+[refused](/concepts/rewriting-history/#when-a-consumer-is-missing).
+
 ## Show people their data
 
 ```rust snippet="examples/bank/bank-worker/src/lib.rs#holder"

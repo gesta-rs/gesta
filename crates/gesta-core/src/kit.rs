@@ -237,7 +237,8 @@ pub enum Message {
     Rewrite { rewrite: String, input: Json, id: String },
     /// What a projection's [`crate::RewriteOf`] handler runs to fix what it made of event `seq`
     /// of `source`, which rewrite `rewrite` changed or dropped, for its database. Applied once,
-    /// fenced by `(projection, source, seq, rewrite)`.
+    /// fenced by `(projection, source, seq, rewrite)`: `rewrite` is the rewrite's id, or one id
+    /// every delete shares, since an event is deleted once.
     RewriteProject {
         projection: String,
         source: StreamId,
@@ -265,7 +266,8 @@ pub enum Message {
     Lane { projection: String, source: StreamId, lane: String, event: LaneEvent, at: Millis },
     /// Event `seq` of `source` was dead-lettered on its way to this lane's target (a view key,
     /// or `projection`'s database): what waits on it is dead-lettered too, not applied out of
-    /// order.
+    /// order. `error` says where the reason is, not what it is: the reason can quote the event,
+    /// and only the source keeps it, where a rewrite of the event finds it.
     Skipped {
         source: StreamId,
         seq: u64,
@@ -450,6 +452,8 @@ pub const MAX_RUN_FAILURES: usize = 20;
 pub struct RunFailure {
     /// The instance's id.
     pub id: String,
+    /// Why, in fixed words: a run keeps its failures for good, and the error itself can quote an
+    /// event. The same rewrite of the instance alone answers with it.
     pub error: String,
 }
 

@@ -85,7 +85,9 @@ cargo run -p bank-infra -- rewrite start SealNotes --stage prod --wait
 Instances list themselves when first touched by a build with a directory. `directory seed` touches
 each object the account listing returns. That listing can omit recent objects. The run reports
 the instances it reached, the events it changed and the instances that failed. A complete run with
-failures exits with status 1. Fix what failed, and start a new run.
+failures exits with status 1. Its status names up to 20 of them, with the
+[reason in fixed words](/concepts/rewriting-history/#when-a-rewrite-fails). Run the rewrite on one of
+them alone to read its error. Fix what failed, and start a new run.
 
 For a minute after the run passes a directory node, an instance first written there is rewritten
 too, and can answer its first commands with a retryable `503 Rewriting` while it is. Clients send

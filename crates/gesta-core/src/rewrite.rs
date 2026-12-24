@@ -77,12 +77,16 @@ pub struct RewriteDone {
     pub changed: u64,
 }
 
-/// What a saga hears when a rewrite it sent stopped at an event it could not rewrite. Events
-/// rewritten before it stay rewritten.
+/// What a saga hears when a rewrite or delete it sent stopped: at an event a handler could not
+/// rewrite, or at a rollback past a consumer it had to tell. Events rewritten before it stay
+/// rewritten; a delete keeps every event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RewriteFailure {
+    /// Why it stopped. It can quote an event: a handler's panic, a value that does not decode, a
+    /// view key. Kept in a saga's state, it outlives a later erasure.
     pub error: String,
-    /// How many events it had replaced or dropped.
+    /// How many events it had replaced or dropped. For a delete, how many it had told the
+    /// consumers of.
     pub changed: u64,
 }
 
@@ -91,6 +95,12 @@ pub struct RewriteFailure {
 #[doc(hidden)]
 pub fn outcome_name(aggregate: &str, rewrite: &str) -> String {
     format!("$rewrite:{aggregate}/{rewrite}")
+}
+
+/// The rewrite an [`outcome_name`] names. `None` for a command's name.
+#[doc(hidden)]
+pub fn rewrite_of_outcome(name: &str) -> Option<&str> {
+    name.strip_prefix("$rewrite:")?.split_once('/').map(|(_, rewrite)| rewrite)
 }
 
 /// The longest name of a rewrite run.
@@ -175,7 +185,8 @@ pub trait RewriteOf<A: Aggregate>: ProjectionOf<A> {
     /// would make of `new` (`None`: dropped, or deleted). Pure, like `project`.
     ///
     /// They only ever run on what `project` made of `old`, exactly once, so they may apply a
-    /// difference (`total = total - old + new`).
+    /// difference (`total = total - old + new`). An event is dropped once, even if a delete stops
+    /// and another follows.
     fn rewrite(old: &Envelope<A::Event>, new: Option<&Envelope<A::Event>>, sql: &mut Sql);
 }
 

@@ -80,8 +80,8 @@ pub use projection::{
 };
 pub use rewrite::{
     DELETE_REWRITE, DROPPED_KIND, MAX_RUN_LEN, Rewrite, RewriteDone, RewriteFailure, RewriteKit,
-    RewriteOf, RewriteSql, Rewritten, Stored, check_run, outcome_name, rewrite_of_target,
-    rewrite_target, run_rewrite_id,
+    RewriteOf, RewriteSql, Rewritten, Stored, check_run, outcome_name, rewrite_of_outcome,
+    rewrite_of_target, rewrite_target, run_rewrite_id,
 };
 pub use saga::{
     Saga, SagaBuilder, SagaDeletes, SagaOf, SagaRecord, SagaRewrites, SagaSends, Steps,

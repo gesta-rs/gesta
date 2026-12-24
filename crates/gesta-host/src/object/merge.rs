@@ -246,7 +246,13 @@ impl Object {
                 self.enqueue(conn, &outbox, now)?;
                 Ok(Applied { value: Note::Applied, alarm: self.next_alarm(conn)? })
             }
-            Control::FeedEnd { .. } if done => Ok(Applied::new(Note::Duplicate)),
+            Control::FeedEnd { until, more_after, .. }
+                if done && more_after.is_none_or(|after| after >= *until) =>
+            {
+                Ok(Applied::new(Note::Duplicate))
+            }
+            // A key that finished merging was pushed the first page of a longer history: it
+            // merges again, to pull the rest.
             Control::FeedEnd { source, until, more_after } => {
                 let (cursor, more) = match more_after {
                     Some(after) => (SqlValue::int(*after), i64::from(after < until)),
@@ -262,6 +268,10 @@ impl Object {
                 )?;
                 match state.as_deref() {
                     None => self.set_merge_state(conn, WAITING)?,
+                    Some(DONE) => {
+                        self.set_merge_state(conn, MERGING)?;
+                        self.schedule_merge(conn, now)?;
+                    }
                     Some(MERGING) => self.schedule_merge(conn, now)?,
                     Some(_) => {}
                 }
@@ -505,7 +515,8 @@ impl Object {
     }
 
     /// A merge key's request for this source's history ([`PullRequest`]): read-only, and
-    /// refused with `Rewriting` while the source rewrites its history. Reads at
+    /// refused with `Rewriting` while the source rewrites its history, and with `UnknownTarget`
+    /// by a build that does not declare the view: it cannot say which events are the key's. Reads at
     /// most [`crate::Limits::discover_rows`] history rows after `after` and through `until`,
     /// local or from `fetched` (the archived segment an earlier call asked for), upcasts and
     /// routes them as the commits did, and answers the key's events, at most `limit`. History
@@ -523,6 +534,12 @@ impl Object {
             self.prepare(conn)?;
             // Half-rewritten history is no answer: the key asks again once the rewrite ends.
             self.refuse_if_rewriting(conn)?;
+            if !self.declares(&request.target) {
+                return Err(HostError::UnknownTarget {
+                    object: self.name.clone(),
+                    target: request.target.clone(),
+                });
+            }
             let rows = self.limits.discover_rows.max(1);
             let after = request.after;
             let next = after.saturating_add(1);

@@ -28,7 +28,8 @@ use gesta_core::{
     StreamId, hlc,
 };
 
-use super::{Applied, Cols, Cursor, Object, REFOLD_JOB};
+use super::reasons::LEFT_OUT;
+use super::{Applied, Cols, Object, REFOLD_JOB};
 use crate::archive::{HistoryEntry, Log, SegmentRef};
 use crate::schema::TableGroup;
 use crate::{
@@ -100,11 +101,16 @@ enum Page {
 pub(super) struct RouteBases(BTreeMap<String, u64>);
 
 impl RouteBases {
+    /// The base `route` started from: it was never sent an event at or below it.
+    pub(super) fn of(&self, route: &str) -> u64 {
+        self.0.get(route).copied().unwrap_or(0)
+    }
+
     /// Whether `route` is ever sent `event`, by its place in the history. A route that started
     /// from a roll-up hears that one, and nothing before it. Any later roll-up stands for events
     /// the route was sent, or will be, so it never hears it: to the route it is a dropped event.
     pub(super) fn hears(&self, route: &str, event: &StoredEvent) -> bool {
-        let base = self.0.get(route).copied().unwrap_or(0);
+        let base = self.of(route);
         event.seq > base && event.meta.rollup().is_none_or(|before| before <= base)
     }
 }
@@ -337,16 +343,19 @@ impl Object {
 
     /// A call the compaction's step needed failed with `error` (an archive read, the keeper): the
     /// step is taken again, without limit, after a wait that doubles as an outbox message's does.
-    /// Nothing is removed meanwhile, and [`Object::compaction_status`] says why.
+    /// Nothing is removed meanwhile, and [`Object::compaction_status`] says why: `error`, unless
+    /// it is the keeper's of a `page` that a rewrite has changed since, which it can quote.
     pub fn compact_retry_later(
         &self,
         conn: &dyn SqlConn,
         error: &str,
+        page: Option<&RemovedPage>,
         now: Millis,
     ) -> Result<Applied<()>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            self.compact_later(conn, error, now)
+            let late = page.map_or(Ok(false), |page| self.late(conn, page.rewrites))?;
+            self.compact_later(conn, if late { LEFT_OUT } else { error }, now)
         })
     }
 
@@ -583,12 +592,7 @@ impl Object {
         };
         let declared: BTreeSet<_> = self.tracked_routes()?.into_iter().map(|r| r.target).collect();
         for (target, cursor) in self.read_cursors(conn)? {
-            let sent = match cursor {
-                _ if !declared.contains(&target) => floor,
-                Cursor::Lagging { through } => through,
-                Cursor::Holding { seq } | Cursor::Live { seq } => seq,
-            };
-            pin(sent, target);
+            pin(if declared.contains(&target) { cursor.sent() } else { floor }, target);
         }
         for (table, waiting) in [("gesta_outbox", "outbox"), ("gesta_held", "held")] {
             let carried = conn.query(
