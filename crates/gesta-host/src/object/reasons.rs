@@ -5,7 +5,7 @@
 //! error, in its own record, for the retention window. What outlives that and no erasure reaches
 //! (dead letters, a run's report) is told in the words below.
 
-use gesta_core::{Json, KitError, Message, Outcome, RewriteFailure};
+use gesta_core::{Control, Json, KitError, Message, Outcome, RewriteFailure};
 
 use crate::HostError;
 
@@ -49,9 +49,9 @@ pub(super) fn refused(error: &HostError) -> String {
 }
 
 /// What a dead letter keeps of `body`, which `target` failed to take with `error`, and of that
-/// error, if it is a rewrite or the outcome of one: neither its input nor an error that can quote
-/// it. `None` for any other message, which is kept whole. A `retryable` failure is the platform's,
-/// and so is its text.
+/// error, if it is a rewrite, the outcome of one or a rewrite run's pass: neither its input nor an
+/// error that can quote it. `None` for any other message, which is kept whole. A `retryable`
+/// failure is the platform's, and so is its text.
 pub(super) fn dead_letter(
     target: &str,
     body: &str,
@@ -80,7 +80,34 @@ pub(super) fn dead_letter(
             let reason = unheard(error).to_string();
             (Message::Outcome { command, payload, outcome }, reason)
         }
-        _ => return None,
+        Message::Control {
+            control: Control::Pass { target: consumer, pass, from, go, input: _, served },
+        } => {
+            // A backfill's pass has no input.
+            let (rewrite, _) = gesta_core::rewrite_of_target(&consumer)?;
+            let reason = refusal(target, rewrite, error);
+            let input = Json::Null;
+            let control = Control::Pass { target: consumer, pass, from, go, input, served };
+            (Message::Control { control }, reason)
+        }
+        // Listed one by one, so that a new message is decided on here. A `Recall` holds a
+        // rewrite's input too, and is sent until it is taken (`Object::must_retry`).
+        Message::Event { .. }
+        | Message::Command { .. }
+        | Message::Decide { .. }
+        | Message::Forget { .. }
+        | Message::Enqueue { .. }
+        | Message::Project { .. }
+        | Message::RewriteProject { .. }
+        | Message::Sink { .. }
+        | Message::RewriteSink { .. }
+        | Message::Lane { .. }
+        | Message::Skipped { .. }
+        | Message::Control { .. }
+        | Message::Timeout { .. }
+        | Message::Decided { .. }
+        | Message::Rewritten { .. }
+        | Message::Recall { .. } => return None,
     };
     Some((message, if retryable { error.to_string() } else { reason }))
 }
@@ -210,6 +237,29 @@ mod tests {
                 assert_eq!(message["outcome"], kept);
             }
         }
+    }
+
+    /// A rewrite run's pass: what it asked of whom is kept, but for the input. A backfill's pass has
+    /// none, and is kept whole.
+    #[test]
+    fn a_dead_pass_of_a_rewrite_run_keeps_no_input() {
+        let pass = |target: &str, input: Json| {
+            let from = "Test.dir:Ledger/".into();
+            let (pass, go, served) = (1, false, 7);
+            let control = Control::Pass { target: target.into(), pass, from, go, input, served };
+            Message::Control { control }
+        };
+        let sent = pass("rewrite:Redact.r1", json!({ "word": "secret" }));
+        let body = serde_json::to_string(&sent).unwrap();
+        for (error, retryable, words) in [
+            ("injected fault: acknowledgement lost", true, "injected fault: acknowledgement lost"),
+            ("panicked: at secret", false, REFUSED),
+        ] {
+            let kept = dead_letter(TARGET, &body, error, retryable).unwrap();
+            assert_eq!(kept, (pass("rewrite:Redact.r1", Json::Null), words.into()));
+        }
+        let backfill = serde_json::to_string(&pass("view:Notes", Json::Null)).unwrap();
+        assert_eq!(dead_letter(TARGET, &backfill, "panicked: plain", false), None);
     }
 
     /// Any other message is kept whole: it is sent again from its dead letter.

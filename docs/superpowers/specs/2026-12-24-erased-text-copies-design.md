@@ -6,14 +6,15 @@ Status: approved and built, 2026-12-24. Follows `2026-12-24-failed-deletes-desig
 
 A rewrite's input, and the error of one that fails, can quote the very text it was to erase: a handler's
 panic, a value that does not decode, a view key. A policy's dead letter for a failed rewrite no longer
-holds either. Three other places do. Each was confirmed with a test: the instance was then deleted, and
-the text was still there.
+holds either. Four other places do. Each was confirmed with a test: the instance was then deleted, or
+the run closed, and the text was still there.
 
 | Place | What it keeps | For how long |
 |---|---|---|
 | A rewrite run's failures (`gesta_run_failed`) | The error, in the run object and in every directory node between it and the instance | For good. Nothing deletes the rows, and closing the run keeps them |
 | The dead letter of a saga's step that fails to hear a rewrite | The input, the failure's error, and the step's own error | For good |
 | The dead letter of a rewrite its target refused, sent by a policy or a saga (a rollback removed it, or its input does not decode there) | The input, and an error that can quote it | For good |
+| The dead letter of a rewrite run's pass, sent down the directory (every acknowledgement of it lost, say) | The input, after the run was closed | For good |
 
 No later erasure reaches any of them. Dead letters are also logged.
 
@@ -51,7 +52,12 @@ is the platform's.
 A saga's handler still receives the full error. Other messages are dead-lettered byte for byte as before: a
 command's payload is needed to send it again, and sealed values protect what it holds.
 
-The words and the rule are in one module, `object/reasons.rs`.
+A dead pass keeps which run it was of, and from whom. A pass whose acknowledgements were lost took effect,
+so its run can complete and be closed, which must leave no input behind.
+
+The words and the rule are in one module, `object/reasons.rs`. It names every kind of message, so a new one
+does not compile until someone decides what its dead letter keeps. A recall holds a rewrite's input too, and
+is sent until taken: it is never dead-lettered.
 
 ## Not in this change
 
@@ -60,6 +66,8 @@ The words and the rule are in one module, `object/reasons.rs`.
 - The error on a live outbox row. It goes with the row.
 - The Worker's log. A panic's message is printed there by the panic hook, and a refused delivery's error
   by the drain. Logs expire; the docs tell handlers to keep personal data out of a panic.
+- The error of an ordinary event's dead letter. A view that panics at a note can quote it, and a rewrite
+  patches the dead letter's body but not its error. It is older than this change, and a task of its own.
 - Rows that released builds (0.1 to 0.3) stored. They stay as they are, and the release notes say so. An
   upgrade step would reach an object only when it is next touched, which a finished run's may never be.
 
@@ -73,9 +81,11 @@ The words and the rule are in one module, `object/reasons.rs`.
   kept whole.
 - A run whose input an instance can no longer read, after a deploy that gives it another shape: the refusal
   quotes the input, and the report does not.
+- A run's pass whose acknowledgements are all lost is dead-lettered. The run then completes and is closed,
+  and the text is nowhere. Found by review after the first commit, and failing before its fix.
 - What the platform is told of a dead letter, which Cloudflare logs, equals the row.
-- 15 of 15 mutations fail a named test. Two survived at first (a run reporting any refusal's text, a log line
-  with the whole body), and the two tests above were added for them.
+- 19 of 19 mutations fail a named test. Two survived at first (a run reporting any refusal's text, a log line
+  with the whole body), and tests were added for them.
 - The conformance suite on local workerd, 8 of 8 calm and with 30 % failed deliveries and 30 % lost
-  acknowledgements, and the three rollback phases with the same faults.
+  acknowledgements, and the three rollback phases with the same faults (those before the pass's fix).
 - Not run: the bank's end-to-end tests, and the real account.

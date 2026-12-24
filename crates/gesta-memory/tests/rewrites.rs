@@ -2984,6 +2984,43 @@ fn a_run_an_instance_refuses_for_its_input_quotes_nothing_anywhere() {
     assert_eq!(left_once_deleted(&memory, "a"), Vec::<String>::new());
 }
 
+/// A pass whose acknowledgements are all lost took effect, and its sender dead-letters it: closing the
+/// run removes the input there too, not only at the directory's nodes.
+#[test]
+fn a_runs_dead_pass_keeps_no_input() {
+    let memory = Memory::new(model_deletable());
+    memory.set_limits(Limits { max_attempts: 1, ..Limits::default() }).unwrap();
+    memory.send(&ledger("a"), &note("a0", "secret a0")).unwrap();
+    memory.settle().unwrap();
+    memory.rewrite_run("Redact", "r1", &secret()).unwrap();
+    // The run object's one delivery, to the directory's root.
+    let run = Address::run("rewrite:Redact.r1").unwrap();
+    memory.set_faults(Faults { lose_ack: 1.0, ..Faults::default() });
+    memory.alarm(&run).unwrap();
+    memory.set_faults(Faults::default());
+    let dead = memory.dead_letters(&run).unwrap();
+    let [letter] = dead.as_slice() else { panic!("{dead:?}") };
+    let pass = json!({
+        "type": "control",
+        "control": {
+            "kind": "pass",
+            "target": "rewrite:Redact.r1",
+            "pass": 1,
+            "from": "Test.run:rewrite/Redact.r1",
+        },
+    });
+    assert_eq!(letter.message, pass);
+    assert_eq!(told(&memory, &run), dead);
+
+    memory.settle().unwrap();
+    assert_eq!(memory.rewrite_run_status("Redact", "r1").unwrap().state, RunState::Complete);
+    assert_eq!(texts(&memory, "a"), [json!("*** a0")]);
+    memory.close_rewrite_run("Redact", "r1").unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.rewrite_run_status("Redact", "r1").unwrap().state, RunState::Closed);
+    assert_eq!(memory.find("secret").unwrap(), Vec::<String>::new());
+}
+
 /// A saga that panics at a rewrite's outcome: the step is dead-lettered with what the saga was to
 /// hear, but for the input and the error. The handler itself was given both.
 #[test]
