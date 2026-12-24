@@ -1,7 +1,7 @@
 # M24.1: `WorkerScript` on the Workers API
 
-🚧 Verified on the fake account and by the providers' live suite on the real account. The bank's deploy
-on the real account has not run.
+✅ Done 2026-12-24, on the fake account and on the real account: the providers' live suite, and the
+bank's deploy.
 Design: `docs/superpowers/specs/2026-12-23-m24-cloudflare-coverage-design.md`, Part 2 (approved
 2026-12-23).
 
@@ -88,7 +88,10 @@ What shipped:
     | preview URLs left on | `preview_urls_turned_on_outside_gesta_are_turned_off_by_the_next_upload` |
     | a Worker that does not say whether it has preview URLs read as having none | `only_an_explicit_false_says_a_worker_has_no_preview_urls` |
 
-- **Under `wrangler dev`.** Not run: `dev` renders a wrangler config and never calls the provider.
+- **Under `wrangler dev`.** `dev` renders a wrangler config and never calls the provider, so this rung
+  only sized the bank's run for the real account, on `main` with M22 merged. The bank on port 8810 and
+  its recorder on 8811: `moves` 4/4 and `sealing` 4/4 wrote 17,872 bank rows and 891 alarms over 1,479
+  calls, and 526 recorder rows. M16 measured the two suites at 10,825 rows before M22.
 - **The real account**, 2026-12-23, six stages `smoke-{t,c,o,e,s,v}…`, each destroyed. Afterwards no
   Worker, database, queue, bucket, namespace, custom domain, route, DNS record or Durable Object
   namespace was left under the prefix, counted through both the Workers API and the scripts list. The
@@ -120,6 +123,15 @@ What shipped:
   | `PATCH /workers/workers/{name}` with `tags`, and with `subdomain` | 200; only what was sent changed |
 
   `hyperdrive_configs_on_cloudflare` was not run: it needs a Postgres database Cloudflare can reach.
+- **The bank on the real account**, 2026-12-24, stage `m241`, from `main` after the merge. `usage` read
+  0 rows before. The deploy made the database, the queue and its consumer, the bucket and both
+  Workers through the Workers API: the bank's Worker with its Durable Object classes, its vault root
+  and its token key, and the recorder. The bank answered 401 without its access key. `moves` passed
+  4/4 in 16.2 s and `sealing` 4/4 in 9.5 s. `drift` reported all 6 resources in sync, and an unchanged
+  plan had no changes. Both Workers read `previews_enabled: false`, with workers.dev on and five tags.
+  The destroy was refused for the protected archive bucket, as the tutorial shows; after `unprotect`
+  it deleted all 6. Nothing was left under `bank-m241-`. About 19,300 Durable Object rows by the
+  local measure; `usage` trails and leaves out a destroyed stage, so it was not read after.
 
 ## Decisions and deviations
 
@@ -177,12 +189,17 @@ What shipped:
   move sent it only when the workers.dev route differed, so a Worker whose previews were on, by a
   default or by someone's hand, kept them. The commit's security review found it after the live run.
   The provider now reads `subdomain.previews_enabled` and turns previews off whenever it is not
-  `false`. This fix has run on the fake account only.
+  `false`. The bank's deploy ran with the fix, and both its Workers read previews off. Whether the
+  `PATCH` was what turned them off was not observed: the deploy sets workers.dev on, which sends it
+  either way.
 
 ## Known limits
 
-- **Not yet run on the real account**: the bank's deploy, and a Hyperdrive binding in a version. The
-  fake account takes one, and the spike found a version's bindings spelled as the scripts upload's.
+- **Not run on the real account**: a Hyperdrive binding in a version. The fake account takes one, and
+  the spike found a version's bindings spelled as the scripts upload's.
+- **The bank's other suites were not run on the real account** (`bank`, `payments`, `watch` and the
+  rest): they exercise the runtime, which M24.1 does not change, and `payments` alone is about 43,000
+  rows.
 - **A row from 0.3 does not show code uploaded outside gesta** until its next upload records a version
   id. 0.3 saw it by the etag, which the deprecated script list gave.
 - **Preview URLs are not an attribute.** `drift` does not report them turned on outside gesta; the
