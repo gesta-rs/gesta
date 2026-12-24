@@ -28,7 +28,7 @@ use gesta_core::{
     StreamId, Target,
 };
 
-use super::rewrite::{Active, COPIES, REWRITE_JOB, RewriteStep, view_target};
+use super::rewrite::{Active, COPIES, REWRITE_JOB, RewriteStep, SEND_AGAIN, view_target};
 use super::rewritten::PATCHED;
 use super::{Applied, Cols, Cursor, Object};
 use crate::ingress::{self, SealKeys, SealPlan, Site};
@@ -113,7 +113,7 @@ impl Object {
                 if !self.model.retired(&target) {
                     self.recall_failed(conn, active, &format!(
                         "{target} holds copies of events this instance removed, and this build does \
-                         not declare it: declare or retire it, then send this again under a new id"
+                         not declare it: declare or retire it, {SEND_AGAIN}"
                     ))?;
                 }
                 continue;
@@ -299,7 +299,7 @@ impl Object {
                 active,
                 &format!(
                     "a keeper was handed events this instance removed, and this build declares no \
-                 compaction of {}: declare it, then send this again under a new id",
+                 compaction of {}: declare it, {SEND_AGAIN}",
                     self.address.name
                 ),
             )?;

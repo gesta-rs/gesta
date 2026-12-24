@@ -2217,9 +2217,9 @@ impl Object {
     }
 
     /// Dead-letter the rewrite or delete `sent`, which `target` answered had failed: nobody is told
-    /// otherwise, and what it was to erase is still there. Its input is left out: it can be the
-    /// very thing to erase, and dead letters are kept. `None` for a command or a decision, whose
-    /// rejection is an answer.
+    /// otherwise, and what it was to erase is still there. Its input and its error are left out:
+    /// both can quote the very thing to erase, dead letters are kept and logged, and no erasure
+    /// reaches them. `None` for a command or a decision, whose rejection is an answer.
     fn dead_rewrite(
         &self,
         conn: &dyn SqlConn,
@@ -2232,7 +2232,11 @@ impl Object {
         let Message::Rewrite { rewrite, id, .. } = sent else { return Ok(None) };
         let failure: gesta_core::RewriteFailure =
             serde_json::from_value(rejection.clone()).map_err(HostError::corrupt)?;
-        let error = format!("{rewrite} failed: {}", failure.error);
+        let error = format!(
+            "{rewrite} failed after {} events: {}",
+            failure.changed,
+            rewrite::stop_reason(&rewrite, &failure.error)
+        );
         let message = serde_json::to_value(Message::Rewrite { rewrite, input: Json::Null, id })
             .map_err(HostError::corrupt)?;
         conn.exec(

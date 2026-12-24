@@ -317,5 +317,6 @@ pub(crate) async fn a_failed_rewrite_is_heard_by_a_saga_and_dead_lettered_at_a_p
     let dead = super::dead_until(harness, &policy, |dead| !dead.is_empty()).await?;
     let [letter] = dead.as_slice() else { return Err(format!("dead-lettered {dead:?}")) };
     let sent = letter.message.get("rewrite") == Some(&json!("Jam"));
-    ensure(sent && letter.error.starts_with("Jam failed: "), || format!("{letter:?}"))
+    let quotes_nothing = letter.error == "Jam failed after 0 events: a handler panicked";
+    ensure(sent && quotes_nothing, || format!("{letter:?}"))
 }

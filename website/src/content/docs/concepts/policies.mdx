@@ -87,9 +87,19 @@ A policy can send rewrites and deletes itself, with `effects.rewrite::<R>(id, &i
 the target instance's lane and waits, without counting an attempt, while the instance is busy.
 
 One that ends failed is dead-lettered at the policy: what it was to erase is still there, and nothing
-else would show it. The dead letter names the rewrite, the instance and the error. It leaves out the
-rewrite's input, which can be the very text to erase; keep such text out of a handler's panic message
-too. Nothing is sent again. Where that must be automatic, use a
+else would show it. The dead letter names the rewrite, the instance, how many events it had passed on
+or changed, and one of four reasons:
+
+- a handler panicked
+- an event would move to other view keys
+- a consumer that may hold copies is not declared
+- an event could not be rewritten
+
+It leaves out the rewrite's input and the full error. Both can quote the text to erase, and a dead
+letter is kept and logged. To read the error, send the rewrite again from a client or the
+[admin routes](/reference/http-api/), which answer with it.
+
+Nothing is sent again. Where that must be automatic, use a
 [saga](/concepts/sagas/#rewrites-and-deletes).
 
 ## Decisions reach a policy in parts

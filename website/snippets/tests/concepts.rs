@@ -1421,8 +1421,6 @@ mod erasure {
     pub struct Erasing {
         member: String,
         failures: u32,
-        /// Why the last delete failed.
-        error: Option<String>,
     }
 
     #[saga(state = Erasing)]
@@ -1436,7 +1434,7 @@ mod erasure {
         fn start(e: &Envelope<Joined>, steps: &mut Steps) -> Option<Erasing> {
             let Joined::Joined { name } = &e.event;
             steps.delete::<Member>(name);
-            Some(Erasing { member: name.clone(), failures: 0, error: None })
+            Some(Erasing { member: name.clone(), failures: 0 })
         }
 
         #[reply(delete = Member)]
@@ -1445,9 +1443,8 @@ mod erasure {
         }
 
         #[rejected(delete = Member)]
-        fn not_deleted(state: &mut Erasing, _: &str, failed: &RewriteFailure, steps: &mut Steps) {
+        fn not_deleted(state: &mut Erasing, _: &str, _: &RewriteFailure, steps: &mut Steps) {
             state.failures += 1;
-            state.error = Some(failed.error.clone());
             if state.failures < 5 {
                 steps.schedule("again", When::After(600_000));
             }
@@ -1491,7 +1488,6 @@ mod erasure {
         }
         let (state, finished) = erasing(&memory);
         assert_eq!((state.failures, finished), (5, false));
-        assert!(state.error.unwrap().contains("a bug in Directory"));
     }
 
     #[test]

@@ -419,7 +419,8 @@ impl Effects {
     /// holds the instance: what follows it in the lane reaches the instance once it is done.
     ///
     /// A policy hears no outcome. A rewrite that ends failed is dead-lettered at the policy, with
-    /// its error and without `input`, and is not sent again: use a saga where that matters.
+    /// the kind of failure and without `input` or the error, which can quote what it was to erase.
+    /// It is not sent again: use a saga where that matters.
     pub fn rewrite<R: Rewrite>(&mut self, id: impl Into<String>, input: &R::Input) {
         match PendingRewrite::new::<R>(id, input) {
             Ok(rewrite) => self.rewrites.push(rewrite),

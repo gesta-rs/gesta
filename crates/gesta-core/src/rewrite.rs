@@ -82,6 +82,8 @@ pub struct RewriteDone {
 /// rewritten; a delete keeps every event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RewriteFailure {
+    /// Why it stopped. It can quote an event: a handler's panic, a value that does not decode, a
+    /// view key. Kept in a saga's state, it outlives a later erasure.
     pub error: String,
     /// How many events it had replaced or dropped. For a delete, how many it had told the
     /// consumers of.

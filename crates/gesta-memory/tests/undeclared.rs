@@ -550,7 +550,7 @@ fn a_policys_delete_that_a_rollback_stops_is_dead_lettered_at_the_policy() {
             (letter.target.as_str(), &letter.message["rewrite"]),
             ("Test.agg:Jar/a", &"$delete".into())
         );
-        assert!(letter.error.contains(FIRST), "{}", letter.error);
+        assert!(letter.error.ends_with(": a consumer that may hold copies is not declared"));
         assert_eq!(rows(&memory, &policy, "SELECT 1 FROM gesta_outbox"), [[]; 0]);
     }
 }

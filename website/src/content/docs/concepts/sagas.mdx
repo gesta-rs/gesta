@@ -120,7 +120,10 @@ has to say what happens then.
 
 A delete sent again is a new one. After a rollback it waits in the outbox, without counting an attempt,
 until the consumer is back. A handler's bug stops it again at once, so `Erasure` waits 10 minutes
-between deletes. After the fifth failure it stops and keeps the reason, for someone to read.
+between deletes. After the fifth failure it stops, and its state shows the count.
+
+`RewriteFailure::error` says why, and can quote an event: a handler's panic, a value that does not
+decode, a view key. Do not keep it in the saga's state, which a later erasure does not reach.
 
 ## Causes travel with a saga's commands
 

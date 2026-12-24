@@ -2752,9 +2752,10 @@ fn a_policys_rewrite_is_sent_once_however_often_its_event_is_delivered() {
 
 /// A policy hears nothing of what it sent, so a rewrite of its that fails is dead-lettered at the
 /// policy, in place of the message: once, however often an acknowledgement is lost, and without the
-/// input, which can be what the rewrite was to erase. What it sent next still arrives.
+/// input or the error, which can both quote what the rewrite was to erase. What it sent next still
+/// arrives.
 #[test]
-fn a_policys_failed_rewrite_is_dead_lettered_once_without_its_input() {
+fn a_policys_failed_rewrite_is_dead_lettered_once_and_quotes_nothing() {
     for seed in 0..5 {
         let memory = Memory::new(model_with_janitor(true));
         memory.set_limits(slow_pages()).unwrap();
@@ -2772,7 +2773,9 @@ fn a_policys_failed_rewrite_is_dead_lettered_once_without_its_input() {
         assert_eq!(letter.target, "Test.agg:Ledger/a", "seed {seed}");
         assert_eq!(letter.message["rewrite"], "Explode", "seed {seed}");
         assert_eq!(letter.message["input"], Json::Null, "seed {seed}");
-        assert!(letter.error.contains("a note holds"), "seed {seed}: {}", letter.error);
+        // The panic says "a note holds secret".
+        assert_eq!(letter.error, "Explode failed after 0 events: a handler panicked");
+        assert!(!format!("{letter:?}").contains("secret"), "seed {seed}: {letter:?}");
         assert_eq!(texts(&memory, "a").iter().filter(|text| text.is_null()).count(), 4);
     }
 }
@@ -2919,7 +2922,7 @@ fn a_story_fails_when_its_rewrite_does_not_finish() {
 
 /// A policy's rewrite that fails is a dead letter, and no story may end with one.
 #[test]
-#[should_panic(expected = "Explode failed: ")]
+#[should_panic(expected = "Explode failed after 0 events: a handler panicked")]
 fn a_story_fails_when_a_policys_rewrite_does() {
     Story::new(model_with_janitor(true))
         .given::<Ledger>("a", [written("secret 0")])

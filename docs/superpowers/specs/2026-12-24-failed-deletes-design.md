@@ -58,9 +58,14 @@ Alternatives:
 
 A policy keeps no state and hears no outcome, so it gets no handler. When its rewrite or delete ends
 failed, the transaction that removes the outbox row records a dead letter in its place: the rewrite's
-name, the instance and the error. It shows where dead letters are read, is logged, and fails a story.
+name, the instance, how many events it had passed on or changed, and why it stopped, in one of four
+fixed sentences. It shows where dead letters are read, is logged, and fails a story.
 
-- **The input is left out.** It can be the very text the rewrite was to erase, and dead letters are kept.
+- **The input and the error are left out.** Both can quote the very text to erase: a handler's panic, a
+  value that does not decode, a view key. A dead letter is kept and logged, and no later erasure reaches
+  it. The instance's own record of the rewrite holds the error for the retention window (30 days). Sent
+  again from a client or the admin routes, the rewrite answers with it. The first build kept the error
+  in the dead letter; the security review of the pull request found the leak.
 - **Nothing is sent again.** Someone sends the rewrite again, through a client or a run. Where that must
   be automatic, use a saga.
 - **Rejected commands stay as they are**: an answer, not a failure.
@@ -70,6 +75,7 @@ Alternative: leave it, and only document it, as now.
 ## Not in this change
 
 - A typed reason in `RewriteFailure`. A resend on a timer covers both causes, and `error` names them.
+  A saga should not keep `error` in its state, for the reason above; the docs say so.
 - Replaying a saga's or a policy's dead letters.
 - Outcomes dead-lettered before the upgrade. They stay dead letters.
 
@@ -79,8 +85,9 @@ Alternative: leave it, and only document it, as now.
 - `tests/undeclared.rs`: a rollback stops a saga's delete, and the handler hears it once, with the
   reason. The next delete waits for the consumer, then leaves no copy. A handler's bug stops one delete a
   minute, each heard, until it is fixed. A policy's stopped delete leaves one dead letter.
-- `tests/rewrites.rs`: a policy's failed rewrite leaves one dead letter, without the input, and what the
-  policy sent next still arrives. A story fails on it.
+- `tests/rewrites.rs`: a policy's failed rewrite leaves one dead letter, which quotes neither the input
+  nor the panic, and what the policy sent next still arrives. A story fails on it. A unit test gives each
+  way to stop its fixed sentence.
 - Failed deliveries and lost acknowledgements under four seeds, and a crash before and after every step
   of a stopped delete: each failure is told once.
 - Conformance: `a_failed_rewrite_is_heard_by_a_saga_and_dead_lettered_at_a_policy`. It uses a rewrite: the
@@ -88,9 +95,10 @@ Alternative: leave it, and only document it, as now.
   answered with the same message. It passes in memory and on workerd, calm and with 30 % of deliveries
   failed and 30 % of acknowledgements lost. The three rollback phases pass on workerd with the same
   faults.
-- Mutations: 8, each caught by a named test: a failure not heard, heard as done or heard twice; no dead
-  letter, one that keeps the input, and one kept from the log; a rejected command dead-lettered too; and
-  a handler named twice.
+- Mutations: 13, each caught by a named test: a failure not heard, heard as done or heard twice; no dead
+  letter, one that keeps the input or copies the error, and one kept from the log; each fixed sentence
+  not told apart, and a panic's text taken for another; a rejected command dead-lettered too; and a
+  handler named twice.
 - Docs: `concepts/sagas.mdx`, with a compiled saga that deletes again and gives up after five,
   `concepts/policies.mdx`, `concepts/rewriting-history.mdx`, `how-it-works/outbox-and-delivery.mdx`,
   `guides/testing-with-stories.mdx`, `guides/conformance.mdx`, and rustdoc.
