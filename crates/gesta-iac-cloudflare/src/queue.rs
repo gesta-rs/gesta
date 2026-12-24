@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::api::{Api, ApiError, Request, set};
-use crate::worker::{WorkerScript, tagged_scripts};
+use crate::worker::{WorkerScript, tagged_names};
 
 /// The longest queue name gesta derives.
 pub const MAX_QUEUE_NAME: usize = 63;
@@ -392,11 +392,7 @@ impl Provider<QueueConsumer> for QueueConsumers {
     /// the stage's Workers (by tags). The queue list carries each queue's consumers; a queue
     /// that leaves them out is asked.
     async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<QueueConsumer>>, ProviderError> {
-        let scripts: Vec<String> = tagged_scripts(&self.api, scope)
-            .await?
-            .iter()
-            .filter_map(|s| Some(s.get("id")?.as_str()?.to_owned()))
-            .collect();
+        let scripts = tagged_names(&self.api, scope).await?;
         let mut found = Vec::new();
         for queue in self.api.list(&Request::get("/queues")).await? {
             let Some(attrs) = queue_attrs(&queue) else { continue };

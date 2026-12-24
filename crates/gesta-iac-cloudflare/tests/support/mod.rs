@@ -72,8 +72,15 @@ pub fn token_key() -> gesta_iac::Secret {
     gesta_iac::Secret::new("GESTA_TOKEN_KEY", TOKEN_KEY)
 }
 
+/// A Worker: what the Workers API holds of it (`id`, `tags`, `observability`, `workers_dev`), and
+/// the version it serves. One made by `POST /workers/workers` has no version yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
+    /// The Worker's id: a new one each time a Worker is made under the name.
+    pub id: String,
+    /// The id of the version it serves, and how many versions it has had.
+    pub version: Option<String>,
+    pub number: u64,
     pub main: String,
     pub modules: BTreeMap<String, String>,
     pub bindings: Vec<Json>,
@@ -81,6 +88,8 @@ pub struct Script {
     pub exports: Json,
     pub secrets: BTreeSet<String>,
     pub workers_dev: bool,
+    /// Whether each version has a preview URL on workers.dev.
+    pub previews: bool,
     pub tags: Vec<String>,
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
@@ -92,12 +101,16 @@ impl Script {
     /// A script uploaded outside gesta: one module, no bindings, tagged with `tags`.
     pub fn outside(tags: &[&str]) -> Self {
         Self {
+            id: "worker-outside".into(),
+            version: Some("version-outside".into()),
+            number: 1,
             main: "index.js".into(),
             modules: BTreeMap::from([("index.js".into(), "export default {}".into())]),
             bindings: Vec::new(),
             exports: Json::Null,
             secrets: BTreeSet::new(),
             workers_dev: false,
+            previews: false,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             compatibility_date: "2025-01-01".into(),
             compatibility_flags: Vec::new(),
@@ -261,6 +274,9 @@ pub struct Cloudflare {
     /// Uploads binding a KV namespace that are refused (10041) as if a namespace just made
     /// were not visible yet, counting down.
     pub kv_lag: Cell<u32>,
+    /// Deletes of a Worker that are refused (10064) as if a queue consumer just removed were
+    /// still detaching, counting down.
+    pub detaching: Cell<u32>,
     pub zones: RefCell<Zones>,
     /// Route id → route.
     pub routes: RefCell<BTreeMap<String, Route>>,
@@ -280,6 +296,8 @@ pub struct Cloudflare {
     pub requests: RefCell<Vec<String>>,
     /// Fail the request with this index (0-based, counting every request).
     fault: Cell<Option<(usize, When)>>,
+    /// A fault for the next request whose line starts with this.
+    fault_on: RefCell<Option<(String, When)>>,
     /// Answer the next this-many requests with 429.
     pub throttle: Cell<u32>,
     pub slept: RefCell<Vec<Duration>>,
@@ -321,8 +339,15 @@ impl Cloudflare {
         self.fault.set(Some((request, when)));
     }
 
+    /// Fail the next request whose line (`"POST /workers/workers/x/versions"`) starts with
+    /// `request`.
+    pub fn fail_on(&self, request: &str, when: When) {
+        *self.fault_on.borrow_mut() = Some((request.to_owned(), when));
+    }
+
     pub fn calm(&self) {
         self.fault.set(None);
+        *self.fault_on.borrow_mut() = None;
     }
 
     pub fn request_count(&self) -> usize {
@@ -759,28 +784,93 @@ impl Cloudflare {
                 }
             }
             (Method::Put, ["workers", "scripts", name]) => self.upload(name, request),
-            (Method::Delete, ["workers", "scripts", name]) => {
-                if !self.scripts.borrow().contains_key(*name) {
-                    return not_found(10007, "script");
+            (Method::Delete, ["workers", "scripts", name]) => self.delete_worker(name),
+            (Method::Get, ["workers", "scripts", name, "deployments"]) => {
+                match self.scripts.borrow().get(*name) {
+                    Some(script) => Ok(json!({ "deployments": deployments_json(script) })),
+                    None => not_found(10007, "script"),
                 }
-                if self.consumers.borrow().values().any(|c| c.script == *name) {
-                    return bad(10064, "script is a queue consumer");
+            }
+            (Method::Get, ["workers", "workers"]) => Ok(Json::Array(
+                self.scripts.borrow().iter().map(|(name, s)| worker_json(name, s)).collect(),
+            )),
+            (Method::Post, ["workers", "workers"]) => {
+                let name = body["name"].as_str().unwrap_or_default().to_owned();
+                if name.is_empty() {
+                    return bad(10021, "a Worker needs a name");
                 }
-                // The account deletes a Worker's routes and detaches its hostnames with it
-                // (M24, live, with `force`).
-                self.routes.borrow_mut().retain(|_, r| r.script.as_deref() != Some(*name));
-                let mut dns = self.dns.borrow_mut();
-                self.domains.borrow_mut().retain(|_, d| {
-                    let kept = d.service != *name;
-                    if !kept {
-                        dns.remove(&d.hostname);
+                if self.scripts.borrow().contains_key(&name) {
+                    // (M24.1, live: 409.)
+                    return Err(refusal(409, 10040, "a Worker with this name already exists"));
+                }
+                let mut script = Script {
+                    id: format!("worker-{}", self.request_count()),
+                    version: None,
+                    number: 0,
+                    main: String::new(),
+                    modules: BTreeMap::new(),
+                    bindings: Vec::new(),
+                    exports: Json::Null,
+                    secrets: BTreeSet::new(),
+                    workers_dev: false,
+                    previews: false,
+                    tags: Vec::new(),
+                    compatibility_date: String::new(),
+                    compatibility_flags: Vec::new(),
+                    observability: false,
+                    etag: format!("etag-{}", self.request_count()),
+                };
+                patch_worker(&mut script, &body);
+                let answer = worker_json(&name, &script);
+                self.scripts.borrow_mut().insert(name, script);
+                Ok(answer)
+            }
+            (Method::Get, ["workers", "workers", key]) => {
+                match self.worker_named(key).and_then(|n| {
+                    self.scripts.borrow().get(&n).map(|script| worker_json(&n, script))
+                }) {
+                    Some(worker) => Ok(worker),
+                    None => not_found(10007, "Worker"),
+                }
+            }
+            // A merge: what the body leaves out stays (M24.1, live).
+            (Method::Patch, ["workers", "workers", key]) => {
+                let Some(name) = self.worker_named(key) else {
+                    return not_found(10007, "Worker");
+                };
+                let mut scripts = self.scripts.borrow_mut();
+                let Some(script) = scripts.get_mut(&name) else {
+                    return not_found(10007, "Worker");
+                };
+                patch_worker(script, &body);
+                Ok(worker_json(&name, script))
+            }
+            (Method::Delete, ["workers", "workers", key]) => match self.worker_named(key) {
+                Some(name) => self.delete_worker(&name),
+                None => not_found(10007, "Worker"),
+            },
+            (Method::Post, ["workers", "workers", key, "versions"]) => {
+                let Some(name) = self.worker_named(key) else {
+                    return not_found(10007, "Worker");
+                };
+                self.version(&name, request, &body)
+            }
+            (Method::Get, ["workers", "workers", key, "versions", version]) => {
+                let Some(name) = self.worker_named(key) else {
+                    return not_found(10007, "Worker");
+                };
+                let scripts = self.scripts.borrow();
+                // Only the version it serves is kept.
+                match scripts.get(&name).filter(|s| {
+                    s.version.as_deref().is_some_and(|v| v == *version || *version == "latest")
+                }) {
+                    Some(script) => Ok(version_json(&name, script, &self.namespaces.borrow())),
+                    // (M24.1, live: a Worker with no version answers 10222 for its latest.)
+                    None if *version == "latest" && scripts.contains_key(&name) => {
+                        not_found(10222, "version")
                     }
-                    kept
-                });
-                drop(dns);
-                self.scripts.borrow_mut().remove(*name);
-                self.namespaces.borrow_mut().drop_script(name);
-                Ok(Json::Null)
+                    None => not_found(10007, "version"),
+                }
             }
             (Method::Post, ["workers", "scripts", name, "subdomain"]) => {
                 let mut scripts = self.scripts.borrow_mut();
@@ -1459,6 +1549,48 @@ impl Cloudflare {
         self.scripts.borrow().values().any(|s| s.bindings.iter().any(&matches))
     }
 
+    /// The name of the Worker `key` names, by name or by id.
+    fn worker_named(&self, key: &str) -> Option<String> {
+        let scripts = self.scripts.borrow();
+        if scripts.contains_key(key) {
+            return Some(key.to_owned());
+        }
+        scripts.iter().find(|(_, s)| s.id == key).map(|(name, _)| name.clone())
+    }
+
+    /// Deletes a Worker with its versions and its Durable Object namespaces, as either API does
+    /// with `force`.
+    fn delete_worker(&self, name: &str) -> Answer {
+        if !self.scripts.borrow().contains_key(name) {
+            return not_found(10007, "script");
+        }
+        let detaching = self.detaching.get() > 0;
+        if detaching {
+            self.detaching.set(self.detaching.get() - 1);
+        }
+        if detaching || self.consumers.borrow().values().any(|c| c.script == name) {
+            // (M24.1, live: 403 from the Workers API too.)
+            return Err(refusal(403, 10064, "script is a queue consumer"));
+        }
+        // The account deletes a Worker's routes and detaches its hostnames with it
+        // (M24, live, with `force`).
+        self.routes.borrow_mut().retain(|_, r| r.script.as_deref() != Some(name));
+        let mut dns = self.dns.borrow_mut();
+        self.domains.borrow_mut().retain(|_, d| {
+            let kept = d.service != name;
+            if !kept {
+                dns.remove(&d.hostname);
+            }
+            kept
+        });
+        drop(dns);
+        self.scripts.borrow_mut().remove(name);
+        self.namespaces.borrow_mut().drop_script(name);
+        Ok(Json::Null)
+    }
+
+    /// The scripts API's upload: it makes the Worker if there is none, sets its tags and
+    /// observability, and keeps the secrets it leaves out.
     fn upload(&self, name: &str, request: &Request) -> Answer {
         let Body::Multipart(parts) = &request.body else { return bad(10021, "expected multipart") };
         let Some(metadata) = parts.iter().find(|p| p.name == "metadata") else {
@@ -1466,12 +1598,46 @@ impl Cloudflare {
         };
         let metadata: Json = serde_json::from_slice(&metadata.bytes)
             .map_err(|e| refusal(400, 10021, e.to_string()))?;
-        let main = metadata["main_module"].as_str().unwrap_or_default().to_owned();
         let modules: BTreeMap<String, String> = parts
             .iter()
             .filter(|p| p.name != "metadata")
             .map(|p| (p.name.clone(), String::from_utf8_lossy(&p.bytes).into_owned()))
             .collect();
+        self.install(name, &metadata, modules, false)
+    }
+
+    /// The Workers API's version: JSON, its modules as base64. The Worker must exist. Its
+    /// bindings are the whole set, so a secret it leaves out is dropped (M24.1, live). Only
+    /// `deploy=true` is modelled: a version that is not deployed is not reconciled (M24.1, live),
+    /// and gesta never posts one.
+    fn version(&self, name: &str, request: &Request, body: &Json) -> Answer {
+        if !request.query.iter().any(|(key, value)| key == "deploy" && value == "true") {
+            return bad(10021, "the fake account takes a version only with deploy=true");
+        }
+        let mut modules = BTreeMap::new();
+        for module in body["modules"].as_array().into_iter().flatten() {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(module["content_base64"].as_str().unwrap_or_default())
+                .map_err(|e| refusal(400, 10021, format!("content_base64: {e}")))?;
+            modules.insert(
+                module["name"].as_str().unwrap_or_default().to_owned(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            );
+        }
+        self.install(name, body, modules, true)
+    }
+
+    /// Checks an upload's bindings, applies its `exports` map and stores it as the version the
+    /// Worker serves. `versioned` is the Workers API's way; otherwise the scripts API's.
+    fn install(
+        &self,
+        name: &str,
+        metadata: &Json,
+        modules: BTreeMap<String, String>,
+        versioned: bool,
+    ) -> Answer {
+        let main = metadata["main_module"].as_str().unwrap_or_default().to_owned();
         if !modules.contains_key(&main) {
             return bad(10021, format!("main module {main} is not among the parts"));
         }
@@ -1537,7 +1703,7 @@ impl Cloudflare {
                 _ => {}
             }
         }
-        let (namespaces, reconciliation) = self.reconcile(name, &main, &modules, &metadata)?;
+        let (namespaces, reconciliation) = self.reconcile(name, &main, &modules, metadata)?;
         // Each Durable Object binding names a class its host owns once the map is applied.
         for binding in bindings.iter().filter(|b| b["type"] == "durable_object_namespace") {
             let class = binding["class_name"].as_str().unwrap_or_default();
@@ -1546,11 +1712,14 @@ impl Cloudflare {
                 return bad(10061, format!("{host} has no Durable Object namespace for {class}"));
             }
         }
+        let namespaces_now = namespaces.clone();
         *self.namespaces.borrow_mut() = namespaces;
         let mut scripts = self.scripts.borrow_mut();
         let existing = scripts.get(name);
-        // Secrets the upload leaves out are kept.
-        secrets.extend(existing.map(|s| s.secrets.clone()).unwrap_or_default());
+        if !versioned {
+            // Secrets the scripts upload leaves out are kept.
+            secrets.extend(existing.map(|s| s.secrets.clone()).unwrap_or_default());
+        }
         let workers_dev = existing.is_some_and(|s| s.workers_dev);
         let strings = |field: &str| -> Vec<String> {
             metadata[field]
@@ -1562,26 +1731,39 @@ impl Cloudflare {
                 .collect()
         };
         let etag = format!("etag-{}", self.request_count());
-        scripts.insert(
-            name.to_owned(),
-            Script {
-                main,
-                modules,
-                bindings: bindings.clone(),
-                exports: metadata["exports"].clone(),
-                secrets,
-                workers_dev,
-                tags: strings("tags"),
-                compatibility_date: metadata["compatibility_date"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-                compatibility_flags: strings("compatibility_flags"),
-                observability: metadata["observability"]["enabled"].as_bool().unwrap_or(false),
-                etag: etag.clone(),
-            },
-        );
-        let mut answer = json!({ "id": name, "etag": etag });
+        let version = format!("version-{}", self.request_count());
+        // The Worker holds its tags and observability: a version changes neither.
+        let (tags, observability) = match existing.filter(|_| versioned) {
+            Some(worker) => (worker.tags.clone(), worker.observability),
+            None => {
+                (strings("tags"), metadata["observability"]["enabled"].as_bool().unwrap_or(false))
+            }
+        };
+        let script = Script {
+            id: existing
+                .map_or_else(|| format!("worker-{}", self.request_count()), |s| s.id.clone()),
+            version: Some(version.clone()),
+            number: existing.map_or(0, |s| s.number) + 1,
+            main,
+            modules,
+            bindings: bindings.clone(),
+            exports: metadata["exports"].clone(),
+            secrets,
+            workers_dev,
+            // A version leaves a Worker's preview URLs as they are.
+            previews: existing.is_some_and(|s| s.previews),
+            tags,
+            compatibility_date: metadata["compatibility_date"].as_str().unwrap_or_default().into(),
+            compatibility_flags: strings("compatibility_flags"),
+            observability,
+            etag: etag.clone(),
+        };
+        let mut answer = if versioned {
+            version_json(name, &script, &namespaces_now)
+        } else {
+            json!({ "id": name, "etag": etag })
+        };
+        scripts.insert(name.to_owned(), script);
         if let Some(reconciliation) = reconciliation {
             answer["exports_reconciliation"] = reconciliation;
         }
@@ -1664,6 +1846,69 @@ fn settings_json(name: &str, script: &Script, namespaces: &Namespaces) -> Json {
         "usage_model": "standard",
         "logpush": false,
     })
+}
+
+/// A Worker as the Workers API reports it.
+fn worker_json(name: &str, script: &Script) -> Json {
+    json!({
+        "id": script.id,
+        "name": name,
+        "tags": script.tags,
+        "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
+        "subdomain": { "enabled": script.workers_dev, "previews_enabled": script.previews },
+        "logpush": false,
+        "tail_consumers": [],
+    })
+}
+
+/// What a create or a `PATCH` of a Worker sets: only what the body holds.
+fn patch_worker(script: &mut Script, body: &Json) {
+    if let Some(tags) = body["tags"].as_array() {
+        script.tags = tags.iter().filter_map(Json::as_str).map(str::to_owned).collect();
+    }
+    if let Some(enabled) = body["observability"]["enabled"].as_bool() {
+        script.observability = enabled;
+    }
+    if let Some(enabled) = body["subdomain"]["enabled"].as_bool() {
+        script.workers_dev = enabled;
+    }
+    if let Some(enabled) = body["subdomain"]["previews_enabled"].as_bool() {
+        script.previews = enabled;
+    }
+}
+
+/// The version a Worker serves, as a version read reports it: its bindings as the settings
+/// spell them, and no flags as `null` (M24.1, live).
+fn version_json(name: &str, script: &Script, namespaces: &Namespaces) -> Json {
+    let settings = settings_json(name, script, namespaces);
+    let flags = match script.compatibility_flags.as_slice() {
+        [] => Json::Null,
+        flags => json!(flags),
+    };
+    json!({
+        "id": script.version,
+        "number": script.number,
+        "source": "api",
+        "main_module": script.main,
+        "bindings": settings["bindings"],
+        "compatibility_date": script.compatibility_date,
+        "compatibility_flags": flags,
+        "exports": script.exports,
+    })
+}
+
+/// A Worker's deployments, the active one first: one, at 100%, once it has a version.
+fn deployments_json(script: &Script) -> Vec<Json> {
+    let version = script.version.iter();
+    version
+        .map(|id| {
+            json!({
+                "id": format!("deployment-{id}"),
+                "strategy": "percentage",
+                "versions": [{ "version_id": id, "percentage": 100 }],
+            })
+        })
+        .collect()
 }
 
 /// A config as a create or update body describes it. Caching is held as Cloudflare holds it:
@@ -1801,7 +2046,12 @@ impl Transport for Fake {
         let cloud = &self.0;
         let index = cloud.request_count();
         cloud.requests.borrow_mut().push(format!("{} {}", request.method, request.path));
-        let fault = cloud.fault.get().filter(|(at, _)| *at == index).map(|(_, when)| when);
+        let line = format!("{} {}", request.method, request.path);
+        let named = cloud.fault_on.borrow().as_ref().is_some_and(|(at, _)| line.starts_with(at));
+        let named =
+            if named { cloud.fault_on.borrow_mut().take().map(|(_, when)| when) } else { None };
+        let fault =
+            cloud.fault.get().filter(|(at, _)| *at == index).map(|(_, when)| when).or(named);
         let answer = if cloud.throttle.get() > 0 {
             cloud.throttle.set(cloud.throttle.get() - 1);
             Ok(Response {

@@ -112,9 +112,9 @@ only a deploy from the source can put back a Worker uploaded outside gesta.
 
 A resource's attributes are a record of what the cloud reported after the last deploy, not only
 its ids. A read right after a deploy equals them exactly. A Cloudflare Worker's attributes include
-its bindings, compatibility settings, tags and etag, so code uploaded by anyone else shows as a
-changed `etag`. Each provider's page lists its attributes, and the ones it cannot observe, under
-[Providers](/reference/providers/worker-script/).
+its bindings, compatibility settings, tags and the version it serves, so code uploaded by anyone
+else shows as a changed `version_id`. Each provider's page lists its attributes, and the ones it
+cannot observe, under [Providers](/reference/providers/worker-script/).
 
 A route's attributes include its pattern, so a route whose pattern was edited in the dashboard
 is drifted, and a deleted one missing. A route pointed at another Worker, or a custom domain's

@@ -215,3 +215,88 @@ Consequences for M15:
 5. The bank Worker grows by about 440 KB.
 6. For the real account: what Hyperdrive answers when the origin is down, whether connections past 6 wait,
    and SCRAM against Neon through Hyperdrive.
+
+## M24.1: `WorkerScript` on the Workers API ✅ (real account)
+
+Run twice on 2026-12-23 on the real account, with compatibility date 2026-11-01. The spike was the ignored
+test `the_workers_api_carries_what_the_scripts_upload_does` in `crates/gesta-iac-cloudflare/tests/live.rs`,
+in the commit before M24.1's. M24.1 moved the provider and removed it: the live suite now does the same.
+It deployed the live suite's counter Worker (JavaScript, one SQLite Durable Object class, one secret) with
+`WorkerScript` as 0.2 uploaded (0.3 does the same), then sent plain requests to the Workers API. For the class lifecycle
+it wrapped the transport: each multipart `PUT /workers/scripts/{name}` gesta sent went out as
+`POST /workers/workers` (once) and `POST /workers/workers/{name}/versions?deploy=true`, with the same
+bindings and the same `exports` map. Each run took under 50 s, wrote under 20 Durable Object rows and left
+nothing behind.
+
+The spec's eight questions (`docs/superpowers/specs/2026-12-23-m24-cloudflare-coverage-design.md`, Part 2):
+
+1. **A Worker the scripts API made is a Worker of the Workers API.** `GET /workers/workers/{name}` and
+   `GET /workers/workers/{id}` both answer it, with its five `gesta:*` tags, its `subdomain`
+   (`enabled`, `previews_enabled`, `url`, `preview_url_suffix`) and its `observability`. The scripts
+   upload had left version 1, deployed. A version posted with `deploy=true` is serving within seconds;
+   the deployment lists it; the counter kept its count and its namespace id.
+2. **A version with `deploy=true` applies an `exports` map as the scripts upload does.** Every upload of
+   M17's lifecycle went through as a version, in the same number of deploys: a first upload that makes a
+   class and binds it (`created`), an aliased rename (`renamed`, then `stale_tombstone` and
+   `removable_entries`), a transfer (`transfer_pending`, `transferred` with phase `committed`,
+   `transfer_receive_cleanup_complete`) and a delete (`deleted`). The counter counted on through the
+   rename and the transfer. `exports_reconciliation` comes back at `result.exports_reconciliation`, with
+   the fields and scenario names the scripts upload answers. A refusal is still 400 with code 100402
+   and one error per scenario.
+3. **A secret a version leaves out is dropped.** The scripts upload keeps it. A version's bindings are
+   the whole set, so no `DELETE …/secrets/{name}` is needed after an upload, and every version must
+   carry every secret.
+4. **A version's JSON body takes the bank's size.** 2,001,477 bytes of JSON (a 1.5 MB module as base64)
+   was accepted.
+5. **`PATCH /workers/workers/{name}` changes only what it sends**, and tags survive a version. The
+   scripts API's settings report the same tags and observability afterwards, and the scripts list
+   still holds the Worker with an etag.
+6. **A version read reports each Durable Object binding's `namespace_id`.** A `secret_text` binding
+   comes back as its name and type only. A version also holds `number`, `source`, `exports`, `urls`
+   and `startup_time_ms`.
+7. **The scripts upload still works over a Worker the Workers API has versioned.** gesta's own upload
+   went through afterwards, the counter kept its count and its namespace id, and `drift` reported
+   nothing. So a stage can move back to 0.3.x or earlier.
+8. **A delete while a queue consumes the Worker is still refused**: 403 with code 10064 from
+   `DELETE /workers/workers/{name}?force=true`. Once the consumer was detached, the first retry
+   succeeded.
+
+What the questions did not ask:
+
+- **Reconciliation happens at the deployment, not at the version.** A version with no `exports`, posted
+  to a Worker that has a class, was accepted without `deploy=true` (it became version 2) and refused
+  with it: 100402, `provisioned_class_missing_from_config`. A version that is not deployed proves
+  nothing about its classes.
+- **A Worker made by `POST /workers/workers` with tags is visible to the scripts API** at once: its
+  settings report the tags, which is how `WorkerScript`'s read claimed it for the second upload, and
+  `POST /workers/scripts/{name}/subdomain` enabled workers.dev for it.
+- **`POST /workers/workers` and the first version are two requests.** Between them the Worker exists
+  with its tags and no version. `DELETE /workers/scripts/{name}?force=true` removed a Worker made this
+  way from both listings.
+- The docs' warnings did not hold: a version did change a Durable Object class, and a Durable Object
+  binding was accepted in the first version, in the request that created its class.
+
+A second test, `a_version_carries_every_binding`, ran once the same day for the bindings the first left
+out: a D1 database, a queue, an R2 bucket, a KV namespace, a text and a secret, deployed by
+`WorkerScript` through the same transport. It took 21 s and wrote no Durable Object rows.
+
+- **A version takes each binding as gesta spells it today**: `d1` with `database_id`, `queue` with
+  `queue_name`, `r2_bucket` with `bucket_name`, `kv_namespace` with `namespace_id`, `plain_text` and
+  `secret_text` with `text`. The Worker used each one: a D1 query, a KV read, an R2 head.
+- **A version read reports bindings exactly as the scripts API's settings do.** A `d1` binding comes
+  back with both `id` and `database_id`; a secret with its name and type. `drift`, which still read
+  through the settings, reported nothing.
+- **A read's bindings can be sent back.** A version posted with them (and the secret's text) deployed
+  and served.
+- A Worker with no class sends no `exports`, and its answer holds no `exports_reconciliation`.
+  `compatibility_flags` reads as `null` when there are none, and `modules` only with `include=modules`.
+- An update and an unchanged plan behaved as they do on the scripts upload: one new version, then
+  nothing to do.
+
+M24.1's live suite added, with the provider on the Workers API: a version carries a
+`secrets_store_secret` binding; a read of a Worker that does not exist, and of its deployments, is 404
+with code 10007; a Worker with no version lists no deployments, and its `versions/latest` is 404 with
+code 10222; a `PATCH` of `tags` or of `subdomain` changes only that. Not covered: a Hyperdrive binding
+in a version.
+
+M24.1 goes ahead.

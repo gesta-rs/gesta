@@ -115,8 +115,7 @@ fn an_upload_waits_for_a_namespace_just_made_to_be_visible() {
     let (_, report) = run(&world.engine(), Some(&worker_only)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
     assert_eq!(two_seconds(&world.cloud), 3, "{:?}", world.cloud.slept.borrow());
-    let uploads =
-        world.cloud.requests.borrow().iter().filter(|r| r.starts_with("PUT /workers/")).count();
+    let uploads = world.cloud.requests.borrow().iter().filter(|r| r.ends_with("/versions")).count();
     assert_eq!(uploads, 4);
 }
 

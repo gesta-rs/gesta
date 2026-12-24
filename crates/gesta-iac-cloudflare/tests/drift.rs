@@ -127,10 +127,11 @@ const CHANGES: &[Change] = &[
     Change {
         what: "code uploaded outside gesta",
         fqn: "worker",
-        paths: &["etag"],
+        paths: &["version_id"],
         make: |cloud| {
             edit_script(cloud, |script| {
                 script.modules.insert(script.main.clone(), "export default { hotfix: 1 }".into());
+                script.version = Some("version-outside".into());
                 script.etag = "etag-outside".into();
             });
         },
