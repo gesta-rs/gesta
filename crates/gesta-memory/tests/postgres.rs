@@ -12,7 +12,7 @@ use std::{sync::Barrier, thread};
 use gesta_core::{
     Address, Aggregate, Binding, Command, Cx, DELETE_REWRITE, Effects, Envelope, Event, Handles,
     Model, Policy, PolicyOf, Projection, ProjectionOf, RewriteOf, SendMeta, Sql, SqlArg, StreamId,
-    bindings::Postgres,
+    View, ViewOf, bindings::Postgres,
 };
 use gesta_host::{
     CommandRequest, CommandResponse, DomainExt, Limits, RewriteRequest, RewriteResponse, Token,
@@ -377,6 +377,77 @@ fn a_rewrite_postgres_applied_already_and_sent_again_is_a_duplicate_not_a_refusa
     assert_eq!(dead(&memory, "a"), 0);
     let totals = rows(&memory, "SELECT stream, total FROM totals ORDER BY stream");
     assert_eq!(totals, [json!({"stream": "a", "total": 0})]);
+}
+
+/// A view a rollback removes while a delete runs.
+struct Late;
+
+impl View for Late {
+    const NAME: &'static str = "Late";
+    type State = i64;
+
+    fn initial(_: &str) -> i64 {
+        0
+    }
+}
+
+impl ViewOf<Tally> for Late {
+    fn evolve(total: &mut i64, e: &Envelope<Added>) {
+        *total += e.event.n;
+    }
+}
+
+/// [`deletable`], with [`Late`] or before it.
+fn deletable_and(late: bool) -> Model {
+    let builder = Model::builder("Test")
+        .aggregate::<Tally>(|a| a.handles::<Add>().deletable())
+        .projection::<Ledger>(|p| p.of::<Tally>().rewrites::<Tally>());
+    let builder = match late {
+        true => builder.view::<Late>(|v| v.of::<Tally>().keyed_by_source()),
+        false => builder,
+    };
+    builder.build().unwrap()
+}
+
+/// A rollback stops a delete after its first page, and the tally keeps its events. The next delete
+/// sends them all again; the ledger, which applies differences, takes each out once.
+#[test]
+fn a_delete_sent_again_after_one_that_stopped_takes_nothing_out_twice() {
+    let _server = server();
+    for lost in [0.0, 0.5] {
+        let memory = Memory::new(deletable_and(true));
+        let limits = Limits { segment_rows: 2, archive_keep: 1_000, ..Limits::default() };
+        memory.set_limits(Limits { refold_pages: 1, ..limits }).unwrap();
+        for n in 1..=6 {
+            add(&memory, "a", n);
+        }
+        memory.settle().unwrap();
+        memory.set_fault_targets(["pg:"]);
+        memory.set_faults(Faults { lose_ack: lost, seed: 3, ..Faults::default() });
+        let tally = Address::aggregate("Tally", "a");
+        let delete = |id: &str| {
+            let (id, rewrite) = (id.into(), DELETE_REWRITE.into());
+            RewriteRequest { id, rewrite, input: json!(null) }
+        };
+        memory.rewrite(&tally, &delete("d1")).unwrap();
+        memory.alarm(&tally).unwrap();
+        memory.upgrade(deletable_and(false));
+        memory.settle_for(600_000).unwrap();
+        let answer = memory.rewrite(&tally, &delete("d1")).unwrap();
+        assert!(matches!(answer, RewriteResponse::Failed { changed: 2, .. }), "{answer:?}");
+        let total = || rows(&memory, "SELECT total FROM totals WHERE stream = 'a'");
+        assert_eq!(total(), [json!({ "total": 18 })], "the first page's events are out");
+
+        memory.upgrade(deletable_and(true));
+        memory.settle().unwrap();
+        let answer = memory.rewrite_waiting(&tally, &delete("d2")).unwrap();
+        assert!(matches!(answer, RewriteResponse::Done { .. }), "{answer:?}");
+        memory.settle().unwrap();
+        assert_eq!(total(), [json!({ "total": 0 })], "each event taken out once");
+        let left = rows(&memory, "SELECT COUNT(*) AS rows FROM ledger WHERE stream = 'a'");
+        assert_eq!(left, [json!({ "rows": 0 })]);
+        assert_eq!(dead(&memory, "a"), 0);
+    }
 }
 
 #[test]

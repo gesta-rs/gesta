@@ -29,6 +29,20 @@ A resend of the rewrite id answers from the row. The input is blanked when the r
 which a resend is compared by the rewrite's name only. Rows are kept for the receipt retention
 window, then pruned with receipts.
 
+## Before it starts
+
+The instance's events are the only way to their copies: which keys hold one, the consumer's own
+`keys` says, from the event. So a rewrite is refused with `503 Undeclared` while a consumer is **out
+of reach**, before anything is recorded:
+
+- the instance has a cursor for it, and the build does not declare that it reads the aggregate;
+- the model has not retired it;
+- it was sent an event past the instance's floor and past the base it started from, or it is a
+  [holder](/how-it-works/compaction/#recalls) of events a compaction removed.
+
+A consumer that heard a delete sits at the floor, and one that was sent nothing yet at its base: neither
+holds anything.
+
 ## The hold
 
 From acceptance until `done` or `failed`, the instance refuses commands, records, decisions'
@@ -66,9 +80,27 @@ The `rewrite` job runs on the alarm, in position order up to `through`:
 5. **Done.** The receipt is `{stream, rewrite_id, changed, token}`.
 
 A history that is all local and fits one page, with copies that fit one page, runs inside the
-request: steps 2 to 5 in one go, answering `200`. A rewrite sent by a policy, a saga or a run never
+request: steps 2 to 5 in one go, answering `200`.
+
+Each step of history first asks again whether a consumer is out of reach, since a rollback may have
+come since the last. If one is, the rewrite stops there: the copies step and the refold still run for
+the pages it changed, and it ends `failed`.
+
+A rewrite sent by a policy, a saga or a run never
 runs inline: a handler that panicked there would fail the delivery until it was dead-lettered,
 where in the background it fails the rewrite.
+
+## A delete that stops
+
+A delete drops the instance's events in its last transaction, once every consumer has been sent
+word of every one. A delete that stops at a page, for a consumer out of reach or a handler that
+panicked, never gets there. It ends `failed`, and the instance keeps its events, state, receipts and
+own subject. The next delete sends every notice again. A view key drops what it still has. A
+projection's batches meet a [fence](#projections) every delete shares.
+
+`through` moves back to the last event the delete told of, so the copies step drops the copies of
+those events, and any later one is still delivered. `gesta_meta.rewrites` rises all the same: a merging
+key that heard a notice waits for a pull answer that counts it.
 
 ## Generations
 
@@ -127,6 +159,11 @@ by the same generation swap and garbage queue as the source, then refolds into
 records each rewrite it covered in `gesta_rewritten_at`. Notices that arrive during a pass join the
 next one.
 
+No notice is given up on. One to a key that cannot be reached is sent until it is taken, whatever
+`max_attempts` says. One to a consumer this build no longer declares waits in its lane, from 1 s to
+5 min between tries, until a build declares or retires it. The same goes for a projection's batches
+and a handler's entries below.
+
 A merging key keeps the ordinal of the last notice each feed's source sent. It drops a pull
 answer from before that rewrite, and pulls again.
 
@@ -137,6 +174,10 @@ dropped or deleted event) and stages `Message::RewriteProject { projection, sour
 statements }` in the projection's lane. D1 fences it in `gesta_rewritten (projection, stream, seq,
 rewrite)`: a second insert fails the batch, and the lane drops what is already applied and applies
 the rest, as for the event fence.
+
+For a delete, `rewrite` is `~delete` rather than the delete's id. An event is dropped once, however
+many deletes it takes, and a handler may apply a difference. Once that row is there, the fence refuses
+every later batch of the event, a delete's or a rewrite's.
 
 Exactly one of two things reaches D1 for each changed event:
 
@@ -174,7 +215,8 @@ listings, and relays the pass to its children and listed instances. Each instanc
 rewrite under the reserved id `~run:{Rewrite}.{run}` and reports to its node when the rewrite ends;
 reports add up to the run, with each failed instance's error, the first 20 kept. An instance busy
 with another rewrite, a refold or a decision defers the pass without counting an attempt. One this
-build cannot rewrite (the rewrite or its input unknown to it) is reported failed.
+build cannot rewrite (the rewrite or its input unknown to it, or a consumer out of reach) is reported
+failed.
 
 The run object needs the input only to send its pass. It keeps its plan with the input replaced by
 a SHA-256 fingerprint (`Plan::kept`), enough to refuse other input with `409`, and its status
@@ -245,8 +287,13 @@ in plain text.
 - **The explorer** races commands, decisions, deliveries, backfills and runs against rewrites,
   checking after every step that nothing commits during the hold and, once settled, that views and
   D1 equal a replay of the rewritten history.
+- **Missing consumers** (`gesta-memory/tests/undeclared.rs`): every kind of consumer, rolled back past
+  before a rewrite, after every alarm of one, and before its notices are delivered; crashes before
+  and after every step of a rewrite and a delete that a rollback stops; and the explorer racing an
+  instance's upgrade against its rewrite. Whenever one answers done, no copy is left.
 - **Conformance** scenarios run a field cleared, events dropped, a delete, a policy's delete and a
-  saga's rewrite then delete, in memory and over HTTP.
+  saga's rewrite then delete, in memory and over HTTP. A scenario of its own rolls the Worker back past
+  a view.
 - **Mutation checks**: the swap before the put, a garbage row removed before its delete succeeds,
   commands accepted during the hold, a dropped event read as a gap, and the keys check removed are
   each caught by named tests.

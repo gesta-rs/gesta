@@ -51,6 +51,16 @@ pub enum Cursor {
     Live { seq: u64 },
 }
 
+impl Cursor {
+    /// The last position the route may have been sent.
+    pub(super) fn sent(self) -> u64 {
+        match self {
+            Cursor::Lagging { through } => through,
+            Cursor::Holding { seq } | Cursor::Live { seq } => seq,
+        }
+    }
+}
+
 /// What one discovery step did ([`Object::discover`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DiscoverStep {

@@ -147,10 +147,11 @@ recall it cannot take, as it does at any entry.
 A projection's `recall` runs at the instance. If it panics, the rewrite ends failed, and every
 other holder is still told.
 
-A rewrite also ends failed if this build does not declare a holder, or declares no compaction for an
-instance whose keeper has pages. The error names it. A retired holder is passed over. A failed
-delete still empties the instance, and keeps `gesta_holders`. Send the rewrite or delete again under
-a new id, from a build that declares the holder, and it reaches the copies left.
+A rewrite is [refused](/how-it-works/rewriting/#before-it-starts) while this build does not declare a
+holder. A retired holder is passed over. If a rollback comes once the rewrite runs, or the build
+declares no compaction for an instance whose keeper has pages, it ends failed, naming what it could
+not tell. A failed delete keeps the instance's events and `gesta_holders`. Send the rewrite or delete
+again under a new id, from a build that declares the holder, and it reaches the copies left.
 
 A [rewrite run](/how-it-works/rewriting/#runs) still reaches an instance only through the
 directory's pass. The run skips an instance listed late whose history is all newer than the pass. A

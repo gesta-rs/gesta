@@ -28,7 +28,7 @@ use gesta_core::{
     StreamId, hlc,
 };
 
-use super::{Applied, Cols, Cursor, Object, REFOLD_JOB};
+use super::{Applied, Cols, Object, REFOLD_JOB};
 use crate::archive::{HistoryEntry, Log, SegmentRef};
 use crate::schema::TableGroup;
 use crate::{
@@ -100,11 +100,16 @@ enum Page {
 pub(super) struct RouteBases(BTreeMap<String, u64>);
 
 impl RouteBases {
+    /// The base `route` started from: it was never sent an event at or below it.
+    pub(super) fn of(&self, route: &str) -> u64 {
+        self.0.get(route).copied().unwrap_or(0)
+    }
+
     /// Whether `route` is ever sent `event`, by its place in the history. A route that started
     /// from a roll-up hears that one, and nothing before it. Any later roll-up stands for events
     /// the route was sent, or will be, so it never hears it: to the route it is a dropped event.
     pub(super) fn hears(&self, route: &str, event: &StoredEvent) -> bool {
-        let base = self.0.get(route).copied().unwrap_or(0);
+        let base = self.of(route);
         event.seq > base && event.meta.rollup().is_none_or(|before| before <= base)
     }
 }
@@ -583,12 +588,7 @@ impl Object {
         };
         let declared: BTreeSet<_> = self.tracked_routes()?.into_iter().map(|r| r.target).collect();
         for (target, cursor) in self.read_cursors(conn)? {
-            let sent = match cursor {
-                _ if !declared.contains(&target) => floor,
-                Cursor::Lagging { through } => through,
-                Cursor::Holding { seq } | Cursor::Live { seq } => seq,
-            };
-            pin(sent, target);
+            pin(if declared.contains(&target) { cursor.sent() } else { floor }, target);
         }
         for (table, waiting) in [("gesta_outbox", "outbox"), ("gesta_held", "held")] {
             let carried = conn.query(

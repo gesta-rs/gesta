@@ -102,7 +102,9 @@ pub trait SagaRewrites<R: Rewrite>: Saga {
 }
 
 /// What a saga does once a delete of aggregate `A`'s instance `id`, which it sent with
-/// [`Steps::delete`], is done. A delete does not fail.
+/// [`Steps::delete`], is done. There is no handler for one that fails (a projection's rewrite
+/// handler panicked, or a rollback removed a consumer while it ran): its outcome is
+/// dead-lettered at the saga.
 pub trait SagaDeletes<A: Aggregate>: Saga {
     fn on_deleted(state: &mut Self::State, id: &str, done: &RewriteDone, steps: &mut Steps);
 }

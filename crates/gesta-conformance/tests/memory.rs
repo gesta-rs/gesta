@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use gesta_conformance::{Failure, Harness, WatchReply, failure, fixture, run_all};
+use gesta_conformance::{
+    Failure, Harness, Rollback, WatchReply, failure, fixture, run_all, run_rollback,
+};
 use gesta_core::{Address, Json, Millis, StreamId};
 use gesta_host::{
     CommandRequest, CommandResponse, DeadLetter, DecideRequest, Domain, ProjectionStatus,
@@ -309,6 +311,27 @@ fn a_rewrite_cannot_close_while_it_is_walking_the_directory() {
         assert_eq!(error.status, 409);
         assert_eq!(driver.rewrite_run_status("DropNotes", "early").await.unwrap(), started);
     });
+}
+
+/// A view added, rolled back and added again, calm and under faults.
+#[test]
+fn a_rewrite_waits_for_a_view_that_a_rollback_removed() {
+    let _server = server();
+    for seed in 0..4 {
+        let faults = if seed == 0 { 0.0 } else { 0.35 };
+        let faults = Faults { fail_delivery: faults, lose_ack: faults, seed, ..Faults::default() };
+        let driver = InMemory::new(faults);
+        for (phase, model) in [
+            (Rollback::Fed, fixture::model()),
+            (Rollback::Refused, fixture::rolled_back()),
+            (Rollback::Erased, fixture::model()),
+        ] {
+            driver.memory.upgrade(model.unwrap());
+            pollster::block_on(run_rollback(&driver, phase))
+                .unwrap_or_else(|error| panic!("{phase:?}, seed {seed}: {error}"));
+        }
+        assert_eq!(pollster::block_on(driver.dead_letters()).unwrap(), Vec::<String>::new());
+    }
 }
 
 #[test]

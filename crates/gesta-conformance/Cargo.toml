@@ -31,6 +31,8 @@ ureq = { workspace = true }
 [features]
 # Bump the fixture's `Ledger::STATE_REV` and `Activity::REV` (a refold over existing history).
 rev2 = []
+# Build the fixture as it was before its `Takings` view: what a rollback runs ([`Rollback`]).
+rolled-back = []
 # Project ledgers to Postgres through the `PG` binding ([`fixture::Balances`]). In memory, on
 # memory's test Postgres (Docker):
 #   cargo test -p gesta-conformance --features postgres --test memory

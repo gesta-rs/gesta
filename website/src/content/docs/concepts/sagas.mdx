@@ -151,4 +151,4 @@ Like a policy, a saga hears events as they are committed. Events recorded as his
   reaches the sagas that heard its events, and a saga's state is not rewritten. A saga can send one,
   with `steps.rewrite::<R>(id, &input)` or `steps.delete::<A>(id)`, and hears its outcome once:
   `#[reply(rewrite = R)]` (the receipt), `#[rejected(rewrite = R)]` (the failure) and
-  `#[reply(delete = A)]`.
+  `#[reply(delete = A)]`. A delete that fails has no handler: its outcome is dead-lettered at the saga.

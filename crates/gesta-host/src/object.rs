@@ -1457,7 +1457,10 @@ impl Object {
                 )
             }
             ObjectKind::Aggregate => {
-                matches!(serde_json::from_str::<Message>(body), Ok(Message::Recall { .. }))
+                matches!(
+                    serde_json::from_str::<Message>(body),
+                    Ok(Message::Recall { .. } | Message::Rewritten { .. })
+                )
             }
             _ => false,
         }

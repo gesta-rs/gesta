@@ -385,12 +385,13 @@ impl Object {
     /// consumer or a rewrite run this build does not declare. `None`: it is not, and fails as any
     /// other does.
     ///
-    /// Backfill's own messages wait, whatever refused them. So does a consumer's history, if the
-    /// build cannot name where it goes and this instance's backfill of the consumer is not over:
-    /// the run would count history that was given up on. A `d1:` or `pg:` lane this build does
-    /// name serves other projections too, and nothing waits at its head. What is on its way to a
-    /// retired consumer is dropped: a `sink:` lane would stop at it, with no projection left to
-    /// replay.
+    /// Backfill's own messages wait, whatever refused them. So does what tells a consumer of a
+    /// rewrite, if the build cannot name where it goes: the rewrite may have said that it is done,
+    /// and nothing would tell the consumer again. So does a consumer's history, if this instance's
+    /// backfill of the consumer is not over: the run would count history that was given up on. A
+    /// `d1:` or `pg:` lane this build does name serves other projections too, and nothing waits at
+    /// its head. What is on its way to a retired consumer is dropped: a `sink:` lane would stop at
+    /// it, with no projection left to replay.
     pub(super) fn absent(
         &self,
         conn: &dyn SqlConn,
@@ -415,12 +416,18 @@ impl Object {
                 Control::List { .. } | Control::Occupied { .. } => None,
             },
             _ if self.model.parse_target(target).is_some() => None,
-            Message::Event { .. } => address
-                .filter(|address| address.kind.folds_view())
-                .map(|key| format!("view:{}", key.name)),
-            Message::Project { projection, .. } | Message::Sink { projection, .. } => {
-                Some(format!("projection:{projection}"))
+            Message::Event { .. } | Message::Rewritten { .. } | Message::Recall { .. } => {
+                match target.strip_prefix(super::SINK) {
+                    Some(projection) => Some(format!("projection:{projection}")),
+                    None => address
+                        .filter(|address| address.kind.folds_view())
+                        .map(|key| format!("view:{}", key.name)),
+                }
             }
+            Message::Project { projection, .. }
+            | Message::Sink { projection, .. }
+            | Message::RewriteProject { projection, .. }
+            | Message::RewriteSink { projection, .. } => Some(format!("projection:{projection}")),
             _ => None,
         };
         let Some(consumer) = consumer.filter(|consumer| !self.declares(consumer)) else {
@@ -429,7 +436,14 @@ impl Object {
         if self.model.retired(&consumer) {
             return Ok(Some(Absent::Retired));
         }
-        if matches!(message, Message::Control { .. }) {
+        if matches!(
+            message,
+            Message::Control { .. }
+                | Message::Rewritten { .. }
+                | Message::Recall { .. }
+                | Message::RewriteProject { .. }
+                | Message::RewriteSink { .. }
+        ) {
             return Ok(Some(Absent::Undeclared));
         }
         let owed = self.query_in(
@@ -1052,7 +1066,7 @@ impl Object {
                 id: run_rewrite_id(rewrite, run),
             };
             // One this build cannot run is the instance's failure, not a delivery to retry.
-            if let Err(error) = self.check_rewrite(&request) {
+            let failed = |error: HostError| {
                 let counts = Counts { sources: 1, failed: 1, ..Counts::default() };
                 let failures =
                     vec![RunFailure { id: self.address.key.clone(), error: error.to_string() }];
@@ -1065,7 +1079,10 @@ impl Object {
                     empty: false,
                 };
                 let answers = vec![Control::Report { report }];
-                return Ok(Applied::new(Note::Answered { answers }));
+                Applied::new(Note::Answered { answers })
+            };
+            if let Err(error) = self.check_rewrite(&request) {
+                return Ok(failed(error));
             }
             if served > 0
                 && self.written_only_after(conn, served.saturating_add(self.limits.max_drift))?
@@ -1083,7 +1100,11 @@ impl Object {
                 return Ok(Applied::new(Note::Answered { answers }));
             }
             // Never inline: a handler that panics fails the rewrite in the background.
-            self.rewrite_sent(conn, &request, &SealKeys::default(), false, now)?;
+            match self.rewrite_sent(conn, &request, &SealKeys::default(), false, now) {
+                // It could last as long as the deployment: the run says so, and goes on.
+                Err(error @ HostError::Undeclared { .. }) => return Ok(failed(error)),
+                sent => sent?,
+            };
         } else if self.declares(target) {
             if !self.aggregate_kit()?.routes().iter().any(|route| route.target == target) {
                 return Err(HostError::UnknownTarget {

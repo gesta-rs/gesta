@@ -175,7 +175,8 @@ pub trait RewriteOf<A: Aggregate>: ProjectionOf<A> {
     /// would make of `new` (`None`: dropped, or deleted). Pure, like `project`.
     ///
     /// They only ever run on what `project` made of `old`, exactly once, so they may apply a
-    /// difference (`total = total - old + new`).
+    /// difference (`total = total - old + new`). An event is dropped once, even if a delete stops
+    /// and another follows.
     fn rewrite(old: &Envelope<A::Event>, new: Option<&Envelope<A::Event>>, sql: &mut Sql);
 }
 

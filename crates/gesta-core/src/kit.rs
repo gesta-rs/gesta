@@ -237,7 +237,8 @@ pub enum Message {
     Rewrite { rewrite: String, input: Json, id: String },
     /// What a projection's [`crate::RewriteOf`] handler runs to fix what it made of event `seq`
     /// of `source`, which rewrite `rewrite` changed or dropped, for its database. Applied once,
-    /// fenced by `(projection, source, seq, rewrite)`.
+    /// fenced by `(projection, source, seq, rewrite)`: `rewrite` is the rewrite's id, or one id
+    /// every delete shares, since an event is deleted once.
     RewriteProject {
         projection: String,
         source: StreamId,

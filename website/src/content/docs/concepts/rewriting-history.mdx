@@ -141,7 +141,8 @@ Out of reach:
 
 `DomainExt::rewrite::<R>(id, &input, rewrite_id)` and `DomainExt::delete::<A>(id, rewrite_id)` send
 one. Awaited, they send the same rewrite id again until the rewrite has ended and return its
-answer: `Done` with the receipt (`changed` counts the events it changed), or `Failed`.
+answer: `Done` with the receipt (`changed` counts the events it changed), or `Failed`. One the
+instance refuses for now, such as `503 Undeclared`, is an error.
 `.no_wait()` returns as soon as the instance has accepted it. A rewrite id
 is an idempotency key, like a command id. Reusing one for another rewrite or input is refused with
 `409`.
@@ -191,6 +192,32 @@ to newly listed instances. A rewrite already sent can still run. At `closed`, al
 acknowledged and `closed_at` records when the walk finished. The original counts and failures
 remain available. Repeating close is safe. Starting the same run cannot reopen it.
 
+## When a consumer is missing
+
+A rewrite never says that it is done while a consumer it could not tell may hold copies. Only a
+consumer's own code can say which of its keys an event reached. So while the running build lacks a
+view or projection that an instance has sent events to, a rewrite or delete of that instance is
+refused: `503 Undeclared`, `Retry-After: 30`, naming the consumer. Nothing is changed or recorded, and
+commands go on.
+
+This happens after a rollback past a consumer, and after you delete one from the model. There are
+two ways out:
+
+- **deploy a build that declares it** again, and send the same rewrite id;
+- **retire it**, with [`ModelBuilder::retire`](/concepts/compaction/#removal-waits-for-every-consumer), if
+  it is gone for good. Rewrites and deletes pass over it from then on, so delete what it stored
+  yourself.
+
+A view that is still declared but no longer reads the aggregate is missing too. Let it read the
+aggregate again, or give the view another name and retire the old one.
+
+A policy's or a saga's rewrite waits in its outbox, without counting an attempt, and so do its later
+messages to that instance. A run counts the instance as failed: start another run once the consumer
+is back.
+
+A rollback while a rewrite runs stops it at its next page, and it ends failed. What a finished
+rewrite had yet to tell the consumer waits until a build declares it.
+
 ## When a rewrite fails
 
 A replacement that moves an event to other keys, or one over the value cap, ends the rewrite
@@ -198,6 +225,14 @@ failed: `422 RewriteFailed { error, changed }`. So does a handler that panics in
 inside the request, a panic answers `500` and records nothing. The events a failed rewrite already
 rewrote stay rewritten; each page is valid on its own. Fix the code and send the rewrite again
 under a new id: it changes only what is still wrong.
+
+A delete that fails keeps the instance: its events, state and receipts, and its own subject's key.
+Some consumers may have dropped its first events already. Send the delete again under a new id: it
+tells every consumer again, and a projection's handler still runs once per dropped event.
+
+A policy hears nothing of a rewrite or delete that fails. Neither does a saga of a delete, which has
+no `#[rejected]` handler: the failure is dead-lettered at the saga. Use a client or a run where
+someone must know.
 
 ## Specify it with a story
 

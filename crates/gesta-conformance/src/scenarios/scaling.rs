@@ -19,11 +19,11 @@ use crate::fixture::till::{
 };
 use crate::{Harness, failure};
 
-fn till(id: &str) -> Address {
+pub(super) fn till(id: &str) -> Address {
     Address::aggregate(<Till as Aggregate>::NAME, id)
 }
 
-fn takings(id: &str) -> Address {
+pub(super) fn takings(id: &str) -> Address {
     view(<Takings as View>::NAME, id)
 }
 
@@ -36,7 +36,7 @@ fn sell(command_id: &str, amount: u64, buyer: &str) -> CommandRequest {
 }
 
 /// Ring up `amounts` at till `id`, each to `buyer`; the last sale's receipt.
-async fn sales<H: Harness>(
+pub(super) async fn sales<H: Harness>(
     harness: &H,
     id: &str,
     amounts: &[u64],
@@ -51,7 +51,7 @@ async fn sales<H: Harness>(
 }
 
 /// A view's state for these sales.
-fn sold(sales: u64, total: u64, buyers: &[(&str, u64)]) -> Json {
+pub(super) fn sold(sales: u64, total: u64, buyers: &[(&str, u64)]) -> Json {
     let buyers: serde_json::Map<String, Json> =
         buyers.iter().map(|(buyer, spent)| (buyer.to_string(), json!(spent))).collect();
     json!({ "taken": { "sales": sales, "total": total }, "buyers": buyers })
@@ -184,7 +184,7 @@ pub(crate) async fn a_rewrite_and_a_delete_reach_what_a_compaction_removed<H: Ha
 }
 
 /// Anonymize `buyer` at till `key`, or delete the till, until it ends; its receipt's token.
-async fn ended<H: Harness>(
+pub(super) async fn ended<H: Harness>(
     harness: &H,
     key: &str,
     buyer: Option<&Buyer>,

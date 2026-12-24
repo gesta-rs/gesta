@@ -112,7 +112,10 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   view keys' inboxes, parked and merge rows, and D1 rows through each projection's `RewriteOf`
   handler. Until it ends, the instance refuses commands and decisions with 503 `Rewriting` and
   answers reads with its old state. Policies and sagas are not told. A replacement must reach the
-  same view keys as its event (`RewriteMovesEvent`).
+  same view keys as its event (`RewriteMovesEvent`). While a consumer that may hold copies is **out
+  of reach** (the build does not declare it, and has not retired it), a rewrite is refused with 503
+  `Undeclared` before anything changes, and one that is running stops, failed. What tells a consumer
+  of a rewrite is never dead-lettered for want of a build that declares it.
 - **Compaction**: a declared, pure handler (`Compaction`) that replaces an aggregate instance's
   history with a **roll-up**, events that rebuild its state, refused if they do not (422). The state
   is the fold of the events after the **base**. The `compact` job hands each older page to the
@@ -136,7 +139,8 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   marks, groups and segment ranges hold.
 - **Delete**: the built-in rewrite `$delete` of a `.deletable()` aggregate. It drops every event at
   or below a **floor** (no rows, no segments), resets the state to `initial()`, removes receipts
-  and timers and forgets the own subject; the version stays.
+  and timers and forgets the own subject; the version stays. One that stops keeps all of it. Every
+  delete's batches to a SQL projection share one fence (`~delete`), so an event drops there once.
 - **Rewrite run**: one rewrite of every instance of a type, a pass down the directory
   (`{Model}.run:rewrite/{Rewrite}.{run}`), started by `POST /_gesta/rewrite/{rewrite}?run=` or
   `rewrite start`. Each instance rewrites under the reserved id `~run:{Rewrite}.{run}`.
@@ -365,6 +369,9 @@ Postgres: start one in Docker and set `BANK_POSTGRES_LOCAL` to its connection st
 Hyperdrive; run `bank-e2e` with `--features postgres` to include its Postgres test. The
 conformance Worker's Postgres build runs from `wrangler.postgres.toml` (its comments give the
 commands), and its suite with `--features postgres`.
+
+Rollbacks: the conformance suite has a scenario that rolls the Worker back past a view, a phase at a
+time. `wrangler.rolled-back.toml`'s comments give the commands.
 
 Chaos: add `--var GESTA_FAULT_DELIVER:0.3 --var GESTA_FAULT_ACK:0.3` to `wrangler dev` (after
 `--` for `bank-infra dev`); every check must still pass. Scale runs: `crates/gesta-conformance/tests/scale.rs`

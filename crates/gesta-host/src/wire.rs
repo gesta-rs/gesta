@@ -83,8 +83,9 @@ pub enum RewriteResponse {
     Done { receipt: RewriteReceipt },
     /// Recorded, and running in the background: send the id again for the outcome. `202`.
     Accepted { progress: RewriteProgress },
-    /// Stopped at an event it could not rewrite. Events already rewritten stay rewritten; a
-    /// fixed rewrite under a new id converges. `422`.
+    /// Stopped at an event it could not rewrite, or at a rollback past a consumer it has to
+    /// tell. Events already rewritten stay rewritten; a fixed rewrite under a new id converges. A
+    /// delete that stopped keeps every event, and `changed` counts the ones it told of. `422`.
     Failed { error: String, changed: u64 },
     /// The id was already used with another rewrite or input. `409`.
     RewriteIdReused { id: String },

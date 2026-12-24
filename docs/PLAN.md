@@ -97,6 +97,10 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **A compaction replaces history with events that rebuild the state** (M22). Consumers keep what
   they built and never hear those events; one added later starts from them. An instance records who
   holds copies of what it removed, and a later rewrite is sent to each.
+- **A rewrite says that it is done only if every copy is reached.** An instance's events are the only
+  way to them. So a rewrite or delete is refused while the build lacks a consumer that was sent any,
+  and a delete that stops keeps its events. Retiring the consumer is the way past it.
+  Designed in `docs/superpowers/specs/2026-12-24-undeclared-consumers-design.md`.
 - **A hot view key gets helpers, not another name** (M22). Relays hold its watchers, and partitions,
   picked by source, apply its events; reads, tokens and watches still name the key. Only an unordered
   view can be split, with a number of partitions fixed by its first deploy.

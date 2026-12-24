@@ -5,6 +5,9 @@
 //! ```text
 //! GESTA_URL=http://127.0.0.1:8787 cargo test -p gesta-conformance --test http -- --ignored
 //! ```
+//!
+//! [`one_phase_of_a_rollback`] needs three builds of the Worker over one state, one after the other:
+//! `worker/wrangler.rolled-back.toml` gives the commands.
 
 use std::{
     cell::RefCell,
@@ -18,9 +21,9 @@ use gesta_client::{
     Watcher,
 };
 use gesta_conformance::{
-    Failure, Harness, WatchReply, failure,
+    Failure, Harness, Rollback, WatchReply, failure,
     fixture::{self, Credit, Ledger, Panic, Totals},
-    run_all,
+    run_all, run_rollback,
 };
 use gesta_core::{Address, Millis, StreamId};
 use gesta_host::{
@@ -46,7 +49,7 @@ impl Worker {
         let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
         Self {
             http: Http::new(base).timeout(Duration::from_secs(30)),
-            run: format!("h{started}"),
+            run: std::env::var("GESTA_RUN").unwrap_or_else(|_| format!("h{started}")),
             ledgers: RefCell::default(),
             tills: RefCell::default(),
             sagas: RefCell::default(),
@@ -582,9 +585,42 @@ async fn the_router_serves_rewrites_its_hook_allows() {
     assert_eq!(post_raw(&format!("{close}?run=bad.run"), &[]).0, 400);
 }
 
+/// The phase `GESTA_ROLLBACK` names (see the module docs); without it, none. A refusal also says when
+/// to try again.
+#[tokio::test]
+#[ignore = "needs the conformance Worker running (see the module docs)"]
+async fn one_phase_of_a_rollback() {
+    let phase = match std::env::var("GESTA_ROLLBACK").as_deref() {
+        Ok("fed") => Rollback::Fed,
+        Ok("refused") => Rollback::Refused,
+        Ok("erased") => Rollback::Erased,
+        Ok(other) => panic!("GESTA_ROLLBACK={other}: expected fed, refused or erased"),
+        Err(_) => return println!("GESTA_ROLLBACK is not set: no phase to run"),
+    };
+    let worker = Worker::from_env();
+    run_rollback(&worker, phase).await.unwrap_or_else(|error| panic!("{phase:?}: {error}"));
+    if phase == Rollback::Refused {
+        let path = format!("/delete/Till/{}", segment(&format!("{}-rollback:t", worker.run)));
+        let mut response = post(&path, &[("idempotency-key", "raw-1")]);
+        assert_eq!(response.status().as_u16(), 503);
+        assert_eq!(response.headers()["retry-after"], "30");
+        let body: serde_json::Value =
+            serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!((&body["retryable"], &body["defer"]), (&true.into(), &30_000.into()), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("view:Takings"), "{body}");
+    }
+}
+
 /// `POST path` to the conformance Worker with `headers` and no body: the status and the body as
 /// JSON. For what the typed client never sends.
 fn post_raw(path: &str, headers: &[(&str, &str)]) -> (u16, serde_json::Value) {
+    let mut response = post(path, headers);
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
+}
+
+fn post(path: &str, headers: &[(&str, &str)]) -> ureq::http::Response<ureq::Body> {
     let base = std::env::var("GESTA_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into());
     let agent: ureq::Agent =
         ureq::Agent::config_builder().http_status_as_error(false).build().into();
@@ -592,10 +628,7 @@ fn post_raw(path: &str, headers: &[(&str, &str)]) -> (u16, serde_json::Value) {
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let mut response = request.send_empty().unwrap();
-    let status = response.status().as_u16();
-    let text = response.body_mut().read_to_string().unwrap_or_default();
-    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
+    request.send_empty().unwrap()
 }
 
 /// The Router reads a projection after a token only through its `projection_reads` hook, which

@@ -10,8 +10,8 @@ pub const STORAGE_FULL_RETRY: Millis = 30_000;
 pub const REFOLDING_RETRY: Millis = 5_000;
 /// How long a sender waits before retrying an instance that is rewriting its history.
 pub const REWRITING_RETRY: Millis = 5_000;
-/// How long a sender waits before retrying an object whose build does not know a backfill
-/// target yet (a rollout in progress).
+/// How long a sender waits before retrying an object whose build does not know a consumer yet: a
+/// backfill's target, or one a rewrite has to tell (a rollout in progress, or a rollback).
 pub const BUILD_RETRY: Millis = 30_000;
 /// How long a sender waits before trying a held instance again ([`HostError::Held`]), or a
 /// decision whose attempt is still held ([`HostError::Pending`]).
@@ -142,6 +142,15 @@ pub enum HostError {
         "{object} is rewriting its history: {changed} events changed, through version {through}"
     )]
     Rewriting { object: String, changed: u64, through: u64 },
+    /// A rewrite or delete of the instance, on a build that cannot tell `consumer` (`view:{View}`
+    /// or `projection:{Name}`): it was sent events of this instance, and the build does not
+    /// declare that it reads them. Nothing was changed or recorded. Senders retry later without
+    /// counting attempts, until a build declares the consumer again or the model retires it
+    /// ([`gesta_core::ModelBuilder::retire`]).
+    #[error(
+        "{object} cannot be rewritten or deleted yet: {consumer} may hold copies of its events, and this build does not declare it: declare it again, or retire it"
+    )]
+    Undeclared { object: String, consumer: String },
     /// The decision's attempt is held and not yet decided: send it again for the receipt.
     #[error("decision {command_id} is not decided yet")]
     Pending { command_id: String },
@@ -226,6 +235,7 @@ impl HostError {
             | HostError::VaultUnavailable(_)
             | HostError::Held { .. }
             | HostError::Rewriting { .. }
+            | HostError::Undeclared { .. }
             | HostError::Pending { .. }
             | HostError::Contended { .. }
             | HostError::TooManyWatchers { .. }
@@ -266,7 +276,9 @@ impl HostError {
             HostError::StorageFull { .. } => Some(STORAGE_FULL_RETRY),
             HostError::Refolding { .. } => Some(REFOLDING_RETRY),
             HostError::Rewriting { .. } => Some(REWRITING_RETRY),
-            HostError::UnknownTarget { .. } | HostError::RegistrationRequired => Some(BUILD_RETRY),
+            HostError::UnknownTarget { .. }
+            | HostError::Undeclared { .. }
+            | HostError::RegistrationRequired => Some(BUILD_RETRY),
             HostError::Held { .. } | HostError::Pending { .. } => Some(HELD_RETRY),
             HostError::TooManyWatchers { .. } => Some(WATCH_RETRY),
             HostError::Answered { defer, .. } => *defer,

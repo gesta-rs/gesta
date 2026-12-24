@@ -95,8 +95,9 @@ statements. So the source puts `Skipped` in the lane in its place, and delivers 
 target then dead-letters what waits on it, rather than wait forever
 ([Causal parking](/how-it-works/causal-parking/#a-cause-that-is-dead-lettered)).
 
-A [recall](/how-it-works/compaction/#recalls) to a view key or a keeper is never dead-lettered. It is
-sent until it is taken: a lost one would leave data a rewrite was sent to erase.
+What tells a view key of a [rewrite](/how-it-works/rewriting/#view-keys), and a
+[recall](/how-it-works/compaction/#recalls) to a view key or a keeper, are never dead-lettered. They
+are sent until taken: a lost one would leave data a rewrite was sent to erase.
 
 Calls between objects have a timeout (`GESTA_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
 retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's
@@ -116,8 +117,8 @@ message deferred this way never reaches the dead letters, however long the targe
 
 During a rollout or a rollback, the build that answers for an object may not host it. It answers "not
 yet", and the message waits 30 s. A [backfill](/how-it-works/backfill/#a-build-without-the-consumer)
-message for a consumer the sender's own build does not declare waits 1 s, doubling to 5 min. If the
-build retired the consumer, the message is dropped.
+message for a consumer the sender's own build does not declare waits 1 s, doubling to 5 min, and so
+does one that carries a rewrite to it. If the build retired the consumer, the message is dropped.
 
 A projection's batch whose cause is not applied yet waits the same way, 1 s at a time. A view key
 never says "not yet" to an event waiting for a cause: it parks the event and answers `Parked`, so

@@ -189,6 +189,28 @@ impl fmt::Display for Report {
     }
 }
 
+/// A deploy that adds a view, a rollback past it, and the next deploy, as three phases of one
+/// scenario: each needs the build it names, over the storage and the [`Harness::run_id`] of the one
+/// before it. Not part of [`run_all`], which has one build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rollback {
+    /// [`fixture::model`].
+    Fed,
+    /// [`fixture::rolled_back`].
+    Refused,
+    /// [`fixture::model`] again.
+    Erased,
+}
+
+/// Run one phase of a rollback.
+pub async fn run_rollback<H: Harness>(harness: &H, phase: Rollback) -> Result<(), String> {
+    match phase {
+        Rollback::Fed => scenarios::rollback_fed(harness).await,
+        Rollback::Refused => scenarios::rollback_refused(harness).await,
+        Rollback::Erased => scenarios::rollback_erased(harness).await,
+    }
+}
+
 /// Run every scenario, in order, and report each one's outcome.
 pub async fn run_all<H: Harness>(harness: &H) -> Report {
     let mut report = Report::default();
