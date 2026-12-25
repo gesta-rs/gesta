@@ -694,7 +694,7 @@ impl Object {
             };
             let view = sealing.view(&batch)?;
             let print = fingerprint(kit.name(), RECORD_COMMAND, &view, &meta.context);
-            if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
+            if let Some(response) = self.check_receipt(conn, &meta.command_id, Some(&print))? {
                 return Ok(Applied::new(response));
             }
             self.refuse_if_held(conn)?;
@@ -740,7 +740,7 @@ impl Object {
         let sealing = self.sealing(conn, ingressing.plan, ingressing.keys)?;
         let view = sealing.view(ingressing.payload)?;
         let print = fingerprint(kit.name(), command, &view, &meta.context);
-        if let Some(response) = self.check_receipt(conn, &meta.command_id, &print)? {
+        if let Some(response) = self.check_receipt(conn, &meta.command_id, Some(&print))? {
             return Ok(Applied::new(response));
         }
         // Held by a decision, or rewriting its history: refused at once, retryable.
@@ -814,14 +814,15 @@ impl Object {
         Ok(Sealing { plan, keys, vault: Some(vault), made })
     }
 
-    /// The answer to a command id that a receipt here holds: the receipt, or a reused id. One a
-    /// delete blanked fails with [`HostError::ReceiptDeleted`], whatever the command: its
-    /// fingerprint is gone too.
+    /// The answer to a command id that a receipt here holds: the receipt, or a reused id, if the
+    /// command it answers is not the one `print` names (`None` for a caller that knows it only by
+    /// its id). One a delete blanked fails with [`HostError::ReceiptDeleted`], whatever the
+    /// command: its fingerprint is gone too.
     fn check_receipt(
         &self,
         conn: &dyn SqlConn,
         command_id: &str,
-        print: &str,
+        print: Option<&str>,
     ) -> Result<Option<CommandResponse>, HostError> {
         let rows = conn.query(
             "SELECT fingerprint, version, events, reply, at, token, hlc, parts
@@ -830,10 +831,11 @@ impl Object {
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "receipt");
-        if cols.str(0)? == BLANKED {
+        let stored = cols.str(0)?;
+        if stored == BLANKED {
             return Err(HostError::ReceiptDeleted { command_id: command_id.to_string() });
         }
-        if cols.str(0)? != print {
+        if print.is_some_and(|print| print != stored) {
             return Ok(Some(CommandResponse::CommandIdReused {
                 command_id: command_id.to_string(),
             }));

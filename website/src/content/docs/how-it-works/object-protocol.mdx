@@ -101,7 +101,7 @@ Each name above takes the `gesta_` prefix. The main tables:
 | `gesta_refold` | aggregates, views | One row: the staged state of a background refold and how far it got |
 | `gesta_parked` | views | Events waiting for their causes ([Causal parking](/how-it-works/causal-parking/)) |
 | `gesta_keys` | aggregates, key objects | Data keys of sealed values, wrapped, and tombstones ([Crypto-shredding](/how-it-works/crypto-shredding/)) |
-| `gesta_decisions` | aggregates | A decision's attempts at their primary: the plan, held, committed or aborted, and the outcomes still unacknowledged |
+| `gesta_decisions` | aggregates | A decision's attempts at their primary: held, with the plan, or committed or aborted, without it, and the outcomes still unacknowledged |
 | `gesta_intents` | aggregates | A participant's prepared part of an attempt, until its outcome arrives |
 | `gesta_grouped` | views | The group of each decision member a key holds ([Two-phase commit](/how-it-works/two-phase-commit/#groups)) |
 | `gesta_rewrites` | aggregates | Each rewrite accepted: its state, cursor, changes and staged state ([Rewriting](/how-it-works/rewriting/#the-record)) |

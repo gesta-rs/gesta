@@ -269,6 +269,24 @@ recorded without its error. So is a keeper's refusal of a page read before.
 
 Out of reach is an error of a database whose statement reads a row that another instance wrote.
 
+## Decisions
+
+A decision's primary holds a plan with every instance's events until the outcome, and its row in
+`gesta_decisions` stays until every participant has acknowledged it. A participant that cannot be
+reached keeps the row there. So the plan is blanked with the
+[outcome](/how-it-works/two-phase-commit/#the-steps), committed or aborted, and not by a rewrite: an
+instance that erases its own events has no way to tell the primary of a decision it took part in.
+
+An intent holds the participant's events until its outcome. No rewrite meets one: a held instance
+refuses rewrites with `503 Held`, and a rewriting instance refuses prepares.
+
+A build from before this rule kept the plan as long as the row. The end of a rewrite or a delete
+blanks those the instance has as a primary. A participant's events in another instance's old row
+stay until that row goes, or until that instance is rewritten or deleted.
+
+The decision's receipt at the primary keeps the reply, as any receipt does. The reply can say
+something of a participant, and a rewrite or a delete of the participant does not reach it.
+
 ## Tokens and watchers
 
 A rewrite's receipt carries a token with rewrite marks, `(view, key, source, rewrite)`. A read after
@@ -371,6 +389,9 @@ in plain text.
   before a rewrite, after every alarm of one, and before its notices are delivered; crashes before
   and after every step of a rewrite and a delete that a rollback stops; and the explorer racing an
   instance's upgrade against its rewrite. Whenever one answers done, no copy is left.
+- **Decisions** (`gesta-memory/tests/erased_decisions.rs`): a rewrite and a delete of the primary, and
+  of a participant, while an outcome is still owed; an aborted attempt; a plan an older build kept;
+  and crashes before and after every step of erasing a primary.
 - **Conformance** scenarios run a field cleared, events dropped, a delete, a policy's delete and a
   saga's rewrite then delete, in memory and over HTTP. A scenario of its own rolls the Worker back past
   a view.

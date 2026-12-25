@@ -31,6 +31,16 @@ pub(crate) const DECIDED_LANE: &str = "decide:";
 /// What a fingerprint names a decision's command by, where a command's names its aggregate.
 const DECISION_PRINT: &str = "$decision";
 
+/// What the primary keeps of an attempt: its plan only while it is held.
+enum Kept {
+    Held(Box<DecisionPlan>),
+    /// Its receipt is under `command_id`.
+    Committed {
+        command_id: String,
+    },
+    Aborted,
+}
+
 impl Object {
     /// Read this instance for a decision (`/decision/read`): its state, version and clock, or
     /// `Held` while it takes part in another attempt. Never creates storage: an instance never
@@ -106,7 +116,7 @@ impl Object {
             let view = sealing.view(command.payload)?;
             let print = fingerprint(DECISION_PRINT, &request.decision, &view, &meta.context);
             let command_id = request.meta.command_id.as_str();
-            if let Some(response) = self.check_receipt(conn, command_id, &print)? {
+            if let Some(response) = self.check_receipt(conn, command_id, Some(&print))? {
                 return Ok(Applied::new(Hold::Answered(response)));
             }
             let pending = self.query_in(
@@ -338,21 +348,17 @@ impl Object {
         self.guard(|| {
             let kit = self.aggregate_kit()?;
             self.prepare(conn)?;
-            let Some((state, plan)) = self.attempt(conn, tx)? else {
-                return Ok(Applied::new(Finished::Aborted));
-            };
-            match state.as_str() {
-                "held" => {}
-                "committed" => {
-                    let receipt =
-                        self.check_receipt(conn, &plan.meta.command_id, &plan.fingerprint)?;
+            let plan = match self.attempt(conn, tx)? {
+                Some(Kept::Held(plan)) => plan,
+                Some(Kept::Committed { command_id }) => {
+                    let receipt = self.check_receipt(conn, &command_id, None)?;
                     let receipt = receipt.ok_or_else(|| {
                         HostError::corrupt(format!("decision {tx} committed without a receipt"))
                     })?;
                     return Ok(Applied::new(Finished::Committed(receipt)));
                 }
-                _ => return Ok(Applied::new(Finished::Aborted)),
-            }
+                Some(Kept::Aborted) | None => return Ok(Applied::new(Finished::Aborted)),
+            };
             let part =
                 plan.parts.first().ok_or_else(|| HostError::corrupt("a plan with no part"))?;
             let current = self.load_aggregate(conn, kit)?;
@@ -402,9 +408,7 @@ impl Object {
     ) -> Result<Applied<()>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
-            if let Some((state, plan)) = self.attempt(conn, tx)?
-                && state == "held"
-            {
+            if let Some(Kept::Held(plan)) = self.attempt(conn, tx)? {
                 self.tell(conn, &plan, false, now)?;
             }
             Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
@@ -484,11 +488,11 @@ impl Object {
                 None => None,
             };
             match held {
-                Some((_, plan)) => {
+                Some(Kept::Held(plan)) => {
                     self.arm(conn, DECIDE_JOB, now.saturating_add(self.limits.finish_after))?;
-                    Ok(Applied { value: Some(plan), alarm: self.next_alarm(conn)? })
+                    Ok(Applied { value: Some(*plan), alarm: self.next_alarm(conn)? })
                 }
-                None => {
+                _ => {
                     conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DECIDE_JOB.into()])?;
                     Ok(Applied { value: None, alarm: self.next_alarm(conn)? })
                 }
@@ -649,6 +653,10 @@ impl Object {
     /// Settle attempt `tx` as `committed` or aborted, and stage each participant's outcome in
     /// its own lane. The row goes once every outcome is delivered ([`Object::told`]); the
     /// `decide` job, once nothing is held.
+    ///
+    /// The plan is blanked here, not when an instance is erased. It holds every instance's
+    /// events, and one that erases its own cannot tell this primary. Each participant has its part
+    /// in its intent.
     fn tell(
         &self,
         conn: &dyn SqlConn,
@@ -660,7 +668,7 @@ impl Object {
         self.change_in(
             conn,
             TableGroup::Decisions,
-            "UPDATE gesta_decisions SET state = ?1 WHERE tx = ?2",
+            "UPDATE gesta_decisions SET state = ?1, plan = '' WHERE tx = ?2",
             &[state.into(), plan.tx.as_str().into()],
         )?;
         let message = Message::Decided { tx: plan.tx.clone(), committed };
@@ -696,6 +704,19 @@ impl Object {
         if held.is_empty() {
             conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[DECIDE_JOB.into()])?;
         }
+        Ok(())
+    }
+
+    /// Blank the plan of each settled attempt that still has one: a build from before
+    /// [`Object::tell`] blanked it settled the attempt. The end of a rewrite does, so the instance
+    /// keeps none of what it erased.
+    pub(super) fn blank_settled(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
+        self.change_in(
+            conn,
+            TableGroup::Decisions,
+            "UPDATE gesta_decisions SET plan = '' WHERE state != 'held' AND plan != ''",
+            &[],
+        )?;
         Ok(())
     }
 
@@ -786,20 +807,20 @@ impl Object {
         rows.first().map(|row| Ok(Cols::new(row, "intent").str(0)?.to_string())).transpose()
     }
 
-    fn attempt(
-        &self,
-        conn: &dyn SqlConn,
-        tx: &str,
-    ) -> Result<Option<(String, DecisionPlan)>, HostError> {
+    fn attempt(&self, conn: &dyn SqlConn, tx: &str) -> Result<Option<Kept>, HostError> {
         let rows = self.query_in(
             conn,
             TableGroup::Decisions,
-            "SELECT state, plan FROM gesta_decisions WHERE tx = ?1",
+            "SELECT state, command_id, plan FROM gesta_decisions WHERE tx = ?1",
             &[tx.into()],
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "decision");
-        Ok(Some((cols.str(0)?.to_string(), cols.decode(1)?)))
+        Ok(Some(match cols.str(0)? {
+            "held" => Kept::Held(Box::new(cols.decode(2)?)),
+            "committed" => Kept::Committed { command_id: cols.str(1)?.to_string() },
+            _ => Kept::Aborted,
+        }))
     }
 
     /// Make job `job` due at `at`.
