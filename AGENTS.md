@@ -140,9 +140,10 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   `$gesta:dropped`, revision 0 and a `null` payload. Folds and consumers skip it, so versions,
   marks, groups and segment ranges hold.
 - **Delete**: the built-in rewrite `$delete` of a `.deletable()` aggregate. It drops every event at
-  or below a **floor** (no rows, no segments), resets the state to `initial()`, removes receipts
-  and timers and forgets the own subject; the version stays. One that stops keeps all of it. Every
-  delete's batches to a SQL projection share one fence (`~delete`), so an event drops there once.
+  or below a **floor** (no rows, no segments), resets the state to `initial()`, removes timers,
+  **blanks** receipts (the command id stays for the retention window, so a resend applies nothing:
+  410 `ReceiptDeleted`) and forgets the own subject; the version stays. One that stops keeps all of
+  it. Every delete's batches to a SQL projection share one fence (`~delete`), so an event drops there once.
 - **Rewrite run**: one rewrite of every instance of a type, a pass down the directory
   (`{Model}.run:rewrite/{Rewrite}.{run}`), started by `POST /_gesta/rewrite/{rewrite}?run=` or
   `rewrite start`. Each instance rewrites under the reserved id `~run:{Rewrite}.{run}`.

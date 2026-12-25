@@ -134,7 +134,7 @@ impl Host {
         let at = self.object().map_err(Failure::into_host)?.name().to_string();
         decision::participants_at(&model, &limits, &request, &at)?;
         let calls = Calls { host: self, keys: None };
-        let response = decision::drive(&model, &limits, &request, &calls).await?;
+        let response = decision::drive(&model, &limits, &request, &calls).await;
         decision::note(&model, &request, response)
     }
 

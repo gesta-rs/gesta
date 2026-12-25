@@ -85,11 +85,11 @@ doubling each time, capped at 5 minutes. After `max_attempts` (10) attempts, the
 `gesta_dead` with its last error. With the defaults, the last attempt comes 511 s after the
 first.
 
-A dead letter holds the whole message, with one exception. A policy's or a saga's rewrite, a saga's
+A dead letter holds the whole message, with two exceptions. A policy's or a saga's rewrite, a saga's
 outcome of one, and a [rewrite run](/concepts/rewriting-history/#over-every-instance-a-run)'s pass down
 the directory are kept without the rewrite's input, and with the
 [reason in fixed words](/concepts/rewriting-history/#when-a-rewrite-fails): both can quote what the
-rewrite was to erase.
+rewrite was to erase. A saga's command whose reply a delete removed is kept without its payload.
 
 An error can quote the event it is about. Only the source keeps it, and a rewrite or delete that changes
 the instance's history replaces it with `left out: the history was rewritten since`. The error of a view
@@ -184,6 +184,10 @@ its outcome in the saga's `~local` lane.
 A delivery sent again after a lost acknowledgement finds the receipt and returns the same outcome.
 The row is deleted once, so the outcome is staged once. The alarm then runs it as a local step of
 its own.
+
+If the instance was [deleted](/how-it-works/rewriting/#delete) in between, the reply is gone. The
+command is not applied again, and there is no outcome to stage: the saga's drain dead-letters the
+command with `{command} was applied, and a delete then removed its reply`.
 
 A rewrite or delete is answered the same way, with its receipt or its failure. A policy hears no
 outcome, so the transaction that deletes the row of one that failed records a dead letter in its place,

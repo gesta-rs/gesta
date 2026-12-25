@@ -92,6 +92,7 @@ command that was accepted returns its first receipt for as long as the receipt i
 | `409` | `SplitChanged` | a split view's partition or root was reached under another number of partitions than it recorded at its first write | no |
 | `409` | `NotSplit` | a view was split, or stopped being, after its first deploy | no |
 | `410` | `Forgotten` | the command seals under a forgotten subject: a named subject after `forget`, or the aggregate's own after `forget_self`. Nothing seals under it again | no |
+| `410` | `ReceiptDeleted` | the command or decision was applied under this `Idempotency-Key`, and a [delete](/concepts/rewriting-history/#a-command-sent-again-after-a-delete) of the instance then removed its reply. Nothing was applied again | no |
 | `426` | upgrade required | a `/watch/…` request without `Upgrade: websocket` | no |
 | `413` | `TooLarge` | the commit would store a value over 4 MB, queue a message over 7 MB (over 120 KiB to a queue), send a message to an object whose name is over 1,024 bytes (a view or policy key from `keys`, or an aggregate id a policy sends to), or add more than `GESTA_MAX_COMMIT_BYTES` of storage; nothing was written | no |
 | `422` | `Kit(CompactionLossy)` | the roll-up does not rebuild the instance's state. Nothing was written | no |

@@ -128,9 +128,21 @@ writes are. A failed rewrite's pending key is queued too, so no generation is le
 A delete runs the same pipeline, reading history instead of rewriting it: the pages and segments
 yield the view keys the events reached and each projection's handler statements. Its last
 transaction removes every local row, queues every segment's key as garbage, sets
-`gesta_meta.floor` to `through`, resets the state to `initial()`, deletes receipts and timer
+`gesta_meta.floor` to `through`, resets the state to `initial()`, blanks receipts, deletes timer
 lanes, and tombstones the aggregate's own subject. The history reader answers every position at or
 below the floor as a dropped event, and discovery skips them.
+
+A receipt is blanked, not deleted, because its sender may not have heard the answer yet. With no
+row for the id, a policy's command whose answer was lost would be decided again and applied twice.
+The row keeps its command id, version, event count, time and stamp. Its fingerprint, reply, token
+and parts are emptied, since each can quote the command or confirm a guess of it. The `prune` job
+removes the row when it would have removed the receipt.
+
+A command, a record or a decision at its primary that finds a blank fingerprint fails with `410`
+`ReceiptDeleted`, whatever its payload, before anything is decided. A delivery answers
+`Note::Duplicate` instead, so the sender's row goes. A saga that gets no outcome for a command
+dead-letters it, its payload left out. A build from before this rule compares the blank fingerprint,
+answers that the id was reused, and applies nothing either.
 
 ## View keys
 
@@ -340,6 +352,10 @@ in plain text.
 - **Refused batches** (`gesta-memory/tests/refused_erasures.rs`, `postgres.rs`): rewrites, deletes and
   their recalls, held until the database is repaired or the handler fixed; crashes before and after
   every step while held and once freed; and 15 seeds of failed deliveries (30%) and lost answers (40%).
+- **Resends after a delete** (`gesta-memory/tests/resent_after_delete.rs`, and the bank's welcome
+  bonus over 40 seeds of lost answers): a client's command, a policy's timer, and a client's, a
+  policy's and a saga's decision each apply once; crashes before and after every step of a delete;
+  and the explorer racing a resend against a delete.
 - **Crashes** before and after each of the 51 steps of a rewrite over an archived instance, its
   view key's segment rewrite and refold included, and of a delete: 102 runs each, every one
   converging to the uncrashed result with the same archive keys. No generation is left behind.

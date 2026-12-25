@@ -121,6 +121,10 @@ pub enum HostError {
     /// A command seals under a subject that was forgotten. Nothing seals under it again.
     #[error("subject {subject} was forgotten")]
     Forgotten { subject: String },
+    /// The command was applied, and a delete of the instance then blanked its receipt: its reply
+    /// is gone. Nothing is applied again. Answered until the receipt's retention window ends.
+    #[error("command {command_id} was applied, and a delete then removed its receipt")]
+    ReceiptDeleted { command_id: String },
     /// A commit would store or send a plain sealed value: domain code built `Sealed::to` or
     /// `Sealed::own` itself. Only commands carry plaintext. Nothing is written.
     #[error("{what} holds a plain sealed value: only commands may carry plaintext")]
@@ -215,7 +219,7 @@ impl HostError {
                 | KitError::BadRun { .. },
             ) => 400,
             HostError::UnknownObject(_) | HostError::NotWatchable(_) => 404,
-            HostError::Forgotten { .. } => 410,
+            HostError::Forgotten { .. } | HostError::ReceiptDeleted { .. } => 410,
             HostError::Conflict { .. }
             | HostError::RotationConflict
             | HostError::CommandIdReused { .. }

@@ -60,6 +60,9 @@ const PRUNE_JOB: &str = "prune";
 const RETIRE_JOB: &str = "retire";
 /// The local lane of a saga's outcome steps.
 const LOCAL_LANE: &str = "~local";
+/// The fingerprint of a receipt a delete blanked: no command's, since each is a digest. A build
+/// that does not know it answers that the id was reused, and applies nothing either.
+const BLANKED: &str = "";
 /// Receipts deleted per prune run (more are left for the next alarm).
 const PRUNE_BATCH: u64 = 5_000;
 /// Job: seal old history into the archive.
@@ -128,8 +131,9 @@ pub struct Limits {
     /// [`HostError::TooLarge`] and nothing is written.
     pub max_commit_bytes: u64,
     /// How long an aggregate keeps a command's receipt. A command sent again within it returns
-    /// the original receipt; after it, the command is decided again. Never shorter than the
-    /// outbox's retry window (see [`Limits::retention`]).
+    /// the original receipt; after it, the command is decided again. A delete blanks the receipt
+    /// and keeps its id as long ([`HostError::ReceiptDeleted`]). Never shorter than the outbox's
+    /// retry window (see [`Limits::retention`]).
     pub receipt_retention: Millis,
     /// How far ahead of this object's clock a client's causal stamp may be
     /// ([`gesta_core::SendMeta::hlc`]). A stamp further ahead is refused, so a forged one
@@ -810,6 +814,9 @@ impl Object {
         Ok(Sealing { plan, keys, vault: Some(vault), made })
     }
 
+    /// The answer to a command id that a receipt here holds: the receipt, or a reused id. One a
+    /// delete blanked fails with [`HostError::ReceiptDeleted`], whatever the command: its
+    /// fingerprint is gone too.
     fn check_receipt(
         &self,
         conn: &dyn SqlConn,
@@ -823,6 +830,9 @@ impl Object {
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let cols = Cols::new(row, "receipt");
+        if cols.str(0)? == BLANKED {
+            return Err(HostError::ReceiptDeleted { command_id: command_id.to_string() });
+        }
         if cols.str(0)? != print {
             return Ok(Some(CommandResponse::CommandIdReused {
                 command_id: command_id.to_string(),
@@ -1044,8 +1054,19 @@ impl Object {
         }
         match (self.address.kind, message) {
             (ObjectKind::Aggregate, Message::Command { command, payload, meta }) => {
-                let applied =
-                    self.handle_parts(conn, command, Ingressing::internal(payload), meta, now)?;
+                let applied = match self.handle_parts(
+                    conn,
+                    command,
+                    Ingressing::internal(payload),
+                    meta,
+                    now,
+                ) {
+                    // Applied before the delete: the sender's message is done.
+                    Err(HostError::ReceiptDeleted { .. }) => {
+                        return Ok(Applied::new(Note::Duplicate));
+                    }
+                    handled => handled?,
+                };
                 let note = match applied.value {
                     CommandResponse::Accepted { receipt } => Note::Accepted { receipt },
                     CommandResponse::Rejected { rejection } => {
@@ -2275,7 +2296,8 @@ impl Object {
                         self.told(conn, cols.str(0)?)?;
                     }
                     // A saga hears what became of its command once: with the row. A policy hears
-                    // nothing, so a rewrite of its that failed is dead-lettered, once as well.
+                    // nothing, so a rewrite of its that failed is dead-lettered, once as well. So
+                    // is a saga's command whose reply a delete removed.
                     let outcome = report.outcomes.iter().find(|(answered, _)| answered == id);
                     match (self.address.kind, outcome) {
                         (ObjectKind::Saga, Some((_, outcome))) => {
@@ -2290,6 +2312,17 @@ impl Object {
                                 cols.str(2)?,
                                 attempts.saturating_add(1),
                                 rejection,
+                                now,
+                            )?;
+                            summary.dead.extend(dead);
+                        }
+                        (ObjectKind::Saga, None) => {
+                            let attempts = u32::try_from(cols.u64(3)?).unwrap_or(u32::MAX);
+                            let dead = self.dead_reply(
+                                conn,
+                                cols.decode(0)?,
+                                cols.str(2)?,
+                                attempts.saturating_add(1),
                                 now,
                             )?;
                             summary.dead.extend(dead);
@@ -2369,8 +2402,46 @@ impl Object {
             failure.changed,
             reasons::stopped(&rewrite, &failure.error)
         );
-        let message = serde_json::to_value(Message::Rewrite { rewrite, input: Json::Null, id })
-            .map_err(HostError::corrupt)?;
+        let message = Message::Rewrite { rewrite, input: Json::Null, id };
+        self.dead_delivered(conn, &message, target, attempts, error, now).map(Some)
+    }
+
+    /// Dead-letter the saga's command or decision `sent`, which `target` applied, and whose reply
+    /// a delete of `target` removed before the saga heard it ([`HostError::ReceiptDeleted`]): the
+    /// saga hears neither a reply nor a rejection. Its payload is left out, since the delete may
+    /// have erased what it holds, and nothing is to be sent again. `None` for any other message.
+    fn dead_reply(
+        &self,
+        conn: &dyn SqlConn,
+        sent: Message,
+        target: &str,
+        attempts: u32,
+        now: Millis,
+    ) -> Result<Option<DeadLetter>, HostError> {
+        let (name, message) = match sent {
+            Message::Command { command, meta, .. } => {
+                (command.clone(), Message::Command { command, payload: Json::Null, meta })
+            }
+            Message::Decide { decision, meta, .. } => {
+                (decision.clone(), Message::Decide { decision, payload: Json::Null, meta })
+            }
+            _ => return Ok(None),
+        };
+        let error = format!("{name} was applied, and a delete then removed its reply");
+        self.dead_delivered(conn, &message, target, attempts, error, now).map(Some)
+    }
+
+    /// Keep `message` as a dead letter, though `target` took it: its sender has to be told.
+    fn dead_delivered(
+        &self,
+        conn: &dyn SqlConn,
+        message: &Message,
+        target: &str,
+        attempts: u32,
+        error: String,
+        now: Millis,
+    ) -> Result<DeadLetter, HostError> {
+        let message = serde_json::to_value(message).map_err(HostError::corrupt)?;
         conn.exec(
             "INSERT INTO gesta_dead (target, body, attempts, error, at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2382,7 +2453,7 @@ impl Object {
                 SqlValue::int(now),
             ],
         )?;
-        Ok(Some(DeadLetter { target: target.to_string(), message, attempts, error }))
+        Ok(DeadLetter { target: target.to_string(), message, attempts, error })
     }
 
     /// The saga's command `sent` was answered with `outcome`: stage the step that hears it.
