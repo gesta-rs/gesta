@@ -683,8 +683,8 @@ pub struct DrainSummary {
 pub struct NotErased {
     pub projection: String,
     pub rewrite: String,
-    /// The database's error, if it is about the schema or the SQL. Any other can quote what is to be
-    /// erased, and is left out but for Postgres's code.
+    /// The database's error, which can quote what is to be erased: each word that is neither in the
+    /// batch's own SQL nor one databases say of any SQL is replaced with `…`.
     pub error: String,
 }
 

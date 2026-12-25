@@ -209,9 +209,9 @@ What the instance sent that database later waits behind it. Other instances have
 
 The status object is told that the database still holds what the batch erases. It is not told the
 database's error, which can quote it. At each refusal the Worker logs the projection, the rewrite and
-what the database said, if that is about the schema or the SQL (`no such column: totl`). Any other error
-is left out of the log, but for Postgres's code. The report of the open breaker is never dead-lettered
-either.
+the error, in which every word that is neither in the batch's SQL nor one databases say of any SQL is
+replaced with `…`: `no such column: totl` stays, and a value becomes `bad JSON path: '…'`. The report of
+the open breaker is never dead-lettered either.
 
 The database may refuse the batch for what is wrong with the handler. So the batch carries what it was
 made from, `made_from`: the event's old and new versions, or a recall's rewrite, input and position. A

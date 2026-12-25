@@ -1660,10 +1660,25 @@ impl Object {
                 self.open_breaker(conn, lane, reasons::NOT_ERASED, now, changes)?;
             }
             self.put_off(conn, id, error, now.saturating_add(self.limits.max_backoff))?;
+            // What was sent: the statements stored, or those made again.
+            let mut again = message.clone();
+            if let Some(again) = &mut again {
+                self.make_again(lane, again)?;
+            }
+            let sql: Vec<&str> = [&message, &again]
+                .into_iter()
+                .filter_map(|message| match message {
+                    Some(Message::RewriteProject { statements, .. }) => Some(statements),
+                    _ => None,
+                })
+                .flatten()
+                .map(|statement| statement.sql.as_str())
+                .collect();
+            let item = projections::item(projection, *seq, source);
             return Ok(Some(Failed::NotErased(NotErased {
                 projection: projection.clone(),
                 rewrite: rewrite.clone(),
-                error: reasons::not_erased(&projections::item(projection, *seq, source), error),
+                error: reasons::not_erased(&item, error, &sql, lane.starts_with("pg:")),
             })));
         }
         if open && retryable {
