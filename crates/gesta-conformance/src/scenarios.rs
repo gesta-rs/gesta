@@ -9,7 +9,7 @@ use crate::{
     Failure, Harness, failure,
     fixture::{
         Activity, Causal, Ledger, LedgerRejection, MODEL, Mirror, Move, MoveState, POISON, Totals,
-        mirror_of, prefix_of,
+        UNCOUNTED, mirror_of, prefix_of,
         profile::Profile,
         settle::{ESCROW, ESCROW_PREFIX, Escrow, EscrowState, settled_of},
     },
@@ -939,6 +939,38 @@ pub(crate) async fn a_decision_commits_at_every_instance_and_a_key_applies_it_wh
     ensure(field(&after, "events") == json!(3), || format!("after the token: {after:?}"))?;
     ensure(balance(harness, &a).await? == json!(6), || format!("{a} keeps 6"))?;
     ensure(balance(harness, &b).await? == json!(4), || format!("{b} has 4"))
+}
+
+/// An event a view key holds and its view cannot apply costs only itself, and the rest of its
+/// decision: the key dead-letters both with fixed words, never the panic's, and applies what
+/// every other ledger sends it.
+pub(crate) async fn a_key_gives_up_a_decision_its_view_cannot_apply_and_carries_on<H: Harness>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "uncounted");
+    let (a, b, c) = (id("a"), id("b"), id("c"));
+    accepted(send(harness, &ledger(&a), &credit(&id("c1"), UNCOUNTED + 1)).await?)?;
+    let activity = view(<Activity as gesta_core::View>::NAME, prefix_of(&a));
+    read_until(harness, &activity, |s| field(s, "events") == json!(1)).await?;
+
+    accepted(decide(harness, &settle_up(&id("d1"), &a, &b, UNCOUNTED)).await?)?;
+    let dead = dead_until(harness, &activity, |dead| dead.len() >= 2).await?;
+    let mut errors: Vec<&str> = dead.iter().map(|letter| letter.error.as_str()).collect();
+    errors.sort_unstable();
+    let refused = "refused: see the Worker's log";
+    ensure(
+        matches!(errors.as_slice(), [other, own]
+            if other.starts_with("Ledger/") && other.ends_with(refused) && *own == refused),
+        || format!("both events are given up, without the reason: {dead:?}"),
+    )?;
+
+    // The decision's ledgers and another still reach the key.
+    accepted(send(harness, &ledger(&b), &credit(&id("c2"), 1)).await?)?;
+    accepted(send(harness, &ledger(&c), &credit(&id("c3"), 1)).await?)?;
+    read_until(harness, &activity, |s| field(s, "events") == json!(3)).await?;
+    let dead = harness.dead_at(&activity).await?;
+    ensure(dead.len() == 2, || format!("nothing else is given up: {dead:?}"))?;
+    ensure(balance(harness, &b).await? == json!(UNCOUNTED + 1), || "both ledgers settled".into())
 }
 
 /// A decision sent again under its command id answers its receipt; under the id with another

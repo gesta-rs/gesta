@@ -14,24 +14,35 @@
 //! applied out of order, and the platform warns of it ([`crate::Warnings::overdue`]). The
 //! `release` job wakes the key for it.
 //!
-//! A decision's events at one key form a [`Group`]. The key parks each member until every
+//! A decision's events at one key form a [`Group`], made by its primary, or by a merge that takes
+//! them from its buffer before all can apply. The key parks each member until every
 //! member is parked, at the head of its source and with its causes applied, then applies them all
 //! in one transaction, in `(hlc, source, seq)` order: no read shows part of a decision. A group
-//! never times out (only a decision's primary makes one), and a member dead-lettered on its way
+//! never times out (a client cannot make one), and a member dead-lettered on its way
 //! dead-letters the rest: the key shows none of the decision rather than part of it.
+//!
+//! An event the key holds (parked, or buffered for a merge) is the key's to give up: its source's
+//! lane has moved on. If the view cannot apply it (its `evolve` panics, it does not decode, or it
+//! makes a state that cannot be stored), the key dead-letters it, records it in `gesta_skipped`,
+//! and carries on. A decision's events are given up together. An event being delivered is its
+//! source's: its failure fails the delivery.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gesta_core::{
-    ConsumerKit, Group, Json, Mark, Message, Millis, ObjectKind, StoredEvent, StreamId,
+    ConsumerKit, Group, Json, Mark, Message, Millis, ObjectKind, Reaction, StoredEvent, StreamId,
 };
 
-use super::{Applied, Cols, Meta, Object};
+use super::{Applied, Cols, Meta, Object, reasons};
 use crate::schema::TableGroup;
 use crate::{HostError, Note, SqlConn, SqlValue};
 
 /// Job: release parked events a transaction had no room for.
 pub(super) const RELEASE_JOB: &str = "release";
+
+/// An event the key holds: its source, the event and its marks.
+pub(super) type HeldEvent = (StreamId, StoredEvent, Vec<Mark>);
 
 /// An event on its way into a consumer: its source, the event, its marks and its group.
 pub(super) type Arriving = (StreamId, StoredEvent, Vec<Mark>, Option<Group>);
@@ -53,7 +64,8 @@ pub(super) struct Staged {
 impl Object {
     /// Apply `event` of `source` now, park it, or dead-letter it (a cause of it was
     /// dead-lettered): only view keys park. A member of a `group` parks until the group is
-    /// complete. Duplicates are ignored.
+    /// complete. Duplicates are ignored. `held`: the key had taken the event (a merge's), so if
+    /// the view cannot apply it, the key gives it up; else that is an error.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn place(
         &self,
@@ -65,6 +77,7 @@ impl Object {
         event: &StoredEvent,
         marks: &[Mark],
         group: Option<&Group>,
+        held: bool,
         now: Millis,
     ) -> Result<(), HostError> {
         if self.is_applied(conn, staged, source, event.seq)?
@@ -83,7 +96,7 @@ impl Object {
                 self.park(conn, source, event, &marks, false, now)?;
                 self.keep_group(conn, source, event.seq, group)?;
                 staged.parked += 1;
-                self.release_group(conn, kit, current, staged, group)?;
+                self.release_group(conn, kit, current, staged, group, now)?;
                 return Ok(());
             }
             if self.parked_before(conn, source, event.seq)?
@@ -94,13 +107,71 @@ impl Object {
                 return Ok(());
             }
         }
+        if held {
+            let event = (source.clone(), event.clone(), marks.to_vec());
+            self.apply_held(conn, kit, current, staged, vec![event], None, now)?;
+            return Ok(());
+        }
         self.apply_one(conn, kit, current, staged, source, event, marks)
+    }
+
+    /// Whether a decision's `events`, in order, can all be applied now: the causes of each are
+    /// applied (or are earlier events of `events`) and none was given up, and no earlier event of
+    /// its source is parked.
+    pub(super) fn ready(
+        &self,
+        conn: &dyn SqlConn,
+        staged: &Staged,
+        events: &[Arriving],
+    ) -> Result<bool, HostError> {
+        for (index, (source, event, marks, _)) in events.iter().enumerate() {
+            let earlier = events.get(..index).unwrap_or_default();
+            let mut marks = self.own_marks(marks);
+            marks.retain(|mark| {
+                !earlier
+                    .iter()
+                    .any(|(source, event, ..)| *source == mark.source && event.seq == mark.seq)
+            });
+            if self.parked_before(conn, source, event.seq)?
+                || self.dead_cause(conn, &marks)?.is_some()
+                || !self.covered(conn, staged, &marks)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Before `events` are placed as members of `group`: tie to it a member parked without one
+    /// (history carries no group), and forget that one of `events` was once skipped on its way,
+    /// since it is here after all.
+    pub(super) fn regroup(
+        &self,
+        conn: &dyn SqlConn,
+        events: &[Arriving],
+        group: &Group,
+    ) -> Result<(), HostError> {
+        for (source, event, ..) in events {
+            self.change_in(
+                conn,
+                TableGroup::Park,
+                "DELETE FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
+                &[source.to_string().into(), SqlValue::int(event.seq)],
+            )?;
+        }
+        for member in &group.members {
+            if self.is_parked(conn, &member.source, member.seq)? {
+                self.keep_group(conn, &member.source, member.seq, group)?;
+            }
+        }
+        Ok(())
     }
 
     /// Apply `group` if it is complete: every member parked here, at the head of its source but
     /// for earlier members, with its causes applied but for other members. Then all of them, in
-    /// one transaction, in `(hlc, source, seq)` order. A member already applied (by a merge that
-    /// took it from history) counts as here. False if it is not complete.
+    /// one transaction, in `(hlc, source, seq)` order, or none if the view cannot apply one. A
+    /// member already applied (by a merge that took it from history) counts as here. False if it
+    /// is not complete.
     fn release_group(
         &self,
         conn: &dyn SqlConn,
@@ -108,6 +179,7 @@ impl Object {
         current: &mut Meta,
         staged: &mut Staged,
         group: &Group,
+        now: Millis,
     ) -> Result<bool, HostError> {
         let mut members = Vec::with_capacity(group.members.len());
         for member in &group.members {
@@ -145,10 +217,7 @@ impl Object {
             members.push((member.source.clone(), event, marks));
         }
         members.sort_by(|(a, x, _), (b, y, _)| (x.meta.hlc, a, x.seq).cmp(&(y.meta.hlc, b, y.seq)));
-        for (source, event, marks) in &members {
-            self.unpark(conn, source, event.seq)?;
-            self.apply_one(conn, kit, current, staged, source, event, marks)?;
-        }
+        self.apply_held(conn, kit, current, staged, members, Some(&group.tx), now)?;
         Ok(true)
     }
 
@@ -215,19 +284,89 @@ impl Object {
                 &[member.source.to_string().into(), SqlValue::int(member.seq)],
             )?;
             if let Some(row) = rows.first() {
-                return Ok(Some(format!(
-                    "{}:{} of its decision {} was dead-lettered: {}",
-                    member.source,
-                    member.seq,
-                    group.tx,
-                    Cols::new(row, "skipped").str(0)?
-                )));
+                let at = format!("{}:{}", member.source, member.seq);
+                let error = Cols::new(row, "skipped").str(0)?;
+                return Ok(Some(dead_member(&at, &group.tx, error)));
             }
         }
         Ok(None)
     }
 
-    /// Fold one event into `current`, record it, checkpoint it, and stage what it causes.
+    /// Apply `events` the key holds, in order, all or none: one event, or decision `tx`'s events
+    /// here. They are folded over one copy of the state, and nothing is written until all have
+    /// folded and the state they make can be stored. If the view cannot apply one, the key gives
+    /// all of them up, and the state stays as it was. False if it did.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_held(
+        &self,
+        conn: &dyn SqlConn,
+        kit: &dyn ConsumerKit,
+        current: &mut Meta,
+        staged: &mut Staged,
+        events: Vec<HeldEvent>,
+        tx: Option<&str>,
+        now: Millis,
+    ) -> Result<bool, HostError> {
+        if events.is_empty() {
+            return Ok(true);
+        }
+        for (source, event, _) in &events {
+            self.unpark(conn, source, event.seq)?;
+        }
+        let mut state = current.state.clone();
+        match self.fold_held(kit, &mut state, &events) {
+            Ok(reactions) => {
+                current.state = state;
+                for ((source, event, _), reaction) in events.iter().zip(reactions) {
+                    self.record_applied(conn, kit, current, staged, source, event, reaction)?;
+                }
+                Ok(true)
+            }
+            Err((failed, reason)) => {
+                let refused = events.get(failed).map(|(source, event, _)| (source, event.seq));
+                let at = refused.map(|(source, seq)| format!("{source}:{seq}")).unwrap_or_default();
+                for (index, (source, event, marks)) in events.iter().enumerate() {
+                    let error = match tx {
+                        Some(tx) if index != failed => dead_member(&at, tx, reasons::IN_LOG),
+                        _ => reasons::IN_LOG.to_string(),
+                    };
+                    self.dead_at_key(conn, source, event, &self.own_marks(marks), &error, now)?;
+                    staged.dead += 1;
+                }
+                self.refused.borrow_mut().push(format!("{at}: {reason}"));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Fold `events` into `state`, and check that what they make can be stored. If not: which
+    /// event the view could not apply (the last, if it is the state), and why.
+    fn fold_held(
+        &self,
+        kit: &dyn ConsumerKit,
+        state: &mut Json,
+        events: &[HeldEvent],
+    ) -> Result<Vec<Reaction>, (usize, String)> {
+        let mut reactions = Vec::with_capacity(events.len());
+        for (index, (source, event, marks)) in events.iter().enumerate() {
+            let fold = || kit.apply(self.consumer_key(), state, source, event, marks);
+            match catch_unwind(AssertUnwindSafe(fold)) {
+                Ok(Ok(reaction)) => reactions.push(reaction),
+                Ok(Err(error)) => return Err((index, HostError::from(error).to_string())),
+                Err(panic) => {
+                    let error = HostError::Panicked(crate::panic_message(panic.as_ref()));
+                    return Err((index, error.to_string()));
+                }
+            }
+        }
+        match self.encode("state", state) {
+            Ok(_) => Ok(reactions),
+            Err(error) => Err((events.len().saturating_sub(1), error.to_string())),
+        }
+    }
+
+    /// Fold one delivered event into `current`, and record it. An event the view cannot apply is
+    /// an error, for its source to retry or give up.
     #[allow(clippy::too_many_arguments)]
     fn apply_one(
         &self,
@@ -239,8 +378,23 @@ impl Object {
         event: &StoredEvent,
         marks: &[Mark],
     ) -> Result<(), HostError> {
-        let source_text = source.to_string();
         let reaction = kit.apply(self.consumer_key(), &mut current.state, source, event, marks)?;
+        self.record_applied(conn, kit, current, staged, source, event, reaction)
+    }
+
+    /// Record an event folded into `current`, checkpoint it, and stage what it causes.
+    #[allow(clippy::too_many_arguments)]
+    fn record_applied(
+        &self,
+        conn: &dyn SqlConn,
+        kit: &dyn ConsumerKit,
+        current: &mut Meta,
+        staged: &mut Staged,
+        source: &StreamId,
+        event: &StoredEvent,
+        reaction: Reaction,
+    ) -> Result<(), HostError> {
+        let source_text = source.to_string();
         staged.outgoing.extend(reaction.outbox);
         staged.timers.extend(reaction.timers);
         staged.dropped_marks += reaction.dropped_marks;
@@ -274,8 +428,8 @@ impl Object {
 
     /// Release parked heads (the lowest `seq` per source) whose causes are now applied, or that
     /// waited past `park_timeout`, oldest stamp first, until none is; dead-letter those whose
-    /// cause was. At most `merge_rows` per transaction: the `release` job continues, and else
-    /// falls due at the next deadline.
+    /// cause was, and those the view cannot apply. At most `merge_rows` per transaction: the
+    /// `release` job continues, and else falls due at the next deadline.
     pub(super) fn release_parked(
         &self,
         conn: &dyn SqlConn,
@@ -307,7 +461,7 @@ impl Object {
                         self.dead_at_key(conn, &source, &event, &marks, &error, now)?;
                         staged.dead += 1;
                         progress = true;
-                    } else if self.release_group(conn, kit, current, staged, &group)? {
+                    } else if self.release_group(conn, kit, current, staged, &group, now)? {
                         released += group.members.len();
                         progress = true;
                     }
@@ -320,14 +474,15 @@ impl Object {
                     staged.dead += 1;
                     progress = true;
                 } else if self.covered(conn, staged, &marks)? {
-                    self.unpark(conn, &source, event.seq)?;
-                    self.apply_one(conn, kit, current, staged, &source, &event, &marks)?;
+                    let events = vec![(source, event, marks)];
+                    self.apply_held(conn, kit, current, staged, events, None, now)?;
                     released += 1;
                     progress = true;
                 } else if overdue {
-                    self.unpark(conn, &source, event.seq)?;
-                    self.apply_one(conn, kit, current, staged, &source, &event, &marks)?;
-                    self.overdue(1);
+                    let events = vec![(source, event, marks)];
+                    if self.apply_held(conn, kit, current, staged, events, None, now)? {
+                        self.overdue(1);
+                    }
                     released += 1;
                     progress = true;
                 }
@@ -454,7 +609,7 @@ impl Object {
     }
 
     /// Whether event `seq` of `source` is applied here: before this batch, or in it.
-    fn is_applied(
+    pub(super) fn is_applied(
         &self,
         conn: &dyn SqlConn,
         staged: &Staged,
@@ -522,7 +677,23 @@ impl Object {
         Ok(())
     }
 
-    fn is_parked(
+    /// Whether event `seq` of `source` was given up, here or on its way.
+    pub(super) fn is_skipped(
+        &self,
+        conn: &dyn SqlConn,
+        source: &StreamId,
+        seq: u64,
+    ) -> Result<bool, HostError> {
+        let rows = self.query_in(
+            conn,
+            TableGroup::Park,
+            "SELECT 1 FROM gesta_skipped WHERE source = ?1 AND seq = ?2",
+            &[source.to_string().into(), SqlValue::int(seq)],
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    pub(super) fn is_parked(
         &self,
         conn: &dyn SqlConn,
         source: &StreamId,
@@ -615,8 +786,8 @@ impl Object {
         rows.iter().map(parked_row).collect()
     }
 
-    /// Give up on `event`, which waits on a cause that was dead-lettered: into this key's own
-    /// dead letters, with the reason. Never applied out of order.
+    /// Give up on `event`, which waits on a cause that was dead-lettered, or which the view cannot
+    /// apply: into this key's own dead letters, with the reason. Never applied out of order.
     fn dead_at_key(
         &self,
         conn: &dyn SqlConn,
@@ -632,14 +803,15 @@ impl Object {
             marks: marks.to_vec(),
             group: None,
         };
-        let body = serde_json::to_string(&message).map_err(HostError::corrupt)?;
-        // A redelivery of the same message finds it dead already.
-        conn.exec(
-            "INSERT INTO gesta_dead (target, body, attempts, error, at)
-             SELECT ?1, ?2, 0, ?3, ?4
-             WHERE NOT EXISTS (SELECT 1 FROM gesta_dead WHERE target = ?1 AND body = ?2)",
-            &[self.name.as_str().into(), body.into(), error.into(), SqlValue::int(now)],
-        )?;
+        // A redelivery finds it dead already, whatever marks it carries.
+        if !self.has_letter(conn, source, event.seq)? {
+            let body = serde_json::to_string(&message).map_err(HostError::corrupt)?;
+            conn.exec(
+                "INSERT INTO gesta_dead (target, body, attempts, error, at)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+                &[self.name.as_str().into(), body.into(), error.into(), SqlValue::int(now)],
+            )?;
+        }
         self.change_in(
             conn,
             TableGroup::Park,
@@ -648,6 +820,39 @@ impl Object {
         )?;
         // It will never be applied here, so what waits on it is dead-lettered too.
         self.skip(conn, source, event.seq, error)
+    }
+
+    /// Whether this key's own dead letters hold event `seq` of `source`.
+    fn has_letter(
+        &self,
+        conn: &dyn SqlConn,
+        source: &StreamId,
+        seq: u64,
+    ) -> Result<bool, HostError> {
+        let rows = conn
+            .query("SELECT body FROM gesta_dead WHERE target = ?1", &[self.name.as_str().into()])?;
+        for row in &rows {
+            let message: Message = Cols::new(row, "dead letter").decode(0)?;
+            if let Message::Event { source: from, event, .. } = message
+                && from == *source
+                && event.seq == seq
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether this key gave event `seq` of `source` up: a redelivery (its ack was lost) is
+    /// acknowledged, not tried again. One only skipped on its way is not: if its source sends it
+    /// after all, it is applied.
+    pub(super) fn gave_up(
+        &self,
+        conn: &dyn SqlConn,
+        source: &StreamId,
+        seq: u64,
+    ) -> Result<bool, HostError> {
+        Ok(self.is_skipped(conn, source, seq)? && self.has_letter(conn, source, seq)?)
     }
 
     /// Store what a batch applied: the consumer's version, state and clock, and what it staged.
@@ -695,6 +900,11 @@ impl Object {
         }
         Ok(Applied { value: Note::Applied, alarm })
     }
+}
+
+/// Why a decision's event is dead-lettered with member `at` of it (`{source}:{seq}`).
+fn dead_member(at: &str, tx: &str, error: &str) -> String {
+    format!("{at} of its decision {tx} was dead-lettered: {error}")
 }
 
 /// A parked event: its source, the event, its marks, and when it parked.

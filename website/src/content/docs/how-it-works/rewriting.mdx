@@ -206,7 +206,8 @@ projection's status object, for a stopped lane or an open breaker.
 
 A view key and a saga hold events of many instances, and a panic at an event of one can print what they
 hold of another. So they answer the source `refused: see the Worker's log`, and the Worker logs the
-object, the event and the error. No object keeps it. An error that names only the model, the object itself
+object, the event and the error. No object keeps it. A view key's own dead letter, of an event it held and
+[could not apply](/how-it-works/causal-parking/#an-event-the-view-cannot-apply), says the same. An error that names only the model, the object itself
 and sizes is answered as it is, and so is one that is retried, such as a full object's.
 
 The copies step replaces every error the instance keeps with `left out: the history was rewritten

@@ -147,7 +147,12 @@ reached it.
 
 The merge applies the buffer in `(stamp, stream, seq)` order, up to `merge_rows` events per
 transaction. Within one source, stamps rise with `seq`, so each feed is sorted, and taking the
-smallest head across feeds is one total order. A feed with history left and nothing buffered blocks
+smallest head across feeds is one total order. A [decision's](/how-it-works/two-phase-commit/) events
+are one entry of that order, in one transaction, even past `merge_rows`. An entry with an event that
+must wait, for a cause that has not arrived or behind a parked event of its source, is
+[parked](/how-it-works/causal-parking/) whole. An event the view cannot apply is
+[given up](/how-it-works/causal-parking/#an-event-the-view-cannot-apply) at the key, and the merge goes
+on. A feed with history left and nothing buffered blocks
 the merge, because its next event could be smaller than anything buffered: the key first **pulls**
 the next page from the source. A pull is a read-only call to the source (`/pull`), made between
 transactions; history up to the feed's end never changes, so a retried or late answer is harmless,

@@ -7,7 +7,7 @@ mod coins;
 use coins::*;
 use gesta_core::{Json, directory::Shape};
 use gesta_host::{Limits, RunState};
-use gesta_memory::{Bounds, Explorer, Faults, Memory};
+use gesta_memory::{Bounds, Explorer, Faults, Memory, Story};
 use serde_json::json;
 
 fn viewed_memory() -> Memory {
@@ -112,12 +112,12 @@ fn a_read_after_a_decisions_token_waits_at_a_key_only_a_participants_part_reache
 }
 
 #[test]
-fn a_member_dead_lettered_on_its_way_dead_letters_the_rest_at_the_key() {
+fn a_decision_the_view_cannot_apply_is_given_up_whole_at_the_key() {
     let memory = filled();
     memory.set_limits(Limits { max_attempts: 2, ..Limits::default() }).expect("limits");
 
-    // The total cannot apply `poison`'s event: whichever member completes the group fails there,
-    // until it is dead-lettered at its source and the key hears it was skipped.
+    // The total cannot apply `poison`'s event: once the key has the whole decision, it gives all
+    // of it up, whichever member came last.
     accepted(memory.decide(&shift("m-1", "a", &["poison"], 4)));
     memory.settle_for(60_000).expect("settle");
 
@@ -125,9 +125,9 @@ fn a_member_dead_lettered_on_its_way_dead_letters_the_rest_at_the_key() {
     assert_eq!(state(&memory, &seen()), json!(15), "the unordered view shows all of it");
     let at_sources = memory.dead_letters(&pot("a")).expect("a's").len()
         + memory.dead_letters(&pot("poison")).expect("poison's").len();
-    assert_eq!(at_sources, 1, "one member, dead-lettered on its way");
+    assert_eq!(at_sources, 0, "the key took both members");
     let at_key = memory.dead_letters(&total()).expect("the key's dead letters");
-    assert_eq!(at_key.len(), 1, "the other member, dead-lettered with its group: {at_key:?}");
+    assert_eq!(at_key.len(), 2, "both members, given up together: {at_key:?}");
     let held = "SELECT (SELECT COUNT(*) FROM gesta_parked) + (SELECT COUNT(*) FROM gesta_grouped)";
     let held = memory.object_query(&total(), held).expect("held");
     assert_eq!(held.first().and_then(|row| row.first()), Some(&0i64.into()), "nothing held");
@@ -180,6 +180,38 @@ fn an_event_parked_behind_a_waiting_group_waits_with_it_past_the_park_timeout() 
     let applied = memory.history(&total()).expect("history");
     let last = applied.last().map(|entry| (entry.source.id.as_str(), entry.event.seq));
     assert_eq!(last, Some(("a", 3)), "a's fill applies after the group: {applied:?}");
+}
+
+/// The key gives the move up without a word to the sources, so the story hears it from the key.
+#[test]
+#[should_panic(expected = "Coins.view:Total/all refused Pot/poison:1: panicked:")]
+fn a_story_fails_on_an_event_a_key_gave_up() {
+    let request = Shift { from: "a".into(), to: vec!["poison".into()], n: 4 };
+    drop(Story::on(filled()).decide::<Move>(request));
+}
+
+/// A merge takes a decision's events together, and gives them up together: the total never shows
+/// a's half of a move whose other half it cannot apply.
+#[test]
+fn a_merge_gives_up_a_decision_the_view_cannot_apply_whole() {
+    let memory = memory();
+    fill(&memory, "a", 10);
+    memory.advance(1);
+    accepted(memory.decide(&shift("m-1", "a", &["poison"], 4)));
+    memory.settle().expect("settle");
+    memory.advance(1);
+    fill(&memory, "b", 5);
+    memory.settle().expect("settle");
+
+    memory.upgrade(viewed());
+    memory.backfill("view:Total").expect("backfill");
+    memory.settle().expect("settle");
+
+    let status = memory.backfill_status("view:Total").expect("status");
+    assert_eq!(status.state, RunState::Complete);
+    assert_eq!(state(&memory, &total()), json!(15), "both fills, and none of the move");
+    let at_key = memory.dead_letters(&total()).expect("the key's dead letters");
+    assert_eq!(at_key.len(), 2, "both halves: {at_key:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -244,6 +276,47 @@ fn a_view_backfilled_over_decisions_applies_each_as_one_entry_under_every_schedu
         .unwrap();
     println!("a backfill over decisions: {explored}");
     assert!(explored.schedules > 30, "{explored}");
+}
+
+/// Pots first filled while the total is backfilled, so that every event of theirs reaches it live,
+/// and a move sent after another fill's token: its events wait at the key for that fill, which can
+/// come last. The total never reads part of the move.
+#[test]
+fn a_decision_racing_a_backfill_waits_whole_for_its_cause_under_every_schedule() {
+    let explored = Explorer::new(model())
+        .limits(small())
+        .bounds(Bounds { deviations: 1, faults: 0, crashes: 0, depth: 800 }.with_env())
+        .walks(150, Bounds { deviations: 8, faults: 3, crashes: 1, depth: 1200 })
+        .seed(7)
+        .invariant(|memory| {
+            let Ok(read) = memory.read(&total()) else { return Ok(()) };
+            match read.state.as_i64() {
+                Some(0 | 10 | 15 | 17 | 22 | 24) => Ok(()),
+                _ => Err(format!("the total reads {}, part of the move", read.state)),
+            }
+        })
+        .check(|memory| match state(memory, &total()) {
+            total if total == json!(24) => Ok(()),
+            total => Err(format!("the total is {total}")),
+        })
+        .explore(|world| {
+            let memory = world.memory();
+            for n in [10, 5] {
+                fill(memory, "h", n);
+                memory.advance(1);
+            }
+            memory.settle().expect("settle");
+            world.rollout(viewed());
+            world.rolled_out();
+            world.backfill("view:Total").expect("backfill");
+            accepted(world.send(&pot("a"), &filling("a", 7)));
+            let mut request = shift("m-1", "a", &["b"], 4);
+            request.meta.after = accepted(world.send(&pot("c"), &filling("c", 2))).token;
+            accepted(world.decide(&request));
+        })
+        .unwrap();
+    println!("a decision racing a backfill: {explored}");
+    assert!(explored.schedules > 100, "{explored}");
 }
 
 /// After every step: the total is what the fills put in, whatever moves have done.

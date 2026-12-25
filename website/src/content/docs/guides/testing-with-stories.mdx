@@ -112,7 +112,9 @@ to write to:
 ```
 
 The failure names the sender, the target, the number of attempts and the last error. For an event that a
-view key or a saga refused, it also gives the reason, which a Worker writes to its log.
+view key or a saga refused, it also gives the reason, which a Worker writes to its log. A story also fails
+on an event a view key held and [could not
+apply](/how-it-works/causal-parking/#an-event-the-view-cannot-apply), with the reason.
 
 ## Several steps
 
