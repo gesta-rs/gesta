@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/gesta-rs/gesta/compare/v0.2.0...v0.3.0) - 2026-12-25
+
+### Other
+
+- Send an erasure a projection refused until it is taken
+- Merge main into claude/competent-swanson-86fb70
+- Give up held events a view cannot apply, and merge decisions whole
+- Erase the errors that quote an erased event
+- Keep erased text out of run reports and dead letters
+- Quote no data in a policy's dead letter
+- Tell the sender of a failed rewrite or delete
+- Refuse an erasure that cannot reach every copy
+- Let a backfill survive a rollback
+- Close four ways a copy could escape an erasure
+- Hot keys and long histories
+- Keep one instance's text out of another's dead letters
+- Mask every word a database's refusal could quote
+- Leave no input in the dead letter of a run's pass
+- Give gesta-iac its own version
+- Secrets and key wrappers ([#9](https://github.com/gesta-rs/gesta/pull/9))
+- Move the provider crates to repositories of their own
+- Turn preview URLs off whenever a Worker reports them on
+- WorkerScript on the Workers API
+- Spike the Workers API for M24.1
+- Decide a route's and a custom domain's owner by its Worker, also by recorded id
+- Cloudflare coverage
+
 ## [0.2.0](https://github.com/gesta-rs/gesta/compare/v0.1.1...v0.2.0) - 2026-12-23
 
 ### Other
