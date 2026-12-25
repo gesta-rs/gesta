@@ -1,6 +1,6 @@
 //! `WorkerScript` on the Workers API: a Worker is made once with its tags, and every upload is a
 //! version of it, deployed by the request that posts it. Nothing goes to the scripts API that
-//! Cloudflare deprecated, and a Worker gesta 0.3 uploaded there moves at its next changed deploy.
+//! Cloudflare deprecated, and a Worker gesta 0.2 uploaded there moves at its next changed deploy.
 
 mod support;
 
@@ -77,18 +77,18 @@ fn stored(world: &World) -> Json {
 }
 
 #[test]
-fn a_worker_0_3_uploaded_is_left_alone_until_it_changes_and_then_gets_a_version() {
+fn a_worker_0_2_uploaded_is_left_alone_until_it_changes_and_then_gets_a_version() {
     let world = World::default();
     assert!(run(&world.engine(), Some(&site("export default {}"))).unwrap().1.succeeded());
     let name = world.cloud.script_named("app-test-site");
     let worker_id = world.cloud.scripts.borrow()[&name].id.clone();
 
-    // The row as 0.3 wrote it: the scripts API's etag, and no id of the Worker or its version.
+    // The row as 0.2 wrote it: the scripts API's etag, and no id of the Worker or its version.
     let rows = pollster::block_on(world.store.list(&stage())).unwrap();
     let mut row: Json = serde_json::from_slice(&rows["site"]).unwrap();
     let attrs = row["attrs"].as_object_mut().unwrap();
     assert!(attrs.remove("id").is_some() && attrs.remove("version_id").is_some());
-    attrs.insert("etag".into(), json!("etag-0.3"));
+    attrs.insert("etag".into(), json!("etag-0.2"));
     let bytes = serde_json::to_vec(&row).unwrap();
     pollster::block_on(world.store.put(&stage(), "site", &bytes)).unwrap();
 
@@ -109,7 +109,7 @@ fn a_worker_0_3_uploaded_is_left_alone_until_it_changes_and_then_gets_a_version(
     }
     let requests = world.cloud.requests.borrow()[before..].to_vec();
     assert!(requests.iter().all(|r| r.starts_with("GET ")), "{requests:#?}");
-    assert_eq!(stored(&world)["etag"], "etag-0.3");
+    assert_eq!(stored(&world)["etag"], "etag-0.2");
 
     // Changed, it is found by name, claimed by its tags and given a version. It is not made
     // again: its Durable Objects would be gone with it.

@@ -140,6 +140,32 @@ A program registers its providers, one per type:
 [Providers](/reference/providers/worker-script/). The engine's side of the contract is described in
 [The IaC engine](/how-it-works/iac-engine/).
 
+## Providers in other crates
+
+Providers outside Cloudflare are crates of their own: `gesta-iac-aws`, `gesta-iac-infisical`. Each depends
+on the engine, `gesta-iac`, and implements its traits. The whole program must use one version of it: Cargo
+treats 0.3 and 0.4 as two crates, with two unrelated `Provider` traits.
+
+A program that mixes them does not compile. The error says that a trait is not satisfied, and a note
+says why:
+
+```text
+note: there are multiple different versions of crate `gesta_iac` in the dependency graph
+```
+
+`cargo tree -d` lists both versions, and which crate asks for each:
+
+```text
+gesta-iac v0.3.0
+└── gesta-iac-aws v0.1.0
+
+gesta-iac v0.4.0
+└── gesta-iac-cloudflare v0.4.0
+```
+
+Move the crate that asks for the older one to a release that uses the newer. A provider's README says
+which `gesta-iac` each of its versions needs.
+
 ## Physical names
 
 Gesta derives each resource's name in the account from the stack, the stage, the id and an

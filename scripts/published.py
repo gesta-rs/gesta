@@ -9,7 +9,7 @@ import tarfile
 from publish import INDEX, get
 from release import OWN
 
-# Cargo writes these three when it packages. release-plz ignores them too.
+# Cargo writes these three when it packages.
 GENERATED = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml.orig"}
 
 
@@ -28,11 +28,14 @@ def contents(data):
     return files
 
 
-def reusable(version, staged):
+def reusable(version, staged, releasing=False):
     """The published archive and its index entry, if crates.io has this version with these files.
 
     A crate that depends on the engine records the engine's checksum in its own lockfile. Packaged
-    beside a fresh copy, it would record a checksum that crates.io never had."""
+    beside a fresh copy, it would record a checksum that crates.io never had.
+
+    Between releases a changed engine waits for release-plz to raise its version. In a release it
+    should have one: release-plz overlooks what the manifest inherits and dev dependencies."""
     entry = entries(OWN).get(version)
     if entry is None:
         return None
@@ -41,7 +44,12 @@ def reusable(version, staged):
     data = get("static.crates.io", f"/crates/{OWN}/{OWN}-{version}.crate")
     if data is None or hashlib.sha256(data).hexdigest() != entry["cksum"]:
         raise ValueError(f"{OWN} {version}: the published archive does not match its index entry")
-    return (data, entry) if contents(data) == contents(staged) else None
+    if contents(data) == contents(staged):
+        return data, entry
+    if releasing:
+        raise ValueError(f"{OWN} {version} is published with other contents. On main, raise its version in "
+                         f"crates/{OWN}/Cargo.toml and in the workspace's requirement.")
+    return None
 
 
 def number(version):

@@ -77,7 +77,7 @@
 //! ```
 //!
 //! `workers_made_before_their_first_version_on_cloudflare` makes one Worker through the Workers
-//! API with the stage's tags and no version, and uploads another through the scripts API as 0.3
+//! API with the stage's tags and no version, and uploads another through the scripts API as 0.2
 //! did. A deploy takes both and posts a version to each, and each stays the Worker it was. A tag
 //! added and workers.dev turned off outside gesta are found by drift and repaired. It prints
 //! what Cloudflare answers for a Worker that does not exist and for one with no version. No
@@ -1434,7 +1434,7 @@ async fn made_checks(
     let latest = api.send(&Request::get(format!("/workers/workers/{bare}/versions/latest"))).await;
     println!("   its latest version: {}", codes(&latest, None));
 
-    // A Worker as 0.3 uploaded one: the scripts API's multipart upload, with the stage's tags.
+    // A Worker as 0.2 uploaded one: the scripts API's multipart upload, with the stage's tags.
     let metadata = json!({
         "main_module": "index.js",
         "compatibility_date": "2026-11-01",
@@ -1459,7 +1459,7 @@ async fn made_checks(
     let upload = Request::multipart(Method::Put, format!("/workers/scripts/{old}"), parts);
     let uploaded = api.send(&upload).await;
     println!(
-        "3. a Worker uploaded through the scripts API, as 0.3 did: {}",
+        "3. a Worker uploaded through the scripts API, as 0.2 did: {}",
         codes(&uploaded, None)
     );
     uploaded.map_err(|e| e.to_string())?;

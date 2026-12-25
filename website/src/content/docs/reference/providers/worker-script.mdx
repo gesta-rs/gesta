@@ -79,7 +79,7 @@ nothing in KV.
 | `name` | `String` | yes | the script's name |
 | `id` | `Option<String>` | no | the Worker's id; a Worker made again under the name has another |
 | `version_id` | `Option<String>` | no | the version it serves; another after every upload of its code, gesta's or anyone's |
-| `etag` | `Option<String>` | no | what 0.3 and earlier recorded for an upload; kept as it is, never read or written; not observed |
+| `etag` | `Option<String>` | no | what 0.2 and earlier recorded for an upload; kept as it is, never read or written; not observed |
 | `durable_object_classes` | `Vec<String>` | no | the live classes the last upload declared; not observed |
 | `class_records` | `BTreeMap<String, ClassRecord>` | no | tombstones and expected transfers, by class; not observed |
 | `aliases` | `BTreeMap<String, String>` | no | old class names the code exports as aliases of new ones; not observed |
@@ -108,7 +108,7 @@ settings. Secrets are compared by name: Cloudflare never returns a value.
 A Worker that was made and never uploaded to has no version. It reads as found, with no
 bindings, and the next deploy uploads to it.
 
-A row written by 0.3 or earlier holds no `id` and no `version_id`. `drift` lists both as unchecked
+A row written by 0.2 or earlier holds no `id` and no `version_id`. `drift` lists both as unchecked
 until the Worker's next upload records them, and reports nothing for the upgrade itself.
 
 Cloudflare does not report a script's Durable Object classes, tombstones or aliases, so a read
@@ -164,12 +164,12 @@ whatever `workers_dev` says, so the provider never leaves them on. With it on, t
 reads the account's workers.dev subdomain to build the `url`. An account without a workers.dev
 subdomain fails here; choose one in the Cloudflare dashboard.
 
-### A Worker deployed by 0.3 or earlier
+### A Worker deployed by 0.2 or earlier
 
 Those versions uploaded through the scripts API, which Cloudflare has deprecated. Both APIs hold
 the same Workers, so nothing is migrated. An unchanged Worker is not touched. At its next changed
 deploy the provider finds it by name, claims it by its tags and posts a version: its Durable
-Objects, their data and its workers.dev URL stay. A stage can still be deployed by 0.3 afterwards.
+Objects, their data and its workers.dev URL stay. A stage can still be deployed by 0.2 afterwards.
 
 ## Delete
 

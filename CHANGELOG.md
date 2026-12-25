@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0](https://github.com/gesta-rs/gesta/compare/v0.2.0...v0.3.0) - 2026-12-23
-
-### Other
-
-- Secrets and key wrappers ([#9](https://github.com/gesta-rs/gesta/pull/9))
-
 ## [0.2.0](https://github.com/gesta-rs/gesta/compare/v0.1.1...v0.2.0) - 2026-12-23
 
 ### Other

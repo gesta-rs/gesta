@@ -1,6 +1,6 @@
 ---
 title: Key services
-description: Seal a stage's state under a key that AWS KMS, Google Cloud KMS or HashiCorp Vault holds, so CI opens it with a short-lived identity and no stored key.
+description: Seal a stage's state under a key that AWS KMS, Google Cloud KMS, HashiCorp Vault or a server of your own holds, so CI opens it with a short-lived identity and no stored key.
 sidebar:
   order: 7.5
 ---
@@ -18,11 +18,14 @@ the service's policy, and its log says who did.
 `Runner::key_wrappers` takes a function that builds a stage's keys, as `Runner::secrets` builds its
 sources. The function gets the stage, so `prod` can have a key of its own.
 
+`Keeper` here is a company's own key server, [written below](#another-service). Three services have a
+crate, each in a repository of its own. Its README holds the permissions and credentials it needs:
+
 | Crate | Key |
 |---|---|
-| `gesta-iac-aws` | [`AwsKms::new(key)`](/api/gesta_iac_aws/struct.AwsKms.html): a key id, a key ARN, an alias or an alias ARN |
-| `gesta-iac-gcp` | [`GcpKms::new(name)`](/api/gesta_iac_gcp/struct.GcpKms.html): the key's full name, `projects/…/cryptoKeys/…` |
-| `gesta-iac-hashicorp-vault` | [`VaultTransit::new(name)`](/api/gesta_iac_hashicorp_vault/struct.VaultTransit.html): a key of the Transit engine |
+| [`gesta-iac-aws`](https://github.com/gesta-rs/gesta-iac-aws) | `AwsKms::new(key)`: a key id, a key ARN, an alias or an alias ARN |
+| [`gesta-iac-gcp`](https://github.com/gesta-rs/gesta-iac-gcp) | `GcpKms::new(name)`: the key's full name, `projects/…/cryptoKeys/…` |
+| [`gesta-iac-hashicorp-vault`](https://github.com/gesta-rs/gesta-iac-hashicorp-vault) | `VaultTransit::new(name)`: a key of the Transit engine |
 
 Each key must be symmetric. A service refuses any other kind.
 
@@ -61,95 +64,20 @@ A run tries `GESTA_STATE_KEY` and `GESTA_STATE_PASSPHRASE` first, so a run that 
 request to the service. If the service cannot be asked, the run goes on to the next key. A
 laptop with the passphrase and no cloud credentials opens the stage that CI opens through KMS.
 
-## AWS KMS
-
-Opening a stage needs `kms:Decrypt` on the key. Sealing one, `state rekey` and a rotation need
-`kms:Encrypt` as well. Each request carries the encryption context `gesta:stack` and `gesta:stage`, so
-a policy can limit a role to one stage:
-
-```json
-{
-  "Effect": "Allow",
-  "Action": ["kms:Encrypt", "kms:Decrypt"],
-  "Resource": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
-  "Condition": { "StringEquals": { "kms:EncryptionContext:gesta:stage": "prod" } }
-}
-```
-
-The region is the program's (`.region("eu-west-1")`), else the one in the key's ARN, else
-`AWS_REGION`, else `AWS_DEFAULT_REGION`.
-
-| Credentials, in order | From |
-|---|---|
-| Access keys | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` when they are temporary |
-| A role | `AWS_ROLE_ARN` and an OIDC token: `AWS_WEB_IDENTITY_TOKEN`, else the file `AWS_WEB_IDENTITY_TOKEN_FILE` names, else [GitHub Actions'](#in-github-actions) |
-
-Profiles are not read. On a laptop signed in with SSO, export the keys first:
-
-```bash
-eval "$(aws configure export-credentials --format env)"
-```
-
-## Google Cloud KMS
-
-```rust snippet="website/snippets/tests/infrastructure.rs#gcp-key"
-```
-
-The key's purpose must be `ENCRYPT_DECRYPT`. Name the key and not one of its versions: Google
-picks the version. Opening a stage needs `roles/cloudkms.cryptoKeyDecrypter` on the key. Sealing one,
-`state rekey` and a rotation need `roles/cloudkms.cryptoKeyEncrypterDecrypter`.
-
-| Credentials, in order | From |
-|---|---|
-| An access token | `GOOGLE_OAUTH_ACCESS_TOKEN`: what `gcloud auth print-access-token` prints |
-| A credentials file | `GOOGLE_APPLICATION_CREDENTIALS`: the path of a file that `gcloud auth application-default login` or `google-github-actions/auth` wrote |
-
-A service account's key file is refused. Use workload identity federation, or impersonate the
-account.
-
-## HashiCorp Vault
-
-```rust snippet="website/snippets/tests/infrastructure.rs#vault-key"
-```
-
-`VaultTransit` uses a key of the [Transit engine](https://developer.hashicorp.com/vault/docs/secrets/transit).
-The key's type must be an AEAD cipher, such as the default `aes256-gcm96`, and not derived. Make the
-key yourself, then grant `update` on its two paths:
-
-```hcl
-path "transit/decrypt/gesta-state" { capabilities = ["update"] }
-path "transit/encrypt/gesta-state" { capabilities = ["update"] }
-```
-
-Opening a stage needs only the first. Do not grant `create` on the second: with it, Vault makes a
-key that is missing instead of refusing.
-
-`VAULT_ADDR` is required. `VAULT_NAMESPACE` and `VAULT_CACERT` are optional, and `VAULT_SKIP_VERIFY` is
-not read.
-
-| Credentials, in order | From |
-|---|---|
-| A token | `VAULT_TOKEN` |
-| AppRole | `VAULT_ROLE_ID` and `VAULT_SECRET_ID` |
-| JWT auth | `VAULT_ROLE` and an OIDC token: `VAULT_JWT`, else the file `VAULT_JWT_FILE` names, else [GitHub Actions'](#in-github-actions), asked for with the audience `VAULT_JWT_AUDIENCE` if that is set |
-
-`.auth_mount(path)` names where AppRole or JWT auth is mounted, if not at `approle` or `jwt`. OpenBao
-works the same way, and each variable may start with `BAO_` in place of `VAULT_`.
-
 ## Credentials
 
-Every variable above is looked up in the run's [secret sources](/infrastructure/secrets/), the
-environment first. The first row whose variables are all set is used.
+A service's credentials are looked up in the run's [secret sources](/infrastructure/secrets/), the
+environment first. Each crate's README lists the variables it reads, and the order it tries them in.
 
-A credential you give is used as it is. If the service refuses it, the error names its variable. A
-credential the run signed in for is kept for the run. If it is refused, because it expired say, the
+The three crates use a credential you give as it is. If the service refuses it, the error names its
+variable. A credential the run signed in for is kept for the run. If it is refused, because it expired say, the
 run signs in once more and asks once more.
 
 ## In GitHub Actions
 
 A job with `id-token: write` can ask GitHub for an OIDC token that says which repository and branch it
 runs for. The service trades it for a short-lived credential, so no secret is stored in the
-repository:
+repository. With `gesta-iac-aws`:
 
 ```yaml
 permissions:
@@ -163,8 +91,7 @@ steps:
   - run: cargo run -p bank-infra -- deploy --stage prod --yes
 ```
 
-Limit the role's trust policy to the repository and the branch. For Google, run
-`google-github-actions/auth` first: it writes the file and sets `GOOGLE_APPLICATION_CREDENTIALS`.
+Limit the role's trust policy to the repository and the branch.
 
 ## In the keyring
 
@@ -193,8 +120,38 @@ decrypt.
 
 ## Another service
 
-Implement [`KeyService`](/api/gesta_iac/kms/trait.KeyService.html): `encrypt` and `decrypt` for 64
-bytes under one key, and the variables it reads. Everything on this page about what is trusted comes
-with it. [`gesta_iac::http`](/api/gesta_iac/http/index.html) sends requests with a timeout, retries
-and errors that hide secret values, and [`gesta_iac::oidc`](/api/gesta_iac/oidc/index.html) finds the
-OIDC token.
+A key service gesta has no crate for needs one type, which implements
+[`KeyService`](/api/gesta_iac/kms/trait.KeyService.html). Everything on this page about what is trusted
+comes with it. `Keeper` names a key, and holds what it needs to ask for it:
+
+```rust snippet="website/snippets/tests/infrastructure.rs#keeper"
+```
+
+### Ask it
+
+```rust snippet="website/snippets/tests/infrastructure.rs#keeper-ask"
+```
+
+[`gesta_iac::http`](/api/gesta_iac/http/index.html) sends the request with a timeout and retries, and its
+errors hide every secret the run has read. The closure says which answers are worth another try.
+
+The two errors differ. `Unavailable` means the service could not be asked. `Refused` means it would not
+take this ciphertext. Neither proves tampering, so the run goes on to the next key. Both carry the
+service's own message, which `Answer::error` cuts to 300 characters.
+
+### Encrypt and decrypt
+
+```rust snippet="website/snippets/tests/infrastructure.rs#keeper-service"
+```
+
+- `service` starts the key's id in the keyring, `keeper:9c1e4f7a2b3d5e60`. Never change it once a
+  stage is sealed.
+- `key` is the key's full name. Leave it out if the program may name a key another way, by an alias
+  say. A run uses it to pass over other keys' wrappings without a request.
+- `prepare` reads settings and credentials from the run's sources, before the first use.
+- `encrypt` gets 64 bytes, and returns the key's full name with the ciphertext.
+- `decrypt` returns those bytes. A service that can tell that another key made the ciphertext returns
+  `None` instead. Keeper cannot, so it answers `Refused`.
+
+A service that signs a run in with an OIDC token finds it with
+[`gesta_iac::oidc`](/api/gesta_iac/oidc/index.html).

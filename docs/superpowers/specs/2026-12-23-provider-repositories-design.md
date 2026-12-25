@@ -105,7 +105,10 @@ differ: `.cargo_vcs_info.json`, `Cargo.lock` and `Cargo.toml.orig`, the three re
   verified and does not send it. This holds for a retry too.
 - **They do not match.** Between releases that is normal: a pull request changed `gesta-iac` and
   release-plz has not raised its version. The changed copy is staged, so the rehearsal tests it. A
-  release in that state stops before it sends any crate, with the checksum check it has today.
+  release in that state stops before it sends any crate, with the checksum check it has today. A
+  release pull request in that state fails its own check first (`release.py --releasing`), while the
+  version is still easy to raise. It can happen: release-plz overlooks what the manifest inherits from
+  the workspace, and dev dependencies.
 - **The version is yanked.** It is refused: a crate that was withdrawn needs a new version.
 
 ## Part 2: the interface, before it is published

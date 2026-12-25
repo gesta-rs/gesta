@@ -71,6 +71,15 @@ class PublishedTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(reusable("0.3.0", archive(files)))
 
+    def test_a_release_with_a_changed_engine_needs_its_new_version(self):
+        # release-plz does not see every change: an inherited rust-version, or a dev dependency's.
+        found = self.publish(SOURCE)
+        edited = archive(SOURCE | {"Cargo.toml": '[package]\nrust-version = "1.92"'})
+        with self.assertRaisesRegex(ValueError, "gesta-iac 0.3.0 is published with other contents"):
+            reusable("0.3.0", edited, releasing=True)
+        self.assertEqual(reusable("0.3.0", archive(SOURCE), releasing=True), found)
+        self.assertIsNone(reusable("0.3.1", edited, releasing=True))
+
     def test_a_download_must_match_the_index(self):
         self.publish(SOURCE)
         path = "/crates/gesta-iac/gesta-iac-0.3.0.crate"

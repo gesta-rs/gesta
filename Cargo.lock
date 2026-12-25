@@ -1092,14 +1092,11 @@ name = "gesta-docs"
 version = "0.3.0"
 dependencies = [
  "bank-domain",
+ "fake-http",
  "gesta-core",
  "gesta-host",
  "gesta-iac",
- "gesta-iac-aws",
  "gesta-iac-cloudflare",
- "gesta-iac-gcp",
- "gesta-iac-hashicorp-vault",
- "gesta-infisical",
  "gesta-memory",
  "pollster",
  "serde",
@@ -1143,20 +1140,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gesta-iac-aws"
-version = "0.3.0"
-dependencies = [
- "base64 0.23.1",
- "fake-http",
- "gesta-iac",
- "hmac",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
-]
-
-[[package]]
 name = "gesta-iac-cloudflare"
 version = "0.3.0"
 dependencies = [
@@ -1176,41 +1159,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "ureq",
-]
-
-[[package]]
-name = "gesta-iac-gcp"
-version = "0.3.0"
-dependencies = [
- "base64 0.23.1",
- "fake-http",
- "gesta-iac",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "gesta-iac-hashicorp-vault"
-version = "0.3.0"
-dependencies = [
- "base64 0.23.1",
- "fake-http",
- "gesta-iac",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "gesta-infisical"
-version = "0.3.0"
-dependencies = [
- "fake-http",
- "gesta-iac",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

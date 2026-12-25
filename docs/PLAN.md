@@ -32,9 +32,13 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **CI** (M21.1). GitHub Actions checks implementation PRs, reuses verified merge trees and
   publishes the site from a green `main` to `https://gesta-rs.github.io/gesta/`. The
   `wrangler dev` and real-account rungs stay manual.
-- **Releases** (M21). The public crates share one version on crates.io. A release-plz PR
-  proposes the release. After review and environment approval, CI uses Trusted Publishing.
-  It tags the release only after verifying the checksums and testing an external project.
+- **Releases** (M21). The public crates share one version on crates.io, except `gesta-iac`. A
+  release-plz PR proposes the release. After review and environment approval, CI uses Trusted
+  Publishing. It tags the release only after verifying the checksums and testing an external project.
+- **Providers outside Cloudflare have repositories of their own** (2026-12-24), `gesta-iac-<provider>`,
+  and publish on their own schedule. `gesta-iac` has its own version, so a runtime release no longer
+  breaks them all. It stays here with the Cloudflare providers, since the two change together.
+  Designed in `docs/superpowers/specs/2026-12-23-provider-repositories-design.md`.
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first, with `GESTA_ROW_LOG`,
   and read back with `usage` before its stage is destroyed. A day's runs stay at or under 50,000
@@ -133,8 +137,9 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **State is sealed** (M7) under a per-stage data key wrapped by state keys, passphrases or a key
   service's keys (M26), and **can live on a Durable Object** (M9) with leases, fencing tokens and a
   version log. A stack reference reads another stage's sealed outputs record.
-- **Secrets come from sources in order** (M7): the environment first, then dotenv, a command,
-  Infisical, HashiCorp Vault or AWS Secrets Manager. Cloudflare Secrets Store binds them to Workers.
+- **Secrets come from sources in order** (M7): the environment first, then dotenv, a command or a
+  store with a crate (Infisical, HashiCorp Vault, AWS Secrets Manager). Cloudflare Secrets Store binds
+  them to Workers.
 - **A key service's key is the one the program names** (M26), never the one a keyring names. Each
   provider has a crate of its own, `gesta-iac-<provider>`, and `gesta_iac::http` sends its requests.
 
@@ -368,7 +373,8 @@ On an agreed day:
 - M22's run on the real account: a compacted account, and a split total watched through relays.
 
 On test keys in each cloud:
-- M26's live tests against AWS, Google Cloud and Infisical.
+- The live tests of `gesta-iac-aws`, `gesta-iac-gcp` and `gesta-iac-infisical` (M26), in their own
+  repositories.
 
 On a user who asks:
 - Azure Key Vault as a key service. M26's spec has the research.

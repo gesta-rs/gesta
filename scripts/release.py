@@ -98,7 +98,7 @@ def package(names, target, dirty):
     return Path(target) / "package"
 
 
-def prepare(destination, dirty):
+def prepare(destination, dirty, releasing=False):
     from published import refuse_hidden_break, reusable  # It imports this module.
     release = packages()
     version = shared_version()
@@ -111,7 +111,7 @@ def prepare(destination, dirty):
     destination.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as alone, tempfile.TemporaryDirectory() as target:
         archive = f"{OWN}-{engine}.crate"
-        found = reusable(engine, (package([OWN], alone, dirty) / archive).read_bytes())
+        found = reusable(engine, (package([OWN], alone, dirty) / archive).read_bytes(), releasing)
         # Without the engine among them, the others lock to the one on crates.io. Cargo stages several
         # crates' normalized archives and their sparse index entries together.
         others = [name for name in names if not found or name != OWN]
@@ -139,5 +139,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--allow-dirty", action="store_true", help="local rehearsal only")
+    parser.add_argument("--releasing", action="store_true",
+                        help="a release pull request: every changed crate must have a new version")
     args = parser.parse_args()
-    prepare(args.directory.resolve(), args.allow_dirty)
+    prepare(args.directory.resolve(), args.allow_dirty, args.releasing)

@@ -219,23 +219,22 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/gesta-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
 | `crates/gesta-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
-| `crates/gesta-iac-aws` | native | AWS: the KMS key service and the Secrets Manager source. |
-| `crates/gesta-iac-gcp` | native | Google Cloud: the Cloud KMS key service. |
-| `crates/gesta-iac-hashicorp-vault` | native | HashiCorp Vault: the Transit key service and the KV source. |
-| `crates/gesta-infisical` | native | The Infisical secret source. |
 | `crates/gesta-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
 | `crates/gesta-state-worker` | wasm | The state Worker: `gesta-state` on Durable Object SQLite. `state init` deploys it. |
-| `crates/fake-http` | native | Private: the localhost server the service crates' fakes run on. It can lose an answer. |
+| `crates/fake-http` | native | Private: the localhost server the fakes run on. It can lose an answer. Each provider repository has a copy. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
 | `website` | Node + native | The docs site (Starlight); `website/snippets` is the `gesta-docs` crate. |
 | `spikes` | — | Experiments outside the workspace: Phase 0's, and M14's hibernatable WebSockets. Findings in `spikes/FINDINGS.md`. |
-| `.github/workflows` | — | CI: the offline rung, and the docs site published to GitHub Pages. |
+| `.github/workflows` | — | CI: the offline rung, and the docs site published to GitHub Pages. `provider.yml` is the checks every provider repository calls. |
 
 Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`
-(for the manifest only), `state ← {state-worker, iac-cloudflare}`, and
-`iac ← {infisical, iac-aws, iac-gcp, iac-hashicorp-vault}`. The IaC crates never depend on the
-runtime crates. `core`, `host`, `state` and the bank's domain must build for
+(for the manifest only), and `state ← {state-worker, iac-cloudflare}`. The IaC crates never depend on
+the runtime crates. `core`, `host`, `state` and the bank's domain must build for
 `wasm32-unknown-unknown` with no tokio, mio or getrandom.
+
+Every other provider lives in a repository of its own, `gesta-rs/gesta-iac-<name>`, with one public crate
+that depends on `gesta-iac` alone: `aws`, `gcp`, `hashicorp-vault` and `infisical`. Nothing here depends on
+one, the docs' examples included: it would bring the published `gesta-iac` beside the local one.
 
 Tests live beside what they test: unit tests in modules, `crates/*/tests/` for suites, the bank's
 stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a running Worker.
@@ -308,6 +307,8 @@ Follow Alchemy's reconciler doctrine:
 - **Physical names are derived** from stack, stage, id and instance id. Never from time or randomness.
 - Every provider runs against the fake account in `crates/gesta-iac-cloudflare/tests/providers.rs`
   (which enforces the real API's rules, with fault and crash suites) and in the live test.
+- A new public struct or enum of `gesta-iac` that a provider builds or matches is `#[non_exhaustive]`,
+  with a constructor, and a new trait method has a default. A break there costs every provider a release.
 
 # Verification ladder
 
@@ -444,7 +445,8 @@ Never keep a second copy of anything in this table. Link to it, include it, or g
 | A `GESTA_*` var | `Config`'s table in `config.rs`, then `UPDATE_DOCS=1 cargo test -p gesta-docs` |
 | An HTTP route, header or status | `Router`'s docs (or the header constant's), regenerate, and `reference/status-codes.mdx` |
 | A CLI command or flag | the `USAGE` text, regenerate, and the infrastructure page it belongs to |
-| A provider (new, or new props) | its page under `reference/providers/`, and the infrastructure pages it affects |
+| A Cloudflare provider (new, or new props) | its page under `reference/providers/`, and the infrastructure pages it affects |
+| A provider in its own repository | its README. The site only lists the crate, on the page of what it provides |
 | A limit or default | `reference/limits.mdx` and wherever the number is explained |
 | Code a page includes by anchor | keep the anchor; if the code's meaning changed, reread the page around it |
 | The toolchain or setup | `start/install.mdx` and the README |
@@ -516,9 +518,19 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
 
 - A PR names affected crates, changes users will see, API and stored-data compatibility, migration
   steps, and checks run. Call out changes to the minimum Rust version or the Worker toolchain.
-- The public crates share one version. Before 1.0, bump the minor for incompatible API, wire or
-  storage changes. Reserve patches for compatible fixes. Update internal exact pins, the external
-  example, the lockfile and install guide together. Keep examples and test Workers private.
+- The public crates share one version, and pin each other to it. `gesta-iac` alone has its own, in its
+  `Cargo.toml`, and is required by range (`version = "0.3.0"`): providers in other repositories depend
+  on it. Before 1.0, bump the minor for incompatible API, wire or storage changes. Reserve patches for
+  compatible fixes. Update internal pins, the external example, the lockfile and install guide
+  together. Keep examples and test Workers private.
+- `gesta-iac-cloudflare` shows `gesta-iac`'s traits, so a breaking `gesta-iac` needs a breaking shared
+  version. release-plz proposes a patch, and `release.py` refuses it: set the shared version in a pull
+  request. The same holds for each provider's own version.
+- A release that leaves `gesta-iac` alone does not publish it again. `release.py` stages the archive
+  crates.io has, so that the crates built on it lock the same checksum.
+- release-plz overlooks some changes to `gesta-iac`: what its manifest inherits from the workspace, and
+  its dev dependencies. The release PR then fails (`release.py --releasing`). Raise the crate's version
+  and its requirement on `main`, and release-plz refreshes the PR.
 - Rehearse with `python3 -B -m unittest discover -s scripts`, then
   `python3 -B scripts/release.py target/release-crates` into a new directory. Use `--allow-dirty`
   only locally. Install Rust 1.91.0 with `wasm32-unknown-unknown`. Run
@@ -534,6 +546,10 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
 - A new public crate's first version is published by hand, below the shared version: Trusted
   Publishing cannot create a crate. Then add its Trusted Publisher, and list it in
   `release-plz.toml` and `website/scripts/build-api.mjs`.
+- A provider repository starts at 0.1.0, asks for one minor of the engine (`gesta-iac = "0.3"`, never a
+  wider range), and calls `provider.yml` at a pinned commit. Its `release.yml` runs release-plz alone,
+  in a `release` environment with a required reviewer. Its Trusted Publisher names that repository,
+  `release.yml` and `release`.
 - With `RELEASE_PUBLISH_ENABLED=true`, a merged release PR requests environment approval
   after CI verifies the merge. Check the commit before approving. release-plz uses short-lived
   OIDC credentials. CI creates one workspace tag and GitHub Release after all checksums and

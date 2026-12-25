@@ -80,7 +80,7 @@ No table, no wire change, no new step. `SCHEMA_VERSION` stays 13.
 - `object.rs`, `must_retry` and `fail_row`: `Rewritten`, `RewriteProject` and `RewriteSink`.
   Retiring X drops the ones that wait for it.
 
-`HostError` gains a variant, which is breaking, so it belongs in 0.4.0 with M22.
+`HostError` gains a variant, which is breaking, so it belongs in 0.3.0 with M22.
 
 ## Verification
 

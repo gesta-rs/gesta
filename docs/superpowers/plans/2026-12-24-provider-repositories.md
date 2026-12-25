@@ -174,15 +174,15 @@ This comes early because the design rests on it, and so far it has only been rea
 In `~/dev/gesta/`, whose empty folders the user made for this. The missing
 `gesta-iac-hashicorp-vault` is created. `gesta-iac-github` is not touched.
 
-- [ ] For each crate, from commit 1:
+- [x] For each crate, from commit 1:
   - `src/`, `tests/` and the licences as they are, and `fake-http/` as a private member;
   - `Cargo.toml` with every value written out: `version = "0.1.0"`, `gesta-iac = "0.3"`, Rust 1.91, its
     own `repository`, and docs.rs as `documentation`;
   - `rust-toolchain.toml` (1.91.0), `.gitignore`, `CHANGELOG.md`, `release-plz.toml`, `ci.yml` and
     `release.yml` (Task 8).
-- [ ] Infisical: rename the crate and its import to `gesta-iac-infisical`. Its README says how to move
+- [x] Infisical: rename the crate and its import to `gesta-iac-infisical`. Its README says how to move
   from `gesta-infisical`.
-- [ ] Each README takes its setup from the site, before Task 7 removes it:
+- [x] Each README takes its setup from the site, before Task 7 removes it:
 
 | README | From "Key services" | From "Secrets" |
 |---|---|---|
@@ -191,44 +191,45 @@ In `~/dev/gesta/`, whose empty folders the user made for this. The missing
 | `gesta-iac-hashicorp-vault` | HashiCorp Vault | HashiCorp Vault |
 | `gesta-iac-infisical` | | Infisical |
 
-- [ ] `lib.rs` includes the README under `#[cfg(doctest)]`, so its Rust compiles. The examples use
+- [x] `lib.rs` includes the README under `#[cfg(doctest)]`, so its Rust compiles. The examples use
   `gesta-iac` alone. Links to the site are absolute.
-- [ ] Until 0.3.0 is published, build with
+- [x] Until 0.3.0 is published, build with
   `--config 'patch.crates-io.gesta-iac.path="<worktree>/crates/gesta-iac"'`. Format, clippy, tests and
   docs pass on Rust 1.91. Across the four, 76 offline tests pass and 6 stay ignored, as before the move.
 - [ ] No commit yet: the lockfile needs the published `gesta-iac` (Phase B).
 
 ### Task 7: what leaves gesta
 
-- [ ] Remove the four crates, and their lines in `Cargo.toml`, `release-plz.toml`, `build-api.mjs` and
+- [x] Remove the four crates, and their lines in `Cargo.toml`, `release-plz.toml`, `build-api.mjs` and
   `website/snippets/Cargo.toml`. `cargo metadata` updates the lockfile.
-- [ ] `website/snippets/tests/infrastructure.rs`: replace the four crates' examples with `Keeper`, a
+- [x] `website/snippets/tests/infrastructure.rs`: replace the four crates' examples with `Keeper`, a
   small `KeyService` that posts to a company's own key server through `gesta_iac::http`. A test seals
   and opens a stage with it against `fake-http`.
-- [ ] `infrastructure/key-services.mdx`:
+- [x] `infrastructure/key-services.mdx`:
   - `#key-services` shows `Keeper`, and "Another service" explains how it is written;
   - a table names the three crates, links their repositories and says which key each one takes;
   - the three setup sections go. "Credentials" and "In GitHub Actions" stay, for any service.
-- [ ] `infrastructure/secrets.mdx`: the three setup sections go, and a table links the three crates.
-- [ ] `reference/api.mdx`: the four entries become one sentence that links to the table.
-- [ ] An infrastructure page gets the short section from the spec's Risks: what two versions of
+- [x] `infrastructure/secrets.mdx`: the three setup sections go, and a table links the three crates.
+- [x] `reference/api.mdx`: the four entries become one sentence that links to the table.
+- [x] An infrastructure page gets the short section from the spec's Risks: what two versions of
   `gesta-iac` look like in an error, and `cargo tree -d`.
-- [ ] `CHANGELOG.md`: remove the `[0.3.0]` entry.
-- [ ] `AGENTS.md`: the repository map, the dependency arrows, and the rules for versions, for new crates
+- [x] `CHANGELOG.md`: remove the `[0.3.0]` entry.
+- [x] `AGENTS.md`: the repository map, the dependency arrows, and the rules for versions, for new crates
   and for provider repositories.
-- [ ] `docs/PLAN.md`: the "Releases" and key service decisions say where providers live and that
+- [x] `docs/PLAN.md`: the "Releases" and key service decisions say where providers live and that
   `gesta-iac` has its own version. M26's live tests move to the provider repositories.
-- [ ] The wrong release names:
-  - "0.3" becomes "0.2" in `worker-script.mdx` (two places), M24.1's record and `workers_api.rs`;
-  - "0.4.0" becomes "0.3.0" in `compacting.mdx`, M22's and M24.1's records, and M22's two specs.
-- [ ] `git grep` finds the four crates' names only in records, specs, plans, and the pages and rules
+- [x] The wrong release names:
+  - "0.3" becomes "0.2" in `worker-script.mdx`, `worker.rs`, M24.1's record and `workers_api.rs`;
+  - "0.4.0" becomes "0.3.0" in `compacting.mdx`, M22's and M24.1's records, M22's two specs, and the
+    two specs of 24 December.
+- [x] `git grep` finds the four crates' names only in records, specs, plans, and the pages and rules
   that say where they went.
 
 ### Task 8: the shared workflow
 
-- [ ] `.github/workflows/provider.yml`, on `workflow_call`, with `contents: read` and actions pinned by
+- [x] `.github/workflows/provider.yml`, on `workflow_call`, with `contents: read` and actions pinned by
   commit as in `ci.yml`: format, clippy, tests, docs with warnings denied, and `cargo package`.
-- [ ] In each repository:
+- [x] In each repository:
   - `ci.yml` calls it on pull requests, at a pinned gesta commit;
   - `release.yml` runs on `main`: the shared workflow, then release-plz's `release-pr` with the App's
     token, or `release` when a release pull request merged. Only `release` uses the `release`
@@ -238,13 +239,15 @@ In `~/dev/gesta/`, whose empty folders the user made for this. The missing
 
 ### Task 9: verify, and open the pull request
 
-- [ ] The offline rung, every command in AGENTS.md, with the Postgres suites. The site is built with
+- [x] The offline rung, every command in AGENTS.md, with the Postgres suites. The site is built with
   `SITE_URL=https://gesta-rs.github.io/gesta/`.
-- [ ] `release.py`, then `rehearse.py --staged --dev`, with all versions at 0.3.0.
-- [ ] The same in a clone with the shared crates at 0.4.0 and `gesta-iac` at 0.3.0.
-- [ ] `release-plz update` again, on the finished branch: 0.3.0 stays, with one entry.
-- [ ] A review by an agent that has not seen this plan's reasoning, on the branch's diff.
-- [ ] The secrets scan. **Commit 2**, Tasks 7 and 8.
+- [x] `release.py`, then `rehearse.py --staged --dev`, with all versions at 0.3.0.
+- [x] The same in a clone with the shared crates at 0.4.0 and `gesta-iac` at 0.3.0.
+- [x] `release-plz update` again, on the finished branch: 0.3.0 stays, with one entry.
+- [x] A review by an agent that has not seen this plan's reasoning, on the branch's diff. It led to
+  `release.py --releasing`, a shallow checkout and per-job concurrency in the providers' `release.yml`,
+  release-plz by checksum there, and a `Keeper` that never quotes a plaintext.
+- [x] The secrets scan. **Commit 2**, Tasks 7 and 8.
 - [ ] **Checkpoint: ask to push the branch and open the pull request.** It names the affected crates,
   the `gesta-infisical` move, the constructors, and the checks run.
 
@@ -262,8 +265,8 @@ If a real-account run of M22 is wanted before the release, it goes before step 2
 
 ### Task 10: against the published crate
 
-- [ ] `gesta-iac` 0.3.0 is on crates.io. Drop the patch, write each lockfile, and run each repository's
-  checks again.
+- [ ] `gesta-iac` 0.3.0 is on crates.io. Drop the patch, write each lockfile, date each changelog's 0.1.0,
+  and run each repository's checks again.
 - [ ] A project with `gesta-iac-cloudflare` 0.3.0 and all four crates builds, and `cargo tree -d` lists
   no second `gesta-iac`.
 - [ ] Pin the workflow to the merge commit. `cargo publish --dry-run` in each.

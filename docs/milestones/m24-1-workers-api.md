@@ -24,7 +24,7 @@ What shipped:
 - **`WorkerScriptAttrs` gains `id` and `version_id`.** A version id changes with every upload, gesta's or
   anyone's, and replaces the `etag` as what `drift` reports for code uploaded outside gesta. `etag` is
   kept on a row that has one, never read or written, and is unobserved.
-- **A Worker deployed by 0.3 or earlier moves at its next changed deploy.** Both APIs hold the same
+- **A Worker deployed by 0.2 or earlier moves at its next changed deploy.** Both APIs hold the same
   Workers. The provider finds it by name, claims it by its tags and posts a version: the Worker is not
   made again, so its Durable Objects, their data and its URL stay. An unchanged Worker is not touched,
   and `drift` reports nothing for the upgrade: what a row never recorded is not compared.
@@ -76,7 +76,7 @@ What shipped:
     | a Worker with no version read as one that serves | `a_vault_is_fresh_when_its_first_upload_follows_an_interrupted_create` |
     | a root retired with no live check | `retiring_a_root_needs_a_live_check_before_the_upload_that_drops_it` |
     | a read that reports no version | `every_change_made_outside_gesta_is_found_and_repaired_by_a_refreshed_deploy` |
-    | a read that drops the etag 0.3 recorded | `a_worker_0_3_uploaded_is_left_alone_until_it_changes_and_then_gets_a_version` |
+    | a read that drops the etag 0.2 recorded | `a_worker_0_2_uploaded_is_left_alone_until_it_changes_and_then_gets_a_version` |
     | the uploaded version's id not recorded | the same |
     | workers.dev never set | `a_worker_left_with_no_version_is_found_and_uploaded_to` |
     | the stage's Workers listed by id for a nuke | 4 of the nuke suite's tests |
@@ -107,7 +107,7 @@ What shipped:
   | `workers_made_before_their_first_version_on_cloudflare` (new) | passed, below | 30.1 s |
 
   The new test makes one Worker through `POST /workers/workers` with the stage's tags and no version,
-  and uploads another through the scripts API as 0.3 did. A deploy took both without `--adopt` and
+  and uploads another through the scripts API as 0.2 did. A deploy took both without `--adopt` and
   posted a version to each; each kept its Worker id. A tag added and workers.dev turned off outside
   gesta were reported by `drift` and repaired by `deploy --refresh`. A second deploy posted a second
   version. A read after each deploy equalled the stored attrs.
@@ -165,14 +165,14 @@ What shipped:
 
 ## Compatibility
 
-- **Version.** 0.3.0 still uploads through the scripts API. This is an incompatible API change, so it
-  ships in 0.4.0.
+- **Version.** 0.2.0 still uploads through the scripts API. This is an incompatible API change, so it
+  ships in 0.3.0.
 - **API, `gesta-iac-cloudflare`.** `WorkerScriptAttrs` gains `id` and `version_id`: a break for code that
   builds the struct in full. `Body` no longer derives `Debug`; it implements it.
 - **Stored data.** State rows are unchanged in format. New attr fields default when missing, and a row
-  from 0.3 is read as it is. No object schema change.
+  from 0.2 is read as it is. No object schema change.
 - **Moving back.** The scripts upload still works over a Worker the Workers API has versioned (found
-  live), so a stage can be deployed by 0.3 again. Its rows then hold `id` and `version_id`, which 0.3
+  live), so a stage can be deployed by 0.2 again. Its rows then hold `id` and `version_id`, which 0.2
   ignores.
 - **Tokens.** No new permission: the Workers API needs Workers Scripts Write, as the scripts API did.
 - Minimum Rust version and Worker toolchain: unchanged.
@@ -185,7 +185,7 @@ What shipped:
 - **A request's `Debug` would have printed secrets.** `Part` hid a multipart body's bytes; a JSON body
   was printed whole. Nothing in the crate prints a request, but a version made the gap matter.
 - **The retry for a queue consumer that is still detaching had no test.** The mutation check found it.
-- **The first cut could leave preview URLs on.** 0.3 sent `previews_enabled: false` on every apply. The
+- **The first cut could leave preview URLs on.** 0.2 sent `previews_enabled: false` on every apply. The
   move sent it only when the workers.dev route differed, so a Worker whose previews were on, by a
   default or by someone's hand, kept them. The commit's security review found it after the live run.
   The provider now reads `subdomain.previews_enabled` and turns previews off whenever it is not
@@ -200,10 +200,10 @@ What shipped:
 - **The bank's other suites were not run on the real account** (`bank`, `payments`, `watch` and the
   rest): they exercise the runtime, which M24.1 does not change, and `payments` alone is about 43,000
   rows.
-- **A row from 0.3 does not show code uploaded outside gesta** until its next upload records a version
-  id. 0.3 saw it by the etag, which the deprecated script list gave.
+- **A row from 0.2 does not show code uploaded outside gesta** until its next upload records a version
+  id. 0.2 saw it by the etag, which the deprecated script list gave.
 - **Preview URLs are not an attribute.** `drift` does not report them turned on outside gesta; the
-  next upload turns them off. On a new Worker the `PATCH` follows the first version, as 0.3's subdomain
+  next upload turns them off. On a new Worker the `PATCH` follows the first version, as 0.2's subdomain
   request followed its upload. Whether Cloudflare makes a Worker with previews on was not read live.
 - **Every upload makes a version**, a repeated one included. Cloudflare keeps the 100 most recent and
   any that is deployed.

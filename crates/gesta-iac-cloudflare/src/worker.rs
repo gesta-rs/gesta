@@ -303,14 +303,14 @@ pub struct WorkerScriptAttrs {
     #[serde(default, skip_serializing_if = "no_retirements")]
     pub vault_epoch: u64,
     /// The Worker's id: a Worker made again under the name has another. A row written before
-    /// 0.4 has none until its next upload.
+    /// 0.3 has none until its next upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// The version it serves: another after every upload of its code, gesta's or anyone's. A
-    /// row written before 0.4 has none until its next upload.
+    /// row written before 0.3 has none until its next upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
-    /// The scripts API's mark of an upload, which 0.3 and earlier recorded. No longer read or
+    /// The scripts API's mark of an upload, which 0.2 and earlier recorded. No longer read or
     /// written: a row keeps the one it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
