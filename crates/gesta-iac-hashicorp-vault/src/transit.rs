@@ -107,11 +107,8 @@ impl KeyService for VaultTransit {
             let data: Data = self.ask("encrypt", body, ServiceError::Unavailable).await?;
             // `vault:v3:…`
             let version = data.ciphertext.split(':').nth(1).and_then(|v| v.strip_prefix('v'));
-            Ok(Encrypted {
-                key: self.full_name(),
-                version: version.map(str::to_owned),
-                ciphertext: data.ciphertext.into_bytes(),
-            })
+            let version = version.map(str::to_owned);
+            Ok(Encrypted::new(self.full_name(), data.ciphertext).version(version))
         })
     }
 

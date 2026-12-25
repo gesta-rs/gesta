@@ -4,8 +4,8 @@ import re
 import subprocess
 import tomllib
 
-from release import validate_tag
-from sync_example import EXAMPLE, pin_example
+from release import OWN, validate_tag
+from sync_example import ENGINE, EXAMPLE, pin_example
 
 
 def _git(*args):
@@ -66,12 +66,15 @@ def _version_bump(base, head):
     pattern = rf'(?m)^(version = "|gesta-[\w-]+ = {{ path = "[^"]+", version = "=){re.escape(old)}"'
     if proposed != expected or re.sub(pattern, rf'\g<1>{new}"', before) != after:
         return False
+    # The engine keeps its version here: a release that moves it also edits its manifest.
+    own = tomllib.loads(_read(base, ENGINE))["package"]["version"]
+    expected_pins = {**dict.fromkeys(members, f"={old}"), OWN: f"={own}"}
     example = _read(base, EXAMPLE)
     pins = tomllib.loads(example)["workspace"]["dependencies"]
-    if any(name not in members or value != f"={old}"
+    if any(value != expected_pins.get(name)
            for name, value in pins.items() if name.startswith("gesta-")):
         return False
-    return (pin_example(example, new) == _read(head, EXAMPLE)
+    return (pin_example(example, new, own) == _read(head, EXAMPLE)
             and _lock_matches(base, head, members, old, new))
 
 

@@ -1,7 +1,8 @@
 [package]
 name = "gesta-iac"
 description = "Gesta's infrastructure-as-code engine: resources, providers, plan, write-ahead apply and state."
-version.workspace = true
+# Its own version, not the workspace's: providers in other repositories depend on this crate.
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

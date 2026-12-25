@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from publish import artifacts, verify
-from release import REPO, ROOT, packages
+from release import REPO, ROOT, packages, shared_version
 
 
 def release_plz(crate):
@@ -61,7 +61,7 @@ def main():
     if head != args.commit or subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
         parser.error("use a clean checkout of the reviewed commit")
     workspace = packages()
-    tag = "v" + workspace[0]["version"]
+    tag = "v" + shared_version()
     crates = artifacts(args.directory, tag, head, workspace)
     send = None
     if args.bootstrap:

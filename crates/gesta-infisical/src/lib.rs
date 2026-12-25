@@ -175,7 +175,7 @@ impl Auth {
                 .into());
         };
         let audience = setting(earlier, "INFISICAL_OIDC_AUDIENCE");
-        match Oidc::find(earlier, &Wanted { token: "INFISICAL_JWT", file: None, audience }) {
+        match Oidc::find(earlier, &Wanted::new("INFISICAL_JWT").audience(audience)) {
             Some(oidc) => Ok(Auth::Oidc { identity, oidc }),
             None => Err("INFISICAL_MACHINE_IDENTITY_ID is set, but there is no OIDC token to log \
                          in with: set INFISICAL_JWT, or give a GitHub Actions job \

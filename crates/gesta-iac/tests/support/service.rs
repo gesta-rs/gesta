@@ -135,7 +135,7 @@ impl KeyService for FakeKey {
         let encrypted = service.call(format!("encrypt {}", self.alias), || {
             let key = service.full_name(&self.alias)?;
             let ciphertext = service.plant(&key, &context.aad(), plaintext);
-            Ok(Encrypted { key, version: Some("7".into()), ciphertext })
+            Ok(Encrypted::new(key, ciphertext).version("7".to_owned()))
         });
         Box::pin(std::future::ready(encrypted))
     }

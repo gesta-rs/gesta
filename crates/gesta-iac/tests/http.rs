@@ -189,7 +189,7 @@ fn from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> +
 }
 
 fn wanted(audience: Option<&str>) -> Wanted<'static> {
-    Wanted { token: "MY_JWT", file: Some("MY_JWT_FILE"), audience: audience.map(str::to_owned) }
+    Wanted::new("MY_JWT").file("MY_JWT_FILE").audience(audience.map(str::to_owned))
 }
 
 async fn token(vars: &[(&str, &str)], audience: Option<&str>) -> Option<Result<String, String>> {

@@ -45,7 +45,8 @@ gesta-memory = { path = "crates/gesta-memory", version = "=0.3.0" }
 gesta-conformance = { path = "crates/gesta-conformance", version = "=0.3.0" }
 gesta-cloudflare = { path = "crates/gesta-cloudflare", version = "=0.3.0" }
 gesta-client = { path = "crates/gesta-client", version = "=0.3.0" }
-gesta-iac = { path = "crates/gesta-iac", version = "=0.3.0" }
+# The engine alone has its own version (crates/gesta-iac/Cargo.toml), and is asked for by range.
+gesta-iac = { path = "crates/gesta-iac", version = "0.3.0" }
 gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare", version = "=0.3.0" }
 gesta-iac-aws = { path = "crates/gesta-iac-aws", version = "=0.3.0" }
 gesta-iac-gcp = { path = "crates/gesta-iac-gcp", version = "=0.3.0" }

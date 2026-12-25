@@ -112,7 +112,7 @@ impl KeyService for AwsKms {
             let ciphertext = STANDARD.decode(made.ciphertext_blob).map_err(|_| {
                 ServiceError::Unavailable("the ciphertext it answered is not base64".into())
             })?;
-            Ok(Encrypted { key: made.key_id, version: None, ciphertext })
+            Ok(Encrypted::new(made.key_id, ciphertext))
         })
     }
 

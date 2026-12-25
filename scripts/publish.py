@@ -27,16 +27,15 @@ class Crate:
 
 def artifacts(directory, tag, commit, workspace):
     manifest = json.loads((directory / "manifest.json").read_bytes())
-    version = manifest["version"]
-    validate_tag(tag, version)
+    validate_tag(tag, manifest["version"])
     if manifest["commit"] != commit:
         raise ValueError("artifact commit does not match checkout")
     entries = manifest["packages"]
-    if [(p["name"], p["version"]) for p in workspace] != [(p["name"], version) for p in entries]:
+    if [(p["name"], p["version"]) for p in workspace] != [(p["name"], p["version"]) for p in entries]:
         raise ValueError("artifact packages, order or versions differ from checkout")
     crates = []
     for entry in entries:
-        name = entry["name"]
+        name, version = entry["name"], entry["version"]
         path = directory / f"{name}-{version}.crate"
         with path.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()

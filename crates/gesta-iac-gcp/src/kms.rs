@@ -150,7 +150,7 @@ impl KeyService for GcpKms {
                 ServiceError::Unavailable("the ciphertext it answered is not base64".into())
             })?;
             let version = made.name.rsplit_once("/cryptoKeyVersions/").map(|(_, n)| n.to_owned());
-            Ok(Encrypted { key: self.name.clone(), version, ciphertext })
+            Ok(Encrypted::new(&self.name, ciphertext).version(version))
         })
     }
 

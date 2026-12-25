@@ -942,9 +942,8 @@ mod tests {
             'a,
             Result<gesta_iac::kms::Encrypted, gesta_iac::kms::ServiceError>,
         > {
-            let ciphertext = plaintext.iter().map(|b| !b).collect();
-            let key = "flip".to_owned();
-            Box::pin(async { Ok(gesta_iac::kms::Encrypted { key, version: None, ciphertext }) })
+            let ciphertext: Vec<u8> = plaintext.iter().map(|b| !b).collect();
+            Box::pin(async { Ok(gesta_iac::kms::Encrypted::new("flip", ciphertext)) })
         }
 
         fn decrypt<'a>(

@@ -62,11 +62,9 @@ impl Vault {
             return Some(Credentials::AppRole { role_id, secret_id });
         }
         let role = setting(get, "VAULT_ROLE")?;
-        let wanted = Wanted {
-            token: "VAULT_JWT",
-            file: Some("VAULT_JWT_FILE"),
-            audience: setting(get, "VAULT_JWT_AUDIENCE"),
-        };
+        let wanted = Wanted::new("VAULT_JWT")
+            .file("VAULT_JWT_FILE")
+            .audience(setting(get, "VAULT_JWT_AUDIENCE"));
         Some(Credentials::Jwt { role, oidc: Oidc::find(get, &wanted)? })
     }
 

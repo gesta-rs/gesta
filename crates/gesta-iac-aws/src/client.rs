@@ -81,11 +81,9 @@ impl Aws {
         }
         let get = |name| setting(secrets, name);
         let arn = get("AWS_ROLE_ARN")?;
-        let wanted = Wanted {
-            token: "AWS_WEB_IDENTITY_TOKEN",
-            file: Some("AWS_WEB_IDENTITY_TOKEN_FILE"),
-            audience: Some("sts.amazonaws.com".into()),
-        };
+        let wanted = Wanted::new("AWS_WEB_IDENTITY_TOKEN")
+            .file("AWS_WEB_IDENTITY_TOKEN_FILE")
+            .audience("sts.amazonaws.com".to_owned());
         Some(Credentials::Role(Role {
             arn,
             session: get("AWS_ROLE_SESSION_NAME").unwrap_or_else(|| "gesta".into()),

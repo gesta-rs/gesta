@@ -14,7 +14,7 @@ from threading import Thread
 import tomllib
 from urllib.parse import urlsplit
 
-from release import ROOT, packages, release_names
+from release import ROOT, packages, shared_version
 
 
 class Registry(BaseHTTPRequestHandler):
@@ -71,13 +71,13 @@ def registry(directory, home):
 
 
 def consumer(work, directory, dev):
-    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
-    version = workspace["package"]["version"]
-    minimum = workspace["package"]["rust-version"]
+    minimum = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["rust-version"]
+    release = packages()
+    versions = {p["name"]: p["version"] for p in release}
     if directory:
         from publish import artifacts
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        artifacts(directory, f"v{version}", commit, packages())
+        artifacts(directory, f"v{shared_version()}", commit, release)
     home = work / "cargo"
     home.mkdir()
     app = work / "first-project"
@@ -100,15 +100,15 @@ def consumer(work, directory, dev):
         # Also resolve packages the example does not need, including the Worker that state init fetches.
         probe = work / "probe"
         (probe / "src").mkdir(parents=True)
-        names = sorted(release_names(workspace))
         (probe / "Cargo.toml").write_text(
             f'[package]\nname="consumer"\nversion="0.0.0"\nedition="2024"\nrust-version="{minimum}"\n'
-            '[workspace]\n[dependencies]\n' + ''.join(f'{n}="={version}"\n' for n in names))
+            '[workspace]\n[dependencies]\n' + ''.join(f'{n}="={versions[n]}"\n' for n in sorted(versions)))
         shutil.copyfile(ROOT / "scripts/state_bundle.rs", probe / "src/main.rs")
         metadata = json.loads(cargo("metadata", "--format-version=1", cwd=probe, capture=True))
         found = [p for p in metadata["packages"] if p["name"].startswith("gesta-")]
-        if sorted(p["name"] for p in found) != names or any(
-                p["version"] != version or not (p["source"] or "").startswith("registry+") or
+        # Each once: a second gesta-iac would mean two crates that ask for different versions of it.
+        if sorted((p["name"], p["version"]) for p in found) != sorted(versions.items()) or any(
+                not (p["source"] or "").startswith("registry+") or
                 not Path(p["manifest_path"]).is_relative_to(home) for p in found):
             raise ValueError("consumer did not resolve the exact release set from the registry")
         env["CARGO_TARGET_DIR"] = str(app / "target")

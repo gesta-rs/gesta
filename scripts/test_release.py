@@ -3,9 +3,10 @@ import unittest
 from release import order, validate_tag
 
 
-def crate(name, deps=(), public=True):
-    return dict(name=name, version="0.1.0", publish=None if public else [], dependencies=[
-        dict(name=dep, kind=None, path=dep, req="=0.1.0") for dep in deps
+def crate(name, deps=(), public=True, version="0.1.0"):
+    return dict(name=name, version=version, publish=None if public else [], dependencies=[
+        dict(name=dep, kind=None, path=dep, req="^0.1.0" if dep == "gesta-iac" else "=0.1.0")
+        for dep in deps
     ])
 
 
@@ -50,3 +51,25 @@ class ReleaseTests(unittest.TestCase):
             order([crate("gesta-state")], "0.2.0")
         with self.assertRaises(ValueError):
             order([crate("a", ["b"]), crate("b", ["a"])], "0.1.0")
+
+    def test_the_engine_has_its_own_version_and_a_caret_requirement(self):
+        provider = crate("gesta-iac-cloudflare", ["gesta-iac", "gesta-core"], version="0.2.0")
+        engine, asked = provider["dependencies"][0], provider["dependencies"][1]
+        asked["req"] = "=0.2.0"
+        members = [provider, crate("gesta-iac"), crate("gesta-core", version="0.2.0"),
+                   crate("gesta-state-worker", version="0.2.0")]
+        self.assertEqual(order(members, "0.2.0")[-1], "gesta-iac-cloudflare")
+        for requirement in ("=0.1.0", "^0.2.0", "^0.1.1", "^0.1", "*"):
+            with self.subTest(requirement=requirement), self.assertRaisesRegex(ValueError, "gesta-iac "):
+                engine["req"] = requirement
+                order(members, "0.2.0")
+
+    def test_no_other_crate_may_leave_the_shared_version(self):
+        members = [crate("gesta-iac", version="0.2.0"), crate("gesta-core")]
+        with self.assertRaisesRegex(ValueError, "gesta-core"):
+            order(members, "0.2.0")
+        # A provider asks for the engine by range. Everything else stays pinned to one version.
+        members = [crate("gesta-core", ["gesta-macros"]), crate("gesta-macros")]
+        members[0]["dependencies"][0]["req"] = "^0.1.0"
+        with self.assertRaisesRegex(ValueError, "gesta-macros"):
+            order(members, "0.1.0")
