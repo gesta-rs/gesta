@@ -346,12 +346,16 @@ pub fn participants_at(
 
 /// How a delivered decision's answer acknowledges its delivery: its sender (a saga) hears a
 /// receipt or a rejection as a command's, under the decision's command name. A reused id fails
-/// the delivery.
+/// the delivery. One decided before a delete blanked its receipt was applied: it is a duplicate.
 pub fn note(
     model: &Model,
     request: &DecideRequest,
-    response: CommandResponse,
+    response: Result<CommandResponse, HostError>,
 ) -> Result<Note, HostError> {
+    let response = match response {
+        Err(HostError::ReceiptDeleted { .. }) => return Ok(Note::Duplicate),
+        response => response?,
+    };
     match response {
         CommandResponse::Accepted { receipt } => Ok(Note::Accepted { receipt }),
         CommandResponse::Rejected { rejection } => {

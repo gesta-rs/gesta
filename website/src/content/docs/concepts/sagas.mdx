@@ -102,7 +102,9 @@ acknowledgement, returns the same receipt, and the row is deleted once, so the s
 [The outbox and delivery](/how-it-works/outbox-and-delivery/#sagas-outcomes) has the details.
 
 A command that is dead-lettered is answered by neither handler. Cover that case with a timer: the
-payment's deadline refunds the payer whatever happened to the credit.
+payment's deadline refunds the payer whatever happened to the credit. One such command was applied:
+its answer was lost, and the instance was [deleted](/concepts/rewriting-history/#delete), with the
+reply, before the command was sent again. Its dead letter says so.
 
 ## Rewrites and deletes
 

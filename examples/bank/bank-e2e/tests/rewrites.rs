@@ -290,7 +290,10 @@ async fn an_account_is_deleted_with_its_history_and_ledger_rows() {
         status == 200 && rows == &Value::Array(vec![])
     });
 
-    open(&bank, &id).await;
+    // A new command id: the first `Open`'s stays used.
+    let again = Open { owner: id.clone(), holder: None };
+    let opened = bank.send::<Account, Open>(&id, &again, fresh("reopen")).await;
+    assert!(opened.is_ok(), "{opened:?}");
     let deadline = Instant::now() + patience();
     loop {
         let state = bank.state::<Account>(&id).await.unwrap();

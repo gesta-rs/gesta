@@ -57,7 +57,8 @@ pub trait Domain {
     type Error: DomainError;
 
     /// Send a command to the aggregate instance `target`. A resend with the same command id
-    /// answers the same receipt.
+    /// answers the same receipt, or [`crate::HostError::ReceiptDeleted`] (410) once a delete of
+    /// the instance removed it.
     async fn command(
         &self,
         target: &Address,

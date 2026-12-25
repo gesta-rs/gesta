@@ -304,8 +304,8 @@ pub struct AggregateBuilder<A: Aggregate> {
 
 impl<A: Aggregate> AggregateBuilder<A> {
     /// Allow an instance to be deleted: every event dropped, its state back to `initial()`,
-    /// its receipts and timers removed and its own subject forgotten, its version kept. Every
-    /// projection of the aggregate must then declare a rewrite handler
+    /// its receipts blanked, its timers removed and its own subject forgotten, its version kept.
+    /// Every projection of the aggregate must then declare a rewrite handler
     /// ([`ProjectionBuilder::rewrites`]).
     pub fn deletable(mut self) -> Self {
         self.deletable = true;

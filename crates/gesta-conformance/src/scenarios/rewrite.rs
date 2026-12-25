@@ -246,6 +246,12 @@ pub(crate) async fn a_delete_empties_an_instance_and_forgets_its_own_subject<H: 
     ensure(at(&shown, "/notes") == json!([]) && field(&shown, "name") == Json::Null, || {
         format!("the view is back to initial: {shown:?}")
     })?;
+    // A command id applies once, though its receipt went with the delete. (`c1` seals under the
+    // profile's own subject, which is forgotten: refused before its receipt is read.)
+    match send(harness, &target, &note(&id("c2"), &id("owner"), "three")).await {
+        Err(refused) if refused.status == 410 && refused.error.contains("receipt") => {}
+        other => return Err(format!("a resend after the delete: expected 410, got {other:?}")),
+    }
     let later = request(&id("c3"), "Leave", json!({ "owner": id("nobody") }));
     let receipt = accepted(send(harness, &target, &later).await?)?;
     ensure(receipt.version == 3, || format!("a later command commits after the floor: {receipt:?}"))

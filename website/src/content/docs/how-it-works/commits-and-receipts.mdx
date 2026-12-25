@@ -122,6 +122,10 @@ last retry, and each redelivery must still find the receipt, or it would be appl
 The `prune` job deletes expired receipts, up to 5,000 a run, then reschedules itself for when the
 oldest remaining receipt expires. Once a receipt is pruned, its command id is new again.
 
+A [delete](/how-it-works/rewriting/#delete) of the instance blanks its receipts and keeps their
+command ids for the rest of that time. A resend then answers `410` `ReceiptDeleted`, and applies
+nothing.
+
 ## Size caps
 
 Every cap is checked inside the transaction, so a refusal rolls back the whole command.

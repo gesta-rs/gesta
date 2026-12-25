@@ -410,7 +410,8 @@ pub enum Note {
     Rejected { command: String, rejection: Json },
     /// A consumer applied the event.
     Applied,
-    /// A consumer had already applied the event.
+    /// A consumer had already applied the event; or an aggregate the command, and a delete has
+    /// removed its reply since ([`HostError::ReceiptDeleted`]).
     Duplicate,
     /// A view key parked the event until it has applied the event's causes: the sender's lane
     /// moves on.
