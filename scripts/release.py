@@ -14,9 +14,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "gesta-rs/gesta"
-# The engine alone has its own version: providers in other repositories depend on it, and a release
-# that leaves it alone must not ask them to move.
-OWN = "gesta-iac"
+ENGINE = "gesta-iac"
 
 
 def validate_tag(tag, version):
@@ -28,21 +26,29 @@ def shared_version():
     return tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 
 
-def order(members, version):
+def engine_requirement(workspace):
+    requirement = workspace["dependencies"][ENGINE]
+    validate_tag(f"v{requirement}", requirement)
+    return requirement
+
+
+def order(members, version, engine):
     public = {p["name"]: p for p in members if p["publish"] != []}
     graph = {}
     for name, package in public.items():
-        if name != OWN and package["version"] != version:
+        if package["version"] != version:
             raise ValueError(f"{name} must have workspace version {version}")
         deps = set()
         for dep in package["dependencies"]:
+            if dep["name"] == ENGINE:
+                if dep.get("path") or dep["req"] != f"^{engine}" or not (dep["source"] or "").startswith("registry+"):
+                    raise ValueError(f"{name}: require {ENGINE} from the registry as ^{engine}")
+                continue
             # Cargo keeps versioned dev dependencies in the registry manifest.
             if not dep.get("path") or (dep["kind"] == "dev" and dep["req"] == "*"):
                 continue
-            target = public.get(dep["name"])
-            required = f"^{target['version']}" if target and dep["name"] == OWN else f"={version}"
-            if target is None or dep["req"] != required:
-                raise ValueError(f"{name}: {dep['name']} must be published and required as {required}")
+            if dep["name"] not in public or dep["req"] != f"={version}":
+                raise ValueError(f"{name}: {dep['name']} must be published and required as ={version}")
             deps.add(dep["name"])
         graph[name] = sorted(deps)
     # state init resolves this Worker at run time, outside Cargo's dependency graph.
@@ -58,7 +64,7 @@ def packages():
         ["cargo", "metadata", "--format-version=1", "--locked", "--no-deps"], cwd=ROOT))
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     members = {p["name"]: p for p in metadata["packages"]}
-    names = order(members.values(), workspace["package"]["version"])
+    names = order(members.values(), workspace["package"]["version"], engine_requirement(workspace))
     expected = release_names(workspace)
     if set(names) != expected:
         raise ValueError(f"unexpected release membership: {set(names) ^ expected}")
@@ -98,39 +104,29 @@ def package(names, target, dirty):
     return Path(target) / "package"
 
 
-def prepare(destination, dirty, releasing=False):
-    from published import refuse_hidden_break, reusable  # It imports this module.
+def prepare(destination, dirty):
+    from published import refuse_hidden_break
+
     release = packages()
-    version = shared_version()
-    for number in {version, *(crate["version"] for crate in release)}:
-        validate_tag(f"v{number}", number)
-    names = [crate["name"] for crate in release]
-    engine = next(crate["version"] for crate in release if crate["name"] == OWN)
-    refuse_hidden_break(version, engine)
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    version = workspace["package"]["version"]
+    validate_tag(f"v{version}", version)
+    refuse_hidden_break(version, engine_requirement(workspace))
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     destination.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryDirectory() as alone, tempfile.TemporaryDirectory() as target:
-        archive = f"{OWN}-{engine}.crate"
-        found = reusable(engine, (package([OWN], alone, dirty) / archive).read_bytes(), releasing)
-        # Without the engine among them, the others lock to the one on crates.io. Cargo stages several
-        # crates' normalized archives and their sparse index entries together.
-        others = [name for name in names if not found or name != OWN]
-        staged = package(others, target, dirty) / "tmp-registry"
-        if found:
-            print(f"{OWN} {engine} is published and unchanged")
-            (staged / archive).write_bytes(found[0])
-            (staged / "index" / "ge" / "st" / OWN).write_text(json.dumps(found[1]))
+    with tempfile.TemporaryDirectory() as target:
+        staged = package([crate["name"] for crate in release], target, dirty) / "tmp-registry"
         shutil.copytree(staged / "index", destination / "index")
         artifacts = []
         for crate in release:
-            name, own = crate["name"], crate["version"]
-            path = staged / f"{name}-{own}.crate"
+            name = crate["name"]
+            path = staged / f"{name}-{version}.crate"
             checksum = inspect_archive(path)
             entry = json.loads((staged / "index" / "ge" / "st" / name).read_text())
-            if entry["cksum"] != checksum or entry["vers"] != own or entry["name"] != name:
+            if entry["cksum"] != checksum or entry["vers"] != version or entry["name"] != name:
                 raise ValueError(f"staged registry disagrees with {path.name}")
             shutil.copyfile(path, destination / path.name)
-            artifacts.append({"name": name, "version": own, "sha256": checksum})
+            artifacts.append({"name": name, "version": version, "sha256": checksum})
     manifest = dict(version=version, commit=commit, packages=artifacts)
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -139,7 +135,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--allow-dirty", action="store_true", help="local rehearsal only")
-    parser.add_argument("--releasing", action="store_true",
-                        help="a release pull request: every changed crate must have a new version")
     args = parser.parse_args()
-    prepare(args.directory.resolve(), args.allow_dirty, args.releasing)
+    prepare(args.directory.resolve(), args.allow_dirty)

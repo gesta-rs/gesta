@@ -4,9 +4,6 @@
 //! The cloud enforces the orderings a real one would: a function or trigger needs its bucket to
 //! exist, a bucket in use cannot be deleted, and a trigger cannot move to another bucket. An engine
 //! that orders work wrongly, or updates what must be replaced, fails here.
-#![allow(dead_code)]
-
-pub mod service;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -568,20 +565,8 @@ impl Provider<Function> for Functions {
     }
 }
 
-/// How the trigger provider's diff treats a bucket id it cannot see yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Unknowns {
-    /// Gives up and lets the default diff call it an update (Alchemy's
-    /// `if (!isResolved(news)) return undefined`).
-    #[default]
-    Update,
-    /// Assumes the bucket changes, so the plan shows the replace (Alchemy's queue consumer).
-    Replace,
-}
-
 pub struct Triggers {
     pub cloud: Rc<Cloud>,
-    pub unknowns: Unknowns,
 }
 
 impl Triggers {
@@ -633,10 +618,9 @@ impl Provider<Trigger> for Triggers {
     }
 
     fn diff(&self, news: &Trigger, olds: &Trigger, _attrs: Option<&TriggerAttrs>) -> Diff {
-        match (&news.bucket, self.unknowns) {
-            (Input::Ref(_), Unknowns::Replace) => Diff::Replace { delete_first: true },
-            (Input::Ref(_), Unknowns::Update) => Diff::of(news, olds),
-            (bucket, _) if *bucket != olds.bucket => Diff::Replace { delete_first: false },
+        match &news.bucket {
+            Input::Ref(_) => Diff::of(news, olds),
+            bucket if *bucket != olds.bucket => Diff::Replace { delete_first: false },
             _ => Diff::of(news, olds),
         }
     }
@@ -747,10 +731,6 @@ impl<'a, S> Crashing<'a, S> {
     /// A store that crashes with others: `writes` counts the writes to all of them.
     pub fn sharing(inner: &'a S, writes: &Rc<Cell<usize>>) -> Self {
         Self { inner, writes_left: writes.clone() }
-    }
-
-    pub fn writes_left(&self) -> usize {
-        self.writes_left.get()
     }
 
     fn write(&self) -> Result<(), StoreError> {
@@ -865,12 +845,8 @@ pub struct World<S = MemoryStore> {
     pub cloud: Rc<Cloud>,
     pub store: S,
     ids: Rc<Cell<u64>>,
-    /// How the trigger provider plans a bucket id it cannot see yet.
-    pub unknowns: Cell<Unknowns>,
     /// The state key every engine made here opens the stage with: a sealed world.
     pub key: Option<Key>,
-    /// The key service whose key `state` every engine made here opens the stage with.
-    pub service: Option<Rc<service::Service>>,
 }
 
 impl Default for World<MemoryStore> {
@@ -879,34 +855,10 @@ impl Default for World<MemoryStore> {
     }
 }
 
-impl World<MemoryStore> {
-    /// A world whose state is sealed with a random key.
-    pub fn sealed() -> Self {
-        Self::sealed_on(MemoryStore::new())
-    }
-
-    /// A world whose state is sealed under a key service's key, and no other.
-    pub fn by_service() -> Self {
-        Self { service: Some(Rc::default()), ..Self::default() }
-    }
-
-    /// A plain world and a sealed one, for suites that must pass on both.
-    pub fn both() -> [Self; 2] {
-        [Self::default(), Self::sealed()]
-    }
-}
-
 impl<S> World<S> {
     /// A plain world whose state lives in `store`.
     pub fn on(store: S) -> Self {
-        Self {
-            cloud: Rc::default(),
-            store,
-            ids: Rc::default(),
-            unknowns: Cell::default(),
-            key: None,
-            service: None,
-        }
+        Self { cloud: Rc::default(), store, ids: Rc::default(), key: None }
     }
 
     /// A world sealed with a random key, whose state lives in `store`.
@@ -918,7 +870,7 @@ impl<S> World<S> {
         Providers::new()
             .with::<Bucket>(Buckets(self.cloud.clone()))
             .with::<Function>(Functions(self.cloud.clone()))
-            .with::<Trigger>(Triggers { cloud: self.cloud.clone(), unknowns: self.unknowns.get() })
+            .with::<Trigger>(Triggers { cloud: self.cloud.clone() })
     }
 
     pub fn engine_on<T: StateStore>(&self, store: T) -> Engine<T> {
@@ -927,22 +879,10 @@ impl<S> World<S> {
             ids.set(ids.get() + 1);
             format!("i{:07}", ids.get())
         });
-        let engine = match &self.key {
+        match &self.key {
             Some(key) => engine.with_state_key(StateKey::new(key.clone())),
             None => engine,
-        };
-        match &self.service {
-            Some(service) => engine.with_state_key(service.kms("state")),
-            None => engine,
         }
-    }
-
-    pub fn log(&self) -> Vec<String> {
-        self.cloud.log.borrow().clone()
-    }
-
-    pub fn take_log(&self) -> Vec<String> {
-        std::mem::take(&mut *self.cloud.log.borrow_mut())
     }
 }
 
@@ -953,16 +893,6 @@ impl<S: StateStore> World<S> {
 
     pub fn rows(&self) -> Vec<ResourceState> {
         pollster::block_on(self.engine().read(&stage())).unwrap()
-    }
-
-    /// Write `row` behind the engine's back, as plaintext JSON.
-    pub fn put_row(&self, row: &ResourceState) {
-        pollster::block_on(self.store.put(&stage(), &row.fqn, &serde_json::to_vec(row).unwrap()))
-            .unwrap();
-    }
-
-    pub fn row(&self, fqn: &str) -> ResourceState {
-        self.rows().into_iter().find(|r| r.fqn == fqn).unwrap_or_else(|| panic!("no row for {fqn}"))
     }
 }
 

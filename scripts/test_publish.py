@@ -17,11 +17,11 @@ OWNER = "nrf110"
 FIRST, SECOND = "gesta-macros", "gesta-core"
 
 
-def archive(name, package=None, version=VERSION):
-    manifest = f'[package]\nname = "{package or name}"\nversion = "{version}"\n'.encode()
+def archive(name, package=None):
+    manifest = f'[package]\nname = "{package or name}"\nversion = "{VERSION}"\n'.encode()
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w:gz") as tar:
-        member = tarfile.TarInfo(f"{name}-{version}/Cargo.toml")
+        member = tarfile.TarInfo(f"{name}-{VERSION}/Cargo.toml")
         member.size = len(manifest)
         tar.addfile(member, io.BytesIO(manifest))
     return result.getvalue()
@@ -113,19 +113,7 @@ class PublishTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong package"):
             self.artifacts()
 
-    def test_each_crate_goes_out_at_its_own_version(self):
-        engine, version = "gesta-iac", "0.4.2"
-        data = archive(engine, version=version)
-        (self.directory / f"{engine}-{version}.crate").write_bytes(data)
-        path = self.directory / "manifest.json"
-        manifest = json.loads(path.read_text())
-        entry = dict(name=engine, version=version, sha256=hashlib.sha256(data).hexdigest())
-        manifest["packages"].append(entry)
-        path.write_text(json.dumps(manifest))
-        self.workspace.append(dict(name=engine, version=version))
-        self.assertEqual(self.artifacts(),
-                         [*self.crates, publish.Crate(engine, version, entry["sha256"])])
-        # The checkout says what a version should be, not the artifact.
+    def test_artifact_versions_must_match_the_checkout(self):
         self.workspace[-1]["version"] = "0.4.1"
         with self.assertRaisesRegex(ValueError, "versions differ"):
             self.artifacts()

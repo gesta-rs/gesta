@@ -1121,14 +1121,14 @@ dependencies = [
 [[package]]
 name = "gesta-iac"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d0d4a875e84e575530504577c190cf0c0ec842940db830a8e5bf1903a5f5edd"
 dependencies = [
  "argon2",
  "base64 0.23.1",
  "chacha20poly1305",
- "fake-http",
  "futures-util",
  "getrandom 0.4.4",
- "pollster",
  "reqwest",
  "rpassword",
  "serde",

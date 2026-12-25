@@ -32,13 +32,13 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **CI** (M21.1). GitHub Actions checks implementation PRs, reuses verified merge trees and
   publishes the site from a green `main` to `https://gesta-rs.github.io/gesta/`. The
   `wrangler dev` and real-account rungs stay manual.
-- **Releases** (M21). The public crates share one version on crates.io, except `gesta-iac`. A
+- **Releases** (M21). This workspace's public crates share one version on crates.io. A
   release-plz PR proposes the release. After review and environment approval, CI uses Trusted
   Publishing. It tags the release only after verifying the checksums and testing an external project.
-- **Providers outside Cloudflare have repositories of their own** (2026-12-24), `gesta-iac-<provider>`,
-  and publish on their own schedule. `gesta-iac` has its own version, so a runtime release no longer
-  breaks them all. It stays here with the Cloudflare providers, since the two change together.
-  Designed in `docs/superpowers/specs/2026-12-23-provider-repositories-design.md`.
+- **The IaC engine and external providers publish independently** (2026-12-25). Each provider
+  requires one compatible line of `gesta-iac` from crates.io. Release engine changes first.
+  `gesta-iac-cloudflare` stays here because it reads the model manifest and builds the state
+  Worker at its own exact version.
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first, with `GESTA_ROW_LOG`,
   and read back with `usage` before its stage is destroyed. A day's runs stay at or under 50,000

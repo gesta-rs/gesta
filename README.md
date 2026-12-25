@@ -4,8 +4,9 @@
 
 A Rust framework for domain-driven backends built with CQRS and event sourcing, running on Cloudflare.
 Each aggregate instance, view key and policy key is a Durable Object with its own SQLite database;
-Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
-Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
+Workers serve the HTTP API. The Cloudflare provider uses the
+[gesta-iac engine](https://crates.io/crates/gesta-iac) to deploy through the Cloudflare REST API.
+Inspired by [Alchemy](https://alchemy.run).
 
 > **Status: pre-alpha.** All 11 crates in [Gesta 0.3.0](https://github.com/gesta-rs/gesta/releases/tag/v0.3.0)
 > are available on [crates.io](https://crates.io/crates/gesta-core/0.3.0).

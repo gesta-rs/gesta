@@ -2,8 +2,6 @@
 //! (the state Worker's protocol run in process on rusqlite), then the durable store's leases, its
 //! heartbeat, and the engine's crash and fault suites over it.
 
-// The engine's fake cloud, its script and its suites.
-#[path = "../../gesta-iac/tests/support/mod.rs"]
 mod engine;
 
 use std::collections::BTreeMap;

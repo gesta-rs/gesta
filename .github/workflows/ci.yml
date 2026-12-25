@@ -204,9 +204,7 @@ jobs:
       - run: rustup toolchain install
       - run: rustup toolchain install 1.91.0 --profile minimal --target wasm32-unknown-unknown
       - run: python3 -B -m unittest discover -s scripts
-      - run: python3 -B scripts/release.py "$RUNNER_TEMP/crates" $RELEASING
-        env:
-          RELEASING: ${{ startsWith(github.head_ref, 'release-plz-') && '--releasing' || '' }}
+      - run: python3 -B scripts/release.py "$RUNNER_TEMP/crates"
       - run: python3 -B scripts/rehearse.py --staged "$RUNNER_TEMP/crates"
       - if: github.repository == 'gesta-rs/gesta' && github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

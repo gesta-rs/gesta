@@ -16,14 +16,14 @@ export const CRATES = [
   "gesta-client",
   "gesta-conformance",
   "gesta-cloudflare",
-  "gesta-iac",
+  "gesta-iac", // Include the registry dependency explicitly so /api/gesta_iac/ stays local.
   "gesta-iac-cloudflare",
   "gesta-state",
 ];
 
 const target = join(ROOT, "target/site-doc");
 rmSync(join(target, "doc"), { recursive: true, force: true });
-const args = ["doc", "--no-deps", "--target-dir", target, ...CRATES.flatMap((c) => ["-p", c])];
+const args = ["doc", "--locked", "--no-deps", "--target-dir", target, ...CRATES.flatMap((c) => ["-p", c])];
 execFileSync("cargo", args, {
   cwd: ROOT,
   stdio: "inherit",

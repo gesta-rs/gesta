@@ -69,8 +69,12 @@ Run the remaining commands from `booking`, the root of your new Cargo workspace.
 ```toml snippet="examples/first-project/Cargo.toml#dependencies"
 ```
 
-The workspace pins the Gesta crates to one release. `first-domain` is local to your project.
-The Worker and the native infra program both use it. Only the domain's tests need `gesta-memory`.
+The workspace pins the crates from the Gesta repository to one release. The infrastructure
+engine, [`gesta-iac`](https://github.com/gesta-rs/gesta-iac), has its own releases. Use the
+[same engine version as the Cloudflare providers](/infrastructure/stacks-and-resources/#providers-in-other-crates).
+
+`first-domain` is local to your project. The Worker and the native infra program both use it.
+Only the domain's tests need `gesta-memory`.
 
 ## Book a seat
 
@@ -185,8 +189,8 @@ cargo test --workspace
 ```
 
 The checkout pins Rust 1.93.1 in `rust-toolchain.toml`. `rustup` installs it on first use.
-The root workspace uses local Gesta crates and does not include the independent booking
-project. Run the bank in the [quick start](/start/quick-start/).
+The root workspace uses local Gesta crates and pulls `gesta-iac` from crates.io. The booking
+project has its own workspace. Run the bank in the [quick start](/start/quick-start/).
 
 Only [Postgres projections](/guides/postgres-projections/) need Docker. Their tests start a
 `postgres:17-alpine` container per test process. Without Docker, set `GESTA_TEST_POSTGRES`

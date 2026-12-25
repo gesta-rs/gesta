@@ -142,9 +142,11 @@ A program registers its providers, one per type:
 
 ## Providers in other crates
 
-Providers outside Cloudflare are crates of their own: `gesta-iac-aws`, `gesta-iac-infisical`. Each depends
-on the engine, `gesta-iac`, and implements its traits. The whole program must use one version of it: Cargo
-treats 0.3 and 0.4 as two crates, with two unrelated `Provider` traits.
+The [engine](https://github.com/gesta-rs/gesta-iac) has its own repository and release schedule.
+`gesta-iac-cloudflare`, `gesta-iac-aws` and `gesta-iac-infisical` all depend on `gesta-iac` and
+implement its traits. If your program uses the engine directly, specify `gesta-iac = "0.3.0"`
+to match the Cloudflare providers. Cargo treats 0.3 and 0.4 as two crates, with two unrelated
+`Provider` traits.
 
 A program that mixes them does not compile. The error says that a trait is not satisfied, and a note
 says why:
@@ -153,7 +155,8 @@ says why:
 note: there are multiple different versions of crate `gesta_iac` in the dependency graph
 ```
 
-`cargo tree -d` lists both versions, and which crate asks for each:
+`cargo tree -d` lists both versions and which crate asks for each. For example, an upgrade
+to a provider that needs 0.4 could produce this tree:
 
 ```text
 gesta-iac v0.3.0

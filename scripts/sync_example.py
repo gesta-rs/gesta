@@ -8,25 +8,22 @@ import re
 import subprocess
 import tomllib
 
-from release import OWN, validate_tag
+from release import ENGINE, engine_requirement, validate_tag
 
 EXAMPLE = "examples/first-project/Cargo.toml"
-ENGINE = f"crates/{OWN}/Cargo.toml"
 
 
-def pin_example(manifest, version, own):
-    def pin(name):
-        return f"={own if name == OWN else version}"
-
-    for number in (version, own):
-        validate_tag(f"v{number}", number)
+def pin_example(manifest, version, engine):
+    validate_tag(f"v{version}", version)
     expected = tomllib.loads(manifest)
     deps = expected["workspace"]["dependencies"]
-    pins = {name: pin(name) for name in deps if name.startswith("gesta-")}
+    if deps.get(ENGINE) != engine:
+        raise ValueError(f"{EXAMPLE} must require {ENGINE} as {engine}")
+    pins = {name: f"={version}" for name in deps if name.startswith("gesta-") and name != ENGINE}
     deps.update(pins)
     # Preserve the guide's snippet anchors and comments. Reject any other TOML change.
     updated = re.sub(r'''(?m)^([ \t]*(gesta-[\w-]+)[ \t]*=[ \t]*["'])=[^"'\r\n]+''',
-                     lambda line: line[1] + pin(line[2]), manifest)
+                     lambda line: line[1] + f"={version}", manifest)
     if not pins or tomllib.loads(updated) != expected:
         raise ValueError(f"expected exact Gesta pins in {EXAMPLE} workspace dependencies")
     return updated
@@ -44,10 +41,10 @@ def sync(branch):
         return subprocess.check_output(["gh", "api", f"repos/{repo}/contents/{path}?ref={head}",
                                         "-H", "Accept: application/vnd.github.raw+json"], text=True)
 
-    version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
-    own = tomllib.loads(read(ENGINE))["package"]["version"]
+    workspace = tomllib.loads(read("Cargo.toml"))["workspace"]
+    version = workspace["package"]["version"]
     manifest = read(EXAMPLE)
-    updated = pin_example(manifest, version, own)
+    updated = pin_example(manifest, version, engine_requirement(workspace))
     if updated == manifest:
         return
 

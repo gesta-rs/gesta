@@ -1,6 +1,6 @@
 # The checks of a provider's repository: format, clippy, tests, docs and packaging.
 #
-# Each gesta-rs/gesta-iac-* repository calls this from its own CI, pinned to a commit of this one. It
+# The engine and external providers call this from their CI, pinned to a commit of this repository. It
 # runs on the caller's checkout, with the toolchain in the caller's rust-toolchain.toml.
 
 name: Provider

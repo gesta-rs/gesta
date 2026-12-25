@@ -14,7 +14,7 @@ from threading import Thread
 import tomllib
 from urllib.parse import urlsplit
 
-from release import ROOT, packages, shared_version
+from release import ENGINE, ROOT, engine_requirement, packages
 
 
 class Registry(BaseHTTPRequestHandler):
@@ -27,13 +27,13 @@ class Registry(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/config.json":
             data = json.dumps({"dl": f"{self.server.url}/crates/{{crate}}/{{crate}}-{{version}}.crate"}).encode()
-        elif match := re.fullmatch(r"/ge/st/(gesta-[a-z-]+)", path):
+        elif (match := re.fullmatch(r"/ge/st/(gesta-[a-z-]+)", path)) and match[1] in self.server.names:
             file = self.server.directory / "index/ge/st" / match[1]
             if not file.is_file():
                 return self.send_error(404)
             data = file.read_bytes() + b"\n"
-        elif match := re.fullmatch(r"/crates/gesta-[a-z-]+/(gesta-[a-z-]+-[0-9.]+\.crate)", path):
-            file = self.server.directory / match[1]
+        elif (match := re.fullmatch(r"/crates/(gesta-[a-z-]+)/(\1-[0-9.]+\.crate)", path)) and match[1] in self.server.names:
+            file = self.server.directory / match[2]
             if not file.is_file():
                 return self.send_error(404)
             data = file.read_bytes()
@@ -51,12 +51,13 @@ class Registry(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def registry(directory, home):
+def registry(directory, home, names):
     if not directory:
         yield
         return
     with ThreadingHTTPServer(("127.0.0.1", 0), Registry) as server:
         server.directory = directory
+        server.names = names
         server.url = f"http://127.0.0.1:{server.server_port}"
         (home / "config.toml").write_text(
             '[source.crates-io]\nreplace-with = "rehearsal"\n'
@@ -71,13 +72,15 @@ def registry(directory, home):
 
 
 def consumer(work, directory, dev):
-    minimum = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["rust-version"]
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    minimum = workspace["package"]["rust-version"]
+    version = workspace["package"]["version"]
     release = packages()
-    versions = {p["name"]: p["version"] for p in release}
+    names = {p["name"] for p in release}
     if directory:
         from publish import artifacts
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        artifacts(directory, f"v{shared_version()}", commit, release)
+        artifacts(directory, f"v{version}", commit, release)
     home = work / "cargo"
     home.mkdir()
     app = work / "first-project"
@@ -93,7 +96,7 @@ def consumer(work, directory, dev):
         return subprocess.run(["cargo", *args], cwd=cwd, env=env, check=True,
                               stdout=subprocess.PIPE if capture else None).stdout
 
-    with registry(directory, home):
+    with registry(directory, home, names):
         cargo("test", "-p", "first-domain")
         cargo("check", "-p", "first-worker", "--target", "wasm32-unknown-unknown")
         cargo("build", "-p", "first-infra")
@@ -102,12 +105,14 @@ def consumer(work, directory, dev):
         (probe / "src").mkdir(parents=True)
         (probe / "Cargo.toml").write_text(
             f'[package]\nname="consumer"\nversion="0.0.0"\nedition="2024"\nrust-version="{minimum}"\n'
-            '[workspace]\n[dependencies]\n' + ''.join(f'{n}="={versions[n]}"\n' for n in sorted(versions)))
+            f'[workspace]\n[dependencies]\n{ENGINE}="{engine_requirement(workspace)}"\n'
+            + ''.join(f'{n}="={version}"\n' for n in sorted(names)))
         shutil.copyfile(ROOT / "scripts/state_bundle.rs", probe / "src/main.rs")
         metadata = json.loads(cargo("metadata", "--format-version=1", cwd=probe, capture=True))
         found = [p for p in metadata["packages"] if p["name"].startswith("gesta-")]
         # Each once: a second gesta-iac would mean two crates that ask for different versions of it.
-        if sorted((p["name"], p["version"]) for p in found) != sorted(versions.items()) or any(
+        if sorted(p["name"] for p in found) != sorted(names | {ENGINE}) or any(
+                (p["name"] in names and p["version"] != version) or
                 not (p["source"] or "").startswith("registry+") or
                 not Path(p["manifest_path"]).is_relative_to(home) for p in found):
             raise ValueError("consumer did not resolve the exact release set from the registry")

@@ -20,7 +20,6 @@ changelog_include = [
     "gesta-cloudflare",
     "gesta-conformance",
     "gesta-host",
-    "gesta-iac",
     "gesta-iac-cloudflare",
     "gesta-macros",
     "gesta-memory",
