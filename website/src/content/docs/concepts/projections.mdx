@@ -63,7 +63,8 @@ A statement that fails is retried with backoff, and dead-lettered after `max_att
 default). The stream's later events wait behind it, to keep its order. A database that does not
 answer counts no attempt: its lane waits, up to 5 min between tries, for as long as it is away.
 Three dead letters in a row in one lane open its breaker, which stops the dead-lettering until a
-batch applies ([Failures](/concepts/external-projections/#failures)).
+batch applies ([Failures](/concepts/external-projections/#failures)). A rewrite's or a delete's
+statements are never dead-lettered.
 [Outbox and delivery](/how-it-works/outbox-and-delivery/) describes the drain.
 
 ## After its causes

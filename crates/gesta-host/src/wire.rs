@@ -664,6 +664,10 @@ pub struct DrainSummary {
     pub unavailable: usize,
     /// Refusals held while their lane's breaker is open: no attempt counted.
     pub held: usize,
+    /// Those of a rewrite's or a delete's batch, which is held until its database takes it. The
+    /// Worker logs each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_erased: Vec<NotErased>,
     /// Lanes whose breaker opened or closed in this drain. The Worker logs each.
     pub changes: Vec<LaneChange>,
     pub dead: Vec<DeadLetter>,
@@ -671,6 +675,17 @@ pub struct DrainSummary {
     pub remaining: u64,
     /// Receipts deleted because they outlived the retention window.
     pub pruned: u64,
+}
+
+/// A rewrite's or a delete's batch that projection `projection`'s database refused: it still holds
+/// what the batch erases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotErased {
+    pub projection: String,
+    pub rewrite: String,
+    /// The database's error, which can quote what is to be erased: each word that is neither in the
+    /// batch's own SQL nor one databases say of any SQL is replaced with `…`.
+    pub error: String,
 }
 
 /// What a source answers of one projection's progress on its stream
@@ -738,7 +753,8 @@ pub enum Change {
     Outage { elapsed: Millis },
     /// The store confirmed an application after a reported outage.
     Recovered { elapsed: Millis },
-    /// [`crate::Limits::breaker_dead`] dead letters in a row: nothing more is dead-lettered.
+    /// [`crate::Limits::breaker_dead`] dead letters in a row, or a rewrite's batch refused
+    /// `max_attempts` times: nothing more is dead-lettered.
     BreakerOpened,
     /// A batch applied.
     BreakerClosed,

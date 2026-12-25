@@ -113,6 +113,16 @@ and buffered rows and dead letters, rewrites its archived inbox segments, and re
 old state until the new one is swapped in. Each projection gets its handler's statements, applied
 exactly once (a D1 fence, like `project`'s).
 
+A database can refuse those statements: a table was altered, or the handler has a mistake in its SQL.
+It still holds what was to be erased, though the rewrite is `done`, so the statements are never given
+up on. After 10 refusals the projection's
+[status](/concepts/external-projections/#failures) shows the instance's lane as `open`,
+saying that the database still holds it. They are sent every 5 minutes until the database takes them, and
+what the instance projects later to that database waits behind them. Repair the database, or deploy a
+build whose handler is fixed: the statements are made again by the handler that is deployed. Nothing has
+to be replayed. Until then, the instance's outbox keeps the old version of each event it is still to
+fix there.
+
 A rewrite's receipt carries a [consistency token](/concepts/consistency-tokens/). A read after it
 waits until each key it reached has swapped its new state in. A [watcher](/concepts/live-views/)
 of the instance or a key gets one new state frame after the swap, though the version did not

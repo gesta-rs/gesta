@@ -63,7 +63,9 @@ row, when the breaker opened, and the stopped entry of a `sink:` lane.
 
 Three dead letters in a row in one `d1:` or `pg:` lane, with nothing applied between them
 (`breaker_dead`), open its breaker. While it is open, a refused head counts no attempt and is
-tried again every `max_backoff`. The first batch that applies closes it. Every change is reported
+tried again every `max_backoff`. The first batch that applies closes it. A rewrite's or a delete's batch
+is never dead-lettered: refused `max_attempts` times, it opens the breaker at once and
+[waits there](/how-it-works/rewriting/#a-batch-the-database-refuses). Every change is reported
 to the projection's status object and logged.
 
 ## A `sink:` delivery

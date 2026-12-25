@@ -29,6 +29,101 @@ pub(super) const NOT_DELETABLE: &str = "a delete: it is not deletable";
 /// In place of an error about a source's events, once a rewrite changed its history.
 pub(super) const LEFT_OUT: &str = "left out: the history was rewritten since";
 
+/// What a projection's status object is told of a database that refuses a rewrite's or a delete's
+/// batch. The database's own words can quote what is to be erased, and it holds that still.
+pub(super) const NOT_ERASED: &str = "the database refused a rewrite's or a delete's batch, and \
+     still holds what it erases: see the Worker's log";
+
+/// The words databases say of any SQL, kept by [`not_erased`].
+const SAID: [&str; 48] = [
+    "a",
+    "already",
+    "ambiguous",
+    "argument",
+    "arguments",
+    "at",
+    "bad",
+    "check",
+    "column",
+    "columns",
+    "constraint",
+    "d1_error",
+    "does",
+    "duplicate",
+    "error",
+    "exist",
+    "exists",
+    "failed",
+    "for",
+    "foreign",
+    "function",
+    "has",
+    "in",
+    "input",
+    "invalid",
+    "json",
+    "key",
+    "missing",
+    "named",
+    "near",
+    "no",
+    "not",
+    "null",
+    "number",
+    "of",
+    "offset",
+    "operator",
+    "or",
+    "path",
+    "relation",
+    "sqlite_error",
+    "such",
+    "syntax",
+    "table",
+    "type",
+    "unique",
+    "value",
+    "violates",
+];
+
+/// What the log is told of `error`, a database's refusal of the batch of `item` (as
+/// [`crate::projections`] names it) that erases something: logs are kept where no erasure reaches.
+/// Any error can quote a value, one about the SQL too (`syntax error in tsquery: "…"`). So only
+/// words of the batch's own SQL (`sql`, which holds no value: they are bound) and of [`SAID`] are
+/// kept, and the code a `postgres` error starts with. What is not about `item` is the platform's.
+pub(super) fn not_erased(item: &str, error: &str, sql: &[&str], postgres: bool) -> String {
+    let Some(said) = error.strip_prefix(item).and_then(|rest| rest.strip_prefix(": ")) else {
+        return error.into();
+    };
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let known: std::collections::BTreeSet<String> =
+        sql.iter().flat_map(|sql| sql.split(|c| !part(c))).map(str::to_lowercase).collect();
+    let mut kept = format!("{item}: ");
+    let mut said = said;
+    if postgres
+        && let Some((code, rest)) = said.split_once(": ")
+        && code.len() == 5
+        && code.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+    {
+        kept.push_str(code);
+        kept.push_str(": ");
+        said = rest;
+    }
+    // Words, and what is between them, in turn.
+    while !said.is_empty() {
+        let (word, rest) = said.split_at(said.find(|c| !part(c)).unwrap_or(said.len()));
+        let (between, next) = rest.split_at(rest.find(part).unwrap_or(rest.len()));
+        let lower = word.to_lowercase();
+        match word.is_empty() || SAID.contains(&lower.as_str()) || known.contains(&lower) {
+            true => kept.push_str(word),
+            false => kept.push('…'),
+        }
+        kept.extend(between.chars().map(|c| if c.is_ascii() { c } else { '…' }));
+        said = next;
+    }
+    kept
+}
+
 /// In place of an event's dead letter's error, wherever else it is told that the event never came.
 pub(super) const AT_SOURCE: &str = "see its source's dead letters";
 
@@ -211,6 +306,36 @@ mod tests {
     use super::*;
 
     const TARGET: &str = "Test.agg:Ledger/a";
+
+    /// Whatever kind of error it is, a word of it is kept only if the SQL or gesta's own list has it.
+    #[test]
+    fn a_refused_erasure_is_logged_without_any_word_of_a_value() {
+        let item = "Rows event 1 of Jar/a: no such column: b";
+        let sql = ["UPDTE rows SET n = n - ?2 WHERE totl = ?1", "UPDATE rows SET v = f($1)"];
+        for (postgres, error, logged) in [
+            (false, "no such column: totl", "no such column: totl"),
+            (
+                false,
+                "D1_ERROR: no such column: totl at offset 9: SQLITE_ERROR",
+                "D1_ERROR: no such column: totl at offset …: SQLITE_ERROR",
+            ),
+            (false, "near \"UPDTE\": syntax error", "near \"UPDTE\": syntax error"),
+            (false, "no such column: secret", "no such column: …"),
+            (false, "bad JSON path: 'secret-é😀7'", "bad JSON path: '…-………'"),
+            (
+                true,
+                "42703: column \"totl\" does not exist",
+                "42703: column \"totl\" does not exist",
+            ),
+            (true, "42601: syntax error in tsquery: \"secret\"", "42601: syntax error in …: \"…\""),
+            (false, "42601: secret", "…: …"),
+        ] {
+            let said = super::not_erased(item, &format!("{item}: {error}"), &sql, postgres);
+            assert_eq!(said, format!("{item}: {logged}"));
+        }
+        let platform = "D1 binding DB: missing";
+        assert_eq!(super::not_erased(item, platform, &sql, false), platform);
+    }
 
     /// Each way a rewrite stops has its own words, and none quotes the error.
     #[test]

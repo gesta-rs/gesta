@@ -389,6 +389,11 @@ fn transaction<'a>(
     items.into_iter().flat_map(|item| item.statements(schema)).collect()
 }
 
+/// How an item's error names it, before a colon and the database's words.
+pub(crate) fn item(projection: &str, seq: u64, source: &StreamId) -> String {
+    format!("{projection} event {seq} of {source}")
+}
+
 /// Apply a `d1:` or `pg:` lane's items to `db`, in order.
 pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
     let mut items = Vec::with_capacity(lane.items.len());
@@ -400,7 +405,7 @@ pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -
                 seq: *seq,
                 kind: ItemKind::Project { statements, marks, rewritten },
             },
-            Message::RewriteProject { projection, source, seq, rewrite, statements } => Item {
+            Message::RewriteProject { projection, source, seq, rewrite, statements, .. } => Item {
                 projection,
                 source,
                 seq: *seq,
@@ -451,7 +456,7 @@ pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -
                 outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             }
             Err(error) => {
-                let what = format!("{} event {} of {}", item.projection, item.seq, item.source);
+                let what = self::item(item.projection, item.seq, item.source);
                 outcomes.push(match error.kind {
                     DbErrorKind::Waiting => ItemOutcome::Failed {
                         error: format!("{what}: waiting for a cause"),

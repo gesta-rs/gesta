@@ -163,7 +163,8 @@ next one.
 No notice is given up on. One to a key that cannot be reached is sent until it is taken, whatever
 `max_attempts` says. One to a consumer this build no longer declares waits in its lane, from 1 s to
 5 min between tries, until a build declares or retires it. The same goes for a projection's batches
-and a handler's entries below.
+and a handler's entries below. A batch its database [refuses](#a-batch-the-database-refuses) is sent
+until it is taken too.
 
 A merging key keeps the ordinal of the last notice each feed's source sent. It drops a pull
 answer from before that rewrite, and pulls again.
@@ -172,7 +173,7 @@ answer from before that rewrite, and pulls again.
 
 For each changed event the source calls the projection's `RewriteOf` handler (with `None` for a
 dropped or deleted event) and stages `Message::RewriteProject { projection, source, seq, rewrite,
-statements }` in the projection's lane. D1 fences it in `gesta_rewritten (projection, stream, seq,
+statements, made_from }` in the projection's lane. D1 fences it in `gesta_rewritten (projection, stream, seq,
 rewrite)`: a second insert fails the batch, and the lane drops what is already applied and applies
 the rest, as for the event fence.
 
@@ -197,6 +198,35 @@ version, or the row removed when dropped), and stages `Message::RewriteSink { pr
 seq, rewrite, old, new }` for each event already sent, so the handler's `rewrite` hears the change
 at least once, in order with the stream's writes. Both the patched entry and the `RewriteSink` may
 arrive, when the entry's first send was applied and its answer lost.
+
+### A batch the database refuses
+
+Until the database takes a handler's batch, it holds what the batch erases. So the batch is never
+dead-lettered. Once it has been refused `max_attempts` times (10), or once if the refusal is final, the
+[breaker](/how-it-works/external-projections/#the-breaker) of its lane opens. The batch stays at the
+head of the lane and is sent every `max_backoff` (5 min) until it is taken, which closes the breaker.
+What the instance sent that database later waits behind it. Other instances have lanes of their own.
+
+The status object is told that the database still holds what the batch erases. It is not told the
+database's error, which can quote it. At each refusal the Worker logs the projection, the rewrite and
+the error, in which every word that is neither in the batch's SQL nor one databases say of any SQL is
+replaced with `…`: `no such column: totl` stays, and a value becomes `bad JSON path: '…'`. The report of
+the open breaker is never dead-lettered either.
+
+The database may refuse the batch for what is wrong with the handler. So the batch carries what it was
+made from, `made_from`: the event's old and new versions, or a recall's rewrite, input and position. A
+drain whose lane failed last time makes every such batch in it again, with the handler of the build
+that runs. A build with a fixed handler frees the batches an older one made. The fence is the same
+whichever build made the statements, so a batch applies once. A handler that fails or panics leaves the
+batch with the statements it had.
+
+- The old version stays in the instance's outbox until the batch is taken, after the rewrite is
+  `done` too. A `RewriteSink` waiting for a handler keeps it the same way.
+- A batch over `max_message_bytes` with `made_from` is sent without it. One staged by a build before
+  `made_from` has none. Such a batch waits for the database to take the statements it has.
+
+`done` says that the instance is rewritten and every consumer has been sent word of it. It does not say
+that each has applied it.
 
 ## Errors that quote an event
 
@@ -307,6 +337,9 @@ in plain text.
   keys' inbox, parked, merge and dead-letter rows, the segment index and an unindexed segment, the
   pass, tokens and watchers; projections exactly once under failed deliveries and lost acks;
   deletes at the instance and at every key; runs; policies' and sagas' rewrites, heard once.
+- **Refused batches** (`gesta-memory/tests/refused_erasures.rs`, `postgres.rs`): rewrites, deletes and
+  their recalls, held until the database is repaired or the handler fixed; crashes before and after
+  every step while held and once freed; and 15 seeds of failed deliveries (30%) and lost answers (40%).
 - **Crashes** before and after each of the 51 steps of a rewrite over an archived instance, its
   view key's segment rewrite and refold included, and of a delete: 102 runs each, every one
   converging to the uncrashed result with the same archive keys. No generation is left behind.
@@ -316,7 +349,8 @@ in plain text.
   any table, the archive or D1.
 - **The explorer** races commands, decisions, deliveries, backfills and runs against rewrites,
   checking after every step that nothing commits during the hold and, once settled, that views and
-  D1 equal a replay of the rewritten history.
+  D1 equal a replay of the rewritten history. Once a rewrite is done, the instance holds nothing it
+  erased, but for what a projection's batch is made from.
 - **Missing consumers** (`gesta-memory/tests/undeclared.rs`): every kind of consumer, rolled back past
   before a rewrite, after every alarm of one, and before its notices are delivered; crashes before
   and after every step of a rewrite and a delete that a rollback stops; and the explorer racing an

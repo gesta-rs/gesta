@@ -2563,6 +2563,25 @@ fn a_dead_lettered_projection_batch_is_projected_again_and_gets_no_handler() {
     );
 }
 
+/// The database takes the event, then refuses the handler's batch: the erasure is not given up on.
+#[test]
+fn a_rewrites_batch_the_database_refuses_is_never_dead_lettered() {
+    for (deletable, request) in [(false, redact("secret", "r1")), (true, delete("d1"))] {
+        let memory = projected(deletable);
+        memory.send(&ledger("a"), &note("0", "secret 0")).unwrap();
+        memory.settle().unwrap();
+        for op in ["UPDATE", "DELETE"] {
+            let sql = format!(
+                "CREATE TRIGGER no_{op} BEFORE {op} ON noted BEGIN SELECT RAISE(ABORT, 'no'); END"
+            );
+            memory.query("DB", &sql, []).unwrap();
+        }
+        memory.rewrite(&ledger("a"), &request).unwrap();
+        memory.settle_for(24 * 60 * 60 * 1_000).unwrap();
+        assert_eq!(memory.dead_letters(&ledger("a")).unwrap().len(), 0);
+    }
+}
+
 /// Commands, the rewrite and the projection's deliveries, with one failed delivery or lost
 /// answer anywhere: under every schedule the database holds each new text and moved the count
 /// once per change.
@@ -3093,7 +3112,7 @@ fn a_story_fails_when_a_policys_rewrite_does() {
 /// What must hold after every step once rewrite `r1` of ledger `a` was accepted: the ledger's
 /// version stays at the rewrite's `through` until it ends, so nothing is decided against
 /// history the rewrite has not reached; and once it is done, the ledger's own tables hold no
-/// secret.
+/// secret, but for what a projection's batch is made from, until its database takes the batch.
 fn nothing_commits_during_r1_and_nothing_plain_after(memory: &Memory) -> Result<(), String> {
     let query =
         |sql: &str| memory.object_query(&ledger("a"), sql).map(rows).map_err(|e| e.to_string());
@@ -3106,7 +3125,12 @@ fn nothing_commits_during_r1_and_nothing_plain_after(memory: &Memory) -> Result<
     let (state, through) = (row[0].as_str().unwrap_or_default(), &row[1]);
     match state {
         "done" => {
-            let plain = ledger_tables_hold(memory, "secret ");
+            let mut plain = ledger_tables_hold(memory, "secret ");
+            let others = "SELECT id FROM gesta_outbox WHERE instr(body || COALESCE(last_error, ''),
+                          'secret ') > 0 AND json_extract(body, '$.type') <> 'rewrite_project'";
+            if query(others)?.is_empty() {
+                plain.retain(|at| at != "Test.agg:Ledger/a gesta_outbox");
+            }
             if !plain.is_empty() {
                 return Err(format!("r1 is done and the ledger still holds {plain:?}"));
             }
