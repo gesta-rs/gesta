@@ -3,11 +3,11 @@
 
 mod jars;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use gesta_core::{Address, Json, Model, Recalled, StoredEvent, directory::Shape, sealed::SEALED};
 use gesta_host::{
-    RewriteReceipt, RewriteRequest, RewriteResponse, RunState,
+    HostError, RewriteReceipt, RewriteRequest, RewriteResponse, RunState,
     compaction::{KeepError, Keeper, Recall, Removed},
     handlers::{Entry, HandlerOf, Handlers, RecallHandlerOf, RewriteEntry, SinkError},
     reveal::Revealed,
@@ -660,27 +660,30 @@ fn copies_of_a_consumer_a_rollback_forgot_are_reached_once_it_is_back() {
     }
 }
 
-/// A holder the running build does not declare cannot be told, so the rewrite or delete fails and
-/// names it, with every other holder told. Sent again by a build that declares it, it reaches
-/// the copies left.
+/// A holder the running build does not declare cannot be told, so the rewrite or delete is refused,
+/// naming it, and nothing is erased anywhere. The same one, sent again to a build that declares
+/// the holder, reaches every copy.
 #[test]
-fn a_rewrite_fails_while_a_holder_is_not_declared_and_reaches_it_after() {
-    let requests = [relabel("secret-a", "x1"), relabel("secret-a", "x2")];
-    for [first, second] in [requests, [delete("d1"), delete("d2")]] {
+fn a_rewrite_is_refused_while_a_holder_is_not_declared_and_reaches_it_after() {
+    for request in [relabel("secret-a", "x1"), delete("d1")] {
         let memory = memory(late());
         label(&memory, "a", &["secret-a", "plain"]);
         compact(&memory, "a");
+        // An object the build does not host is listed after the ones it does.
+        let copies = |memory: &Memory| BTreeSet::from_iter(found(memory, "secret-a"));
+        let before = copies(&memory);
         memory.upgrade(model(Build::default()));
 
-        let error = failed(&memory, &first);
-        assert!(error.contains("projection:LateRows"), "{error}");
-        let left = found(&memory, "secret-a");
-        let theirs = |at: &String| at.contains("Late") || at == "d1 DB";
-        assert!(!left.is_empty() && left.iter().all(theirs), "{left:?}");
+        let error = memory.rewrite(&jar("a"), &request).unwrap_err();
+        let consumer = "projection:LateRows".to_string();
+        let refused = HostError::Undeclared { object: "Test.agg:Jar/a".into(), consumer };
+        assert_eq!(error, refused);
+        memory.settle().unwrap();
+        assert_eq!(copies(&memory), before);
 
         memory.upgrade(late());
-        rewrite(&memory, "a", &second);
-        assert_eq!(found(&memory, "secret-a"), [""; 0], "{}", first.rewrite);
+        rewrite(&memory, "a", &request);
+        assert_eq!(found(&memory, "secret-a"), [""; 0], "{}", request.rewrite);
     }
 }
 
@@ -720,18 +723,16 @@ fn a_run_reaches_an_instance_with_copies_only_at_the_keeper() {
     memory.set_fault_targets(["Test.dir:Jar/"]);
     memory.set_faults(Faults { overloaded: 1.0, ..Faults::default() });
     label(&memory, "a", &["secret-a"]);
+    // Emptied: it is as it began, and rolls up into nothing.
+    memory.send(&jar("a"), &put("a-empty", -1, "")).unwrap();
     memory.compact(&jar("a")).unwrap();
     for _ in 0..20 {
         memory.alarm(&jar("a")).unwrap();
     }
-    memory.upgrade(bare(false));
-    let answer = memory.rewrite_waiting(&jar("a"), &delete("d1")).unwrap();
-    assert!(matches!(answer, RewriteResponse::Failed { .. }), "{answer:?}");
     assert_eq!(count(&memory, &jar("a"), "gesta_events"), 0);
     assert_eq!(count(&memory, &jar("a"), "gesta_holders"), 0);
 
     // The run completes before `a`'s next alarm lists it.
-    memory.upgrade(bare(true));
     memory.set_faults(Faults::default());
     memory.rewrite_run("Relabel", "r1", &json!({ "word": "secret-a" })).unwrap();
     let driven =

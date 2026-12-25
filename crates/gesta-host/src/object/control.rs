@@ -37,12 +37,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Applied, Cols, Object,
-    discover::{HOLDING, LIVE},
+    discover::{DISCOVER_JOB, HOLDING, LIVE},
+    reasons,
 };
 use crate::schema::TableGroup;
 use crate::{
-    HostError, HotKey, Note, PassStatus, RewriteRequest, RunState, RunStatus, SealKeys, SqlConn,
-    SqlValue, archive::Log,
+    BUILD_RETRY, HostError, HotKey, Note, PassStatus, RewriteRequest, RunState, RunStatus,
+    SealKeys, SqlConn, SqlValue, archive::Log,
 };
 
 const DISCOVERING: &str = "discovering";
@@ -83,6 +84,16 @@ impl NodeState {
     fn skips(&self) -> u16 {
         self.empty & !self.occupied
     }
+}
+
+/// Why this build does not have the consumer a message is for ([`Object::absent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Absent {
+    /// It is not declared: the deployment was rolled back past it, or it was removed and never
+    /// retired. A later build may have it, so the message waits.
+    Undeclared,
+    /// It was removed for good ([`gesta_core::ModelBuilder::retire`]): nothing is owed to it.
+    Retired,
 }
 
 /// A child node of a directory node, and its bit in the node's masks.
@@ -355,6 +366,9 @@ impl Object {
         self.send_report(conn, parent, Control::Report { report }, now)
     }
 
+    /// Queue a report for node or run `to`. A run this build does not declare is named all the
+    /// same: the report waits in the outbox until a build that declares it is back
+    /// ([`Object::absent`]).
     fn send_report(
         &self,
         conn: &dyn SqlConn,
@@ -362,12 +376,92 @@ impl Object {
         control: Control,
         now: Millis,
     ) -> Result<Option<Millis>, HostError> {
-        let target = self
-            .model
-            .parse_target(to)
-            .ok_or_else(|| HostError::corrupt(format!("report to {to}, not in this model")))?;
+        let target = Address::parse(self.model.name(), to)
+            .ok_or_else(|| HostError::corrupt(format!("report to {to}, not an object")))?;
         let message = Message::Control { control };
-        self.enqueue(conn, &[Outgoing { target, message }], now)
+        self.enqueue(conn, &[Outgoing { target: target.into(), message }], now)
+    }
+
+    /// What becomes of `message`, which could not be delivered to `target`, if it is for a
+    /// consumer or a rewrite run this build does not declare. `None`: it is not, and fails as any
+    /// other does.
+    ///
+    /// Backfill's own messages wait, whatever refused them. So does what tells a consumer of a
+    /// rewrite, if the build cannot name where it goes: the rewrite may have said that it is done,
+    /// and nothing would tell the consumer again. So does a consumer's history, if this instance's
+    /// backfill of the consumer is not over: the run would count history that was given up on. A
+    /// `d1:` or `pg:` lane this build does name serves other projections too, and nothing waits at
+    /// its head. What is on its way to a retired consumer is dropped: a `sink:` lane would stop at
+    /// it, with no projection left to replay.
+    pub(super) fn absent(
+        &self,
+        conn: &dyn SqlConn,
+        target: &str,
+        message: &Message,
+    ) -> Result<Option<Absent>, HostError> {
+        let address = Address::parse(self.model.name(), target);
+        let consumer = match message {
+            Message::Control { control } => match control {
+                Control::Pass { target, .. }
+                | Control::Close { target, .. }
+                | Control::Closed { target, .. }
+                | Control::Settled { target }
+                | Control::Merged { target, .. } => Some(target.clone()),
+                Control::Report { report } => Some(report.target.clone()),
+                Control::Begin { plan, .. } => Some(plan.target.clone()),
+                Control::Hot { .. } => address.and_then(|run| run.run_target()),
+                Control::Feed { .. } | Control::FeedEnd { .. } | Control::Go { .. } => {
+                    address.map(|key| format!("view:{}", key.name))
+                }
+                // Between directory nodes and instances, about no consumer.
+                Control::List { .. } | Control::Occupied { .. } => None,
+            },
+            _ if self.model.parse_target(target).is_some() => None,
+            Message::Event { .. } | Message::Rewritten { .. } | Message::Recall { .. } => {
+                match target.strip_prefix(super::SINK) {
+                    Some(projection) => Some(format!("projection:{projection}")),
+                    None => address
+                        .filter(|address| address.kind.folds_view())
+                        .map(|key| format!("view:{}", key.name)),
+                }
+            }
+            Message::Project { projection, .. }
+            | Message::Sink { projection, .. }
+            | Message::RewriteProject { projection, .. }
+            | Message::RewriteSink { projection, .. } => Some(format!("projection:{projection}")),
+            _ => None,
+        };
+        let Some(consumer) = consumer.filter(|consumer| !self.declares(consumer)) else {
+            return Ok(None);
+        };
+        if self.model.retired(&consumer) {
+            return Ok(Some(Absent::Retired));
+        }
+        if matches!(
+            message,
+            Message::Control { .. }
+                | Message::Rewritten { .. }
+                | Message::Recall { .. }
+                | Message::RewriteProject { .. }
+                | Message::RewriteSink { .. }
+        ) {
+            return Ok(Some(Absent::Undeclared));
+        }
+        let owed = self.query_in(
+            conn,
+            TableGroup::Backfill,
+            "SELECT 1 FROM gesta_pokes WHERE target = ?1 LIMIT 1",
+            &[consumer.as_str().into()],
+        )?;
+        Ok((!owed.is_empty()).then_some(Absent::Undeclared))
+    }
+
+    /// Whether this build has the consumer or the rewrite that run target `target` names.
+    pub(super) fn declares(&self, target: &str) -> bool {
+        match rewrite_of_target(target) {
+            Some((rewrite, _)) => self.model.rewrite(rewrite).is_some(),
+            None => self.model.plan(target).is_some(),
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -544,7 +638,7 @@ impl Object {
     }
 
     /// Queue for a listed instance each pass this node has recorded, in order, except those of
-    /// rewrite runs already closed here.
+    /// rewrite runs already closed here and of retired consumers.
     fn send_passes(
         &self,
         conn: &dyn SqlConn,
@@ -563,6 +657,9 @@ impl Object {
         )?;
         for row in &passes {
             let cols = Cols::new(row, "pass");
+            if self.model.retired(cols.str(0)?) {
+                continue;
+            }
             let input = match cols.get(3)? {
                 SqlValue::Null => Json::Null,
                 _ => cols.decode(3)?,
@@ -946,6 +1043,10 @@ impl Object {
     /// done here, or once it is. A rewrite run's late poke (`served`, when its leaf served the
     /// pass) skips an instance first written more than `max_drift` after it: its history holds
     /// nothing from before the run, and taking the rewrite would only refuse its commands.
+    ///
+    /// A pass for a consumer this build does not declare is taken, and owed until a build that
+    /// declares it is back. Refused, it would stay at the head of the node's lane to this instance,
+    /// and every later run would wait behind it: for good, if the consumer was removed.
     #[allow(clippy::too_many_arguments)]
     fn poke(
         &self,
@@ -966,10 +1067,12 @@ impl Object {
                 id: run_rewrite_id(rewrite, run),
             };
             // One this build cannot run is the instance's failure, not a delivery to retry.
-            if let Err(error) = self.check_rewrite(&request) {
+            let failed = |error: HostError| {
                 let counts = Counts { sources: 1, failed: 1, ..Counts::default() };
-                let failures =
-                    vec![RunFailure { id: self.address.key.clone(), error: error.to_string() }];
+                let failures = vec![RunFailure {
+                    id: self.address.key.clone(),
+                    error: reasons::refused(&error),
+                }];
                 let report = Report {
                     target: target.into(),
                     pass,
@@ -979,7 +1082,10 @@ impl Object {
                     empty: false,
                 };
                 let answers = vec![Control::Report { report }];
-                return Ok(Applied::new(Note::Answered { answers }));
+                Applied::new(Note::Answered { answers })
+            };
+            if let Err(error) = self.check_rewrite(&request) {
+                return Ok(failed(error));
             }
             if served > 0
                 && self.written_only_after(conn, served.saturating_add(self.limits.max_drift))?
@@ -997,8 +1103,12 @@ impl Object {
                 return Ok(Applied::new(Note::Answered { answers }));
             }
             // Never inline: a handler that panics fails the rewrite in the background.
-            self.rewrite_sent(conn, &request, &SealKeys::default(), false, now)?;
-        } else {
+            match self.rewrite_sent(conn, &request, &SealKeys::default(), false, now) {
+                // It could last as long as the deployment: the run says so, and goes on.
+                Err(error @ HostError::Undeclared { .. }) => return Ok(failed(error)),
+                sent => sent?,
+            };
+        } else if self.declares(target) {
             if !self.aggregate_kit()?.routes().iter().any(|route| route.target == target) {
                 return Err(HostError::UnknownTarget {
                     object: self.name.clone(),
@@ -1006,6 +1116,8 @@ impl Object {
                 });
             }
             self.check_routes(conn, now)?;
+        } else {
+            self.await_build(conn, now)?;
         }
         if let Some((counts, failures)) = self.poke_ready(conn, target, pass, go, now)? {
             let report = Report {
@@ -1070,15 +1182,17 @@ impl Object {
         Ok(match cols.str(0)? {
             super::rewrite::DONE => Some((counts, Vec::new())),
             super::rewrite::FAILED => {
-                let error = cols.str(2).unwrap_or("").to_string();
-                let failure = RunFailure { id: self.address.key.clone(), error };
+                let error = reasons::stopped(rewrite, cols.str(2).unwrap_or(""));
+                let failure = RunFailure { id: self.address.key.clone(), error: error.into() };
                 Some((Counts { failed: 1, ..counts }, vec![failure]))
             }
             _ => None,
         })
     }
 
-    /// [`Object::poke_ready`] for a route target.
+    /// [`Object::poke_ready`] for a route target. One this build does not declare is not ready:
+    /// its history may not have been delivered, and a run told otherwise would read complete
+    /// without it. A consumer that no longer reads this aggregate is owed nothing more.
     fn route_ready(
         &self,
         conn: &dyn SqlConn,
@@ -1088,9 +1202,10 @@ impl Object {
         now: Millis,
     ) -> Result<Option<Counts>, HostError> {
         let Some(route) = self.tracked_routes()?.into_iter().find(|r| r.target == target) else {
-            return Ok(Some(Counts { sources: 1, ..Counts::default() }));
+            let left = Counts { sources: 1, ..Counts::default() };
+            return Ok(self.declares(target).then_some(left));
         };
-        let settled = self.route_settled(conn, target)?;
+        let settled = self.route_settled(conn, &route)?;
         if route.path == Path::Stream || (pass > 0 && !go) {
             return Ok(settled);
         }
@@ -1147,8 +1262,9 @@ impl Object {
         Ok(())
     }
 
-    /// Report to every poke that can ([`Object::poke_ready`]). Returns whether it queued a
-    /// report.
+    /// Report to every poke that can ([`Object::poke_ready`]), and drop those of a retired
+    /// consumer. Returns whether any waits for a build that declares its consumer
+    /// ([`Object::await_build`]).
     pub(super) fn settle_pokes(&self, conn: &dyn SqlConn, now: Millis) -> Result<bool, HostError> {
         if self.address.kind != ObjectKind::Aggregate {
             return Ok(false);
@@ -1159,12 +1275,22 @@ impl Object {
             "SELECT target, pass, sender, go FROM gesta_pokes ORDER BY pass",
             &[],
         )?;
-        let mut sent = false;
+        let mut waits = false;
         for row in &pokes {
             let cols = Cols::new(row, "poke");
             let (target, pass, sender) = (cols.str(0)?, cols.u64(1)?, cols.str(2)?);
             let go = cols.u64(3)? > 0;
+            if self.model.retired(target) {
+                self.change_in(
+                    conn,
+                    TableGroup::Backfill,
+                    "DELETE FROM gesta_pokes WHERE target = ?1",
+                    &[target.into()],
+                )?;
+                continue;
+            }
             let Some((counts, failures)) = self.poke_ready(conn, target, pass, go, now)? else {
+                waits |= !self.declares(target);
                 continue;
             };
             self.change_in(
@@ -1186,9 +1312,22 @@ impl Object {
                 empty: false,
             };
             self.send_report(conn, sender, Control::Report { report }, now)?;
-            sent = true;
         }
-        Ok(sent)
+        if waits {
+            self.await_build(conn, now)?;
+        }
+        Ok(waits)
+    }
+
+    /// This instance owes a report about a consumer its build does not declare. Nothing tells it
+    /// when one that does is back, so its discovery job looks: in [`BUILD_RETRY`], long enough for
+    /// a rollout, then every [`crate::Limits::max_backoff`].
+    fn await_build(&self, conn: &dyn SqlConn, now: Millis) -> Result<(), HostError> {
+        conn.exec(
+            "INSERT INTO gesta_jobs (name, due_at) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
+            &[DISCOVER_JOB.into(), SqlValue::int(now.saturating_add(BUILD_RETRY))],
+        )?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------------

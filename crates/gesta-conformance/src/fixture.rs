@@ -27,7 +27,8 @@
 //!
 //! Old history is archived to [`ARCHIVE`]. `Bulk` commits many (padded) credits at once, for
 //! runs that fill an object. The `rev2` feature bumps `Ledger::STATE_REV` and `Activity::REV`,
-//! so a Worker rebuilt with it refolds both from their history.
+//! so a Worker rebuilt with it refolds both from their history. The `rolled-back` feature builds
+//! the fixture without [`till::Takings`], as [`rolled_back`] does in memory.
 
 pub mod profile;
 pub mod settle;
@@ -712,6 +713,15 @@ pub fn saga(key: &str) -> Address {
 }
 
 pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
+    build(!cfg!(feature = "rolled-back"))
+}
+
+/// The build before [`till::Takings`] was added, for a rollback past it ([`crate::Rollback`]).
+pub fn rolled_back() -> Result<Model, Vec<gesta_core::DefinitionError>> {
+    build(false)
+}
+
+fn build(takings: bool) -> Result<Model, Vec<gesta_core::DefinitionError>> {
     let fixture = Model::builder(MODEL)
         .archive(ARCHIVE)
         .aggregate::<Ledger>(|a| {
@@ -742,18 +752,26 @@ pub fn model() -> Result<Model, Vec<gesta_core::DefinitionError>> {
                 .deletable()
         })
         .rewrite::<profile::DropNotes>()
+        .rewrite::<profile::Jam>()
         .view::<profile::Profiles>(|v| v.of::<profile::Profile>().keyed_by_source())
         .policy::<profile::Shredder>(|p| p.of::<profile::Profile>())
-        .policy::<profile::Closer>(|p| p.of::<profile::Profile>().deletes::<profile::Profile>())
+        .policy::<profile::Closer>(|p| {
+            p.of::<profile::Profile>().rewrites::<profile::Jam>().deletes::<profile::Profile>()
+        })
         .saga::<profile::Closure>(profile::Closure::wire)
         .aggregate::<till::Till>(|a| a.handles::<till::Sell>().deletable())
         .compaction::<till::CashUp>(|c| c)
         .rewrite::<till::Anonymize>()
-        .view::<till::Takings>(|v| v.of::<till::Till>().keyed_by_source().relays(till::RELAYS))
         .view::<till::Desk>(|v| v.of::<till::Till>().unordered())
         .view::<till::Shop>(|v| {
             v.of::<till::Till>().unordered().split(till::PARTS).relays(till::RELAYS)
         });
+    let fixture = if takings {
+        fixture
+            .view::<till::Takings>(|v| v.of::<till::Till>().keyed_by_source().relays(till::RELAYS))
+    } else {
+        fixture
+    };
     // The postgres build projects ledgers to Postgres as well.
     #[cfg(feature = "postgres")]
     let fixture = fixture.projection::<Balances>(|p| p.of::<Ledger>().rewrites::<Ledger>());

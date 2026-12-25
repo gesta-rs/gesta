@@ -111,7 +111,8 @@ to write to:
 ```rust snippet="website/snippets/tests/guides.rs#dead-letter"
 ```
 
-The failure names the sender, the target, the number of attempts and the last error. A story also fails
+The failure names the sender, the target, the number of attempts and the last error. For an event that a
+view key or a saga refused, it also gives the reason, which a Worker writes to its log. A story also fails
 on an event a view key held and [could not
 apply](/how-it-works/causal-parking/#an-event-the-view-cannot-apply), with the reason.
 
@@ -140,7 +141,8 @@ When the savings account does not exist, its `Deposit` is rejected, and the stor
 ```rust snippet="website/snippets/tests/guides.rs#rejected-by"
 ```
 
-A rejection is an answer, not a failure: it is not retried and not dead-lettered.
+A rejection is an answer, not a failure: it is not retried and not dead-lettered. A policy's rewrite or
+delete that ends failed is dead-lettered, so it fails the story.
 
 ## Rewrites and deletes
 
@@ -196,8 +198,8 @@ story:
 
 `send` delivers one command and returns its outcome. Nothing else runs until you `settle` (or run
 one object's `alarm`), so a test can look at the outbox in between. `journal` lists everything
-observable in order: commits, rejections, dead letters and queue messages, each with what caused
-it.
+observable in order: commits, rejections, refused events, dead letters and queue messages, each with
+what caused it.
 
 Other methods read what a deployment would hide: `events` and `history` (every event, archived ones
 included), `storage` (bytes an object uses), `segments` (its archived segments), `queue` (every

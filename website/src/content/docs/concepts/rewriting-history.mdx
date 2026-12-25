@@ -141,14 +141,16 @@ Out of reach:
 
 `DomainExt::rewrite::<R>(id, &input, rewrite_id)` and `DomainExt::delete::<A>(id, rewrite_id)` send
 one. Awaited, they send the same rewrite id again until the rewrite has ended and return its
-answer: `Done` with the receipt (`changed` counts the events it changed), or `Failed`.
+answer: `Done` with the receipt (`changed` counts the events it changed), or `Failed`. One the
+instance refuses for now, such as `503 Undeclared`, is an error.
 `.no_wait()` returns as soon as the instance has accepted it. A rewrite id
 is an idempotency key, like a command id. Reusing one for another rewrite or input is refused with
 `409`.
 
 Policies send them with `Effects::rewrite` and `Effects::delete`, declared with `.rewrites::<R>()`
-and `.deletes::<A>()`. Sagas send them with `Steps::rewrite` and `Steps::delete`, and hear each
-outcome once: `#[reply(rewrite = R)]`, `#[rejected(rewrite = R)]` and `#[reply(delete = A)]`.
+and `.deletes::<A>()`. Sagas send them with `Steps::rewrite` and `Steps::delete`, and
+[hear each outcome once](/concepts/sagas/#rewrites-and-deletes): `#[reply(rewrite = R)]` and
+`#[rejected(rewrite = R)]`, `#[reply(delete = A)]` and `#[rejected(delete = A)]`.
 
 Over HTTP, `POST /rewrite/{aggregate}/{id}/{rewrite}` and `POST /delete/{aggregate}/{id}` are off
 until the Worker's router allows them:
@@ -161,8 +163,8 @@ until the Worker's router allows them:
 A **rewrite run** rewrites every instance of a type, through the aggregate's
 [directory](/concepts/backfill/): `rewrite start SealNotes --wait`, or
 `POST /_gesta/rewrite/{rewrite}?run={run}` with the input as the body. Each instance rewrites under
-the run, and the run counts what each changed and lists up to 20 that failed. Runs carry
-rewrites, never deletes.
+the run, and the run counts what each changed and lists up to 20 that failed, each with the
+[reason in fixed words](#when-a-rewrite-fails). Runs carry rewrites, never deletes.
 
 A run's input is the same for every instance, so it never names a person: erasing one person's
 data is a rewrite of their instances. Each directory node keeps the input until the run closes
@@ -191,6 +193,32 @@ to newly listed instances. A rewrite already sent can still run. At `closed`, al
 acknowledged and `closed_at` records when the walk finished. The original counts and failures
 remain available. Repeating close is safe. Starting the same run cannot reopen it.
 
+## When a consumer is missing
+
+A rewrite never says that it is done while a consumer it could not tell may hold copies. Only a
+consumer's own code can say which of its keys an event reached. So while the running build lacks a
+view or projection that an instance has sent events to, a rewrite or delete of that instance is
+refused: `503 Undeclared`, `Retry-After: 30`, naming the consumer. Nothing is changed or recorded, and
+commands go on.
+
+This happens after a rollback past a consumer, and after you delete one from the model. There are
+two ways out:
+
+- **deploy a build that declares it** again, and send the same rewrite id;
+- **retire it**, with [`ModelBuilder::retire`](/concepts/compaction/#removal-waits-for-every-consumer), if
+  it is gone for good. Rewrites and deletes pass over it from then on, so delete what it stored
+  yourself.
+
+A view that is still declared but no longer reads the aggregate is missing too. Let it read the
+aggregate again, or give the view another name and retire the old one.
+
+A policy's or a saga's rewrite waits in its outbox, without counting an attempt, and so do its later
+messages to that instance. A run counts the instance as failed: start another run once the consumer
+is back.
+
+A rollback while a rewrite runs stops it at its next page, and it ends failed. What a finished
+rewrite had yet to tell the consumer waits until a build declares it.
+
 ## When a rewrite fails
 
 A replacement that moves an event to other keys, or one over the value cap, ends the rewrite
@@ -198,6 +226,43 @@ failed: `422 RewriteFailed { error, changed }`. So does a handler that panics in
 inside the request, a panic answers `500` and records nothing. The events a failed rewrite already
 rewrote stay rewritten; each page is valid on its own. Fix the code and send the rewrite again
 under a new id: it changes only what is still wrong.
+
+A delete that fails keeps the instance: its events, state and receipts, and its own subject's key.
+Some consumers may have dropped its first events already. Send the delete again under a new id: it
+tells every consumer again, and a projection's handler still runs once per dropped event.
+
+Whoever sent it learns of the failure. A client gets the answer, and a run lists the instance. A saga
+hears it in its `#[rejected]` handler, and can send another. A policy hears no outcomes, so the failure
+is dead-lettered at the policy.
+
+The error can quote what was to be erased. A run's report and a dead letter are kept for good, and no
+later erasure reaches them, so they give one of four reasons instead:
+
+- a handler panicked
+- an event would move to other view keys
+- a consumer that may hold copies is not declared
+- an event could not be rewritten
+
+Only the instance keeps the error itself, as long as its receipts (30 days by default). To read it, send
+the rewrite to that instance again, from a client or an [admin route](/reference/http-api/): the answer
+has it. A handler's panic message is also written to the Worker's log, so keep personal data out of it.
+
+## Errors that quote what was erased
+
+A policy, a handler or a database that refuses an event can quote it in its error. The instance keeps that
+error with the dead letter, for you to read. A rewrite or a delete that changes the instance's history
+replaces every error it keeps with `left out: the history was rewritten since`. The dead letters
+themselves stay, with their events rewritten. Read an error you still need before you erase.
+
+A view key or a saga that refuses an event can quote other instances too, since it holds their events. Its
+error is only written to the Worker's log. The dead letter says `refused: see the Worker's log`.
+
+Two kinds of error stay as they are:
+
+- A database's, if the projection's statement reads a row that another instance wrote.
+- One of a policy's or a saga's own dead letters: neither is told of rewrites.
+
+[How it works](/how-it-works/rewriting/#errors-that-quote-an-event) says where each error is kept.
 
 ## Specify it with a story
 

@@ -4,6 +4,7 @@
 
 use gesta_core::{Address, LaneEvent, Message, Millis, Outgoing, StreamId, Target};
 
+use super::reasons::LEFT_OUT;
 use super::{Cols, Object, SINK};
 use crate::{Applied, HostError, Note, SqlConn, SqlValue};
 
@@ -62,6 +63,18 @@ impl Object {
         event: LaneEvent,
         now: Millis,
     ) -> Result<(), HostError> {
+        self.report_lane_at(conn, lane, event, now, now)
+    }
+
+    /// [`Object::report_lane`], of what happened at `at`.
+    pub(super) fn report_lane_at(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        event: LaneEvent,
+        at: Millis,
+        now: Millis,
+    ) -> Result<(), HostError> {
         let Some(source) = self.address.stream() else { return Ok(()) };
         let projections: Vec<String> = match lane.strip_prefix(SINK) {
             Some(projection) => vec![projection.to_string()],
@@ -81,7 +94,7 @@ impl Object {
                     source: source.clone(),
                     lane: lane.to_string(),
                     event: event.clone(),
-                    at: now,
+                    at,
                 },
             })
             .collect();
@@ -126,11 +139,13 @@ impl Object {
                 return Ok(Applied::new(Note::Applied));
             }
         };
+        // A rewrite left the error out. The report it replaced, sent before, may still come.
         conn.exec(
             "INSERT INTO gesta_status (stream, lane, state, seq, error, since)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (stream, lane) DO UPDATE SET state = excluded.state, seq = excluded.seq,
-               error = excluded.error, since = excluded.since",
+               error = excluded.error, since = excluded.since
+             WHERE since <> excluded.since OR error <> ?7",
             &[
                 stream.into(),
                 lane.into(),
@@ -138,6 +153,7 @@ impl Object {
                 seq.map_or(SqlValue::Null, SqlValue::int),
                 error.into(),
                 SqlValue::int(at),
+                LEFT_OUT.into(),
             ],
         )?;
         Ok(Applied::new(Note::Applied))

@@ -70,7 +70,8 @@ pub fn aggregate(args: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// On an inherent `impl` block: implement `gesta_core::Saga`, a `SagaOf<A>` for each
-/// aggregate it reads, and a `SagaSends<C>` for each command it sends. Arguments:
+/// aggregate it reads, a `SagaSends<C>` for each command it sends, and a `SagaRewrites<R>` or
+/// `SagaDeletes<A>` for each rewrite or delete. Arguments:
 /// `state = S`, and optionally `name = "..."` (default: the type's name).
 ///
 /// Mark the block's functions with their role:
@@ -85,6 +86,17 @@ pub fn aggregate(args: TokenStream, item: TokenStream) -> TokenStream {
 ///   two does nothing.
 /// - `#[reply(decision = D)]` and `#[rejected(decision = D)]`: the same, for the command of
 ///   decision `D`, which the saga sends with `Steps::decide`. Registered with `.decides::<D>()`.
+/// - `#[reply(rewrite = R)] fn(state, id: &str, input: &R::Input, done: &RewriteDone, steps)` and
+///   `#[rejected(rewrite = R)] fn(state, id: &str, input: &R::Input, failed: &RewriteFailure,
+///   steps)`: the outcome of rewrite `R`, sent with `Steps::rewrite`. Registered with
+///   `.rewrites::<R>()`.
+/// - `#[reply(delete = A)] fn(state, id: &str, done: &RewriteDone, steps)` and
+///   `#[rejected(delete = A)] fn(state, id: &str, failed: &RewriteFailure, steps)`: the outcome of
+///   a delete of `A`'s instance `id`, sent with `Steps::delete`. Registered with `.deletes::<A>()`.
+///
+/// A rewrite or delete needs its `#[rejected]`: one that fails has left what it was to erase, and
+/// nobody else is told.
+///
 /// - `#[timeout] fn(state, key: &str, steps)`: a timer fired.
 ///
 /// A `fn retention() -> Millis` in the block sets `Saga::retention`. Also adds `wire`, for

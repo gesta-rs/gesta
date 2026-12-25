@@ -19,6 +19,7 @@ mod handlers;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod rewrite;
+mod rollback;
 mod scaling;
 mod tokens;
 mod watch;
@@ -26,6 +27,7 @@ pub(crate) use handlers::*;
 #[cfg(feature = "postgres")]
 pub(crate) use postgres::*;
 pub(crate) use rewrite::*;
+pub(crate) use rollback::*;
 pub(crate) use scaling::*;
 pub(crate) use tokens::*;
 pub(crate) use watch::*;
@@ -665,7 +667,8 @@ pub(crate) async fn an_effect_never_reaches_a_view_before_its_cause<H: Harness>(
 }
 
 /// A cause that cannot be delivered (`Causal` cannot apply a credit of [`POISON`]) is
-/// dead-lettered at its source, which tells the key. The key dead-letters the effect that waits
+/// dead-lettered at its source, without the key's reason, which could quote another ledger. The
+/// source tells the key. The key dead-letters the effect that waits
 /// on it, with the reason, rather than apply it out of order or hold it forever.
 pub(crate) async fn a_stuck_cause_dead_letters_what_waits_on_it<H: Harness>(
     harness: &H,
@@ -676,10 +679,14 @@ pub(crate) async fn a_stuck_cause_dead_letters_what_waits_on_it<H: Harness>(
         accepted(send(harness, &ledger(&poisoned), &mirrored_credit(&id("c1"), POISON)).await?)?;
     let causal = view(<Causal as gesta_core::View>::NAME, prefix_of(&poisoned));
     let causal_name = causal.object_name(MODEL);
-    dead_until(harness, &ledger(&poisoned), |dead| {
+    let dead = dead_until(harness, &ledger(&poisoned), |dead| {
         dead.iter().any(|letter| letter.target == causal_name)
     })
     .await?;
+    let refused = dead.iter().filter(|letter| letter.target == causal_name);
+    ensure(refused.clone().all(|letter| letter.error == "refused: see the Worker's log"), || {
+        format!("the source must not hear why: {dead:?}")
+    })?;
     let waiting = dead_until(harness, &causal, |dead| !dead.is_empty()).await?;
     ensure(
         waiting.len() == 1 && waiting.iter().all(|w| w.error.contains("was dead-lettered")),

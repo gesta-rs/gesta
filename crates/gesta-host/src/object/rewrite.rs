@@ -10,20 +10,29 @@
 //! A rewrite that cannot rewrite an event (it moves the event to other view keys, its
 //! replacement is too large or holds a plain value) stops there: what it already rewrote stays,
 //! the copies and the refold still run, and it ends `failed`.
+//!
+//! The instance's events are the only way to their copies: which keys hold one, a consumer's own
+//! code says, from the event. So none is rewritten while a consumer that was sent it is not
+//! declared ([`Object::out_of_reach`]): a rewrite is refused before it starts, and one the
+//! rollback finds running stops at its next page. For the same reason a delete that stops, for
+//! whatever reason, keeps the events: the next delete tells every consumer again. A SQL projection
+//! is told that an event dropped once, however many deletes it takes ([`DROPPED`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use gesta_core::{
-    Address, Context, Control, DELETE_REWRITE, Json, KitError, Message, Millis, ObjectKind,
-    Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
+    Address, Context, Control, DELETE_REWRITE, Json, KitError, LaneEvent, Message, Millis,
+    ObjectKind, Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
 };
 
+use super::reasons::{self, LEFT_OUT, NOT_DELETABLE, PANICKED, SEND_AGAIN};
 use super::recall::{Recall, Recalling};
 use super::rewritten::Pending;
 use super::{ARCHIVE_RETRY, Applied, Cols, Cursor, Object};
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
 use crate::ingress::{self, SealKeys, SealPlan};
 use crate::object::HistoryPage;
+use crate::projections::DROPPED;
 use crate::schema::TableGroup;
 use crate::token::Token;
 use crate::vault::{DataKey, Wrapped};
@@ -129,6 +138,12 @@ impl Active {
     pub(super) fn deletes(&self) -> bool {
         self.rewrite == DELETE_REWRITE
     }
+
+    /// What fences the batches that fix a projection's rows of an event: the rewrite's id, or
+    /// for a delete one id every delete shares, so a second delete drops nothing twice.
+    fn fence(&self) -> &str {
+        if self.deletes() { DROPPED } else { &self.id }
+    }
 }
 
 /// What a rewrite makes of a page of history, before it is stored.
@@ -179,8 +194,10 @@ impl Object {
     /// [`Object::rewrite_subjects`] listed.
     ///
     /// Refused with 400 for an unknown rewrite or an input it does not read, `503 Held` while a
-    /// decision holds the instance, `503 Refolding` during a refold and `503 Rewriting` while
-    /// another rewrite runs. An instance never written is done at once, and no storage is made.
+    /// decision holds the instance, `503 Refolding` during a refold, `503 Rewriting` while
+    /// another rewrite runs, and `503 Undeclared` while a consumer that may hold copies of the
+    /// events is not declared by this build. A refusal records nothing: the same id may be sent
+    /// again. An instance never written is done at once, and no storage is made.
     /// A rewrite whose history and copies each fit one page runs here, to the end; any other is
     /// recorded and answers [`RewriteResponse::Accepted`]: the `rewrite` job runs it.
     pub fn rewrite(
@@ -221,6 +238,9 @@ impl Object {
             }
             self.refuse_if_held(conn)?;
             self.refuse_if_rewriting(conn)?;
+            if let Some(consumer) = self.out_of_reach(conn)? {
+                return Err(HostError::Undeclared { object: self.name.clone(), consumer });
+            }
             let meta = self.load_aggregate(conn, self.aggregate_kit()?)?;
             let state = match self.pending_segment(conn, Log::Events)? {
                 Some(_) => WAITING,
@@ -294,8 +314,8 @@ impl Object {
 
     /// The named subjects (`s:{subject}`) whose keys [`Object::rewrite`] will seal under if it
     /// runs the rewrite inside the request: the platform fetches them first. Empty for a rewrite
-    /// already accepted, and for one that runs in the background, which asks for keys a page at
-    /// a time ([`RewriteStep::Keys`]). Reads, and writes nothing.
+    /// already accepted, for one that will be refused, and for one that runs in the background,
+    /// which asks for keys a page at a time ([`RewriteStep::Keys`]). Reads, and writes nothing.
     pub fn rewrite_subjects(
         &self,
         conn: &dyn SqlConn,
@@ -309,7 +329,7 @@ impl Object {
             }
             self.prepare(conn)?;
             let known = self.rewrite_answer(conn, &request.id, &request.rewrite, None)?;
-            if known.is_some() || !self.fits_inline(conn)? {
+            if known.is_some() || !self.fits_inline(conn)? || self.out_of_reach(conn)?.is_some() {
                 return Ok(Vec::new());
             }
             let entries = match self.history_page(conn, self.floor(conn)?, self.page_rows())? {
@@ -381,7 +401,7 @@ impl Object {
         if request.rewrite == DELETE_REWRITE {
             return match kit.deletable() {
                 true => Ok(()),
-                false => Err(wrong("a delete: it is not deletable")),
+                false => Err(wrong(NOT_DELETABLE)),
             };
         }
         let rewrite = self
@@ -670,6 +690,14 @@ impl Object {
             self.set_rewrite(conn, active, self.after_history(conn)?, 0)?;
             return Ok(RewriteStep::More);
         }
+        if let Some(consumer) = self.events_out_of_reach(conn)? {
+            let error = format!(
+                "{consumer} may hold copies of this instance's events, and this build does not \
+                 declare it: declare or retire it, {SEND_AGAIN}"
+            );
+            self.stop_rewrite(conn, active, &error, now)?;
+            return Ok(RewriteStep::More);
+        }
         let entries = match self.history_page(conn, active.cursor, self.page_rows())? {
             HistoryPage::Local(entries) => entries,
             HistoryPage::Archived(segment) => {
@@ -791,7 +819,8 @@ impl Object {
 
     /// The rewrite stops at an event: it goes on as after its last page, and ends failed. What
     /// the instance removed came before every event it holds, so it is recalled. A segment
-    /// generation written and not swapped in is garbage.
+    /// generation written and not swapped in is garbage. A delete drops the copies here of the
+    /// events it told of, and no others: those stay, and are still delivered.
     fn stop_rewrite(
         &self,
         conn: &dyn SqlConn,
@@ -802,12 +831,19 @@ impl Object {
         if let Some(key) = &active.pending_key {
             self.queue_garbage(conn, key, now)?;
         }
+        let through = if active.deletes() { active.cursor } else { active.through };
         self.change_in(
             conn,
             TableGroup::Rewrites,
-            "UPDATE gesta_rewrites SET state = ?2, error = ?3, pending_key = NULL, cursor = 0
+            "UPDATE gesta_rewrites SET state = ?2, error = ?3, through = ?4, pending_key = NULL,
+                 cursor = 0
              WHERE id = ?1",
-            &[active.id.as_str().into(), self.after_history(conn)?.into(), error.into()],
+            &[
+                active.id.as_str().into(),
+                self.after_history(conn)?.into(),
+                error.into(),
+                SqlValue::int(through),
+            ],
         )?;
         Ok(())
     }
@@ -899,7 +935,7 @@ impl Object {
             let Some(active) = self.active_rewrite(conn)? else {
                 return Ok(Applied::new(()));
             };
-            let error = format!("the rewrite panicked: {panic}");
+            let error = format!("{PANICKED}{panic}");
             match active.state.as_str() {
                 WAITING | RUNNING => self.stop_rewrite(conn, &active, &error, now)?,
                 RECALL => self.recall_panicked(conn, &active, &error)?,
@@ -910,7 +946,7 @@ impl Object {
                         "UPDATE gesta_rewrites SET error = ?2 WHERE id = ?1",
                         &[active.id.as_str().into(), error.as_str().into()],
                     )?;
-                    self.finish_rewrite(conn, &Active { error: Some(error), ..active }, now)?;
+                    self.end_unfolded(conn, &Active { error: Some(error), ..active }, now)?;
                 }
             }
             Ok(Applied { value: (), alarm: self.next_alarm(conn)? })
@@ -1105,7 +1141,7 @@ impl Object {
                         projection: fix.projection,
                         source: source.clone(),
                         seq: old.seq,
-                        rewrite: active.id.clone(),
+                        rewrite: active.fence().to_string(),
                         statements: fix.statements,
                     },
                 });
@@ -1286,9 +1322,10 @@ impl Object {
         Ok(())
     }
 
-    /// Rewrite a page of the copies of what changed still at the source, table by table; then
-    /// refold. A rewrite that changed nothing ends here, unless it recalled: the holders have yet
-    /// to hear that it is done, and a copy here may be of an event removed.
+    /// Rewrite a page of the copies of what changed still at the source, table by table, and leave
+    /// out the errors kept with them: one can quote any event of the history. Then refold. A
+    /// rewrite that changed nothing ends here, unless it recalled: the holders have yet to hear
+    /// that it is done, and a copy here may be of an event removed.
     fn rewrite_copies(
         &self,
         conn: &dyn SqlConn,
@@ -1305,10 +1342,17 @@ impl Object {
         };
         let page = self.page_rows();
         let column = if table == REACHED { "target" } else { "body" };
+        let error = match table {
+            "gesta_outbox" => "last_error",
+            "gesta_dead" => "error",
+            _ => "NULL",
+        };
         // A table the instance never created holds no copies.
         let rows = match self.holds(conn, table)? {
             true => conn.query(
-                &format!("SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"),
+                &format!(
+                    "SELECT id, {column}, {error} FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
+                ),
                 &[SqlValue::int(active.cursor), SqlValue::int(page as u64)],
             )?,
             false => Vec::new(),
@@ -1328,7 +1372,7 @@ impl Object {
         };
         let mut recalling = Recalling::new(&keys);
         let mut last = active.cursor;
-        let (mut done, mut changed) = (Vec::new(), Vec::new());
+        let (mut done, mut changed, mut quoting) = (Vec::new(), Vec::new(), Vec::new());
         for row in &rows {
             let cols = Cols::new(row, "copy");
             last = cols.u64(0)?;
@@ -1340,6 +1384,9 @@ impl Object {
             if self.rewrite_copy(conn, active, &removed, &mut recalling, &mut message)? {
                 let body = serde_json::to_string(&message).map_err(HostError::corrupt)?;
                 changed.push((last, body));
+            }
+            if cols.get(2)?.as_str().is_some_and(|error| error != LEFT_OUT) {
+                quoting.push(last);
             }
         }
         if let Some(fetch) = recalling.fetch() {
@@ -1353,6 +1400,12 @@ impl Object {
             conn.exec(
                 &format!("UPDATE {table} SET body = ?2 WHERE id = ?1"),
                 &[SqlValue::int(id), body.into()],
+            )?;
+        }
+        for id in quoting {
+            conn.exec(
+                &format!("UPDATE {table} SET {error} = ?2 WHERE id = ?1"),
+                &[SqlValue::int(id), LEFT_OUT.into()],
             )?;
         }
         self.stage(conn, &done, now)?;
@@ -1370,16 +1423,75 @@ impl Object {
                 "UPDATE gesta_rewrites SET copying = ?2, cursor = 0 WHERE id = ?1",
                 &[id.into(), (*next).into()],
             )?,
-            None => self.change_in(
-                conn,
-                TableGroup::Rewrites,
-                "UPDATE gesta_rewrites SET state = ?2, cursor = ?3, copying = NULL,
-                     state_json = NULL
-                 WHERE id = ?1",
-                &[id.into(), REFOLD.into(), SqlValue::int(self.fold_start(conn)?)],
-            )?,
+            None => {
+                self.leave_out_errors(conn, active, now)?;
+                self.change_in(
+                    conn,
+                    TableGroup::Rewrites,
+                    "UPDATE gesta_rewrites SET state = ?2, cursor = ?3, copying = NULL,
+                         state_json = NULL
+                     WHERE id = ?1",
+                    &[id.into(), REFOLD.into(), SqlValue::int(self.fold_start(conn)?)],
+                )?
+            }
         };
         Ok(RewriteStep::More)
+    }
+
+    /// Leave out the errors kept apart from the copies: a stopped lane's, a compaction's, and those
+    /// of earlier rewrites, of which the kind stays. A projection's status object was told of the
+    /// lanes in trouble, and is told again, in the same transaction.
+    fn leave_out_errors(
+        &self,
+        conn: &dyn SqlConn,
+        active: &Active,
+        now: Millis,
+    ) -> Result<(), HostError> {
+        let lanes = conn.query(
+            "SELECT l.lane, l.open_since, l.stopped_at, o.body
+             FROM gesta_lanes l LEFT JOIN gesta_outbox o ON o.id = l.stopped_id
+             WHERE l.open_since IS NOT NULL OR l.stopped_id IS NOT NULL",
+            &[],
+        )?;
+        for row in &lanes {
+            let cols = Cols::new(row, "lane");
+            let error = LEFT_OUT.to_string();
+            let (event, at) = match cols.get(1)? {
+                SqlValue::Null => {
+                    let seq = cols.decode(3).map_or(0, |message| super::entry_seq(&message));
+                    (LaneEvent::Stopped { seq, error }, cols.u64(2)?)
+                }
+                _ => (LaneEvent::BreakerOpened { error }, cols.u64(1)?),
+            };
+            self.report_lane_at(conn, cols.str(0)?, event, at, now)?;
+        }
+        conn.exec(
+            "UPDATE gesta_lanes SET stopped_error = ?1 WHERE stopped_id IS NOT NULL",
+            &[LEFT_OUT.into()],
+        )?;
+        self.change_in(
+            conn,
+            TableGroup::Compaction,
+            "UPDATE gesta_compaction SET error = ?1 WHERE error IS NOT NULL",
+            &[LEFT_OUT.into()],
+        )?;
+        let failed = self.query_in(
+            conn,
+            TableGroup::Rewrites,
+            "SELECT id, rewrite, error FROM gesta_rewrites WHERE error IS NOT NULL AND id <> ?1",
+            &[active.id.as_str().into()],
+        )?;
+        for row in &failed {
+            let cols = Cols::new(row, "failed rewrite");
+            let (id, reason) = (cols.str(0)?, reasons::stopped(cols.str(1)?, cols.str(2)?));
+            self.change_in(
+                conn,
+                TableGroup::Rewrites,
+                "UPDATE gesta_rewrites SET error = ?2 WHERE id = ?1",
+                &[id.into(), reason.into()],
+            )?;
+        }
+        Ok(())
     }
 
     /// `keys`, and the instance's own key as a recall names it (`o:{instance}`), with the row to
@@ -1412,13 +1524,17 @@ impl Object {
         recalling: &mut Recalling<'_>,
         message: &mut Message,
     ) -> Result<bool, HostError> {
+        if reasons::blank(message) {
+            return Ok(true);
+        }
         let stream = &removed.source;
         if let Message::Project { projection, source, seq, statements, rewritten, .. } = message
             && source == stream
         {
-            if *seq <= removed.through && !rewritten.contains(&active.id) {
+            let fence = active.fence();
+            if *seq <= removed.through && !rewritten.iter().any(|known| known == fence) {
                 statements.clear();
-                rewritten.push(active.id.clone());
+                rewritten.push(fence.to_string());
                 return Ok(true);
             }
             return self.project_again(conn, active, projection, *seq, statements, rewritten);
@@ -1464,7 +1580,8 @@ impl Object {
 
     /// A batch of `projection` for event `seq`, still at the source, made again from what the
     /// rewrite made of the event (nothing, for one dropped or deleted), and marked with the
-    /// rewrite, so applying it writes the rewrite's fence row too. Whether it changed.
+    /// rewrite, so applying it writes the rewrite's fence row too. One a delete emptied stays so:
+    /// the database refuses whatever comes after a drop. Whether it changed.
     fn project_again(
         &self,
         conn: &dyn SqlConn,
@@ -1474,7 +1591,7 @@ impl Object {
         statements: &mut Vec<gesta_core::Statement>,
         rewritten: &mut Vec<String>,
     ) -> Result<bool, HostError> {
-        if rewritten.contains(&active.id) {
+        if rewritten.iter().any(|known| known == active.fence() || known == DROPPED) {
             return Ok(false);
         }
         let new = if active.deletes() {
@@ -1509,7 +1626,7 @@ impl Object {
             }
             None => Vec::new(),
         };
-        rewritten.push(active.id.clone());
+        rewritten.push(active.fence().to_string());
         Ok(true)
     }
 
@@ -1523,7 +1640,10 @@ impl Object {
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         if active.deletes() {
-            return self.finish_delete(conn, active, now);
+            return match active.error {
+                None => self.finish_delete(conn, active, now),
+                Some(_) => self.end_unfolded(conn, active, now),
+            };
         }
         let kit = self.aggregate_kit()?;
         let rev = kit.state_rev();
@@ -1572,8 +1692,9 @@ impl Object {
 
     /// A delete's last transaction: every event at or below `through` goes (its rows; its
     /// segments, queued as garbage), the floor rises to `through`, the state is `initial()`
-    /// again, receipts and timers go, the holders of what it removed are forgotten (if each was
-    /// told), and so is the instance's own subject. The version stays.
+    /// again, receipts and timers go, the holders of what it removed are forgotten, and so is the
+    /// instance's own subject. The version stays. Only a delete that told every consumer gets
+    /// here: any other keeps it all ([`Object::end_unfolded`]).
     fn finish_delete(
         &self,
         conn: &dyn SqlConn,
@@ -1610,18 +1731,14 @@ impl Object {
             "DELETE FROM gesta_outbox WHERE lane LIKE ?1",
             &[format!("{}%", super::TIMER).into()],
         )?;
-        // A delete that could not tell every holder keeps them, and the base the keeper is told
-        // through: the next delete tells them again.
-        if active.error.is_none() {
-            self.change_in(conn, TableGroup::Compaction, "DELETE FROM gesta_holders", &[])?;
-            // Nothing is left of the roll-up either.
-            self.change_in(
-                conn,
-                TableGroup::Compaction,
-                "UPDATE gesta_compaction SET base = 0, rolled = 0, refused = 0, error = NULL",
-                &[],
-            )?;
-        }
+        self.change_in(conn, TableGroup::Compaction, "DELETE FROM gesta_holders", &[])?;
+        // Nothing is left of the roll-up either.
+        self.change_in(
+            conn,
+            TableGroup::Compaction,
+            "UPDATE gesta_compaction SET base = 0, rolled = 0, refused = 0, error = NULL",
+            &[],
+        )?;
         if self.model.vault().is_some() {
             self.tombstone(conn, &format!("o:{}", self.name), now)?;
         }
@@ -1630,6 +1747,20 @@ impl Object {
              WHERE id = 1",
             &[self.encode("state", &kit.initial()?)?.into(), kit.state_rev().into(), through],
         )?;
+        self.finish_rewrite(conn, active, now)
+    }
+
+    /// End a failed rewrite that leaves the state as it is: a delete that stopped, whose events
+    /// the next one needs, or a rewrite whose refold panicked. It counts as a rewrite all the
+    /// same: a merging key that heard of it takes no answer that counts fewer
+    /// ([`Message::Rewritten`]'s `ordinal`).
+    fn end_unfolded(
+        &self,
+        conn: &dyn SqlConn,
+        active: &Active,
+        now: Millis,
+    ) -> Result<RewriteStep, HostError> {
+        conn.exec("UPDATE gesta_meta SET rewrites = rewrites + 1 WHERE id = 1", &[])?;
         self.finish_rewrite(conn, active, now)
     }
 

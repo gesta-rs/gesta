@@ -121,7 +121,9 @@ Cloudflare refuses because the object is overloaded.
 | feeds before a key is hot | 1,000 | fixed | a merge key fed by more instances is listed under `hot` in its run's status (the first 20) |
 | directory fan-out | 16 children, instances at depth 2, a leaf splits past 256 | fixed | a walk visits at most 273 nodes per aggregate type, and skips the subtrees it has learned are empty |
 | object ids per touch | 100 | fixed (`MAX_TOUCH_IDS`) | one `POST /_gesta/touch` |
-| retry after an object on an older build refuses a backfill message | 30 s | fixed | the sender retries without counting an attempt |
+| retry after an object on an older build refuses a message, or does not host the target | 30 s | fixed | the sender retries without counting an attempt |
+| wait of a backfill message for a consumer the sender's build does not declare | 1 s, doubling to 5 min | `GESTA_BASE_BACKOFF_MS`, `GESTA_MAX_BACKOFF_MS` | no attempt is counted, and nothing is dead-lettered |
+| how often an instance looks for a consumer it owes a report for | after 30 s, then every 5 min | `GESTA_MAX_BACKOFF_MS` (the 5 min) | how long a run may wait after a roll forward |
 
 A merge key buffers at most one feed page per instance that feeds it, plus the live events that
 reach it while it merges. The buffer counts toward its storage budget.

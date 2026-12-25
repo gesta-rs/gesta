@@ -20,5 +20,7 @@ worker = { workspace = true }
 
 [features]
 rev2 = ["gesta-conformance/rev2"]
+# The fixture before its `Takings` view (`wrangler.rolled-back.toml`).
+rolled-back = ["gesta-conformance/rolled-back"]
 # Project ledgers to Postgres through Hyperdrive (`wrangler.postgres.toml`).
 postgres = ["gesta-conformance/postgres", "gesta-cloudflare/postgres"]

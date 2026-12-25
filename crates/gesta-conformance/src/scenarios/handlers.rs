@@ -178,7 +178,15 @@ pub(crate) async fn a_projection_read_asks_at_most_32_streams<H: Harness>(harnes
         let next = credits(harness, &id(&i.to_string()), 1).await?;
         token = harness.merge_tokens(&token, &decode(&next)?).await.map_err(failure)?;
     }
-    let read = harness.projected(name, &token).await.map_err(failure)?;
+    let mut read = harness.projected(name, &token).await.map_err(failure)?;
+    // One stream of 32 can lose more deliveries than one read waits for.
+    for _ in 0..harness.patience().max(1) {
+        if read.caught_up {
+            break;
+        }
+        harness.settle().await?;
+        read = harness.projected(name, &token).await.map_err(failure)?;
+    }
     ensure(read.caught_up && read.stopped.is_empty() && read.skipped.is_empty(), || {
         format!("the read at the fan-out cap must catch up: {read:?}")
     })?;

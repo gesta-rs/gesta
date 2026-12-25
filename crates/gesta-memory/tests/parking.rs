@@ -1330,7 +1330,13 @@ fn a_dead_lettered_cause_is_skipped_in_its_lane_and_its_effect_dead_lettered() {
 
     let at_source = memory.dead_letters(&cell("poison")).unwrap();
     assert_eq!(at_source.len(), 1, "{at_source:?}");
-    assert!(at_source[0].error.contains("poisoned"), "{at_source:?}");
+    assert_eq!(at_source[0].error, "refused: see the Worker's log");
+    let refused = memory.journal().into_iter().find_map(|entry| match entry {
+        JournalEntry::Refused { object, reason } => Some((object, reason)),
+        _ => None,
+    });
+    let why = "Cell/poison:1: panicked: poisoned after []";
+    assert_eq!(refused, Some(("Test.view:Log/t".into(), why.into())));
     let at_key = memory.dead_letters(&log("t")).unwrap();
     assert_eq!(at_key.len(), 1, "{at_key:?}");
     assert!(at_key[0].error.starts_with("its cause Cell/poison:1 was dead-lettered"), "{at_key:?}");

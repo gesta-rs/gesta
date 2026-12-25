@@ -83,8 +83,9 @@ pub enum RewriteResponse {
     Done { receipt: RewriteReceipt },
     /// Recorded, and running in the background: send the id again for the outcome. `202`.
     Accepted { progress: RewriteProgress },
-    /// Stopped at an event it could not rewrite. Events already rewritten stay rewritten; a
-    /// fixed rewrite under a new id converges. `422`.
+    /// Stopped at an event it could not rewrite, or at a rollback past a consumer it has to
+    /// tell. Events already rewritten stay rewritten; a fixed rewrite under a new id converges. A
+    /// delete that stopped keeps every event, and `changed` counts the ones it told of. `422`.
     Failed { error: String, changed: u64 },
     /// The id was already used with another rewrite or input. `409`.
     RewriteIdReused { id: String },
@@ -371,6 +372,17 @@ impl ItemOutcome {
         }
     }
 
+    /// What a delivery to `object` answers where the running build does not host it. The sender's
+    /// build does, so one of the two still runs another build, during a rollout or a rollback:
+    /// sent again after [`crate::BUILD_RETRY`], without counting an attempt.
+    pub fn not_hosted(object: &str) -> Self {
+        ItemOutcome::Failed {
+            error: format!("{object} is not in the build that answers for it"),
+            retryable: true,
+            defer: Some(crate::BUILD_RETRY),
+        }
+    }
+
     pub fn from_error(error: &HostError) -> Self {
         ItemOutcome::Failed {
             error: error.to_string(),
@@ -378,6 +390,14 @@ impl ItemOutcome {
             defer: error.defer(),
         }
     }
+}
+
+/// How an object answers a delivery it could not take ([`crate::Object::refusal`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub outcome: ItemOutcome,
+    /// What the outcome leaves out, for the platform to log: the event refused, and why.
+    pub withheld: Option<String>,
 }
 
 /// What a delivered message did.
@@ -444,6 +464,10 @@ pub struct Lane {
     /// the one that fails ([`crate::handlers`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrow: bool,
+    /// How many rewrites of its history the source had folded when it planned this. A failure
+    /// that comes after another is recorded without its error, which can quote the old history.
+    #[serde(default)]
+    pub rewrites: u64,
 }
 
 /// What an alarm should deliver now.
@@ -473,6 +497,9 @@ pub struct LaneReport {
     /// How delivered commands were answered, by message id: what a saga hears back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outcomes: Vec<(i64, Outcome)>,
+    /// The lane's ([`Lane::rewrites`]).
+    #[serde(default)]
+    pub rewrites: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -502,6 +529,7 @@ impl LaneReport {
             failure: None,
             answers: Vec::new(),
             outcomes: Vec::new(),
+            rewrites: lane.rewrites,
         };
         for (item, outcome) in lane.items.iter().zip(outcomes) {
             match outcome {
@@ -585,6 +613,7 @@ impl LaneReport {
             dropped_only: false,
             answers: Vec::new(),
             outcomes: Vec::new(),
+            rewrites: lane.rewrites,
             failure: lane.items.first().map(|item| LaneFailure {
                 id: item.id,
                 error: error.into(),

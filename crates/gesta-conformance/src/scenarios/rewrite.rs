@@ -13,7 +13,7 @@ use super::{
     Outcome, accepted, at, decode, ensure, field, ids, ledger, name, note, profile, read,
     read_after, read_until, request, reveal, send, view,
 };
-use crate::fixture::profile::{Closure, DropNotes, Profile};
+use crate::fixture::profile::{Closer, Closure, DropNotes, Profile};
 use crate::fixture::{ClearMemos, Totals};
 use crate::{Harness, failure};
 
@@ -274,17 +274,49 @@ pub(crate) async fn a_saga_rewrites_then_deletes_and_hears_each_outcome<H: Harne
     accepted(send(harness, &target, &note(&id("c2"), &id("owner"), "four")).await?)?;
     let close = request(&id("c3"), "Close", json!({ "how": "saga" }));
     accepted(send(harness, &target, &close).await?)?;
+    let heard = heard(harness, &key).await?;
+    ensure(heard == ["dropped 1", "deleted 3"], || format!("the saga heard {heard:?}"))
+}
+
+/// What the [`Closure`] of profile `key` heard, once it has finished.
+async fn heard<H: Harness>(harness: &H, key: &str) -> Result<Vec<String>, String> {
     let mut last = None;
     for _ in 0..harness.patience().max(1) {
         harness.settle().await?;
-        let saga = harness.saga::<Closure>(&key).await.map_err(failure)?.state;
+        let saga = harness.saga::<Closure>(key).await.map_err(failure)?.state;
         if saga.finished {
-            let heard = saga.state.map(|closed| closed.heard).unwrap_or_default();
-            return ensure(heard == ["dropped 1", "deleted 3"], || {
-                format!("the saga heard {heard:?}")
-            });
+            return Ok(saga.state.map(|closed| closed.heard).unwrap_or_default());
         }
         last = Some(saga);
     }
     Err(format!("the saga never finished: {last:?}"))
+}
+
+/// A rewrite whose handler panics ends failed. A saga hears that once; a policy hears nothing, so
+/// the failure is dead-lettered there, once. (`nothing_was_dead_lettered` passes over `stuck` ids.)
+/// A delete that fails is answered, heard and dead-lettered the same way.
+pub(crate) async fn a_failed_rewrite_is_heard_by_a_saga_and_dead_lettered_at_a_policy<
+    H: Harness,
+>(
+    harness: &H,
+) -> Outcome {
+    let id = ids(harness, "stuck-rewrite");
+    for how in ["stuck-saga", "stuck-policy"] {
+        let target = profile(&id(how));
+        let named = name(&id(&format!("{how}-c1")), "Hal");
+        accepted(send(harness, &target, &named).await?)?;
+        let close = request(&id(&format!("{how}-c2")), "Close", json!({ "how": how }));
+        accepted(send(harness, &target, &close).await?)?;
+    }
+    let heard = heard(harness, &id("stuck-saga")).await?;
+    ensure(matches!(&heard[..], [one] if one.starts_with("jammed: ")), || {
+        format!("the saga heard {heard:?}")
+    })?;
+
+    let policy = Address::policy(<Closer as gesta_core::Policy>::NAME, id("stuck-policy"));
+    let dead = super::dead_until(harness, &policy, |dead| !dead.is_empty()).await?;
+    let [letter] = dead.as_slice() else { return Err(format!("dead-lettered {dead:?}")) };
+    let sent = letter.message.get("rewrite") == Some(&json!("Jam"));
+    let quotes_nothing = letter.error == "Jam failed after 0 events: a handler panicked";
+    ensure(sent && quotes_nothing, || format!("{letter:?}"))
 }

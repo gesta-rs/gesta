@@ -1,0 +1,45 @@
+# The conformance Worker built with `rolled-back`: the fixture before its `Takings` view, for the middle
+# phase of a rollback. Local only. Each phase runs on its own build, over the same state:
+#   npx wrangler@4 dev --port 8787 --persist-to $STATE
+#   GESTA_RUN=r1 GESTA_ROLLBACK=fed cargo test -p gesta-conformance --test http rollback -- --ignored
+#   npx wrangler@4 dev -c wrangler.rolled-back.toml --port 8787 --persist-to $STATE
+#   GESTA_RUN=r1 GESTA_ROLLBACK=refused cargo test -p gesta-conformance --test http rollback -- --ignored
+#   npx wrangler@4 dev --port 8787 --persist-to $STATE
+#   GESTA_RUN=r1 GESTA_ROLLBACK=erased cargo test -p gesta-conformance --test http rollback -- --ignored
+# Everything else is `wrangler.toml`'s: keep the two in step.
+name = "gesta-conformance"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release --panic-unwind --features rolled-back"
+
+[[durable_objects.bindings]]
+name = "DOMAIN"
+class_name = "ConformanceDomain"
+
+[[durable_objects.bindings]]
+name = "RECORDER"
+class_name = "Recorder"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConformanceDomain"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Recorder"]
+
+[vars]
+GESTA_CALL_TIMEOUT_MS = "5000"
+GESTA_MAX_ATTEMPTS = "50"
+GESTA_BASE_BACKOFF_MS = "20"
+GESTA_MAX_BACKOFF_MS = "500"
+GESTA_PROJECTION_OUTAGE_MS = "40"
+# Public test fixture for this local Worker only. Deployments need a private Worker secret.
+GESTA_TOKEN_KEY = "lqji9ALgBg5kuWfHO6py1qV5ZtrRMGV29qytcvhQVtI"
+VAULT_ROOT = "iOs_h34TthLuyJ-3rqPIzJI1U9nmztYPVdPu_VvUT8Y"
+
+[[r2_buckets]]
+binding = "ARCHIVE"
+bucket_name = "gesta-conformance-archive"

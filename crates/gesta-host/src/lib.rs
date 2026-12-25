@@ -74,7 +74,7 @@ pub use wire::{
     CaughtUp, Change, CommandRequest, CommandResponse, Compacted, CompactionStatus, DeadLetter,
     DeliverItem, DeliverRequest, DeliverResponse, DrainPlan, DrainSummary, HotKey, ItemOutcome,
     KeyAnswer, Lane, LaneChange, LaneFailure, LaneReport, Note, Part, PassStatus, Projected,
-    PullAnswer, PullRequest, ReadAfter, Receipt, Resume, RevealRequest, RevealResponse,
+    PullAnswer, PullRequest, ReadAfter, Receipt, Refusal, Resume, RevealRequest, RevealResponse,
     RewriteProgress, RewriteReceipt, RewriteRequest, RewriteResponse, RunState, RunStatus, Skip,
     Snapshot, Touched,
 };

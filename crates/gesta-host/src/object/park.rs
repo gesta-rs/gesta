@@ -34,17 +34,12 @@ use gesta_core::{
     ConsumerKit, Group, Json, Mark, Message, Millis, ObjectKind, Reaction, StoredEvent, StreamId,
 };
 
-use super::{Applied, Cols, Meta, Object};
+use super::{Applied, Cols, Meta, Object, reasons};
 use crate::schema::TableGroup;
 use crate::{HostError, Note, SqlConn, SqlValue};
 
 /// Job: release parked events a transaction had no room for.
 pub(super) const RELEASE_JOB: &str = "release";
-
-/// What a dead letter says of an event the view could not apply. The reason can quote other
-/// instances' events, which no rewrite of theirs would find here: it goes to the platform's log
-/// ([`Object::take_refused`]).
-const REFUSED: &str = "refused: see the Worker's log";
 
 /// An event the key holds: its source, the event and its marks.
 pub(super) type HeldEvent = (StreamId, StoredEvent, Vec<Mark>);
@@ -332,8 +327,8 @@ impl Object {
                 let at = refused.map(|(source, seq)| format!("{source}:{seq}")).unwrap_or_default();
                 for (index, (source, event, marks)) in events.iter().enumerate() {
                     let error = match tx {
-                        Some(tx) if index != failed => dead_member(&at, tx, REFUSED),
-                        _ => REFUSED.to_string(),
+                        Some(tx) if index != failed => dead_member(&at, tx, reasons::IN_LOG),
+                        _ => reasons::IN_LOG.to_string(),
                     };
                     self.dead_at_key(conn, source, event, &self.own_marks(marks), &error, now)?;
                     staged.dead += 1;

@@ -26,6 +26,10 @@
 //! `(projection, stream, seq, rewrite)`. A batch projected again from the new version while it
 //! waited at the source writes the same rows, so exactly one of the two fixes what was projected
 //! of the old version: whichever reaches the database first, the other refused whole.
+//!
+//! A delete that stops keeps its instance's events, and the next one sends their batches again.
+//! An event drops once, so every delete's batches share one fence (`~delete`), and nothing is
+//! done to an event's rows after it.
 
 use std::{
     collections::BTreeMap,
@@ -57,9 +61,16 @@ const REWRITTEN_SETUP: &str = "CREATE TABLE IF NOT EXISTS gesta_rewritten (
     PRIMARY KEY (projection, stream, seq, rewrite)
 )";
 
-/// Write the rewrite's fence row.
-const REWRITTEN: &str =
-    "INSERT INTO gesta_rewritten (projection, stream, seq, rewrite) VALUES (?1, ?2, ?3, ?4)";
+/// What a delete's batches are fenced by, in place of the delete's id. No rewrite has it: only the
+/// framework makes ids that start with `~`.
+pub(crate) const DROPPED: &str = "~delete";
+
+/// Write the rewrite's fence row. For an event a delete has dropped here, that is the delete's
+/// again, which the primary key refuses.
+const REWRITTEN: &str = "INSERT INTO gesta_rewritten (projection, stream, seq, rewrite)
+    VALUES (?1, ?2, ?3, COALESCE(
+        (SELECT rewrite FROM gesta_rewritten
+         WHERE projection = ?1 AND stream = ?2 AND seq = ?3 AND rewrite = '~delete'), ?4))";
 
 /// Guards (one row each would fail the batch): `waiting` while a cause is not applied, `dead`
 /// once a cause was dead-lettered.
@@ -305,7 +316,7 @@ enum ItemKind<'a> {
     /// A projection's statements, after its causes, writing the fence rows of the rewrites it
     /// was projected again for.
     Project { statements: &'a [Statement], marks: &'a [Mark], rewritten: &'a [String] },
-    /// A projection's rewrite handler's statements, once per rewrite.
+    /// A projection's rewrite handler's statements, once per rewrite, or per event for a delete.
     Rewrite { rewrite: &'a str, statements: &'a [Statement] },
     /// A cause dead-lettered at its source: waiting guards fail for good.
     Skipped { error: &'a str },

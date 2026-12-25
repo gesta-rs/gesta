@@ -11,19 +11,20 @@ use gesta_core::{
 };
 use gesta_host::watch::{Cursor, Frame, Mode};
 use gesta_host::{
-    CommandResponse, DomainExt, Hold, HostError, InstanceRead, MergeStep, Note, REWRITING_RETRY,
-    ReadAnswer, Revealed, RewriteRequest, RewriteResponse, RewriteStep, RunState, RunStatus,
-    SealKeys, Sender, reveal::Answer,
+    CommandResponse, DeadLetter, DomainExt, Hold, HostError, InstanceRead, MergeStep, Note,
+    REWRITING_RETRY, ReadAnswer, Revealed, RewriteRequest, RewriteResponse, RewriteStep, RunState,
+    RunStatus, SealKeys, Sender, reveal::Answer,
 };
 use gesta_host::{HistoryEntry, Object, SCHEMA_VERSION, SqlConn};
 use gesta_memory::{
-    ArchiveFaults, Bounds, Crash, Explorer, Faults, Limits, Memory, SqliteConn, Story,
+    ArchiveFaults, Bounds, Crash, Explorer, Faults, JournalEntry, Limits, Memory, SqliteConn, Story,
 };
 use notes::{
     Erase, Explode, Ledger, Noted, Redact, Word, copier, delete, done, erase, explode, heard,
-    janitor, later, ledger, model, model_deletable, model_projected, model_with_digest,
-    model_with_janitor, model_with_sweeper, model_with_words, note, notes, pair, projected, redact,
-    rows, seal, shred, small_segments, stream, sweeper, take_notes, texts,
+    janitor, later, ledger, model, model_before_rewrites, model_deletable, model_projected,
+    model_with_digest, model_with_janitor, model_with_redact_reshaped, model_with_sweeper,
+    model_with_words, note, notes, pair, projected, redact, rows, seal, shred, small_segments,
+    stream, sweeper, take_notes, texts,
 };
 use serde_json::json;
 
@@ -2236,7 +2237,7 @@ fn a_run_of_an_unknown_rewrite_a_delete_a_bad_name_or_bad_input_is_refused() {
     assert_eq!(memory.rewrite_run_status("Redact", &"r".repeat(64)).unwrap().state, RunState::Idle);
 }
 
-/// A failure does not stop a run: the status counts it and lists the instance with its error. A
+/// A failure does not stop a run: the status counts it and lists the instance with the reason. A
 /// handler that panics on an instance small enough for one page fails as one in the background.
 #[test]
 fn a_run_lists_the_instances_it_failed_and_carries_on() {
@@ -2253,7 +2254,7 @@ fn a_run_lists_the_instances_it_failed_and_carries_on() {
     assert_eq!((counts.sources, counts.events, counts.failed), (3, 0, 2), "{status:?}");
     let failed: Vec<&str> = status.failures.iter().map(|f| f.id.as_str()).collect();
     assert_eq!(failed, ["a", "c"], "{status:?}");
-    assert!(status.failures.iter().all(|f| f.error.contains("a note holds secret")), "{status:?}");
+    assert!(status.failures.iter().all(|f| f.error == "a handler panicked"), "{status:?}");
     assert_eq!(memory.dead_letters(&Address::directory("Ledger", "")).unwrap(), Vec::new());
     assert_eq!(texts(&memory, "a"), [json!("secret a0")]);
 
@@ -2750,6 +2751,36 @@ fn a_policys_rewrite_is_sent_once_however_often_its_event_is_delivered() {
     assert_eq!(texts(&memory, "a").iter().filter(|text| text.is_null()).count(), 4);
 }
 
+/// A policy hears nothing of what it sent, so a rewrite of its that fails is dead-lettered at the
+/// policy, in place of the message: once, however often an acknowledgement is lost, and without the
+/// input or the error, which can both quote what the rewrite was to erase. What it sent next still
+/// arrives.
+#[test]
+fn a_policys_failed_rewrite_is_dead_lettered_once_and_quotes_nothing() {
+    for seed in 0..5 {
+        let memory = Memory::new(model_with_janitor(true));
+        memory.set_limits(slow_pages()).unwrap();
+        if seed > 0 {
+            let faults = Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() };
+            memory.set_faults(faults);
+        }
+        ten_notes(&memory);
+        memory.send(&ledger("ops"), &note("o1", "explode a")).unwrap();
+        memory.send(&ledger("ops"), &note("o2", "erase a")).unwrap();
+        memory.settle().unwrap();
+
+        let dead = memory.dead_letters(&janitor()).unwrap();
+        let [letter] = dead.as_slice() else { panic!("seed {seed}: {dead:?}") };
+        assert_eq!(letter.target, "Test.agg:Ledger/a", "seed {seed}");
+        assert_eq!(letter.message["rewrite"], "Explode", "seed {seed}");
+        assert_eq!(letter.message["input"], Json::Null, "seed {seed}");
+        // The panic says "a note holds secret".
+        assert_eq!(letter.error, "Explode failed after 0 events: a handler panicked");
+        assert!(!format!("{letter:?}").contains("secret"), "seed {seed}: {letter:?}");
+        assert_eq!(texts(&memory, "a").iter().filter(|text| text.is_null()).count(), 4);
+    }
+}
+
 /// A policy that rewrites or deletes what it did not declare fails its reaction: the event's
 /// delivery to it is dead-lettered, and nothing is rewritten.
 #[test]
@@ -2888,6 +2919,171 @@ fn a_story_fails_when_its_rewrite_does_not_finish() {
         .given::<Ledger>("a", [written("secret 0")])
         .with_limits(slow_pages())
         .rewrite::<Explode>("a", &word("secret"));
+}
+
+/// Where `secret` is left once ledger `id` is deleted, but for the record the instance keeps of a
+/// rewrite that failed, for the retention window.
+fn left_once_deleted(memory: &Memory, id: &str) -> Vec<String> {
+    memory.rewrite(&ledger(id), &delete("gone")).unwrap();
+    memory.settle_for(120_000).unwrap();
+    assert!(memory.events(&stream(id)).unwrap().iter().all(|event| event.kind == DROPPED_KIND));
+    let record = format!("Test.agg:Ledger/{id} gesta_rewrites");
+    let mut left = memory.find("secret").unwrap();
+    left.retain(|place| *place != record);
+    left
+}
+
+/// What the platform was told of each dead letter of `at`: on Cloudflare, what it logs.
+fn told(memory: &Memory, at: &Address) -> Vec<DeadLetter> {
+    let name = model().object_name(at);
+    let dead = memory.journal().into_iter().filter_map(|entry| match entry {
+        JournalEntry::DeadLettered { from, dead } if from == name => Some(dead),
+        _ => None,
+    });
+    dead.collect()
+}
+
+/// A run's report goes up the directory to the run object, and stays in each. The panic it reports
+/// quotes a note.
+#[test]
+fn a_runs_failures_quote_nothing_anywhere() {
+    let memory = Memory::new(model_deletable());
+    memory.send(&ledger("a"), &note("a0", "secret a0")).unwrap();
+    memory.rewrite_run("Explode", "x1", &secret()).unwrap();
+    memory.settle().unwrap();
+    let status = memory.rewrite_run_status("Explode", "x1").unwrap();
+    let [failure] = status.failures.as_slice() else { panic!("{status:?}") };
+    assert_eq!((failure.id.as_str(), failure.error.as_str()), ("a", "a handler panicked"));
+    memory.close_rewrite_run("Explode", "x1").unwrap();
+    memory.settle().unwrap();
+    assert_eq!(left_once_deleted(&memory, "a"), Vec::<String>::new());
+
+    // Run on the instance alone, it answers with the error itself.
+    memory.send(&ledger("b"), &note("b0", "secret b0")).unwrap();
+    let error = memory.rewrite(&ledger("b"), &explode("secret", "one")).unwrap_err();
+    assert_eq!(error.to_string(), "panicked: a note holds secret");
+}
+
+/// An instance reads the run's input again when the run reaches it. After a deploy that reads it as
+/// another shape, the refusal quotes the input, and the report does not.
+#[test]
+fn a_run_an_instance_refuses_for_its_input_quotes_nothing_anywhere() {
+    let memory = Memory::new(model_deletable());
+    memory.send(&ledger("a"), &note("a0", "secret a0")).unwrap();
+    memory.rewrite_run("Redact", "r1", &secret()).unwrap();
+    memory.upgrade(model_with_redact_reshaped());
+    memory.settle().unwrap();
+    let refused = memory.rewrite(&ledger("a"), &redact("secret", "one")).unwrap_err();
+    assert!(refused.to_string().contains("secret"), "{refused}");
+    let status = memory.rewrite_run_status("Redact", "r1").unwrap();
+    let [failure] = status.failures.as_slice() else { panic!("{status:?}") };
+    let why = "it was refused, with an error that can quote its input";
+    assert_eq!((failure.id.as_str(), failure.error.as_str()), ("a", why));
+    memory.close_rewrite_run("Redact", "r1").unwrap();
+    memory.settle().unwrap();
+    assert_eq!(left_once_deleted(&memory, "a"), Vec::<String>::new());
+}
+
+/// A pass whose acknowledgements are all lost took effect, and its sender dead-letters it: closing the
+/// run removes the input there too, not only at the directory's nodes.
+#[test]
+fn a_runs_dead_pass_keeps_no_input() {
+    let memory = Memory::new(model_deletable());
+    memory.set_limits(Limits { max_attempts: 1, ..Limits::default() }).unwrap();
+    memory.send(&ledger("a"), &note("a0", "secret a0")).unwrap();
+    memory.settle().unwrap();
+    memory.rewrite_run("Redact", "r1", &secret()).unwrap();
+    // The run object's one delivery, to the directory's root.
+    let run = Address::run("rewrite:Redact.r1").unwrap();
+    memory.set_faults(Faults { lose_ack: 1.0, ..Faults::default() });
+    memory.alarm(&run).unwrap();
+    memory.set_faults(Faults::default());
+    let dead = memory.dead_letters(&run).unwrap();
+    let [letter] = dead.as_slice() else { panic!("{dead:?}") };
+    let pass = json!({
+        "type": "control",
+        "control": {
+            "kind": "pass",
+            "target": "rewrite:Redact.r1",
+            "pass": 1,
+            "from": "Test.run:rewrite/Redact.r1",
+        },
+    });
+    assert_eq!(letter.message, pass);
+    assert_eq!(told(&memory, &run), dead);
+
+    memory.settle().unwrap();
+    assert_eq!(memory.rewrite_run_status("Redact", "r1").unwrap().state, RunState::Complete);
+    assert_eq!(texts(&memory, "a"), [json!("*** a0")]);
+    memory.close_rewrite_run("Redact", "r1").unwrap();
+    memory.settle().unwrap();
+    assert_eq!(memory.rewrite_run_status("Redact", "r1").unwrap().state, RunState::Closed);
+    assert_eq!(memory.find("secret").unwrap(), Vec::<String>::new());
+}
+
+/// A saga that panics at a rewrite's outcome: the step is dead-lettered with what the saga was to
+/// hear, but for the input and the error. The handler itself was given both.
+#[test]
+fn a_saga_step_that_cannot_hear_a_rewrite_is_dead_lettered_and_quotes_nothing() {
+    for seed in 0..5 {
+        let memory = Memory::new(model_with_sweeper());
+        if seed > 0 {
+            let faults = Faults { fail_delivery: 0.3, lose_ack: 0.3, seed, ..Faults::default() };
+            memory.set_faults(faults);
+        }
+        memory.send(&ledger("clumsy"), &note("c0", "secret c0")).unwrap();
+        memory.send(&ledger("sweep"), &note("s0", "explode clumsy")).unwrap();
+        memory.settle_for(3_600_000).unwrap();
+        let dead = memory.dead_letters(&sweeper()).unwrap();
+        let [letter] = dead.as_slice() else { panic!("seed {seed}: {dead:?}") };
+        assert_eq!(letter.error, "the saga's handler panicked", "seed {seed}");
+        let outcome = json!({
+            "type": "outcome",
+            "command": "$rewrite:Ledger/Explode",
+            "payload": { "id": "clumsy", "input": null },
+            "outcome": {
+                "type": "rejected",
+                "rejection": { "error": "a handler panicked", "changed": 0 },
+            },
+        });
+        assert_eq!(letter.message, outcome, "seed {seed}");
+        assert_eq!(told(&memory, &sweeper()), dead, "seed {seed}");
+        memory.set_faults(Faults::default());
+        assert_eq!(left_once_deleted(&memory, "clumsy"), Vec::<String>::new(), "seed {seed}");
+    }
+}
+
+/// A rewrite its target refuses for good, here for want of it after a rollback, is dead-lettered
+/// without its input. The refusal names no data, and stays.
+#[test]
+fn a_refused_rewrite_is_dead_lettered_without_its_input() {
+    let memory = Memory::new(model_with_janitor(true));
+    memory.send(&ledger("a"), &note("a0", "secret a0")).unwrap();
+    memory.send(&ledger("ops"), &note("o0", "erase a")).unwrap();
+    // The event reaches the policy, which stages the rewrite.
+    memory.alarm(&ledger("ops")).unwrap();
+    memory.upgrade(model_before_rewrites());
+    memory.settle_for(3_600_000).unwrap();
+    let dead = memory.dead_letters(&janitor()).unwrap();
+    let [letter] = dead.as_slice() else { panic!("{dead:?}") };
+    assert_eq!(
+        (letter.target.as_str(), letter.error.as_str()),
+        ("Test.agg:Ledger/a", "no rewrite Erase")
+    );
+    let sent = (&letter.message["rewrite"], &letter.message["input"]);
+    assert_eq!(sent, (&json!("Erase"), &Json::Null));
+    assert_eq!(told(&memory, &janitor()), dead);
+    assert_eq!(left_once_deleted(&memory, "a"), Vec::<String>::new());
+}
+
+/// A policy's rewrite that fails is a dead letter, and no story may end with one.
+#[test]
+#[should_panic(expected = "Explode failed after 0 events: a handler panicked")]
+fn a_story_fails_when_a_policys_rewrite_does() {
+    Story::new(model_with_janitor(true))
+        .given::<Ledger>("a", [written("secret 0")])
+        .when::<Ledger, notes::Note>("ops", notes::Note { text: "explode a".into() })
+        .then_events::<Ledger>("ops", [written("explode a")]);
 }
 
 // ---------------------------------------------------------------------------------------------
