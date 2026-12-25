@@ -220,7 +220,6 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 | `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker, and watches over WebSockets (`HttpWatcher`, on tokio-tungstenite). |
 | `crates/gesta-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
-| `crates/gesta-iac` | native | Resources, stacks, plan, write-ahead apply, state stores, the CLI. |
 | `crates/gesta-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
 | `crates/gesta-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
 | `crates/gesta-state-worker` | wasm | The state Worker: `gesta-state` on Durable Object SQLite. `state init` deploys it. |
@@ -235,9 +234,9 @@ Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `i
 the runtime crates. `core`, `host`, `state` and the bank's domain must build for
 `wasm32-unknown-unknown` with no tokio, mio or getrandom.
 
-Every other provider lives in a repository of its own, `gesta-rs/gesta-iac-<name>`, with one public crate
-that depends on `gesta-iac` alone: `aws`, `gcp`, `hashicorp-vault` and `infisical`. Nothing here depends on
-one, the docs' examples included: it would bring the published `gesta-iac` beside the local one.
+The engine lives in `gesta-rs/gesta-iac`. It owns resources, stacks, plans, write-ahead apply,
+state stores and the CLI. Cloudflare and the external providers (`gesta-iac-aws`, `gesta-iac-gcp`,
+`gesta-iac-hashicorp-vault` and `gesta-iac-infisical`) use the published engine.
 
 Tests live beside what they test: unit tests in modules, `crates/*/tests/` for suites, the bank's
 stories in `bank-domain`, HTTP suites marked `#[ignore]` because they need a running Worker.
@@ -521,19 +520,14 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
 
 - A PR names affected crates, changes users will see, API and stored-data compatibility, migration
   steps, and checks run. Call out changes to the minimum Rust version or the Worker toolchain.
-- The public crates share one version, and pin each other to it. `gesta-iac` alone has its own, in its
-  `Cargo.toml`, and is required by range (`version = "0.3.0"`): providers in other repositories depend
-  on it. Before 1.0, bump the minor for incompatible API, wire or storage changes. Reserve patches for
+- The workspace's public crates share one version and pin each other to it. Require `gesta-iac`
+  from crates.io by caret in the workspace and first project. Release engine changes there first.
+  Before 1.0, bump the minor for incompatible API, wire or storage changes. Reserve patches for
   compatible fixes. Update internal pins, the external example, the lockfile and install guide
   together. Keep examples and test Workers private.
 - `gesta-iac-cloudflare` shows `gesta-iac`'s traits, so a breaking `gesta-iac` needs a breaking shared
   version. release-plz proposes a patch, and `release.py` refuses it: set the shared version in a pull
   request. The same holds for each provider's own version.
-- A release that leaves `gesta-iac` alone does not publish it again. `release.py` stages the archive
-  crates.io has, so that the crates built on it lock the same checksum.
-- release-plz overlooks some changes to `gesta-iac`: what its manifest inherits from the workspace, and
-  its dev dependencies. The release PR then fails (`release.py --releasing`). Raise the crate's version
-  and its requirement on `main`, and release-plz refreshes the PR.
 - Rehearse with `python3 -B -m unittest discover -s scripts`, then
   `python3 -B scripts/release.py target/release-crates` into a new directory. Use `--allow-dirty`
   only locally. Install Rust 1.91.0 with `wasm32-unknown-unknown`. Run

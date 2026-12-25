@@ -1,6 +1,6 @@
 ---
 title: API docs
-description: The rustdoc for gesta's ten library crates, what each one holds, and how to build it locally.
+description: Rustdoc for Gesta's libraries and the infrastructure engine, and how to build it locally.
 sidebar:
   order: 7
 ---
@@ -10,9 +10,10 @@ the API. Rustdoc states each item's contract: what it takes, what it returns, th
 give and the guarantees it keeps. The rest of this site explains how the pieces fit together and
 links into rustdoc for the details.
 
-The site publishes rustdoc for the ten library crates under `/api/`. They are built in one run,
-so the search box on any crate's page searches all ten. The bank example, the Workers and the
-docs crate are not included.
+The site builds rustdoc for nine workspace libraries and the version of
+[`gesta-iac`](https://github.com/gesta-rs/gesta-iac) in `Cargo.lock`. The search box on any
+crate's page under `/api/` searches all ten. The bank example, the Workers and the docs crate
+are not included.
 
 ## The crates
 

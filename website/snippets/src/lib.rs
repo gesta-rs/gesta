@@ -16,7 +16,6 @@
 
 const CONFIG_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/config.rs");
 const ROUTER_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/router.rs");
-const CLI_RS: &str = include_str!("../../../crates/gesta-iac/src/cli.rs");
 const DEV_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/dev.rs");
 const ADMIN_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/admin.rs");
 const USAGE_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/usage.rs");
@@ -57,7 +56,7 @@ pub fn regions() -> Result<Vec<Region>, String> {
         region("reference/http-api.mdx", "routes", routes.clone()),
         region("reference/http-api.mdx", "admin-routes", admin.clone()),
         region("reference/http-api.mdx", "headers", headers(ROUTER_RS)?),
-        region("reference/cli.mdx", "cli", fenced(&usage(CLI_RS)?)),
+        region("reference/cli.mdx", "cli", engine_usage()?),
         region("reference/cli.mdx", "dev", fenced(&usage(DEV_RS)?)),
         region("reference/cli.mdx", "admin", fenced(&usage(ADMIN_RS)?)),
         region("reference/cli.mdx", "usage", fenced(&usage(USAGE_RS)?)),
@@ -109,6 +108,21 @@ fn headers(source: &str) -> Result<String, String> {
         rows.push(format!("| `{value}` | {} |", inline(&doc)));
     }
     Ok(rows.join("\n"))
+}
+
+/// With no command, the published engine prints a diagnostic followed by its usage.
+fn engine_usage() -> Result<String, String> {
+    use gesta_iac::{Cli, Engine, MemoryStore, Providers};
+
+    let engine = Engine::new(MemoryStore::new(), Providers::new());
+    let cli = Cli::new("docs", &engine, &|_| {});
+    let mut out = Vec::new();
+    let code = pollster::block_on(cli.run(&[], |_| None, &mut std::io::empty(), &mut out));
+    let output = std::str::from_utf8(&out).map_err(|e| e.to_string())?;
+    match (code, output.split_once("\n\n")) {
+        (2, Some((_, text))) if text.starts_with("usage:") => Ok(fenced(text.trim_end())),
+        _ => Err(format!("expected gesta-iac usage, got exit code {code}: {output}")),
+    }
 }
 
 /// The text of `const USAGE: &str = "\ … ";` in `source`.

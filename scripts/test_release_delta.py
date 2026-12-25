@@ -14,15 +14,15 @@ from release_delta import release_only
 EXAMPLE = "examples/first-project/Cargo.toml"
 
 
-def release(version, own="0.1.0"):
+def release(version, engine="0.1.0"):
     return {
         "Cargo.toml": f'''[workspace]
-members = ["crates/gesta-core", "crates/gesta-iac", "website/snippets"]
+members = ["crates/gesta-core", "website/snippets"]
 [workspace.package]
 version = "{version}"
 [workspace.dependencies]
 gesta-core = {{ path = "crates/gesta-core", version = "={version}" }}
-gesta-iac = {{ path = "crates/gesta-iac", version = "{own}" }}
+gesta-iac = "{engine}"
 other = {{ version = "=0.1.0" }}
 ''',
         "Cargo.lock": f'''version = 4
@@ -38,7 +38,9 @@ version = "{version}"
 
 [[package]]
 name = "gesta-iac"
-version = "{own}"
+version = "{engine}"
+source = "registry+https://example.org"
+checksum = "abcd"
 
 [[package]]
 name = "other"
@@ -48,14 +50,10 @@ checksum = "1234"
 ''',
         EXAMPLE: f'''[workspace.dependencies]
 gesta-core = "={version}"
-gesta-iac = "={own}"
+gesta-iac = "{engine}"
 other = "=0.1.0"
 ''',
     }
-
-
-def engine(version):
-    return f'[package]\nname = "gesta-iac"\nversion = "{version}"\n'
 
 
 def git(*args):
@@ -80,7 +78,6 @@ class ReleaseDeltaTests(unittest.TestCase):
         self.base = snapshot({
             **release("0.1.0"),
             "crates/gesta-core/Cargo.toml": '[package]\nname = "gesta-core"\nversion.workspace = true\n',
-            "crates/gesta-iac/Cargo.toml": engine("0.1.0"),
             "website/snippets/Cargo.toml": '[package]\nname = "gesta-docs"\nversion.workspace = true\n',
             "CHANGELOG.md": "Unreleased\n",
         })
@@ -115,14 +112,14 @@ class ReleaseDeltaTests(unittest.TestCase):
                 self.assertFalse(release_only(self.base, snapshot({**release("0.2.0"), path: stale})))
 
     def test_a_release_that_moves_the_engine_runs_the_full_suite(self):
-        moved = {**release("0.2.0", own="0.1.1"), "crates/gesta-iac/Cargo.toml": engine("0.1.1")}
+        moved = release("0.2.0", engine="0.1.1")
         self.assertFalse(release_only(self.base, snapshot(moved)))
 
-    def test_the_example_must_pin_the_engine_to_its_own_version(self):
-        for pin in ("=0.2.0", "=0.1.1", "0.1.0"):
+    def test_the_example_must_keep_the_workspace_engine_range(self):
+        for pin in ("=0.2.0", "=0.1.0", "0.1.1"):
             with self.subTest(pin=pin):
                 files = release("0.2.0")
-                files[EXAMPLE] = files[EXAMPLE].replace('gesta-iac = "=0.1.0"', f'gesta-iac = "{pin}"')
+                files[EXAMPLE] = files[EXAMPLE].replace('gesta-iac = "0.1.0"', f'gesta-iac = "{pin}"')
                 self.assertFalse(release_only(self.base, snapshot(files)))
 
     def test_an_engine_that_trails_the_shared_version_does_not_hide_a_release(self):
@@ -130,14 +127,16 @@ class ReleaseDeltaTests(unittest.TestCase):
         self.assertTrue(release_only(base, snapshot(release("0.3.0"))))
         # The example was already wrong before this release: check it in full.
         files = release("0.2.0")
-        files[EXAMPLE] = files[EXAMPLE].replace('gesta-iac = "=0.1.0"', 'gesta-iac = "=0.2.0"')
-        self.assertFalse(release_only(snapshot(files), snapshot(release("0.3.0"))))
+        files[EXAMPLE] = files[EXAMPLE].replace('gesta-iac = "0.1.0"', 'gesta-iac = "0.2.0"')
+        head = release("0.3.0")
+        head[EXAMPLE] = head[EXAMPLE].replace('gesta-iac = "0.1.0"', 'gesta-iac = "0.2.0"')
+        self.assertFalse(release_only(snapshot(files), snapshot(head)))
 
     def test_no_other_manifest_or_lock_edits(self):
         for path, old, new in [
             ("Cargo.toml", "=0.2.0", "^0.2.0"),
             ("Cargo.toml", "=0.1.0", "=0.2.0"),
-            ("Cargo.toml", 'crates/gesta-iac", version = "0.1.0"', 'crates/gesta-iac", version = "0.2.0"'),
+            ("Cargo.toml", 'gesta-iac = "0.1.0"', 'gesta-iac = "0.2.0"'),
             ("Cargo.lock", '"gesta-iac"\nversion = "0.1.0"', '"gesta-iac"\nversion = "0.2.0"'),
             ("Cargo.toml", "crates/gesta-core", "other/path"),
             ("Cargo.toml", "[workspace]", "[workspace"),
