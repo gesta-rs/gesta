@@ -662,6 +662,15 @@ impl Host {
                     dead.error
                 );
             }
+            for refused in &summary.not_erased {
+                console_error!(
+                    "{from}: projection {}'s database refused a batch of rewrite {} and still \
+                     holds what it erases; it is sent again until taken: {}",
+                    refused.projection,
+                    refused.rewrite,
+                    refused.error
+                );
+            }
             for LaneChange { lane, change } in &summary.changes {
                 match change {
                     Change::BreakerOpened => console_error!(

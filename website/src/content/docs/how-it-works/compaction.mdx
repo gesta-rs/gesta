@@ -143,7 +143,8 @@ swaps the state, as it does for a [notice](/how-it-works/rewriting/#view-keys).
 
 A recall to a view key or the keeper is never dead-lettered. It is sent until it is taken, since a
 lost one would leave what the rewrite was sent to erase. A handler projection's lane stops at a
-recall it cannot take, as it does at any entry.
+recall it cannot take, as it does at any entry. A D1 or Postgres projection's lane
+[waits](/how-it-works/rewriting/#a-batch-the-database-refuses) at one its database refuses.
 
 A projection's `recall` runs at the instance. If it panics, the rewrite ends failed, and every
 other holder is still told.

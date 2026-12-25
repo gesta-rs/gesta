@@ -101,6 +101,9 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   way to them. So a rewrite or delete is refused while the build lacks a consumer that was sent any,
   and a delete that stops keeps its events. Retiring the consumer is the way past it.
   Designed in `docs/superpowers/specs/2026-12-24-undeclared-consumers-design.md`.
+- **A rewrite's batch to a database is sent until it is taken.** Dead-lettered, it would leave the
+  database what it erases. Refused, it opens its lane's breaker and is made again by the deployed
+  handler, so the instance's outbox keeps the event's old version until then.
 - **Whoever sent a rewrite or delete that fails is told**: a client by the answer, a run by its report,
   a saga by a handler it must declare, a policy by a dead letter. Only the instance keeps the error,
   which can quote what was to be erased: reports and dead letters say why in fixed words.

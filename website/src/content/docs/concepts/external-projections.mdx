@@ -78,6 +78,10 @@ Three dead letters in a row in one lane, with nothing applied between them, open
 nothing more is dead-lettered, and the head is retried every 5 min until a batch applies. A run of
 refusals usually means the database, not the events, is wrong.
 
+A rewrite's or a delete's batch is never dead-lettered. After 10 refusals it opens the breaker at once and
+waits until the database takes it
+([Every copy](/concepts/rewriting-history/#every-copy)).
+
 Each projection has a **status object**. It lists stopped lanes and open breakers under `lanes`
 and reports sustained outages separately under `outages`. Each list shows up to 1,000 entries:
 

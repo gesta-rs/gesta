@@ -24,8 +24,8 @@ use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gesta_core::{
-    Address, DELETE_REWRITE, Json, KitError, Message, Millis, Outgoing, Recalled, StoredEvent,
-    StreamId, Target,
+    Address, DELETE_REWRITE, Json, KitError, MadeFrom, Message, Millis, Outgoing, Recalled,
+    StoredEvent, StreamId, Target,
 };
 
 use super::reasons::SEND_AGAIN;
@@ -278,6 +278,11 @@ impl Object {
                 seq: NO_EVENT,
                 rewrite: active.id.clone(),
                 statements: sql.statements,
+                made_from: Some(MadeFrom::Recall {
+                    name: active.rewrite.clone(),
+                    input: active.input.clone(),
+                    through: floor,
+                }),
             },
         }))
     }

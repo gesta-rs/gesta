@@ -29,6 +29,53 @@ pub(super) const NOT_DELETABLE: &str = "a delete: it is not deletable";
 /// In place of an error about a source's events, once a rewrite changed its history.
 pub(super) const LEFT_OUT: &str = "left out: the history was rewritten since";
 
+/// What a projection's status object is told of a database that refuses a rewrite's or a delete's
+/// batch. The database's own words can quote what is to be erased, and it holds that still.
+pub(super) const NOT_ERASED: &str = "the database refused a rewrite's or a delete's batch, and \
+     still holds what it erases: see the Worker's log";
+
+/// What the log is told of `error`, a database's refusal of the batch of `item` (as
+/// [`crate::projections`] names it) that erases something: logs are kept where no erasure reaches.
+/// SQLite's and Postgres's words when they are about the schema or the SQL, which hold no event's
+/// data, since values are bound; else only Postgres's code. What is not about `item` is the
+/// platform's own.
+pub(super) fn not_erased(item: &str, error: &str) -> String {
+    let Some(said) = error.strip_prefix(item).and_then(|rest| rest.strip_prefix(": ")) else {
+        return error.into();
+    };
+    let sqlite = said.strip_prefix("D1_ERROR: ").unwrap_or(said);
+    // Only how it begins tells: a value it quotes can say anything.
+    let schema = [
+        "no such column: ",
+        "no such table: ",
+        "no such function: ",
+        "table ",
+        "NOT NULL constraint failed: ",
+        "UNIQUE constraint failed: ",
+        "CHECK constraint failed: ",
+        "FOREIGN KEY constraint failed",
+        "near \"",
+    ];
+    if schema.iter().any(|start| sqlite.starts_with(start)) {
+        return error.into();
+    }
+    const WITHHELD: &str = "its error is left out, since it can quote what is to be erased";
+    match said.split_once(": ") {
+        Some((code, _)) if is_sqlstate(code) => match code.starts_with("42") {
+            true => error.into(),
+            false => format!("{item}: {code}: {WITHHELD}"),
+        },
+        _ => format!("{item}: {WITHHELD}"),
+    }
+}
+
+/// Five digits or capitals, the first a digit, as those a server sends that refuses a statement.
+fn is_sqlstate(code: &str) -> bool {
+    code.len() == 5
+        && code.starts_with(|c: char| c.is_ascii_digit())
+        && code.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+}
+
 /// In place of an event's dead letter's error, wherever else it is told that the event never came.
 pub(super) const AT_SOURCE: &str = "see its source's dead letters";
 
@@ -213,6 +260,33 @@ mod tests {
     const TARGET: &str = "Test.agg:Ledger/a";
 
     /// Each way a rewrite stops has its own words, and none quotes the error.
+    #[test]
+    fn a_refused_erasure_logs_only_what_names_the_schema_or_the_sql() {
+        let item = "Rows event 1 of Jar/a: no such column: b";
+        for kept in [
+            "no such column: totl",
+            "D1_ERROR: no such column: totl at offset 9: SQLITE_ERROR",
+            "near \"UPDTE\": syntax error",
+            "CHECK constraint failed: n >= 0",
+            "42703: column \"totl\" does not exist",
+        ] {
+            let error = format!("{item}: {kept}");
+            assert_eq!(super::not_erased(item, &error), error);
+        }
+        for (quoting, code) in [
+            ("bad JSON path: 'secret'", ""),
+            ("D1_ERROR: bad JSON path: 'no such column: secret'", ""),
+            ("a trigger says secret", ""),
+            ("22P02: invalid input syntax for type json: secret", "22P02: "),
+            ("23505: duplicate key: (label)=(secret)", "23505: "),
+        ] {
+            let said = super::not_erased(item, &format!("{item}: {quoting}"));
+            assert!(!said.contains("secret"), "{said}");
+            assert!(said.starts_with(&format!("{item}: {code}its error is left out")), "{said}");
+        }
+        assert_eq!(super::not_erased(item, "D1 binding DB: missing"), "D1 binding DB: missing");
+    }
+
     #[test]
     fn a_stopped_rewrites_reason_is_one_of_four_fixed_sentences() {
         let moves = KitError::RewriteMovesEvent {

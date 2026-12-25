@@ -48,8 +48,8 @@ pub use status::{LaneStatus, Outage, ProjectionStatus, STATUS_ROWS};
 
 use crate::{
     Change, CommandRequest, CommandResponse, DeadLetter, DeliverItem, DrainPlan, DrainSummary,
-    HostError, ItemOutcome, Lane, LaneChange, LaneFailure, LaneReport, Note, Projected, Receipt,
-    Refusal, Resume, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token,
+    HostError, ItemOutcome, Lane, LaneChange, LaneFailure, LaneReport, NotErased, Note, Projected,
+    Receipt, Refusal, Resume, Row, SCHEMA_VERSION, Snapshot, SqlConn, SqlValue, Token, projections,
     schema::{self, INDEXES, STATEMENTS, TableGroup, TableGroups},
 };
 
@@ -100,7 +100,8 @@ pub struct Limits {
     pub max_backoff: Millis,
     /// Dead letters in a row, in one `d1:` or `pg:` lane with nothing applied between them, that
     /// open the lane's breaker. While it is open nothing more is dead-lettered: the head is tried
-    /// every `max_backoff` without counting attempts, until a batch applies.
+    /// every `max_backoff` without counting attempts, until a batch applies. A rewrite's or a
+    /// delete's batch is never dead-lettered: out of attempts, it opens the breaker by itself.
     pub breaker_dead: u32,
     /// How long a projection lane's store must be unavailable before the source reports an
     /// outage (60 s, `GESTA_PROJECTION_OUTAGE_MS`). The next unavailable result at or past
@@ -341,6 +342,8 @@ enum Failed {
     Retrying,
     /// Refused while the lane's breaker is open: tried again in `max_backoff`, no attempt.
     Held,
+    /// [`Failed::Held`], of a rewrite's or a delete's batch.
+    NotErased(NotErased),
     Dead(DeadLetter),
 }
 
@@ -1346,7 +1349,17 @@ impl Object {
                 limit: MAX_OBJECT_NAME_LEN,
             })?;
         }
-        let body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
+        let mut body = serde_json::to_string(&outgoing.message).map_err(HostError::corrupt)?;
+        if body.len() > self.limits.max_message_bytes
+            && let Message::RewriteProject { made_from: Some(_), .. } = &outgoing.message
+        {
+            // Better sent without what it is made from than not at all.
+            let mut message = outgoing.message.clone();
+            if let Message::RewriteProject { made_from, .. } = &mut message {
+                *made_from = None;
+            }
+            body = serde_json::to_string(&message).map_err(HostError::corrupt)?;
+        }
         if body.contains(gesta_core::sealed::SEALED) {
             let value: Json = serde_json::from_str(&body).map_err(HostError::corrupt)?;
             let what = format!("a message to {}", outgoing.target);
@@ -1495,9 +1508,10 @@ impl Object {
                 match serde_json::from_str::<Message>(body) {
                     Ok(Message::Lane { event, .. }) => match event {
                         LaneEvent::Outage { .. } | LaneEvent::Recovered => true,
-                        // It replaces an error that quotes what a rewrite erased.
+                        // It replaces an error that quotes what a rewrite erased, or tells that a
+                        // database still holds it.
                         LaneEvent::Stopped { error, .. } | LaneEvent::BreakerOpened { error } => {
-                            error == reasons::LEFT_OUT
+                            [reasons::LEFT_OUT, reasons::NOT_ERASED].contains(&error.as_str())
                         }
                         LaneEvent::Resumed | LaneEvent::BreakerClosed => false,
                     },
@@ -1634,13 +1648,30 @@ impl Object {
             return Ok(Some(Failed::Unavailable));
         }
         let open = has_breaker(lane) && self.breaker_open(conn, lane)?;
+        let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
+        let spent = !retryable || attempts >= self.limits.max_attempts;
+        if (open || spent)
+            && has_breaker(lane)
+            && let Some(Message::RewriteProject { projection, source, seq, rewrite, .. }) = &message
+        {
+            // Given up on, it would leave the database what it erases. It is sent until it is
+            // taken, and the open breaker tells of it.
+            if !open {
+                self.open_breaker(conn, lane, reasons::NOT_ERASED, now, changes)?;
+            }
+            self.put_off(conn, id, error, now.saturating_add(self.limits.max_backoff))?;
+            return Ok(Some(Failed::NotErased(NotErased {
+                projection: projection.clone(),
+                rewrite: rewrite.clone(),
+                error: reasons::not_erased(&projections::item(projection, *seq, source), error),
+            })));
+        }
         if open && retryable {
             // The breaker is open: nothing more is dead-lettered, and the head waits.
             self.put_off(conn, id, error, now.saturating_add(self.limits.max_backoff))?;
             return Ok(Some(Failed::Held));
         }
-        let attempts = u32::try_from(cols.u64(2)?).unwrap_or(u32::MAX).saturating_add(1);
-        if lane.starts_with(SINK) && (!retryable || attempts >= self.limits.max_attempts) {
+        if lane.starts_with(SINK) && spent {
             // A handler's store never sees a gap: the entry is dead-lettered, but stays, and its
             // lane stops behind it until it is replayed or skipped.
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
@@ -1677,9 +1708,7 @@ impl Object {
                 error: error.to_string(),
             })));
         }
-        if (!retryable || attempts >= self.limits.max_attempts)
-            && !self.must_retry(lane, cols.str(1)?)
-        {
+        if spent && !self.must_retry(lane, cols.str(1)?) {
             let (target, body) = (cols.str(0)?.to_string(), cols.str(1)?.to_string());
             // Kept for good, and logged: a rewrite's own input and error are left out.
             let (kept, why) = match reasons::dead_letter(&target, &body, error, retryable) {
@@ -1712,15 +1741,7 @@ impl Object {
                 )?;
                 let in_row = row.first().map(|row| Cols::new(row, "lane").u64(0)).transpose()?;
                 if in_row.unwrap_or(0) >= u64::from(self.limits.breaker_dead) {
-                    conn.exec(
-                        "UPDATE gesta_lanes SET open_since = ?2
-                         WHERE lane = ?1 AND open_since IS NULL",
-                        &[lane.into(), SqlValue::int(now)],
-                    )?;
-                    let opened = LaneEvent::BreakerOpened { error: error.to_string() };
-                    self.report_lane(conn, lane, opened, now)?;
-                    changes
-                        .push(LaneChange { lane: lane.to_string(), change: Change::BreakerOpened });
+                    self.open_breaker(conn, lane, error, now, changes)?;
                 }
             }
             return Ok(Some(Failed::Dead(DeadLetter {
@@ -1905,6 +1926,26 @@ impl Object {
             &[lane.into()],
         )?;
         Ok(!rows.is_empty())
+    }
+
+    /// Open the breaker of `lane`, which is closed, and report why (`error`).
+    fn open_breaker(
+        &self,
+        conn: &dyn SqlConn,
+        lane: &str,
+        error: &str,
+        now: Millis,
+        changes: &mut Vec<LaneChange>,
+    ) -> Result<(), HostError> {
+        conn.exec(
+            "INSERT INTO gesta_lanes (lane, open_since) VALUES (?1, ?2)
+             ON CONFLICT (lane) DO UPDATE SET open_since = excluded.open_since",
+            &[lane.into(), SqlValue::int(now)],
+        )?;
+        let opened = LaneEvent::BreakerOpened { error: error.to_string() };
+        self.report_lane(conn, lane, opened, now)?;
+        changes.push(LaneChange { lane: lane.to_string(), change: Change::BreakerOpened });
+        Ok(())
     }
 
     /// A delivered prefix resets backoff. Only a confirmed application (including a duplicate)
@@ -2096,7 +2137,7 @@ impl Object {
         }
         let Some(last) = last else { return Ok(None) };
         let rows = conn.query(
-            "SELECT id, body, target, attempts FROM gesta_outbox
+            "SELECT id, body, target, attempts, last_error IS NOT NULL FROM gesta_outbox
              WHERE lane = ?1 AND id <= ?2 ORDER BY id",
             &[lane.into(), last.into()],
         )?;
@@ -2107,11 +2148,18 @@ impl Object {
             Some(head) => lane.starts_with(SINK) && Cols::new(head, "outbox head").u64(3)? > 0,
             None => false,
         };
+        let failed = match rows.first() {
+            Some(head) => Cols::new(head, "outbox head").u64(4)? > 0,
+            None => false,
+        };
         for row in &rows {
             let cols = Cols::new(row, "outbox row");
-            let message: Message = cols.decode(1)?;
+            let mut message: Message = cols.decode(1)?;
             if hold && carries_history(&message) {
                 break;
+            }
+            if failed {
+                self.make_again(lane, &mut message)?;
             }
             items.push(DeliverItem { id: cols.i64(0)?, message });
             target = cols.str(2)?.to_string();
@@ -2250,6 +2298,10 @@ impl Object {
                     Some(Failed::Deferred) => summary.deferred += 1,
                     Some(Failed::Unavailable) => summary.unavailable += 1,
                     Some(Failed::Held) => summary.held += 1,
+                    Some(Failed::NotErased(refused)) => {
+                        summary.held += 1;
+                        summary.not_erased.push(refused);
+                    }
                     Some(Failed::Retrying) => summary.retrying += 1,
                     Some(Failed::Dead(dead)) => summary.dead.push(dead),
                 }
