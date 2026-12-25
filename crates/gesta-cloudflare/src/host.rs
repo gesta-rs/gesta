@@ -869,6 +869,11 @@ impl Host {
             },
         );
         let warnings = object.take_warnings();
+        if result.is_ok() {
+            for reason in object.take_refused() {
+                console_error!("{}: refused {reason}", self.label());
+            }
+        }
         if let (Ok(_), Some(table)) = (&result, object.take_healed()) {
             console_warn!(
                 "{}: {table} was missing, so this call created every table: a group created \

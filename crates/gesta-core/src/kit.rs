@@ -167,7 +167,8 @@ pub struct SendMeta {
 
 /// A decision's events at one view key: the key parks each until all have arrived, then applies
 /// them in one transaction, so no read of it shows part of the decision ([`crate::Decision`]).
-/// Only the primary of a decision makes groups; a client cannot send one.
+/// The primary of a decision makes it, or a merging key for the decision's events it parks; a
+/// client cannot send one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     /// The decision's attempt.
@@ -839,7 +840,8 @@ pub trait ConsumerKit: Send + Sync {
     /// Initial state for a key (`null` for policies and sagas).
     fn initial(&self, key: &str) -> Result<Json, KitError>;
     /// Apply one event to one key: views update `state`; policies return commands to send and
-    /// timers to schedule or cancel; sagas do both ([`crate::SagaRecord`] is their state).
+    /// timers to schedule or cancel; sagas do both ([`crate::SagaRecord`] is their state). An
+    /// error or a panic leaves `state` as it was.
     fn apply(
         &self,
         key: &str,

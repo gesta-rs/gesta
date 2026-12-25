@@ -618,7 +618,9 @@ fn a_key_that_refused_what_an_event_released_quotes_nothing_once_that_is_erased(
         let shelf = Address::view("Shelf", "all");
         assert_eq!(memory.deliver(&shelf, &waiting).unwrap(), Note::Parked);
         memory.settle_for(MINUTE).unwrap();
-        assert_eq!(errors(&memory, &diary("b")), [IN_LOG]);
+        // The key held `a`'s, so it gives that one up itself. `b`'s is applied.
+        assert_eq!(errors(&memory, &shelf), [IN_LOG]);
+        assert!(errors(&memory, &diary("b")).is_empty(), "b's entry was not refused");
         erase(&memory, how);
         nowhere(&memory, how);
     }

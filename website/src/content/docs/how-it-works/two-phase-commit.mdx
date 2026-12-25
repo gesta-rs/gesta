@@ -101,10 +101,11 @@ At the key:
 - The member that completes the group releases them all in one transaction, in
   `(stamp, stream, seq)` order. Events parked behind a member, later events of its stream, are
   released after it.
-- A group has no park timeout, and an event parked behind a waiting member waits with it. Only a
-  primary writes groups: a client cannot send one.
+- A group has no park timeout, and an event parked behind a waiting member waits with it. A
+  client cannot send a group: only a primary makes one, or a merge at its own key.
 - A member dead-lettered on its way is replaced in its lane by `Skipped`. The key then dead-letters
-  the other members. A view never shows part of a decision, though it may show none of it.
+  the other members. If the view cannot apply one, the key dead-letters all of them. A view never
+  shows part of a decision, though it may show none of it.
 
 The receipt's token marks every member at every view key the decision reached, so a read after it
 waits for every group.
@@ -114,8 +115,9 @@ waits for every group.
 Every event a decision records keeps the decision in history: its `tx`, its last stamp, and each
 part's stream and sequence range. A key filled by a merge ([backfill](/how-it-works/backfill/))
 counts a decision's events as one entry at that stamp. It applies the entry once every part's
-stream has its member buffered, or is past it. Discovery and the stream path are per source and
-unchanged.
+stream has its member buffered, or is past it. If one member must still wait, for a late cause or
+behind a parked event of its stream, the key parks the whole entry as a group. Discovery and the
+stream path are per source and unchanged.
 
 A decision committed while discovery passes its instances, one part found in a source's history
 and another delivered live, can show in parts at a merging key.

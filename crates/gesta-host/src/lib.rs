@@ -55,7 +55,7 @@ pub use domain::{
 };
 pub use error::{
     BUILD_RETRY, HELD_RETRY, HostError, REFOLDING_RETRY, REWRITING_RETRY, STORAGE_FULL_RETRY,
-    WATCH_RETRY,
+    WATCH_RETRY, panic_message,
 };
 pub use ingress::{SealKeys, SealPlan};
 pub use object::{

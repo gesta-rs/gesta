@@ -182,13 +182,16 @@ pub fn pot(id: &str) -> Address {
     Address::aggregate("Pot", id)
 }
 
-pub fn fill(memory: &Memory, id: &str, n: i64) {
-    let request = CommandRequest {
+pub fn filling(id: &str, n: i64) -> CommandRequest {
+    CommandRequest {
         command: "Fill".into(),
         payload: json!({ "n": n }),
         meta: SendMeta { command_id: format!("fill-{id}-{n}"), ..SendMeta::default() },
-    };
-    match memory.send(&pot(id), &request) {
+    }
+}
+
+pub fn fill(memory: &Memory, id: &str, n: i64) {
+    match memory.send(&pot(id), &filling(id, n)) {
         Ok(CommandResponse::Accepted { .. }) => {}
         other => panic!("fill {id}: {other:?}"),
     }

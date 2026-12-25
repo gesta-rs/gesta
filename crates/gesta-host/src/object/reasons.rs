@@ -33,7 +33,8 @@ pub(super) const LEFT_OUT: &str = "left out: the history was rewritten since";
 pub(super) const AT_SOURCE: &str = "see its source's dead letters";
 
 /// In place of an error that can quote another instance than the one it is told
-/// ([`super::Object::refusal`]).
+/// ([`super::Object::refusal`]), or that a view key's own dead letter would keep
+/// ([`super::Object::take_refused`]).
 pub(super) const IN_LOG: &str = "refused: see the Worker's log";
 
 /// Whether the refusal of a delivery at `object` can quote an event or a state. Not one that
