@@ -234,7 +234,7 @@ In `~/dev/gesta/`, whose empty folders the user made for this. The missing
   - `release.yml` runs on `main`: the shared workflow, then release-plz's `release-pr` with the App's
     token, or `release` when a release pull request merged. Only `release` uses the `release`
     environment and `id-token: write`, so an ordinary merge asks nobody for approval.
-- [ ] The pinned commit is filled in after the merge (Phase B). Until then a check of the repositories'
+- [x] The pinned commit is filled in after the merge (Phase B). Until then a check of the repositories'
   files fails on the placeholder, so it cannot be pushed.
 
 ### Task 9: verify, and open the pull request
@@ -248,7 +248,7 @@ In `~/dev/gesta/`, whose empty folders the user made for this. The missing
   `release.py --releasing`, a shallow checkout and per-job concurrency in the providers' `release.yml`,
   release-plz by checksum there, and a `Keeper` that never quotes a plaintext.
 - [x] The secrets scan. **Commit 2**, Tasks 7 and 8.
-- [ ] **Checkpoint: ask to push the branch and open the pull request.** It names the affected crates,
+- [x] **Checkpoint: ask to push the branch and open the pull request.** It names the affected crates,
   the `gesta-infisical` move, the constructors, and the checks run.
 
 ---
@@ -265,12 +265,13 @@ If a real-account run of M22 is wanted before the release, it goes before step 2
 
 ### Task 10: against the published crate
 
-- [ ] `gesta-iac` 0.3.0 is on crates.io. Drop the patch, write each lockfile, date each changelog's 0.1.0,
+- [x] `gesta-iac` 0.3.0 is on crates.io. Drop the patch, write each lockfile, date each changelog's 0.1.0,
   and run each repository's checks again.
-- [ ] A project with `gesta-iac-cloudflare` 0.3.0 and all four crates builds, and `cargo tree -d` lists
+- [x] A project with `gesta-iac-cloudflare` 0.3.0 and all four crates builds, and `cargo tree -d` lists
   no second `gesta-iac`.
-- [ ] Pin the workflow to the merge commit. `cargo publish --dry-run` in each.
-- [ ] One first commit in each, naming gesta's commit 1. The secrets scan runs on each.
+- [x] Pin the workflow to the release commit, `v0.3.0`: its `provider.yml` is the merge commit's.
+  `cargo publish --dry-run` in each.
+- [x] One first commit in each, naming gesta's commit 1. The secrets scan runs on each.
 - [ ] **Checkpoint: ask to create four public repositories under `gesta-rs` and push them.**
 - [ ] CI passes in each.
 
