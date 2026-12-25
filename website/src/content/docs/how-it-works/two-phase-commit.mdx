@@ -28,7 +28,7 @@ two-phase commit. One of them drives it, and its own local commit is the commit 
 | 2. Decide | the primary, outside any transaction | `decide` runs. Each part's events are folded with its aggregate's `evolve`, for `reply`. A rejection stands only if a second read finds every version unchanged. |
 | 3. Hold | one transaction at the primary | Answers the stored receipt if the command id was decided before. Otherwise checks its own version, and every part's events (sizes, sealed values). Writes the attempt's row in `gesta_decisions`, `held`, with the plan: each part's events, sequence numbers, stamps and groups. Arms the `decide` job. |
 | 4. Prepare | one call to each participant | The participant checks that its version is the one read and that it is under its storage budget, then writes its intent. Answers `Prepared` (also to a repeat), `Conflict` or `Held`. |
-| 5. Commit | one transaction at the primary | The commit point, only from `held`. Records the primary's part as an ordinary commit (events, routes, outbox, receipt), sets the row `committed`, and writes each participant's outcome to the outbox, in lane `decide:{participant}`. |
+| 5. Commit | one transaction at the primary | The commit point, only from `held`. Records the primary's part as an ordinary commit (events, routes, outbox, receipt), sets the row `committed`, blanks its plan, and writes each participant's outcome to the outbox, in lane `decide:{participant}`. |
 | 6. Outcome | the drain, then one transaction at each participant | Committed: the participant records its part as planned, keeps a receipt under the decision's command id, and deletes its intent. Aborted: it deletes its intent. |
 | 7. Forget | one transaction at the primary | Each acknowledged outcome counts down the row's `waiting`. At zero, the row is deleted. |
 
@@ -47,7 +47,7 @@ stamp of its last one, so a decision sits at one point in [causal order](/concep
 ## Abort and contention
 
 - A participant that answers `Conflict` or `Held`, or does not answer, aborts the attempt. In one
-  transaction, the row becomes `aborted` and the outbox carries the outcome to every participant. A
+  transaction, the row becomes `aborted`, its plan is blanked, and the outbox carries the outcome to every participant. A
   row already `committed` stays so: an abort never undoes a commit.
 - The request then tries a new attempt after a pause of 10 ms doubling to 250 ms, jittered. After
   8 attempts (`Limits::decide_attempts`) it answers 503 `Contended`.

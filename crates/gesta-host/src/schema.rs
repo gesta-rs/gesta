@@ -730,8 +730,9 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
     ),
     // Aggregates, as a decision's primary: each attempt (`tx`, the object's name and its
     // `attempts` counter) and its plan. `held` until the commit point (`committed`) or an abort
-    // (`aborted`); `waiting` counts the participants not yet told the outcome, and the row goes
-    // once it reaches 0. While a row is `held`, the instance is held.
+    // (`aborted`), when the plan is blanked: it holds the events of every instance. `waiting`
+    // counts the participants not yet told the outcome, and the row goes once it reaches 0. While
+    // a row is `held`, the instance is held.
     (
         TableGroup::Decisions,
         "CREATE TABLE IF NOT EXISTS gesta_decisions (

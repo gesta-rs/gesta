@@ -1800,7 +1800,7 @@ impl Object {
     }
 
     /// End the rewrite: done, or failed if it stopped at an event. Its input and fingerprint are
-    /// blanked, so nothing keeps what it looked for.
+    /// blanked, so nothing keeps what it looked for; so are the plans of settled decisions.
     fn finish_rewrite(
         &self,
         conn: &dyn SqlConn,
@@ -1835,6 +1835,7 @@ impl Object {
         )?;
         self.change_in(conn, TableGroup::Rewrites, "DELETE FROM gesta_rewrite_changes", &[])?;
         self.change_in(conn, TableGroup::Rewrites, "DELETE FROM gesta_rewrite_reached", &[])?;
+        self.blank_settled(conn)?;
         conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
         // Kept for the retention window, so a resend gets the same answer; then pruned.
         conn.exec(
