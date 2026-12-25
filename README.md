@@ -7,8 +7,8 @@ Each aggregate instance, view key and policy key is a Durable Object with its ow
 Workers serve the HTTP API; and a native Rust infrastructure-as-code engine deploys it all through the
 Cloudflare REST API. Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** All 12 crates in [Gesta 0.1.1](https://github.com/gesta-rs/gesta/releases/tag/v0.1.1)
-> are available on [crates.io](https://crates.io/crates/gesta-core/0.1.1).
+> **Status: pre-alpha.** All 11 crates in [Gesta 0.3.0](https://github.com/gesta-rs/gesta/releases/tag/v0.3.0)
+> are available on [crates.io](https://crates.io/crates/gesta-core/0.3.0).
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 
@@ -19,8 +19,8 @@ crates.io. You don't need a repository checkout or a Cloudflare account.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.1.1.tar.gz |
-  tar -xz --strip-components=3 gesta-0.1.1/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.3.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.3.0/examples/first-project
 cargo test -p first-domain
 ```
 

@@ -540,7 +540,8 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
   local Worker and state protocol. Omit `--dev` for CI. No registry credentials are needed.
 - The `gesta-releases` GitHub App opens a `release-plz-` PR after checks pass on `main`.
   It needs Contents and Pull requests read/write, the Actions variable `RELEASE_PLZ_APP_ID`
-  and the secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM). Review the version, exact pins,
+  and the secret `RELEASE_PLZ_APP_PRIVATE_KEY` (PEM). Both belong to the organization, so every
+  repository under `gesta-rs` has them. Review the version, exact pins,
   changelog and semver report across all public crates. Merge only after `verified` passes.
 - Keep the `release` environment restricted to `main` with a required reviewer. Each crate's
   crates.io Trusted Publisher must name owner `gesta-rs`, repository `gesta`, workflow `ci.yml`
@@ -551,7 +552,8 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
 - A provider repository starts at 0.1.0, asks for one minor of the engine (`gesta-iac = "0.3"`, never a
   wider range), and calls `provider.yml` at a pinned commit. Its `release.yml` runs release-plz alone,
   in a `release` environment with a required reviewer. Its Trusted Publisher names that repository,
-  `release.yml` and `release`.
+  `release.yml` and `release`. A ruleset on `main` requires a pull request and the check
+  `checks / fmt, clippy, tests, docs and package`. Tag the hand-published 0.1.0 as `v0.1.0`.
 - With `RELEASE_PUBLISH_ENABLED=true`, a merged release PR requests environment approval
   after CI verifies the merge. Check the commit before approving. release-plz uses short-lived
   OIDC credentials. CI creates one workspace tag and GitHub Release after all checksums and
