@@ -1,7 +1,7 @@
 //! The OIDC token a CI platform gives a job, to trade for a short-lived credential.
 //!
 //! ```ignore
-//! let wanted = Wanted { token: "INFISICAL_JWT", file: None, audience: None };
+//! let wanted = Wanted::new("VAULT_JWT").file("VAULT_JWT_FILE");
 //! let oidc = Oidc::find(secrets, &wanted).ok_or("no OIDC token")?;
 //! let token = oidc.token(&http).await?;
 //! ```
@@ -20,7 +20,17 @@ const GITHUB_URL: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
 const GITHUB_TOKEN: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
 
 /// Where a service looks for the token, in order: `token`, `file`, then GitHub Actions.
+///
+/// ```
+/// use gesta_iac::oidc::{Oidc, Wanted};
+///
+/// let wanted = Wanted::new("AWS_WEB_IDENTITY_TOKEN")
+///     .file("AWS_WEB_IDENTITY_TOKEN_FILE")
+///     .audience("sts.amazonaws.com".to_owned());
+/// assert!(Oidc::find(&|_| None, &wanted).is_none());
+/// ```
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Wanted<'a> {
     /// The variable holding the token itself: `INFISICAL_JWT`.
     pub token: &'a str,
@@ -29,6 +39,27 @@ pub struct Wanted<'a> {
     /// The audience to ask GitHub Actions for. `None` asks for GitHub's default, the address of
     /// the repository's owner.
     pub audience: Option<String>,
+}
+
+impl<'a> Wanted<'a> {
+    /// The token in the variable `token`, or from GitHub Actions for its default audience.
+    pub fn new(token: &'a str) -> Self {
+        Self { token, file: None, audience: None }
+    }
+
+    /// Also look for a file, which the variable `variable` names.
+    #[must_use]
+    pub fn file(mut self, variable: &'a str) -> Self {
+        self.file = Some(variable);
+        self
+    }
+
+    /// Ask GitHub Actions for this audience.
+    #[must_use]
+    pub fn audience(mut self, audience: impl Into<Option<String>>) -> Self {
+        self.audience = audience.into();
+        self
+    }
 }
 
 /// Where this run gets the token.

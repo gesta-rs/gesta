@@ -45,7 +45,7 @@ handler, and the same goes for `rewrite = R`. For commands and decisions a missi
 nothing: a rejection there is the domain's answer. A failed erasure is a fault, and somebody has to act
 on it.
 
-This breaks sagas that delete, at compile time, with a fix of one function. It belongs in 0.4.0, which
+This breaks sagas that delete, at compile time, with a fix of one function. It belongs in 0.3.0, which
 the `Undeclared` error already makes a breaking release.
 
 Alternatives:

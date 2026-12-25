@@ -11,15 +11,12 @@ publish.workspace = true
 # lives in tests (one file per site section), so it compiles and runs with the workspace's tests.
 [dev-dependencies]
 bank-domain = { workspace = true }
+fake-http = { path = "../../crates/fake-http" }
 gesta-core = { workspace = true }
 gesta-host = { workspace = true }
 gesta-memory = { workspace = true }
 gesta-iac = { workspace = true }
-gesta-iac-aws = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
-gesta-iac-gcp = { workspace = true }
-gesta-iac-hashicorp-vault = { workspace = true }
-gesta-infisical = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

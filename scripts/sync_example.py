@@ -1,4 +1,4 @@
-"""Pin the standalone example to the workspace version proposed by release-plz."""
+"""Pin the standalone example to the versions proposed by release-plz."""
 
 import argparse
 import base64
@@ -8,20 +8,25 @@ import re
 import subprocess
 import tomllib
 
-from release import validate_tag
+from release import OWN, validate_tag
 
 EXAMPLE = "examples/first-project/Cargo.toml"
+ENGINE = f"crates/{OWN}/Cargo.toml"
 
 
-def pin_example(manifest, version):
-    validate_tag(f"v{version}", version)
+def pin_example(manifest, version, own):
+    def pin(name):
+        return f"={own if name == OWN else version}"
+
+    for number in (version, own):
+        validate_tag(f"v{number}", number)
     expected = tomllib.loads(manifest)
     deps = expected["workspace"]["dependencies"]
-    pins = {name: f"={version}" for name in deps if name.startswith("gesta-")}
+    pins = {name: pin(name) for name in deps if name.startswith("gesta-")}
     deps.update(pins)
     # Preserve the guide's snippet anchors and comments. Reject any other TOML change.
-    updated = re.sub(r'''(?m)^([ \t]*gesta-[\w-]+[ \t]*=[ \t]*["'])=[^"'\r\n]+''',
-                     rf"\1={version}", manifest)
+    updated = re.sub(r'''(?m)^([ \t]*(gesta-[\w-]+)[ \t]*=[ \t]*["'])=[^"'\r\n]+''',
+                     lambda line: line[1] + pin(line[2]), manifest)
     if not pins or tomllib.loads(updated) != expected:
         raise ValueError(f"expected exact Gesta pins in {EXAMPLE} workspace dependencies")
     return updated
@@ -34,14 +39,15 @@ def sync(branch):
     head = subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/heads/{branch}",
                                     "--jq", ".object.sha"], text=True).strip()
 
-    # Read both manifests at one immutable commit. Never execute code from the PR.
+    # Read every manifest at one immutable commit. Never execute code from the PR.
     def read(path):
         return subprocess.check_output(["gh", "api", f"repos/{repo}/contents/{path}?ref={head}",
                                         "-H", "Accept: application/vnd.github.raw+json"], text=True)
 
     version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
+    own = tomllib.loads(read(ENGINE))["package"]["version"]
     manifest = read(EXAMPLE)
-    updated = pin_example(manifest, version)
+    updated = pin_example(manifest, version, own)
     if updated == manifest:
         return
 

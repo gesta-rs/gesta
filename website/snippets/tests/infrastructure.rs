@@ -990,48 +990,6 @@ fn sources(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
 }
 // ANCHOR_END: sources
 
-// ANCHOR: infisical
-fn from_infisical(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
-    let environment = if stage.stage() == "prod" { "prod" } else { "dev" };
-    vec![gesta_infisical::Infisical::new("shop", environment).path("/workers").into()]
-}
-// ANCHOR_END: infisical
-
-#[test]
-fn an_infisical_source_reads_the_stage_s_environment() {
-    let described: Vec<String> = from_infisical(&dev()).iter().map(|s| s.describe()).collect();
-    assert_eq!(described, ["Infisical shop/dev:/workers"]);
-}
-
-// ANCHOR: vault-kv
-fn from_vault(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
-    let path = format!("shop/{}", stage.stage());
-    vec![gesta_iac_hashicorp_vault::VaultKv::new("secret", path).into()]
-}
-// ANCHOR_END: vault-kv
-
-// ANCHOR: aws-secrets
-fn from_aws(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
-    let shared = format!("shop/{}", stage.stage());
-    vec![
-        gesta_iac_aws::AwsSecretsManager::new(shared).into(),
-        gesta_iac_aws::AwsSecretsManager::plain("STRIPE_KEY", "billing/stripe").into(),
-    ]
-}
-// ANCHOR_END: aws-secrets
-
-#[test]
-fn a_vault_or_aws_source_reads_the_stage_s_secret() {
-    let described = |sources: Vec<Box<dyn SecretSource>>| -> Vec<String> {
-        sources.iter().map(|s| s.describe()).collect()
-    };
-    assert_eq!(described(from_vault(&dev())), ["HashiCorp Vault secret/shop/dev"]);
-    assert_eq!(
-        described(from_aws(&dev())),
-        ["AWS Secrets Manager shop/dev", "AWS Secrets Manager billing/stripe"]
-    );
-}
-
 #[test]
 fn sources_are_built_per_stage() {
     let described: Vec<String> = sources(&dev()).iter().map(|s| s.describe()).collect();
@@ -1047,10 +1005,8 @@ mod key_services {
     use super::*;
 
     // ANCHOR: key-services
-    use gesta_iac_aws::AwsKms;
-
     fn keys(stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
-        vec![AwsKms::new(format!("alias/gesta-{}", stage.stage())).region("eu-west-1").into()]
+        vec![Keeper::new(format!("gesta-{}", stage.stage())).into()]
     }
 
     #[tokio::main(flavor = "current_thread")]
@@ -1059,29 +1015,171 @@ mod key_services {
     }
     // ANCHOR_END: key-services
 
-    // ANCHOR: gcp-key
-    fn google_keys(_stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
-        let ring = "projects/acme/locations/europe-west1/keyRings/gesta";
-        vec![gesta_iac_gcp::GcpKms::new(format!("{ring}/cryptoKeys/state")).into()]
-    }
-    // ANCHOR_END: gcp-key
+    // ANCHOR: keeper
+    use gesta_iac::http::{self, Http, Request};
+    use gesta_iac::kms::{Encrypted, KeyService, ServiceError, Zeroizing};
+    use gesta_iac::seal::Context;
+    use gesta_iac::secrets::{LocalBoxFuture, setting};
 
-    // ANCHOR: vault-key
-    fn vault_keys(_stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
-        vec![gesta_iac_hashicorp_vault::VaultTransit::new("gesta-state").into()]
+    /// A key of our own key server, which answers `POST /keys/{key}/encrypt` and `/decrypt`. It
+    /// answers 422 to a ciphertext that another key made or that was changed.
+    struct Keeper {
+        key: String,
+        url: Option<String>,
+        token: Option<String>,
     }
-    // ANCHOR_END: vault-key
+
+    impl Keeper {
+        fn new(key: impl Into<String>) -> Self {
+            Self { key: key.into(), url: None, token: None }
+        }
+    }
+    // ANCHOR_END: keeper
+
+    // ANCHOR: keeper-ask
+    impl Keeper {
+        async fn ask(
+            &self,
+            action: &str,
+            context: &Context<'_>,
+            bytes: &[u8],
+        ) -> Result<Vec<u8>, ServiceError> {
+            let (Some(url), Some(token)) = (&self.url, &self.token) else {
+                return Err(ServiceError::Unavailable("set KEEPER_URL and KEEPER_TOKEN".into()));
+            };
+            let send = async {
+                // Keeper's own policy says who may use a key for which stage.
+                let stage = [("stack", context.stage.stack()), ("stage", context.stage.stage())];
+                let url = http::url(url, &["keys", &self.key, action], &stage)?;
+                let request = Request::post(url, json!(bytes).to_string()).bearer(token);
+                Http::new()?.send(&request, |answer| answer.status() >= 500).await
+            };
+            let answer = send.await.map_err(ServiceError::Unavailable)?;
+            // Only a refusal's body may be quoted: a 200 can hold the plaintext.
+            let refusal = || answer.error(&String::from_utf8_lossy(answer.body()));
+            match answer.status() {
+                200 => answer.json().map_err(ServiceError::Unavailable),
+                422 => Err(ServiceError::Refused(refusal())),
+                _ => Err(ServiceError::Unavailable(refusal())),
+            }
+        }
+    }
+    // ANCHOR_END: keeper-ask
+
+    // ANCHOR: keeper-service
+    impl KeyService for Keeper {
+        fn service(&self) -> &'static str {
+            "keeper"
+        }
+
+        fn describe(&self) -> String {
+            format!("Keeper key {}", self.key)
+        }
+
+        fn key(&self) -> Option<String> {
+            Some(self.key.clone())
+        }
+
+        fn prepare(&mut self, secrets: &dyn Fn(&str) -> Option<String>) {
+            self.url = setting(secrets, "KEEPER_URL");
+            self.token = secrets("KEEPER_TOKEN");
+        }
+
+        fn encrypt<'a>(
+            &'a self,
+            plaintext: &'a [u8],
+            context: &'a Context<'a>,
+        ) -> LocalBoxFuture<'a, Result<Encrypted, ServiceError>> {
+            Box::pin(async move {
+                Ok(Encrypted::new(&self.key, self.ask("encrypt", context, plaintext).await?))
+            })
+        }
+
+        fn decrypt<'a>(
+            &'a self,
+            encrypted: &'a Encrypted,
+            context: &'a Context<'a>,
+        ) -> LocalBoxFuture<'a, Result<Option<Zeroizing<Vec<u8>>>, ServiceError>> {
+            Box::pin(async move {
+                let plaintext = self.ask("decrypt", context, &encrypted.ciphertext).await?;
+                Ok(Some(Zeroizing::new(plaintext)))
+            })
+        }
+    }
+    // ANCHOR_END: keeper-service
+
+    use fake_http::{Reply, Seen, Server};
+    use gesta_iac::kms::Kms;
 
     #[test]
     fn a_runner_with_a_key_service_is_a_binary_main() {
         let _: fn() -> ExitCode = main;
-        let described = |keys: Vec<Box<dyn KeyWrapper>>| keys[0].describe();
-        assert_eq!(described(keys(&dev())), "AWS KMS key alias/gesta-dev");
-        assert_eq!(
-            described(google_keys(&dev())),
-            "Google Cloud KMS key projects/acme/locations/europe-west1/keyRings/gesta/cryptoKeys/state"
-        );
-        assert_eq!(described(vault_keys(&dev())), "HashiCorp Vault key transit/gesta-state");
+        assert_eq!(keys(&dev())[0].describe(), "Keeper key gesta-dev");
+    }
+
+    /// Keeper itself: a ciphertext is the key's name, then the plaintext with its bits flipped.
+    fn keeper(request: &Seen) -> Reply {
+        if request.bearer() != Some("a-keeper-token") {
+            return Reply::text(403, "text/plain", "this token may not use the key");
+        }
+        let path: Vec<&str> = request.path.split('/').collect();
+        let bytes: Vec<u8> = serde_json::from_str(&request.body).unwrap();
+        let flipped = |bytes: &[u8]| bytes.iter().map(|b| !b).collect::<Vec<u8>>();
+        match path[..] {
+            ["", "keys", key, "encrypt"] => {
+                Reply::json(200, json!([key.as_bytes(), &flipped(&bytes)].concat()))
+            }
+            ["", "keys", key, "decrypt"] => match bytes.strip_prefix(key.as_bytes()) {
+                Some(sealed) => Reply::json(200, json!(flipped(sealed))),
+                None => Reply::text(422, "text/plain", "not a ciphertext of this key"),
+            },
+            _ => Reply::json(404, json!(null)),
+        }
+    }
+
+    /// The engine a run makes: its key reads the run's sources before it is asked for anything.
+    fn engine(key: &str, vars: &[(&str, &str)]) -> Engine<MemoryStore> {
+        let mut key = Kms::new(Keeper::new(key));
+        key.prepare(&|name| {
+            vars.iter().find(|(var, _)| *var == name).map(|(_, value)| (*value).to_owned())
+        });
+        Engine::new(MemoryStore::new(), providers(&Api::from_env())).with_state_key(key)
+    }
+
+    #[tokio::test]
+    async fn a_key_service_of_one_s_own_seals_a_stage_and_opens_it_again() {
+        let server = Server::start(keeper);
+        let vars = [("KEEPER_URL", server.url()), ("KEEPER_TOKEN", "a-keeper-token")];
+        let first = engine("gesta-dev", &vars);
+        assert_eq!(first.open(&dev()).await.unwrap().sealing(), gesta_iac::Sealing::SealedNow);
+        let keyring = first.store().keyring(&dev()).await.unwrap().unwrap();
+
+        let open = async |engine: Engine<MemoryStore>| {
+            engine.store().put_keyring(&dev(), &keyring).await.unwrap();
+            engine.open(&dev()).await.map(|session| session.sealing()).map_err(|e| e.to_string())
+        };
+        assert_eq!(open(engine("gesta-dev", &vars)).await, Ok(gesta_iac::Sealing::Sealed));
+        let seen = server.seen();
+        assert!(seen.iter().all(|r| r.query["stack"] == "shop" && r.query["stage"] == "dev"));
+
+        // Another key passes over the wrapping: Keeper is not asked.
+        let asked = server.seen().len();
+        let error = open(engine("gesta-prod", &vars)).await.unwrap_err();
+        assert!(error.contains("shop/dev, which holds keeper:"), "{error}");
+        assert_eq!(server.seen().len(), asked);
+
+        // A Keeper that lost the key, a token it does not know, and no token at all.
+        let lost =
+            Server::start(|_| Reply::text(422, "text/plain", "not a ciphertext of this key"));
+        let elsewhere = [("KEEPER_URL", lost.url()), vars[1]];
+        let error = open(engine("gesta-dev", &elsewhere)).await.unwrap_err();
+        assert!(error.contains("422 Unprocessable"), "{error}");
+        assert!(error.contains("not a ciphertext of this key"), "{error}");
+        let strange = [vars[0], ("KEEPER_TOKEN", "another-token")];
+        let error = open(engine("gesta-dev", &strange)).await.unwrap_err();
+        assert!(error.contains("this token may not use the key"), "{error}");
+        let error = open(engine("gesta-dev", &vars[..1])).await.unwrap_err();
+        assert!(error.contains("set KEEPER_URL and KEEPER_TOKEN"), "{error}");
     }
 }
 

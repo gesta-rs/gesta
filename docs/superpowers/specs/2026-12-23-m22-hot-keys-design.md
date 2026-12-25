@@ -233,7 +233,7 @@ A relay creates no tables.
 
 **Wire.** New object routes: join, push and report. No `Message` changes.
 
-**API**, for the 0.4.0 notes:
+**API**, for the 0.3.0 notes:
 
 - New: `ViewBuilder::relays` and `split`, `Combine`, `ObjectKind::Part` and `Relay`,
   `Object::receive_batch`, `Faults::overloaded`, `GESTA_PUSH_MS`.

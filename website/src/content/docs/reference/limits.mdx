@@ -415,8 +415,8 @@ pattern and a custom domain's hostname are yours, in lowercase, and are never de
 | row and wrapping nonces | 24 random bytes each (XChaCha20-Poly1305) | fixed | — |
 | generated secret | 16 to 1024 random bytes, 32 by default | `GeneratedSecret::bytes(n)` ([`MIN_GENERATED_BYTES`](/api/gesta_iac/constant.MIN_GENERATED_BYTES.html), [`MAX_GENERATED_BYTES`](/api/gesta_iac/constant.MAX_GENERATED_BYTES.html)) | the plan is refused |
 
-Requests to a [key service](/infrastructure/key-services/), to HashiCorp Vault, to AWS Secrets Manager
-and to Infisical share these:
+Every request a [key service](/infrastructure/key-services/) or a secret source sends through
+[`gesta_iac::http`](/api/gesta_iac/http/index.html) shares these:
 
 | limit | value | set by |
 |---|---|---|

@@ -345,14 +345,14 @@ fold `(floor, base]` twice.
 
 **Wire.** `Message::Recall` and `Target::Keeper` are new.
 
-**API**, for the 0.4.0 notes:
+**API**, for the 0.3.0 notes:
 
 - New: `Compaction`, `RollUp`, `ModelBuilder::compaction` and `retire`, `Model::can_compact`,
   `EventMeta::rollup`, `Keeper`, `Removed`, `Recall`, `Recalled`, `KeepError`, `Discard`,
   `RecallOf`, `RecallHandlerOf`, `Handlers::keeper` and `with_recall`, `DomainExt::compact`.
 - Breaking: `Domain` gains `compact_history`, a required method. `KitError` gains `CompactionLossy`.
   `Limits` gains `compact_rows`. `Message` and `Target` gain a variant each.
-- Stored data: an instance compacted by 0.4.0 cannot be read by an earlier version.
+- Stored data: an instance compacted by 0.3.0 cannot be read by an earlier version.
 
 ## Verification
 

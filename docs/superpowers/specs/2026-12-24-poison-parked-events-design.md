@@ -110,7 +110,7 @@ other:
 
 `SCHEMA_VERSION` stays 13: no new table, column or message. An older build reads what this one writes.
 `gesta-host` gains `Object::take_refused`. `gesta-memory` gains the variant `JournalEntry::Refused`, which
-breaks a `match` over every variant, so this goes in 0.4.0.
+breaks a `match` over every variant, so this goes in 0.3.0.
 
 ## Cost
 

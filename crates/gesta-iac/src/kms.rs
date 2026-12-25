@@ -74,7 +74,15 @@ pub trait KeyService {
 }
 
 /// What a service made of a plaintext.
+///
+/// ```
+/// use gesta_iac::kms::Encrypted;
+///
+/// let made = Encrypted::new("keys/state", b"sealed".as_slice()).version("7".to_owned());
+/// assert_eq!((made.key.as_str(), made.version.as_deref()), ("keys/state", Some("7")));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Encrypted {
     /// The key's full name as the service reports it, without a version. Not secret.
     pub key: String,
@@ -83,8 +91,25 @@ pub struct Encrypted {
     pub ciphertext: Vec<u8>,
 }
 
+impl Encrypted {
+    /// A ciphertext and the full name of the key that made it, with no version.
+    pub fn new(key: impl Into<String>, ciphertext: impl Into<Vec<u8>>) -> Self {
+        Self { key: key.into(), version: None, ciphertext: ciphertext.into() }
+    }
+
+    /// Record the version of the key that encrypted, if the service told it.
+    #[must_use]
+    pub fn version(mut self, version: impl Into<Option<String>>) -> Self {
+        self.version = version.into();
+        self
+    }
+}
+
 /// Why a service did not encrypt or decrypt. Messages never hold a credential or a plaintext.
+///
+/// A later version may add a reason, so a `match` outside this crate needs a `_` arm.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ServiceError {
     /// It could not be asked: no credentials, a refused one, no permission, a disabled key, an
     /// outage.

@@ -44,7 +44,7 @@ What shipped:
   removed pages to R2, and the feature `totals` adds `BankTotals`, one key split over 4 partitions
   behind 2 relays.
 
-## What 0.4.0 breaks
+## What 0.3.0 breaks
 
 - **API.** `Domain::compact_history` and `AggregateKit::recall_projection` are required methods. New
   variants: `KitError` (`CompactionLossy`, `NotSplit`), `HostError` (`SplitChanged`, `NotSplit`),
