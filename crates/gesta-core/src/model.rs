@@ -716,29 +716,36 @@ impl<A: Aggregate> AggregateKit for AggregateKitImpl<A> {
         old: &StoredEvent,
         new: Option<&StoredEvent>,
     ) -> Result<Vec<RewriteSql>, KitError> {
-        if old.is_dropped() {
-            return Ok(Vec::new());
-        }
-        let stream = StreamId::new(A::NAME, id);
         let mut fixes = Vec::new();
         for projection in self.projections.iter().filter(|p| p.project.is_some()) {
-            let rewrite = projection.rewrite.as_ref().ok_or_else(|| KitError::Projection {
-                projection: projection.name.into(),
-                error: format!("declares no rewrite handler for {}", A::NAME),
-            })?;
-            let sql = rewrite(&stream, old, new)?;
-            if let Some(error) = sql.error {
-                return Err(KitError::Projection { projection: projection.name.into(), error });
-            }
-            if !sql.statements.is_empty() {
-                fixes.push(RewriteSql {
-                    projection: projection.name.into(),
-                    target: projection.target.clone(),
-                    statements: sql.statements,
-                });
-            }
+            fixes.extend(self.rewrite_projection(projection.name, id, old, new)?);
         }
         Ok(fixes)
+    }
+
+    fn rewrite_projection(
+        &self,
+        projection: &str,
+        id: &str,
+        old: &StoredEvent,
+        new: Option<&StoredEvent>,
+    ) -> Result<Option<RewriteSql>, KitError> {
+        let sql = self.projections.iter().find(|p| p.name == projection && p.project.is_some());
+        let Some(sub) = sql.filter(|_| !old.is_dropped()) else { return Ok(None) };
+        let failed = |error: String| KitError::Projection { projection: sub.name.into(), error };
+        let rewrite = sub
+            .rewrite
+            .as_ref()
+            .ok_or_else(|| failed(format!("declares no rewrite handler for {}", A::NAME)))?;
+        let sql = rewrite(&StreamId::new(A::NAME, id), old, new)?;
+        if let Some(error) = sql.error {
+            return Err(failed(error));
+        }
+        Ok((!sql.statements.is_empty()).then(|| RewriteSql {
+            projection: sub.name.into(),
+            target: sub.target.clone(),
+            statements: sql.statements,
+        }))
     }
 
     fn recall_projection(

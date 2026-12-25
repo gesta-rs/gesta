@@ -191,6 +191,20 @@ impl Group {
     }
 }
 
+/// What a [`Message::RewriteProject`] batch's statements are made from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MadeFrom {
+    /// [`crate::RewriteOf`]: an event as it was, and its new version (`None`: dropped, or deleted).
+    Event {
+        old: Box<StoredEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new: Option<Box<StoredEvent>>,
+    },
+    /// [`crate::RecallOf`]: rewrite `name` with `input`, of the events at or below `through`.
+    Recall { name: String, input: Json, through: u64 },
+}
+
 /// What travels between objects through outboxes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -246,6 +260,11 @@ pub enum Message {
         seq: u64,
         rewrite: String,
         statements: Vec<Statement>,
+        /// What the handler was given, so a build with a fixed handler makes the statements again
+        /// for a batch the database refused. `None` from a build before this field, or for a
+        /// batch that would be too large with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made_from: Option<MadeFrom>,
     },
     /// Event `event` of `source`, as stored, for handler projection `projection`'s store
     /// ([`crate::Handler`]): its lane hands it to the Worker's handler, at least once, in order.
@@ -809,6 +828,15 @@ pub trait AggregateKit: Send + Sync {
         old: &StoredEvent,
         new: Option<&StoredEvent>,
     ) -> Result<Vec<crate::RewriteSql>, KitError>;
+    /// What SQL projection `projection` alone runs of [`AggregateKit::rewrite_projections`].
+    /// `None` if it does not read this aggregate, or adds no statements.
+    fn rewrite_projection(
+        &self,
+        projection: &str,
+        id: &str,
+        old: &StoredEvent,
+        new: Option<&StoredEvent>,
+    ) -> Result<Option<crate::RewriteSql>, KitError>;
     /// What SQL projection `projection` runs to apply `what` to the rows it made of instance
     /// `id`'s events at or below `through`, which the instance no longer holds
     /// ([`crate::RecallOf`]). `None` if it does not read this aggregate, or adds no statements.

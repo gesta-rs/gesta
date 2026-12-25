@@ -65,9 +65,9 @@ pub use json::{
 };
 pub use kit::{
     AggregateKit, Commit, ConsumerKit, Control, Counts, DecisionTag, EventMeta, Group, HandleInput,
-    Handled, Joiner, LaneEvent, MAX_MARKS, MAX_RUN_FAILURES, Mark, Member, Message, Outcome,
-    Outgoing, Path, Plan, Queued, Reaction, RecordInput, Report, Route, RunFailure, SendMeta, Span,
-    StoredEvent, Target, Timer, TimerOp,
+    Handled, Joiner, LaneEvent, MAX_MARKS, MAX_RUN_FAILURES, MadeFrom, Mark, Member, Message,
+    Outcome, Outgoing, Path, Plan, Queued, Reaction, RecordInput, Report, Route, RunFailure,
+    SendMeta, Span, StoredEvent, Target, Timer, TimerOp,
 };
 pub use model::{
     AggregateBuilder, AggregateInfo, DEFAULT_HANDLER_BATCH, HandlerBuilder, HandlerInfo,

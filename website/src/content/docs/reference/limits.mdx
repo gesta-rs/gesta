@@ -95,7 +95,7 @@ and segments stay far below that size.
 | marks per message | 512 | fixed ([`MAX_MARKS`](/api/gesta_core/constant.MAX_MARKS.html)) | a commit or saga step keeps the newest 512 and logs how many it dropped; each dropped mark weakens [causal order](/how-it-works/causal-parking/) for its target |
 | how long a parked event waits for its cause | 900,000 ms (15 min) | `Limits::park_timeout` | then it is applied without its cause, and logged |
 | wait for a projection's cause | 1,000 ms | fixed | a D1 or Postgres item whose cause is not applied yet is sent again after it, without counting an attempt |
-| dead letters in a row that open a breaker | 3 | `Limits::breaker_dead` | a `d1:` or `pg:` lane whose head is dead-lettered three times in a row, nothing applied between, stops dead-lettering and retries its head every longest retry delay until a batch applies |
+| dead letters in a row that open a breaker | 3 | `Limits::breaker_dead` | a `d1:` or `pg:` lane whose head is dead-lettered three times in a row, nothing applied between, stops dead-lettering and retries its head every longest retry delay until a batch applies; a rewrite's or a delete's batch opens it at its first exhausted attempts, and is never dead-lettered |
 | how long a finished saga stays readable | 7 days, at least the retry window and an hour | `Saga::retention` | then its object is emptied, and reads as never written |
 
 The delay before attempt `n + 1` is `base × 2^(n−1)`, capped at the longest delay. With the

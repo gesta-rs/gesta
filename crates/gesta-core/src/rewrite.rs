@@ -187,6 +187,9 @@ pub trait RewriteOf<A: Aggregate>: ProjectionOf<A> {
     /// They only ever run on what `project` made of `old`, exactly once, so they may apply a
     /// difference (`total = total - old + new`). An event is dropped once, even if a delete stops
     /// and another follows.
+    ///
+    /// Statements the database refuses are sent until it takes them, made again by the handler of
+    /// the build then running: a fixed handler repairs what an older build's could not.
     fn rewrite(old: &Envelope<A::Event>, new: Option<&Envelope<A::Event>>, sql: &mut Sql);
 }
 

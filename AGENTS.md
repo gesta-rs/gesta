@@ -37,7 +37,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   the lane **stops** until a replay (fresh attempts, dead letter dropped) or a skip (dead letter
   kept). An unavailable store or database counts no attempt.
 - **Breaker**: a `d1:` or `pg:` lane's guard: three dead letters in a row open it, and it
-  dead-letters nothing more until a batch applies. `gesta_lanes` keeps it and a lane's stop.
+  dead-letters nothing more until a batch applies. `gesta_lanes` keeps it and a lane's stop. A
+  rewrite's batch is never dead-lettered: out of attempts, it opens the breaker and waits, made
+  again by the deployed handler at each try.
 - **Status object**: `{Model}.proj:{Name}/status`, the stopped lanes and open breakers of one
   projection, reported by sources through their outboxes; `projection status|replay|skip`.
 - **Binding**: a typed name (`Binding<D1>`, `Binding<Postgres>`, `Binding<Queue<M>>`, `Binding<R2>`)

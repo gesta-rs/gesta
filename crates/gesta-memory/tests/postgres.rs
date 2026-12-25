@@ -379,6 +379,68 @@ fn a_rewrite_postgres_applied_already_and_sent_again_is_a_duplicate_not_a_refusa
     assert_eq!(totals, [json!({"stream": "a", "total": 0})]);
 }
 
+/// A tally's total alone. With `TYPO`, Postgres refuses what a delete makes it run.
+struct Sums<const TYPO: bool>;
+
+impl<const TYPO: bool> Projection for Sums<TYPO> {
+    const NAME: &'static str = "Sums";
+    type Database = Postgres;
+    const DATABASE: Binding<Postgres> = PG;
+    const SETUP: &'static [&'static str] =
+        &["CREATE TABLE IF NOT EXISTS sums (stream TEXT PRIMARY KEY, total BIGINT NOT NULL)"];
+}
+
+impl<const TYPO: bool> ProjectionOf<Tally> for Sums<TYPO> {
+    fn project(e: &Envelope<Added>, sql: &mut Sql) {
+        sql.exec(
+            "INSERT INTO sums (stream, total) VALUES ($1, $2)
+             ON CONFLICT (stream) DO UPDATE SET total = sums.total + excluded.total",
+            [e.stream.id.as_str().into(), e.event.n.into()],
+        );
+    }
+}
+
+impl<const TYPO: bool> RewriteOf<Tally> for Sums<TYPO> {
+    fn rewrite(old: &Envelope<Added>, _: Option<&Envelope<Added>>, sql: &mut Sql) {
+        let taken_out = match TYPO {
+            true => "UPDATE sums SET totl = totl - $2 WHERE stream = $1",
+            false => "UPDATE sums SET total = total - $2 WHERE stream = $1",
+        };
+        sql.exec(taken_out, [old.stream.id.as_str().into(), old.event.n.into()]);
+    }
+}
+
+fn summed<const TYPO: bool>() -> Model {
+    Model::builder("Test")
+        .aggregate::<Tally>(|a| a.handles::<Add>().deletable())
+        .projection::<Sums<TYPO>>(|p| p.of::<Tally>().rewrites::<Tally>())
+        .build()
+        .unwrap()
+}
+
+/// Postgres refuses a delete's batches: none is dead-lettered, and the breaker says that what they
+/// take out is still there. Once a build has the handler right, each applies, once.
+#[test]
+fn a_delete_postgres_refuses_waits_for_a_handler_it_takes() {
+    let _server = server();
+    let memory = Memory::new(summed::<true>());
+    for n in 1..=5 {
+        add(&memory, "a", n);
+    }
+    memory.settle().unwrap();
+    let delete =
+        RewriteRequest { id: "d1".into(), rewrite: DELETE_REWRITE.into(), input: json!(null) };
+    memory.rewrite(&Address::aggregate("Tally", "a"), &delete).unwrap();
+    memory.settle_for(60 * 60 * 1_000).unwrap();
+    let total = || rows(&memory, "SELECT total FROM sums WHERE stream = 'a'");
+    let open = || memory.projection_status("Sums").unwrap().open;
+    assert_eq!((dead(&memory, "a"), open(), total()), (0, 1, vec![json!({"total": 15})]));
+
+    memory.upgrade(summed::<false>());
+    memory.settle_for(6 * 60 * 1_000).unwrap();
+    assert_eq!((dead(&memory, "a"), open(), total()), (0, 0, vec![json!({"total": 0})]));
+}
+
 /// A view a rollback removes while a delete runs.
 struct Late;
 

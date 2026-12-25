@@ -19,10 +19,11 @@
 //! is told that an event dropped once, however many deletes it takes ([`DROPPED`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gesta_core::{
-    Address, Context, Control, DELETE_REWRITE, Json, KitError, LaneEvent, Message, Millis,
-    ObjectKind, Outgoing, Route, StoredEvent, StreamId, Target, fingerprint,
+    Address, Context, Control, DELETE_REWRITE, Json, KitError, LaneEvent, MadeFrom, Message,
+    Millis, ObjectKind, Outgoing, Recalled, Route, StoredEvent, StreamId, Target, fingerprint,
 };
 
 use super::reasons::{self, LEFT_OUT, NOT_DELETABLE, PANICKED, SEND_AGAIN};
@@ -1143,6 +1144,13 @@ impl Object {
                         seq: old.seq,
                         rewrite: active.fence().to_string(),
                         statements: fix.statements,
+                        made_from: Some(MadeFrom::Event {
+                            old: Box::new(old.clone()),
+                            new: new
+                                .copied()
+                                .filter(|new| !new.is_dropped())
+                                .map(|new| Box::new(new.clone())),
+                        }),
                     },
                 });
             }
@@ -1180,6 +1188,33 @@ impl Object {
             notices.extend(self.split_notice(&source, active, &target, entries, dropped)?);
         }
         Ok(notices)
+    }
+
+    /// Make a rewrite's batch in SQL lane `lane` again, by the handler this build has: the one that
+    /// made it can be what its database refuses. It keeps the statements it has if this build
+    /// cannot: the handler fails or panics, or the projection is gone or on another database.
+    pub(super) fn make_again(&self, lane: &str, message: &mut Message) -> Result<(), HostError> {
+        let Message::RewriteProject { projection, statements, made_from: Some(from), .. } = message
+        else {
+            return Ok(());
+        };
+        let kit = self.aggregate_kit()?;
+        if !kit.lane_projections(lane).contains(&projection.as_str()) {
+            return Ok(());
+        }
+        let key = self.address.key.as_str();
+        let made = catch_unwind(AssertUnwindSafe(|| match &*from {
+            MadeFrom::Event { old, new } => {
+                kit.rewrite_projection(projection, key, old, new.as_deref())
+            }
+            MadeFrom::Recall { name, input, through } => {
+                kit.recall_projection(projection, key, *through, &Recalled::new(name, input))
+            }
+        }));
+        if let Ok(Ok(sql)) = made {
+            *statements = sql.map(|sql| sql.statements).unwrap_or_default();
+        }
+        Ok(())
     }
 
     /// The projection batches and handler entries of this instance's events dead-lettered

@@ -111,7 +111,9 @@ held that the view [could not apply](/how-it-works/causal-parking/#an-event-the-
 
 What tells a view key of a [rewrite](/how-it-works/rewriting/#view-keys), and a
 [recall](/how-it-works/compaction/#recalls) to a view key or a keeper, are never dead-lettered. They
-are sent until taken: a lost one would leave data a rewrite was sent to erase.
+are sent until taken: a lost one would leave data a rewrite was sent to erase. So is a rewrite's batch
+to a D1 or Postgres projection
+([A batch the database refuses](/how-it-works/rewriting/#a-batch-the-database-refuses)).
 
 Calls between objects have a timeout (`GESTA_CALL_TIMEOUT_MS`, 10 s). A call with no answer is a
 retryable failure: the drain cannot know whether it landed, so it sends it again, and the target's
