@@ -1727,8 +1727,8 @@ impl Object {
 
     /// A delete's last transaction: every event at or below `through` goes (its rows; its
     /// segments, queued as garbage), the floor rises to `through`, the state is `initial()`
-    /// again, receipts and timers go, the holders of what it removed are forgotten, and so is the
-    /// instance's own subject. The version stays. Only a delete that told every consumer gets
+    /// again, receipts are blanked and timers go, the holders of what it removed are forgotten, and
+    /// so is the instance's own subject. The version stays. Only a delete that told every consumer gets
     /// here: any other keeps it all ([`Object::end_unfolded`]).
     fn finish_delete(
         &self,
@@ -1761,7 +1761,13 @@ impl Object {
             "DELETE FROM gesta_segment_sources WHERE log = ?1",
             &[events.into()],
         )?;
-        conn.exec("DELETE FROM gesta_receipts", &[])?;
+        // Each command id stays until its receipt would have been pruned, so a sender whose
+        // answer was lost does not apply the command again. Nothing that quotes the command does.
+        conn.exec(
+            "UPDATE gesta_receipts SET fingerprint = ?1, reply = 'null', token = '', parts = ''
+             WHERE fingerprint != ?1",
+            &[super::BLANKED.into()],
+        )?;
         conn.exec(
             "DELETE FROM gesta_outbox WHERE lane LIKE ?1",
             &[format!("{}%", super::TIMER).into()],

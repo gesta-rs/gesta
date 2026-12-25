@@ -6,8 +6,9 @@ use bank_domain::{
     Account, AccountEvent::*, AccountState, AccountSummary, Deposit, LEDGER, MIGRATIONS, Open,
     Summary, WELCOME_BONUS, definition_with_late_consumers,
 };
-use gesta_core::Model;
-use gesta_memory::{Memory, Story};
+use gesta_core::{Address, DELETE_REWRITE, Model, SendMeta};
+use gesta_host::{CommandRequest, CommandResponse, RewriteRequest};
+use gesta_memory::{Faults, Memory, Story};
 use serde_json::{Value, json};
 
 fn opened(owner: &str) -> bank_domain::AccountEvent {
@@ -568,4 +569,46 @@ mod sealed_searches {
         assert!(explored.schedules > 10, "{explored}");
     }
     // ANCHOR_END: seal-notes-search
+}
+
+/// The policy's deposit lands and its answer is lost. The account is deleted and opened again
+/// before the policy sends the deposit a second time: that one must not pay another bonus.
+#[test]
+fn a_deposit_sent_again_after_its_account_was_deleted_is_not_paid_twice() {
+    let account = Address::aggregate("Account", "x");
+    let open = |id: &str| CommandRequest {
+        command: "Open".into(),
+        payload: json!({ "owner": "ann" }),
+        meta: SendMeta { command_id: id.into(), ..SendMeta::default() },
+    };
+    let accepted = |memory: &Memory, id: &str| match memory.send(&account, &open(id)) {
+        Ok(CommandResponse::Accepted { .. }) => {}
+        other => panic!("{id}: {other:?}"),
+    };
+    let balance =
+        |memory: &Memory| memory.read(&account).expect("read").state["balance"].as_u64().unwrap();
+
+    let wrong: Vec<(u64, u64)> = (0..40)
+        .filter_map(|seed| {
+            let memory = Memory::new(late_bank());
+            memory.migrate(LEDGER.name(), MIGRATIONS).expect("migrate");
+            memory.set_faults(Faults { lose_ack: 0.3, seed, ..Faults::default() });
+            accepted(&memory, "open-1");
+            while balance(&memory) == 0 {
+                memory.settle_for(1).expect("settle");
+                memory.advance(1);
+            }
+            let delete = RewriteRequest {
+                rewrite: DELETE_REWRITE.into(),
+                input: Value::Null,
+                id: "delete-1".into(),
+            };
+            memory.rewrite(&account, &delete).expect("delete");
+            accepted(&memory, "open-2");
+            memory.settle().expect("settle");
+            let balance = balance(&memory);
+            (balance != WELCOME_BONUS).then_some((seed, balance))
+        })
+        .collect();
+    assert_eq!(wrong, [], "(seed, balance) of each account paid other than once");
 }

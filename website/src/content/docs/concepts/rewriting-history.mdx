@@ -64,7 +64,7 @@ order. Keys are plain ids, so erasing data never needs to change them.
 ```
 
 `.deletable()` allows deletes of an aggregate. A delete drops every event below a **floor** (no
-rows, no segments), resets the state to `initial()`, removes receipts and timers, and forgets the
+rows, no segments), resets the state to `initial()`, blanks receipts, removes timers, and forgets the
 aggregate's [own subject](/concepts/sealed-values/), so every box it sealed stops opening. The
 version stays: a later command starts from `initial()` at that version.
 
@@ -73,6 +73,21 @@ version stays: a later command starts from `initial()` at that version.
 
 The deleted account opens again, from `initial()`, its version going on from 3. Its view and its
 rows in the ledger start over.
+
+### A command sent again after a delete
+
+A command id still applies once. A delete removes each receipt's reply, fingerprint and token, and
+keeps its command id until the receipt's retention window ends (30 days by default). A command or
+decision sent again under that id applies nothing:
+
+- a client hears `410` `ReceiptDeleted`: the command was applied, and its reply is gone. To act on
+  the instance again, send a new id;
+- a policy's or timer's command counts as delivered;
+- a saga's is [dead-lettered](/concepts/sagas/#each-outcome-is-heard-once) without its payload, and
+  the saga hears neither a reply nor a rejection.
+
+An id that quotes personal data stays for that window, and in the view keys that hold the dropped
+events. Use random ids.
 
 ## Projections declare a handler
 
@@ -137,7 +152,8 @@ Out of reach:
 
 - policies and sagas: what they did has happened, and a saga's state needs a rewrite of its own;
 - queue messages already sent;
-- receipts' replies, until their retention window ends (a delete removes them at once);
+- receipts' replies, until their retention window ends (a delete removes them at once, and
+  [keeps the command ids](#a-command-sent-again-after-a-delete));
 - Durable Object point-in-time recovery and D1 Time Travel, which can restore a database to a
   moment before the rewrite for up to 30 days;
 - the bytes of deleted and replaced rows, which SQLite leaves in a file's unused space until it

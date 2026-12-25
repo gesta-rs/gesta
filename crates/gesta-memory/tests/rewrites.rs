@@ -1072,7 +1072,7 @@ fn ledger_value(memory: &Memory, sql: &str) -> Json {
 }
 
 /// A delete drops every event below a floor: no rows, no segments (each deleted from the
-/// archive), the state back to `initial()`, receipts and timers gone, the ledger's own subject
+/// archive), the state back to `initial()`, receipts blanked, timers gone, the ledger's own subject
 /// forgotten. The version is kept, and the history reads as dropped events up to the floor.
 #[test]
 fn a_delete_drops_every_event_below_a_floor_and_keeps_the_version() {
@@ -1101,7 +1101,10 @@ fn a_delete_drops_every_event_below_a_floor_and_keeps_the_version() {
     let keys = memory.archive_keys();
     assert!(segments.iter().all(|segment| !keys.contains(&segment.key)), "{keys:?}");
     assert_eq!(ledger_value(&memory, "SELECT COUNT(*) FROM gesta_events"), json!(0));
-    assert_eq!(ledger_value(&memory, "SELECT COUNT(*) FROM gesta_receipts"), json!(0));
+    let blanked = "SELECT COUNT(*) FROM gesta_receipts
+         WHERE fingerprint = '' AND reply = 'null' AND token = '' AND parts = ''";
+    assert_eq!(ledger_value(&memory, blanked), json!(25), "only the command ids are left");
+    assert_eq!(ledger_value(&memory, "SELECT COUNT(*) FROM gesta_receipts"), json!(25));
     assert_eq!(ledger_value(&memory, "SELECT floor FROM gesta_meta"), json!(25));
     let timers = "SELECT COUNT(*) FROM gesta_outbox WHERE lane LIKE '~timer:%'";
     assert_eq!(ledger_value(&memory, timers), json!(0));
@@ -1116,9 +1119,11 @@ fn a_delete_drops_every_event_below_a_floor_and_keeps_the_version() {
     memory.advance(120_000);
     memory.settle().unwrap();
     assert_eq!(memory.read(&ledger("a")).unwrap().version, 25, "the timer never fired");
-    memory.send(&ledger("a"), &note("1", "again")).unwrap();
+    let resent = memory.send(&ledger("a"), &note("1", "plain 1")).unwrap_err();
+    assert!(matches!(resent, HostError::ReceiptDeleted { .. }), "{resent:?}");
+    memory.send(&ledger("a"), &note("26", "again")).unwrap();
     let read = memory.read(&ledger("a")).unwrap();
-    assert_eq!((read.state, read.version), (json!(1), 26), "a receipt's id is free again");
+    assert_eq!((read.state, read.version), (json!(1), 26));
     assert_eq!(texts(&memory, "a")[25], json!("again"));
 }
 

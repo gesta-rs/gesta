@@ -365,7 +365,8 @@ pub(crate) const STATEMENTS: &[(TableGroup, &str)] = &[
     )",
     ),
     // Aggregates: accepted commands by id, so a resend returns the original receipt (and its
-    // consistency token). Pruned after the retention window.
+    // consistency token). Pruned after the retention window. A delete keeps the id, the version
+    // and the times, and blanks the rest: a blank `fingerprint` answers `ReceiptDeleted`.
     (
         TableGroup::Log,
         "CREATE TABLE IF NOT EXISTS gesta_receipts (

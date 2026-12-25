@@ -366,11 +366,11 @@ impl Inner {
         let participants = decision::participants_at(&model, &limits, &request, name)?;
         let response = if self.stepwise {
             let again = HostError::Held { object: name.into() };
-            self.decide_hold(&request, name, &participants, None, causes.clone(), again)?
+            self.decide_hold(&request, name, &participants, None, causes.clone(), again)
         } else {
             let calls = Calls::new(self, name, &request, None, causes.clone());
             let driven = decision::drive(&model, &limits, &request, &calls);
-            projections::ready(driven).unwrap_or_else(|| Err(calls.ended()))?
+            projections::ready(driven).unwrap_or_else(|| Err(calls.ended()))
         };
         decision::note(&model, &request, response)
     }
