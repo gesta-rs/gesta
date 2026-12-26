@@ -316,6 +316,9 @@ fake account and the real one. [Record](milestones/m24-1-workers-api.md).
 Sealed state under AWS KMS, Google Cloud KMS and HashiCorp Vault keys, Vault and Secrets Manager
 sources, and OIDC sign-in. [Record](milestones/m26-secrets-and-key-wrappers.md).
 
+**M27: Independent infrastructure state** — ✅ done 2026-12-26.
+Stacks choose state backends separately from providers. [Record](milestones/m27-independent-state.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -364,20 +367,6 @@ values (M17's recorded references read only a prior run). Local state keeps no h
 - **A version log for local state**, so `state history` and `state restore` work without a remote
   store.
 - Verification: the engine's crash and fault suites over each.
-
-**M27: Independent infrastructure state** — implemented locally, release and live verification pending.
-[Record](milestones/m27-independent-state.md).
-
-*Why.* A stack should be able to use a remote store without installing Cloudflare providers, and
-deploy Cloudflare resources without installing the state Worker tooling.
-
-- Move the HTTP client to `gesta-state-client`. Keep the protocol in `gesta-state`. Put account
-  discovery and the state Worker's lifecycle in `gesta-state-cloudflare`.
-- Let a program register store resolvers and commands independently of resource providers. Keep
-  local state built in. Preserve existing selectors, sealed stages, leases and moved markers.
-- Verification: build both combinations above outside the workspace. Run the store fault suites
-  and open an existing stage with both clients against the same Worker, without migrating it.
-- [Design](https://github.com/gesta-rs/gesta/blob/main/docs/superpowers/specs/2026-12-25-m27-independent-state-design.md).
 
 **M28: Independent application deployment** — planned.
 

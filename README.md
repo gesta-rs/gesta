@@ -9,6 +9,7 @@ Workers serve the HTTP API. The Cloudflare provider uses the
 Inspired by [Alchemy](https://alchemy.run).
 
 > **Status: pre-alpha.** Gesta 0.5.0 uses [gesta-iac 0.4.0](https://crates.io/crates/gesta-iac/0.4.0).
+> [Independent infrastructure state](docs/milestones/m27-independent-state.md) passed live verification.
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 

@@ -1,6 +1,6 @@
 # M27: Independent infrastructure state
 
-Local verification, 2026-12-25. Publication and the real-account run are pending.
+Done 2026-12-26. Released in Gesta 0.5.0.
 Design: `docs/superpowers/specs/2026-12-25-m27-independent-state-design.md`.
 
 A stack chooses its providers and its store separately. Local files need no registration.
@@ -45,10 +45,31 @@ Both mutations ran in isolated copies. The unmodified guards passed both tests.
 
 ## Release and live verification
 
-The first staged consumers used the engine's packaged archive in a local registry. The workspace
-and all four external providers now resolve `gesta-iac` 0.4.0 from crates.io. Publish the external
-providers on their 0.2 line. Bootstrap the two new packages and configure Trusted Publishing
-before the shared 0.5 release.
+The first staged consumers used a local registry. The released consumers used `gesta-iac`
+0.4.0 from crates.io. The four external providers shipped as 0.2.0. The release workflow
+verified all 12 Gesta 0.5.0 checksums and built the external project from crates.io.
 
-The live run still needs approval and a local row measurement. Use an isolated store, check
-that destroy refuses an occupied stage, and remove the store only after its stages are empty.
+The local budget rehearsal used Rust 1.93.1, nightly 1.102.0 (2026-12-10), worker-build 0.9.0
+and Wrangler 4.177.0. Under `wrangler dev`, two sealed stages with 24 generated secrets each
+wrote 1,509 Durable Object rows across 232 logged calls. This included repeat deploys, plans,
+output reads, ops references and teardown. The fixture exercised the state Worker without
+provisioning Cloudflare resources.
+
+On Cloudflare, the first `state init` uploaded the Worker and reached the version endpoint,
+but `GET /v1/stages` returned 404. `state list` then succeeded. Repeating `state init` with
+the same name and token succeeded. In 0.5.0 the readiness loop retried the version probe
+but not the inventory request.
+
+The bank and ops deployed to that store. Plans reported 9 and 1 unchanged resources.
+Ops read the bank's URL and sealed access key. The bank returned HTTP 200 with the key
+and 401 without it. `state destroy --yes` refused to delete the occupied store.
+The inventory still showed 9 bank rows and 1 ops row.
+
+Account usage started at zero. Before teardown the bank reported 28 D1 rows written.
+Before and after store deletion, account usage showed 32 D1 rows and zero Durable Object
+rows written. Analytics lag and drop deleted namespaces. The reported zero is not a
+measurement of the store's writes. Count the local rehearsal against the day's budget.
+
+Ops was destroyed first, then the bank after unprotecting its archive. Both stages had
+zero rows before store deletion. The final API inventory found no matching Workers, D1
+databases, queues, R2 buckets, KV namespaces, custom domains or routes.
