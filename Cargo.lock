@@ -1127,6 +1127,8 @@ dependencies = [
 [[package]]
 name = "gesta-iac"
 version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7d67f875642de208c514d57a48b65fb679afd268cc2fb3fcaf9d1dbc229de36"
 dependencies = [
  "argon2",
  "base64 0.23.1",

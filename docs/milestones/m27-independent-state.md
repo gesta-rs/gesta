@@ -45,10 +45,10 @@ Both mutations ran in isolated copies. The unmodified guards passed both tests.
 
 ## Release and live verification
 
-Local builds used the sibling engine checkout. The staged consumers used its packaged archive
-in a local registry. Publish `gesta-iac` 0.4 first, then the external providers on their 0.2
-line. Refresh the lockfiles against the published engine. Bootstrap the two new packages and
-configure Trusted Publishing before the shared 0.5 release.
+The first staged consumers used the engine's packaged archive in a local registry. The workspace
+and all four external providers now resolve `gesta-iac` 0.4.0 from crates.io. Publish the external
+providers on their 0.2 line. Bootstrap the two new packages and configure Trusted Publishing
+before the shared 0.5 release.
 
 The live run still needs approval and a local row measurement. Use an isolated store, check
 that destroy refuses an occupied stage, and remove the store only after its stages are empty.
