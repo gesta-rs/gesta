@@ -81,12 +81,12 @@
 use std::process::ExitCode;
 
 use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
+use gesta_deploy_cloudflare::{COMPATIBILITY_DATE, DomainWorker, Runner};
 use gesta_iac::secrets::DotEnv;
 use gesta_iac::{GeneratedSecret, Input, Secret, Stack};
 use gesta_iac_cloudflare::{
-    BuildOptions, COMPATIBILITY_DATE, ConsumerSettings, CustomDomain, D1Database, DomainWorker,
-    Hyperdrive, Module, Queue, QueueConsumer, R2Bucket, Runner, SecretsStore, StoreSecret,
-    WorkerScript,
+    BuildOptions, ConsumerSettings, CustomDomain, D1Database, Hyperdrive, Module, Queue,
+    QueueConsumer, R2Bucket, SecretsStore, StoreSecret, WorkerScript,
 };
 
 const WORKER_CRATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../bank-worker");
@@ -98,15 +98,6 @@ const RECORDER_JS: &str = include_str!("../recorder/index.js");
 const LOCAL_RECORDER: &str = "http://127.0.0.1:8789";
 
 fn bank(stack: &mut Stack) {
-    let model = match bank_domain::definition() {
-        Ok(model) => model,
-        Err(errors) => {
-            for error in errors {
-                stack.error(format!("bank model: {error}"));
-            }
-            return;
-        }
-    };
     // ANCHOR: ledger-and-alerts
     let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
     let alerts = stack.add("alerts", Queue::default());
@@ -170,6 +161,16 @@ fn bank(stack: &mut Stack) {
     if pg.is_some() && !features.iter().any(|f| f == "postgres") {
         features.push("postgres".into());
     }
+    let builder = bank_domain::builder_with_postgres(features.iter().any(|f| f == "postgres"));
+    let model = match builder.build() {
+        Ok(model) => model,
+        Err(errors) => {
+            for error in errors {
+                stack.error(format!("bank model: {error}"));
+            }
+            return;
+        }
+    };
     let mut worker = DomainWorker::build(model.manifest(), WORKER_CRATE)
         .build_options(BuildOptions { features, ..BuildOptions::default() })
         // ANCHOR_END: build-features

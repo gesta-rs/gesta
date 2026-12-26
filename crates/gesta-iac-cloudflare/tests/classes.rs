@@ -3,12 +3,9 @@
 
 mod support;
 
-use gesta_core::{Manifest, RequiredBinding};
 use gesta_iac::{Action, Error, Plan, PlanOptions, Stack};
-use gesta_iac_cloudflare::{
-    ALIAS_MODULE, Bundle, ClassRecord, DomainWorker, Module, WorkerScript, WorkerScriptAttrs,
-};
-use serde_json::{Value as Json, json};
+use gesta_iac_cloudflare::{ALIAS_MODULE, ClassRecord, Module, WorkerScript, WorkerScriptAttrs};
+use serde_json::json;
 use support::*;
 
 /// Plans `program` without applying it.
@@ -20,12 +17,6 @@ fn plan_only(world: &World, program: &dyn Fn(&mut Stack)) -> Result<Plan, Error>
         program(&mut stack);
         session.plan_with_options(&stack, &[], PlanOptions::default()).await
     })
-}
-
-/// The detail lines of the step for `fqn`.
-fn details<'a>(plan: &'a Plan, fqn: &str) -> Vec<&'a str> {
-    let step = plan.steps().iter().find(|s| s.fqn == fqn).unwrap();
-    step.details.iter().map(|d| d.text.as_str()).collect()
 }
 
 fn action(plan: &Plan, fqn: &str) -> Action {
@@ -352,99 +343,4 @@ Plan for app/test:
     };
     deploy(&world, &again);
     assert_eq!(world.cloud.namespace_of(&shop, "Widget"), Some(widget));
-}
-
-fn renamed_manifest() -> Manifest {
-    Manifest {
-        model: "Test".into(),
-        class_name: "NewDomain".into(),
-        binding: "DOMAIN".into(),
-        wire_rev: 1,
-        aggregates: Vec::new(),
-        views: Vec::new(),
-        policies: Vec::new(),
-        projections: Vec::new(),
-        bindings: Vec::<RequiredBinding>::new(),
-        vault: None,
-    }
-}
-
-fn bundle(class: &str) -> Bundle {
-    let code = format!("class Be {{}}\nconst Je = {{}};\nexport{{Be as {class},Je as default}};");
-    Bundle {
-        main_module: "index.js".into(),
-        modules: vec![Module::text("index.js", code)],
-        exports: vec![class.to_owned()],
-    }
-}
-
-#[test]
-fn a_domain_worker_renamed_from_uploads_the_alias_and_points_its_binding_right_at_each_step() {
-    let world = World::default();
-    let mut old = renamed_manifest();
-    old.class_name = "OldDomain".into();
-    deploy(&world, &|stack: &mut Stack| {
-        DomainWorker::from_bundle(old.clone(), bundle("OldDomain"))
-            .secret("GESTA_TOKEN_KEY", token_key())
-            .add(stack, "api");
-    });
-    let renamed = |stack: &mut Stack| {
-        DomainWorker::from_bundle(renamed_manifest(), bundle("NewDomain"))
-            .secret("GESTA_TOKEN_KEY", token_key())
-            .renamed_from("OldDomain")
-            .add(stack, "api");
-    };
-    let domain = |world: &World| -> Json {
-        script(world, "app-test-api").bindings.into_iter().find(|b| b["name"] == "DOMAIN").unwrap()
-    };
-
-    let plan = deploy(&world, &renamed);
-    assert_eq!(details(&plan, "api"), ["class OldDomain → NewDomain: rename, step 1 of 3 (alias)"]);
-    assert_eq!(script(&world, "app-test-api").main, ALIAS_MODULE);
-    assert_eq!(domain(&world)["class_name"], "OldDomain");
-
-    deploy(&world, &renamed);
-    assert_eq!(domain(&world)["class_name"], "NewDomain");
-    deploy(&world, &renamed);
-    assert_eq!(script(&world, "app-test-api").main, "index.js");
-    assert_eq!(domain(&world)["class_name"], "NewDomain");
-    let name = world.cloud.script_named("app-test-api");
-    let namespace =
-        world.cloud.namespaces.borrow().all.values().find(|n| n.script == name).cloned().unwrap();
-    assert_eq!(
-        (namespace.class.as_str(), namespace.born.ends_with(".OldDomain")),
-        ("NewDomain", true)
-    );
-}
-
-#[test]
-fn a_domain_worker_received_from_expects_its_class_before_binding_it() {
-    let world = World::default();
-    let old = |stack: &mut Stack| {
-        let code = "export class NewDomain {}\nexport default {}\n";
-        let old = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
-            .durable_object("DOMAIN", "NewDomain");
-        stack.add("old", old);
-    };
-    deploy(&world, &old);
-    let moving = |stack: &mut Stack| {
-        let api = stack.handle::<WorkerScript>("api");
-        let code = "export class NewDomain {}\nexport default {}\n";
-        let source = WorkerScript::new(Module::text("index.js", code), "2026-11-01")
-            .durable_object("DOMAIN", "NewDomain")
-            .transfer_class("NewDomain", &api);
-        let source = stack.add("old", source);
-        DomainWorker::from_bundle(renamed_manifest(), bundle("NewDomain"))
-            .secret("GESTA_TOKEN_KEY", token_key())
-            .received_from(&source)
-            .add(stack, "api");
-    };
-    let plan = deploy(&world, &moving);
-    assert_eq!(details(&plan, "api"), ["class NewDomain ← old: transfer, step 1 of 3 (expect it)"]);
-    assert!(!script(&world, "app-test-api").bindings.iter().any(|b| b["name"] == "DOMAIN"));
-    deploy(&world, &moving);
-    deploy(&world, &moving);
-    let api = world.cloud.script_named("app-test-api");
-    assert!(world.cloud.namespace_of(&api, "NewDomain").is_some());
-    assert!(script(&world, "app-test-api").bindings.iter().any(|b| b["name"] == "DOMAIN"));
 }

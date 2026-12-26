@@ -5,8 +5,8 @@
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Control, Counts, Cx, Envelope, Event, Handles, Json,
-    Message, Migration, Model, Projection, ProjectionOf, Report, SendMeta, Sql, View, ViewOf,
-    bindings::{D1, R2},
+    Message, Model, Projection, ProjectionOf, Report, SendMeta, Sql, View, ViewOf,
+    bindings::{BlobStore, Sqlite},
     directory::{self, Shape},
 };
 use gesta_host::{
@@ -14,6 +14,7 @@ use gesta_host::{
     SqlConn, SqlValue, Token,
 };
 use gesta_memory::{ArchiveFaults, Bounds, Crash, Explorer, Limits, Memory, SqliteConn, World};
+use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -85,8 +86,8 @@ impl ViewOf<Counter> for Trail {
     }
 }
 
-const DB: Binding<D1> = Binding::new("DB");
-const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+const DB: Binding<Sqlite> = Binding::new("DB");
+const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 
 /// One row per event: the primary key refuses a second application.
 const MIGRATIONS: &[Migration] = &[Migration {
@@ -99,8 +100,8 @@ struct Adds;
 
 impl Projection for Adds {
     const NAME: &'static str = "Adds";
-    type Database = D1;
-    const DATABASE: Binding<D1> = DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = DB;
 }
 
 impl ProjectionOf<Counter> for Adds {
@@ -211,6 +212,24 @@ fn history(archive: bool, limits: Limits, counters: &[(&str, u64)]) -> Memory {
     }
     memory.settle().unwrap();
     memory
+}
+
+#[test]
+fn pending_d1_lane_applies_its_stored_statement_after_upgrade() {
+    let memory = Memory::new(consumers(false));
+    memory.migrate("DB", MIGRATIONS).unwrap();
+    adds(&memory, "a", [1]);
+    // The old projection wrote 17, not what projecting the event again would produce.
+    let pending = r#"UPDATE gesta_outbox SET body = '{
+        "type":"project","projection":"Adds","source":{"aggregate":"Counter","id":"a"},
+        "seq":1,"statements":[{
+            "sql":"INSERT INTO adds (counter, seq, n) VALUES (?1, ?2, ?3)","params":["a",1,17]
+        }]}' WHERE lane = 'd1:DB' AND target = 'd1:DB'"#;
+    memory.object_query(&counter("a"), pending).unwrap();
+    memory.upgrade(consumers(false));
+    memory.settle().unwrap();
+    assert_eq!(projected(&memory, "a"), [17]);
+    assert!(memory.dead_letters(&counter("a")).unwrap().is_empty());
 }
 
 #[test]

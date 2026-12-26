@@ -37,8 +37,11 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   Publishing. It tags the release only after verifying the checksums and testing an external project.
 - **The IaC engine and external providers publish independently** (2026-12-25). Each provider
   requires one compatible line of `gesta-iac` from crates.io. Release engine changes first.
-  `gesta-iac-cloudflare` stays here because it reads the model manifest. `gesta-state-cloudflare`
-  builds the state Worker at its own exact version.
+  `gesta-state-cloudflare` builds the state Worker at its own exact version.
+- **Application deployment is separate from the provider** (2026-12-26). `gesta-deploy` checks
+  logical requirements and speaks the admin protocol. `gesta-deploy-cloudflare` maps a model to
+  `Cloudflare.WorkerScript` and guards its deployment. The generic provider rejects a guarded
+  Worker without its guard, including on recovery. The state Worker needs neither application crate.
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first, with `GESTA_ROW_LOG`,
   and read back with `usage` before its stage is destroyed. A day's runs stay at or under 50,000
@@ -124,6 +127,9 @@ Each names the milestone that made it. Its record and spec give the reasons in f
 - **A native engine over the REST API** (M3, M4). Resources, providers, stacks and state are Rust, and
   wrangler runs only `dev`. The infra program links the domain crate and reads its manifest, so a
   missing binding or class fails at plan time.
+- **One Worker provider** (M28). Models name logical bindings. The deployment target maps them
+  to Cloudflare resources and installs a guard. Without it the provider refuses guarded Workers,
+  including previous versions held for recovery. Plain Workers need no model.
 - **State is written ahead** (M3). Each resource's row is written before every provider call, so an
   interrupted run resumes. The crash suites crash the store at every write.
 - **The plan is a ceiling** (M3). The apply diffs again with every value known and may do less than
@@ -319,6 +325,9 @@ sources, and OIDC sign-in. [Record](milestones/m26-secrets-and-key-wrappers.md).
 **M27: Independent infrastructure state** — ✅ done 2026-12-26.
 Stacks choose state backends separately from providers. [Record](milestones/m27-independent-state.md).
 
+**M28: Independent application deployment** — ✅ done 2026-12-26.
+Plain Workers and models share a provider without sharing a domain dependency. [Record](milestones/m28-independent-application-deployment.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -367,20 +376,6 @@ values (M17's recorded references read only a prior run). Local state keeps no h
 - **A version log for local state**, so `state history` and `state restore` work without a remote
   store.
 - Verification: the engine's crash and fault suites over each.
-
-**M28: Independent application deployment** — planned.
-
-*Why.* Another actor framework should be able to deploy a Worker without depending on Gesta's
-domain model. A Gesta model should ask for Postgres without specifying Hyperdrive.
-
-- Describe logical requirements in the model, including SQL dialects. Let a deployment target
-  bind them to resources and validate them before apply.
-- Move `DomainWorker`, typed bindings and model safeguards to `gesta-deploy-cloudflare`. Keep
-  vault and signing checks on apply and resume. Remove `gesta-core` from `gesta-iac-cloudflare`.
-- Separate application administration in `gesta-deploy` from endpoint discovery, object inventory
-  and the target's local development command.
-- Verification: deploy a non-Gesta Durable Object and the bank. Plan against an existing bank
-  stage without replacing resources. Exercise class migrations, token keys and root retirement.
 
 **M29: Portable object host contracts** — planned.
 

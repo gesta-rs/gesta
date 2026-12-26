@@ -7,7 +7,7 @@ mod jars;
 
 use gesta_core::{
     Binding, Envelope, Model, Projection, ProjectionOf, RecallOf, Recalled, RewriteOf, Sql,
-    StreamId, bindings::D1,
+    StreamId, bindings::Sqlite,
 };
 use gesta_host::{
     Change, ItemOutcome, Lane, LaneReport, Note, Object, ProjectionStatus, RewriteRequest,
@@ -33,8 +33,8 @@ struct Secrets<const HOW: u8>;
 
 impl<const HOW: u8> Projection for Secrets<HOW> {
     const NAME: &'static str = "Secrets";
-    type Database = D1;
-    const DATABASE: Binding<D1> = jars::DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = jars::DB;
 }
 
 fn is_secret(event: Option<&Envelope<Jarred>>) -> i64 {

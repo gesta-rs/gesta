@@ -17,8 +17,9 @@ Policies enqueue messages to it, and a Worker reads them through a
 `Queue::default()` derives the queue's name from the stack, stage and id. `Queue::named("alerts")`
 fixes it instead; queue names are unique per account.
 
-`.queue(ALERTS, &alerts)` binds the queue to a Worker by name, as a producer. `ALERTS` is the
-model's `Binding<Queue<Alert>>`; any queue binding fits, whatever its message type.
+`.queue("ALERTS", &alerts)` binds the queue to a Worker by name, as a producer.
+On a `DomainWorker`, use `.queue(ALERTS, &alerts)` with the model's `Binding<Queue<Alert>>`.
+The message type constrains what the policy can send.
 
 ## Props
 

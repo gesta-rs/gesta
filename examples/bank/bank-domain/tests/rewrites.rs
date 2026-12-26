@@ -203,9 +203,10 @@ mod plain {
 #[cfg(feature = "sealed-notes")]
 mod sealed {
     use bank_domain::SealNotes;
-    use gesta_core::{Migration, Sealed};
+    use gesta_core::Sealed;
     use gesta_host::Revealed;
     use gesta_memory::Limits;
+    use gesta_sqlite_migrations::Migration;
 
     use super::*;
 

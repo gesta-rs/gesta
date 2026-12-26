@@ -130,3 +130,9 @@ object's internals. `backfill` and `backfill_status` start and follow a
 [rewrite run](/concepts/rewriting-history/#over-every-instance-a-run). `touch` wakes objects by their
 Durable Object ids. The
 [HTTP API](/reference/http-api/) lists every route.
+
+For a native command-line client without Cloudflare or IaC state, pass the arguments after the
+program name and an optional bearer key to
+[`gesta_deploy::admin::run`](/api/gesta_deploy/admin/fn.run.html). Include `--url` to select
+the application. `directory seed` and `vault inventory` also need object enumeration, so use
+a deployment target for those commands. See the [command line](/reference/cli/#backfill).

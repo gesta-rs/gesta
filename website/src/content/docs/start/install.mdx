@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-The seat booking example uses [Gesta 0.5.0 from crates.io](https://crates.io/crates/gesta-core/0.5.0).
+The seat booking example uses [Gesta 0.6.0 from crates.io](https://crates.io/crates/gesta-core/0.6.0).
 With stable Rust 1.91 or later, you can [start a project](#start-a-project) and
 [test it in memory](#test-in-memory) without cloning Gesta.
 
@@ -56,12 +56,12 @@ Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.5.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.5.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.6.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.6.0/examples/first-project
 ```
 
 This extracts only `examples/first-project/` from the
-[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.5.0).
+[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.6.0).
 Run the remaining commands from `booking`, the root of your new Cargo workspace.
 
 ## Registry dependencies
@@ -70,11 +70,13 @@ Run the remaining commands from `booking`, the root of your new Cargo workspace.
 ```
 
 The workspace pins the crates from the Gesta repository to one release. The infrastructure
-engine, [`gesta-iac`](https://github.com/gesta-rs/gesta-iac), has its own releases. Use 0.4.0, the
+engine, [`gesta-iac`](https://github.com/gesta-rs/gesta-iac), has its own releases. Use 0.4.1, the
 [same engine version as the Cloudflare providers](/infrastructure/stacks-and-resources/#providers-in-other-crates).
 
 `first-domain` is local to your project. The Worker and the native infra program both use it.
-Only the domain's tests need `gesta-memory`.
+Only the domain's tests need `gesta-memory`. Keep `gesta-deploy-cloudflare` in the native
+infra program. It supplies `Runner` and `DomainWorker`. A stack of plain Workers can use
+[`gesta-iac-cloudflare` alone](/infrastructure/stacks-and-resources/#the-program).
 
 ## Book a seat
 

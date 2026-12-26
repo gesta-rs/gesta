@@ -23,7 +23,7 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 base64 = { workspace = true }
 futures-util = { workspace = true }
-gesta-core = { workspace = true }
+gesta-sqlite-migrations = { workspace = true }
 gesta-state = { workspace = true, features = ["rusqlite"] }
 pollster = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

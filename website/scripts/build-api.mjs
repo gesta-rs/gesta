@@ -10,6 +10,7 @@ import { ROOT } from "../plugins/snippets.mjs";
 
 export const CRATES = [
   "gesta-core",
+  "gesta-sqlite-migrations",
   "gesta-macros",
   "gesta-host",
   "gesta-memory",
@@ -18,6 +19,8 @@ export const CRATES = [
   "gesta-cloudflare",
   "gesta-iac", // Include the registry dependency explicitly so /api/gesta_iac/ stays local.
   "gesta-iac-cloudflare",
+  "gesta-deploy",
+  "gesta-deploy-cloudflare",
   "gesta-state",
   "gesta-state-client",
   "gesta-state-cloudflare",

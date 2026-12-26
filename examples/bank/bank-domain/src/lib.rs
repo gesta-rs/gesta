@@ -39,17 +39,17 @@
 
 use gesta_core::{
     Command, Compaction, CompactionBuilder, Cx, Decision, DecisionCx, DefinitionError, Effects,
-    Envelope, Event, Handler, Involves, Keys, Migration, Millis, Model, ModelBuilder, Policy,
-    PolicyOf, Projection, ProjectionOf, Queued, Reads, RecallOf, Recalled, Records, RewriteOf,
-    RollUp, Sealed, Sql, SqlArg, Statement, Steps, StreamId, Subject, Vault, View, ViewOf, When,
-    aggregate,
-    bindings::{Binding, D1, Queue, R2, StoreSecret},
+    Envelope, Event, Handler, Involves, Keys, Millis, Model, ModelBuilder, Policy, PolicyOf,
+    Projection, ProjectionOf, Queued, Reads, RecallOf, Recalled, Records, RewriteOf, RollUp,
+    Sealed, Sql, SqlArg, Statement, Steps, StreamId, Subject, Vault, View, ViewOf, When, aggregate,
+    bindings::{Binding, BlobStore, Queue, Secret, Sqlite},
     saga,
 };
 use gesta_host::{
     fetch::{Fetch, HttpHandler},
     handlers::Handlers,
 };
+use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: revision
@@ -878,10 +878,10 @@ pub fn record_alert(alert: &Queued<Alert>) -> Statement {
 
 // ANCHOR: ledger
 /// The bank's D1 database: the [`Accounts`] projection and the alerts the Worker records.
-pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
+pub const LEDGER: Binding<Sqlite> = Binding::new("LEDGER");
 
 /// The ledger's schema, applied by the deployment (and by `wrangler d1 migrations apply`).
-pub const MIGRATIONS: &[Migration] = gesta_core::migrations!(
+pub const MIGRATIONS: &[Migration] = gesta_sqlite_migrations::migrations!(
     "../migrations",
     "0001_accounts.sql",
     "0002_alerts.sql",
@@ -897,8 +897,8 @@ pub struct Accounts;
 
 impl Projection for Accounts {
     const NAME: &'static str = "Accounts";
-    type Database = D1;
-    const DATABASE: Binding<D1> = LEDGER;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = LEDGER;
 }
 
 impl ProjectionOf<Account> for Accounts {
@@ -1067,10 +1067,8 @@ pub const PG: Binding<gesta_core::bindings::Postgres> = Binding::new("PG");
 
 /// Every account in Postgres: [`Accounts`]'s rows, applied exactly once through the same fence
 /// as D1. Its table is made the first time a batch finds it missing.
-#[cfg(feature = "postgres")]
 pub struct PgAccounts;
 
-#[cfg(feature = "postgres")]
 impl Projection for PgAccounts {
     const NAME: &'static str = "PgAccounts";
     type Database = gesta_core::bindings::Postgres;
@@ -1081,7 +1079,6 @@ impl Projection for PgAccounts {
            balance BIGINT NOT NULL DEFAULT 0, transactions BIGINT NOT NULL DEFAULT 0)"];
 }
 
-#[cfg(feature = "postgres")]
 impl ProjectionOf<Account> for PgAccounts {
     fn project(e: &Envelope<AccountEvent>, sql: &mut Sql) {
         let id = e.stream.id.as_str();
@@ -1112,7 +1109,6 @@ impl ProjectionOf<Account> for PgAccounts {
 
 /// As [`Accounts`]'s: a deleted opening or roll-up takes the row; any other event moves the row
 /// by what its new version moves less what the old one did.
-#[cfg(feature = "postgres")]
 impl RewriteOf<Account> for PgAccounts {
     fn rewrite(old: &Envelope<AccountEvent>, new: Option<&Envelope<AccountEvent>>, sql: &mut Sql) {
         let id = old.stream.id.as_str();
@@ -1140,7 +1136,6 @@ impl RewriteOf<Account> for PgAccounts {
 }
 
 /// As [`Accounts`]'s: a delete takes the row.
-#[cfg(feature = "postgres")]
 impl RecallOf<Account> for PgAccounts {
     fn recall(stream: &StreamId, _through: u64, what: &Recalled<'_>, sql: &mut Sql) {
         if *what == Recalled::Delete {
@@ -1149,12 +1144,14 @@ impl RecallOf<Account> for PgAccounts {
     }
 }
 
-/// A bank with [`PgAccounts`] (the `postgres` feature), or the bank as it is.
-pub fn postgres(bank: ModelBuilder) -> ModelBuilder {
-    #[cfg(feature = "postgres")]
-    let bank = bank
-        .projection::<PgAccounts>(|p| p.of::<Account>().rewrites::<Account>().recalls::<Account>());
-    bank
+fn postgres(bank: ModelBuilder, enabled: bool) -> ModelBuilder {
+    if enabled {
+        bank.projection::<PgAccounts>(|p| {
+            p.of::<Account>().rewrites::<Account>().recalls::<Account>()
+        })
+    } else {
+        bank
+    }
 }
 // ANCHOR_END: pg-accounts
 
@@ -1434,22 +1431,22 @@ impl ViewOf<Account> for Payments {
 // ANCHOR: archive-binding
 /// Where accounts' old events and views' old inboxes go once there are enough of them: the
 /// bank's whole history stays readable while each object keeps only a recent tail.
-pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+pub const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 // ANCHOR_END: archive-binding
 
 // ANCHOR: access-key-binding
 /// The key every request to a deployed bank carries. `bank-infra` binds it as a Worker secret,
 /// or from the account's Secrets Store; `bank-worker` reads it either way.
-pub const ACCESS_KEY: Binding<StoreSecret> = Binding::new("BANK_ACCESS_KEY");
+pub const ACCESS_KEY: Binding<Secret> = Binding::new("BANK_ACCESS_KEY");
 // ANCHOR_END: access-key-binding
 
 // ANCHOR: vault-root
 /// The vault's root key: 32 bytes of base64url, from a Worker secret or Secrets Store. It wraps
 /// the data key of every owner and account that seals a value.
-pub const VAULT_ROOT: Binding<StoreSecret> = Binding::new("BANK_VAULT_ROOT");
+pub const VAULT_ROOT: Binding<Secret> = Binding::new("BANK_VAULT_ROOT");
 /// The other root during the two deployments that switch the active key.
 #[cfg(feature = "vault-overlap")]
-pub const VAULT_OLDER: Binding<StoreSecret> = Binding::new("BANK_VAULT_OLDER");
+pub const VAULT_OLDER: Binding<Secret> = Binding::new("BANK_VAULT_OLDER");
 
 fn vault() -> Vault {
     let vault = Vault::root(VAULT_ROOT);
@@ -1489,7 +1486,7 @@ pub fn definition() -> Result<Model, Vec<DefinitionError>> {
         // ANCHOR: register-compaction
         .compaction::<BringForward>(compact_after);
     // ANCHOR_END: register-compaction
-    totals(postgres(rewrites(bank))).build()
+    totals(postgres(rewrites(bank), cfg!(feature = "postgres"))).build()
 }
 // ANCHOR_END: model
 
@@ -1517,6 +1514,11 @@ pub fn definition_with_late_consumers() -> Result<Model, Vec<DefinitionError>> {
 
 /// [`definition`]'s builder, to extend: the stories check that the two build the same model.
 pub fn builder() -> ModelBuilder {
+    builder_with_postgres(cfg!(feature = "postgres"))
+}
+
+/// The infra program chooses the Worker's features at run time, independently of its own build.
+pub fn builder_with_postgres(enabled: bool) -> ModelBuilder {
     let bank = Model::builder("Bank")
         .archive(ARCHIVE)
         .vault(vault())
@@ -1532,7 +1534,7 @@ pub fn builder() -> ModelBuilder {
         .view::<OwnerBalance>(|v| v.of::<Account>())
         .handler::<Feed>(|h| h.of::<Account>().rewrites::<Account>().batch(FEED_BATCH))
         .compaction::<BringForward>(compact_after);
-    totals(postgres(rewrites(bank)))
+    totals(postgres(rewrites(bank), enabled))
 }
 
 /// The owner an account belongs to, by the bank's naming: accounts are named `{owner}.{n}`, and
@@ -1632,8 +1634,8 @@ pub struct Movements;
 
 impl Projection for Movements {
     const NAME: &'static str = "Movements";
-    type Database = D1;
-    const DATABASE: Binding<D1> = LEDGER;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = LEDGER;
 }
 
 impl ProjectionOf<Account> for Movements {

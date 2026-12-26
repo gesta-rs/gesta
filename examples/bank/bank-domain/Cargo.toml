@@ -12,6 +12,7 @@ publish.workspace = true
 gesta-core = { workspace = true }
 # `Feed`'s writer: the built-in HTTP handler, over the platform's `Fetch`.
 gesta-host = { workspace = true }
+gesta-sqlite-migrations = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

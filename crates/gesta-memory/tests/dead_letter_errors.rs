@@ -5,7 +5,8 @@ use gesta_core::{
     Address, Aggregate, Binding, Combine, Command, Compaction, Control, Cx, Effects, Envelope,
     Event, Handler, Handles, Keys, LaneEvent, Mark, Message, Model, ObjectKind, Policy, PolicyOf,
     Projection, ProjectionOf, RecallOf, Recalled, Rewrite, RewriteOf, Rewritten, RollUp, SendMeta,
-    Sql, Steps, Stored, StreamId, View, ViewOf, When, bindings::D1, directory::partition_of, saga,
+    Sql, Steps, Stored, StreamId, View, ViewOf, When, bindings::Sqlite, directory::partition_of,
+    saga,
 };
 use gesta_host::{
     CommandRequest, DeadLetter, HostError, ItemOutcome, Lane, LaneReport, Limits, Note, Object,
@@ -17,7 +18,7 @@ use gesta_memory::{Bounds, Crash, Explorer, Faults, JournalEntry, Memory, Sqlite
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const DB: Binding<D1> = Binding::new("DB");
+const DB: Binding<Sqlite> = Binding::new("DB");
 const MINUTE: u64 = 60_000;
 
 /// What every consumer here refuses, quoting the entry.
@@ -263,8 +264,8 @@ struct Index;
 
 impl Projection for Index {
     const NAME: &'static str = "Index";
-    type Database = D1;
-    const DATABASE: Binding<D1> = DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = DB;
     const SETUP: &'static [&'static str] = &[
         "CREATE TABLE IF NOT EXISTS entries (diary TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT)",
     ];

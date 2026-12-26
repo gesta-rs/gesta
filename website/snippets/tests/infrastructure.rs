@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use gesta_core::Migration;
-use gesta_core::bindings::{Binding, D1, Queue as QueueOf, R2};
 use gesta_iac::seal::{Key, KeyWrapper, StateKey};
 use gesta_iac::secrets::{Command, DotEnv, SecretSource};
 use gesta_iac::{
@@ -23,26 +21,17 @@ use gesta_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
     write_dev,
 };
+use gesta_sqlite_migrations::Migration;
 use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 // ---- a Cloudflare program ------------------------------------------------------------------
 
-/// An order sent to the email queue.
-#[derive(Debug, Serialize, Deserialize)]
-struct Email {
-    order: String,
-}
-
-// ANCHOR: bindings
-const DB: Binding<D1> = Binding::new("DB");
-const EMAILS: Binding<QueueOf<Email>> = Binding::new("EMAILS");
-const UPLOADS: Binding<R2> = Binding::new("UPLOADS");
-
+// ANCHOR: schema
 const SCHEMA: Migration =
     Migration { name: "0001_orders.sql", sql: "CREATE TABLE orders (id TEXT PRIMARY KEY);" };
-// ANCHOR_END: bindings
+// ANCHOR_END: schema
 
 const WORKER_JS: &str = "export class Carts { async fetch() { return new Response('cart') } }
 export default { async fetch() { return new Response('hi') }, async queue() {} }";
@@ -54,9 +43,9 @@ fn shop(stack: &mut Stack) {
     let uploads = stack.add("uploads", R2Bucket::default());
     let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
         .durable_object("CARTS", "Carts")
-        .d1(DB, &orders)
-        .queue(EMAILS, &emails)
-        .r2(UPLOADS, &uploads)
+        .d1("DB", &orders)
+        .queue("EMAILS", &emails)
+        .r2("UPLOADS", &uploads)
         .var("GREETING", "hello")
         .workers_dev(true);
     let api = stack.add("api", worker);

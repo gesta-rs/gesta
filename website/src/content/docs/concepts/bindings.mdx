@@ -5,19 +5,24 @@ sidebar:
   order: 7
 ---
 
-A binding is how a Worker reaches a resource: a name in its `env`. Gesta types each name by the
-kind of resource it names, and the domain, the Worker and the infrastructure share one constant.
+A binding names something the model needs. Its type says what the model can do with it.
+For example, the warehouse writes SQLite queries. Its deployment on Cloudflare supplies a D1
+database, and a story supplies SQLite in memory. Both use the same `WAREHOUSE` constant.
 
 ```rust snippet="website/snippets/tests/concepts.rs#bindings"
 ```
 
-| type | names | used by |
+| type in `gesta_core::bindings` | model use | Cloudflare supplies |
 |---|---|---|
-| `Binding<D1>` | a D1 database | a projection's `DATABASE` |
-| `Binding<Postgres>` | a Postgres database, through a Hyperdrive config | a [Postgres projection](/guides/postgres-projections/)'s `DATABASE` |
-| `Binding<Queue<M>>` | a queue whose messages are `M`, sent as JSON | a policy's `enqueue` |
-| `Binding<R2>` | an R2 bucket | the model's history archive |
-| `Binding<StoreSecret>` | a secret in the account's Secrets Store | the Worker's own code, such as an access key check |
+| `Binding<Sqlite>` | SQLite projection | D1 database |
+| `Binding<Postgres>` | [Postgres projection](/guides/postgres-projections/) | Postgres through Hyperdrive |
+| `Binding<Queue<M>>` | a policy sending messages of type `M` | queue producer |
+| `Binding<BlobStore>` | history archive | R2 bucket |
+| `Binding<Secret>` | vault root | direct Worker secret or immutable Secrets Store secret |
+
+Every model also needs a direct Worker secret named `GESTA_TOKEN_KEY`. The optional
+`GESTA_TOKEN_OLDER` list must be a direct secret too. See
+[Signing keys](/reference/providers/domain-worker/#signing-keys).
 
 A binding name is a JavaScript identifier: an ASCII letter or `_`, then ASCII letters, digits or `_`.
 
@@ -30,7 +35,7 @@ The Worker opens resources by the same constants, with the `gesta_cloudflare::Bi
 `Env`: `env.d1_of(WAREHOUSE)` and `env.queue_of(RESTOCK)`. The archive bucket is opened by the
 runtime itself. A store secret is read with `gesta_cloudflare::secret(&env, ACCESS_KEY).await`.
 
-The infrastructure binds resources under them:
+In the infra program, `gesta_deploy_cloudflare::DomainWorker` binds resources under those names:
 
 ```rust snippet="website/snippets/tests/concepts.rs#bind-in-stack"
 ```
@@ -46,10 +51,16 @@ the manifest. This test builds the Worker from a stand-in bundle; an infra progr
 ```rust snippet="website/snippets/tests/concepts.rs#required-bindings"
 ```
 
-`Model::bindings`, and the manifest's `bindings`, list every binding the model's objects use: its
-name, its kind, and what uses it. `DomainWorker::add` checks the Worker against that list. A binding
-the Worker leaves out, or binds to the wrong kind of resource, is a stack error, and planning refuses
-to go on. The test above leaves out `ARCHIVE`, so the stack reports:
+`Model::bindings()` lists names, kinds and consumers. The deployment manifest above adds
+the signing key to that list. The Rust kinds are
+`BindingKind::Sql(Dialect::Sqlite)`, `Sql(Dialect::Postgres)`, `Queue`, `BlobStore` and
+`Secret`. Existing clients still see `d1`, `hyperdrive`, `queue`, `r2` and `store_secret`
+in JSON, respectively.
+
+`DomainWorker::add` checks the supplied bindings against the manifest. It reports missing
+bindings, duplicates, wrong kinds and SQL dialects, and misuse of reserved names together.
+Extra bindings for the Worker's own code are fine. The test above leaves out `ARCHIVE`, so
+the stack reports:
 
 ```text
 api: the model needs R2 bucket binding ARCHIVE (the history archive); bind it with .r2(..)
@@ -64,4 +75,5 @@ needs it.
 ```
 
 A model may use one binding in several places, such as two projections writing to one database,
-but always as one kind of resource. `build` refuses a name used as two kinds.
+but always as one kind of resource. `build` refuses a name used as two kinds, including
+a name shared between SQLite and Postgres projections.

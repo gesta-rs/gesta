@@ -4,7 +4,8 @@
 //! Nothing here reaches Cloudflare. Diffing sends no requests, and a plan reads the account only
 //! to find what a create would take over: here, an empty account.
 
-use bank_domain::{ACCESS_KEY, ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
+use bank_domain::{ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
+use gesta_deploy_cloudflare::{COMPATIBILITY_DATE, DomainGuard, DomainWorker, WorkerPolicy};
 use gesta_iac::{
     Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
 };
@@ -13,11 +14,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use gesta_iac_cloudflare::{
-    Api, Base, Binding, Bundle, COMPATIBILITY_DATE, ClassChange, ConsumerSettings, CustomDomain,
-    CustomDomains, D1Database, D1Databases, DomainWorker, KvNamespace, KvNamespaces, Method,
-    Module, Queue, QueueConsumer, QueueConsumers, QueueSettings, Queues, R2Bucket, R2Buckets,
-    Request, Response, Route, Routes, SecretsStore, StoreSecret, StoreSecrets, Transport,
-    WorkerScript, WorkerScripts, providers,
+    Api, Base, Binding, Bundle, ClassChange, ConsumerSettings, CustomDomain, CustomDomains,
+    D1Database, D1Databases, KvNamespace, KvNamespaces, Method, Module, Queue, QueueConsumer,
+    QueueConsumers, QueueSettings, Queues, R2Bucket, R2Buckets, Request, Response, Route, Routes,
+    SecretsStore, StoreSecret, StoreSecrets, Transport, WorkerScript, WorkerScripts, providers,
 };
 use pollster::FutureExt as _;
 use serde_json::json;
@@ -75,7 +75,8 @@ fn declare(program: impl FnOnce(&mut Stack)) -> Stack {
 
 /// Plan `stack` against an empty state: one line per step.
 fn plan(stack: &Stack) -> Result<Vec<String>, Error> {
-    let engine = Engine::new(MemoryStore::default(), providers(&api()));
+    let api = api().with_guard(DomainGuard::new(None));
+    let engine = Engine::new(MemoryStore::default(), providers(&api));
     let session = engine.open(&stage()).block_on()?;
     let plan = session.plan(stack).block_on()?;
     Ok(plan
@@ -173,7 +174,7 @@ fn a_database_with_migrations() {
         // ANCHOR: d1-database
         let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
         let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
-            .d1(LEDGER, &ledger);
+            .d1("LEDGER", &ledger);
         stack.add("worker", worker);
         // ANCHOR_END: d1-database
     });
@@ -214,7 +215,7 @@ fn a_queue_with_settings() {
         };
         let alerts = stack.add("alerts", Queue::default().settings(settings));
         let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
-            .queue(ALERTS, &alerts);
+            .queue("ALERTS", &alerts);
         stack.add("worker", worker);
         // ANCHOR_END: queue
     });
@@ -246,7 +247,7 @@ fn a_consumer_with_a_dead_letter_queue() {
         let alerts = stack.add("alerts", Queue::default());
         let failed = stack.add("failed-alerts", Queue::default());
         let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
-            .queue(ALERTS, &alerts);
+            .queue("ALERTS", &alerts);
         let worker = stack.add("worker", worker);
         let settings = ConsumerSettings {
             batch_size: Some(10),
@@ -313,7 +314,7 @@ fn a_protected_archive_bucket() {
         let archive = stack.add("archive", R2Bucket::default().force_destroy(disposable));
         stack.protect(&archive);
         let worker = WorkerScript::new(Module::text("index.js", WORKER_JS), "2026-11-01")
-            .r2(ARCHIVE, &archive);
+            .r2("ARCHIVE", &archive);
         stack.add("worker", worker);
         // ANCHOR_END: r2-bucket
     });
@@ -348,7 +349,8 @@ fn a_bucket_is_replaced_by_a_new_name_or_location() {
 fn access_key_in_the_store(stack: &mut Stack, key: Secret) {
     let store = stack.add("secrets", SecretsStore::default());
     let secret = stack.add("access-key-secret", StoreSecret::new(&store, key));
-    let worker = WorkerScript::new(main_module(), "2026-11-01").store_secret(ACCESS_KEY, &secret);
+    let worker =
+        WorkerScript::new(main_module(), "2026-11-01").store_secret("BANK_ACCESS_KEY", &secret);
     stack.add("worker", worker);
 }
 // ANCHOR_END: secrets-store
@@ -408,14 +410,17 @@ fn bank_bundle() -> Bundle {
     }
 }
 
+fn bank_keys() -> (Secret, Secret) {
+    let root = Secret::new("BANK_VAULT_ROOT", "dGVzdC1yb290LXRlc3Qtcm9vdC10ZXN0LXJvb3QtdGU");
+    let signing_key = Secret::new("BANK_TOKEN_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    (root, signing_key)
+}
+
 #[test]
 fn the_banks_worker_from_its_manifest() {
     let bundle = bank_bundle();
     let stack = declare(|stack| {
-        // A test value: 32 bytes of base64url.
-        let root = Secret::new("BANK_VAULT_ROOT", "dGVzdC1yb290LXRlc3Qtcm9vdC10ZXN0LXJvb3QtdGU");
-        let signing_key =
-            Secret::new("BANK_TOKEN_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let (root, signing_key) = bank_keys();
         // ANCHOR: domain-worker
         let model = bank_domain::model();
         let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
@@ -425,7 +430,7 @@ fn the_banks_worker_from_its_manifest() {
             .d1(LEDGER, &ledger)
             .queue(ALERTS, &alerts)
             .r2(ARCHIVE, &archive)
-            .secret(VAULT_ROOT.name(), root)
+            .secret(VAULT_ROOT, root)
             .secret("GESTA_TOKEN_KEY", signing_key)
             .var("GESTA_READ_WAIT_MS", "2000")
             .workers_dev(true)
@@ -468,7 +473,8 @@ fn the_banks_worker_from_its_manifest() {
         ]
     );
     // The vault is recorded, so a later deploy can refuse a changed root.
-    assert_eq!(api.vault.as_ref().map(|v| v.root.as_str()), Some("BANK_VAULT_ROOT"));
+    let policy = WorkerPolicy::read(&api).unwrap();
+    assert_eq!(policy.vault.as_ref().map(|v| v.root.as_str()), Some("BANK_VAULT_ROOT"));
     assert_eq!(api.compatibility_date, COMPATIBILITY_DATE);
     assert_eq!(api.main_module, "index.js");
     assert!(api.observability && api.workers_dev);
@@ -478,11 +484,14 @@ fn the_banks_worker_from_its_manifest() {
 fn a_domain_worker_missing_a_binding_fails_the_plan() {
     let bundle = bank_bundle();
     let stack = declare(|stack| {
+        let (root, signing_key) = bank_keys();
         // ANCHOR: domain-worker-unbound
         let model = bank_domain::model();
         let alerts = stack.add("alerts", Queue::default());
         DomainWorker::from_bundle(model.manifest(), bundle)
             .queue(ALERTS, &alerts)
+            .secret(VAULT_ROOT, root)
+            .secret("GESTA_TOKEN_KEY", signing_key)
             .add(stack, "api");
         // ANCHOR_END: domain-worker-unbound
     });
@@ -516,14 +525,18 @@ fn a_domain_worker_renamed_from_its_old_class() {
         let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
         let alerts = stack.add("alerts", Queue::default());
         let archive = stack.add("archive", R2Bucket::default());
+        let (root, signing_key) = bank_keys();
         // ANCHOR: domain-worker-renamed
         DomainWorker::from_bundle(model.manifest(), bundle)
             .renamed_from("Bank")
             .d1(LEDGER, &ledger)
             .queue(ALERTS, &alerts)
             .r2(ARCHIVE, &archive)
+            .secret(VAULT_ROOT, root)
+            .secret("GESTA_TOKEN_KEY", signing_key)
             .add(stack, "api");
         // ANCHOR_END: domain-worker-renamed
+        assert!(stack.errors().is_empty(), "{:?}", stack.errors());
     });
     let api: WorkerScript = props(&stack, "api");
     assert_eq!(api.durable_object_classes, ["BankDomain"]);
@@ -544,6 +557,7 @@ fn a_domain_worker_received_from_another_worker() {
         let ledger = stack.add("ledger", D1Database::default().migrations(MIGRATIONS));
         let alerts = stack.add("alerts", Queue::default());
         let archive = stack.add("archive", R2Bucket::default());
+        let (root, signing_key) = bank_keys();
         // ANCHOR: domain-worker-received
         let api = stack.handle::<WorkerScript>("api");
         let legacy = WorkerScript::new(Module::text("index.js", LEGACY_JS), "2026-11-01")
@@ -555,8 +569,11 @@ fn a_domain_worker_received_from_another_worker() {
             .d1(LEDGER, &ledger)
             .queue(ALERTS, &alerts)
             .r2(ARCHIVE, &archive)
+            .secret(VAULT_ROOT, root)
+            .secret("GESTA_TOKEN_KEY", signing_key)
             .add(stack, "api");
         // ANCHOR_END: domain-worker-received
+        assert!(stack.errors().is_empty(), "{:?}", stack.errors());
     });
     let api: WorkerScript = props(&stack, "api");
     assert_eq!(api.durable_object_classes, ["BankDomain"]);

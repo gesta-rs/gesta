@@ -1,9 +1,9 @@
 //! D1 databases, and the migrations that shape them.
 
-use gesta_core::{MIGRATIONS_TABLE, Migration, check_migration_name, migration_sql};
 use gesta_iac::{
     Cx, Diff, Evidence, Listed, Observed, Owner, Prior, Provider, ProviderError, Resource, Scope,
 };
+use gesta_sqlite_migrations::{MIGRATIONS_TABLE, Migration, check_migration_name, migration_sql};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -31,7 +31,7 @@ pub struct D1Database {
     pub migrations: Vec<MigrationFile>,
 }
 
-/// A migration's file name and SQL (see [`gesta_core::Migration`]).
+/// A migration's file name and SQL (see [`Migration`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationFile {
     pub name: String,

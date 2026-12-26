@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Address, BindingKind, Context, Json, KitError, Millis, ObjectKind, Statement, StreamId, When,
+    Address, BindingKind, Context, Dialect, Json, KitError, Millis, ObjectKind, Statement,
+    StreamId, When,
 };
 
 /// Who caused an event and when.
@@ -557,12 +558,12 @@ impl Target {
     }
 
     pub fn d1(name: impl Into<String>) -> Self {
-        Self::Binding { kind: BindingKind::D1, name: name.into() }
+        Self::Binding { kind: BindingKind::Sql(Dialect::Sqlite), name: name.into() }
     }
 
-    /// A Postgres database's Hyperdrive binding: lane `pg:{name}`.
+    /// A Postgres database: lane `pg:{name}`.
     pub fn pg(name: impl Into<String>) -> Self {
-        Self::Binding { kind: BindingKind::Hyperdrive, name: name.into() }
+        Self::Binding { kind: BindingKind::Sql(Dialect::Postgres), name: name.into() }
     }
 
     /// The object, if this is one.
@@ -575,10 +576,7 @@ impl Target {
 
     /// Whether this is a projection's database or store: a `d1:`, `pg:` or `sink:` lane.
     pub fn is_projection(&self) -> bool {
-        matches!(
-            self,
-            Self::Sink(_) | Self::Binding { kind: BindingKind::D1 | BindingKind::Hyperdrive, .. }
-        )
+        matches!(self, Self::Sink(_) | Self::Binding { kind: BindingKind::Sql(_), .. })
     }
 }
 
@@ -586,13 +584,7 @@ impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Object(address) => address.fmt(f),
-            Self::Binding { kind: BindingKind::Queue, name } => write!(f, "queue:{name}"),
-            Self::Binding { kind: BindingKind::D1, name } => write!(f, "d1:{name}"),
-            Self::Binding { kind: BindingKind::R2, name } => write!(f, "r2:{name}"),
-            Self::Binding { kind: BindingKind::StoreSecret, name } => {
-                write!(f, "store_secret:{name}")
-            }
-            Self::Binding { kind: BindingKind::Hyperdrive, name } => write!(f, "pg:{name}"),
+            Self::Binding { kind, name } => write!(f, "{}:{name}", kind.lane_tag()),
             Self::Sink(projection) => write!(f, "sink:{projection}"),
             Self::Keeper(compaction) => write!(f, "keeper:{compaction}"),
         }
