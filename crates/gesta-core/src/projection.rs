@@ -11,7 +11,7 @@
 //! Statements are in the database's own dialect ([`Dialect`]): `?N` placeholders on D1, `$N` on
 //! Postgres.
 //!
-//! A D1 database's tables come from migrations ([`Migration`]) the deployment applies before the
+//! A D1 database uses `gesta_sqlite_migrations` files the deployment applies before the
 //! Worker runs. A projection may also list [`Projection::SETUP`] statements, run when a batch
 //! finds a table missing. A projection added after history exists is filled by backfill.
 //!
@@ -19,7 +19,7 @@
 //! itself, at least once and in order per stream.
 //!
 //! ```
-//! use gesta_core::{Binding, Envelope, Projection, ProjectionOf, Sql, bindings::D1};
+//! use gesta_core::{Binding, Envelope, Projection, ProjectionOf, Sql, bindings::Sqlite};
 //! # use gesta_core::{Aggregate, Event};
 //! # use serde::{Deserialize, Serialize};
 //! # struct Account;
@@ -32,14 +32,14 @@
 //! #     fn initial() {} fn evolve(_: &mut (), _: &AccountEvent) {}
 //! # }
 //!
-//! pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
+//! pub const LEDGER: Binding<Sqlite> = Binding::new("LEDGER");
 //!
 //! pub struct Accounts;
 //!
 //! impl Projection for Accounts {
 //!     const NAME: &'static str = "Accounts";
-//!     type Database = D1;
-//!     const DATABASE: Binding<D1> = LEDGER;
+//!     type Database = Sqlite;
+//!     const DATABASE: Binding<Sqlite> = LEDGER;
 //! }
 //!
 //! impl ProjectionOf<Account> for Accounts {
@@ -62,7 +62,7 @@ use crate::{
 pub trait Projection: 'static {
     /// Stable name: part of every checkpoint the projection writes.
     const NAME: &'static str;
-    /// The kind of database: [`crate::bindings::D1`] or [`crate::bindings::Postgres`].
+    /// The kind of database: [`crate::bindings::Sqlite`] or [`crate::bindings::Postgres`].
     type Database: SqlDatabase;
     /// The database the projection writes to. The Worker must bind it.
     const DATABASE: Binding<Self::Database>;
@@ -291,62 +291,6 @@ fn postgres_problem(statement: &Statement) -> Option<String> {
         }
         _ => None,
     })
-}
-
-/// A schema migration for a projection database: a file of SQL, applied once, in name order.
-/// Deployments record applied migrations by name in the `d1_migrations` table, as
-/// `wrangler d1 migrations apply` does, so either can apply them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Migration {
-    pub name: &'static str,
-    pub sql: &'static str,
-}
-
-/// Where applied migrations are recorded: the table `wrangler d1 migrations apply` uses.
-pub const MIGRATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS d1_migrations(
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    name       TEXT UNIQUE,
-    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
-);";
-
-impl Migration {
-    /// Check the name (see [`migration_sql`]).
-    pub fn check(&self) -> Result<(), String> {
-        check_migration_name(self.name)
-    }
-
-    /// The SQL that applies this migration and records it (see [`migration_sql`]).
-    pub fn apply_sql(&self) -> Result<String, String> {
-        migration_sql(self.name, self.sql)
-    }
-}
-
-/// A migration's name must be a file name of ASCII letters, digits, `_`, `-` and `.`, ending
-/// `.sql` (it is quoted into the SQL that records it).
-pub fn check_migration_name(name: &str) -> Result<(), String> {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-    if !name.ends_with(".sql") || !name.chars().all(allowed) || name.starts_with('.') {
-        return Err(format!(
-            "migration name {name:?} must be a file name of letters, digits, '_', '-' and '.', ending .sql"
-        ));
-    }
-    Ok(())
-}
-
-/// The SQL that applies a migration and records it in `d1_migrations`, sent as one query, as
-/// `wrangler d1 migrations apply` does.
-pub fn migration_sql(name: &str, sql: &str) -> Result<String, String> {
-    check_migration_name(name)?;
-    Ok(format!("{sql}\nINSERT INTO d1_migrations (name) values ('{name}');"))
-}
-
-/// List migration files, embedded at compile time, from a directory next to the calling file:
-/// `migrations!("../migrations", "0001_accounts.sql", "0002_alerts.sql")`.
-#[macro_export]
-macro_rules! migrations {
-    ($dir:literal, $($file:literal),+ $(,)?) => {
-        &[$($crate::Migration { name: $file, sql: include_str!(concat!($dir, "/", $file)) }),+]
-    };
 }
 
 #[cfg(test)]

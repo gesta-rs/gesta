@@ -17,9 +17,10 @@ database through it ([External projections](/concepts/external-projections/)).
 `Hyperdrive::from_url(&secret)` splits a connection string kept in a secret source
 (`postgres://user:password@host:port/database`); the password stays a `Secret`, so state and plans
 hold only its hash. `Hyperdrive::new(Origin { .. })` takes the parts instead.
-`.hyperdrive(PG, &config)` binds it to a `DomainWorker` or a `WorkerScript` under the model's typed
-binding name, by its id. The manifest lists every `Binding<Postgres>` a projection uses, so a
-Worker without it fails at plan time.
+A plain `WorkerScript` binds it by id with `.hyperdrive("PG", &config)`. On a `DomainWorker`,
+pass the model's `Binding<Postgres>` with `.hyperdrive(PG, &config)`. A missing config or a
+Worker built without [Postgres support](/guides/postgres-projections/#bind-a-database)
+fails the plan.
 
 `.local(secret)` is the connection string [`dev`](/infrastructure/local-dev/) gives `wrangler dev`
 in this config's place. A deploy ignores it.

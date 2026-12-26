@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 bank-domain = { workspace = true }
+gesta-deploy-cloudflare = { workspace = true }
 gesta-iac = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
 gesta-state-client = { workspace = true }

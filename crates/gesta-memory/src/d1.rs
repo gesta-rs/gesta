@@ -3,8 +3,9 @@
 
 use std::cell::Cell;
 
-use gesta_core::{Json, MIGRATIONS_TABLE, Migration, SqlArg, Statement};
+use gesta_core::{Json, SqlArg, Statement};
 use gesta_host::projections::{Database, DbError};
+use gesta_sqlite_migrations::{MIGRATIONS_TABLE, Migration};
 use rusqlite::types::{Value, ValueRef};
 
 pub(crate) struct FakeD1 {

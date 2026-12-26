@@ -19,7 +19,7 @@ use std::process::ExitCode;
 
 use gesta_iac::secrets::DotEnv;
 use gesta_iac::{Secret, Stack};
-use gesta_iac_cloudflare::{COMPATIBILITY_DATE, Module, Runner, WorkerScript};
+use gesta_iac_cloudflare::{Module, Runner, WorkerScript};
 
 /// The ops Worker: two fetches to the bank, and the statuses they got.
 const OPS_JS: &str = r#"
@@ -41,7 +41,7 @@ export default {
 fn ops(stack: &mut Stack) {
     let stage = std::env::var("BANK_STAGE").unwrap_or_else(|_| stack.stage().stage().to_owned());
     let bank = stack.reference("bank", &stage);
-    let worker = WorkerScript::new(Module::text("index.js", OPS_JS), COMPATIBILITY_DATE)
+    let worker = WorkerScript::new(Module::text("index.js", OPS_JS), "2026-11-01")
         .var("BANK_URL", bank.output::<String>("url"))
         .secret("BANK_ACCESS_KEY", bank.output::<Secret>("access_key"))
         // Its fetches to the bank, another Worker on the same workers.dev subdomain, go out

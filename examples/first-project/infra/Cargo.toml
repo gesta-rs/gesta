@@ -7,7 +7,7 @@ publish.workspace = true
 [dependencies]
 first-domain.workspace = true
 gesta-iac.workspace = true
-gesta-iac-cloudflare.workspace = true
+gesta-deploy-cloudflare.workspace = true
 gesta-state-client.workspace = true
 gesta-state-cloudflare.workspace = true
 tokio = { version = "1", features = ["macros", "rt"] }

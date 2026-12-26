@@ -18,14 +18,14 @@ rows before sending them. The service never needs your encryption key.
 ```rust snippet="website/snippets/tests/infrastructure.rs#remote-runner"
 ```
 
-Both `gesta_iac::Runner` and `gesta_iac_cloudflare::Runner` accept `backend` calls. Add only
-the crates you use to the native program's dependencies:
+`gesta_iac::Runner`, `gesta_iac_cloudflare::Runner` and `gesta_deploy_cloudflare::Runner`
+all accept `backend` calls. Add only the stores you use to the native program's dependencies:
 
 | Store | Crate | Registration | Store commands |
 |---|---|---|---|
-| Local files | `gesta-iac` 0.4.0 | built in | no extra commands |
-| Service URL | `gesta-state-client` 0.5.0 | `UrlStore` | `state list` |
-| Cloudflare name | `gesta-state-cloudflare` 0.5.0 | `Opener::default()` | `state init`, `state list`, `state destroy` |
+| Local files | `gesta-iac` 0.4.1 | built in | no extra commands |
+| Service URL | `gesta-state-client` 0.6.0 | `UrlStore` | `state list` |
+| Cloudflare name | `gesta-state-cloudflare` 0.6.0 | `Opener::default()` | `state init`, `state list`, `state destroy` |
 
 The example accepts both remote forms. The `state` call makes `cloudflare` the default.
 Omit that call to keep local files as the default. Registering Cloudflare resource providers
@@ -119,8 +119,10 @@ Opening a remote store checks the service's protocol. An invalid choice, a missi
 or a failed connection stops the run. The engine never falls back to local files or prints
 the service URL.
 
-`usage` and admin commands read the selected store without taking a lease. `dev` validates the
-choice but opens the store only for [stack references](/infrastructure/stack-references/).
+Stage-specific `usage` and admin endpoint discovery read the selected store without taking
+a lease. An admin command with `--url` skips discovery but still looks up the stage's secrets.
+`dev` validates the choice but opens the store only for
+[stack references](/infrastructure/stack-references/).
 
 ## Leases
 

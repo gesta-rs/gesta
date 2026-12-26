@@ -4,11 +4,9 @@
 //!
 //! - [`WorkerScript`]: a Worker's modules, bindings (D1, queues, R2, vars, secrets, store
 //!   secrets), Durable Object classes (declared on every upload) and workers.dev route.
-//!   [`DomainWorker`] declares a Gesta model's Worker from its manifest, building it with
-//!   worker-build.
+//!   The `gesta-deploy-cloudflare` crate adds Gesta model deployment and administration.
 //! - [`D1Database`] (with migrations), [`Queue`], [`QueueConsumer`] and [`R2Bucket`].
-//! - [`Hyperdrive`]: a config in front of a Postgres database, for projections on a
-//!   `Binding<Postgres>`.
+//! - [`Hyperdrive`]: a config in front of a Postgres database.
 //! - [`KvNamespace`]: a Workers KV namespace, bound with [`WorkerScript::kv`].
 //! - [`Route`] and [`CustomDomain`]: a pattern or a hostname of one of the account's zones,
 //!   served by a Worker.
@@ -35,46 +33,37 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-mod admin;
 mod api;
 mod bundle;
 mod classes;
 mod custom_domain;
 mod d1;
 mod dev;
-mod domain;
 mod hyperdrive;
 mod kv;
-mod names;
 mod queue;
 mod r2;
 mod route;
 mod rows;
 mod secrets_store;
 mod usage;
-mod vault;
 mod worker;
 mod zones;
 
-pub use api::{
-    API_BASE, Api, ApiError, Base, Body, Http, Message, Method, Part, Request, Response, Retry,
-    Transport,
-};
+pub use api::*;
 pub use bundle::{BuildOptions, Bundle, WORKER_BUILD_VERSION, exports_of};
-pub use classes::{ALIAS_MODULE, ClassChange, ClassRecord, Peer};
+pub use classes::{ALIAS_MODULE, ClassChange, ClassRecord, ClassUpload, Peer};
 pub use custom_domain::{CustomDomain, CustomDomainAttrs, CustomDomains};
 pub use d1::{D1Database, D1DatabaseAttrs, D1Databases, MAX_DATABASE_NAME, MigrationFile};
 pub use dev::{
-    DEV_DIR, DevConfig, Runner, WRANGLER, dev_dir, local_connection_env, render as render_dev, run,
-    write as write_dev,
+    DEV_DIR, DevBindings, DevConfig, Runner, WRANGLER, dev_dir, local_connection_env,
+    render as render_dev, render_with as render_dev_with, run, write as write_dev,
 };
-pub use domain::{COMPATIBILITY_DATE, DomainWorker};
 pub use hyperdrive::{
     Caching, DEFAULT_MAX_AGE, DEFAULT_STALE_WHILE_REVALIDATE, Hyperdrive, HyperdriveAttrs,
     HyperdriveConfigs, MAX_CONFIG_NAME, Origin, OriginAttrs,
 };
 pub use kv::{KvNamespace, KvNamespaceAttrs, KvNamespaces, MAX_DERIVED_TITLE, MAX_NAMESPACE_TITLE};
-pub use names::{AnyQueue, BindingName};
 pub use queue::{
     ConsumerSettings, MAX_QUEUE_NAME, Queue, QueueAttrs, QueueConsumer, QueueConsumerAttrs,
     QueueConsumers, QueueSettings, Queues,
@@ -91,11 +80,7 @@ pub use usage::{
     FREE_DURABLE_OBJECT_ROWS_WRITTEN, FREE_HYPERDRIVE_QUERIES, Figures, Usage, read_usage,
     today_utc,
 };
-pub use vault::Retirement;
-pub use worker::{
-    Binding, MAX_SCRIPT_NAME, Module, OwnedWorker, Source, WorkerScript, WorkerScriptAttrs,
-    WorkerScripts, content_type,
-};
+pub use worker::*;
 pub use zones::Zone;
 
 use gesta_iac::Providers;

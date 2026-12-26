@@ -21,8 +21,8 @@ run with `cargo test`.
 ```rust snippet="website/snippets/tests/guides.rs#given-when-then"
 ```
 
-`Story::new(model)` starts from empty storage. `with_database` creates the in-memory stand-in for a
-D1 database and applies its migrations, so projections have their tables.
+`Story::new(model)` starts from empty storage. `with_database` creates an in-memory SQLite
+database and applies the same migrations the deployment uses for D1.
 
 `given` appends history to an aggregate instance. `when` sends one command to it and then settles:
 every delivery, retry and backoff runs to the end on a virtual clock. The `then_` methods assert

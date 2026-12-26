@@ -6,20 +6,21 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Cx, Decision, DecisionCx, Effects, Envelope, Event,
-    Handler, Handles, Involves, Json, Keys, Migration, Model, ModelBuilder, Policy, PolicyOf,
-    Projection, ProjectionOf, Reads, Records, Rewrite, RewriteDone, RewriteFailure, RewriteOf,
-    Rewritten, Sealed, SendMeta, Sql, Steps, Stored, StreamId, Vault, View, ViewOf, When,
-    bindings::{D1, R2, StoreSecret},
+    Handler, Handles, Involves, Json, Keys, Model, ModelBuilder, Policy, PolicyOf, Projection,
+    ProjectionOf, Reads, Records, Rewrite, RewriteDone, RewriteFailure, RewriteOf, Rewritten,
+    Sealed, SendMeta, Sql, Steps, Stored, StreamId, Vault, View, ViewOf, When,
+    bindings::{BlobStore, Secret, Sqlite},
 };
 use gesta_host::{
     CommandRequest, DecideRequest, RewriteReceipt, RewriteRequest, RewriteResponse,
     handlers::{Entry, HandlerOf, Handlers, RewriteEntry, SinkError},
 };
 use gesta_memory::{Limits, Memory};
+use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 
-pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
-pub const DB: Binding<D1> = Binding::new("DB");
+pub const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
+pub const DB: Binding<Sqlite> = Binding::new("DB");
 
 /// The tables [`Texts`] writes: each note's text, and how many of each ledger's are secret.
 pub const MIGRATIONS: &[Migration] = &[
@@ -33,7 +34,7 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: "CREATE TABLE secrets (ledger TEXT PRIMARY KEY, n INTEGER NOT NULL);",
     },
 ];
-pub const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+pub const ROOT: Binding<Secret> = Binding::new("VAULT_ROOT");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -184,8 +185,8 @@ pub struct Texts;
 
 impl Projection for Texts {
     const NAME: &'static str = "Texts";
-    type Database = D1;
-    const DATABASE: Binding<D1> = DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = DB;
 }
 
 fn text_of(event: &Noted) -> String {

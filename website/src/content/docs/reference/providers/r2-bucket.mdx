@@ -18,7 +18,8 @@ seals old history into one; see [History and storage](/concepts/history-and-stor
 
 `.force_destroy(true)` lets a delete empty the bucket first. Here only stages other than `prod`
 set it. `stack.protect(&archive)` refuses to delete or replace the bucket at all, on every stage.
-`.r2(ARCHIVE, &archive)` binds it to a Worker by name, under the model's `Binding<R2>`.
+`.r2("ARCHIVE", &archive)` binds it to a Worker by name. On a `DomainWorker`, pass the
+model's `Binding<BlobStore>` with `.r2(ARCHIVE, &archive)`.
 
 ## Props
 

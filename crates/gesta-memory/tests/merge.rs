@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Control, Cx, Envelope, Event, EventMeta, Handles, Json,
-    Keys, Message, Model, SendMeta, StoredEvent, StreamId, View, ViewOf, bindings::R2,
+    Keys, Message, Model, SendMeta, StoredEvent, StreamId, View, ViewOf, bindings::BlobStore,
     directory::Shape,
 };
 use gesta_host::{
@@ -89,7 +89,7 @@ impl ViewOf<Counter> for Pool {
     }
 }
 
-const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 
 /// The counter alone: the build that wrote the history.
 fn bare(archive: bool) -> Model {

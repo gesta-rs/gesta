@@ -151,10 +151,17 @@ def smoke(app, work, env):
     env = env | dict(CI="1", WRANGLER_SEND_METRICS="false", X_LOCAL_OBSERVABILITY="false")
     key = secrets.token_urlsafe(32)
     binaries = app / "target/debug"
+    for expected in (1, 2):
+        with serve([binaries / "local-provider", "dev", "--stage", "check"], work / "local-provider", env) as url:
+            with urlopen(url, timeout=30) as response:
+                if json.load(response) != expected:
+                    raise ValueError(f"expected Durable Object counter {expected} across restart")
+    print("dev: SQLite counter survived a Wrangler restart", flush=True)
     with serve([binaries / "first-infra", "dev", "--stage", "check"], app,
                env | {"FIRST_ACCESS_KEY": key}) as url:
         check_app(url, key)
     build_state(binaries / "consumer", work, env)
+    subprocess.run([binaries / "named-state", work / "build"], cwd=work / "named-state", env=env, check=True)
     # Reuse the local bindings but serve the bundle as built by state init, without rebuilding.
     config = (ROOT / "crates/gesta-state-worker/wrangler.toml").read_text()
     (work / "wrangler.toml").write_text(config.split("[build]")[0] + "[[durable_objects.bindings]]" +

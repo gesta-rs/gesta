@@ -355,8 +355,8 @@ mod tests {
 
     impl Projection for Tally {
         const NAME: &'static str = "Tally";
-        type Database = crate::bindings::D1;
-        const DATABASE: Binding<crate::bindings::D1> = Binding::new("DB");
+        type Database = crate::bindings::Sqlite;
+        const DATABASE: Binding<crate::bindings::Sqlite> = Binding::new("DB");
     }
 
     impl ProjectionOf<Ledger> for Tally {

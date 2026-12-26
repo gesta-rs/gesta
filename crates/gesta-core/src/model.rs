@@ -17,7 +17,7 @@ use crate::{
     Handler, Handles, Json, Keys, KitError, Mark, Message, ObjectKind, Outgoing, Path, Plan,
     Policy, PolicyOf, Projection, ProjectionOf, Reaction, RecordInput, Route, Saga, SagaBuilder,
     SendMeta, Sql, StoredEvent, StreamId, Target, Timer, TimerOp, View, ViewOf, WIRE_REV,
-    bindings::{Binding, BindingKind, Queue, RequiredBinding, check_binding_name},
+    bindings::{Binding, BindingKind, Dialect, Queue, RequiredBinding, check_binding_name},
     compaction::{
         Compaction, CompactionBuilder, CompactionKit, CompactionKitImpl, ProjectRecallFn, RecallOf,
         Recalled,
@@ -1368,24 +1368,24 @@ pub struct ModelBuilder {
 }
 
 impl ModelBuilder {
-    /// Archive old history to the R2 bucket bound as `bucket`: objects seal their oldest events
+    /// Archive old history to the blob store bound as `bucket`: objects seal their oldest events
     /// (and views their inbox) into segments there and read them back when needed, so history is
     /// not bounded by an object's storage. Without it, an object that fills its storage budget
     /// refuses writes until it has room.
-    pub fn archive(mut self, bucket: Binding<crate::bindings::R2>) -> Self {
+    pub fn archive(mut self, bucket: Binding<crate::bindings::BlobStore>) -> Self {
         self.archive = Some(bucket.name());
-        self.bindings.push((bucket.name(), BindingKind::R2, "the history archive".into()));
+        self.bindings.push((bucket.name(), BindingKind::BlobStore, "the history archive".into()));
         self
     }
 
-    /// Seal values under this vault's root keys ([`crate::Sealed`]). Its bindings are Secrets
-    /// Store secrets (or Worker secrets of the same names), each 32 bytes of base64url. Without a
-    /// vault, a command carrying a plain sealed value is refused.
+    /// Seal values under this vault's root keys ([`crate::Sealed`]). Each secret is a
+    /// 32-byte key encoded as base64url. Without a vault, a command carrying a plain sealed value
+    /// is refused.
     pub fn vault(mut self, vault: crate::Vault) -> Self {
         for name in
             std::iter::once(vault.root_binding()).chain(vault.older_bindings().iter().copied())
         {
-            self.bindings.push((name, BindingKind::StoreSecret, "the vault".into()));
+            self.bindings.push((name, BindingKind::Secret, "the vault".into()));
         }
         self.vault = Some(vault);
         self
@@ -1657,6 +1657,16 @@ impl ModelBuilder {
             _marker: PhantomData,
         });
         let database = P::DATABASE;
+        let dialect = <P::Database as crate::SqlDatabase>::DIALECT;
+        if database.kind() != BindingKind::Sql(dialect) {
+            self.errors.push(DefinitionError::Projection {
+                name: P::NAME.into(),
+                problem: format!(
+                    "binding {database} is a {}, but the projection uses {dialect:?} SQL",
+                    database.kind()
+                ),
+            });
+        }
         self.bindings.push((database.name(), database.kind(), format!("projection {}", P::NAME)));
         self.projections.push(ProjectionReg {
             name: P::NAME,
@@ -2222,16 +2232,6 @@ impl Catalogue {
     }
 }
 
-fn binding_tag(kind: BindingKind) -> &'static str {
-    match kind {
-        BindingKind::Queue => "queue",
-        BindingKind::D1 => "d1",
-        BindingKind::R2 => "r2",
-        BindingKind::StoreSecret => "store_secret",
-        BindingKind::Hyperdrive => "pg",
-    }
-}
-
 /// A validated domain model: the single source of truth shared by every host and by the IaC layer.
 pub struct Model {
     name: String,
@@ -2277,7 +2277,7 @@ impl Model {
         }
     }
 
-    /// The R2 binding old history is archived to, if any ([`ModelBuilder::archive`]).
+    /// The blob store binding old history is archived to, if any ([`ModelBuilder::archive`]).
     pub fn archive(&self) -> Option<&str> {
         self.archive.as_deref()
     }
@@ -2533,13 +2533,12 @@ impl Model {
         Address::parse(&self.name, object_name).filter(|a| self.contains(a))
     }
 
-    /// How an outbox names `target`: an object's name, or `queue:NAME` / `d1:NAME` for a binding
+    /// How an outbox names `target`: an object's name, or `queue:`, `d1:` or `pg:` for a binding
     /// (object names start with the model name and a `.`, so the two cannot collide).
     pub fn target_name(&self, target: &Target) -> String {
         match target {
             Target::Object(address) => self.object_name(address),
-            Target::Binding { kind, name } => format!("{}:{name}", binding_tag(*kind)),
-            Target::Sink(_) | Target::Keeper(_) => target.to_string(),
+            Target::Binding { .. } | Target::Sink(_) | Target::Keeper(_) => target.to_string(),
         }
     }
 
@@ -2552,9 +2551,12 @@ impl Model {
             let declared = self.compactions.values().any(|kit| kit.name() == name);
             return declared.then(|| Target::Keeper(name.into()));
         }
-        for kind in [BindingKind::Queue, BindingKind::D1, BindingKind::Hyperdrive] {
-            if let Some(name) =
-                text.strip_prefix(binding_tag(kind)).and_then(|r| r.strip_prefix(':'))
+        for kind in [
+            BindingKind::Queue,
+            BindingKind::Sql(Dialect::Sqlite),
+            BindingKind::Sql(Dialect::Postgres),
+        ] {
+            if let Some(name) = text.strip_prefix(kind.lane_tag()).and_then(|r| r.strip_prefix(':'))
             {
                 return self
                     .bindings
@@ -2574,7 +2576,7 @@ impl Model {
             position,
             RequiredBinding {
                 name: "GESTA_TOKEN_KEY".into(),
-                kind: BindingKind::StoreSecret,
+                kind: BindingKind::Secret,
                 used_by: vec!["consistency tokens".into()],
             },
         );
@@ -2603,7 +2605,7 @@ impl Model {
         }
     }
 
-    /// The bindings this model's objects use (D1 databases projections write to, queues policies
+    /// The bindings this model's objects use (databases projections write to, queues policies
     /// enqueue to), by name.
     pub fn bindings(&self) -> &[RequiredBinding] {
         &self.bindings
@@ -2913,8 +2915,8 @@ mod tests {
 
     impl Projection for Tally {
         const NAME: &'static str = "Tally";
-        type Database = crate::bindings::D1;
-        const DATABASE: Binding<crate::bindings::D1> = Binding::new("DB");
+        type Database = crate::bindings::Sqlite;
+        const DATABASE: Binding<crate::bindings::Sqlite> = Binding::new("DB");
     }
 
     impl ProjectionOf<Counter> for Tally {
@@ -3017,7 +3019,7 @@ mod tests {
             .build()
             .unwrap();
         let kit = model.aggregate("Counter").unwrap();
-        let pg = Target::Binding { kind: BindingKind::Hyperdrive, name: "PG".into() };
+        let pg = Target::Binding { kind: BindingKind::Sql(Dialect::Postgres), name: "PG".into() };
         let sink = Target::Sink("Feed".into());
         let routes: Vec<(String, Path, Option<Target>, bool)> =
             kit.routes().into_iter().map(|r| (r.target, r.path, r.lane, r.ordered)).collect();
@@ -3073,7 +3075,7 @@ mod tests {
             model.bindings(),
             [RequiredBinding {
                 name: "PG".into(),
-                kind: BindingKind::Hyperdrive,
+                kind: BindingKind::Sql(Dialect::Postgres),
                 used_by: vec!["projection PgTally".into()],
             }]
         );
@@ -3454,17 +3456,95 @@ mod tests {
     }
 
     #[test]
+    fn manifest_and_lanes_keep_their_wire_revision_one_names() {
+        let model = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .policy::<Alarm>(|p| p.of::<Counter>().enqueues(ALERTS))
+            .projection::<Tally>(|p| p.of::<Counter>())
+            .projection::<PgTally>(|p| p.of::<Counter>())
+            .archive(Binding::new("ARCHIVE"))
+            .vault(crate::Vault::root(Binding::new("ROOT")).older([Binding::new("OLD")]))
+            .build()
+            .unwrap();
+        let wire = json!({
+            "model": "Test", "class_name": "TestDomain", "binding": "DOMAIN", "wire_rev": 1,
+            "aggregates": [{"name":"Counter", "state_rev":1, "commands":["Add"]}],
+            "views": [], "policies": ["Alarm"], "projections": ["PgTally", "Tally"],
+            "bindings": [
+                {"name":"ALERTS", "kind":"queue", "used_by":["policy Alarm"]},
+                {"name":"ARCHIVE", "kind":"r2", "used_by":["the history archive"]},
+                {"name":"DB", "kind":"d1", "used_by":["projection Tally"]},
+                {"name":"GESTA_TOKEN_KEY", "kind":"store_secret", "used_by":["consistency tokens"]},
+                {"name":"OLD", "kind":"store_secret", "used_by":["the vault"]},
+                {"name":"PG", "kind":"hyperdrive", "used_by":["projection PgTally"]},
+                {"name":"ROOT", "kind":"store_secret", "used_by":["the vault"]}
+            ],
+            "vault": {"root":"ROOT", "older":["OLD"]}
+        });
+        let manifest = model.manifest();
+        assert_eq!(serde_json::to_value(&manifest).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Manifest>(wire).unwrap(), manifest);
+        for (lane, target) in [
+            ("queue:ALERTS", Target::queue("ALERTS")),
+            ("d1:DB", Target::d1("DB")),
+            ("pg:PG", Target::pg("PG")),
+        ] {
+            assert_eq!(target.to_string(), lane);
+            assert_eq!(model.target_name(&target), lane);
+            assert_eq!(model.parse_target(lane), Some(target));
+        }
+        for invalid in ["pg:DB", "d1:PG", "hyperdrive:PG", "r2:ARCHIVE", "store_secret:ROOT"] {
+            assert_eq!(model.parse_target(invalid), None);
+        }
+    }
+
+    #[test]
+    fn conflicting_database_dialects_and_inconsistent_markers_fail_at_registration() {
+        struct Inconsistent;
+        impl crate::bindings::Kind for Inconsistent {
+            const KIND: BindingKind = BindingKind::Sql(Dialect::Postgres);
+        }
+        impl crate::SqlDatabase for Inconsistent {
+            const DIALECT: Dialect = Dialect::Sqlite;
+        }
+        struct Broken;
+        impl Projection for Broken {
+            const NAME: &'static str = "Broken";
+            type Database = Inconsistent;
+            const DATABASE: Binding<Inconsistent> = Binding::new("DB");
+        }
+        impl ProjectionOf<Counter> for Broken {
+            fn project(_: &Envelope<CounterEvent>, sql: &mut Sql) {
+                sql.exec("SELECT ?1", [1.into()]);
+            }
+        }
+        let errors = Model::builder("Test")
+            .aggregate::<Counter>(|a| a.handles::<Add>())
+            .projection::<Tally>(|p| p.of::<Counter>())
+            .projection::<Broken>(|p| p.of::<Counter>())
+            .build()
+            .unwrap_err();
+        assert!(errors.iter().any(|error| matches!(error,
+            DefinitionError::Projection { name, problem }
+                if name == "Broken" && problem.contains("DB") && problem.contains("Sqlite"))));
+        assert!(errors.contains(&DefinitionError::BindingKindConflict {
+            name: "DB".into(),
+            first: BindingKind::Sql(Dialect::Sqlite),
+            second: BindingKind::Sql(Dialect::Postgres),
+        }));
+    }
+
+    #[test]
     fn signing_bindings_are_independent_of_the_vault() {
-        use crate::{Vault, bindings::StoreSecret};
+        use crate::{Vault, bindings::Secret};
         let manifest = model().manifest();
-        assert!(
-            manifest.bindings.iter().any(|binding| binding.kind == BindingKind::StoreSecret
-                && binding.name == "GESTA_TOKEN_KEY")
-        );
+        assert!(manifest.bindings.iter().any(
+            |binding| binding.kind == BindingKind::Secret && binding.name == "GESTA_TOKEN_KEY"
+        ));
         for name in ["GESTA_TOKEN_KEY", "GESTA_TOKEN_OLDER"] {
             let errors = Model::builder("Test")
                 .aggregate::<Counter>(|a| a.handles::<Add>())
-                .vault(Vault::root(Binding::<StoreSecret>::new(name)))
+                .vault(Vault::root(Binding::<Secret>::new(name)))
                 .build()
                 .unwrap_err();
             assert!(errors.iter().any(|error| matches!(error,
@@ -3473,10 +3553,10 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_names_its_root_and_older_roots_as_store_secret_bindings() {
-        use crate::{Vault, bindings::StoreSecret};
-        const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
-        const OLD: Binding<StoreSecret> = Binding::new("VAULT_ROOT_1");
+    fn a_vault_names_its_root_and_older_roots_as_secret_bindings() {
+        use crate::{Vault, bindings::Secret};
+        const ROOT: Binding<Secret> = Binding::new("VAULT_ROOT");
+        const OLD: Binding<Secret> = Binding::new("VAULT_ROOT_1");
         let plain = Model::builder("Test").aggregate::<Counter>(|a| a.handles::<Add>()).build();
         assert!(plain.unwrap().vault().is_none());
         let model = Model::builder("Test")
@@ -3489,14 +3569,14 @@ mod tests {
         assert_eq!(vault.older_bindings(), ["VAULT_ROOT_1"]);
         for name in ["VAULT_ROOT", "VAULT_ROOT_1"] {
             let binding = model.bindings().iter().find(|b| b.name == name).unwrap();
-            assert_eq!(binding.kind, BindingKind::StoreSecret, "{name}");
+            assert_eq!(binding.kind, BindingKind::Secret, "{name}");
         }
     }
 
     #[test]
     fn key_objects_are_named_by_their_subject_and_exist_only_with_a_vault() {
-        use crate::{Vault, bindings::StoreSecret};
-        const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+        use crate::{Vault, bindings::Secret};
+        const ROOT: Binding<Secret> = Binding::new("VAULT_ROOT");
         let key = Address::key("owner-17");
         assert_eq!(key.kind, ObjectKind::Key);
         assert_eq!(key.object_name("Test"), "Test.key:s/owner-17");

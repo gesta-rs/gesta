@@ -1,10 +1,10 @@
-//! Typed names for a Worker's bindings, shared by the domain, the Worker and the infrastructure:
+//! Typed binding names shared by a model, its runtime and its deployment:
 //!
 //! ```
-//! use gesta_core::bindings::{Binding, D1, Queue};
+//! use gesta_core::bindings::{Binding, Queue, Sqlite};
 //!
 //! # #[derive(serde::Serialize)] struct Alert;
-//! pub const LEDGER: Binding<D1> = Binding::new("LEDGER");
+//! pub const LEDGER: Binding<Sqlite> = Binding::new("LEDGER");
 //! pub const ALERTS: Binding<Queue<Alert>> = Binding::new("ALERTS");
 //! ```
 //!
@@ -16,25 +16,68 @@ use std::{convert::Infallible, fmt, marker::PhantomData};
 
 use serde::{Deserialize, Serialize};
 
-/// What kind of resource a binding names.
+/// What the application needs from a binding, independent of the deployment target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(from = "WireKind", into = "WireKind")]
 pub enum BindingKind {
+    Sql(Dialect),
+    Queue,
+    BlobStore,
+    Secret,
+}
+
+// Manifests and serialized targets retain the original provider-shaped spellings.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireKind {
     D1,
     Queue,
     R2,
     StoreSecret,
-    /// A Hyperdrive config in front of a Postgres database ([`Postgres`]).
     Hyperdrive,
 }
 
+impl From<BindingKind> for WireKind {
+    fn from(kind: BindingKind) -> Self {
+        match kind {
+            BindingKind::Sql(Dialect::Sqlite) => Self::D1,
+            BindingKind::Sql(Dialect::Postgres) => Self::Hyperdrive,
+            BindingKind::Queue => Self::Queue,
+            BindingKind::BlobStore => Self::R2,
+            BindingKind::Secret => Self::StoreSecret,
+        }
+    }
+}
+
+impl From<WireKind> for BindingKind {
+    fn from(kind: WireKind) -> Self {
+        match kind {
+            WireKind::D1 => Self::Sql(Dialect::Sqlite),
+            WireKind::Hyperdrive => Self::Sql(Dialect::Postgres),
+            WireKind::Queue => Self::Queue,
+            WireKind::R2 => Self::BlobStore,
+            WireKind::StoreSecret => Self::Secret,
+        }
+    }
+}
+
 impl BindingKind {
-    /// The SQL dialect a projection writes to a database of this kind in, if it is one.
+    /// The SQL dialect, if this binding names a database.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
-            Self::D1 => Some(Dialect::Sqlite),
-            Self::Hyperdrive => Some(Dialect::Postgres),
-            Self::Queue | Self::R2 | Self::StoreSecret => None,
+            Self::Sql(dialect) => Some(dialect),
+            Self::Queue | Self::BlobStore | Self::Secret => None,
+        }
+    }
+
+    // Persisted lane names differ from the manifest for Postgres.
+    pub(crate) fn lane_tag(self) -> &'static str {
+        match self {
+            Self::Sql(Dialect::Sqlite) => "d1",
+            Self::Sql(Dialect::Postgres) => "pg",
+            Self::Queue => "queue",
+            Self::BlobStore => "r2",
+            Self::Secret => "store_secret",
         }
     }
 }
@@ -42,44 +85,43 @@ impl BindingKind {
 impl fmt::Display for BindingKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::D1 => "D1 database",
+            Self::Sql(Dialect::Sqlite) => "SQLite database",
+            Self::Sql(Dialect::Postgres) => "Postgres database",
             Self::Queue => "queue",
-            Self::R2 => "R2 bucket",
-            Self::StoreSecret => "Secrets Store secret",
-            Self::Hyperdrive => "Hyperdrive config",
+            Self::BlobStore => "blob store",
+            Self::Secret => "secret",
         })
     }
 }
 
-/// A binding kind: [`D1`], [`Postgres`], [`Queue<M>`], [`R2`] or [`StoreSecret`]. Never
-/// instantiated.
+/// A binding kind: [`Sqlite`], [`Postgres`], [`Queue<M>`], [`BlobStore`] or [`Secret`].
 pub trait Kind: 'static {
     const KIND: BindingKind;
 }
 
-/// A D1 database.
-pub enum D1 {}
+/// A SQLite database.
+pub enum Sqlite {}
 
-impl Kind for D1 {
-    const KIND: BindingKind = BindingKind::D1;
+impl Kind for Sqlite {
+    const KIND: BindingKind = BindingKind::Sql(Self::DIALECT);
 }
 
-impl SqlDatabase for D1 {
+impl SqlDatabase for Sqlite {
     const DIALECT: Dialect = Dialect::Sqlite;
 }
 
-/// A Postgres database, reached through a Hyperdrive config bound to the Worker.
+/// A Postgres database.
 pub enum Postgres {}
 
 impl Kind for Postgres {
-    const KIND: BindingKind = BindingKind::Hyperdrive;
+    const KIND: BindingKind = BindingKind::Sql(Self::DIALECT);
 }
 
 impl SqlDatabase for Postgres {
     const DIALECT: Dialect = Dialect::Postgres;
 }
 
-/// A database a [`crate::Projection`] writes SQL to: [`D1`] or [`Postgres`].
+/// A database a [`crate::Projection`] writes SQL to: [`Sqlite`] or [`Postgres`].
 pub trait SqlDatabase: Kind {
     const DIALECT: Dialect;
 }
@@ -88,25 +130,24 @@ pub trait SqlDatabase: Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Dialect {
-    /// SQLite, as D1 runs it: `?N` placeholders.
+    /// SQLite: `?N` placeholders.
     Sqlite,
     /// Postgres: `$N` placeholders.
     Postgres,
 }
 
-/// An R2 bucket (a model's history archive: [`crate::ModelBuilder::archive`]).
-pub enum R2 {}
+/// Storage for a model's history archive ([`crate::ModelBuilder::archive`]).
+pub enum BlobStore {}
 
-impl Kind for R2 {
-    const KIND: BindingKind = BindingKind::R2;
+impl Kind for BlobStore {
+    const KIND: BindingKind = BindingKind::BlobStore;
 }
 
-/// A secret in the account's Cloudflare Secrets Store, read by the Worker with
-/// `gesta_cloudflare::secret`.
-pub enum StoreSecret {}
+/// A secret supplied by the deployment target.
+pub enum Secret {}
 
-impl Kind for StoreSecret {
-    const KIND: BindingKind = BindingKind::StoreSecret;
+impl Kind for Secret {
+    const KIND: BindingKind = BindingKind::Secret;
 }
 
 /// A queue whose messages are `M` (serialised as JSON).
@@ -199,26 +240,23 @@ mod tests {
 
     struct Alert;
 
-    const LEDGER: Binding<D1> = Binding::new("LEDGER");
+    const LEDGER: Binding<Sqlite> = Binding::new("LEDGER");
     const ALERTS: Binding<Queue<Alert>> = Binding::new("ALERTS");
     const PG: Binding<Postgres> = Binding::new("PG");
 
     #[test]
-    fn a_postgres_binding_is_a_hyperdrive_config_speaking_its_own_dialect() {
-        assert_eq!(PG.kind(), BindingKind::Hyperdrive);
-        assert_eq!(BindingKind::Hyperdrive.to_string(), "Hyperdrive config");
-        assert_eq!(<Postgres as SqlDatabase>::DIALECT, Dialect::Postgres);
-        assert_eq!(<D1 as SqlDatabase>::DIALECT, Dialect::Sqlite);
-        assert_eq!(BindingKind::Hyperdrive.dialect(), Some(Dialect::Postgres));
-        assert_eq!(BindingKind::D1.dialect(), Some(Dialect::Sqlite));
-        assert_eq!(BindingKind::Queue.dialect(), None);
-        assert_eq!(serde_json::to_string(&BindingKind::Hyperdrive).unwrap(), r#""hyperdrive""#);
+    fn database_bindings_declare_their_sql_dialect() {
+        assert_eq!(PG.kind(), BindingKind::Sql(Dialect::Postgres));
+        assert_eq!(PG.kind().dialect(), Some(Postgres::DIALECT));
+        assert_eq!(LEDGER.kind().dialect(), Some(Sqlite::DIALECT));
+        assert_eq!(ALERTS.kind().dialect(), None);
+        assert!(serde_json::from_str::<BindingKind>(r#""unknown""#).is_err());
     }
 
     #[test]
     fn bindings_are_typed_names() {
         assert_eq!(LEDGER.name(), "LEDGER");
-        assert_eq!(LEDGER.kind(), BindingKind::D1);
+        assert_eq!(LEDGER.kind(), BindingKind::Sql(Dialect::Sqlite));
         assert_eq!(ALERTS.kind(), BindingKind::Queue);
         assert_eq!(format!("{ALERTS:?}"), "Binding<Queue>(ALERTS)");
         assert!(check_binding_name("LEDGER_2").is_ok());

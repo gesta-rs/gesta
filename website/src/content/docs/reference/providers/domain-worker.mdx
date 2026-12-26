@@ -5,13 +5,15 @@ sidebar:
   order: 6
 ---
 
-`DomainWorker` declares the Worker that hosts a gesta model: a crate that calls
-`gesta_cloudflare::export_model!`. It builds the crate with worker-build, then adds a
-[`WorkerScript`](/reference/providers/worker-script/) whose Durable Object class and binding come
-from the model's manifest, so the deployment and the model cannot drift apart.
+`gesta_deploy_cloudflare::DomainWorker` declares the Worker that hosts a Gesta model.
+Its Durable Object class and namespace binding come from the model's manifest.
+It adds one [`WorkerScript`](/reference/providers/worker-script/) to the stack and returns
+a `Handle<WorkerScript>`, so consumers and outputs use the same handle as for a plain script.
 
-`DomainWorker` is not a resource type of its own. What it adds to the stack is a
-`Cloudflare.WorkerScript`, planned, applied and deleted like any other.
+Use `gesta_deploy_cloudflare::Runner` for the stack, even if it also declares plain scripts.
+It installs the guard that checks signing keys and vault changes. The generic runner refuses
+a guarded Worker, including one already in state. Replacing the declaration with a plain
+`WorkerScript` cannot turn off those checks.
 
 ## Declaring one
 
@@ -42,7 +44,8 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 | method | default | sets |
 |---|---|---|
 | `.build_options(BuildOptions)` | release, `--panic-unwind`, no features | how worker-build runs; `build` only |
-| `.compatibility_date(date)` | `"2026-11-01"` ([`COMPATIBILITY_DATE`](/api/gesta_iac_cloudflare/constant.COMPATIBILITY_DATE.html)) | the script's compatibility date |
+| `.postgres_support()` | off | declares that a prebuilt bundle supports Postgres |
+| `.compatibility_date(date)` | `"2026-11-01"` ([`COMPATIBILITY_DATE`](/api/gesta_deploy_cloudflare/constant.COMPATIBILITY_DATE.html)) | the script's compatibility date |
 | `.d1(binding, &database)` | none | a D1 binding, by the database's id |
 | `.queue(binding, &queue)` | none | a queue producer binding, by the queue's name |
 | `.r2(binding, &bucket)` | none | an R2 binding, by the bucket's name |
@@ -50,7 +53,8 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 | `.kv(binding, &namespace)` | none | a [KV namespace](/reference/providers/kv-namespace/) binding, by the namespace's id, for the Worker's own code |
 | `.compatibility_flag(flag)` | none | a compatibility flag, such as `global_fetch_strictly_public` for a Worker whose handler posts to another workers.dev Worker |
 | `.var(name, text)` | none | a plain-text var |
-| `.secret(name, Secret)` | none | a secret |
+| `.secret(binding, secret)` | none | a direct Worker secret |
+| `.store_secret(binding, &secret)` | none | a Secrets Store secret, immutable for vault roots |
 | `.workers_dev(bool)` | `false` | serve the script on workers.dev |
 | `.renamed_from(old)` | none | rename the model's class from `old`, keeping its objects |
 | `.received_from(&worker)` | none | take the model's class, with its objects, from another Worker |
@@ -58,8 +62,8 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 The script's name is always derived from the stack, stage and id, and observability is on. The
 compatibility date is the one gesta's runtime is tested with; change it only to test another.
 
-Each option becomes a [`WorkerScript` prop](/reference/providers/worker-script/#props), and
-changes follow its rules. A rebuilt Worker is a change to `modules`, which uploads the script again.
+The resulting [`WorkerScript` props](/reference/providers/worker-script/#props) determine
+what changes. A rebuild that changes `modules` uploads a new version.
 
 ## Checks
 
@@ -75,9 +79,12 @@ the stack is invalid:
   - api: the model needs D1 database binding LEDGER (projection Accounts); bind it with .d1(..)
 ```
 
-- Every binding the model requires (its projections' databases, its policies' queues, its
-  archive's bucket, its signing key and its vault's roots) must be bound, with the right kind. A binding of another kind fails with
-  `binding {name} must be a {kind}`.
+- Bind each [requirement](/concepts/bindings/) once with the right kind and SQL dialect.
+  You can add other bindings for your own code. Leave the namespace binding and
+  `GESTA_VAULT_NAMESPACE` and `GESTA_VAULT_FRESH` to the deployment.
+- For Postgres, bind a Hyperdrive config and include `postgres` in `BuildOptions::features`.
+  With `from_bundle`, declare `.postgres_support()` instead. A class export does not prove
+  the Worker supports Postgres.
 - The bundle must export the model's class. A Worker whose `export_model!` names another class
   fails with `the Worker does not export the model's Durable Object class {class}`.
 - A failed build is reported the same way, with worker-build's error.
@@ -130,27 +137,30 @@ older root must be bound under their names: as a Worker secret, `.secret(name, S
 Secrets Store, `.store_secret(binding, &secret)`. An unbound one is a stack error:
 
 ```text
-api: the model needs Secrets Store secret binding BANK_VAULT_ROOT (the vault); bind it with .secret(..) or .store_secret(..)
+api: the model needs secret binding BANK_VAULT_ROOT (the vault); bind it with .secret(..) or .store_secret(..)
 ```
 
 Under `dev`, an unbound root is made locally instead
 ([Local development](/infrastructure/local-dev/#a-local-vault-root)).
 
-The script records the vault's names in its `vault` prop. A deploy that binds a new value as the
+The guard records the vault's binding names in state. A deploy that binds a new value as the
 root is refused at plan time, unless an older root in the same deploy holds the old value:
 
 ```text
 "api": refused: the vault's root BANK_VAULT_ROOT changed, so every data key the old root wrapped would stop unwrapping; bind its old value as an older root (declare one with Vault::older) in the same deploy
 ```
 
-The apply diffs again and refuses the same step, so nothing is uploaded. A Worker secret's value is
-compared by the hash state keeps. Use `StoreSecret::immutable()` for a Secrets Store root.
+Apply checks again after resolving references, before any Worker write. A retry checks against
+the last successful deployment. For direct secrets the guard compares hashes.
+Use `StoreSecret::immutable()` for a Secrets Store root.
 The deployment compares store and secret ids. Bind a new secret and retain the old one as an
 older root. Never change the value of a root in place.
 
 Before dropping an older binding, [rotate the vault](/guides/erasing-personal-data/#rotate-the-vault).
-The deployment must name the completed run, epoch and target root. A different namespace,
-an incomplete inventory or a failed status check blocks retirement.
+Remove the binding in a separate deploy with the same active root, model, script, classes,
+namespace and workers.dev route. `retire_roots` must name the completed run, epoch and target
+root. The guard checks the live namespace and reads fresh authenticated rotation status on
+every attempt. A missing admin key, incomplete inventory or failed status check blocks retirement.
 
 ## Building
 
@@ -179,6 +189,6 @@ toolchain with `rust-src`; see [Install](/start/install/).
 Those of [`WorkerScript`](/reference/providers/worker-script/#attributes). `url` is set when
 `workers_dev` is on.
 
-Rustdoc: [`DomainWorker`](/api/gesta_iac_cloudflare/struct.DomainWorker.html),
+Rustdoc: [`DomainWorker`](/api/gesta_deploy_cloudflare/struct.DomainWorker.html),
 [`Bundle`](/api/gesta_iac_cloudflare/struct.Bundle.html),
 [`BuildOptions`](/api/gesta_iac_cloudflare/struct.BuildOptions.html).

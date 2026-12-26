@@ -27,7 +27,7 @@ use the id your system already has for the person, never their name or email add
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#vault"
 ```
 
-The vault's root key wraps every data key. Its binding is a `Binding<StoreSecret>`:
+The vault's root key wraps every data key. Its binding is a `Binding<Secret>`:
 
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#vault-root"
 ```
@@ -152,7 +152,9 @@ Use `epoch` and `active` from status, never the secret value. Repeat a failed st
 same arguments. A completed pass and a verified inventory are separate requirements.
 For a legacy vault, `vault inventory --authoritative FILE` takes a JSON object with `model`,
 `namespace` and `ids`. Supply the namespace from status and the complete array of holder ids.
-Importing invalidates prior coverage. Run a new pass afterwards.
+A Cloudflare listing can find holders but cannot prove it found them all. Use an independent
+inventory. Every holder must be acknowledged before coverage can be verified. Importing
+invalidates prior coverage. Run a new pass afterwards.
 
 After `complete: true` and `inventory_unverified: false`, use `run`, the **completed** `epoch`
 and `target` from status to set `BANK_VAULT_RETIRE=RUN:EPOCH:TARGET`. Deploy without

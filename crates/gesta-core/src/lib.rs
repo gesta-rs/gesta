@@ -75,8 +75,7 @@ pub use model::{
     ProjectionBuilder, VaultManifest, ViewBuilder, check_name, decode_stored, envelope,
 };
 pub use projection::{
-    Handler, MAX_SAFE_INTEGER, MIGRATIONS_TABLE, Migration, PG_MAX_PARAMS, Projection,
-    ProjectionOf, Sql, SqlArg, Statement, check_migration_name, migration_sql,
+    Handler, MAX_SAFE_INTEGER, PG_MAX_PARAMS, Projection, ProjectionOf, Sql, SqlArg, Statement,
 };
 pub use rewrite::{
     DELETE_REWRITE, DROPPED_KIND, MAX_RUN_LEN, Rewrite, RewriteDone, RewriteFailure, RewriteKit,

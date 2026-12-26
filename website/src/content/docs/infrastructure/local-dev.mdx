@@ -13,8 +13,9 @@ Without references, you need no Cloudflare credentials.
 cargo run -p bank-infra -- dev --port 8788
 ```
 
-`dev` is added by `gesta_iac_cloudflare::Runner` and its shorthand, `run`. Its usage is on the
-[command line](/reference/cli/) page.
+Use `gesta_iac_cloudflare::Runner` or its shorthand `run` for plain Workers.
+`gesta_deploy_cloudflare::Runner` runs the same `dev` command and supplies local signing and
+vault bindings for model Workers. See the [command line](/reference/cli/) page.
 
 ## What it does
 
@@ -159,7 +160,7 @@ is refused otherwise:
 
 ## Local signing key
 
-If the stack leaves `GESTA_TOKEN_KEY` unbound, `dev` keeps a random signing key in
+If a model Worker leaves `GESTA_TOKEN_KEY` unbound, `dev` keeps a random signing key in
 `.gesta/dev/STAGE/token-key` and passes it through `.dev.vars`. Restarting the Worker
 keeps outstanding tokens valid. Deleting the key invalidates them.
 
@@ -171,6 +172,9 @@ random bytes as base64url, written once to `.gesta/dev/STAGE/vault-root` (readab
 owner) and passed to the Worker through `.dev.vars`. Later runs read the same file, so values
 sealed in one run still reveal in the next. Delete the file only with the stage's local state:
 without it, every value sealed locally stays sealed for good.
+
+Keep `vault-indexed` with the local vault. An existing vault without this marker does not
+count as a new, fully indexed vault. Do not create the marker by hand.
 
 A root that a secret source holds is bound as it would be deployed. An older root
 (`Vault::older`) is never made up: one the stack leaves unbound is a plan error under `dev` too.

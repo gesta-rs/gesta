@@ -10,10 +10,10 @@ the API. Rustdoc states each item's contract: what it takes, what it returns, th
 give and the guarantees it keeps. The rest of this site explains how the pieces fit together and
 links into rustdoc for the details.
 
-The site builds rustdoc for eleven workspace libraries and the version of
+The site builds rustdoc for the workspace libraries and the version of
 [`gesta-iac`](https://github.com/gesta-rs/gesta-iac) in `Cargo.lock`. The search box on any
-crate's page under `/api/` searches all twelve. The bank example, the Workers and the docs crate
-are not included.
+crate's page under `/api/` searches them together. The bank example, the Workers and the docs
+crate are not included.
 
 ## The crates
 
@@ -52,10 +52,19 @@ bindings.
 its keys, and the CLI that `Runner` gives a program. Its `kms`, `http` and `oidc` modules are what a
 [key service](/infrastructure/key-services/) is built on.
 
-**[`gesta_iac_cloudflare`](/api/gesta_iac_cloudflare/)** is the Cloudflare providers
-(`WorkerScript`, `D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore`,
-`StoreSecret`), `DomainWorker`, the REST client and its retries, `dev` and the admin commands.
-The [Providers](/reference/providers/worker-script/) pages describe each provider.
+**[`gesta_iac_cloudflare`](/api/gesta_iac_cloudflare/)** supplies the Cloudflare
+[providers](/reference/providers/worker-script/), the account REST client, Worker builds,
+`dev` and `usage`. A plain `WorkerScript` needs no model or deployment crate.
+
+**[`gesta_deploy`](/api/gesta_deploy/)** checks supplied bindings against a model's manifest.
+Its admin client can call an explicit endpoint without a Cloudflare account or stage store.
+
+**[`gesta_deploy_cloudflare`](/api/gesta_deploy_cloudflare/)** turns a model's requirements
+into a `WorkerScript` with `DomainWorker`. Its `Runner` checks signing keys and vault changes,
+finds the deployed model for admin commands and supplies local keys under `dev`.
+
+**[`gesta_sqlite_migrations`](/api/gesta_sqlite_migrations/)** provides `Migration` and
+`migrations!`. Memory and the D1 provider use the same file checks and SQL to apply migrations.
 
 Other [key services](/infrastructure/key-services/#configure-a-key) and
 [secret stores](/infrastructure/secrets/#sources) have crates in repositories of their own. docs.rs
@@ -77,7 +86,7 @@ deploys the Worker with `state init` and removes it with `state destroy`.
 
 ## Building it locally
 
-From the repository root, `npm run api` in `website/` builds all twelve crates into
+From the repository root, `npm run api` in `website/` builds the API docs into
 `target/site-doc` and copies the result to `website/public/api/`, where `npm run dev` serves it:
 
 ```bash

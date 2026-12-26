@@ -50,8 +50,9 @@ every limit, and [Status codes](/reference/status-codes/) what a client should d
 
 ## The archive
 
-`ModelBuilder::archive(ARCHIVE)` names an R2 bucket for old history (see
-[Models and objects](/concepts/models-and-objects/)). Objects seal their oldest history into
+`ModelBuilder::archive(ARCHIVE)` names a blob store for old history (see
+[Models and objects](/concepts/models-and-objects/)). On Cloudflare the deployment supplies
+an R2 bucket. Objects seal their oldest history into
 **segments** there and read them back when needed. An aggregate archives its events, a view key its
 inbox. Policies keep no history.
 

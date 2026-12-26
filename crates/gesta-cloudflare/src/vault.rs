@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gesta_core::{
     Model,
-    bindings::{Binding, StoreSecret},
+    bindings::{Binding, Secret},
 };
 use gesta_host::vault::{Entropy, RootKey, Roots, Unlocked};
 use worker::{
@@ -48,7 +48,7 @@ pub(crate) async fn load(env: &Env, model: &Model) -> Result<Option<Rc<Unlocked>
 }
 
 async fn root(env: &Env, name: &'static str) -> Result<RootKey, String> {
-    let text = crate::secret(env, Binding::<StoreSecret>::new(name))
+    let text = crate::secret(env, Binding::<Secret>::new(name))
         .await
         .map_err(|e| format!("the vault's root {name}: {e}"))?;
     RootKey::parse(&text).map_err(|e| format!("the vault's root {name}: {e}"))

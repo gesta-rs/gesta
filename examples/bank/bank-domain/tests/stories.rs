@@ -5,6 +5,7 @@ use bank_domain::{
     LEDGER, MIGRATIONS, Open, Rejection, Summary, Transfer, WELCOME_BONUS, Withdraw,
     definition_with_late_consumers, model, record_alert,
 };
+use gesta_core::{BindingKind, Dialect};
 use gesta_memory::{Faults, Limits, Story, Then};
 use serde_json::json;
 
@@ -31,17 +32,16 @@ fn the_model_is_valid() {
     assert_eq!(manifest.policies, vec!["LargeWithdrawals", "Transfers", "WelcomeBonus"]);
     let bindings: Vec<_> = manifest.bindings.iter().map(|b| (b.name.as_str(), b.kind)).collect();
     let mut expected = vec![
-        ("ALERTS", gesta_core::BindingKind::Queue),
-        ("ARCHIVE", gesta_core::BindingKind::R2),
+        ("ALERTS", BindingKind::Queue),
+        ("ARCHIVE", BindingKind::BlobStore),
         #[cfg(feature = "vault-overlap")]
-        ("BANK_VAULT_OLDER", gesta_core::BindingKind::StoreSecret),
-        ("BANK_VAULT_ROOT", gesta_core::BindingKind::StoreSecret),
-        ("GESTA_TOKEN_KEY", gesta_core::BindingKind::StoreSecret),
-        ("LEDGER", gesta_core::BindingKind::D1),
+        ("BANK_VAULT_OLDER", BindingKind::Secret),
+        ("BANK_VAULT_ROOT", BindingKind::Secret),
+        ("GESTA_TOKEN_KEY", BindingKind::Secret),
+        ("LEDGER", BindingKind::Sql(Dialect::Sqlite)),
     ];
-    // The postgres build projects to `PG`, so a deployment must bind a Hyperdrive config there.
     if cfg!(feature = "postgres") {
-        expected.push(("PG", gesta_core::BindingKind::Hyperdrive));
+        expected.push(("PG", BindingKind::Sql(Dialect::Postgres)));
     }
     assert_eq!(bindings, expected);
     // The vault's root is declared, so a deployment that leaves it unbound fails at plan time.

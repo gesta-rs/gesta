@@ -96,8 +96,9 @@ finished. A complete run means every instance listed has delivered its history, 
 merge view has merged it. `late` counts instances that joined the run on their own, because they
 found the consumer lagging, and have not reported yet; `joined` sums what they reported.
 
-The infra program's [command line](/reference/cli/#backfill) wraps both routes. It finds the
-stage's Worker in its state, and sends the secret `Runner::admin_key` names as the bearer key:
+The infra program's [command line](/reference/cli/#backfill) wraps both routes.
+`gesta_deploy_cloudflare::Runner` finds the model Worker in stage state and sends the
+secret named by `Runner::admin_key` as the bearer key:
 
 ```bash
 cargo run -p bank-infra -- backfill start view/OwnerActivity --stage staging --wait

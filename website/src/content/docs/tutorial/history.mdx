@@ -15,7 +15,7 @@ to a deployment.
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#archive-binding"
 ```
 
-`ARCHIVE` is a `Binding<R2>`. The model opts in with `.archive(ARCHIVE)` in `definition` (see
+`ARCHIVE` is a `Binding<BlobStore>`. The model opts in with `.archive(ARCHIVE)` in `definition` (see
 [Register them](/tutorial/views-and-policies/#register-them)). Accounts then seal their oldest events,
 and views their oldest inbox rows, into segments in that bucket. Without an archive, an object that
 fills its storage budget refuses writes with 507 until it has room.

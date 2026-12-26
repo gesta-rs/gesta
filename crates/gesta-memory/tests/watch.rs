@@ -5,7 +5,7 @@
 mod coins;
 
 use coins::*;
-use gesta_core::bindings::{Binding, R2};
+use gesta_core::bindings::{Binding, BlobStore};
 use gesta_core::directory::Shape;
 use gesta_core::{Aggregate, Envelope, Keys, View, ViewOf};
 use gesta_core::{Json, Model, SendMeta};
@@ -14,7 +14,7 @@ use gesta_host::{CommandRequest, DomainError, Limits, SqlValue, Token};
 use gesta_memory::{Bounds, Crash, Explorer, Faults, Memory, Story, Watcher};
 use serde_json::json;
 
-const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 
 /// Pots, a decision that moves coins, the views over them, and an archive.
 fn watched() -> Model {

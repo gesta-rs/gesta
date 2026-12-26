@@ -5,11 +5,11 @@ mod club;
 mod notes;
 
 use club::*;
-use gesta_core::{Address, Binding, Model, Vault, bindings::StoreSecret};
+use gesta_core::{Address, Binding, Model, Vault, bindings::Secret};
 use gesta_host::{CommandResponse, HostError, Revealed, SqlValue, rotation::SHARDS};
 use gesta_memory::{Crash, Memory};
 
-type Root = Binding<StoreSecret>;
+type Root = Binding<Secret>;
 const B: Root = Binding::new("ROOT_B");
 const C: Root = Binding::new("ROOT_C");
 const KEYS: &str = "SELECT subject, root, wrapped, forgotten_at FROM gesta_keys";

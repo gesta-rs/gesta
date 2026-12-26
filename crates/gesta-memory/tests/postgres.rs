@@ -180,6 +180,24 @@ fn dead(memory: &Memory, id: &str) -> usize {
 }
 
 #[test]
+fn pending_pg_lane_applies_its_stored_statement_after_upgrade() {
+    let _server = server();
+    let memory = Memory::new(model());
+    add(&memory, "a", 1);
+    // The old projection wrote 17, not what projecting the event again would produce.
+    let pending = r#"UPDATE gesta_outbox SET body = '{
+        "type":"project","projection":"Ledger","source":{"aggregate":"Tally","id":"a"},
+        "seq":1,"statements":[{
+            "sql":"INSERT INTO totals (stream, total) VALUES ($1, $2)","params":["a",17]
+        }]}' WHERE lane = 'pg:PG' AND target = 'pg:PG'"#;
+    memory.object_query(&Address::aggregate("Tally", "a"), pending).unwrap();
+    memory.upgrade(model());
+    memory.settle().unwrap();
+    assert_eq!(rows(&memory, "SELECT total FROM totals"), [json!({"total": 17})]);
+    assert_eq!(dead(&memory, "a"), 0);
+}
+
+#[test]
 fn each_event_applies_once_under_failed_deliveries_and_lost_acknowledgements() {
     let _server = server();
     for seed in 0..4 {

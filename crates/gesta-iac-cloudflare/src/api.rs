@@ -183,16 +183,6 @@ pub trait Transport {
 
     /// Wait before retrying.
     fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()>;
-
-    /// Fetch fresh completion evidence from this Worker's admin route. A transport without
-    /// access to that route cannot retire roots. Never send the Cloudflare API token.
-    fn vault_status<'a>(
-        &'a self,
-        _url: &'a str,
-        _key: &'a gesta_iac::Secret,
-    ) -> LocalBoxFuture<'a, Result<Json, String>> {
-        Box::pin(async { Err("vault status unavailable".into()) })
-    }
 }
 
 /// One entry of the envelope's `errors`.
@@ -361,13 +351,13 @@ struct Inner {
     subdomain: RefCell<Option<String>>,
     /// The account's zones, once listed: a run reads them for each route and custom domain.
     zones: RefCell<Option<Vec<crate::zones::Zone>>>,
-    admin_key: RefCell<Option<gesta_iac::Secret>>,
 }
 
 /// A Cloudflare account's API. Cheap to clone; clones share the transport.
 #[derive(Clone)]
 pub struct Api {
     inner: Rc<Inner>,
+    pub(crate) guard: Option<Rc<dyn crate::WorkerGuard>>,
 }
 
 impl fmt::Debug for Api {
@@ -388,8 +378,8 @@ impl Api {
                 retry,
                 subdomain: RefCell::new(None),
                 zones: RefCell::new(None),
-                admin_key: RefCell::new(None),
             }),
+            guard: None,
         }
     }
 
@@ -400,19 +390,12 @@ impl Api {
         Self::new(Http::from_env())
     }
 
-    /// Set the bearer credential for checking a vault rotation before dropping older roots.
-    /// [`crate::Runner`] supplies this through its configured secret sources.
-    pub fn set_admin_key(&self, key: gesta_iac::Secret) {
-        self.inner.admin_key.replace(Some(key));
-    }
-
-    pub(crate) async fn vault_status(&self, url: &str) -> Result<Json, gesta_iac::ProviderError> {
-        let key = self.inner.admin_key.borrow().clone().ok_or_else(|| {
-            gesta_iac::ProviderError::new("retiring vault roots requires the Worker's admin key")
-        })?;
-        self.inner.transport.vault_status(url, &key).await.map_err(|_| {
-            gesta_iac::ProviderError::new("cannot verify vault rotation with the running Worker")
-        })
+    /// Install a deployment guard for Worker providers built from this client and its clones.
+    /// Clients cloned before this call still share the account transport, not the guard.
+    #[must_use]
+    pub fn with_guard(mut self, guard: impl crate::WorkerGuard + 'static) -> Self {
+        self.guard = Some(Rc::new(guard));
+        self
     }
 
     /// Send `request`, retrying as [`Retry`] says, and return the whole response body.
@@ -669,16 +652,6 @@ fn graphql_body(query: &str, variables: &Json, account: &str) -> Json {
 }
 
 impl Transport for Http {
-    fn vault_status<'a>(
-        &'a self,
-        url: &'a str,
-        key: &'a gesta_iac::Secret,
-    ) -> LocalBoxFuture<'a, Result<Json, String>> {
-        Box::pin(async move {
-            crate::admin::rotation_status(url, key.reveal().map_err(|e| e.to_string())?).await
-        })
-    }
-
     fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
         Box::pin(self.exchange(request))
     }

@@ -12,13 +12,13 @@
 use gesta_core::{
     Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Keys, Policy, PolicyOf, Rewrite,
     RewriteDone, RewriteFailure, Rewritten, Sealed, Steps, Stored, View, ViewOf,
-    bindings::{Binding, StoreSecret},
+    bindings::{Binding, Secret},
 };
 use serde::{Deserialize, Serialize};
 
 /// The vault's root: a Worker secret or a Secrets Store secret when deployed, a var in the
 /// conformance Worker, derived from this name in memory.
-pub const VAULT_ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+pub const VAULT_ROOT: Binding<Secret> = Binding::new("VAULT_ROOT");
 
 pub struct Profile;
 

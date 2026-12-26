@@ -7,14 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gesta_iac::seal::KeysFn;
-use gesta_iac::secrets::{Env, Secrets, SourcesFn};
 use gesta_iac::style::{ColorChoice, Role, Styles};
-use gesta_iac::{Resource, ResourceState, SelectedStore, StageId};
+use gesta_iac::{Resource, ResourceState};
 use serde_json::{Value as Json, json};
 
 use crate::rows::thousands;
-use crate::{Api, D1Database, Hyperdrive, Request, WorkerScript, WorkerScriptAttrs};
+use crate::{Api, D1Database, Hyperdrive, Request, Runner, WorkerScript, WorkerScriptAttrs};
 
 const USAGE: &str = "\
 usage: <program> usage [--date YYYY-MM-DD] [--stage STAGE] [--state STORE] [--color WHEN]
@@ -400,14 +398,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// Run `usage` with `args` (the process's arguments after the program).
-pub(crate) async fn run(
-    stack_name: &str,
-    args: &[String],
-    env: Option<Env>,
-    sources: Option<&SourcesFn>,
-    keys: Option<&KeysFn>,
-    selector: &SelectedStore,
-) -> std::process::ExitCode {
+pub(crate) async fn run(runner: &Runner, args: &[String]) -> std::process::ExitCode {
     let args = match parse(args) {
         Ok(args) => args,
         Err(e) => {
@@ -419,7 +410,7 @@ pub(crate) async fn run(
     let stderr = Styles::new(
         args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
     );
-    match command(stack_name, args, env, sources, keys, selector, &Api::from_env()).await {
+    match command(runner, args, &Api::from_env()).await {
         Ok(text) => {
             print!("{text}");
             std::process::ExitCode::SUCCESS
@@ -431,24 +422,14 @@ pub(crate) async fn run(
     }
 }
 
-async fn command(
-    stack_name: &str,
-    args: Args,
-    env: Option<Env>,
-    sources: Option<&SourcesFn>,
-    keys: Option<&KeysFn>,
-    selector: &SelectedStore,
-    api: &Api,
-) -> Result<String, String> {
+async fn command(runner: &Runner, args: Args, api: &Api) -> Result<String, String> {
     let (today, read_at) = now_utc();
     let date = pick_date(args.date.as_deref(), today)?;
     let Some(stage) = args.stage else {
         return Ok(render(&read_usage(api, &date).await?, &read_at, None));
     };
-    let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
-    let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
-    let flag = args.store.as_deref();
-    let rows = crate::admin::read_state(&stage, &secrets, keys, api, flag, selector).await?;
+    let (stage, secrets) = runner.stage(Some(&stage)).await?;
+    let rows = runner.read_state(&stage, &secrets, api, args.store.as_deref()).await?;
     let usage = read_usage(api, &date).await?;
     let ids = stage_ids(api, &rows).await?;
     Ok(render(&usage, &read_at, Some((stage.stage(), &share(&usage, &ids)))))
@@ -519,14 +500,12 @@ mod tests {
 
     #[tokio::test]
     async fn stage_usage_does_not_fall_back_to_local_rows_without_a_remote_token() {
-        let local = tempfile::tempdir().unwrap();
-        let selector = SelectedStore::new(local.path()).backend(gesta_state_client::UrlStore);
+        let runner = Runner::new("bank").without_env().backend(gesta_state_client::UrlStore);
         let words = ["usage", "--stage", "prod", "--state", "http://localhost:1"];
         let args = parse(&words.map(str::to_owned)).unwrap();
-        let error =
-            command("bank", args, None, None, None, &selector, &api(day())).await.unwrap_err();
+        let error = command(&runner, args, &api(day())).await.unwrap_err();
         assert!(error.contains(gesta_state_client::STATE_TOKEN), "{error}");
-        assert!(selector.chosen().is_none());
+        assert!(runner.state.chosen().is_none());
     }
 
     #[test]

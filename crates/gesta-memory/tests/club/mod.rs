@@ -2,7 +2,7 @@
 //! member's own subject, notes sealed under named subjects, and every way to forget.
 #![allow(dead_code)]
 
-use gesta_core::bindings::StoreSecret;
+use gesta_core::bindings::Secret;
 use gesta_core::{
     Address, Aggregate, Binding, Command, Cx, Effects, Envelope, Event, Handles, Json, Keys, Model,
     Policy, PolicyOf, Sealed, SendMeta, Steps, StreamId, Vault, View, ViewOf, saga,
@@ -18,7 +18,7 @@ use serde_json::json;
 // A club whose members' names are sealed under each member's own subject.
 // ---------------------------------------------------------------------------------------------
 
-pub const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+pub const ROOT: Binding<Secret> = Binding::new("VAULT_ROOT");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]

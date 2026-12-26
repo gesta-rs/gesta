@@ -2,8 +2,8 @@
 use std::process::ExitCode;
 
 use first_domain::{ACCESS_KEY, definition};
+use gesta_deploy_cloudflare::{DomainWorker, Runner};
 use gesta_iac::Stack;
-use gesta_iac_cloudflare::{DomainWorker, Runner};
 
 const WORKER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../worker");
 

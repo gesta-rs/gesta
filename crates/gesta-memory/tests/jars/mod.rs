@@ -6,19 +6,20 @@
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Compaction, Cx, Effects, Envelope, Event, Handler,
-    Handles, Json, Keys, Migration, Model, ModelBuilder, Policy, PolicyOf, Projection,
-    ProjectionOf, RecallOf, Recalled, Rewrite, RewriteOf, Rewritten, RollUp, Sealed, SendMeta, Sql,
-    Stored, StreamId, Vault, View, ViewOf,
-    bindings::{D1, R2, StoreSecret},
+    Handles, Json, Keys, Model, ModelBuilder, Policy, PolicyOf, Projection, ProjectionOf, RecallOf,
+    Recalled, Rewrite, RewriteOf, Rewritten, RollUp, Sealed, SendMeta, Sql, Stored, StreamId,
+    Vault, View, ViewOf,
+    bindings::{BlobStore, Secret, Sqlite},
 };
 use gesta_host::{CommandRequest, CommandResponse, RewriteRequest};
 use gesta_memory::{Limits, Memory};
+use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
-pub const DB: Binding<D1> = Binding::new("DB");
-pub const ROOT: Binding<StoreSecret> = Binding::new("VAULT_ROOT");
+pub const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
+pub const DB: Binding<Sqlite> = Binding::new("DB");
+pub const ROOT: Binding<Secret> = Binding::new("VAULT_ROOT");
 
 pub const MIGRATIONS: &[Migration] = &[Migration {
     name: "0001_rows.sql",
@@ -189,8 +190,8 @@ macro_rules! row_tables {
 
         impl Projection for $projection {
             const NAME: &'static str = stringify!($projection);
-            type Database = D1;
-            const DATABASE: Binding<D1> = DB;
+            type Database = Sqlite;
+            const DATABASE: Binding<Sqlite> = DB;
         }
 
         impl<const REV: u32> ProjectionOf<Jar<REV>> for $projection {

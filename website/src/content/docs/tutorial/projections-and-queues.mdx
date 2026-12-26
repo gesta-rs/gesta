@@ -24,9 +24,9 @@ applied: the deployment refuses it. Add a new file instead.
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#ledger"
 ```
 
-`LEDGER` is a typed binding name, a `Binding<D1>`. The domain, the Worker and the deployment share
-it, and only a D1 database can be bound to it. `migrations!` embeds the files at compile time, in
-the order listed. A story checks that the list matches the directory. Migration 0004 adds the
+`LEDGER` is a `Binding<Sqlite>`. The model requires SQLite and the Cloudflare deployment binds
+a D1 database. `gesta_sqlite_migrations::migrations!` embeds the files at compile time in the
+order listed. A story checks that the list matches the directory. Migration 0004 adds the
 `holder` column, which [Personal data](/tutorial/personal-data/) fills.
 
 ## A projection

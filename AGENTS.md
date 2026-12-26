@@ -42,8 +42,9 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
   again by the deployed handler at each try.
 - **Status object**: `{Model}.proj:{Name}/status`, the stopped lanes and open breakers of one
   projection, reported by sources through their outboxes; `projection status|replay|skip`.
-- **Binding**: a typed name (`Binding<D1>`, `Binding<Postgres>`, `Binding<Queue<M>>`, `Binding<R2>`)
-  shared by the domain, the Worker and the deployment.
+- **Binding**: a typed name (`Binding<Sqlite>`, `Binding<Postgres>`, `Binding<Queue<M>>`,
+  `Binding<BlobStore>`, `Binding<Secret>`) shared by the domain, the Worker and the deployment.
+  The target supplies resources. Manifest spellings and lane names stay compatible with 0.5.
 - **Receipt**: what an accepted command returns; resending a command id returns the same receipt.
   **Consistency token**: carried by a receipt; a read after it waits until the views it reached
   caught up.
@@ -220,7 +221,10 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 | `crates/gesta-client` | native | `Http`: the `Domain` calls and admin routes over HTTP to a Worker, and watches over WebSockets (`HttpWatcher`, on tokio-tungstenite). |
 | `crates/gesta-conformance` | native (+ `worker/` for wasm) | The scenarios every platform must pass, run in memory and over HTTP. |
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
-| `crates/gesta-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
+| `crates/gesta-iac-cloudflare` | native | Generic Cloudflare providers, Worker builds, `dev` and `usage`. |
+| `crates/gesta-deploy` | native | Logical capability checks and application admin commands over HTTP. |
+| `crates/gesta-deploy-cloudflare` | native | `DomainWorker`, guarded deployment, model `dev`, endpoint discovery and inventory. |
+| `crates/gesta-sqlite-migrations` | wasm + native | Migration files, name checks and SQLite tracking SQL. |
 | `crates/gesta-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
 |`crates/gesta-state-client`|native|The remote `StateStore` client, URL backend, leases and `state list`.|
 |`crates/gesta-state-cloudflare`|native|Named store discovery and state Worker deployment and removal.|
@@ -231,9 +235,10 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 | `spikes` | — | Experiments outside the workspace: Phase 0's, and M14's hibernatable WebSockets. Findings in `spikes/FINDINGS.md`. |
 | `.github/workflows` | — | CI: the offline rung, and the docs site published to GitHub Pages. `provider.yml` is the checks every provider repository calls. |
 
-Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `iac ← iac-cloudflare → core`
-(for the manifest only), and `state ← {state-worker, iac-cloudflare}`. The IaC crates never depend on
-the runtime crates. `core`, `host`, `state` and the bank's domain must build for
+Dependencies point one way: `core ← host ← {memory, cloudflare, client}`, `core ← deploy ← deploy-cloudflare`,
+`iac ← iac-cloudflare ← {deploy-cloudflare, state-cloudflare}` and `state ← {state-worker, state-client}`.
+The generic provider and the state backends never depend on the domain or deployment crates.
+`core`, `host`, `state`, `sqlite-migrations` and the bank's domain must build for
 `wasm32-unknown-unknown` with no tokio, mio or getrandom.
 
 The engine lives in `gesta-rs/gesta-iac`. It owns resources, stacks, plans, write-ahead apply,

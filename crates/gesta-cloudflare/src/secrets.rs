@@ -2,7 +2,7 @@
 //! `SecretStore` binding checks the wrong JavaScript type, and its errors could not be told
 //! apart.
 
-use gesta_core::bindings::{Binding, StoreSecret};
+use gesta_core::bindings::{Binding, Secret};
 use worker::{
     Env, js_sys,
     wasm_bindgen::{JsCast, JsValue},
@@ -32,10 +32,10 @@ pub enum SecretError {
 /// entry), so a Worker can take the value from either kind of binding. Never panics.
 ///
 /// ```ignore
-/// const ACCESS_KEY: Binding<StoreSecret> = Binding::new("ACCESS_KEY");
+/// const ACCESS_KEY: Binding<Secret> = Binding::new("ACCESS_KEY");
 /// let key = gesta_cloudflare::secret(&env, ACCESS_KEY).await?;
 /// ```
-pub async fn secret(env: &Env, binding: Binding<StoreSecret>) -> Result<String, SecretError> {
+pub async fn secret(env: &Env, binding: Binding<Secret>) -> Result<String, SecretError> {
     let name = binding.name();
     let bound = js_sys::Reflect::get(env, &JsValue::from_str(name))
         .map_err(|_| SecretError::Missing(name.to_owned()))?;

@@ -6,7 +6,7 @@ sidebar:
 ---
 
 An object's history grows with every event it stores or applies. With an archive bound
-(`ModelBuilder::archive(Binding<R2>)`), objects move their oldest history to R2 as sealed segments
+(`ModelBuilder::archive(Binding<BlobStore>)`), objects move their oldest history to R2 as sealed segments
 and keep only a recent tail. History reads and refolds fetch the segments back. Two logs are
 archived: an aggregate's events and a view's inbox. Policies keep no history.
 

@@ -79,8 +79,9 @@ subject and the time, for good.
 
 ## Root keys
 
-The model declares its vault's root as a `Binding<StoreSecret>`: a Worker secret or a Secrets Store
-secret. A root is 32 bytes as base64url. Its id is the first 8 bytes, in hex, of SHA-256 of
+The model declares its vault's root as a `Binding<Secret>`. On Cloudflare, bind a Worker
+secret or an immutable Secrets Store secret. A root is 32 bytes as base64url. Its id is the
+first 8 bytes, in hex, of SHA-256 of
 `gesta-root-id`, a NUL byte and the root.
 
 The active root wraps each new data key with XChaCha20-Poly1305. The associated data binds

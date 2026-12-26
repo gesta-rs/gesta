@@ -16,9 +16,11 @@ as `Cloudflare.D1Database`. Projections write to D1; see [Projections](/concepts
 `D1Database::default()` derives the database's name from the stack, stage and id.
 `D1Database::named("ledger")` fixes it instead; D1 names are unique per account.
 
-`.migrations` takes the model's `&[Migration]`, here the bank's `MIGRATIONS`, which the
-`migrations!` macro reads from its `migrations/` directory at compile time. `.d1(LEDGER, &ledger)` binds the database to a
-Worker under the model's typed binding name, by its id.
+`.migrations` takes `&[Migration]`. The bank embeds `MIGRATIONS` at compile time with
+`migrations!`. Both the type and the macro come from
+[`gesta_sqlite_migrations`](/api/gesta_sqlite_migrations/). No model is required.
+`.d1("LEDGER", &ledger)` binds the database by id. For a `DomainWorker`, pass the
+model's `Binding<Sqlite>` instead of the string.
 
 ## Props
 

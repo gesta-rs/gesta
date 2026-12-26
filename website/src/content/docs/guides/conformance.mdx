@@ -24,7 +24,7 @@ clients, by a `Settler` policy and by an `Escrow` saga. Ledgers can be rewritten
 deleted. A `Recorded` [handler projection](/concepts/external-projections/) sends ledgers' events to
 a recorder, in batches of 4. With the crate's `postgres` feature, a `Balances` projection also
 adds each ledger's credits and debits to its row in Postgres, through the binding `PG`. It
-archives old history to an R2 binding, `ARCHIVE`, and seals under the root `VAULT_ROOT`.
+archives old history to the blob store `ARCHIVE` and seals under the root `VAULT_ROOT`.
 
 | scenario | checks |
 |---|---|

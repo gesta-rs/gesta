@@ -1,24 +1,12 @@
-//! `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`, `rewrite start|status|close` and
-//! `projection status|replay|skip`: commands that reach a deployed model's admin routes
-//! (`/_gesta/touch`, `/_gesta/backfill/...`, `/_gesta/rewrite/...` and
-//! `/_gesta/projection/...`, which `GESTA_ADMIN` turns on).
-//!
-//! The Worker is found in the stage's state: the one script with Durable Object classes, or the
-//! one `--worker` names. `--url` reaches another, such as one under `wrangler dev`. The
-//! workers.dev URL names the account's subdomain, so nothing here prints it, and errors from the
-//! HTTP client are stripped of it.
+//! Application administration over HTTP. Use [`run`] with `--url`, or [`run_with`]
+//! to discover an endpoint and enumerate stored objects through a deployment target.
 
-use std::collections::BTreeSet;
+use std::io::IsTerminal as _;
+use std::process::ExitCode;
 use std::time::Duration;
 
-use futures_util::{StreamExt as _, stream};
-use gesta_iac::seal::{KeyWrapper, KeysFn, state_keys};
-use gesta_iac::secrets::{Env, Secrets, SourcesFn};
-use gesta_iac::style::{ColorChoice, Role, Styles};
-use gesta_iac::{Engine, Resource, ResourceState, SelectedStore, StageId};
+use futures_util::stream::{self, LocalBoxStream, StreamExt as _};
 use serde_json::{Value as Json, json};
-
-use crate::{Api, Request, WorkerScript, WorkerScriptAttrs, providers};
 
 const USAGE: &str = "\
 usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [--color WHEN]
@@ -41,14 +29,11 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
        <program> projection replay|skip NAME --stream AGGREGATE/ID|--all [--stage STAGE]
                  [--worker FQN] [--url URL] [--state STORE] [--color WHEN]
 
-directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
-Worker's classes through the Cloudflare API and posts their ids to /_gesta/touch, 100 at a
-time: an aggregate written before the directory existed lists itself and catches up the
-consumers it feeds. Run it after deploying the first version with backfill. Cloudflare's listing
-trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
-often as needed. Objects touched again later need no seed.
+directory seed asks the target for stored objects and posts their ids to /_gesta/touch,
+100 at a time. This lets older aggregates list themselves and catch up their consumers.
+If the listing trails new objects, repeat the command later.
 
-vault inventory registers the holders Cloudflare lists. Drain pre-index writers first. A listing
+vault inventory registers the holders the target lists. Drain pre-index writers first. A listing
 can miss objects and cannot certify coverage. --authoritative FILE also imports a complete JSON
 inventory of pre-index holders (model, namespace from status, and ids, an array of object ids).
 Only supply it from an independent source. Run a new rotation after importing holders.
@@ -87,24 +72,21 @@ projection skip drops the entry, keeps its dead letter, and the lane carries on.
 one stream (Account/a-1); --all walks the status until no stopped lane is left that it has not
 resumed. A lane that is no longer stopped is passed over.
 
-The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
-from the store --state or GESTA_STATE names, as deploy does; --worker picks one of several by
-its id. --url reaches another, such as one under wrangler dev.
-The Worker's admin routes must be on (GESTA_ADMIN). If the program names an admin key
-(Runner::admin_key) and the secret sources hold it, it is sent as Authorization: Bearer.";
+Pass --url to contact an explicit endpoint. Otherwise the deployment target selects the
+application. The admin routes must be on (GESTA_ADMIN). When available the admin key is
+sent as Authorization: Bearer.";
 
 /// How many object ids one `/_gesta/touch` carries (the route's cap).
 const TOUCH_BATCH: usize = 100;
 /// How many touch requests are in flight at once.
 const TOUCH_CONCURRENCY: usize = 8;
-/// The page size asked of the Durable Object listing (the API's largest).
-const LIST_LIMIT: u32 = 10_000;
 /// How often `--wait` reads the status.
 const WAIT_EVERY: Duration = Duration::from_secs(2);
 /// Terminal states for `--wait`. Only `closed` ends a close waiter.
 const COMPLETE: &str = "complete";
 const CLOSED: &str = "closed";
-pub(crate) const ROTATION_STATUS: &str = "/_gesta/vault/rotate/status";
+/// Authenticated rotation status route.
+pub const ROTATION_STATUS: &str = "/_gesta/vault/rotate/status";
 /// Attempts at one admin call before giving up (network errors and 5xx answers are retried).
 const ATTEMPTS: u32 = 5;
 
@@ -164,11 +146,11 @@ struct Args {
     worker: Option<String>,
     url: Option<String>,
     wait: bool,
-    color: ColorChoice,
+    color: bool,
 }
 
 /// Whether `command` reaches a model's admin routes.
-pub(crate) fn handles(command: &str) -> bool {
+pub fn handles(command: &str) -> bool {
     matches!(command, "directory" | "vault" | "backfill" | "rewrite" | "projection")
 }
 
@@ -183,7 +165,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let (mut store, mut run, mut input) = (None, None, None);
     let (mut stream, mut all) = (None, false);
     let (mut epoch, mut target, mut authoritative) = (None, None, None);
-    let mut color = ColorChoice::Auto;
+    let mut color = "auto".to_owned();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let mut value = |name: &str| iter.next().cloned().ok_or(format!("{name} needs a value"));
@@ -200,9 +182,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--input" => input = Some(value("--input")?),
             "--stream" => stream = Some(value("--stream")?),
             "--all" => all = true,
-            "--color" => color = value("--color")?.parse()?,
+            "--color" => color = value("--color")?,
             other if other.starts_with("--color=") => {
-                color = other.trim_start_matches("--color=").parse()?;
+                color = other.trim_start_matches("--color=").to_owned();
             }
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             word => words.push(word.to_owned()),
@@ -266,7 +248,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                         .split_once('/')
                         .is_some_and(|(aggregate, id)| is_name(aggregate) && !id.is_empty());
                     if !valid {
-                        return Err(format!("{stream} is not a stream: AGGREGATE/ID"));
+                        return Err("expected a stream: AGGREGATE/ID".into());
                     }
                     Streams::One(stream)
                 }
@@ -306,6 +288,19 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if wait && matches!(command, Command::ProjectionStatus(_) | Command::ProjectionResume { .. }) {
         return Err("projection commands take no --wait".into());
     }
+    let color = match color.as_str() {
+        "always" => true,
+        "never" => false,
+        "auto" => {
+            let forced = |name| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0");
+            !std::env::var("NO_COLOR").is_ok_and(|v| !v.is_empty())
+                && (forced("CLICOLOR_FORCE")
+                    || forced("FORCE_COLOR")
+                    || (std::io::stderr().is_terminal()
+                        && std::env::var("TERM").as_deref() != Ok("dumb")))
+        }
+        _ => return Err("--color takes auto, always or never".into()),
+    };
     Ok(Args { command, stage, store, worker, url, wait, color })
 }
 
@@ -352,119 +347,129 @@ fn target_path(target: &str) -> Result<String, String> {
     }
 }
 
-/// Run `directory`, `backfill` or `rewrite` with `args` (the process's arguments after the
-/// program).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run(
-    stack_name: &str,
-    args: &[String],
-    env: Option<Env>,
-    sources: Option<&SourcesFn>,
-    keys: Option<&KeysFn>,
-    admin_key: Option<&str>,
-    selector: &SelectedStore,
-    worker: Option<&str>,
-) -> std::process::ExitCode {
-    let args = match parse(args) {
-        Ok(mut args) => {
-            // `--worker` wins over the program's default.
-            if args.worker.is_none() {
-                args.worker = worker.map(str::to_owned);
-            }
-            args
+/// Object enumeration required before an application command can run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Enumeration {
+    Directory,
+    Vault,
+}
+
+/// Target options from the command line. An explicit URL bypasses discovery,
+/// but does not bypass lookup of the stage's bearer credential.
+pub struct Selection {
+    pub stage: Option<String>,
+    pub store: Option<String>,
+    pub worker: Option<String>,
+    pub url: Option<String>,
+    pub enumeration: Option<Enumeration>,
+}
+
+/// One page of stored objects, excluding and counting objects with no data.
+pub struct Page {
+    pub ids: Vec<String>,
+    pub empty: u64,
+}
+
+/// Targets must yield an error rather than end the stream on an incomplete listing.
+pub type Pages = LocalBoxStream<'static, Result<Page, String>>;
+
+/// A target's listing, bound to the application it resolved. Vault identities are
+/// the logical values the admin route must report, not physical resource names.
+pub enum Listing {
+    Directory(Pages),
+    Vault { model: String, namespace: String, pages: Pages },
+}
+
+/// An application endpoint with optional bearer authentication and inventory support.
+pub struct Endpoint {
+    pub url: String,
+    pub key: Option<String>,
+    pub listing: Option<Listing>,
+}
+
+/// Run a command against an explicit `--url`. Omit the program name from `args`.
+pub async fn run(args: &[String], key: Option<String>) -> ExitCode {
+    run_with(args, |selection| async move {
+        if selection.enumeration.is_some() {
+            return Err("object enumeration requires a deployment target".into());
         }
+        let url = selection.url.ok_or("pass --url to reach the application")?;
+        Ok(Endpoint { url, key, listing: None })
+    })
+    .await
+}
+
+/// Parse a command, resolve its endpoint once, then execute it. Usage errors exit 2,
+/// failed commands exit 1, successful commands exit 0.
+pub async fn run_with<F, Fut>(args: &[String], resolve: F) -> ExitCode
+where
+    F: FnOnce(Selection) -> Fut,
+    Fut: Future<Output = Result<Endpoint, String>>,
+{
+    let Args { command, stage, store, worker, url, wait, color } = match parse(args) {
+        Ok(args) => args,
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
-            return std::process::ExitCode::from(2);
+            return ExitCode::from(2);
         }
     };
-    let lookup = |name: &str| std::env::var(name).ok();
-    let stderr = Styles::new(
-        args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
-    );
-    match command(stack_name, args, env, sources, keys, admin_key, selector).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+    let enumeration = match &command {
+        Command::Seed => Some(Enumeration::Directory),
+        Command::Inventory { .. } => Some(Enumeration::Vault),
+        _ => None,
+    };
+    let selection = Selection { stage, store, worker, url, enumeration };
+    let result = match resolve(selection).await {
+        Ok(endpoint) => execute(command, wait, endpoint).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
-            std::process::ExitCode::FAILURE
+            let prefix = if color { "\x1b[31merror:\x1b[0m" } else { "error:" };
+            eprintln!("{prefix} {error}");
+            ExitCode::FAILURE
         }
     }
 }
 
-async fn command(
-    stack_name: &str,
-    args: Args,
-    env: Option<Env>,
-    sources: Option<&SourcesFn>,
-    keys: Option<&KeysFn>,
-    admin_key: Option<&str>,
-    selector: &SelectedStore,
-) -> Result<(), String> {
-    let stage = args
-        .stage
-        .clone()
-        .or_else(|| std::env::var("GESTA_STAGE").ok())
-        .or_else(|| std::env::var("USER").ok())
-        .ok_or("no stage: pass --stage, or set GESTA_STAGE")?;
-    let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
-    let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
-    let key = match admin_key {
-        Some(name) => secrets.get(name).map_err(|e| e.to_string())?,
-        None => None,
-    };
-    let api = Api::from_env();
-    // directory seed refuses --url: it always needs the state, for the script's name.
-    let worker = match &args.url {
-        Some(_) => None,
-        None => Some(worker(
-            &read_state(&stage, &secrets, keys, &api, args.store.as_deref(), selector).await?,
-            args.worker.as_deref(),
-            &stage,
-        )?),
-    };
-    let url = match (&args.url, &worker) {
-        (Some(url), _) => url.trim_end_matches('/').to_owned(),
-        (None, Some(attrs)) => attrs
-            .url
-            .clone()
-            .ok_or_else(|| format!("the Worker of {stage} has no workers.dev URL: pass --url"))?,
-        (None, None) => return Err("no Worker to reach".into()),
-    };
-    let admin = Admin::new(url, key);
-    match (&args.command, &worker) {
-        (Command::Seed, Some(attrs)) => {
-            let touched = seed(&api, attrs, |ids| admin.touch(ids)).await?;
+async fn execute(command: Command, wait: bool, endpoint: Endpoint) -> Result<(), String> {
+    let admin = Admin::new(endpoint.url, endpoint.key)?;
+    match (&command, endpoint.listing) {
+        (Command::Seed, Some(Listing::Directory(pages))) => {
+            let touched = seed(pages, |ids| admin.touch(ids)).await?;
             println!(
-                "Touched {} objects of {stage}. {} ids had no object behind them, and {} listed \
+                "Touched {} objects. {} ids had no object behind them, and {} listed \
                  objects had stored nothing.",
                 touched.touched, touched.missing, touched.empty
             );
             Ok(())
         }
-        (Command::Seed, None) => Err("directory seed needs the stage's state".into()),
-        (Command::Inventory { authoritative }, Some(attrs)) => {
-            inventory(&api, &admin, attrs, authoritative.as_deref()).await
-        }
-        (Command::Inventory { .. }, None) => Err("vault inventory needs the stage's state".into()),
+        (Command::Seed, _) => Err("target does not support directory enumeration".into()),
+        (
+            Command::Inventory { authoritative },
+            Some(Listing::Vault { model, namespace, pages }),
+        ) => inventory(pages, &admin, &model, &namespace, authoritative.as_deref()).await,
+        (Command::Inventory { .. }, _) => Err("target does not support vault inventory".into()),
         (Command::Rotate { run, epoch, target }, _) => {
             let body = json!({ "run": run, "epoch": epoch, "target": target });
             let status =
                 admin.call(reqwest::Method::POST, "/_gesta/vault/rotate/start", Some(body)).await?;
-            follow_rotation(&admin, status, args.wait).await
+            follow_rotation(&admin, status, wait).await
         }
         (Command::RotationStatus, _) => {
             let status = admin.call(reqwest::Method::GET, ROTATION_STATUS, None).await?;
-            follow_rotation(&admin, status, args.wait).await
+            follow_rotation(&admin, status, wait).await
         }
         (Command::Start(target), _) => {
             let path = backfill(target);
             let status = admin.call(reqwest::Method::POST, &path, None).await?;
-            follow(&admin, target, &path, status, args.wait, COMPLETE).await.map(drop)
+            follow(&admin, target, &path, status, wait, COMPLETE).await.map(drop)
         }
         (Command::Status(target), _) => {
             let path = backfill(target);
             let status = admin.call(reqwest::Method::GET, &path, None).await?;
-            follow(&admin, target, &path, status, args.wait, COMPLETE).await.map(drop)
+            follow(&admin, target, &path, status, wait, COMPLETE).await.map(drop)
         }
         (Command::Rewrite { rewrite, run, action }, _) => {
             let path = rewrite_path(rewrite, run);
@@ -482,7 +487,7 @@ async fn command(
                     (admin.call(reqwest::Method::POST, &close, None).await?, CLOSED)
                 }
             };
-            let status = follow(&admin, &label, &path, status, args.wait, until).await?;
+            let status = follow(&admin, &label, &path, status, wait, until).await?;
             finished(&status, &label)
         }
         (Command::ProjectionStatus(projection), _) => {
@@ -502,7 +507,8 @@ async fn command(
     }
 }
 
-pub(crate) fn root_id(id: &str) -> bool {
+/// Whether a value can identify a rotation target.
+pub fn root_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
@@ -547,20 +553,13 @@ fn object_id(id: &str) -> bool {
 }
 
 async fn inventory(
-    api: &Api,
+    pages: Pages,
     admin: &Admin,
-    worker: &WorkerScriptAttrs,
+    model: &str,
+    binding: &str,
     authoritative: Option<&str>,
 ) -> Result<(), String> {
     let status = admin.call(reqwest::Method::GET, ROTATION_STATUS, None).await?;
-    let namespace = worker.vault_namespace.as_deref().ok_or("no vault namespace in state")?;
-    let model = worker.vault_model.as_deref().ok_or("no vault model in state")?;
-    let binding = worker
-        .bindings
-        .iter()
-        .find(|b| b.name == "GESTA_VAULT_NAMESPACE")
-        .and_then(|b| b.target.as_deref())
-        .ok_or("no vault provisioning id in state")?;
     if status.get("model").and_then(Json::as_str) != Some(model)
         || status.get("namespace").and_then(Json::as_str) != Some(binding)
     {
@@ -581,23 +580,7 @@ async fn inventory(
             Ok(manifest)
         })
         .transpose()?;
-    let (_, version) = crate::worker::serving(api, &worker.name)
-        .await
-        .ok()
-        .flatten()
-        .ok_or("cannot verify the deployed vault namespace")?;
-    let matches = version.get("bindings").and_then(Json::as_array).is_some_and(|bindings| {
-        bindings.iter().any(|b| {
-            b.get("namespace_id").and_then(Json::as_str) == Some(namespace)
-                && b.get("class_name")
-                    .and_then(Json::as_str)
-                    .is_some_and(|class| worker.durable_object_classes.iter().any(|c| c == class))
-        })
-    });
-    if !matches {
-        return Err("the deployed vault namespace changed; re-establish coverage".into());
-    }
-    let count = import(api, namespace, model, binding, manifest, |body| {
+    let count = import(pages, model, binding, manifest, |body| {
         admin.call(reqwest::Method::POST, "/_gesta/vault/bootstrap", Some(body))
     })
     .await?;
@@ -606,8 +589,7 @@ async fn inventory(
 }
 
 async fn import<F, Fut>(
-    api: &Api,
-    namespace: &str,
+    mut pages: Pages,
     model: &str,
     binding: &str,
     manifest: Option<Inventory>,
@@ -630,10 +612,9 @@ where
                 .ok_or_else(|| "invalid inventory acknowledgement".to_owned())
         }
     };
-    let mut pages = Pages::default();
     let mut count = 0;
-    while let Some((ids, _)) = pages.next(api, namespace).await? {
-        for batch in ids.chunks(TOUCH_BATCH) {
+    while let Some(page) = pages.next().await {
+        for batch in page?.ids.chunks(TOUCH_BATCH) {
             count += bootstrap(batch, false, false).await?;
         }
     }
@@ -684,7 +665,7 @@ fn stopped_streams(status: &Json) -> Vec<String> {
 /// over; any other failure is reported, and fails the command once the rest are done.
 async fn resume_all(admin: &Admin, projection: &str, action: &str) -> Result<(), String> {
     let mut tried = std::collections::BTreeSet::new();
-    let (mut resumed, mut passed, mut failed) = (0u64, 0u64, Vec::new());
+    let (mut resumed, mut passed, mut failed) = (0u64, 0u64, 0u64);
     loop {
         let status = admin.call(reqwest::Method::GET, &status_path(projection), None).await?;
         let fresh: Vec<String> =
@@ -698,8 +679,8 @@ async fn resume_all(admin: &Admin, projection: &str, action: &str) -> Result<(),
                 Ok(_) => resumed += 1,
                 Err(e) if e.contains("answered 409") => passed += 1,
                 Err(e) => {
-                    eprintln!("{stream}: {e}");
-                    failed.push(stream.clone());
+                    eprintln!("{e}");
+                    failed += 1;
                 }
             }
             tried.insert(stream);
@@ -710,7 +691,7 @@ async fn resume_all(admin: &Admin, projection: &str, action: &str) -> Result<(),
         "{verb} the stopped entries of {resumed} lanes of {projection}; {passed} were no longer \
          stopped."
     );
-    match failed.len() {
+    match failed {
         0 => Ok(()),
         n => Err(format!("{n} lanes of {projection} could not be resumed")),
     }
@@ -738,6 +719,9 @@ async fn follow(
     let mut shown = None;
     loop {
         let state = state_of(&status).ok_or_else(|| format!("{label}: missing run state"))?;
+        if state == "failed" {
+            return Err(format!("{label}: run failed"));
+        }
         if !wait || state == until || state == CLOSED {
             break;
         }
@@ -752,172 +736,56 @@ async fn follow(
     Ok(status)
 }
 
-/// A run's state as the wire has it (`gesta_host::RunState`, snake case: the IaC crates do
-/// not depend on the runtime).
+/// A run's state as the wire has it (snake case).
 fn state_of(status: &Json) -> Option<&str> {
     status.get("state").and_then(Json::as_str)
-}
-
-/// The stage's rows, opened with the keys any other command would use ([`state_keys`]). Nothing
-/// is locked or written.
-pub(crate) async fn read_state(
-    stage: &StageId,
-    secrets: &Secrets,
-    keys: Option<&KeysFn>,
-    api: &Api,
-    flag: Option<&str>,
-    selector: &SelectedStore,
-) -> Result<Vec<ResourceState>, String> {
-    crate::dev::select_store(selector, flag, secrets).await?;
-    let keys = state_keys(secrets, stage, keys).map_err(|e| e.to_string())?;
-    let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
-    let engine = Engine::new(selector, providers(api));
-    engine.read_with(stage, &keys).await.map_err(|e| e.to_string())
-}
-
-/// The model Worker among `rows`: a script with Durable Object classes, the one `fqn` names if
-/// given.
-fn worker(
-    rows: &[ResourceState],
-    fqn: Option<&str>,
-    stage: &StageId,
-) -> Result<WorkerScriptAttrs, String> {
-    let models: Vec<(&str, WorkerScriptAttrs)> = rows
-        .iter()
-        .filter(|row| row.resource_type == WorkerScript::TYPE)
-        .filter_map(|row| {
-            let attrs = serde_json::from_value::<WorkerScriptAttrs>(row.attrs.clone()?).ok()?;
-            (!attrs.durable_object_classes.is_empty()).then_some((row.fqn.as_str(), attrs))
-        })
-        .collect();
-    let chosen = match fqn {
-        Some(fqn) => models.into_iter().find(|(id, _)| *id == fqn),
-        None if models.len() > 1 => {
-            let ids = models.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(", ");
-            return Err(format!("{stage} has several model Workers ({ids}): pass --worker"));
-        }
-        None => models.into_iter().next(),
-    };
-    chosen.map(|(_, attrs)| attrs).ok_or_else(|| match fqn {
-        Some(fqn) => format!("{stage} has no deployed model Worker {fqn}"),
-        None => format!("{stage} has no deployed model Worker in its state"),
-    })
 }
 
 /// What touching ids found, summed over the batches, and how many listed objects were left out
 /// because they had stored nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Touched {
+struct Touched {
     pub touched: u64,
     pub missing: u64,
     pub empty: u64,
 }
 
-/// A truncated or looping listing must never look like a successful inventory.
-#[derive(Default)]
-struct Pages {
-    cursor: Option<String>,
-    seen: BTreeSet<String>,
-    done: bool,
-}
-
-impl Pages {
-    async fn next(
-        &mut self,
-        api: &Api,
-        namespace: &str,
-    ) -> Result<Option<(Vec<String>, u64)>, String> {
-        if self.done {
-            return Ok(None);
-        }
-        let mut request =
-            Request::get(format!("/workers/durable_objects/namespaces/{namespace}/objects"))
-                .query("limit", LIST_LIMIT);
-        if let Some(cursor) = &self.cursor {
-            request = request.query("cursor", cursor);
-        }
-        let body = api.send(&request).await.map_err(|_| "could not list the namespace")?;
-        let malformed = "malformed Durable Object listing";
-        let listed = body.get("result").and_then(Json::as_array).ok_or(malformed)?;
-        let info = body.get("result_info").and_then(Json::as_object).ok_or(malformed)?;
-        if info.get("count").is_some_and(|n| n.as_u64() != Some(listed.len() as u64)) {
-            return Err(malformed.into());
-        }
-        let mut ids = Vec::new();
-        let mut empty = 0;
-        for object in listed {
-            let id = object.get("id").and_then(Json::as_str).ok_or(malformed)?;
-            match object.get("hasStoredData").and_then(Json::as_bool) {
-                Some(false) => empty += 1,
-                Some(true) if object_id(id) => ids.push(id.to_owned()),
-                _ => return Err(malformed.into()),
-            }
-        }
-        match info.get("cursor") {
-            Some(Json::String(next)) if !next.is_empty() => {
-                if listed.is_empty() || !self.seen.insert(next.clone()) {
-                    return Err("empty page or repeated Durable Object cursor".into());
-                }
-                self.cursor = Some(next.clone());
-            }
-            Some(Json::Null | Json::String(_)) => self.done = true,
-            _ => return Err(malformed.into()),
-        }
-        Ok(Some((ids, empty)))
-    }
-}
-
-/// Touch every stored object of `worker`'s classes: list each namespace's objects a page at a
-/// time, and hand their ids to `touch` in batches of [`TOUCH_BATCH`], a few at once.
-async fn seed<F, Fut>(api: &Api, worker: &WorkerScriptAttrs, touch: F) -> Result<Touched, String>
+/// Finish each page before fetching the next. Bound the number of requests in flight.
+async fn seed<F, Fut>(mut pages: Pages, touch: F) -> Result<Touched, String>
 where
     F: Fn(Vec<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<Touched, String>>,
+    Fut: Future<Output = Result<Touched, String>>,
 {
-    let namespaces = api
-        .list(&Request::get("/workers/durable_objects/namespaces"))
-        .await
-        .map_err(|e| e.to_string())?;
-    let ours: Vec<String> = namespaces
-        .iter()
-        .filter(|ns| ns.get("script").and_then(Json::as_str) == Some(worker.name.as_str()))
-        .filter(|ns| {
-            ns.get("class")
-                .and_then(Json::as_str)
-                .is_some_and(|class| worker.durable_object_classes.iter().any(|c| c == class))
-        })
-        .filter_map(|ns| ns.get("id").and_then(Json::as_str).map(str::to_owned))
-        .collect();
-    if ours.is_empty() {
-        return Err(format!("the account has no Durable Object namespace of {}", worker.name));
-    }
     let mut sum = Touched::default();
-    for namespace in ours {
-        let mut pages = Pages::default();
-        while let Some((ids, empty)) = pages.next(api, &namespace).await? {
-            sum.empty += empty;
-            let batches: Vec<Vec<String>> = ids.chunks(TOUCH_BATCH).map(<[_]>::to_vec).collect();
-            let mut answers =
-                stream::iter(batches.into_iter().map(&touch)).buffer_unordered(TOUCH_CONCURRENCY);
-            while let Some(answer) = answers.next().await {
-                let answer = answer?;
-                sum.touched += answer.touched;
-                sum.missing += answer.missing;
-            }
+    while let Some(page) = pages.next().await {
+        let Page { ids, empty } = page?;
+        sum.empty += empty;
+        let mut ids = ids.into_iter();
+        let batches = std::iter::from_fn(|| {
+            (ids.len() != 0).then(|| ids.by_ref().take(TOUCH_BATCH).collect())
+        });
+        let mut answers = stream::iter(batches.map(&touch)).buffer_unordered(TOUCH_CONCURRENCY);
+        while let Some(answer) = answers.next().await {
+            let answer = answer?;
+            sum.touched += answer.touched;
+            sum.missing += answer.missing;
         }
     }
     Ok(sum)
 }
 
-/// Fetch directly from the running Worker on every retirement attempt, including resumes.
-pub(crate) async fn rotation_status(url: &str, key: String) -> Result<Json, String> {
+/// Fetch directly from the running application on every retirement attempt, including resumes.
+pub async fn rotation_status(url: &str, key: String) -> Result<Json, String> {
+    if key.trim().is_empty() {
+        return Err("retirement requires an admin key".into());
+    }
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| "cannot request fresh vault status")?;
     let path = format!("{ROTATION_STATUS}?nonce={:032x}", u128::from_be_bytes(nonce));
-    Admin::new(url.to_owned(), Some(key)).call(reqwest::Method::GET, &path, None).await
+    Admin::new(url.to_owned(), Some(key))?.call(reqwest::Method::GET, &path, None).await
 }
 
-/// A model Worker's admin routes over HTTPS, with the admin key as a bearer token.
+/// Application admin routes, with the admin key as a bearer token.
 struct Admin {
     http: reqwest::Client,
     url: String,
@@ -925,20 +793,30 @@ struct Admin {
 }
 
 impl Admin {
-    fn new(url: String, key: Option<String>) -> Self {
+    fn new(url: String, key: Option<String>) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
-            .user_agent(concat!("gesta-iac-cloudflare/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("gesta-deploy/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
-        Self { http, url, key }
+            .map_err(|_| "cannot initialize admin HTTP client")?;
+        let mut url = url;
+        url.truncate(url.trim_end_matches('/').len());
+        Ok(Self { http, url, key })
     }
 
     async fn touch(&self, ids: Vec<String>) -> Result<Touched, String> {
+        let sent = ids.len() as u64;
         let answer =
             self.call(reqwest::Method::POST, "/_gesta/touch", Some(json!({ "ids": ids }))).await?;
-        let count = |name: &str| answer.get(name).and_then(Json::as_u64).unwrap_or(0);
-        Ok(Touched { touched: count("touched"), missing: count("missing"), empty: 0 })
+        let invalid = "invalid touch acknowledgement";
+        let count = |name: &str| answer.get(name).and_then(Json::as_u64).ok_or(invalid);
+        let touched = count("touched")?;
+        let missing = count("missing")?;
+        if touched.checked_add(missing) != Some(sent) {
+            return Err(invalid.into());
+        }
+        Ok(Touched { touched, missing, empty: 0 })
     }
 
     /// One call, retried with backoff on network errors and 5xx answers. Errors never carry
@@ -964,31 +842,29 @@ impl Admin {
             let failure = match request.send().await {
                 Ok(response) => {
                     let status = response.status();
-                    let text = response.text().await.map_err(|e| self.scrub(&chain(e)))?;
+                    // Neither an error body nor a request URL is safe to echo. They may
+                    // include a bearer credential, a service host or a holder identifier.
                     if status.is_success() {
-                        return serde_json::from_str(&text)
-                            .map_err(|e| format!("{path} answered {status} with no JSON: {e}"));
+                        let bytes =
+                            response.bytes().await.map_err(|_| "cannot read admin response")?;
+                        return serde_json::from_slice(&bytes)
+                            .map_err(|_| format!("admin answered {status} with no JSON"));
                     }
-                    // Gesta's own refusals carry `error`; anything else is the platform's.
-                    let refusal = serde_json::from_str::<Json>(&text).ok().and_then(|body| {
-                        body.get("error").and_then(Json::as_str).map(str::to_owned)
-                    });
-                    let failure = match &refusal {
-                        Some(message) => format!("{path} answered {status}: {message}"),
-                        None => format!("{path} answered {status}: {}", self.scrub(&clip(&text))),
-                    };
+                    let failure = format!("admin answered {status}");
                     if !status.is_server_error() {
-                        return Err(match (status.as_u16(), refusal) {
-                            (401 | 403, _) => format!("{failure} (is the admin key set?)"),
-                            (404, None) => {
-                                format!("{failure} (are the admin routes on: GESTA_ADMIN?)")
-                            }
+                        return Err(match status.as_u16() {
+                            401 | 403 => format!("{failure} (is the admin key set?)"),
+                            404 => format!("{failure} (are the admin routes on: GESTA_ADMIN?)"),
                             _ => failure,
                         });
                     }
                     failure
                 }
-                Err(e) => self.scrub(&chain(e)),
+                Err(e) if e.is_builder() => {
+                    return Err("invalid admin endpoint or credential".into());
+                }
+                Err(e) if e.is_timeout() => "admin request timed out".to_owned(),
+                Err(_) => "could not reach the admin endpoint".to_owned(),
             };
             if attempt >= ATTEMPTS {
                 return Err(failure);
@@ -998,50 +874,13 @@ impl Admin {
             attempt += 1;
         }
     }
-
-    /// `text` with the Worker's host replaced: a workers.dev host names the account.
-    fn scrub(&self, text: &str) -> String {
-        let host =
-            reqwest::Url::parse(&self.url).ok().and_then(|u| u.host_str().map(str::to_owned));
-        match host {
-            Some(host) if !host.is_empty() => text.replace(&host, "<worker>"),
-            _ => text.to_owned(),
-        }
-    }
-}
-
-/// An HTTP client error and its causes ("error sending request: … connection refused"), without
-/// the URL.
-fn chain(error: reqwest::Error) -> String {
-    let error = error.without_url();
-    let mut text = error.to_string();
-    let mut source = std::error::Error::source(&error);
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
-}
-
-/// At most 300 characters of an error body.
-fn clip(text: &str) -> String {
-    let text = text.trim();
-    match text.char_indices().nth(300) {
-        Some((at, _)) => format!("{}…", text.get(..at).unwrap_or_default()),
-        None => text.to_owned(),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use futures_util::future::LocalBoxFuture;
 
     use super::*;
-    use crate::{Response, Transport};
 
     fn args(words: &str) -> Vec<String> {
         words.split_whitespace().map(str::to_owned).collect()
@@ -1270,14 +1109,17 @@ mod tests {
             }
             requests
         });
-        let store = SelectedStore::new(gesta_iac::STATE_DIR);
         let invoke = |verb: &str| {
             let words = format!("rewrite {verb} SealNotes --run r1 --stage dev --url {url} --wait");
             let args = parse(&args(&words)).unwrap();
-            command("bank", args, None, None, None, None, &store)
+            execute(
+                args.command,
+                args.wait,
+                Endpoint { url: args.url.unwrap(), key: None, listing: None },
+            )
         };
         let error = invoke("close").await.unwrap_err();
-        assert!(error.contains("409") && error.contains("run not complete"), "{error}");
+        assert!(error.contains("409"), "{error}");
         for verb in ["close", "close", "status"] {
             let error = invoke(verb).await.unwrap_err();
             assert_eq!(error, "rewrite run SealNotes.r1 is closed: 2 instances failed");
@@ -1287,91 +1129,60 @@ mod tests {
         assert_eq!(server.join().unwrap(), [close, close, read, close, read]);
     }
 
-    fn row(fqn: &str, resource_type: &str, attrs: Json) -> ResourceState {
-        serde_json::from_value(json!({
-            "format": 1, "fqn": fqn, "resource_type": resource_type, "instance_id": "i",
-            "status": "created", "props": {}, "attrs": attrs,
+    #[tokio::test]
+    async fn explicit_endpoint_sends_the_key_but_never_follows_a_redirect_or_echoes_errors() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, address) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+            assert_eq!(lines.next().unwrap(), "GET /_gesta/projection/Books HTTP/1.1");
+            let headers: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+            assert!(
+                headers.iter().any(|h| h.eq_ignore_ascii_case("authorization: Bearer sensitive"))
+            );
+            let body = format!(r#"{{"error":"sensitive {address} holder-id"}}"#);
+            write!(socket, "HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let endpoint = Endpoint { url, key: Some("sensitive".into()), listing: None };
+        let error =
+            execute(Command::ProjectionStatus("Books".into()), false, endpoint).await.unwrap_err();
+        server.join().unwrap();
+        assert!(error.contains("302"));
+        for leaked in ["sensitive", "127.0.0.1", "holder-id"] {
+            assert!(!error.contains(leaked));
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_inventory_does_not_submit_an_admin_request() {
+        let endpoint =
+            Endpoint { url: "not an endpoint".into(), key: Some("private".into()), listing: None };
+        let error =
+            execute(Command::Inventory { authoritative: None }, false, endpoint).await.unwrap_err();
+        assert_eq!(error, "target does not support vault inventory");
+    }
+
+    fn listed() -> Pages {
+        stream::iter([(0, 150, 1), (150, 250, 0)].map(|(from, to, empty)| {
+            let ids = (from..to).map(|id| format!("{id:064x}")).collect();
+            Ok(Page { ids, empty })
         }))
-        .unwrap()
+        .boxed_local()
     }
 
-    #[test]
-    fn finds_the_model_worker_in_the_state() {
-        let stage = StageId::new("bank", "m8").unwrap();
-        let api = json!({ "name": "bank-m8-api-i", "durable_object_classes": ["BankDomain"],
-            "url": "https://u" });
-        let plain = json!({ "name": "bank-m8-web-i", "durable_object_classes": [] });
-        let ledger = json!({ "name": "bank-m8-ledger-i" });
-        let mut rows = vec![
-            row("api", WorkerScript::TYPE, api),
-            row("web", WorkerScript::TYPE, plain),
-            row("ledger", "Cloudflare.D1Database", ledger),
-        ];
-        assert_eq!(worker(&rows, None, &stage).unwrap().name, "bank-m8-api-i");
-        assert_eq!(worker(&rows, Some("api"), &stage).unwrap().url.as_deref(), Some("https://u"));
-        assert!(worker(&rows, Some("web"), &stage).is_err(), "a script with no classes");
-        let other = json!({ "name": "bank-m8-two-i", "durable_object_classes": ["Other"] });
-        rows.push(row("two", WorkerScript::TYPE, other));
-        let several = worker(&rows, None, &stage).unwrap_err();
-        assert!(several.contains("api, two") && several.contains("--worker"), "{several}");
-        assert!(worker(&[], None, &stage).is_err());
-    }
-
-    /// The account's listing: one namespace of ours with 250 stored objects over two pages, an
-    /// object that stored nothing, and a namespace of another script.
-    struct Listing {
-        seen: Rc<RefCell<Vec<Request>>>,
-    }
-
-    impl Transport for Listing {
-        fn send<'a>(&'a self, r: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
-            self.seen.borrow_mut().push(r.clone());
-            let cursor = r.query.iter().find(|(k, _)| k == "cursor").map(|(_, v)| v.as_str());
-            let objects = |from: u32, to: u32| {
-                (from..to).map(|i| json!({ "id": format!("{i:064x}"), "hasStoredData": true }))
-            };
-            let body = match (r.path.as_str(), cursor) {
-                ("/workers/durable_objects/namespaces", _) => json!({
-                    "success": true,
-                    "result": [
-                        { "id": "ns-other", "script": "someone-else", "class": "BankDomain" },
-                        { "id": "ns-ours", "script": "bank-m8-api-i", "class": "BankDomain" },
-                    ],
-                    "result_info": { "page": 1, "total_pages": 1 },
-                }),
-                ("/workers/durable_objects/namespaces/ns-ours/objects", None) => json!({
-                    "success": true,
-                    "result": objects(0, 150).chain([json!({ "id": "e", "hasStoredData": false })])
-                        .collect::<Vec<_>>(),
-                    "result_info": { "count": 151, "cursor": "c1" },
-                }),
-                ("/workers/durable_objects/namespaces/ns-ours/objects", Some("c1")) => json!({
-                    "success": true,
-                    "result": objects(150, 250).collect::<Vec<_>>(),
-                    "result_info": { "count": 100, "cursor": "" },
-                }),
-                (path, _) => panic!("unexpected request to {path}"),
-            };
-            Box::pin(async move { Ok(Response { status: 200, body, retry_after: None }) })
-        }
-        fn sleep(&self, _: Duration) -> LocalBoxFuture<'static, ()> {
-            Box::pin(async {})
-        }
-    }
-
-    #[test]
-    fn seed_touches_every_stored_object_of_the_workers_namespaces_in_batches() {
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let api = Api::new(Listing { seen: seen.clone() });
-        let attrs: WorkerScriptAttrs = serde_json::from_value(
-            json!({ "name": "bank-m8-api-i", "durable_object_classes": ["BankDomain"] }),
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn seed_touches_every_stored_object_in_batches() {
         let batches = RefCell::new(Vec::new());
-        let touched = pollster::block_on(seed(&api, &attrs, |ids| {
-            batches.borrow_mut().push(ids.clone());
-            async move { Ok(Touched { touched: ids.len() as u64 - 1, missing: 1, empty: 0 }) }
-        }))
+        let touched = seed(listed(), |ids| {
+            let touched = ids.len() as u64 - 1;
+            batches.borrow_mut().push(ids);
+            async move { Ok(Touched { touched, missing: 1, empty: 0 }) }
+        })
+        .await
         .unwrap();
         let batches = batches.into_inner();
         // 150 ids on the first page (the empty object left out), 100 on the second.
@@ -1379,15 +1190,11 @@ mod tests {
         assert_eq!(sizes, [100, 50, 100]);
         let all: std::collections::BTreeSet<String> = batches.into_iter().flatten().collect();
         assert_eq!(all.len(), 250, "every stored object once");
-        assert!(!all.contains("e"));
         assert_eq!(touched, Touched { touched: 247, missing: 3, empty: 1 });
-        let paths: Vec<String> = seen.borrow().iter().map(|r| r.path.clone()).collect();
-        assert!(!paths.iter().any(|p| p.contains("ns-other")), "another script's namespace");
     }
 
-    #[test]
-    fn only_a_fully_acknowledged_manifest_covers_a_holder_hidden_from_the_listing() {
-        let api = Api::new(Listing { seen: Rc::default() });
+    #[tokio::test]
+    async fn only_a_fully_acknowledged_manifest_covers_a_holder_hidden_from_the_listing() {
         let hidden = format!("{:064x}", 900);
         for (supply, accept) in [(false, false), (true, false), (true, true)] {
             let manifest = supply.then(|| Inventory {
@@ -1397,86 +1204,26 @@ mod tests {
             });
             let mut imported = false;
             let mut certified = false;
-            let result =
-                pollster::block_on(import(&api, "ns-ours", "Bank", "bank", manifest, |body| {
-                    let ids = body["ids"].as_array().unwrap();
-                    let mut registered = ids.len();
-                    if body["authoritative"] == true {
-                        assert_eq!(ids.as_slice(), [json!(hidden)]);
-                        imported = true;
-                        if !accept {
-                            registered = 0;
-                        }
-                    } else if body["verify"] == true {
-                        assert!(imported);
-                        certified = true;
-                    } else {
-                        assert!(!ids.contains(&json!(hidden)));
+            let result = import(listed(), "Bank", "bank", manifest, |body| {
+                let ids = body["ids"].as_array().unwrap();
+                let mut registered = ids.len();
+                if body["authoritative"] == true {
+                    assert_eq!(ids.as_slice(), [json!(hidden)]);
+                    imported = true;
+                    if !accept {
+                        registered = 0;
                     }
-                    async move { Ok(json!({"registered": registered})) }
-                }));
+                } else if body["verify"] == true {
+                    assert!(imported);
+                    certified = true;
+                } else {
+                    assert!(!ids.contains(&json!(hidden)));
+                }
+                async move { Ok(json!({"registered": registered})) }
+            })
+            .await;
             assert_eq!(result.is_ok(), !supply || accept);
             assert_eq!(certified, supply && accept);
         }
-    }
-
-    #[test]
-    fn an_omitted_page_or_repeated_cursor_blocks_inventory() {
-        struct Broken(Json);
-        impl Transport for Broken {
-            fn send<'a>(
-                &'a self,
-                request: &'a Request,
-            ) -> LocalBoxFuture<'a, Result<Response, String>> {
-                let page = json!({
-                    "result": [{"id": "a".repeat(64), "hasStoredData": true}],
-                    "result_info": {"cursor": "again", "count": 1},
-                });
-                let later = request.query.iter().any(|(name, _)| name == "cursor");
-                let body = if later && !self.0.is_null() { self.0.clone() } else { page };
-                Box::pin(async move { Ok(Response { status: 200, body, retry_after: None }) })
-            }
-
-            fn sleep(&self, _: Duration) -> LocalBoxFuture<'static, ()> {
-                Box::pin(async {})
-            }
-        }
-        for second in [
-            Json::Null,
-            json!({"result_info":{"cursor":""}}),
-            json!({"result":[],"result_info":{"cursor":"","count":1}}),
-            json!({"result":[{"id":"unknown"}],"result_info":{"cursor":""}}),
-        ] {
-            let mut pages = Pages::default();
-            let api = Api::new(Broken(second));
-            pollster::block_on(async {
-                assert!(pages.next(&api, "ns").await.unwrap().is_some());
-                assert!(pages.next(&api, "ns").await.is_err());
-            });
-        }
-    }
-
-    #[test]
-    fn seed_refuses_a_worker_with_no_namespace() {
-        let api = Api::new(Listing { seen: Rc::default() });
-        let attrs: WorkerScriptAttrs = serde_json::from_value(
-            json!({ "name": "bank-m8-gone-i", "durable_object_classes": ["BankDomain"] }),
-        )
-        .unwrap();
-        let result = pollster::block_on(seed(&api, &attrs, |_| async { Ok(Touched::default()) }));
-        assert!(result.unwrap_err().contains("no Durable Object namespace"));
-    }
-
-    #[test]
-    fn errors_never_name_the_workers_host() {
-        let admin = Admin::new("https://bank-m8-api-x.sub.workers.dev".into(), None);
-        let text = admin.scrub("dns error: bank-m8-api-x.sub.workers.dev: no such host");
-        assert_eq!(text, "dns error: <worker>: no such host");
-    }
-
-    #[test]
-    fn clips_long_bodies() {
-        assert_eq!(clip(" short "), "short");
-        assert_eq!(clip(&"é".repeat(400)).chars().count(), 301);
     }
 }

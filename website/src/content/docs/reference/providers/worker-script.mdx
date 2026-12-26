@@ -9,8 +9,10 @@ sidebar:
 Object classes it defines and whether it is served on workers.dev. It registers as
 `Cloudflare.WorkerScript`.
 
-For a gesta model's Worker, declare a [`DomainWorker`](/reference/providers/domain-worker/)
-instead: it builds the Worker and fills these props from the model's manifest.
+Use `gesta_iac_cloudflare::Runner` for plain Workers. You can deploy a Durable Object
+without a model. If any script hosts a Gesta model, declare it with
+[`DomainWorker`](/reference/providers/domain-worker/) and use `gesta_deploy_cloudflare::Runner`
+for the stack.
 
 ## Declaring one
 
@@ -56,21 +58,20 @@ are ES modules, `.wasm` is WebAssembly.
 | `class_changes` | `Vec<ClassChange>` | none | update while a step is due ([Durable Object classes](#durable-object-classes)) |
 | `workers_dev` | `bool` | `false` | update |
 | `observability` | `bool` | `true` from `new` | update |
-| `signed_tokens` | `bool` | `false` | `DomainWorker` enables [signing key checks](/reference/providers/domain-worker/#signing-keys) |
-| `vault_model` | `Option<String>` | none | the model whose holder inventory the deployment checks |
-| `vault_retirement` | `Option<Retirement>` | none | pins the completed run, epoch and root id required for removing older roots |
-| `vault` | `Option<VaultManifest>` | none; `DomainWorker` sets it from the manifest | update; a new root value without the old one kept as an older root is refused at plan time ([DomainWorker](/reference/providers/domain-worker/#the-vault)) |
+| `policy` | `serde_json::Map<String, Value>` | empty | the deployment guard checks model-specific settings |
 
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
 script is created before the old one is deleted. Every other change uploads a new version of it.
 
 A `Binding` is one of `DurableObjectNamespace`, `D1`, `Queue`, `R2`, `Hyperdrive`, `KvNamespace`,
-`PlainText` or `SecretText`. A `DurableObjectNamespace` with a `script_name` binds a class that Worker defines.
-The `.d1`, `.queue`, `.r2` and `.hyperdrive` builders accept the model's typed constants
-(`Binding<D1>`, `Binding<Queue<M>>`, `Binding<R2>`, `Binding<Postgres>`) or a plain string, so a
-queue's binding cannot bind a database. `.kv(binding, &namespace)` binds a
-[KV namespace](/reference/providers/kv-namespace/) by its id, under a plain name: a model keeps
-nothing in KV.
+`StoreSecret`, `PlainText` or `SecretText`. A `DurableObjectNamespace` with a `script_name`
+binds a class that Worker defines. The builders take ordinary binding names, as in
+`.d1("DB", &database)` and `.kv("CACHE", &namespace)`. Use `DomainWorker` for a model's
+[typed binding constants](/concepts/bindings/).
+
+Leave `policy` empty on a plain script. For model Workers the guard records signing and
+vault settings directly in the existing state row. The provider never uploads these fields as
+Cloudflare API settings.
 
 ## Attributes
 
@@ -91,6 +92,7 @@ nothing in KV.
 | `tags` | `Vec<String>` | no | sorted: gesta's markers and any others |
 | `observability` | `bool` | no | whether Workers Logs is on |
 | `workers_dev` | `bool` | no | whether the workers.dev route is on |
+| `policy` | `serde_json::Map<String, Value>` | no | deployment data such as a vault's physical namespace and completed epoch |
 
 Other resources reference the script by `output("name")`: a
 [`QueueConsumer`](/reference/providers/queue-consumer/), a [`Route`](/reference/providers/route/)

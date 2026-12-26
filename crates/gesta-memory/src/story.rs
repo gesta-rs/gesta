@@ -7,9 +7,9 @@
 use std::{collections::BTreeSet, fmt::Debug, marker::PhantomData};
 
 use gesta_core::{
-    Address, Aggregate, Command, Compaction, DELETE_REWRITE, Decision, Handles, Json, Migration,
-    Millis, Model, Rewrite, SendMeta, StreamId, View,
-    bindings::{Binding, D1, Queue},
+    Address, Aggregate, Command, Compaction, DELETE_REWRITE, Decision, Handles, Json, Millis,
+    Model, Rewrite, SendMeta, StreamId, View,
+    bindings::{Binding, Queue, Sqlite},
     sealed::{self, SEALED},
 };
 use gesta_host::{
@@ -17,6 +17,7 @@ use gesta_host::{
     RewriteResponse, reveal,
     watch::{Frame, Mode},
 };
+use gesta_sqlite_migrations::Migration;
 use serde::Serialize;
 
 use crate::{Faults, JournalEntry, Memory, Origin};
@@ -121,7 +122,7 @@ impl Story {
 
     /// Create the stand-in for D1 database `database` with these migrations applied. A
     /// projection writing to a database without its tables dead-letters, failing the story.
-    pub fn with_database(self, database: Binding<D1>, migrations: &[Migration]) -> Self {
+    pub fn with_database(self, database: Binding<Sqlite>, migrations: &[Migration]) -> Self {
         self.memory
             .migrate(database.name(), migrations)
             .unwrap_or_else(|e| panic!("story: migrating {database}: {e}"));
@@ -662,7 +663,7 @@ impl<C: Command> Then<C> {
     /// column name).
     pub fn then_rows(
         self,
-        database: Binding<D1>,
+        database: Binding<Sqlite>,
         sql: &str,
         rows: impl IntoIterator<Item = Json>,
     ) -> Self {

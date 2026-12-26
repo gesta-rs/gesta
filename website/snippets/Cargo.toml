@@ -17,9 +17,11 @@ pollster = { workspace = true }
 bank-domain = { workspace = true }
 fake-http = { path = "../../crates/fake-http" }
 gesta-core = { workspace = true }
+gesta-deploy-cloudflare = { workspace = true }
 gesta-host = { workspace = true }
 gesta-memory = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
+gesta-sqlite-migrations = { workspace = true }
 gesta-state-client = { workspace = true }
 gesta-state-cloudflare = { workspace = true }
 serde = { workspace = true }
