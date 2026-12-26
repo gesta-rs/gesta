@@ -709,7 +709,7 @@ impl Seen {
         Self {
             name: name.to_owned(),
             id: worker.get("id").and_then(Json::as_str).map(str::to_owned),
-            owner: owner_of(cx, &tags),
+            owner: owner_of(cx.stack(), cx.stage(), cx.fqn(), &tags),
             tags,
             observability: flag("/observability/enabled"),
             workers_dev: flag("/subdomain/enabled"),
@@ -772,7 +772,60 @@ fn served(deployments: &Json) -> Option<&str> {
     most?.get("version_id")?.as_str()
 }
 
+/// A Worker whose ownership was checked before a destructive operation.
+pub struct OwnedWorker<'a> {
+    scripts: &'a WorkerScripts,
+    name: &'a str,
+    stack: &'a str,
+    stage: &'a str,
+    fqn: &'a str,
+    id: String,
+}
+
+impl OwnedWorker<'_> {
+    /// Check the tags and immutable id again before deleting the Worker and all its data.
+    /// Do not run concurrent deployments or deletes. Cloudflare deletes by name.
+    pub async fn delete(self) -> Result<(), ProviderError> {
+        let Some(current) = self.scripts.owned(self.name, self.stack, self.stage, self.fqn).await?
+        else {
+            return Ok(());
+        };
+        if self.id != current.id {
+            return Err(ProviderError::new("the Worker was replaced; refusing to delete it"));
+        }
+        self.scripts.api.send_once(&delete_request(self.name)).await?;
+        Ok(())
+    }
+}
+
 impl WorkerScripts {
+    /// Find a Worker, refusing one with another resource's ownership markers. Workers deployed
+    /// before resource tags were introduced must still match the stack and stage.
+    pub async fn owned<'a>(
+        &'a self,
+        name: &'a str,
+        stack: &'a str,
+        stage: &'a str,
+        fqn: &'a str,
+    ) -> Result<Option<OwnedWorker<'a>>, ProviderError> {
+        let worker = match self.api.call(&Request::get(format!("/workers/workers/{name}"))).await {
+            Ok(worker) => worker,
+            Err(e) if unknown(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !matches!(owner_of(stack, stage, fqn, &strings(&worker, "tags")), Owner::Ours) {
+            return Err(ProviderError::new(format!(
+                "the Worker {name} is not owned by {stack}/{stage} {fqn}"
+            )));
+        }
+        let id = worker
+            .get("id")
+            .and_then(Json::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ProviderError::new("Cloudflare did not report the Worker id"))?;
+        Ok(Some(OwnedWorker { scripts: self, name, stack, stage, fqn, id: id.to_owned() }))
+    }
+
     /// Post a version, retrying while a just-created D1 database, queue, R2 bucket or KV
     /// namespace it binds is not visible yet.
     async fn upload(&self, request: &Request, binds_resources: bool) -> Result<Json, ApiError> {
@@ -897,13 +950,25 @@ pub(crate) async fn tagged_names(api: &Api, scope: &Scope<'_>) -> Result<Vec<Str
 
 /// Whose a script is, by its tags: this resource's when they name its stack and stage, and its
 /// fqn or none (scripts deployed before fqn tags); someone else's when they name another.
-fn owner_of(cx: &Cx, tags: &[String]) -> Owner {
-    let tag = |prefix: &str| tags.iter().find_map(|t| t.strip_prefix(prefix));
+fn owner_of(
+    expected_stack: &str,
+    expected_stage: &str,
+    expected_fqn: &str,
+    tags: &[String],
+) -> Owner {
+    let tag = |prefix: &str| {
+        let mut values = tags.iter().filter_map(|t| t.strip_prefix(prefix));
+        let first = values.next()?;
+        Some(if values.any(|v| v != first) { "?" } else { first })
+    };
     let (stack, stage, fqn) = (tag("gesta:stack:"), tag("gesta:stage:"), tag("gesta:fqn:"));
     if stack.is_none() && stage.is_none() && fqn.is_none() {
         return Owner::Unmarked;
     }
-    if stack == Some(cx.stack()) && stage == Some(cx.stage()) && fqn.is_none_or(|f| f == cx.fqn()) {
+    if stack == Some(expected_stack)
+        && stage == Some(expected_stage)
+        && fqn.is_none_or(|f| f == expected_fqn)
+    {
         return Owner::Ours;
     }
     let stage = format!("{}/{}", stack.unwrap_or("?"), stage.unwrap_or("?"));
@@ -1300,10 +1365,14 @@ fn module_json(name: &str, content_type: &str, bytes: &[u8]) -> Json {
     })
 }
 
+fn delete_request(name: &str) -> Request {
+    Request::delete(format!("/workers/workers/{name}")).query("force", "true")
+}
+
 /// Delete the Worker `name` with its versions and its Durable Objects' data; one already gone
 /// is success.
-pub(crate) async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError> {
-    let request = Request::delete(format!("/workers/workers/{name}")).query("force", "true");
+async fn delete_script(api: &Api, name: &str) -> Result<(), ApiError> {
+    let request = delete_request(name);
     let mut attempt = 0;
     loop {
         match api.call(&request).await {

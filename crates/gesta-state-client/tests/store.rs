@@ -15,9 +15,9 @@ use engine::{
 };
 use futures_util::future::LocalBoxFuture;
 use gesta_iac::{Error, LocalFileStore, MemoryStore, StateStore, StoreError};
-use gesta_iac_cloudflare::{Connect, DurableStateStore, StateTransport};
 use gesta_state::http::{Request, Response};
 use gesta_state::server::Server;
+use gesta_state_client::{Connect, DurableStateStore, StateTransport};
 use pollster::FutureExt as _;
 
 const TOKEN: &str = "store-test-token";
@@ -579,7 +579,7 @@ fn the_durable_store_restores_reseals_its_log_and_keeps_a_window() {
 //
 // (cd crates/gesta-state-worker && npx wrangler@4 dev --port 8797 \
 //   --var GESTA_STATE_TOKEN:$GESTA_STATE_TOKEN)
-// GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-iac-cloudflare --test store \
+// GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-state-client --test store \
 //   -- --ignored
 
 /// A store whose stacks are renamed into a namespace of their own, so each test, and each world
@@ -760,7 +760,7 @@ fn http_a_broken_lease_cannot_write_and_a_blocked_run_keeps_its_own() {
         .header("authorization", format!("Bearer {token}"))
         .header(gesta_state::http::PROTOCOL_HEADER, "1")
         .json(&serde_json::json!({"holder": "silent run", "nonce": "silent-1", "ttl_ms": 1000}));
-        let transport = gesta_iac_cloudflare::HttpTransport::new(&url);
+        let transport = gesta_state_client::HttpTransport::new(&url);
         let taken = transport.send(&take).block_on().unwrap();
         assert_eq!(taken.status, 200);
         let silent: serde_json::Value = serde_json::from_slice(&taken.body).unwrap();

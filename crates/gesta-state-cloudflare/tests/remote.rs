@@ -1,18 +1,23 @@
 //! The account's state Worker: what `state init` deploys, how `cloudflare[:NAME]` finds it, and
 //! what `state list` and `state destroy` read, against the fake account and an in-process store.
 
+#[path = "../../gesta-iac-cloudflare/tests/support/mod.rs"]
 mod support;
 
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::LocalBoxFuture;
-use gesta_iac::{Secret, StateStore, StoreChoice, StoreError};
-use gesta_iac_cloudflare::{
-    Bundle, DurableStateStore, Module, STATE_TOKEN, StateTransport, deploy_state_worker,
-    destroy_refusal, probe, stage_summaries, state_url, state_worker,
-};
+use gesta_iac::secrets::Secrets;
+use gesta_iac::{Secret, StateStore, StoreBackend, StoreChoice, StoreError, StoreOpener};
+use gesta_iac_cloudflare::{Bundle, Module};
 use gesta_state::http::{Request, Response};
 use gesta_state::server::Server;
+use gesta_state_client::{
+    Connect, DurableStateStore, STATE_TOKEN, StateTransport, probe, stage_summaries,
+};
+use gesta_state_cloudflare::{
+    Opener, deploy_state_worker, destroy_refusal, state_url, state_worker,
+};
 use pollster::FutureExt as _;
 use serde_json::json;
 use support::*;
@@ -141,7 +146,7 @@ impl StateTransport for InProcess {
 
 fn store(server: &Arc<Mutex<Server>>, status: Option<u16>) -> DurableStateStore {
     let transport = InProcess { server: server.clone(), status };
-    let connect: gesta_iac_cloudflare::Connect = {
+    let connect: Connect = {
         let transport = transport.clone();
         Arc::new(move || Box::new(transport.clone()))
     };
@@ -151,17 +156,67 @@ fn store(server: &Arc<Mutex<Server>>, status: Option<u16>) -> DurableStateStore 
 #[test]
 fn opening_probes_the_store_and_says_how_to_deploy_a_missing_one() {
     let server = Arc::new(Mutex::new(Server::new(TOKEN)));
-    let team = StoreChoice::Cloudflare(Some("team".into()));
+    let team = "cloudflare:team".parse().unwrap();
     probe(&store(&server, None), &team).block_on().unwrap();
-    let missing = probe(&store(&server, Some(404)), &team).block_on().unwrap_err();
+    let world = World::default();
+    let opener = Opener::new(world.api());
+    let secrets = Secrets::prepare(Vec::new()).block_on().unwrap();
+    let missing = opener.open(&team, &secrets).block_on().err().unwrap();
     assert_eq!(
         missing.to_string(),
         "the state Worker gesta-state-team does not answer: deploy it with state init \
          --state cloudflare:team"
     );
-    let url = StoreChoice::Url("https://state.example.com".into());
-    let missing = probe(&store(&server, Some(404)), &url).block_on().unwrap_err();
-    assert_eq!(missing.to_string(), "no state Worker answers at the URL GESTA_STATE names");
+}
+
+#[test]
+fn destroy_yes_never_contacts_a_foreign_worker_or_deletes_it() {
+    let world = World::default();
+    let secrets = Secrets::prepare(Vec::new()).block_on().unwrap();
+    let team = "cloudflare:team".parse().unwrap();
+    let opener = Opener::new(world.api());
+    let name = "gesta-state-team";
+    for tags in [
+        &[][..],
+        &["gesta", "gesta:stack:other", "gesta:stage:state"],
+        &["gesta", "gesta:stack:gesta", "gesta:stage:state", "gesta:fqn:other"],
+        &["gesta", "gesta:stack:gesta", "gesta:stage:state", "gesta:stage:other"],
+    ] {
+        let foreign = Script::outside(tags);
+        world.cloud.scripts.borrow_mut().insert(name.into(), foreign.clone());
+        let error = opener
+            .command(&team, &secrets, &["destroy".into(), "--yes".into()])
+            .block_on()
+            .unwrap_err();
+        assert!(error.contains("not owned"), "{error}");
+        assert_eq!(world.cloud.scripts.borrow()[name], foreign);
+    }
+}
+
+#[test]
+fn invalid_or_non_cloudflare_selectors_do_not_reach_the_account() {
+    let world = World::default();
+    let opener = Opener::new(world.api());
+    let secrets = Secrets::prepare(Vec::new()).block_on().unwrap();
+    for text in [
+        "local",
+        "https://state.example.com",
+        "cloudflare:-team",
+        "cloudflare:team-",
+        "cloudflare:BAD",
+        "cloudflare:team/key",
+    ] {
+        let Ok(choice) = text.parse() else { continue };
+        let error = opener
+            .command(&choice, &secrets, &["destroy".into(), "--yes".into()])
+            .block_on()
+            .unwrap_err();
+        assert!(!error.contains(text), "{error}");
+    }
+    let max = format!("cloudflare:{}", "x".repeat(48));
+    opener.validate(&max.parse().unwrap()).unwrap();
+    assert!(opener.validate(&format!("{max}x").parse().unwrap()).is_err());
+    assert_eq!(world.cloud.request_count(), 0);
 }
 
 #[test]
@@ -207,7 +262,7 @@ fn stage_id(stack: &str, stage: &str) -> gesta_iac::StageId {
     gesta_iac::StageId::new(stack, stage).unwrap()
 }
 
-/// `state list`'s calls against the state Worker under `wrangler dev` (see `store.rs`).
+/// `state list`'s calls against the state Worker under `wrangler dev`.
 #[test]
 #[ignore = "needs the state Worker under wrangler dev"]
 fn http_list_reads_the_stages_the_worker_has_seen() {

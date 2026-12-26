@@ -1,14 +1,13 @@
 ---
 title: Command line
-description: The commands every gesta infra program understands.
+description: Deployment commands, Cloudflare development and administration, and optional remote state commands.
 sidebar:
   order: 3
 ---
 
-An infra program's `main` runs a `gesta_iac_cloudflare::Runner` (or its shorthand,
-`gesta_iac_cloudflare::run`), and gets this command line. `gesta_iac::Runner` gives the same
-commands without `dev`, `directory` and `backfill`. The usage text below is generated from the
-code.
+`gesta_iac::Runner` supplies the deployment commands. `gesta_iac_cloudflare::Runner` adds
+`dev`, administration and `usage`. Either runner can register [remote stores](#the-state-worker).
+The usage text below comes from the commands themselves.
 
 ## Deploying
 
@@ -55,9 +54,9 @@ commands:
 The stage is --stage, else $GESTA_STAGE, else $USER.
 
 The store is --state, else GESTA_STATE from the environment or any secret source, else the
-program's default, else local. A store is local (files under .gesta/state), cloudflare or
-cloudflare:NAME (the state Worker gesta-state[-NAME] on the account), or the https URL of a
-state Worker. A remote store needs GESTA_STATE_TOKEN from the environment or a secret source.
+program's default, else local (files under .gesta/state). Remote stores use a registered
+scheme[:NAME] or a service URL (https, or http on this machine). Extra state commands
+depend on the selected backend.
 unlock reads the secret sources only to find the store: --state local skips them.
 
 State is sealed (encrypted) with GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE, from the
@@ -79,9 +78,9 @@ FORCE_COLOR (non-empty, not 0) turns it on.
 {/* generated:end cli */}
 
 `plan`, `deploy`, `destroy` and `outputs` run the stack program, so a `DomainWorker` builds its
-Worker for each of them; `unprotect`, `unlock` and the `state` commands work on state alone.
+Worker for each of them. `unprotect`, `unlock` and the `state` commands don't run the stack.
 `deploy` and `destroy` show the plan and ask before applying it, unless `--yes` is given;
-`unprotect`, `state rekey` and `state rekey --remove` ask too. State lives in
+`unprotect`, `state rekey` and `state rekey --remove` ask too. By default, state lives in
 `.gesta/state/{stack}/{stage}/`; see [State](/infrastructure/state/) and
 [Encrypted state](/infrastructure/encrypted-state/).
 
@@ -111,12 +110,11 @@ exits with wrangler's status.
 
 {/* generated:end dev */}
 
-`dev` needs no Cloudflare credentials. See [Local `dev`](/infrastructure/local-dev/).
+`dev` opens the selected store only for stack references. See [Local `dev`](/infrastructure/local-dev/).
 
 ## Backfill
 
-`gesta_iac_cloudflare::Runner` also adds two commands that reach a deployed model's admin
-routes:
+`gesta_iac_cloudflare::Runner` also adds commands that reach a deployed model's admin routes:
 
 {/* generated:begin admin */}
 
@@ -225,8 +223,9 @@ prints figures only, never an id.
 
 ## The state Worker
 
-`gesta_iac_cloudflare::Runner` adds three commands for the account's state Worker, the remote
-store `GESTA_STATE=cloudflare` names:
+`gesta_state_cloudflare::Opener` adds these commands for `cloudflare` and `cloudflare:NAME`.
+`gesta_state_client::UrlStore` adds only `state list` for an explicit service URL.
+Register both to accept both forms. See [Remote state](/infrastructure/remote-state/).
 
 {/* generated:begin state-worker */}
 
@@ -239,7 +238,7 @@ usage: <program> state init [--state STORE] [--write FILE] [--history-days N] [-
 state init deploys the state Worker for STORE, cloudflare or cloudflare:NAME (--state, else
 GESTA_STATE, else the program's default): the script gesta-state[-NAME] on the account
 CLOUDFLARE_ACCOUNT_ID names, keeping N days of history (default 30). Cargo resolves
-gesta-state-worker at the exact version of gesta-iac-cloudflare. For local development, set
+gesta-state-worker at the exact version of gesta-state-cloudflare. For local development, set
 GESTA_STATE_WORKER_DIR to the Worker crate directory instead. Both use worker-build.
 The Worker's token is GESTA_STATE_TOKEN from the environment or a secret source; --write FILE
 makes a new one and appends it to that dotenv file after a successful build, before upload.
@@ -248,11 +247,12 @@ Running init again upgrades the Worker in place; every stage's state stays.
 state list prints every stage the store has seen: its rows, its live lease, and where it moved.
 
 state destroy deletes the state Worker and every stage's state and log. It is refused while any
-stage holds rows: destroy those stages' resources, or migrate them, first.
+stage holds rows: destroy those stages' resources, or migrate them, first. Stop all concurrent
+runs before destruction. Listing stages does not lock the store.
 ```
 
 {/* generated:end state-worker */}
 
-`init` and `destroy` need `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; `list` needs them to
-find a `cloudflare[:NAME]` store's URL, and only `GESTA_STATE_TOKEN` for a URL. None prints the
-store's URL. See [State](/infrastructure/state/).
+A named store needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` for discovery.
+`state list` needs `GESTA_STATE_TOKEN` for either form. No command prints the store's URL.
+Stop all runs before `state destroy`. Checking the stage list does not lock the store.

@@ -59,12 +59,12 @@ A plan reports every problem with its references at once:
 
 ## Keys and stores
 
-The record is opened with this run's keys, so one of them must be in the referenced stage's
-keyring, as in OpenTofu. Seal both stages with the same state key, or add this stage's key to the
-other's keyring with `state rekey --add`. See [Encrypted state](/infrastructure/encrypted-state/).
+References resolve within the [selected store](/infrastructure/remote-state/#choose-the-store).
+Both programs must support that store. For example, if the bank deploys to `cloudflare`,
+register the named store in `bank-ops` too.
 
-References resolve within one store: the stage and the stages it reads must share
-[`GESTA_STATE`](/infrastructure/remote-state/#choose-the-store).
+The engine opens the outputs record with the referenced stage's key wrappers. Give the reading
+program access to a key in that stage's [keyring](/infrastructure/encrypted-state/).
 
 ## When the other stage changes
 

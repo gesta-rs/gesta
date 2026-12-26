@@ -26,11 +26,15 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_tag("v0.1.0-rc1", "0.1.0-rc1")
 
-    def test_runtime_dependency_precedes_the_provider(self):
-        packages = [crate("gesta-iac-cloudflare"), crate("gesta-state-worker", ["gesta-state"]),
-                    crate("gesta-state"), crate("bank-worker", public=False)]
-        self.assertEqual(order(packages, "0.1.0", "0.3.0"),
-                         ["gesta-state", "gesta-state-worker", "gesta-iac-cloudflare"])
+    def test_worker_and_client_precede_state_init(self):
+        packages = [crate("gesta-state-cloudflare", ["gesta-iac-cloudflare", "gesta-state-client"]),
+                    crate("gesta-iac-cloudflare"), crate("gesta-state-client", ["gesta-state"]),
+                    crate("gesta-state-worker", ["gesta-state"]), crate("gesta-state"),
+                    crate("bank-worker", public=False)]
+        names = order(packages, "0.1.0", "0.4.0")
+        self.assertEqual(set(names), {p["name"] for p in packages if p["publish"] != []})
+        for dep in ("gesta-state-worker", "gesta-state-client", "gesta-iac-cloudflare"):
+            self.assertLess(names.index(dep), names.index("gesta-state-cloudflare"))
 
     def test_versioned_dev_dependency_resolves_before_cargo_verifies_package(self):
         suite = crate("gesta-conformance", ["gesta-client"])
@@ -40,7 +44,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_missing_runtime_worker_is_not_an_implicit_public_package(self):
         with self.assertRaisesRegex(ValueError, "gesta-state-worker"):
-            order([crate("gesta-iac-cloudflare")], "0.1.0", "0.3.0")
+            order([crate("gesta-state-cloudflare")], "0.1.0", "0.4.0")
 
     def test_private_or_unpinned_dependencies_cannot_escape(self):
         app = crate("gesta-core", ["gesta-macros"])
@@ -81,8 +85,8 @@ class ReleaseTests(unittest.TestCase):
         provider = crate("gesta-iac-cloudflare")
         engine = dict(name="gesta-iac", kind=None, source="registry+https://example.org", req="^0.3.0")
         provider["dependencies"].append(engine)
-        members = [provider, crate("gesta-state-worker")]
-        self.assertEqual(order(members, "0.1.0", "0.3.0"), ["gesta-state-worker", "gesta-iac-cloudflare"])
+        members = [provider]
+        self.assertEqual(order(members, "0.1.0", "0.3.0"), ["gesta-iac-cloudflare"])
         for change in (dict(req="=0.3.0"), dict(req="^0.2.0"), dict(req="*"),
                        dict(source="git+https://example.org"), dict(source=None, path="../engine")):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "gesta-iac "):

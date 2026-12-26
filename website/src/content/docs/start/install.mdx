@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-The seat booking example uses [Gesta 0.3.0 from crates.io](https://crates.io/crates/gesta-core/0.3.0).
+The seat booking example uses [Gesta 0.5.0 from crates.io](https://crates.io/crates/gesta-core/0.5.0).
 With stable Rust 1.91 or later, you can [start a project](#start-a-project) and
 [test it in memory](#test-in-memory) without cloning Gesta.
 
@@ -56,12 +56,12 @@ Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.3.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.3.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.5.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.5.0/examples/first-project
 ```
 
 This extracts only `examples/first-project/` from the
-[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.3.0).
+[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.5.0).
 Run the remaining commands from `booking`, the root of your new Cargo workspace.
 
 ## Registry dependencies
@@ -70,7 +70,7 @@ Run the remaining commands from `booking`, the root of your new Cargo workspace.
 ```
 
 The workspace pins the crates from the Gesta repository to one release. The infrastructure
-engine, [`gesta-iac`](https://github.com/gesta-rs/gesta-iac), has its own releases. Use the
+engine, [`gesta-iac`](https://github.com/gesta-rs/gesta-iac), has its own releases. Use 0.4.0, the
 [same engine version as the Cloudflare providers](/infrastructure/stacks-and-resources/#providers-in-other-crates).
 
 `first-domain` is local to your project. The Worker and the native infra program both use it.
@@ -117,6 +117,10 @@ Here `ACCESS_KEY` names the `FIRST_ACCESS_KEY` binding. Anyone with that key can
 The native program builds the Worker and binds its class from the model's manifest.
 `FIRST_ACCESS_KEY` guards the HTTP routes. A separate key signs consistency tokens.
 `dev` creates its own [local signing key](/infrastructure/local-dev/#local-signing-key).
+
+The two `backend` calls let you choose a [remote store](/infrastructure/remote-state/) by
+URL or Cloudflare name. This guide uses the default, local files. If you only use local files,
+omit both calls and the `gesta-state-client` and `gesta-state-cloudflare` dependencies.
 
 ## Run locally
 

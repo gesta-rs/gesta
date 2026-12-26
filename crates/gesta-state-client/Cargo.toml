@@ -1,0 +1,28 @@
+[package]
+name = "gesta-state-client"
+description = "Native HTTP state store and URL selection for gesta-iac."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_state_client/"
+publish = true
+
+[dependencies]
+gesta-iac = { workspace = true }
+gesta-state = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Each lease's heartbeat thread runs its own current-thread runtime.
+tokio = { workspace = true, features = ["time", "rt"] }
+
+[dev-dependencies]
+fake-http = { path = "../fake-http" }
+gesta-state = { workspace = true, features = ["rusqlite"] }
+pollster = { workspace = true }
+# The HTTP store tests block on futures while reqwest runs on runtime threads.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

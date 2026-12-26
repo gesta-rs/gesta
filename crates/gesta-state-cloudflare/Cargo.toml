@@ -1,0 +1,29 @@
+[package]
+name = "gesta-state-cloudflare"
+description = "Discover, deploy and remove a Gesta infrastructure state Worker on Cloudflare."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_state_cloudflare/"
+publish = true
+
+[dependencies]
+gesta-iac = { workspace = true }
+gesta-iac-cloudflare = { workspace = true }
+gesta-state = { workspace = true }
+gesta-state-client = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+base64 = { workspace = true }
+futures-util = { workspace = true }
+gesta-core = { workspace = true }
+gesta-state = { workspace = true, features = ["rusqlite"] }
+pollster = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

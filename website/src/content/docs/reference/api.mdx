@@ -10,9 +10,9 @@ the API. Rustdoc states each item's contract: what it takes, what it returns, th
 give and the guarantees it keeps. The rest of this site explains how the pieces fit together and
 links into rustdoc for the details.
 
-The site builds rustdoc for nine workspace libraries and the version of
+The site builds rustdoc for eleven workspace libraries and the version of
 [`gesta-iac`](https://github.com/gesta-rs/gesta-iac) in `Cargo.lock`. The search box on any
-crate's page under `/api/` searches all ten. The bank example, the Workers and the docs crate
+crate's page under `/api/` searches all twelve. The bank example, the Workers and the docs crate
 are not included.
 
 ## The crates
@@ -54,9 +54,8 @@ its keys, and the CLI that `Runner` gives a program. Its `kms`, `http` and `oidc
 
 **[`gesta_iac_cloudflare`](/api/gesta_iac_cloudflare/)** is the Cloudflare providers
 (`WorkerScript`, `D1Database`, `Queue`, `QueueConsumer`, `R2Bucket`, `SecretsStore`,
-`StoreSecret`), `DomainWorker`, the REST client and its retries, `dev`, and the state Worker's
-client (`DurableStateStore`) and commands (`state init`, `state list`, `state destroy`). The [Providers](/reference/providers/worker-script/) pages
-describe each provider.
+`StoreSecret`), `DomainWorker`, the REST client and its retries, `dev` and the admin commands.
+The [Providers](/reference/providers/worker-script/) pages describe each provider.
 
 Other [key services](/infrastructure/key-services/#configure-a-key) and
 [secret stores](/infrastructure/secrets/#sources) have crates in repositories of their own. docs.rs
@@ -68,9 +67,17 @@ log and the stage index, over a synchronous SQL trait. The state Worker runs it 
 SQLite, and `gesta_state::server` (the `rusqlite` feature) runs it on rusqlite for tests. It builds for
 `wasm32-unknown-unknown`.
 
+**[`gesta_state_client`](/api/gesta_state_client/)** opens a state service by URL (`UrlStore`).
+Its `DurableStateStore` implements the engine's `StateStore` over HTTP. It renews the stage lease
+and supports `state list` without a Cloudflare account.
+
+**[`gesta_state_cloudflare`](/api/gesta_state_cloudflare/)** finds the account's state Worker
+by name (`Opener`). It uses the same client for reads, writes and `state list`. It builds and
+deploys the Worker with `state init` and removes it with `state destroy`.
+
 ## Building it locally
 
-From the repository root, `npm run api` in `website/` builds all ten crates into
+From the repository root, `npm run api` in `website/` builds all twelve crates into
 `target/site-doc` and copies the result to `website/public/api/`, where `npm run dev` serves it:
 
 ```bash

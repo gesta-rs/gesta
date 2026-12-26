@@ -1,5 +1,4 @@
-//! Remote state: [`DurableStateStore`], the client of the state Worker (`gesta-state-worker`),
-//! which keeps each stage in a Durable Object.
+//! Remote state over the `gesta-state` protocol.
 //!
 //! A run takes the stage's lease, and a heartbeat thread renews it every TTL / 3 until the
 //! session ends. Every write carries the lease's fencing token and a request id; the store refuses
@@ -45,17 +44,18 @@ pub trait StateTransport {
 /// runtime.
 pub type Connect = Arc<dyn Fn() -> Box<dyn StateTransport> + Send + Sync>;
 
-/// The state Worker over HTTPS.
+/// The state service over HTTPS.
 pub struct HttpTransport {
     base: String,
     client: Result<reqwest::Client, String>,
 }
 
 impl HttpTransport {
-    /// A transport to the Worker at `base` (`https://…`, no trailing path).
+    /// A transport to the state service at `base`.
     pub fn new(base: &str) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.without_url().to_string());
         Self { base: base.trim_end_matches('/').to_owned(), client }
@@ -69,7 +69,7 @@ impl HttpTransport {
 }
 
 impl fmt::Debug for HttpTransport {
-    // Never the URL: it names the account's workers.dev subdomain.
+    // Never the URL: it can identify an account.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("HttpTransport")
     }
@@ -132,7 +132,7 @@ async fn exchange(transport: &dyn StateTransport, request: &Request) -> Result<R
     last
 }
 
-/// The client of the state Worker.
+/// A client of a `gesta-state` service.
 pub struct DurableStateStore {
     transport: Box<dyn StateTransport>,
     heartbeat: Connect,
@@ -172,7 +172,7 @@ impl DurableStateStore {
         }
     }
 
-    /// A client of the Worker at `url`.
+    /// A client of the state service at `url`.
     pub fn http(url: &str, token: impl Into<String>) -> Self {
         Self::new(HttpTransport::new(url), HttpTransport::connect(url), token)
     }
@@ -186,7 +186,7 @@ impl DurableStateStore {
     }
 
     /// The protocol the store speaks: one call without the token, which also tells whether a
-    /// state Worker answers at all (`None`: nothing there).
+    /// service answers at all (`None`: nothing there).
     pub async fn version(&self) -> Result<Option<u32>, StoreError> {
         let request = Request::new(Method::Get, "/v1/version");
         match exchange(&*self.transport, &request).await {
@@ -194,7 +194,7 @@ impl DurableStateStore {
                 let version: Version =
                     serde_json::from_slice(&response.body).map_err(|_| StoreError::Corrupt {
                         at: at(&request),
-                        message: "not a state Worker's answer".into(),
+                        message: "not a state service's answer".into(),
                     })?;
                 Ok(Some(version.protocol))
             }
@@ -221,11 +221,9 @@ impl DurableStateStore {
             Ok(response) if response.status == 200 => response,
             outcome => return Err(refusal(&"the state store", &request, outcome)),
         };
-        let page: Stages =
-            serde_json::from_slice(&response.body).map_err(|e| StoreError::Corrupt {
-                at: at(&request),
-                message: format!("not the store's answer: {e}"),
-            })?;
+        let page: Stages = serde_json::from_slice(&response.body).map_err(|_| {
+            StoreError::Corrupt { at: at(&request), message: "invalid stage index".into() }
+        })?;
         let stages = page
             .stages
             .into_iter()
@@ -267,9 +265,9 @@ impl DurableStateStore {
         if response.status != 200 {
             return Err(refusal(stage, request, Ok(response)));
         }
-        serde_json::from_slice(&response.body).map_err(|e| StoreError::Corrupt {
+        serde_json::from_slice(&response.body).map_err(|_| StoreError::Corrupt {
             at: at(request),
-            message: format!("not the store's answer: {e}"),
+            message: "invalid state service response".into(),
         })
     }
 
@@ -316,13 +314,12 @@ fn refusal(
 ) -> StoreError {
     let response = match outcome {
         Ok(response) => response,
-        Err(message) => {
-            return StoreError::Io { at: at(request), message: format!("no answer: {message}") };
-        }
+        // A transport error can include the endpoint or request headers.
+        Err(_) => return StoreError::Io { at: at(request), message: "no answer".into() },
     };
     let body = response.error_body();
-    let (kind, message) =
-        body.as_ref().map_or(("", String::new()), |b| (b.error.as_str(), b.message.clone()));
+    // A server's free-form message may echo credentials. Use only protocol fields.
+    let kind = body.as_ref().map_or("", |b| b.error.as_str());
     match (response.status, kind) {
         (401, _) => StoreError::Unauthorized,
         (426, _) => StoreError::Protocol { ours: PROTOCOL, theirs: body.and_then(|b| b.protocol) },
@@ -334,14 +331,7 @@ fn refusal(
         (409, "lease_lost") => {
             StoreError::LeaseLost { stage: stage.to_string(), holder: body.and_then(|b| b.holder) }
         }
-        (status, _) => StoreError::Io {
-            at: at(request),
-            message: if message.is_empty() {
-                format!("HTTP {status}")
-            } else {
-                format!("HTTP {status}: {message}")
-            },
-        },
+        (status, _) => StoreError::Io { at: at(request), message: format!("HTTP {status}") },
     }
 }
 

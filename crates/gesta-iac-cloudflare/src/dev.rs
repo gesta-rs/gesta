@@ -25,12 +25,15 @@ use std::{
 use gesta_iac::seal::{KeyWrapper, KeysFn, state_keys};
 use gesta_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
 use gesta_iac::style::{self, ColorChoice, Role, Styles};
-use gesta_iac::{Declared, Input, Resource, Secret, Stack, StageId, StoreChoice};
+use gesta_iac::{
+    Declared, Input, Resource, STATE_DIR, Secret, SelectedStore, Stack, StageId, StoreBackend,
+    StoreChoice,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
 
 use crate::{
-    Api, Binding, D1Database, Hyperdrive, KvNamespace, MigrationFile, Opener, Queue, QueueConsumer,
+    Api, Binding, D1Database, Hyperdrive, KvNamespace, MigrationFile, Queue, QueueConsumer,
     R2Bucket, SecretsStore, Source, StoreSecret, WorkerScript,
     api::set,
     providers,
@@ -644,7 +647,7 @@ pub struct Runner {
     keys: Option<Box<KeysFn>>,
     env_source: bool,
     admin_key: Option<String>,
-    state: StoreChoice,
+    state: SelectedStore,
     worker: Option<String>,
 }
 
@@ -656,7 +659,7 @@ impl Runner {
             keys: None,
             env_source: true,
             admin_key: None,
-            state: StoreChoice::Local,
+            state: SelectedStore::new(STATE_DIR),
             worker: None,
         }
     }
@@ -671,7 +674,15 @@ impl Runner {
     /// Where state lives when neither `--state` nor `GESTA_STATE` says: `local` unless set.
     /// See [`gesta_iac::Runner::state`].
     pub fn state(mut self, choice: StoreChoice) -> Self {
-        self.state = choice;
+        self.state = self.state.default(choice);
+        self
+    }
+
+    /// Register a remote state selector and its commands. Local files need no registration.
+    /// `gesta_state_client::UrlStore` opens URLs. `gesta_state_cloudflare::Opener` opens
+    /// `cloudflare[:NAME]` and manages the state Worker.
+    pub fn backend(mut self, backend: impl StoreBackend + 'static) -> Self {
+        self.state = self.state.backend(backend);
         self
     }
 
@@ -710,10 +721,9 @@ impl Runner {
     /// Run the command the process's arguments name, and return its exit code.
     pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if crate::remote::handles(&args) {
-            let env = self.env_source.then(Env::process);
-            let sources = self.sources.as_deref();
-            return crate::remote::run(&self.stack, &args, env, sources, &self.state).await;
+        if let Err(error) = self.state.check() {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
         }
         if args.first().is_some_and(|command| crate::usage::handles(command)) {
             let env = self.env_source.then(Env::process);
@@ -731,9 +741,8 @@ impl Runner {
         }
         if args.first().map(String::as_str) != Some("dev") {
             let api = Api::from_env();
-            let mut runner = gesta_iac::Runner::new(self.stack, providers(&api))
-                .state(self.state)
-                .opener(Opener::new(Api::from_env()));
+            let mut runner =
+                gesta_iac::Runner::new(self.stack, providers(&api)).selector(self.state);
             if let Some(sources) = self.sources {
                 runner = runner.secrets(sources);
             }
@@ -786,6 +795,15 @@ impl Runner {
     }
 }
 
+pub(crate) async fn select_store(
+    store: &SelectedStore,
+    flag: Option<&str>,
+    secrets: &Secrets,
+) -> Result<(), String> {
+    let choice = store.resolve(flag, |key| secrets.get(key)).map_err(|e| e.to_string())?;
+    store.select(choice, secrets).await.map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dev(
     stack_name: &str,
@@ -795,7 +813,7 @@ async fn dev(
     env: Option<Env>,
     sources: Option<&SourcesFn>,
     keys: Option<&KeysFn>,
-    default: &StoreChoice,
+    store: &SelectedStore,
 ) -> Result<ExitCode, String> {
     let stage = args
         .stage
@@ -805,6 +823,8 @@ async fn dev(
     let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
     let secrets =
         Rc::new(Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?);
+    let choice =
+        store.resolve(args.store.as_deref(), |key| secrets.get(key)).map_err(|e| e.to_string())?;
     let mut stack = Stack::for_dev(stage.clone()).with_secrets(secrets.clone());
     program(&mut stack);
     if !stack.errors().is_empty() {
@@ -813,8 +833,8 @@ async fn dev(
     if stack.references_other_stages() {
         let keys = state_keys(&secrets, &stage, keys).map_err(|e| e.to_string())?;
         let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
-        let store = crate::remote::selected_store(args.store.as_deref(), &secrets, default).await?;
-        let reads = stack.read_references(&store, &keys).await.map_err(|errors| {
+        store.select(choice, &secrets).await.map_err(|e| e.to_string())?;
+        let reads = stack.read_references(store, &keys).await.map_err(|errors| {
             format!("cannot read other stages' outputs:\n  - {}", errors.join("\n  - "))
         })?;
         for read in reads {
@@ -985,13 +1005,20 @@ mod tests {
     async fn dev_and_the_admin_commands_open_a_stage_a_key_service_sealed() {
         let token = "a-state-token-0123456789";
         let server = state_worker(token);
-        let env = || Env::from_fn(move |key| (key == crate::STATE_TOKEN).then(|| token.to_owned()));
+        let env = || {
+            Env::from_fn(move |key| {
+                (key == gesta_state_client::STATE_TOKEN).then(|| token.to_owned())
+            })
+        };
         let keys: Box<KeysFn> = Box::new(|_| vec![Flip.into()]);
-        let (url, local) = (Some(server.url()), StoreChoice::Local);
+        let url = Some(server.url());
+        let local = tempfile::tempdir().unwrap();
+        let selector = || SelectedStore::new(local.path()).backend(gesta_state_client::UrlStore);
 
         let sealed = StageId::new("bank", "prod").unwrap();
         let secrets = Secrets::prepare(vec![env().into()]).await.unwrap();
-        let store = crate::remote::selected_store(url, &secrets, &local).await.unwrap();
+        let store = selector();
+        select_store(&store, url, &secrets).await.unwrap();
         let api = Api::from_env();
         let engine = gesta_iac::Engine::new(&store, providers(&api));
         let key = state_keys(&secrets, &sealed, Some(&*keys)).unwrap();
@@ -1002,8 +1029,9 @@ mod tests {
         session.apply(&plan).await.unwrap();
         session.close().await.unwrap();
 
-        let read =
-            async |keys| crate::admin::read_state(&sealed, &secrets, keys, &api, url, &local).await;
+        let read = async |keys| {
+            crate::admin::read_state(&sealed, &secrets, keys, &api, url, &selector()).await
+        };
         assert_eq!(read(Some(&*keys)).await.unwrap().len(), 0);
         let error = read(None).await.unwrap_err();
         assert!(error.contains("the state of bank/prod is sealed"), "{error}");
@@ -1016,12 +1044,25 @@ mod tests {
         let dev = async |keys| {
             let words = ["--stage", "nick", "--state", server.url(), "--render-only"];
             let args = parse(&words.map(str::to_owned)).unwrap();
-            dev("shop", args, None, &program, Some(env()), None, keys, &local).await.unwrap_err()
+            dev("shop", args, None, &program, Some(env()), None, keys, &selector())
+                .await
+                .unwrap_err()
         };
         assert_eq!(dev(Some(&*keys)).await, "the stack declares no Worker");
         let error = dev(None).await;
         assert!(error.contains("cannot read other stages' outputs"), "{error}");
         assert!(error.contains("no key opens bank/prod"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dev_without_references_needs_no_state_token() {
+        let words = ["--stage", "dev", "--state", "http://localhost:1", "--render-only"];
+        let args = parse(&words.map(str::to_owned)).unwrap();
+        let selector = SelectedStore::new(STATE_DIR).backend(gesta_state_client::UrlStore);
+        let error =
+            dev("shop", args, None, &|_| {}, None, None, None, &selector).await.unwrap_err();
+        assert_eq!(error, "the stack declares no Worker");
+        assert!(selector.chosen().is_none());
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use first_domain::{ACCESS_KEY, definition};
 use gesta_iac::Stack;
-use gesta_iac_cloudflare::{DomainWorker, run};
+use gesta_iac_cloudflare::{DomainWorker, Runner};
 
 const WORKER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../worker");
 
@@ -34,6 +34,10 @@ fn booking(stack: &mut Stack) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    run("booking", booking).await
+    Runner::new("booking")
+        .backend(gesta_state_client::UrlStore)
+        .backend(gesta_state_cloudflare::Opener::default())
+        .run(booking)
+        .await
 }
 // ANCHOR_END: infra

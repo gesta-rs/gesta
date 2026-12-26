@@ -56,6 +56,8 @@ fn ops(stack: &mut Stack) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     Runner::new("bank-ops")
+        .backend(gesta_state_client::UrlStore)
+        .backend(gesta_state_cloudflare::Opener::default())
         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
         .run(ops)
         .await

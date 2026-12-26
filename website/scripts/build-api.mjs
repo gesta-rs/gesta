@@ -19,6 +19,8 @@ export const CRATES = [
   "gesta-iac", // Include the registry dependency explicitly so /api/gesta_iac/ stays local.
   "gesta-iac-cloudflare",
   "gesta-state",
+  "gesta-state-client",
+  "gesta-state-cloudflare",
 ];
 
 const target = join(ROOT, "target/site-doc");

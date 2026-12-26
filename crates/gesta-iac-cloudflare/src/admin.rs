@@ -15,7 +15,7 @@ use futures_util::{StreamExt as _, stream};
 use gesta_iac::seal::{KeyWrapper, KeysFn, state_keys};
 use gesta_iac::secrets::{Env, Secrets, SourcesFn};
 use gesta_iac::style::{ColorChoice, Role, Styles};
-use gesta_iac::{Engine, Resource, ResourceState, StageId, StoreChoice};
+use gesta_iac::{Engine, Resource, ResourceState, SelectedStore, StageId};
 use serde_json::{Value as Json, json};
 
 use crate::{Api, Request, WorkerScript, WorkerScriptAttrs, providers};
@@ -362,7 +362,7 @@ pub(crate) async fn run(
     sources: Option<&SourcesFn>,
     keys: Option<&KeysFn>,
     admin_key: Option<&str>,
-    default: &StoreChoice,
+    selector: &SelectedStore,
     worker: Option<&str>,
 ) -> std::process::ExitCode {
     let args = match parse(args) {
@@ -382,7 +382,7 @@ pub(crate) async fn run(
     let stderr = Styles::new(
         args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
     );
-    match command(stack_name, args, env, sources, keys, admin_key, default).await {
+    match command(stack_name, args, env, sources, keys, admin_key, selector).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -398,7 +398,7 @@ async fn command(
     sources: Option<&SourcesFn>,
     keys: Option<&KeysFn>,
     admin_key: Option<&str>,
-    default: &StoreChoice,
+    selector: &SelectedStore,
 ) -> Result<(), String> {
     let stage = args
         .stage
@@ -417,7 +417,7 @@ async fn command(
     let worker = match &args.url {
         Some(_) => None,
         None => Some(worker(
-            &read_state(&stage, &secrets, keys, &api, args.store.as_deref(), default).await?,
+            &read_state(&stage, &secrets, keys, &api, args.store.as_deref(), selector).await?,
             args.worker.as_deref(),
             &stage,
         )?),
@@ -766,12 +766,12 @@ pub(crate) async fn read_state(
     keys: Option<&KeysFn>,
     api: &Api,
     flag: Option<&str>,
-    default: &StoreChoice,
+    selector: &SelectedStore,
 ) -> Result<Vec<ResourceState>, String> {
-    let store = crate::remote::selected_store(flag, secrets, default).await?;
+    crate::dev::select_store(selector, flag, secrets).await?;
     let keys = state_keys(secrets, stage, keys).map_err(|e| e.to_string())?;
     let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
-    let engine = Engine::new(&store, providers(api));
+    let engine = Engine::new(selector, providers(api));
     engine.read_with(stage, &keys).await.map_err(|e| e.to_string())
 }
 
@@ -1270,7 +1270,7 @@ mod tests {
             }
             requests
         });
-        let store = StoreChoice::Local;
+        let store = SelectedStore::new(gesta_iac::STATE_DIR);
         let invoke = |verb: &str| {
             let words = format!("rewrite {verb} SealNotes --run r1 --stage dev --url {url} --wait");
             let args = parse(&args(&words)).unwrap();

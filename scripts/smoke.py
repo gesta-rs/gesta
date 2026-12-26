@@ -109,6 +109,44 @@ def build_state(binary, work, env):
     build("checkout", GESTA_STATE_WORKER_DIR=str(ROOT / "crates/gesta-state-worker"))
 
 
+def compatibility(binaries, work, env, url, token):
+    env = env | {"GESTA_STATE_TOKEN": token, "GESTA_STATE_KEY": secrets.token_urlsafe(32),
+                 "GESTA_STATE": url}
+    old, new = binaries / "old-state", binaries / "url-state"
+
+    def run(binary, *args):
+        return subprocess.check_output([binary, *args, "--stage", "check", "--color", "never"],
+                                       cwd=work / binary.name, env=env)
+
+    def record():
+        request = Request(url + "/v1/s/compat/check/outputs",
+                          headers={"Authorization": f"Bearer {token}", "gesta-state-protocol": "1"})
+        with urlopen(request, timeout=30) as response:
+            return response.read()
+
+    def snapshot(writer, reader):
+        run(writer, "deploy", "--yes")
+        outputs = run(writer, "outputs", "--reveal")
+        history = run(writer, "state", "history")
+        stored = record()
+        if b'access_key = "' not in outputs or b".keyring" not in history or b".outputs" not in history:
+            raise ValueError("missing sealed stage or outputs record")
+        if b"No changes (1 unchanged)" not in run(reader, "plan"):
+            raise ValueError("the other client planned a change")
+        if run(reader, "outputs", "--reveal") != outputs or record() != stored:
+            raise ValueError("the other client could not read the same outputs")
+        if run(reader, "state", "history") != history or b"migrated" in history or b"does not open" in history:
+            raise ValueError("the clients disagree on history or cannot open the original rows")
+        return outputs, history.splitlines()[1:]
+
+    before, first = snapshot(old, new)
+    env["GESTA_REHEARSAL_ROTATE"] = "1"
+    after, second = snapshot(new, old)
+    if before == after or second[-len(first):] != first or any(b".keyring" in row for row in second[:-len(first)]):
+        raise ValueError("the change did not preserve the original stage and keyring")
+    print("dev: both clients opened the sealed stage and its history across a change", flush=True)
+
+
 def smoke(app, work, env):
     env = env | dict(CI="1", WRANGLER_SEND_METRICS="false", X_LOCAL_OBSERVABILITY="false")
     key = secrets.token_urlsafe(32)
@@ -124,7 +162,8 @@ def smoke(app, work, env):
     token = secrets.token_urlsafe(32)
     (work / ".dev.vars").write_text(f"GESTA_STATE_TOKEN={token}\n")
     with serve(["npx", "wrangler@4", "dev"], work, env) as url:
-        subprocess.run(["cargo", "test", "--locked", "-p", "gesta-iac-cloudflare",
-                        "--test", "remote", "--test", "store",
-                        "--", "--ignored", "--test-threads", "1"], cwd=ROOT, check=True,
-                       env=os.environ | {"GESTA_STATE_TOKEN": token, "GESTA_STATE_URL": url})
+        compatibility(binaries, work, env, url, token)
+        for package, suite in (("gesta-state-client", "store"), ("gesta-state-cloudflare", "remote")):
+            subprocess.run(["cargo", "test", "--locked", "-p", package, "--test", suite,
+                            "--", "--ignored", "--test-threads", "1"], cwd=ROOT, check=True,
+                           env=os.environ | {"GESTA_STATE_TOKEN": token, "GESTA_STATE_URL": url})

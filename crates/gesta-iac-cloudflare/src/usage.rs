@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gesta_iac::seal::KeysFn;
 use gesta_iac::secrets::{Env, Secrets, SourcesFn};
 use gesta_iac::style::{ColorChoice, Role, Styles};
-use gesta_iac::{Resource, ResourceState, StageId, StoreChoice};
+use gesta_iac::{Resource, ResourceState, SelectedStore, StageId};
 use serde_json::{Value as Json, json};
 
 use crate::rows::thousands;
@@ -406,7 +406,7 @@ pub(crate) async fn run(
     env: Option<Env>,
     sources: Option<&SourcesFn>,
     keys: Option<&KeysFn>,
-    default: &StoreChoice,
+    selector: &SelectedStore,
 ) -> std::process::ExitCode {
     let args = match parse(args) {
         Ok(args) => args,
@@ -419,7 +419,7 @@ pub(crate) async fn run(
     let stderr = Styles::new(
         args.color.enabled(&lookup, std::io::IsTerminal::is_terminal(&std::io::stderr())),
     );
-    match command(stack_name, args, env, sources, keys, default).await {
+    match command(stack_name, args, env, sources, keys, selector, &Api::from_env()).await {
         Ok(text) => {
             print!("{text}");
             std::process::ExitCode::SUCCESS
@@ -437,18 +437,20 @@ async fn command(
     env: Option<Env>,
     sources: Option<&SourcesFn>,
     keys: Option<&KeysFn>,
-    default: &StoreChoice,
+    selector: &SelectedStore,
+    api: &Api,
 ) -> Result<String, String> {
     let (today, read_at) = now_utc();
     let date = pick_date(args.date.as_deref(), today)?;
-    let api = Api::from_env();
-    let usage = read_usage(&api, &date).await?;
-    let Some(stage) = args.stage else { return Ok(render(&usage, &read_at, None)) };
+    let Some(stage) = args.stage else {
+        return Ok(render(&read_usage(api, &date).await?, &read_at, None));
+    };
     let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
     let secrets = Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?;
     let flag = args.store.as_deref();
-    let rows = crate::admin::read_state(&stage, &secrets, keys, &api, flag, default).await?;
-    let ids = stage_ids(&api, &rows).await?;
+    let rows = crate::admin::read_state(&stage, &secrets, keys, api, flag, selector).await?;
+    let usage = read_usage(api, &date).await?;
+    let ids = stage_ids(api, &rows).await?;
     Ok(render(&usage, &read_at, Some((stage.stage(), &share(&usage, &ids)))))
 }
 
@@ -513,6 +515,18 @@ mod tests {
             "status": "created", "props": {}, "attrs": attrs,
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stage_usage_does_not_fall_back_to_local_rows_without_a_remote_token() {
+        let local = tempfile::tempdir().unwrap();
+        let selector = SelectedStore::new(local.path()).backend(gesta_state_client::UrlStore);
+        let words = ["usage", "--stage", "prod", "--state", "http://localhost:1"];
+        let args = parse(&words.map(str::to_owned)).unwrap();
+        let error =
+            command("bank", args, None, None, None, &selector, &api(day())).await.unwrap_err();
+        assert!(error.contains(gesta_state_client::STATE_TOKEN), "{error}");
+        assert!(selector.chosen().is_none());
     }
 
     #[test]

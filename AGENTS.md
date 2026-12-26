@@ -222,6 +222,8 @@ Decisions and roadmap: [`docs/PLAN.md`](docs/PLAN.md). Each finished milestone's
 | `crates/gesta-cloudflare` | wasm | Durable Object host, `transactionSync` shim, alarm drain, `Client`, `Router`, `export_model!`. |
 | `crates/gesta-iac-cloudflare` | native | Cloudflare providers, `DomainWorker`, `dev`, `directory seed` and `backfill`. |
 | `crates/gesta-state` | wasm + native | The state store's protocol over a sync `Sql`: leases, fencing tokens, rows, the version log, the index. `server` runs it on rusqlite for tests. |
+|`crates/gesta-state-client`|native|The remote `StateStore` client, URL backend, leases and `state list`.|
+|`crates/gesta-state-cloudflare`|native|Named store discovery and state Worker deployment and removal.|
 | `crates/gesta-state-worker` | wasm | The state Worker: `gesta-state` on Durable Object SQLite. `state init` deploys it. |
 | `crates/fake-http` | native | Private: the localhost server the fakes run on. It can lose an answer. Each provider repository has a copy. |
 | `examples/bank` | both | The reference app: domain, Worker, infra, ops (stack references), end-to-end tests. Every milestone proves itself on it. |
@@ -363,7 +365,8 @@ BANK_URL=http://127.0.0.1:8788 cargo test -p bank-e2e -- --ignored
 
 (cd crates/gesta-state-worker && npx wrangler@4 dev --port 8797 \
   --var GESTA_STATE_TOKEN:$GESTA_STATE_TOKEN)
-GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-iac-cloudflare --test store \
+GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-state-client -p gesta-state-cloudflare \
+  --test store --test remote \
   -- --ignored --test-threads 1
 ```
 
@@ -544,7 +547,7 @@ For the docs site, rustdoc, PLAN.md, the milestone records and commit messages a
 - A new public crate's first version is published by hand, below the shared version: Trusted
   Publishing cannot create a crate. Then add its Trusted Publisher, and list it in
   `release-plz.toml` and `website/scripts/build-api.mjs`.
-- A provider repository starts at 0.1.0, asks for one minor of the engine (`gesta-iac = "0.3"`, never a
+- A provider repository starts at 0.1.0, asks for one minor of the engine (`gesta-iac = "0.4"`, never a
   wider range), and calls `provider.yml` at a pinned commit. Its `release.yml` runs release-plz alone,
   in a `release` environment with a required reviewer. Its Trusted Publisher names that repository,
   `release.yml` and `release`. A ruleset on `main` requires a pull request and the check

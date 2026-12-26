@@ -55,8 +55,8 @@ own stage, and keep `prod` for production. Each stage has its own resources, nam
 By default, state is kept in `.gesta/state/{stack}/{stage}/` on the machine that deployed. A
 second machine with no state would plan to create everything again, and create a second copy under
 new instance ids. To deploy a stage from more than one machine, such as a laptop and CI, keep its
-state in the account's state Worker: see [Remote state](/infrastructure/remote-state/). An
-existing stage moves there with `state migrate --to cloudflare`.
+state in a [remote store](/infrastructure/remote-state/). For example, after you deploy the
+account's state Worker, move an existing local stage with `state migrate --to cloudflare`.
 
 ## First deploy
 
