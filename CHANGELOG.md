@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/gesta-rs/gesta/compare/v0.4.0...v0.5.0) - 2026-12-26
+
+### Other
+
+- Keep a command's id through a delete
+- Separate remote state from Cloudflare resource providers
+- Move gesta-iac to its own repository
+- Merge main into claude/zealous-leakey-68f62a
+- Keep no plan of a decision once it is settled
+
 ## [0.4.0](https://github.com/gesta-rs/gesta/compare/v0.3.0...v0.4.0) - 2026-12-25
 
 ### Other
