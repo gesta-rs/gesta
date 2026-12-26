@@ -56,6 +56,65 @@ fn init_reuses_the_saved_token_and_namespaces_after_an_interrupted_upload() {
     }
 }
 
+#[derive(Clone)]
+struct Propagating {
+    server: Arc<Mutex<Server>>,
+    inventory: Arc<Mutex<std::collections::VecDeque<u16>>>,
+}
+
+impl StateTransport for Propagating {
+    fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
+        Box::pin(async move {
+            if request.path == "/v1/stages"
+                && let Some(status) = self.inventory.lock().unwrap().pop_front()
+            {
+                return Ok(Response::json(status, &serde_json::json!({})));
+            }
+            Ok(self.server.lock().unwrap().serve(request))
+        })
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+fn propagating(statuses: impl IntoIterator<Item = u16>) -> DurableStateStore {
+    let transport = Propagating {
+        server: Arc::new(Mutex::new(Server::new("inventory-token"))),
+        inventory: Arc::new(Mutex::new(statuses.into_iter().collect())),
+    };
+    DurableStateStore::new(
+        transport.clone(),
+        Arc::new(move || Box::new(transport.clone())),
+        "inventory-token",
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn init_waits_for_inventory_after_the_version_route_answers() {
+    let choice = StoreChoice::named(SCHEME, None);
+    let start = tokio::time::Instant::now();
+    wait_until_ready(&propagating([404, 404]), &choice).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+    assert!(stage_summaries(&propagating([404])).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn init_bounds_missing_inventory_but_fails_fast_on_refusal_or_corruption() {
+    let choice = StoreChoice::named(SCHEME, None);
+    let start = tokio::time::Instant::now();
+    for status in [401, 200] {
+        let error = wait_until_ready(&propagating([status]), &choice).await.unwrap_err();
+        assert!(!error.contains("inventory-token"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+    let store = propagating([404; 100]);
+    let error = wait_until_ready(&store, &choice).await.unwrap_err();
+    assert!(error.contains("/v1/stages") && error.contains("404"), "{error}");
+    assert_eq!(start.elapsed(), ANSWER_WITHIN);
+}
+
 // Cap the index at one stage per page so the last page needs a real cursor.
 #[derive(Clone)]
 struct Paged {
