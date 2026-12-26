@@ -5,11 +5,15 @@ sidebar:
   order: 2
 ---
 
-`gesta_cloudflare::Router` serves a model over HTTP from a Worker's `fetch` handler: commands go
-in, views come out. Ids and keys are URL path segments, so percent-encode them (they may contain `/`).
+`gesta_cloudflare::Router` and `gesta_native::http::Router` serve the same routes.
+The [native bank](/infrastructure/native/) requires a bearer credential on every route.
+Percent-encode ids and keys as URL path segments (they may contain `/`).
 An id or key whose object name would be over 1,024 bytes answers `400`
 ([Limits](/reference/limits/#tokens-and-ids)).
 The tables on this page are generated from the router's docs.
+
+The routers read at most 8 MiB of ordinary JSON input. A larger body answers `400`,
+including when sent in chunks. Token merge and vault routes use smaller bounds.
 
 ## Routes
 

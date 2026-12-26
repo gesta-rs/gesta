@@ -5,9 +5,9 @@ sidebar:
   order: 3
 ---
 
-Gesta runs the same object protocol on two platforms: Durable Objects in production, and
-`gesta-memory` in tests. The **conformance suite**, `gesta-conformance`, is how they are kept
-the same. It is a list of scenarios, each a check of behaviour a client can see, run against both.
+Gesta runs the same object protocol on Durable Objects, on the [native host](/infrastructure/native/)
+and in `gesta-memory`. The **conformance suite**, `gesta-conformance`, checks what clients
+observe on each platform.
 
 Behaviour that could differ by platform belongs in this suite: if a story passes in memory, the
 suite is what says the Worker does the same.
@@ -136,6 +136,26 @@ Postgres that testcontainers starts in Docker (`postgres:17-alpine`):
 ```bash
 cargo test -p gesta-conformance --features postgres --test memory
 ```
+
+## Native
+
+```bash
+python3 -B scripts/native.py fixture
+python3 -B scripts/native.py faults
+```
+
+Each command runs the fixture directly, then through `gesta-client` over HTTP and WebSockets.
+The fixture has public test keys and open admin routes. Keep it on loopback. Each run creates
+a temporary stage. The native harness waits for the scheduler rather than advancing its clock.
+The first command also restarts with a view removed, then restored. The second injects delivery
+failures and lost acknowledgements.
+
+`python3 -B scripts/native.py postgres` needs `GESTA_PG` set to a fresh local Postgres database
+URL. It also runs the bank's projection tests. Use `bank` and `upgrades` for the SQLite bank.
+
+`python3 -B scripts/native_crash.py` kills the bank at storage and delivery boundaries.
+`python3 -B scripts/native_rotation.py` interrupts key registration and rotation.
+Only builds with `test-hooks` honor crash barriers. Never serve those builds to users.
 
 ## Over HTTP
 

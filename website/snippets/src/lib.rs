@@ -16,6 +16,7 @@
 
 const CONFIG_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/config.rs");
 const ROUTER_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/router.rs");
+const HTTP_RS: &str = include_str!("../../../crates/gesta-host/src/http.rs");
 const DEV_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/dev.rs");
 const ADMIN_RS: &str = include_str!("../../../crates/gesta-deploy/src/admin.rs");
 const USAGE_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/usage.rs");
@@ -55,7 +56,7 @@ pub fn regions() -> Result<Vec<Region>, String> {
         region("reference/configuration.mdx", "configuration", configuration()?),
         region("reference/http-api.mdx", "routes", routes.clone()),
         region("reference/http-api.mdx", "admin-routes", admin.clone()),
-        region("reference/http-api.mdx", "headers", headers(ROUTER_RS)?),
+        region("reference/http-api.mdx", "headers", headers(HTTP_RS)?),
         region("reference/cli.mdx", "cli", engine_usage()?),
         region("reference/cli.mdx", "dev", fenced(&usage(DEV_RS)?)),
         region("reference/cli.mdx", "admin", fenced(&usage(ADMIN_RS)?)),

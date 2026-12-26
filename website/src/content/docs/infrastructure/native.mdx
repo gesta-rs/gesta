@@ -1,0 +1,116 @@
+---
+title: Run the native bank
+description: Run the bank on one Linux or macOS host with local SQLite, HTTP and WebSockets. Restart it on the same data and keys.
+sidebar:
+  order: 6
+---
+
+From a Gesta checkout, use Rust 1.91 or newer and a C compiler for bundled SQLite. The
+default bank needs no Cloudflare account, Worker tools or Postgres. The native crates are
+not in the published 0.6.0 release.
+
+## Start a stage
+
+```bash
+cargo run -p bank-native -- check --data ./bank-data
+GESTA_ADMIN=1 cargo run -p bank-native -- serve --data ./bank-data
+```
+
+Before either command, supply these environment variables from a secret manager. Keep them
+for every restart. The program does not generate missing keys or load a dotenv file.
+
+| Variable | Value |
+| --- | --- |
+| `BANK_TOKEN_KEY` | 32 random bytes as unpadded base64url, for signing consistency tokens |
+| `BANK_VAULT_ROOT` | A different 32 random bytes in the same encoding, for wrapping data keys |
+| `BANK_ACCESS_KEY` | A private random bearer credential with no whitespace, for both listeners |
+
+`check` validates the model, handlers, bindings and settings without touching storage.
+`serve` also checks the existing deployment under an exclusive lock. It applies ledger
+migrations and recovers alarms before printing `READY` and the two addresses. Omit
+`GESTA_ADMIN=1` to keep admin routes off. The bank requires authentication either way.
+
+The bank listens on `127.0.0.1:8788`. Its Feed recorder listens on `127.0.0.1:8789`.
+Change them with `--listen` and `--recorder`. Both take a loopback address and port. Port
+zero selects an available port. Neither endpoint provides TLS. Do not expose the recorder
+or admin routes publicly.
+
+## Send a command
+
+```bash
+printf 'header = "Authorization: Bearer %s"\n' "$BANK_ACCESS_KEY" |
+  curl -K - -H 'Idempotency-Key: first-open' -H 'Content-Type: application/json' \
+    --data '{"owner":"alex"}' http://127.0.0.1:8788/cmd/Account/checking/Open
+```
+
+Stop the process, restart it with the same directory and credentials, then resend the
+command. The receipt says `duplicate: true`. The [HTTP client](/guides/clients/) and
+[watch cursors](/guides/watching/) work on both hosts.
+
+## Embed the host
+
+```rust snippet="scripts/native_booking.rs#native-start"
+```
+
+The [native deployment target](/api/gesta_deploy_native/struct.Application.html) takes the
+model, its handlers and a [resource plan](/api/gesta_native/resources/struct.Plan.html).
+`check` does not open the directory. `open` takes the lock and returns a local client.
+Run it on a Tokio `LocalSet`. The booking example exits with work pending on its first run.
+On the second it starts the scheduler and waits for the view to catch up.
+
+```rust snippet="scripts/native_booking.rs#native-resume"
+```
+
+Supervise the scheduler alongside any listeners. If it exits, stop serving and restart.
+Use the same `DomainExt` calls as in memory. A local client has no HTTP authorization layer.
+Do not hand it to untrusted code.
+
+## Administer the running process
+
+```bash
+cargo run -p bank-native -- admin --data ./bank-data projection status Feed
+cargo run -p bank-native -- admin --data ./bank-data directory seed
+```
+
+Start the server with admin enabled first. Run these commands with the same access key and
+model features. The client discovers the listener through a private Unix socket under
+`--data`. Directory seed and vault inventory enumerate persisted files, including objects
+that are not in memory. An interrupted listing fails the command. An explicit `--url` does
+not receive the stage credential or inventory.
+
+## Keep the stage intact
+
+Use a dedicated directory on local disk. Let the program create it or make it empty with
+mode `0700`. Keep the lock file in place. A supervisor can restart the service after a
+crash. Startup reads one registration per object. A very large deployment takes longer to
+start. SQLite transactions run synchronously on one thread, so a slow disk delays other
+objects. See [crash safety](/how-it-works/crash-safety/#recovering-a-wake) and
+[native limits](/reference/limits/#native-host).
+
+Stop the process before copying the entire directory. Keep a separate protected copy of the
+matching secrets. Do not copy a live SQLite file, delete a missing store's registration,
+point two hosts at the same stage or run two copies against the same external database.
+There is no replication, automatic failover or conversion of Durable Object storage.
+
+## Change the deployment
+
+Rebuild with the desired Cargo features and restart on the same directory. After an
+interrupted provisioning step, rerun the same plan. Changes that would rebind a store,
+change a split count or replace a root without overlap are refused. Recover a missing file
+from a complete backup rather than creating an empty replacement.
+
+- Use `BANK_TOKEN_OLDER` for a comma-separated list of earlier signing keys when changing
+  `BANK_TOKEN_KEY`. Keep earlier keys while their tokens must verify.
+- Use the `vault-overlap` feature and `BANK_VAULT_OLDER` when changing the vault root. Bind
+  both roots when switching. Use `vault rotate status` to find the epoch and active root.
+  Run `vault rotate start --run ID --epoch N --target ROOT_ID` through `admin`. Verify completion
+  before retiring the older root in a separate deployment. A lost wrapping key cannot be regenerated.
+- The `postgres` feature requires `BANK_POSTGRES_URL`. Use a trusted local Postgres connection.
+  The native adapter does not provide TLS. The default ledger remains a separate SQLite store.
+- `late-consumers`, `sealed-notes`, `rev2` and `totals` select the bank's corresponding model
+  variants. Keep features consistent between the serving binary and its admin commands.
+
+`BANK_ARCHIVE_KEEP`, `BANK_SEGMENT_ROWS`, `BANK_WATCH_MAX_AGE_MS`, `BANK_WATCH_MAX_SOCKETS`
+and `GESTA_READ_WAIT_MS` override the corresponding bank limits. `BANK_COMPACT_AFTER` is a
+build-time event count. The bank retries deliveries up to 50 times with backoff from 20 ms
+through 500 ms. A stopped Feed needs replay or skip. Restarting does neither.

@@ -1,0 +1,30 @@
+[package]
+name = "gesta-conformance-native"
+description = "The conformance fixture on Gesta's native host, directly and over loopback HTTP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gesta-conformance = { workspace = true }
+gesta-core = { workspace = true }
+gesta-deploy-native = { workspace = true }
+gesta-host = { workspace = true }
+gesta-native = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+rev2 = ["gesta-conformance/rev2"]
+# Select fixture::rolled_back in the server only. Direct tests need both models.
+rolled-back = []
+postgres = ["gesta-conformance/postgres", "gesta-native/postgres"]
+faults = ["gesta-native/test-hooks"]

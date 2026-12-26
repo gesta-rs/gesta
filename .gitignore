@@ -9,5 +9,6 @@
 **/node_modules/
 # gesta IaC local state (may contain resource ids; secrets are hashed, never stored)
 .gesta/
+/bank-data/
 .dev.vars
 .env

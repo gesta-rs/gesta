@@ -13,6 +13,20 @@ a constant in the code.
 
 Byte counts are decimal: 1 MB is 1,000,000 bytes and 1 GB is 10⁹ bytes. KiB is 1,024 bytes.
 
+Both HTTP routers limit ordinary JSON bodies to 8 MiB, counting each chunk. Larger bodies
+answer `400`. Token merge and vault operations have smaller limits.
+
+## Native host
+
+The [single-node host](/infrastructure/native/) runs up to 16 alarm passes concurrently.
+It caches 128 open object databases. Up to 96 can be pinned by watches. It accepts 256 HTTP
+connections per listener, with 30 seconds each for request headers and body. Outbound handler
+calls have a ten-second timeout and a 1 MiB response limit. They do not follow redirects.
+
+The stage admits 4,096 watchers. Each outgoing queue holds at most 64 pages and 8 MiB.
+Together they can hold 64 MiB. A slow socket closes rather than skipping frames. A write
+has five seconds to finish. The per-object watch limit still applies.
+
 ## Storage
 
 The platform gives each object one SQLite database:

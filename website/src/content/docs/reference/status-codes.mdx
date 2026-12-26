@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-`gesta_cloudflare::Router` answers every request with one of the statuses on this page. A
+The Worker and [native](/infrastructure/native/) routers share the statuses on this page. A
 command's outcome comes back as `200`, `422` or `409`, with the outcome as the body. Every other
 answer outside `2xx` carries an error body. Objects answer the Worker front the same way, and the
 front passes their status on.

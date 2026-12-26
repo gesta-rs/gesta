@@ -54,6 +54,15 @@ To test recovery in Memory, call `Memory::evict` after a command, then
 registered alarms, including timers and housekeeping. Only a registered object gets a turn.
 The explorer deliberately finds work directly in SQLite, so it cannot prove registration.
 
+The [native host](/infrastructure/native/) commits a deadline in the same SQLite file as the
+object. The scheduler marks a pass running before it sends anything. Only the final transaction
+clears that mark and installs the next deadline. On restart, a running pass is due immediately.
+The host opens every registered file before serving. It never needs to scan outboxes for work.
+
+If a receiver committed before the kill, the source can send the same batch again. The
+receiver's checkpoint or receipt still fences it. A socket does not survive the kill. Resume
+from the cursor the client received, not the last frame the server queued.
+
 ## The deterministic platform
 
 `gesta-memory` runs the object protocol on rusqlite, single-threaded, with a virtual clock.

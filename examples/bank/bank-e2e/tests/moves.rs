@@ -12,10 +12,11 @@ use std::{
 };
 
 use bank_domain::{
-    Account, Deposit, Move, MoveMoney, Moved, Open, OwnerBalance, Pay, Rejection, WELCOME_BONUS,
+    Account, Deposit, Move, MoveMoney, Moved, Open, OwnerBalance, OwnerTotal, Pay, Rejection,
+    WELCOME_BONUS,
 };
 use futures_util::future::{join, join_all};
-use gesta_client::{DomainError, DomainExt, Http, Sent};
+use gesta_client::{DomainError, DomainExt, Http, Sent, WatchExt, WatcherExt};
 
 fn bank() -> Http {
     let base = std::env::var("BANK_URL").unwrap_or_else(|_| "http://127.0.0.1:8788".into());
@@ -225,7 +226,8 @@ async fn an_owners_balance_reads_whole_while_moves_among_their_accounts_run() {
 // ANCHOR_END: e2e-owner-balance
 
 /// Payments between one owner's two accounts, while the owner's balance is read throughout: a
-/// payment debits, then credits, and some read falls between the two. None reads more than the
+/// payment debits, then credits. Watch the intermediate state even when both commits fit
+/// between consecutive HTTP reads. No read or frame may show more than the
 /// owner holds: the credit is applied after the debit that caused it.
 #[tokio::test]
 #[ignore = "needs the bank Worker running"]
@@ -234,34 +236,35 @@ async fn an_owners_balance_shows_a_payment_between_their_accounts_in_flight() {
     let (owner, ids) = accounts(&bank, 2, 100).await;
     let total = 2 * (100 + WELCOME_BONUS);
 
-    let mut in_flight = 0;
-    let mut payments = 0;
-    for paid in 1..=20 {
-        payments = paid;
-        let done = Cell::new(false);
-        let pay = async {
-            let pay = Pay { to: ids[1].clone(), amount: 1, memo: None };
-            let sent = bank.send::<Account, Pay>(&ids[0], &pay, fresh("pay")).await.unwrap();
-            assert!(matches!(sent, Sent::Accepted { .. }), "{sent:?}");
-            balance_becomes(&bank, &ids[1], 100 + WELCOME_BONUS + paid).await;
-            done.set(true);
-        };
-        let reads = async {
-            let mut seen = 0;
-            while !done.get() {
-                let balance = owner_balance(&bank, &owner).await;
-                assert!(balance <= total, "{owner} holds {balance}, more than {total}");
-                seen += usize::from(balance < total);
-            }
-            seen
-        };
-        let ((), seen) = join(pay, reads).await;
-        in_flight += seen;
-        if in_flight > 0 {
-            break;
+    let mut watch = bank.watch_view::<OwnerBalance>(&owner).await.unwrap();
+    let mut next = async || {
+        tokio::time::timeout(patience(), watch.next_state::<OwnerTotal>())
+            .await
+            .expect("no owner balance update")
+            .unwrap()
+            .unwrap()
+            .state
+            .balance
+    };
+    assert_eq!(next().await, total);
+    let done = Cell::new(false);
+    let pay = async {
+        let pay = Pay { to: ids[1].clone(), amount: 1, memo: None };
+        let sent = bank.send::<Account, Pay>(&ids[0], &pay, fresh("pay")).await.unwrap();
+        assert!(matches!(sent, Sent::Accepted { .. }), "{sent:?}");
+        balance_becomes(&bank, &ids[1], 101 + WELCOME_BONUS).await;
+        done.set(true);
+    };
+    let reads = async {
+        while !done.get() {
+            let balance = owner_balance(&bank, &owner).await;
+            assert!(balance <= total, "{owner} holds {balance}, more than {total}");
         }
-    }
-    assert!(in_flight > 0, "no read fell between a payment's debit and its credit");
-    println!("{in_flight} reads showed a payment in flight, within {payments} payments");
+    };
+    join(pay, reads).await;
+    let first = next().await;
+    // PaymentRequested advances the version without changing the balance.
+    assert_eq!(if first == total { next().await } else { first }, total - 1);
+    assert_eq!(next().await, total);
     owner_balance_becomes(&bank, &owner, total).await;
 }

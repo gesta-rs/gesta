@@ -212,6 +212,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bank-native"
+version = "0.6.0"
+dependencies = [
+ "bank-domain",
+ "gesta-client",
+ "gesta-core",
+ "gesta-deploy-native",
+ "gesta-host",
+ "gesta-native",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "bank-ops"
 version = "0.6.0"
 dependencies = [
@@ -1071,6 +1089,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "gesta-conformance-native"
+version = "0.6.0"
+dependencies = [
+ "gesta-conformance",
+ "gesta-core",
+ "gesta-deploy-native",
+ "gesta-host",
+ "gesta-native",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "gesta-conformance-worker"
 version = "0.6.0"
 dependencies = [
@@ -1126,6 +1161,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gesta-deploy-native"
+version = "0.6.0"
+dependencies = [
+ "futures-util",
+ "gesta-core",
+ "gesta-deploy",
+ "gesta-host",
+ "gesta-native",
+ "getrandom 0.4.4",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "gesta-docs"
 version = "0.6.0"
 dependencies = [
@@ -1157,6 +1210,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "thiserror",
+ "url",
  "zeroize",
 ]
 
@@ -1218,6 +1272,7 @@ version = "0.6.0"
 dependencies = [
  "gesta-core",
  "gesta-host",
+ "gesta-sqlite",
  "gesta-sqlite-migrations",
  "pollster",
  "postgres",
@@ -1227,6 +1282,48 @@ dependencies = [
  "sha2 0.11.3",
  "testcontainers-modules",
  "thiserror",
+]
+
+[[package]]
+name = "gesta-native"
+version = "0.6.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "gesta-conformance",
+ "gesta-core",
+ "gesta-host",
+ "gesta-sqlite",
+ "gesta-sqlite-migrations",
+ "getrandom 0.4.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
+name = "gesta-sqlite"
+version = "0.6.0"
+dependencies = [
+ "gesta-core",
+ "gesta-host",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

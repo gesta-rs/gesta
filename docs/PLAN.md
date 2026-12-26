@@ -54,13 +54,17 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   `js_sys` because workers-rs does not bind it. Nothing awaits inside a commit; I/O runs between
   transactions in bounded, idempotent steps.
 - **One object protocol, two SQLite engines** (M1). `gesta-host` implements commits, receipts, the
-  outbox and delivery once, over a synchronous `SqlConn`: rusqlite in tests, Durable Object SQLite in
-  production. Stories and the conformance suite run the SQL production runs. Alchemy keeps separate
+  outbox and delivery once, over a synchronous `SqlConn`: rusqlite in Memory and the native host,
+  Durable Object SQLite on Cloudflare. Stories run the same SQL. Alchemy keeps separate
   in-memory and Durable Object platforms.
 - **Share recovery, not scheduling** (M29). `gesta_host::driver` orders the steps of a drain
   and its jobs. A host serializes each address's transactions, releases storage for I/O and
   publishes only committed writes. It must recover a wake without another request, even when
   it loses the notification after commit. A continuation can disappear. The job cannot.
+- **One owner per native stage** (M30). Lock the directory before provisioning. Store the wake
+  in the object's transaction. A running pass survives as a claim, not a serialized plan.
+  Rebuild the deadline index from registrations at startup. Never scan for jobs to make up
+  for a missed registration.
 - **One Durable Object class per model** (M2). Objects are named `{Model}.{kind}:{Name}/{key}` and are
   reached with `stub.fetch` and JSON, since Rust Durable Objects cannot be JavaScript RPC targets.
   `export_model!` expands the class in the user's crate.
@@ -335,6 +339,9 @@ Plain Workers and models share a provider without sharing a domain dependency. [
 **M29: Portable object host contracts** — ✅ done 2026-12-26.
 Memory and Cloudflare share drain and recovery steps. [Record](milestones/m29-portable-object-host-contracts.md).
 
+**M30: Single-node native host** — ✅ done 2026-12-26.
+The native bank recovers committed work on local SQLite without a request. [Record](milestones/m30-single-node-native-host.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -383,19 +390,6 @@ values (M17's recorded references read only a prior run). Local state keeps no h
 - **A version log for local state**, so `state history` and `state restore` work without a remote
   store.
 - Verification: the engine's crash and fault suites over each.
-
-**M30: Single-node native host** — planned.
-
-*Why.* A persistent process can prove the host contracts without introducing distributed
-ownership or requiring Cloudflare.
-
-- Run the bank on `gesta-native` with per-object SQLite, local routing, HTTP and WebSockets.
-  Recover scheduled work after process exit, even when no caller touches the object again.
-- Bind the bank's requirements through a native deployment target. Leave clustering for a
-  later design.
-- Verification: run the same domain and HTTP conformance scenarios on native and Cloudflare.
-  Kill and restart the native process during timers, drains and watches. Check committed events,
-  receipts and resumed cursors.
 
 ## Waiting
 
