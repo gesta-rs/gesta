@@ -45,17 +45,19 @@ def order(members, version, engine):
                     raise ValueError(f"{name}: require {ENGINE} from the registry as ^{engine}")
                 continue
             # Cargo keeps versioned dev dependencies in the registry manifest.
-            if not dep.get("path") or (dep["kind"] == "dev" and dep["req"] == "*"):
+            if not dep.get("path") and dep["name"] not in public:
+                continue
+            if dep.get("path") and dep["kind"] == "dev" and dep["req"] == "*":
                 continue
             if dep["name"] not in public or dep["req"] != f"={version}":
                 raise ValueError(f"{name}: {dep['name']} must be published and required as ={version}")
             deps.add(dep["name"])
         graph[name] = sorted(deps)
     # state init resolves this Worker at run time, outside Cargo's dependency graph.
-    if "gesta-iac-cloudflare" in graph:
+    if "gesta-state-cloudflare" in graph:
         if "gesta-state-worker" not in public:
             raise ValueError("state init requires a public gesta-state-worker")
-        graph["gesta-iac-cloudflare"].append("gesta-state-worker")
+        graph["gesta-state-cloudflare"].append("gesta-state-worker")
     return list(graphlib.TopologicalSorter(graph).static_order())
 
 

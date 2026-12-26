@@ -1,12 +1,13 @@
 ---
 title: Local dev
-description: The dev command runs a stack's Worker under wrangler dev, with its databases, queues, buckets, vars and secrets, without touching the account.
+description: The dev command runs a stack's Worker under wrangler dev with local databases, queues, buckets, vars and secrets.
 sidebar:
   order: 5
 ---
 
-`dev` runs the same program a deploy runs, and turns it into a local `wrangler dev` session. It
-needs no Cloudflare credentials and touches nothing in the account.
+`dev` runs the same program a deploy runs and turns it into a local `wrangler dev` session.
+It opens the deployment store only to read [stack references](/infrastructure/stack-references/).
+Without references, you need no Cloudflare credentials.
 
 ```bash
 cargo run -p bank-infra -- dev --port 8788
@@ -224,6 +225,7 @@ directory, and so its own state.
 | flag | default | effect |
 |---|---|---|
 | `--stage NAME` | `$GESTA_STAGE`, else `$USER` | which stage to render; it names the local resources |
+| `--state STORE` | [store selection](/infrastructure/remote-state/#choose-the-store) | where to read stack references, not where wrangler keeps local data |
 | `--worker ID` | the program's `Runner::worker`, else the only Worker | which Worker to run, when the stack declares several |
 | `--port PORT` | `8787` | the port `wrangler dev` listens on |
 | `--render-only` | off | write the files and stop, without running wrangler |

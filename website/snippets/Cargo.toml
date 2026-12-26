@@ -20,6 +20,8 @@ gesta-core = { workspace = true }
 gesta-host = { workspace = true }
 gesta-memory = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
+gesta-state-client = { workspace = true }
+gesta-state-cloudflare = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }

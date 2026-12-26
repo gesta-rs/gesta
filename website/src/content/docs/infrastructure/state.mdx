@@ -11,9 +11,9 @@ program with state.
 
 ## Where state lives
 
-By default, state is a directory under the directory you run the program from. To share a stage
-between machines, keep it in the account's state Worker instead: see
-[Remote state](/infrastructure/remote-state/). Local state is:
+Every infra program can use local files. To share a stage between machines, register a
+[remote store](/infrastructure/remote-state/) by URL or Cloudflare name. The resources you
+deploy don't determine where state lives. By default the engine writes under the current directory:
 
 ```text
 .gesta/state/{stack}/{stage}/

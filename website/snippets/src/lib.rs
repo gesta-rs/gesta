@@ -6,9 +6,9 @@
 //! - **Generated reference.** Facts with one source in the code are rendered here from that source
 //!   and kept in their pages between `{/* generated:begin NAME */}` and
 //!   `{/* generated:end NAME */}`: the configuration vars (`gesta-cloudflare`'s `Config`), the
-//!   HTTP routes and headers (its `Router`), and the command-line usage (`gesta-iac` and
-//!   `gesta-iac-cloudflare`). `tests/reference.rs` fails when a page is stale, and
-//!   `UPDATE_DOCS=1 cargo test -p gesta-docs` rewrites it.
+//!   HTTP routes and headers (its `Router`), and the command-line usage (`gesta-iac`,
+//!   `gesta-iac-cloudflare` and `gesta-state-cloudflare`). `tests/reference.rs` fails when a
+//!   page is stale, and `UPDATE_DOCS=1 cargo test -p gesta-docs` rewrites it.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
@@ -19,7 +19,7 @@ const ROUTER_RS: &str = include_str!("../../../crates/gesta-cloudflare/src/route
 const DEV_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/dev.rs");
 const ADMIN_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/admin.rs");
 const USAGE_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/usage.rs");
-const REMOTE_RS: &str = include_str!("../../../crates/gesta-iac-cloudflare/src/remote.rs");
+const REMOTE_RS: &str = include_str!("../../../crates/gesta-state-cloudflare/src/lib.rs");
 const STATE_FRONT_RS: &str = include_str!("../../../crates/gesta-state/src/front.rs");
 const STATE_HTTP_RS: &str = include_str!("../../../crates/gesta-state/src/http.rs");
 

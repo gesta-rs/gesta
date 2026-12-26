@@ -99,14 +99,17 @@ mod binary_with_secrets {
 
 mod binary_with_remote_state {
     use super::*;
-    use gesta_iac::StoreChoice;
 
     // ANCHOR: remote-runner
+    use gesta_iac::StoreChoice;
+
     #[tokio::main(flavor = "current_thread")]
     async fn main() -> ExitCode {
         gesta_iac_cloudflare::Runner::new("shop")
             .secrets(sources)
-            .state(StoreChoice::Cloudflare(None))
+            .backend(gesta_state_client::UrlStore)
+            .backend(gesta_state_cloudflare::Opener::default())
+            .state(StoreChoice::named("cloudflare", None))
             .run(shop)
             .await
     }
@@ -115,7 +118,7 @@ mod binary_with_remote_state {
     #[test]
     fn a_runner_with_remote_state_is_a_binary_main() {
         let _: fn() -> ExitCode = main;
-        assert_eq!("cloudflare".parse::<StoreChoice>(), Ok(StoreChoice::Cloudflare(None)));
+        assert_eq!("cloudflare".parse::<StoreChoice>(), Ok(StoreChoice::named("cloudflare", None)));
     }
 }
 

@@ -40,8 +40,9 @@ impl Bundle {
         Self::build_with(crate_dir, options, None, || Command::new("worker-build"))
     }
 
-    /// `state init` isolates its build output and strips credentials from both invocations.
-    pub(crate) fn build_with(
+    /// Build with a custom output directory and command environment. `worker_build` makes
+    /// a fresh command for the version check and another for the build.
+    pub fn build_with(
         crate_dir: &Path,
         options: BuildOptions,
         output: Option<&Path>,

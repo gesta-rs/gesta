@@ -10,4 +10,6 @@ publish.workspace = true
 [dependencies]
 gesta-iac = { workspace = true }
 gesta-iac-cloudflare = { workspace = true }
+gesta-state-client = { workspace = true }
+gesta-state-cloudflare = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }

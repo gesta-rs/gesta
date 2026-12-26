@@ -91,16 +91,17 @@ fn a_bad_override_stops_init_before_writing_the_token() {
     if std::env::var_os("GESTA_TEST_INIT").is_some() {
         assert_eq!(std::env::var(super::OVERRIDE).unwrap(), "missing");
         assert!(!std::path::Path::new("missing").exists());
-        let args = "state init --stage test --state cloudflare --yes --write test.env";
+        use gesta_iac::StoreBackend;
+        let args = "init --yes --write test.env";
         let args = args.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        let result = pollster::block_on(super::super::run(
-            "test",
+        let secrets = pollster::block_on(gesta_iac::secrets::Secrets::prepare(Vec::new())).unwrap();
+        let error = pollster::block_on(crate::Opener::default().command(
+            &"cloudflare".parse().unwrap(),
+            &secrets,
             &args,
-            None,
-            None,
-            &gesta_iac::StoreChoice::Local,
-        ));
-        assert_eq!(result, std::process::ExitCode::FAILURE);
+        ))
+        .unwrap_err();
+        assert!(error.contains(super::OVERRIDE), "{error}");
         return;
     }
     let project = tempfile::tempdir().unwrap();
@@ -113,6 +114,5 @@ fn a_bad_override_stops_init_before_writing_the_token() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("GESTA_STATE_WORKER_DIR"));
     assert!(!project.path().join("test.env").exists());
 }

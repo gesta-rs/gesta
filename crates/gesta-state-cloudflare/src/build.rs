@@ -8,7 +8,8 @@ use std::process::Command;
 use serde::Deserialize;
 use tempfile::TempDir;
 
-use crate::{BuildOptions, Bundle};
+use gesta_iac_cloudflare::{BuildOptions, Bundle};
+use gesta_state_client::STATE_TOKEN;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WORKER: &str = "gesta-state-worker";
@@ -60,7 +61,7 @@ pub fn build_state_worker() -> Result<StateWorkerBuild, String> {
 fn build_command(program: &str) -> Command {
     let mut command = Command::new(program);
     for key in [
-        super::STATE_TOKEN,
+        STATE_TOKEN,
         "GESTA_STATE_KEY",
         "GESTA_STATE_PASSPHRASE",
         "CLOUDFLARE_API_TOKEN",

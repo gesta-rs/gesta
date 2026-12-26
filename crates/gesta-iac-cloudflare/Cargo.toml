@@ -14,7 +14,6 @@ publish = true
 [dependencies]
 gesta-core = { workspace = true }
 gesta-iac = { workspace = true }
-gesta-state = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }
 getrandom = { workspace = true }
@@ -22,13 +21,13 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tempfile = "3"
 thiserror = { workspace = true }
-# `rt`: each remote-state lease's heartbeat thread runs its own current-thread runtime.
 # `signal`: `dev` outlives a Ctrl-C long enough to report wrangler's rows.
 tokio = { workspace = true, features = ["time", "rt", "signal"] }
 
 [dev-dependencies]
+gesta-state-client = { workspace = true }
+tempfile = "3"
 fake-http = { path = "../fake-http" }
 gesta-state = { workspace = true, features = ["rusqlite"] }
 pollster = { workspace = true }

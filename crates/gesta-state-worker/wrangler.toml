@@ -3,7 +3,7 @@
 # here: without one the Worker refuses every request, so pass one on the command line.
 #   (cd crates/gesta-state-worker && npx wrangler@4 dev --port 8797 \
 #     --var GESTA_STATE_TOKEN:$GESTA_STATE_TOKEN)
-#   GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-iac-cloudflare --test store \
+#   GESTA_STATE_URL=http://127.0.0.1:8797 cargo test -p gesta-state-client --test store \
 #     -- --ignored --test-threads 1
 name = "gesta-state-dev"
 main = "build/index.js"

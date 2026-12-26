@@ -37,8 +37,8 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   Publishing. It tags the release only after verifying the checksums and testing an external project.
 - **The IaC engine and external providers publish independently** (2026-12-25). Each provider
   requires one compatible line of `gesta-iac` from crates.io. Release engine changes first.
-  `gesta-iac-cloudflare` stays here because it reads the model manifest and builds the state
-  Worker at its own exact version.
+  `gesta-iac-cloudflare` stays here because it reads the model manifest. `gesta-state-cloudflare`
+  builds the state Worker at its own exact version.
 - **The real account is on the free plan** (2026-12-18). It allows 100,000 Durable Object rows written
   a day, account-wide. A real-account run is measured under `wrangler dev` first, with `GESTA_ROW_LOG`,
   and read back with `usage` before its stage is destroyed. A day's runs stay at or under 50,000
@@ -364,6 +364,59 @@ values (M17's recorded references read only a prior run). Local state keeps no h
 - **A version log for local state**, so `state history` and `state restore` work without a remote
   store.
 - Verification: the engine's crash and fault suites over each.
+
+**M27: Independent infrastructure state** — implemented locally, release and live verification pending.
+[Record](milestones/m27-independent-state.md).
+
+*Why.* A stack should be able to use a remote store without installing Cloudflare providers, and
+deploy Cloudflare resources without installing the state Worker tooling.
+
+- Move the HTTP client to `gesta-state-client`. Keep the protocol in `gesta-state`. Put account
+  discovery and the state Worker's lifecycle in `gesta-state-cloudflare`.
+- Let a program register store resolvers and commands independently of resource providers. Keep
+  local state built in. Preserve existing selectors, sealed stages, leases and moved markers.
+- Verification: build both combinations above outside the workspace. Run the store fault suites
+  and open an existing stage with both clients against the same Worker, without migrating it.
+- [Design](https://github.com/gesta-rs/gesta/blob/main/docs/superpowers/specs/2026-12-25-m27-independent-state-design.md).
+
+**M28: Independent application deployment** — planned.
+
+*Why.* Another actor framework should be able to deploy a Worker without depending on Gesta's
+domain model. A Gesta model should ask for Postgres without specifying Hyperdrive.
+
+- Describe logical requirements in the model, including SQL dialects. Let a deployment target
+  bind them to resources and validate them before apply.
+- Move `DomainWorker`, typed bindings and model safeguards to `gesta-deploy-cloudflare`. Keep
+  vault and signing checks on apply and resume. Remove `gesta-core` from `gesta-iac-cloudflare`.
+- Separate application administration in `gesta-deploy` from endpoint discovery, object inventory
+  and the target's local development command.
+- Verification: deploy a non-Gesta Durable Object and the bank. Plan against an existing bank
+  stage without replacing resources. Exercise class migrations, token keys and root retirement.
+
+**M29: Portable object host contracts** — planned.
+
+*Why.* Memory and Durable Objects run the same object protocol but each drives transactions,
+deliveries and wakeups. A third host should not have to reconstruct those rules.
+
+- Keep `Object` and synchronous `SqlConn`. Specify single-writer ownership, addressed calls,
+  recoverable wakeups, time and post-commit notifications. Share the drain and recovery steps.
+- Implement the contracts in Memory and on Cloudflare. Keep placement and shard management out
+  of the model and the object protocol.
+- Verification: run conformance on both hosts. Crash around commits, wakeups and lost delivery
+  acknowledgements. Check rollback, ordered retries and watch resumption.
+
+**M30: Single-node native host** — planned.
+
+*Why.* A persistent process can prove the host contracts without introducing distributed
+ownership or requiring Cloudflare.
+
+- Run the bank on `gesta-native` with per-object SQLite, local routing, HTTP and WebSockets.
+  Recover scheduled work after process exit, even when no caller touches the object again.
+- Bind the bank's requirements through a native deployment target. Leave clustering for a
+  later design.
+- Verification: run the same domain and HTTP conformance scenarios on native and Cloudflare.
+  Kill and restart the native process during timers, drains and watches. Check committed events,
+  receipts and resumed cursors.
 
 ## Waiting
 

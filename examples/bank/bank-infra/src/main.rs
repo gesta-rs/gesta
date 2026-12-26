@@ -347,6 +347,8 @@ fn vault_root(stack: &mut Stack) -> Option<Secret> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     Runner::new("bank")
+        .backend(gesta_state_client::UrlStore)
+        .backend(gesta_state_cloudflare::Opener::default())
         .secrets(|_stage| vec![DotEnv::file(".env").optional().into()])
         // `dev` and the admin commands address the bank, not its recorder, unless `--worker`.
         .worker("api")

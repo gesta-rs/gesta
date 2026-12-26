@@ -18,7 +18,7 @@ separate tool to install.
 command line (`plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`, `dev`), registers the
 Cloudflare providers, and keeps state on disk. The commands are listed on the
 [command line](/reference/cli/) page. `gesta_iac_cloudflare::Runner` does the same and also takes
-[secret sources](/infrastructure/secrets/).
+[secret sources](/infrastructure/secrets/) and [remote stores](/infrastructure/remote-state/).
 
 ## Declaring resources
 
@@ -144,7 +144,7 @@ A program registers its providers, one per type:
 
 The [engine](https://github.com/gesta-rs/gesta-iac) has its own repository and release schedule.
 `gesta-iac-cloudflare`, `gesta-iac-aws` and `gesta-iac-infisical` all depend on `gesta-iac` and
-implement its traits. If your program uses the engine directly, specify `gesta-iac = "0.3.0"`
+implement its traits. If your program uses the engine directly, specify `gesta-iac = "0.4.0"`
 to match the Cloudflare providers. Cargo treats 0.3 and 0.4 as two crates, with two unrelated
 `Provider` traits.
 
@@ -163,11 +163,11 @@ gesta-iac v0.3.0
 └── gesta-iac-aws v0.1.0
 
 gesta-iac v0.4.0
-└── gesta-iac-cloudflare v0.4.0
+└── gesta-iac-cloudflare v0.5.0
 ```
 
-Move the crate that asks for the older one to a release that uses the newer. A provider's README says
-which `gesta-iac` each of its versions needs.
+In this example, upgrade `gesta-iac-aws` to 0.2. The 0.2 releases of `gesta-iac-aws`,
+`gesta-iac-gcp`, `gesta-iac-hashicorp-vault` and `gesta-iac-infisical` all use `gesta-iac` 0.4.
 
 ## Physical names
 

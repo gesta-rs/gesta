@@ -8,8 +8,7 @@ Workers serve the HTTP API. The Cloudflare provider uses the
 [gesta-iac engine](https://crates.io/crates/gesta-iac) to deploy through the Cloudflare REST API.
 Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** All 11 crates in [Gesta 0.3.0](https://github.com/gesta-rs/gesta/releases/tag/v0.3.0)
-> are available on [crates.io](https://crates.io/crates/gesta-core/0.3.0).
+> **Status: pre-alpha.** Gesta 0.5.0 uses [gesta-iac 0.4.0](https://crates.io/crates/gesta-iac/0.4.0).
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 
@@ -20,8 +19,8 @@ crates.io. You don't need a repository checkout or a Cloudflare account.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.3.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.3.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.5.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.5.0/examples/first-project
 cargo test -p first-domain
 ```
 
@@ -36,6 +35,8 @@ The [model](examples/first-project/domain/src/lib.rs) books one seat at a time. 
 [story](examples/first-project/domain/tests/booking.rs) checks that a second booking fails.
 The [Worker](examples/first-project/worker/src/lib.rs) serves commands and reads. The
 [infra program](examples/first-project/infra/src/main.rs) runs it locally or deploys it.
+Deployment state stays in local files by default. To share a stage with CI, use an existing service
+by URL or deploy a [state Worker](https://gesta-rs.github.io/gesta/infrastructure/remote-state/).
 
 [Book a seat and read its availability](https://gesta-rs.github.io/gesta/start/install/#send-a-command).
 Use `local-only` only with `dev`. Stop the Worker with Ctrl+C.

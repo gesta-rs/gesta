@@ -417,7 +417,15 @@ impl Api {
 
     /// Send `request`, retrying as [`Retry`] says, and return the whole response body.
     pub async fn send(&self, request: &Request) -> Result<Json, ApiError> {
-        let retry = self.inner.retry;
+        self.send_with_retry(request, self.inner.retry).await
+    }
+
+    /// A name-based destructive request must not retry without checking ownership again.
+    pub(crate) async fn send_once(&self, request: &Request) -> Result<Json, ApiError> {
+        self.send_with_retry(request, Retry::none()).await
+    }
+
+    async fn send_with_retry(&self, request: &Request, retry: Retry) -> Result<Json, ApiError> {
         let mut attempt = 0;
         let mut unanswered = false;
         loop {

@@ -18,8 +18,9 @@ the service's policy, and its log says who did.
 `Runner::key_wrappers` takes a function that builds a stage's keys, as `Runner::secrets` builds its
 sources. The function gets the stage, so `prod` can have a key of its own.
 
-`Keeper` here is a company's own key server, [written below](#another-service). Three services have a
-crate, each in a repository of its own. Its README holds the permissions and credentials it needs:
+`Keeper` here is a company's own key server, [written below](#another-service). For `gesta-iac`
+0.4, use version 0.2 of the provider crates below. Each README lists the permissions and
+credentials the service needs.
 
 | Crate | Key |
 |---|---|

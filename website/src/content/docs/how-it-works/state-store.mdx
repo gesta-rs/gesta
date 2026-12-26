@@ -10,6 +10,10 @@ from two runs writing at once, over a network that loses answers. Its protocol i
 `gesta-state`, over a synchronous SQL trait. The state Worker runs it on Durable Object SQLite,
 and the tests run the same SQL on rusqlite.
 
+`gesta-state-client` sends the requests and renews the lease. A URL goes straight to that
+client. For a named store, `gesta-state-cloudflare` finds the Worker's address first.
+The engine seals and opens rows in either case.
+
 ## One object per stage
 
 The Worker routes `/v1/s/{stack}/{stage}/…` to the Durable Object named `{stack}/{stage}`. Each

@@ -24,5 +24,7 @@ changelog_include = [
     "gesta-macros",
     "gesta-memory",
     "gesta-state",
+    "gesta-state-client",
+    "gesta-state-cloudflare",
     "gesta-state-worker",
 ]
