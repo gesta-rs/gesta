@@ -280,6 +280,22 @@ pub(crate) async fn deliveries_keep_per_source_order<H: Harness>(harness: &H) ->
     })
 }
 
+pub(crate) async fn timers_wake_without_another_request<H: Harness>(harness: &H) -> Outcome {
+    let id = ids(harness, "wake");
+    for delay in [0, 100] {
+        let key = id(&format!("source{delay}"));
+        let command = request(&id(&format!("later{delay}")), "Later", json!({ "delay": delay }));
+        accepted(send(harness, &ledger(&key), &command).await?)?;
+        harness.wait(delay + 1).await?;
+        let target = ledger(&mirror_of(&key));
+        let mirror = read_until(harness, &target, |s| s.version >= 1).await?;
+        ensure(mirror == Snapshot::new(1, json!({ "balance": 7 })), || {
+            format!("the timer due after {delay} ms must credit its mirror once: {mirror:?}")
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn policy_effects_apply_once<H: Harness>(harness: &H) -> Outcome {
     let id = ids(harness, "policy");
     let source = ledger(&id("src"));

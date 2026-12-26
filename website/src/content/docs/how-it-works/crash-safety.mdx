@@ -37,6 +37,23 @@ A crash inside a transaction is a rollback, and the platform guarantees that. A 
 transactions leaves the last one committed. Correctness therefore rests on the steps between
 transactions, and those are what the tests break.
 
+## Recovering a wake
+
+An object must wake for committed work even if nobody calls it again. On Cloudflare the alarm
+and the SQL commit together. An early or repeated alarm checks the current rows. It cannot
+fire a cancelled timer. A wake that arrives during a drain leaves another pass due, even if
+the drain was already sending frames to watchers.
+
+A storage failure during the drain schedules another pass in five seconds unless an earlier
+alarm is already pending. If the host cannot arm that retry, it fails the invocation.
+[Cloudflare retries a thrown alarm up to six times](https://developers.cloudflare.com/durable-objects/api/alarms/).
+A prolonged failure of storage itself can exhaust those retries.
+
+To test recovery in Memory, call `Memory::evict` after a command, then
+`Memory::run_registered_for` with the interval to cover. It advances virtual time through
+registered alarms, including timers and housekeeping. Only a registered object gets a turn.
+The explorer deliberately finds work directly in SQLite, so it cannot prove registration.
+
 ## The deterministic platform
 
 `gesta-memory` runs the object protocol on rusqlite, single-threaded, with a virtual clock.

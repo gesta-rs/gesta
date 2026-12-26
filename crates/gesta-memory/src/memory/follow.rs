@@ -6,6 +6,10 @@
 //! tries again. For the explorer, telling is a step of its own ([`FOLLOW`]).
 
 use gesta_core::{Address, Millis, ObjectKind};
+use gesta_host::driver::{
+    earliest,
+    watch::{self, Tell},
+};
 use gesta_host::follow::{Ended, Followed, Follower, Followers, Report, Sending, Sent, Standing};
 use gesta_host::{Applied, HostError, Token};
 
@@ -63,9 +67,7 @@ impl Slot {
         if wrote {
             followers.changed();
         }
-        if let Some(at) = followers.retry_at() {
-            self.alarm = Some(self.alarm.map_or(at, |alarm| alarm.min(at)));
-        }
+        self.alarm = earliest(self.alarm, followers.retry_at());
     }
 
     /// Whether a follower is to be told something now.
@@ -96,11 +98,8 @@ impl Slot {
     fn pushed(&mut self, standing: &Standing) -> u64 {
         self.hold(standing.clone());
         self.push_watches();
-        let sockets = self.open_sockets() as u64 + self.following.opening;
-        if sockets == 0 {
-            self.following.held = None;
-        }
-        sockets
+        let open = self.open_sockets();
+        watch::relay_sockets(&mut self.following.held, open, self.following.opening)
     }
 }
 
@@ -110,29 +109,48 @@ impl Inner {
     /// the follower's, and its end, a step of the object's. `false` if a crash struck the object.
     pub(super) fn tell(&mut self, name: &str) -> Result<bool, HostError> {
         let now = self.now;
-        while self.slot(name)?.follow_due(now) {
-            let clock = self.clock(name);
-            let begun = self.step(name, |inner| {
-                let slot = inner.slot(name)?;
-                let standing = slot.tx(|db, object| object.standing(db, clock).map(Applied::new));
-                let Ok(standing) = standing else {
-                    slot.following.stuck = Some(slot.db.total_changes());
-                    return Ok(None);
-                };
-                let sends = slot.followers()?.start(&standing, now);
-                Ok(Some((standing, sends)))
-            })?;
-            let Some(begun) = begun else { return Ok(false) };
-            let Some((standing, sends)) = begun else { return Ok(true) };
-            for sending in sends {
-                let sent = self.send_standing(name, sending.to, &standing)?;
-                let ended =
-                    self.step(name, |inner| inner.end_send(name, sending, &standing, sent))?;
-                if ended.is_none() {
-                    return Ok(false);
-                }
+        let slot = self.slot(name)?;
+        if slot.following.stuck == Some(slot.db.total_changes()) {
+            return Ok(true);
+        }
+        let followers = slot.followers()?;
+        match watch::tell(followers, followers.change(), now) {
+            Tell::ReadStanding => {}
+            // Synchronous sends cannot still be running. An interrupted call is lost.
+            Tell::Wait => return Ok(false),
+            Tell::Finish(retry) => {
+                slot.alarm = earliest(slot.alarm, retry);
+                return Ok(true);
             }
         }
+        let clock = self.clock(name);
+        let begun = self.step(name, |inner| {
+            let slot = inner.slot(name)?;
+            let standing = match slot.tx(|db, object| object.standing(db, clock).map(Applied::new))
+            {
+                Ok(standing) => standing,
+                Err(HostError::Refolding { .. }) => {
+                    slot.following.stuck = Some(slot.db.total_changes());
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let sends = slot.followers()?.start(&standing, now);
+            Ok(Some((standing, sends)))
+        })?;
+        let Some(begun) = begun else { return Ok(false) };
+        let Some((standing, sends)) = begun else { return Ok(true) };
+        for sending in sends {
+            let sent = self.send_standing(name, sending.to, &standing)?;
+            let ended = self.step(name, |inner| inner.end_send(name, sending, &standing, sent))?;
+            if ended.is_none() {
+                return Ok(false);
+            }
+        }
+        // The fired alarm may have covered several retries. Even if every due send
+        // succeeded, another follower can still be waiting out a longer backoff.
+        let slot = self.slot(name)?;
+        slot.alarm = earliest(slot.alarm, slot.follow_at());
         Ok(true)
     }
 
@@ -147,10 +165,8 @@ impl Inner {
         let slot = self.slot(name)?;
         match slot.followers()?.ended(sending, standing, sent, &limits, now) {
             Ended::Done | Ended::Refused => {}
-            Ended::Left(relay) => slot.tx(|db, object| object.unfollow(db, relay))?,
-            Ended::Retry(at) => {
-                slot.alarm = Some(slot.alarm.map_or(at, |alarm| alarm.min(at)));
-            }
+            Ended::Left(relay) => slot.read(|db, object| object.unfollow(db, relay).map(|_| ()))?,
+            Ended::Retry(at) => slot.alarm = earliest(slot.alarm, Some(at)),
         }
         Ok(())
     }
@@ -162,11 +178,7 @@ impl Inner {
         to: Follower,
         standing: &Standing,
     ) -> Result<Sent, HostError> {
-        let address = self.slot(name)?.object.address().clone();
-        let target = match to {
-            Follower::Root => address.viewed(),
-            Follower::Relay(relay) => Address::relay(&address.name, relay, &address.key),
-        };
+        let target = watch::target(self.slot(name)?.object.address(), to);
         let target = self.model.object_name(&target);
         let failed = Sent::Failed { retryable: true };
         let overloaded = self.faults.overloaded;
@@ -243,7 +255,11 @@ impl Inner {
         let standing = self.step(key, |inner| {
             let slot = inner.slot(key)?;
             slot.followers()?;
-            let standing = slot.tx(|db, object| object.follow(db, Some(relay), None, now))?;
+            // An inline refold is a change. The relay row itself is bookkeeping.
+            slot.tx(|db, object| object.standing(db, now).map(Applied::new))?;
+            let standing = slot.read(|db, object| {
+                object.follow(db, Some(relay), None, now).map(|applied| applied.value)
+            })?;
             if let Some(standing) = &standing {
                 slot.followers()?.joined(relay, standing);
             }

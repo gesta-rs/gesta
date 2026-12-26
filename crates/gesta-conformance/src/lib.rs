@@ -228,6 +228,7 @@ pub async fn run_all<H: Harness>(harness: &H) -> Report {
         views_converge_across_streams,
         deliveries_keep_per_source_order,
         policy_effects_apply_once,
+        timers_wake_without_another_request,
         reads_after_a_token_see_the_write,
         a_forged_token_never_reaches_an_object,
         only_verified_tokens_order_commands_and_decisions,

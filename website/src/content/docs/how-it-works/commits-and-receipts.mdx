@@ -50,7 +50,8 @@ Then the SQL, all in one transaction:
 10. **Jobs.** The `drain` job is set due now; the `prune` job is created if missing; the `archive`
     job is set due if enough history has built up.
 11. **Size check.** The storage the commit added is measured. Over `max_commit_bytes`: 413.
-12. **Alarm.** The object's alarm is set to the earliest job, inside the same transaction.
+12. **Alarm.** The host registers a wake for the earliest job. A socket deadline or follower
+    retry can bring it forward. On Cloudflare `setAlarm` commits with the SQL.
 
 The commit returns `200` with the receipt. The views, policies and projections the outbox names are
 reached later, by the alarm: see [The outbox and delivery](/how-it-works/outbox-and-delivery/).
@@ -74,8 +75,13 @@ the state is by then.
 
 Durable Object SQL is synchronous, and `transactionSync` takes a synchronous callback. An `await`
 inside it would let other requests to the object run in the middle of the transaction. So the
-protocol is synchronous end to end, and the domain functions it calls (`decide`, `evolve`, `keys`,
+transaction is synchronous, and the domain functions it calls (`decide`, `evolve`, `keys`,
 `react`, `project`) are pure.
+
+One writer owns the database at an address. The writer serializes transactions, including
+reads that can refold state. It releases the database before calling another object. While a
+drain waits for a reply, a command can commit. The drain records the reply against the rows
+it sent, then sets the next alarm from the work that remains.
 
 Work that needs I/O runs between transactions, in bounded steps that are safe to repeat. Delivering
 the outbox, fetching an archived segment and writing one are all such steps.

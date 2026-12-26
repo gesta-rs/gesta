@@ -9,8 +9,8 @@ The generic provider deploys them through the [gesta-iac engine](https://crates.
 and also works without a model.
 Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** [Independent application deployment](docs/milestones/m28-independent-application-deployment.md)
-> passed live verification. Gesta 0.6.0 requires `gesta-iac` 0.4.1.
+> **Status: pre-alpha.** [Portable object host contracts](docs/milestones/m29-portable-object-host-contracts.md)
+> passed live verification. The published release, Gesta 0.6.0, requires `gesta-iac` 0.4.1.
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 

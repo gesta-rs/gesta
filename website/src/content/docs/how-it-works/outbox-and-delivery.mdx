@@ -43,7 +43,11 @@ alarm
                      re-arm the alarm for what remains
 ```
 
-Lanes run concurrently. An object applies a lane's messages in order, one transaction each, and
+`gesta_host::driver` runs the same steps on both hosts. Cloudflare sends independent lanes
+concurrently. Memory can choose one lane at a time. Even an empty alarm plan goes through
+completion, which sets the next alarm for a backed-off head and releases overdue parked events.
+
+An object applies a lane's messages in order, one transaction each, and
 stops at the first failure. The messages after it are not attempted, and their attempts are not
 counted.
 

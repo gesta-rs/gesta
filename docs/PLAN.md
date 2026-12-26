@@ -57,6 +57,10 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   outbox and delivery once, over a synchronous `SqlConn`: rusqlite in tests, Durable Object SQLite in
   production. Stories and the conformance suite run the SQL production runs. Alchemy keeps separate
   in-memory and Durable Object platforms.
+- **Share recovery, not scheduling** (M29). `gesta_host::driver` orders the steps of a drain
+  and its jobs. A host serializes each address's transactions, releases storage for I/O and
+  publishes only committed writes. It must recover a wake without another request, even when
+  it loses the notification after commit. A continuation can disappear. The job cannot.
 - **One Durable Object class per model** (M2). Objects are named `{Model}.{kind}:{Name}/{key}` and are
   reached with `stub.fetch` and JSON, since Rust Durable Objects cannot be JavaScript RPC targets.
   `export_model!` expands the class in the user's crate.
@@ -328,6 +332,9 @@ Stacks choose state backends separately from providers. [Record](milestones/m27-
 **M28: Independent application deployment** — ✅ done 2026-12-26.
 Plain Workers and models share a provider without sharing a domain dependency. [Record](milestones/m28-independent-application-deployment.md).
 
+**M29: Portable object host contracts** — ✅ done 2026-12-26.
+Memory and Cloudflare share drain and recovery steps. [Record](milestones/m29-portable-object-host-contracts.md).
+
 ## Milestones to come
 
 In this order. Each ends as the finished ones did: offline tests (the memory runtime, fakes, crash
@@ -376,18 +383,6 @@ values (M17's recorded references read only a prior run). Local state keeps no h
 - **A version log for local state**, so `state history` and `state restore` work without a remote
   store.
 - Verification: the engine's crash and fault suites over each.
-
-**M29: Portable object host contracts** — planned.
-
-*Why.* Memory and Durable Objects run the same object protocol but each drives transactions,
-deliveries and wakeups. A third host should not have to reconstruct those rules.
-
-- Keep `Object` and synchronous `SqlConn`. Specify single-writer ownership, addressed calls,
-  recoverable wakeups, time and post-commit notifications. Share the drain and recovery steps.
-- Implement the contracts in Memory and on Cloudflare. Keep placement and shard management out
-  of the model and the object protocol.
-- Verification: run conformance on both hosts. Crash around commits, wakeups and lost delivery
-  acknowledgements. Check rollback, ordered retries and watch resumption.
 
 **M30: Single-node native host** — planned.
 

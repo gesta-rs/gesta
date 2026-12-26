@@ -43,7 +43,9 @@ An events watch behind its point gets the next page of its log: 100 entries or 1
 comes first. A dropped event is an entry like any other, so positions stay contiguous. An events
 watch of a deleted instance starts after its floor. One of a compacted instance replays the removed
 positions as dropped events, which cost no read. Archived entries come from their segment in R2. A segment is fetched between
-transactions, never inside one, and the page is planned from it. One pass sends a socket one page, so
+transactions, never inside one. Before using the bytes, the host checks that the socket still
+needs that page and the segment is still the same generation. Otherwise it plans again from
+the current attachment. One pass sends a socket one page, so
 a long replay advances one page per pass, and the alarm runs the next pass while a socket is still
 behind.
 

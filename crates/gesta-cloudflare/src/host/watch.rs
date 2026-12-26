@@ -9,14 +9,17 @@
 //! Every socket call goes through the worker-sys bindings (`State::as_raw`, `WebSocketExt`),
 //! which return `Result`: workers-rs's `State` socket methods `unwrap()`.
 
-use std::{collections::HashMap, rc::Rc, slice};
+use std::{collections::HashMap, rc::Rc};
 
 use gesta_core::Millis;
 use gesta_host::{
     Applied, Archive, HostError, Token,
+    driver::{
+        earliest,
+        watch::{Channel, Fetch, Replay, dispatch},
+    },
     watch::{
-        Cursor, FAILED, Frame, Mode, PING, PONG, Pass, Push, Socket, UNSUPPORTED,
-        UNSUPPORTED_REASON,
+        Cursor, FAILED, Frame, Mode, PING, PONG, Pass, Socket, UNSUPPORTED, UNSUPPORTED_REASON,
     },
 };
 use worker::{
@@ -31,8 +34,6 @@ use crate::{protocol::upgrades, rows::On, tx::js_message};
 
 /// `readyState` of an open socket.
 const OPEN: u16 = 1;
-/// A segment a watch could not fetch is tried again this much later.
-const FETCH_RETRY: Millis = 1_000;
 
 /// An open socket and its attachment.
 type Watcher = (web_sys::WebSocket, Socket);
@@ -84,17 +85,25 @@ impl Host {
         let pair = WebSocketPair::new().map_err(|e| Failure::Internal(e.to_string()))?;
         let server: &web_sys::WebSocket = pair.server.as_ref();
         let raw = self.state.as_raw();
+        let attachment = socket.encode()?;
+        let ping = WebSocketRequestResponsePair::new(PING, PONG).map_err(js)?;
         raw.accept_websocket_with_tags(server, vec![JsValue::from_str(mode.as_str())])
             .map_err(js)?;
-        // It lasts across hibernation, so setting it at each accept is enough.
-        let ping = WebSocketRequestResponsePair::new(PING, PONG).map_err(js)?;
-        raw.set_websocket_auto_response(&ping).map_err(js)?;
-        let attachment = socket.encode()?;
-        server.serialize_attachment(JsValue::from_str(&attachment)).map_err(js)?;
-        // A socket now exists that the hint may not count.
         self.floor.set(None);
-        self.push();
-        self.tell_if(wrote).await;
+        // Both the auto-response and attachment survive hibernation.
+        let accepted = raw
+            .set_websocket_auto_response(&ping)
+            .and_then(|_| server.serialize_attachment(JsValue::from_str(&attachment)))
+            .map_err(js)
+            .and_then(|_| self.push_pass());
+        if let Err(error) = accepted {
+            close(server, FAILED, "watch failed");
+            return Err(error);
+        }
+        if let Err(error) = self.tell_if(wrote).await {
+            close(server, FAILED, "watch failed");
+            return Err(error);
+        }
         Response::from_websocket(pair.client).map_err(|e| Failure::Internal(e.to_string()))
     }
 
@@ -106,125 +115,146 @@ impl Host {
         if self.floor.get() == Some(None) {
             return;
         }
-        let watchers = self.watchers();
-        if watchers.is_empty() {
-            self.floor.set(Some(None));
-            return;
-        }
-        let at = now();
-        let pass = match self.plan(&watchers, at) {
-            Ok(pass) => pass,
-            Err(failure) => return self.fail_all(&watchers, &failure),
-        };
-        self.apply(&watchers, &pass.pushes);
-        let earlier = match self.floor.get() {
-            Some(Some(floor)) => pass.deadline.filter(|deadline| *deadline < floor),
-            _ => pass.deadline,
-        };
-        self.floor.set(Some(pass.deadline));
-        if let Some(when) = if pass.again { Some(at) } else { earlier } {
-            self.arm(when);
+        if let Err(error) = self.push_pass() {
+            console_error!("{}: watch push failed: {}", self.label(), error.describe());
         }
     }
 
-    /// The alarm's watch step: close the sockets past their deadline (with those due within a
-    /// tenth of the maximum age), fetch the archived segments sockets replay from, each once,
-    /// and push the rest. Then arm the alarm for what is left. Fetches stop once the alarm has
-    /// run for its drain budget, counted from `started`.
-    pub(super) async fn watch_step(&self, started: Millis) -> Result<(), Failure> {
-        let watchers = self.watchers();
+    fn push_pass(&self) -> Result<(), Failure> {
+        let watchers = self.watchers()?;
         if watchers.is_empty() {
             self.floor.set(Some(None));
             return Ok(());
         }
-        let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
-        let archive = self.archive()?;
-        let archive = archive.as_ref();
         let at = now();
         let pass = match self.plan(&watchers, at) {
             Ok(pass) => pass,
-            Err(failure) => {
-                self.fail_all(&watchers, &failure);
-                return Ok(());
+            Err(error) => {
+                self.fail_all(&watchers, &error);
+                return Err(error);
             }
         };
-        self.apply(&watchers, &pass.pushes);
-        self.floor.set(Some(pass.deadline));
-        let mut again = pass.pushes.iter().any(|push| behind(push, &pass));
-        let mut retry = false;
-        let mut segments: HashMap<String, Rc<Option<Vec<u8>>>> = HashMap::new();
-        for ((ws, socket), push) in watchers.iter().zip(&pass.pushes) {
-            let Push::Fetch(segment) = push else { continue };
-            if now().saturating_sub(started) >= budget {
-                again = true;
-                break;
-            }
-            let bytes = match segments.get(&segment.key) {
-                Some(bytes) => bytes.clone(),
-                None => {
-                    let fetched = match archive {
-                        Some(archive) => archive.get(&segment.key).await.map_err(|e| e.to_string()),
-                        None => Err("archived history, but no archive bound".to_string()),
-                    };
-                    match fetched {
-                        Ok(bytes) => {
-                            let bytes = Rc::new(bytes);
-                            segments.insert(segment.key.clone(), bytes.clone());
-                            bytes
-                        }
-                        Err(error) => {
-                            console_error!(
-                                "{}: cannot fetch {} for a watch, retrying: {error}",
-                                self.label(),
-                                segment.key
-                            );
-                            retry = true;
-                            continue;
-                        }
-                    }
-                }
-            };
-            let (planned, segment) = (socket.clone(), segment.clone());
-            let step = self.transact(move |db, object| {
-                let bytes = bytes.as_ref().as_deref();
-                object.watch_segment(db, &planned, &segment, bytes).map(Applied::new)
-            });
-            match step {
-                Ok((pass, _)) => {
-                    self.apply(slice::from_ref(&(ws.clone(), socket.clone())), &pass.pushes);
-                    again |= pass.again;
-                }
-                Err(failure) => {
-                    console_error!(
-                        "{}: a watch's archived page failed, retrying: {}",
-                        self.label(),
-                        failure.describe()
-                    );
-                    retry = true;
-                }
+        let next = Replay::new(pass.again).next(pass.deadline, at);
+        for ((ws, _), push) in watchers.iter().zip(pass.pushes) {
+            if let Err(error) = dispatch(&mut Out(ws), push) {
+                console_error!("{}: watch send failed: {error}", self.label());
             }
         }
-        let soon = match (again, retry) {
-            (true, _) => Some(now()),
-            (false, true) => Some(now().saturating_add(FETCH_RETRY)),
-            (false, false) => None,
-        };
-        if let Some(when) = [pass.deadline, soon].into_iter().flatten().min() {
-            self.arm(when);
+        self.floor.set(Some(next));
+        if let Some(when) = next
+            && let Err(error) = self.arm(when)
+        {
+            self.fail_all(&watchers, &error);
+            return Err(error);
         }
         Ok(())
     }
 
-    /// The earliest deadline among the sockets, `None` without sockets: no alarm is set later
-    /// than it ([`Host::tx`]). Read from the attachments once an instance needs it, then kept
-    /// by each pass.
-    pub(super) fn watch_floor(&self) -> Option<Millis> {
-        if let Some(floor) = self.floor.get() {
-            return floor;
+    /// The alarm gets one bounded pass even when the outbox spent the elapsed budget.
+    /// Share each archive read among sockets replaying the same segment.
+    pub(super) async fn watch_step(&self, started: Millis) -> Result<(), Failure> {
+        let watchers = self.watchers()?;
+        if watchers.is_empty() {
+            self.floor.set(Some(None));
+            return Ok(());
         }
-        let floor = self.watchers().iter().map(|(_, socket)| socket.deadline).min();
+        let pass = match self.plan(&watchers, now()) {
+            Ok(pass) => pass,
+            Err(error) => {
+                self.fail_all(&watchers, &error);
+                return Ok(());
+            }
+        };
+        let mut replay = Replay::new(Replay::behind(&pass));
+        let mut fetches = Vec::new();
+        for ((ws, socket), push) in watchers.into_iter().zip(pass.pushes) {
+            match dispatch(&mut Out(&ws), push) {
+                Ok(Some(segment)) => fetches.push((ws, Fetch { socket, segment })),
+                Ok(None) => {}
+                Err(error) => {
+                    console_error!("{}: watch send failed: {error}", self.label());
+                }
+            }
+        }
+        self.floor.set(Some(pass.deadline));
+        let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
+        let archive = if fetches.is_empty() { None } else { self.archive()? };
+        let mut segments: HashMap<String, Rc<Option<Vec<u8>>>> = HashMap::new();
+        for (ws, fetch) in fetches {
+            let key = &fetch.segment.key;
+            let bytes = match segments.get(key) {
+                Some(bytes) => Rc::clone(bytes),
+                None => {
+                    if !segments.is_empty() && now().saturating_sub(started) >= budget {
+                        replay.more();
+                        break;
+                    }
+                    let fetched = match &archive {
+                        Some(archive) => archive.get(key).await.map_err(|e| e.to_string()),
+                        None => Err("archived history, but no archive bound".to_string()),
+                    };
+                    let bytes = Rc::new(fetched.unwrap_or_else(|error| {
+                        console_error!("{}: cannot fetch {key} for a watch: {error}", self.label());
+                        None
+                    }));
+                    segments.insert(key.clone(), Rc::clone(&bytes));
+                    bytes
+                }
+            };
+            if ws.ready_state() != OPEN {
+                continue;
+            }
+            let current = match attachment(&ws) {
+                Ok(socket) => socket,
+                Err(error) => {
+                    console_error!("{}: unreadable watch attachment: {error}", self.label());
+                    close(&ws, FAILED, "no attachment");
+                    continue;
+                }
+            };
+            let at = now();
+            let step = self.transact(move |db, object| {
+                fetch.resume(db, object, &current, bytes.as_ref().as_deref(), at).map(Applied::new)
+            });
+            match step {
+                Ok((page, _)) => {
+                    if page.again {
+                        replay.more();
+                    }
+                    for push in page.pushes {
+                        if let Err(error) = dispatch(&mut Out(&ws), push) {
+                            console_error!("{}: watch send failed: {error}", self.label());
+                        }
+                    }
+                }
+                Err(error) => {
+                    console_error!(
+                        "{}: a watch's archived page failed, retrying: {}",
+                        self.label(),
+                        error.describe()
+                    );
+                    replay.failed();
+                }
+            }
+        }
+        let next = replay.next(self.watch_floor()?, now());
+        self.floor.set(Some(next));
+        if let Some(when) = next {
+            self.arm(when)?;
+        }
+        Ok(())
+    }
+
+    /// Recover deadlines from hibernated attachments before replacing any alarm. A cold
+    /// instance cannot know whether the last push finished, so request a pass as well.
+    pub(super) fn watch_floor(&self) -> Result<Option<Millis>, Failure> {
+        if let Some(floor) = self.floor.get() {
+            return Ok(floor);
+        }
+        let deadline = self.watchers()?.iter().map(|(_, socket)| socket.deadline).min();
+        let floor = deadline.map(|deadline| deadline.min(now()));
         self.floor.set(Some(floor));
-        floor
+        Ok(floor)
     }
 
     /// A client's frame. The runtime answers `ping` without waking the object; one that reaches
@@ -236,9 +266,10 @@ impl Host {
     ) -> worker::Result<()> {
         let ws: &web_sys::WebSocket = ws.as_ref();
         let answered = match message {
-            WebSocketIncomingMessage::String(text) if text == PING => {
-                ws.send_with_str(PONG).map_err(worker::Error::from)
-            }
+            WebSocketIncomingMessage::String(text) if text == PING => ws
+                .send_with_str(PONG)
+                .inspect_err(|_| close(ws, FAILED, "send failed"))
+                .map_err(worker::Error::from),
             _ => {
                 close(ws, UNSUPPORTED, UNSUPPORTED_REASON);
                 Ok(())
@@ -272,12 +303,10 @@ impl Host {
         Ok(())
     }
 
-    pub async fn websocket_error(
-        &self,
-        _ws: WebSocket,
-        error: worker::Error,
-    ) -> worker::Result<()> {
+    pub async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> worker::Result<()> {
         console_error!("{}: socket error: {error}", self.label());
+        close(ws.as_ref(), FAILED, "socket error");
+        self.floor.set(None);
         self.log_rows(On::Socket);
         Ok(())
     }
@@ -290,14 +319,8 @@ impl Host {
 
     /// The open sockets with their attachments. One whose attachment cannot be read is closed
     /// with 1011, and its client resumes from the cursor it holds.
-    fn watchers(&self) -> Vec<Watcher> {
-        let sockets = match self.open_sockets() {
-            Ok(sockets) => sockets,
-            Err(failure) => {
-                console_error!("{}: cannot list sockets: {}", self.label(), failure.describe());
-                return Vec::new();
-            }
-        };
+    fn watchers(&self) -> Result<Vec<Watcher>, Failure> {
+        let sockets = self.open_sockets()?;
         let read = |ws: web_sys::WebSocket| match attachment(&ws) {
             Ok(socket) => Some((ws, socket)),
             Err(error) => {
@@ -309,7 +332,7 @@ impl Host {
                 None
             }
         };
-        sockets.into_iter().filter_map(read).collect()
+        Ok(sockets.into_iter().filter_map(read).collect())
     }
 
     fn plan(&self, watchers: &[Watcher], at: Millis) -> Result<Pass, Failure> {
@@ -320,26 +343,6 @@ impl Host {
         let (pass, _) =
             self.transact(move |db, object| object.watch_plan(db, &sockets, at).map(Applied::new))?;
         Ok(pass)
-    }
-
-    /// Send each push to its socket: its frames, then its new attachment. A socket whose send
-    /// fails is closed with 1011.
-    fn apply(&self, watchers: &[Watcher], pushes: &[Push]) {
-        for ((ws, _), push) in watchers.iter().zip(pushes) {
-            match push {
-                Push::Idle | Push::Fetch(_) => {}
-                Push::Close { code, reason } => close(ws, *code, reason),
-                Push::Send { frames, socket } => {
-                    if let Err(error) = send(ws, frames, socket) {
-                        console_error!(
-                            "{}: closing a socket whose send failed: {error}",
-                            self.label()
-                        );
-                        close(ws, FAILED, "send failed");
-                    }
-                }
-            }
-        }
     }
 
     /// A pass failed: close every socket with 1011, so each client resumes from its cursor.
@@ -358,28 +361,16 @@ impl Host {
 
     /// Make sure the alarm fires by `when`: set it for the earlier of `when` and the object's
     /// next job, unless the alarm this instance set already fires by then.
-    pub(super) fn arm(&self, when: Millis) {
+    pub(super) fn arm(&self, when: Millis) -> Result<(), Failure> {
         if self.armed.get().flatten().is_some_and(|at| at <= when) {
-            return;
+            return Ok(());
         }
-        let armed = self.transact(move |db, object| {
-            let due = object.next_due(db)?;
-            Ok(Applied { value: (), alarm: Some(due.map_or(when, |due| due.min(when))) })
-        });
-        if let Err(failure) = armed {
-            console_error!(
-                "{}: cannot arm the alarm for a watch: {}",
-                self.label(),
-                failure.describe()
-            );
-        }
+        self.transact(move |db, object| {
+            let alarm = earliest(object.next_due(db)?, Some(when));
+            Ok(Applied { value: (), alarm })
+        })?;
+        Ok(())
     }
-}
-
-/// A push that leaves its socket behind: an events page short of the log's end.
-fn behind(push: &Push, pass: &Pass) -> bool {
-    matches!(push, Push::Send { socket, .. }
-        if matches!(socket.cursor, Some(Cursor::Events(at)) if at < pass.point.version))
 }
 
 fn attachment(ws: &web_sys::WebSocket) -> Result<Socket, HostError> {
@@ -388,13 +379,27 @@ fn attachment(ws: &web_sys::WebSocket) -> Result<Socket, HostError> {
     Socket::decode(&text)
 }
 
-fn send(ws: &web_sys::WebSocket, frames: &[Frame], socket: &Socket) -> Result<(), String> {
-    for frame in frames {
-        let text = serde_json::to_string(frame).map_err(|e| e.to_string())?;
-        ws.send_with_str(&text).map_err(|e| js_message(&e))?;
+struct Out<'a>(&'a web_sys::WebSocket);
+
+impl Channel for Out<'_> {
+    type Error = String;
+
+    fn send(&mut self, frames: Vec<Frame>) -> Result<(), String> {
+        for frame in frames {
+            let text = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+            self.0.send_with_str(&text).map_err(|e| js_message(&e))?;
+        }
+        Ok(())
     }
-    let attachment = socket.encode().map_err(|e| e.to_string())?;
-    ws.serialize_attachment(JsValue::from_str(&attachment)).map_err(|e| js_message(&e))
+
+    fn attach(&mut self, socket: Socket) -> Result<(), String> {
+        let attachment = socket.encode().map_err(|e| e.to_string())?;
+        self.0.serialize_attachment(JsValue::from_str(&attachment)).map_err(|e| js_message(&e))
+    }
+
+    fn close(&mut self, code: u16, reason: &str) {
+        close(self.0, code, reason);
+    }
 }
 
 fn close(ws: &web_sys::WebSocket, code: u16, reason: &str) {

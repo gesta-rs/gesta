@@ -8,15 +8,12 @@ use std::{
 };
 
 use futures_util::future::{join_all, select};
-use gesta_core::{
-    Address, BindingKind, Dialect, Joiner, Json, Message, Millis, Model, Plan, Target,
-};
+use gesta_core::{Address, Dialect, Joiner, Json, Message, Millis, Model, Plan, Target};
 use gesta_host::{
-    Applied, Archive, Change, CommandRequest, CompactStep, DecideRequest, DeliverItem,
-    DeliverRequest, DeliverResponse, DiscoverStep, HistoryPage, HostError, ItemOutcome, KeyAnswer,
-    Lane, LaneChange, LaneReport, LocalStep, MergeStep, Object, Prepare, Projected, PullAnswer,
-    PullRequest, PullStep, ReadAfter, RefoldStep, RemovedPage, Resume, RewriteRequest,
-    RewriteResponse, RewriteStep, SealKeys, SegmentPlan, SegmentRef, Token,
+    Applied, Archive, Change, CommandRequest, DecideRequest, DeliverItem, DeliverRequest,
+    DeliverResponse, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneChange, LaneReport,
+    LocalStep, Object, Prepare, Projected, PullAnswer, PullRequest, PullStep, ReadAfter,
+    RemovedPage, Resume, RewriteRequest, RewriteResponse, RewriteStep, SealKeys, SegmentRef, Token,
     compaction::{self, KeepError},
     follow::{Followers, Report, Standing},
     handlers::{self, Handlers},
@@ -47,13 +44,13 @@ use crate::{
     waiters::Deliveries,
 };
 
+mod alarm;
 mod decide;
 mod follow;
 mod rotate;
 mod watch;
 
-/// After a failed drain (storage error, not a delivery failure), try again this much later.
-const DRAIN_RETRY_MS: Millis = 5_000;
+use gesta_host::driver::{self, Committed};
 /// The error of a watch asked for without `Upgrade: websocket` (426).
 const UPGRADE_REQUIRED: &str = "a watch needs a websocket upgrade (Upgrade: websocket)";
 
@@ -249,52 +246,41 @@ impl Host {
         response
     }
 
-    /// Drain the outbox: deliver due lanes, record the outcome, repeat while it makes progress.
-    /// Never fails: a failed drain re-arms the alarm and logs.
+    fn replace_alarm(&self, at: Millis) -> worker::Result<()> {
+        let raw =
+            self.raw_storage().map_err(|failure| worker::Error::RustError(failure.describe()))?;
+        set_alarm(&raw, at).map_err(|error| worker::Error::RustError(error.to_string()))?;
+        self.rows.add_alarm();
+        self.armed.set(Some(Some(at)));
+        Ok(())
+    }
+
     async fn drain_alarm(&self) -> worker::Result<Response> {
-        // One drain at a time per object. If another alarm arrives meanwhile, the running drain
-        // takes another lap instead of the two planning the same rows.
-        // This alarm fired: none is pending until something sets one.
         self.armed.set(Some(None));
         if self.draining.replace(true) {
             self.again.set(true);
+            self.replace_alarm(now())?;
             return Response::ok("already draining");
         }
-        let outcome = {
-            let _lease = DrainLease(&self.draining);
-            self.load_vault().await;
-            let started = now();
-            match self.is_coordinator() {
-                Ok(true) => self.rotation_alarm(started).await,
-                Ok(false) => match self.drain().await {
-                    Ok(()) => match self.background().await {
-                        Ok(()) => {
-                            self.tell_step().await;
-                            self.watch_step(started).await
-                        }
-                        failed => failed,
-                    },
-                    failed => failed,
-                },
-                Err(error) => Err(error),
-            }
+        let _lease = DrainLease(&self.draining);
+        self.again.set(false);
+        self.load_vault().await;
+        let started = now();
+        let outcome = match self.is_coordinator() {
+            Ok(true) => self.rotation_alarm(started).await,
+            Ok(false) => self.run_pass(started).await,
+            Err(error) => Err(error),
         };
-        if let Err(failure) = outcome {
+        if let Err(failure) = &outcome {
             console_error!("{}: alarm failed: {}", self.label(), failure.describe());
-            let at = now() + DRAIN_RETRY_MS;
-            match self.raw_storage().and_then(|raw| set_alarm(&raw, at).map_err(Failure::Host)) {
-                Ok(()) => {
-                    self.rows.add_alarm();
-                    self.armed.set(Some(Some(at)));
-                }
-                Err(error) => {
-                    console_error!(
-                        "{}: cannot re-arm the alarm: {}",
-                        self.label(),
-                        error.describe()
-                    )
-                }
-            }
+        }
+        if let Some(at) = driver::handoff(
+            now(),
+            self.armed.get().flatten(),
+            self.again.replace(false),
+            outcome.is_err(),
+        ) {
+            self.replace_alarm(at)?;
         }
         Response::ok("drained")
     }
@@ -361,7 +347,7 @@ impl Host {
                 let answer = self.receive_all(&request.items, now).await;
                 // An instance that stops before this ends answers nothing, and is sent the items
                 // again.
-                self.tell().await;
+                self.tell().await?;
                 ok(&answer)
             }
             (Method::Post, protocol::FOLLOW) => ok(&self.follow(body(req).await?).await?),
@@ -369,7 +355,7 @@ impl Host {
             (Method::Post, protocol::REPORT) => {
                 let report: Report = body(req).await?;
                 self.tx(move |db, object| object.reported(db, &report))?;
-                self.tell().await;
+                self.tell().await?;
                 ok(&())
             }
             (Method::Get, protocol::HOT) => {
@@ -397,7 +383,7 @@ impl Host {
                     self.ask_stale_parts().await?;
                     let (snapshot, wrote) =
                         self.tx_wrote(|db, object| object.read(db).map(Applied::new))?;
-                    self.tell_if(wrote).await;
+                    self.tell_if(wrote).await?;
                     ok(&snapshot)
                 }
                 Some(token) => {
@@ -475,7 +461,7 @@ impl Host {
                     Some(_) => self.tx_wrote(move |db, object| object.touch(db, now))?,
                     None => (false, false),
                 };
-                self.tell_if(wrote).await;
+                self.tell_if(wrote).await?;
                 ok(&TouchAnswer { touched })
             }
             (Method::Post, protocol::PULL) => {
@@ -508,16 +494,15 @@ impl Host {
     /// that fails, each in a transaction of its own (a decision, driven in steps of its own),
     /// stopping at the first failure.
     async fn receive_all(&self, items: &[DeliverItem], now: Millis) -> DeliverResponse {
-        if items.len() > 1 && self.object().is_ok_and(|object| object.takes_batches()) {
-            let messages: Vec<Message> = items.iter().map(|item| item.message.clone()).collect();
-            if let Ok(notes) = self.tx(move |db, object| object.receive_batch(db, &messages, now)) {
-                return DeliverResponse {
-                    outcomes: notes.into_iter().map(ItemOutcome::from_note).collect(),
-                };
-            }
-        }
-        let mut outcomes = Vec::with_capacity(items.len());
-        for item in items {
+        use gesta_host::driver::delivery;
+
+        let batches = self.object().is_ok_and(|object| object.takes_batches());
+        let mut receive = delivery::Receive::start(items, batches, |items| {
+            let messages = delivery::messages(items);
+            self.tx(move |db, object| object.receive_batch(db, &messages, now))
+                .map_err(Failure::into_host)
+        });
+        while let Some(item) = receive.next_item() {
             let received = match &item.message {
                 Message::Decide { decision, payload, meta } => {
                     self.deliver_decide(decision, payload, meta).await
@@ -528,37 +513,24 @@ impl Host {
                         .map_err(Failure::into_host)
                 }
             };
-            let outcome = match received {
-                Ok(note) => ItemOutcome::from_note(note),
-                Err(error) => self.refused(&item.message, &error),
-            };
-            let failed = !matches!(outcome, ItemOutcome::Delivered { .. });
-            outcomes.push(outcome);
-            if failed {
-                break;
+            match received {
+                Ok(note) => receive.accept(note),
+                Err(error) => {
+                    let object = self.object().map_err(Failure::into_host);
+                    if let Some(reason) = receive.refuse(object.as_deref(), &error) {
+                        console_error!("{}: refused {reason}", self.label());
+                    }
+                }
             }
         }
-        DeliverResponse { outcomes }
-    }
-
-    /// How to answer `message`, which failed here with `error`. What the answer leaves out is
-    /// logged.
-    fn refused(&self, message: &Message, error: &HostError) -> ItemOutcome {
-        let refusal = match self.object() {
-            Ok(object) => object.refusal(message, error),
-            Err(failure) => return ItemOutcome::from_error(&failure.into_host()),
-        };
-        if let Some(reason) = refusal.withheld {
-            console_error!("{}: refused {reason}", self.label());
-        }
-        refusal.outcome
+        receive.finish()
     }
 
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
     async fn read_after(&self, token: Rc<Token>, wait: Duration) -> Result<ReadAfter, Failure> {
         let caught_up = self.caught_up_within(token, wait).await?;
         let (snapshot, wrote) = self.tx_wrote(|db, object| object.read(db).map(Applied::new))?;
-        self.tell_if(wrote).await;
+        self.tell_if(wrote).await?;
         Ok(ReadAfter { snapshot, caught_up })
     }
 
@@ -639,65 +611,6 @@ impl Host {
         }
     }
 
-    async fn drain(&self) -> Result<(), Failure> {
-        let started = now();
-        let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
-        let from = self.object()?.name().to_string();
-        let namespace = self.namespace()?;
-        loop {
-            self.again.set(false);
-            let planned_at = now();
-            let plan = self.tx(move |db, object| object.plan_drain(db, planned_at))?;
-            let deliveries = plan.lanes.iter().map(|lane| self.deliver(&namespace, &from, lane));
-            let reports: Vec<LaneReport> = join_all(deliveries).await;
-            let finished = now();
-            // Always completed, even for an empty plan: it re-arms the alarm for backed-off rows.
-            let summary =
-                self.tx(move |db, object| object.complete_drain(db, &reports, finished))?;
-            for dead in &summary.dead {
-                console_error!(
-                    "{from}: dead-lettered a message to {} after {} attempts: {}",
-                    dead.target,
-                    dead.attempts,
-                    dead.error
-                );
-            }
-            for refused in &summary.not_erased {
-                console_error!(
-                    "{from}: projection {}'s database refused a batch of rewrite {} and still \
-                     holds what it erases; it is sent again until taken: {}",
-                    refused.projection,
-                    refused.rewrite,
-                    refused.error
-                );
-            }
-            for LaneChange { lane, change } in &summary.changes {
-                match change {
-                    Change::BreakerOpened => console_error!(
-                        "{from}: lane {lane}'s breaker opened: nothing more is dead-lettered \
-                         until a batch applies"
-                    ),
-                    Change::BreakerClosed => console_warn!("{from}: lane {lane}'s breaker closed"),
-                    Change::Stopped => console_error!(
-                        "{from}: lane {lane} stopped behind a dead-lettered entry: replay or skip it"
-                    ),
-                    Change::Resumed => console_warn!("{from}: lane {lane} resumed"),
-                    Change::Outage { elapsed } => {
-                        console_error!("{from}: lane {lane} outage: unavailable for {elapsed} ms")
-                    }
-                    Change::Recovered { elapsed } => {
-                        console_warn!("{from}: lane {lane} recovered after {elapsed} ms")
-                    }
-                }
-            }
-            let more = summary.remaining > 0 && summary.retrying == 0 && summary.delivered > 0;
-            let in_budget = finished.saturating_sub(started) < budget;
-            if !(self.again.get() || more && in_budget) {
-                return Ok(());
-            }
-        }
-    }
-
     /// A `pg:` lane, through Hyperdrive binding `name` (the `postgres` feature).
     async fn deliver_to_postgres(
         &self,
@@ -741,43 +654,53 @@ impl Host {
         if roll(faults.overloaded) {
             return LaneReport::unavailable(lane, "injected fault: the target is overloaded");
         }
-        let model = self.model().ok();
-        let target = model.as_ref().and_then(|model| model.parse_target(&lane.target));
-        match target {
-            Some(Target::Object(_)) => {}
-            Some(Target::Binding { kind: BindingKind::Queue, name }) => {
-                let report =
-                    queues::send_lane(&self.env, &name, lane, self.config.call_timeout).await;
-                return if report.failure.is_none() && roll(faults.lose_ack) {
-                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
-                } else {
-                    report
+        use gesta_host::driver::delivery::{self, CallError as DeliveryError, Route};
+
+        let Ok(model) = self.model() else { return delivery::unknown(lane) };
+        let timeout = self.config.call_timeout;
+        let report = match delivery::route(&model, from, lane) {
+            Route::Object(addressed) => {
+                let stub = match namespace.get_by_name(&addressed.lane.target) {
+                    Ok(stub) => stub,
+                    Err(error) => {
+                        return addressed.report(Err(DeliveryError::Transport(error.to_string())));
+                    }
                 };
+                let result = call::<_, DeliverResponse>(
+                    &stub,
+                    Method::Post,
+                    protocol::DELIVER,
+                    Some(&addressed.request()),
+                    timeout,
+                )
+                .await;
+                return addressed.report(match result {
+                    Ok(_) if roll(faults.lose_ack) => {
+                        Err(DeliveryError::Transport("injected fault: acknowledgement lost".into()))
+                    }
+                    Ok(response) => Ok(response),
+                    Err(CallError::Status { status, error, retryable, defer }) => {
+                        Err(DeliveryError::Refused { status, error, retryable, defer })
+                    }
+                    Err(error @ CallError::Overloaded(_)) => {
+                        Err(DeliveryError::Overloaded(error.to_string()))
+                    }
+                    Err(error @ CallError::Decode(_)) => {
+                        Err(DeliveryError::Invalid(error.to_string()))
+                    }
+                    Err(error @ (CallError::Transport(_) | CallError::Timeout(_))) => {
+                        Err(DeliveryError::Transport(error.to_string()))
+                    }
+                });
             }
-            Some(Target::Binding { kind: BindingKind::Sql(Dialect::Sqlite), name }) => {
-                let setup = model.as_ref().map_or(&[][..], |model| model.setup(&name));
-                let schema = Schema { dialect: Dialect::Sqlite, setup };
-                let timeout = self.config.call_timeout;
-                let report = d1::apply_lane(&self.env, &name, &schema, lane, timeout).await;
-                return if report.failure.is_none() && roll(faults.lose_ack) {
-                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
-                } else {
-                    report
-                };
+            Route::Queue(name) => queues::send_lane(&self.env, &name, lane, timeout).await,
+            Route::Sqlite(name) => {
+                let schema = Schema { dialect: Dialect::Sqlite, setup: model.setup(&name) };
+                d1::apply_lane(&self.env, &name, &schema, lane, timeout).await
             }
-            Some(Target::Binding { kind: BindingKind::Sql(Dialect::Postgres), name }) => {
-                let report = self.deliver_to_postgres(model.as_deref(), &name, lane).await;
-                return if report.failure.is_none() && roll(faults.lose_ack) {
-                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
-                } else {
-                    report
-                };
-            }
-            Some(to @ (Target::Sink(_) | Target::Keeper(_))) => {
-                let Some(model) = model.as_deref() else {
-                    return LaneReport::unavailable(lane, "the model did not build");
-                };
-                let handlers = match self.load_handlers(model) {
+            Route::Postgres(name) => self.deliver_to_postgres(Some(&model), &name, lane).await,
+            to @ (Route::Sink | Route::Keeper) => {
+                let handlers = match self.load_handlers(&model) {
                     Ok(handlers) => handlers,
                     // A deployment mistake: no attempt is spent, and a fixed deploy carries on.
                     Err(error) => {
@@ -785,50 +708,17 @@ impl Host {
                         return LaneReport::unavailable(lane, error);
                     }
                 };
-                let report = match to {
-                    Target::Keeper(_) => compaction::deliver(&handlers, model, lane).await,
-                    _ => handlers::deliver(&handlers, model, lane).await,
-                };
-                return if report.failure.is_none() && roll(faults.lose_ack) {
-                    LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
-                } else {
-                    report
-                };
+                match to {
+                    Route::Keeper => compaction::deliver(&handlers, &model, lane).await,
+                    _ => handlers::deliver(&handlers, &model, lane).await,
+                }
             }
-            // R2 buckets are archives and secrets are read, never outbox targets.
-            Some(Target::Binding {
-                kind: BindingKind::BlobStore | BindingKind::Secret, ..
-            })
-            | None => {
-                return LaneReport::failed(lane, format!("unknown target {}", lane.target), false);
-            }
-        }
-        let stub = match namespace.get_by_name(&lane.target) {
-            Ok(stub) => stub,
-            Err(error) => return LaneReport::failed(lane, error.to_string(), true),
+            Route::Unknown => return delivery::unknown(lane),
         };
-        let request = DeliverRequest { from: from.to_string(), items: lane.items.clone() };
-        let timeout = self.config.call_timeout;
-        match call::<_, DeliverResponse>(
-            &stub,
-            Method::Post,
-            protocol::DELIVER,
-            Some(&request),
-            timeout,
-        )
-        .await
-        {
-            Ok(_) if roll(faults.lose_ack) => {
-                LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
-            }
-            Ok(response) => LaneReport::from_outcomes(lane, &response.outcomes),
-            Err(error @ CallError::Overloaded(_)) => {
-                LaneReport::unavailable(lane, error.to_string())
-            }
-            Err(error) => match error.defer() {
-                Some(wait) => LaneReport::deferred(lane, error.to_string(), wait),
-                None => LaneReport::failed(lane, error.to_string(), error.retryable()),
-            },
+        if report.failure.is_none() && roll(faults.lose_ack) {
+            LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
+        } else {
+            report
         }
     }
 
@@ -847,12 +737,13 @@ impl Host {
         &self,
         work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<(T, bool), Failure> {
-        let (value, wrote) = self.transact(work)?;
-        if wrote {
+        let committed = self.commit(work)?;
+        let wrote = committed.wrote;
+        let value = committed.publish(|| {
             self.deliveries.applied();
             self.moved();
             self.push();
-        }
+        });
         Ok((value, wrote))
     }
 
@@ -863,8 +754,15 @@ impl Host {
         &self,
         work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<(T, bool), Failure> {
+        self.commit(work).map(|result| (result.value, result.wrote))
+    }
+
+    fn commit<T: 'static>(
+        &self,
+        work: impl FnOnce(&DoSql, &Object) -> Result<Applied<T>, HostError> + 'static,
+    ) -> Result<Committed<T>, Failure> {
         let object = self.object()?;
-        let floor = [self.watch_floor(), self.follow_floor()].into_iter().flatten().min();
+        let floor = driver::earliest(self.watch_floor()?, self.follow_floor());
         let db = self.sql();
         let written = db.written();
         let storage = self.raw_storage()?;
@@ -876,7 +774,7 @@ impl Host {
                     self.rows.add_alarm();
                     self.armed.set(Some(Some(at)));
                 }
-                value
+                Committed { value, wrote: written.get() > 0, armed: alarm }
             },
         );
         let warnings = object.take_warnings();
@@ -923,27 +821,32 @@ impl Host {
                 warnings.undecided
             );
         }
-        if let Err(error) = &result {
-            // Rolled back: cached schema state may be stale.
-            object.rolled_back(error);
-            if matches!(error, HostError::Refolding { .. }) {
-                // The refold runs in the background; its job must outlive the rollback.
-                let (db, at) = (self.sql(), now());
-                let inner = object.clone();
-                let (storage, alarms) = (self.raw_storage()?, self.raw_storage()?);
-                match transaction(&storage, alarms, floor, move || inner.schedule_refold(&db, at)) {
-                    Ok((_, Some(at))) => {
-                        self.rows.add_alarm();
-                        self.armed.set(Some(Some(at)));
+        match result {
+            Ok(committed) => Ok(committed),
+            Err(error) => {
+                object.rolled_back(&error);
+                driver::after_rollback(error, || {
+                    let (db, at) = (self.sql(), now());
+                    let inner = object.clone();
+                    let raw = || self.raw_storage().map_err(Failure::into_host);
+                    let result =
+                        transaction(&raw()?, raw()?, floor, move || inner.schedule_refold(&db, at));
+                    match result {
+                        Ok((_, Some(at))) => {
+                            self.rows.add_alarm();
+                            self.armed.set(Some(Some(at)));
+                        }
+                        Ok((_, None)) => {}
+                        Err(error) => {
+                            object.rolled_back(&error);
+                            return Err(error);
+                        }
                     }
-                    Ok((_, None)) => {}
-                    Err(error) => {
-                        console_error!("{}: cannot schedule the refold: {error}", self.label())
-                    }
-                }
+                    Ok(())
+                })
+                .map_err(Failure::Host)
             }
         }
-        Ok((result?, written.get() > 0))
     }
 
     /// The model's archive, if it has one.
@@ -1010,182 +913,32 @@ impl Host {
         }
     }
 
-    /// After a drain: local steps (timers, saga steps) and the decision jobs, then the
-    /// background jobs, each bounded per alarm. A refold first (commands wait for it), then
-    /// backfill discovery, a view key's merge and archiving, while time is left. Each
-    /// reschedules itself if unfinished.
-    async fn background(&self) -> Result<(), Failure> {
-        let started = now();
-        self.local_steps()?;
-        self.decision_jobs().await?;
-        let archive = self.archive()?;
-        self.refold(archive.as_ref()).await?;
-        let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
-        self.discover(archive.as_ref(), started, budget).await?;
-        self.merge(started, budget).await?;
-        if let Some(archive) = archive.as_ref() {
-            while now().saturating_sub(started) < budget {
-                if !self.archive_segment(archive).await? {
-                    break;
-                }
-            }
-        }
-        // After archiving: a rewrite waits for a pending segment to seal.
-        self.rewrite(archive.as_ref(), started, budget).await?;
-        // After a rewrite, which it waits for; before the garbage a removal leaves.
-        self.compact(archive.as_ref(), started, budget).await?;
-        if let Some(archive) = archive.as_ref() {
-            while now().saturating_sub(started) < budget {
-                if !self.collect_garbage(archive).await? {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Up to `refold_pages` pages of a rewrite while time is left. A page is up to five
-    /// steps: its segment read, the keys its replacements seal under fetched, its transaction,
-    /// and for a segment it changed, the new generation written and then swapped in. A call that
-    /// fails (an archive read or write, a key object) backs the job off; a step that panics ends
-    /// the rewrite failed, since a pure handler panics the same way at every retry.
     async fn rewrite(
         &self,
         archive: Option<&R2Archive>,
         started: Millis,
         budget: Millis,
     ) -> Result<(), Failure> {
-        let mut keys = Rc::new(SealKeys::default());
-        for _ in 0..self.config.limits.refold_pages.max(1) {
-            if now().saturating_sub(started) >= budget {
-                return Ok(());
-            }
-            let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
-            let mut asked = false;
-            loop {
-                let (at, page, given) = (now(), fetched.clone(), keys.clone());
-                let step = self
-                    .key_tx(true, move |db, object| {
-                        let page =
-                            page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                        object.rewrite_step(db, page, &given, at)
-                    })
-                    .await;
-                let step = match step {
-                    Ok(step) => step,
-                    Err(Failure::Host(HostError::Archive(problem))) => {
-                        return self.rewrite_later(&problem);
-                    }
-                    Err(Failure::Host(HostError::Panicked(panic))) => {
-                        console_error!("{}: the rewrite panicked: {panic}", self.label());
-                        let at = now();
-                        return self.tx(move |db, object| object.rewrite_panicked(db, &panic, at));
-                    }
-                    Err(failure) => return Err(failure),
-                };
-                match step {
-                    RewriteStep::More => break,
-                    RewriteStep::Idle | RewriteStep::Done => return Ok(()),
-                    // Keys asked again with keys in hand: try the page at the next alarm.
-                    RewriteStep::Keys(_) if asked => return Ok(()),
-                    RewriteStep::Keys(subjects) => match self.fetch_named(&subjects, true).await {
-                        Ok(given) => (keys, asked) = (Rc::new(given), true),
-                        Err(failure) => return self.rewrite_later(&failure.describe()),
-                    },
-                    // Another segment asked for right after one was given: the next page.
-                    RewriteStep::Fetch(_) if fetched.is_some() => break,
-                    RewriteStep::Fetch(segment) => {
-                        let Some(archive) = archive else {
-                            return self.rewrite_later("archived history, but no archive bound");
-                        };
-                        match archive.get(&segment.key).await {
-                            Ok(bytes) => fetched = Some(Rc::new((segment, bytes))),
-                            Err(error) => return self.rewrite_later(&error.to_string()),
-                        }
-                    }
-                    RewriteStep::Put(put) => {
-                        let Some(archive) = archive else {
-                            return self.rewrite_later("archived history, but no archive bound");
-                        };
-                        let written =
-                            archive.put(&put.segment.key, put.bytes.clone(), put.sha256()).await;
-                        if let Err(error) = written {
-                            return self.rewrite_later(&error.to_string());
-                        }
-                        let at = now();
-                        self.tx(move |db, object| object.rewrite_swap(db, &put, at))?;
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(())
+        let mut runner = Erasure { host: self, archive };
+        gesta_host::driver::erasure::Job::Rewrite
+            .run(&mut runner, self.config.limits.refold_pages, || {
+                now().saturating_sub(started) < budget
+            })
+            .await
     }
 
-    /// A call a rewrite's step needed failed: the step is taken again later.
-    fn rewrite_later(&self, problem: &str) -> Result<(), Failure> {
-        console_error!("{}: rewrite step failed, retrying later: {problem}", self.label());
-        let at = now();
-        self.tx(move |db, object| object.rewrite_retry_later(db, at))
-    }
-
-    /// Up to `refold_pages` pages of a compaction while time is left: a page is read (an
-    /// archived segment fetched first), handed to the keeper, and then removed. A call that
-    /// fails (an archive read, the keeper) backs the job off, and nothing is removed until it
-    /// succeeds.
     async fn compact(
         &self,
         archive: Option<&R2Archive>,
         started: Millis,
         budget: Millis,
     ) -> Result<(), Failure> {
-        for _ in 0..self.config.limits.refold_pages.max(1) {
-            if now().saturating_sub(started) >= budget {
-                return Ok(());
-            }
-            let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
-            let page = loop {
-                let (at, page) = (now(), fetched.clone());
-                let step = self.tx(move |db, object| {
-                    let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                    object.compact_step(db, page, at)
-                });
-                match step {
-                    Ok(CompactStep::Idle | CompactStep::Done) => return Ok(()),
-                    Ok(CompactStep::More) => break None,
-                    Ok(CompactStep::Keep(page)) => break Some(page),
-                    // Another segment asked for right after one was given: the next page.
-                    Ok(CompactStep::Fetch(_)) if fetched.is_some() => break None,
-                    Ok(CompactStep::Fetch(segment)) => {
-                        let Some(archive) = archive else {
-                            let problem = "archived history, but no archive bound";
-                            return self.compact_later(problem, None);
-                        };
-                        match archive.get(&segment.key).await {
-                            Ok(bytes) => fetched = Some(Rc::new((segment, bytes))),
-                            Err(error) => return self.compact_later(&error.to_string(), None),
-                        }
-                    }
-                    Err(Failure::Host(error)) => {
-                        console_error!("{}: compaction failed: {error}", self.label());
-                        let at = now();
-                        return self.tx(move |db, object| object.compact_failed(db, &error, at));
-                    }
-                    Err(failure) => return Err(failure),
-                }
-            };
-            let Some(page) = page else { continue };
-            if let Err(KeepError(error)) = self.keep(&page).await {
-                return self.compact_later(&error, Some(page));
-            }
-            let at = now();
-            if self.tx(move |db, object| object.compact_removed(db, &page, at))?
-                == CompactStep::Done
-            {
-                return Ok(());
-            }
-        }
-        Ok(())
+        let mut runner = Erasure { host: self, archive };
+        gesta_host::driver::erasure::Job::Compact
+            .run(&mut runner, self.config.limits.refold_pages, || {
+                now().saturating_sub(started) < budget
+            })
+            .await
     }
 
     /// Hand `page` to the keeper. Injected faults strike it as they do the `keeper:` lane.
@@ -1205,146 +958,203 @@ impl Host {
             false => Ok(()),
         }
     }
+}
 
-    /// A call the compaction's step needed failed: the step is taken again later.
-    fn compact_later(&self, problem: &str, page: Option<RemovedPage>) -> Result<(), Failure> {
-        console_error!("{}: compaction step failed, retrying later: {problem}", self.label());
-        let (at, problem) = (now(), problem.to_string());
-        self.tx(move |db, object| object.compact_retry_later(db, &problem, page.as_ref(), at))
+struct Erasure<'a> {
+    host: &'a Host,
+    archive: Option<&'a R2Archive>,
+}
+
+impl gesta_host::driver::Store for Erasure<'_> {
+    type Error = Failure;
+
+    fn now(&self) -> Millis {
+        now()
     }
 
-    /// Up to `rows_per_lane` local steps, oldest first, each in a transaction of its own. A step
-    /// that fails rolls back and is recorded in another: retried with backoff, or
-    /// dead-lettered.
-    fn local_steps(&self) -> Result<(), Failure> {
-        for _ in 0..self.config.limits.rows_per_lane.max(1) {
-            let at = now();
-            let due = self.tx(move |db, object| object.due_local(db, at).map(Applied::new))?;
-            let Some(lane) = due.into_iter().next() else { return Ok(()) };
-            let step_lane = lane.clone();
-            let step = self.tx(move |db, object| object.run_local(db, &step_lane, at));
-            match step {
-                Ok(LocalStep::Handled { .. } | LocalStep::Moved { .. } | LocalStep::Stepped) => {}
-                // Not due after all (another alarm ran it): nothing more to do this time.
-                Ok(LocalStep::Idle) => return Ok(()),
-                Err(failure) => {
-                    let error = failure.into_host();
-                    let dead =
-                        self.tx(move |db, object| object.local_failed(db, &lane, &error, now()))?;
-                    if let Some(dead) = dead {
-                        console_error!(
-                            "{}: dead-lettered a local step for {} after {} attempts: {}",
-                            self.label(),
-                            dead.target,
-                            dead.attempts,
-                            dead.error
-                        );
-                    }
-                }
-            }
+    fn transaction<T: 'static>(
+        &mut self,
+        work: impl FnOnce(&dyn gesta_host::SqlConn, &Object) -> Result<Applied<T>, HostError> + 'static,
+    ) -> Result<T, Failure> {
+        self.host.tx(move |db, object| work(db, object)).inspect_err(|failure| {
+            console_error!(
+                "{}: erasure transaction failed: {}",
+                self.host.label(),
+                failure.describe()
+            );
+        })
+    }
+}
+
+impl gesta_host::driver::erasure::Runner for Erasure<'_> {
+    fn rolled_back(error: Failure) -> Result<HostError, Failure> {
+        match error {
+            Failure::Host(error) => Ok(error),
+            other => Err(other),
         }
-        Ok(())
     }
 
-    /// Up to `refold_pages` pages of a background refold. An archived page is two steps (the
-    /// object names the segment, then folds it once fetched), counted as one page. A page that
-    /// cannot be read or folded backs the refold off; it is never skipped.
-    async fn refold(&self, archive: Option<&R2Archive>) -> Result<(), Failure> {
-        for _ in 0..self.config.limits.refold_pages.max(1) {
-            let mut fetched: Option<(SegmentRef, Option<Vec<u8>>)> = None;
-            loop {
-                let (at, page) = (now(), fetched.take());
-                let had_page = page.is_some();
-                let step = self.tx(move |db, object| {
-                    let page = page.as_ref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                    object.refold(db, page, at)
-                });
-                let problem = match step {
-                    Ok(RefoldStep::Idle | RefoldStep::Done) => return Ok(()),
-                    Ok(RefoldStep::More) => break,
-                    Ok(RefoldStep::Fetch(_)) if had_page => break,
-                    Ok(RefoldStep::Fetch(segment)) => match archive {
-                        Some(archive) => match archive.get(&segment.key).await {
-                            Ok(bytes) => {
-                                fetched = Some((segment, bytes));
-                                continue;
-                            }
-                            Err(error) => error.to_string(),
-                        },
-                        None => "archived history, but no archive bound".to_string(),
-                    },
-                    Err(failure) => failure.describe(),
-                };
-                console_error!("{}: refold step failed, retrying later: {problem}", self.label());
+    async fn rewrite_tx(
+        &mut self,
+        input: gesta_host::driver::erasure::RewriteInput,
+    ) -> Result<(RewriteStep, gesta_host::driver::erasure::RewriteInput), Failure> {
+        let at = now();
+        let input = Rc::new(input);
+        let page = input.clone();
+        let step = self
+            .host
+            .key_tx(true, move |db, object| page.apply(db, object, at))
+            .await
+            .inspect_err(|failure| {
+                console_error!(
+                    "{}: rewrite step failed: {}",
+                    self.host.label(),
+                    failure.describe()
+                );
+            })?;
+        // key_tx has dropped every one-shot registration callback by this point.
+        Ok((step, Rc::unwrap_or_clone(input)))
+    }
+
+    async fn keys(&mut self, subjects: &[String]) -> Result<SealKeys, Failure> {
+        self.host.fetch_named(subjects, true).await.map_err(|failure| {
+            let problem = failure.describe();
+            console_error!("{}: rewrite key fetch failed: {problem}", self.host.label());
+            HostError::VaultUnavailable(problem).into()
+        })
+    }
+
+    async fn get(&mut self, key: &str) -> Result<Result<Option<Vec<u8>>, String>, Failure> {
+        let result = match self.archive {
+            Some(archive) => archive.get(key).await.map_err(|error| error.to_string()),
+            None => Err("archived history, but no archive bound".into()),
+        };
+        if let Err(problem) = &result {
+            console_error!("{}: archive read failed, retrying later: {problem}", self.host.label());
+        }
+        Ok(result)
+    }
+
+    async fn put(&mut self, key: &str, bytes: Vec<u8>, sha256: [u8; 32]) -> Result<bool, Failure> {
+        let result = match self.archive {
+            Some(archive) => {
+                archive.put(key, bytes, sha256).await.map_err(|error| error.to_string())
+            }
+            None => Err("archived history, but no archive bound".into()),
+        };
+        if let Err(problem) = &result {
+            console_error!("{}: rewrite put failed, retrying later: {problem}", self.host.label());
+        }
+        Ok(result.is_ok())
+    }
+
+    async fn keep(&mut self, page: &RemovedPage) -> Result<Result<(), KeepError>, Failure> {
+        let kept = self.host.keep(page).await;
+        if let Err(KeepError(problem)) = &kept {
+            console_error!("{}: keeper failed, retrying later: {problem}", self.host.label());
+        }
+        Ok(kept)
+    }
+}
+
+impl Host {
+    fn history_tx(
+        &self,
+        tx: gesta_host::driver::history::Transaction,
+    ) -> Result<gesta_host::driver::history::Progress, Failure> {
+        use gesta_host::driver::history::Transaction;
+
+        let folding = matches!(tx, Transaction::Refold(_));
+        let at = now();
+        match self.tx(move |db, object| tx.run(db, object, at)) {
+            Err(Failure::Host(error)) if folding => {
+                console_error!("{}: refold step failed: {error}", self.label());
+                let retry = Transaction::recover_refold(error)?;
                 let at = now();
-                return self.tx(move |db, object| object.refold_failed(db, at));
+                self.tx(move |db, object| retry.run(db, object, at))
             }
+            other => other,
         }
+    }
+
+    /// Finish the first page even if its archive or pull call consumed the elapsed budget.
+    /// Each later page is one transaction with at most one preceding call. A second fetch
+    /// requested by that transaction belongs to the next page.
+    async fn history_pages(
+        &self,
+        job: &str,
+        archive: Option<&R2Archive>,
+        pages: usize,
+        started: Millis,
+        budget: Millis,
+    ) -> Result<bool, Failure> {
+        use gesta_host::driver::history::{self, Action};
+
+        let mut action = Action::start(job)?;
+        let mut pages = history::Pages::new(pages);
+        loop {
+            let progress = match action {
+                Action::Tx(tx) => self.history_tx(tx)?,
+                Action::Archive(call) => {
+                    call.execute(archive, |error| {
+                        console_error!("{}: {job} archive operation failed: {error}", self.label());
+                    })
+                    .await
+                }
+                Action::Pull(request) => {
+                    let answer = self.pull(&request).await.inspect_err(|error| {
+                        console_error!(
+                            "{}: pull from {} failed, retrying later: {error}",
+                            self.label(),
+                            request.source
+                        );
+                    });
+                    history::pulled(answer.ok(), |tx| self.history_tx(tx))?
+                }
+            };
+            let more = progress.more;
+            let Some(next) =
+                pages.advance(job, progress, || now().saturating_sub(started) < budget)?
+            else {
+                return Ok(more);
+            };
+            action = next;
+        }
+    }
+
+    async fn refold(&self, archive: Option<&R2Archive>) -> Result<(), Failure> {
+        let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
+        self.history_pages(
+            "refold",
+            archive,
+            self.config.limits.refold_pages.max(1),
+            now(),
+            budget,
+        )
+        .await?;
         Ok(())
     }
 
-    /// Discovery while time is left: a page per step, each archived segment read once and kept
-    /// while it has pages to route. Discovery pauses itself (a full lane, the storage mark, a
-    /// segment it could not read) until a later alarm.
     async fn discover(
         &self,
         archive: Option<&R2Archive>,
         started: Millis,
         budget: Millis,
     ) -> Result<(), Failure> {
-        let mut fetched: Option<Rc<(SegmentRef, Option<Vec<u8>>)>> = None;
-        while now().saturating_sub(started) < budget {
-            let (at, page) = (now(), fetched.clone());
-            let step = self.tx(move |db, object| {
-                let page = page.as_deref().map(|(segment, bytes)| (segment, bytes.as_deref()));
-                object.discover(db, page, at)
-            })?;
-            match step {
-                DiscoverStep::More => {}
-                DiscoverStep::Fetch(segment) => {
-                    // A segment that cannot be read is passed on as missing: discovery waits it
-                    // out, and never skips it.
-                    let bytes = match archive {
-                        Some(archive) => archive.get(&segment.key).await.unwrap_or_else(|error| {
-                            console_error!("{}: archive read failed: {error}", self.label());
-                            None
-                        }),
-                        None => None,
-                    };
-                    fetched = Some(Rc::new((segment, bytes)));
-                }
-                DiscoverStep::Idle | DiscoverStep::Done | DiscoverStep::Waiting => break,
-            }
-        }
+        self.history_pages(
+            "discover",
+            archive,
+            self.config.limits.refold_pages.max(1),
+            started,
+            budget,
+        )
+        .await?;
         Ok(())
     }
 
-    /// A view key's merge while time is left: a step applies buffered events; a step that needs
-    /// a source's next page asks the source (`/pull`) and is taken again with the answer. A
-    /// pull that fails defers the merge; it never skips history.
     async fn merge(&self, started: Millis, budget: Millis) -> Result<(), Failure> {
-        let mut pulled: Option<Rc<PullAnswer>> = None;
-        while now().saturating_sub(started) < budget {
-            let (at, answer) = (now(), pulled.take());
-            let step = self.tx(move |db, object| object.merge(db, answer.as_deref(), at))?;
-            match step {
-                MergeStep::More => {}
-                MergeStep::Pull(request) => match self.pull(&request).await {
-                    Ok(answer) => pulled = Some(Rc::new(answer)),
-                    Err(error) => {
-                        console_error!(
-                            "{}: pull from {} failed, retrying later: {error}",
-                            self.label(),
-                            request.source
-                        );
-                        let at = now();
-                        self.tx(move |db, object| object.pull_failed(db, at))?;
-                        break;
-                    }
-                },
-                MergeStep::Idle | MergeStep::Done => break,
-            }
-        }
+        self.history_pages("merge", None, self.config.limits.refold_pages.max(1), started, budget)
+            .await?;
         Ok(())
     }
 
@@ -1366,47 +1176,12 @@ impl Host {
     /// Archive one segment if the archive job is due: plan, write, seal (or back off). Returns
     /// whether it sealed one.
     async fn archive_segment(&self, archive: &R2Archive) -> Result<bool, Failure> {
-        let at = now();
-        let Some(plan) = self.tx(move |db, object| object.plan_archive(db, at))? else {
-            return Ok(false);
-        };
-        let sha256 = plan.sha256();
-        let SegmentPlan { segment, bytes } = plan;
-        let written = archive.put(&segment.key, bytes, sha256).await;
-        let at = now();
-        match written {
-            Ok(()) => {
-                self.tx(move |db, object| object.seal_segment(db, &segment, at))?;
-                Ok(true)
-            }
-            Err(error) => {
-                console_error!("{}: archive write failed, retrying later: {error}", self.label());
-                self.tx(move |db, object| object.archive_failed(db, at))?;
-                Ok(false)
-            }
-        }
+        self.history_pages("archive", Some(archive), 1, 0, 0).await
     }
 
-    /// Delete one archive key queued as garbage, if one is due: plan, delete, then remove its
-    /// row (or back off). Returns whether it collected one.
+    /// Delete one obsolete key, then remove its row or record a retry.
     async fn collect_garbage(&self, archive: &R2Archive) -> Result<bool, Failure> {
-        let at = now();
-        let Some(key) = self.tx(move |db, object| object.plan_garbage(db, at))? else {
-            return Ok(false);
-        };
-        let deleted = archive.delete(&key).await;
-        let at = now();
-        match deleted {
-            Ok(()) => {
-                self.tx(move |db, object| object.collected(db, &key))?;
-                Ok(true)
-            }
-            Err(error) => {
-                console_error!("{}: archive delete failed, retrying later: {error}", self.label());
-                self.tx(move |db, object| object.garbage_failed(db, &key, at))?;
-                Ok(false)
-            }
-        }
+        self.history_pages("garbage", Some(archive), 1, 0, 0).await
     }
 
     fn object(&self) -> Result<Rc<Object>, Failure> {
