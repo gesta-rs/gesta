@@ -396,21 +396,39 @@ async fn init(
     let build = build_state_worker()?;
     install(api, build.bundle, name, &token, write.as_deref(), history_days).await?;
     let store = DurableStateStore::http(&state_url(api, name).await?, token);
-    let started = std::time::Instant::now();
-    // A new workers.dev route can answer 404 for a few seconds.
-    while let Err(error) = probe(&store, choice).await {
-        if started.elapsed() >= ANSWER_WITHIN {
-            return Err(error.to_string());
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    store.stages(None, 1).await.map_err(|e| e.to_string())?;
+    wait_until_ready(&store, choice).await?;
     println!(
         "Deployed {script}: it answers, and takes the token. Runs choose it with \
          GESTA_STATE={}.",
         choice.describe()
     );
     Ok(())
+}
+
+async fn wait_until_ready(store: &DurableStateStore, choice: &StoreChoice) -> Result<(), String> {
+    let mut last = None;
+    let ready = async {
+        loop {
+            // The public route can answer before the authenticated inventory reaches the Worker.
+            last = match probe(store, choice).await {
+                Ok(()) => {
+                    if store.inventory_ready().await.map_err(|e| e.to_string())? {
+                        return Ok(());
+                    }
+                    Some("GET /v1/stages returned HTTP 404".to_owned())
+                }
+                Err(error) => Some(error.to_string()),
+            };
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
+    tokio::time::timeout(ANSWER_WITHIN, ready).await.unwrap_or_else(|_| {
+        Err(format!(
+            "state Worker not ready after {} seconds: {}",
+            ANSWER_WITHIN.as_secs(),
+            last.as_deref().unwrap_or("no answer")
+        ))
+    })
 }
 
 async fn install(

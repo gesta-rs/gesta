@@ -26,4 +26,4 @@ futures-util = { workspace = true }
 gesta-core = { workspace = true }
 gesta-state = { workspace = true, features = ["rusqlite"] }
 pollster = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

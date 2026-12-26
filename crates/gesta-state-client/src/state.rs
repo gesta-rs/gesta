@@ -203,6 +203,18 @@ impl DurableStateStore {
         }
     }
 
+    /// Check authenticated access after deployment. Only a missing inventory route (404)
+    /// returns `false`. A rejected token or invalid page is an error.
+    pub async fn inventory_ready(&self) -> Result<bool, StoreError> {
+        let request = self.stages_request(None, 1);
+        let outcome = exchange(&*self.transport, &request).await;
+        if matches!(&outcome, Ok(response) if response.status == 404) {
+            return Ok(false);
+        }
+        Self::decode_stages(&request, outcome)?;
+        Ok(true)
+    }
+
     /// One page of the stages that have ever taken a lease, in name order, after `after`
     /// (`STACK/STAGE`), and the `after` of the next page when more follow.
     pub async fn stages(
@@ -210,6 +222,11 @@ impl DurableStateStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<StageId>, Option<String>), StoreError> {
+        let request = self.stages_request(after, limit);
+        Self::decode_stages(&request, exchange(&*self.transport, &request).await)
+    }
+
+    fn stages_request(&self, after: Option<&str>, limit: usize) -> Request {
         let mut request = Request::new(Method::Get, "/v1/stages")
             .header("authorization", format!("Bearer {}", self.token))
             .header(PROTOCOL_HEADER, PROTOCOL.to_string())
@@ -217,19 +234,26 @@ impl DurableStateStore {
         if let Some(after) = after {
             request = request.query("after", after);
         }
-        let response = match exchange(&*self.transport, &request).await {
+        request
+    }
+
+    fn decode_stages(
+        request: &Request,
+        outcome: Result<Response, String>,
+    ) -> Result<(Vec<StageId>, Option<String>), StoreError> {
+        let response = match outcome {
             Ok(response) if response.status == 200 => response,
-            outcome => return Err(refusal(&"the state store", &request, outcome)),
+            outcome => return Err(refusal(&"the state store", request, outcome)),
         };
         let page: Stages = serde_json::from_slice(&response.body).map_err(|_| {
-            StoreError::Corrupt { at: at(&request), message: "invalid stage index".into() }
+            StoreError::Corrupt { at: at(request), message: "invalid stage index".into() }
         })?;
         let stages = page
             .stages
             .into_iter()
             .map(|name| {
                 StageId::new(&name.stack, &name.stage)
-                    .map_err(|e| StoreError::Corrupt { at: at(&request), message: e.to_string() })
+                    .map_err(|e| StoreError::Corrupt { at: at(request), message: e.to_string() })
             })
             .collect::<Result<_, _>>()?;
         Ok((stages, page.next))

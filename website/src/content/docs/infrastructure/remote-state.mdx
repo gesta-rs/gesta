@@ -63,7 +63,12 @@ and uploads it as `gesta-state` to the account `CLOUDFLARE_ACCOUNT_ID` names. Yo
 `wasm32-unknown-unknown` target. Cargo uses its usual cache and the source settings in
 `CARGO_HOME`. If that version is unavailable, init stops.
 
-Every request must carry `GESTA_STATE_TOKEN`. The Worker holds it as a secret and compares it
+After upload, `state init` checks the public protocol version, then reads the first page of
+the stage inventory with `GESTA_STATE_TOKEN`. If the inventory route still returns 404, init
+retries both checks every two seconds within the same 90-second window. It does not upload
+again. A rejected token stops the check immediately.
+
+Every authenticated request must carry `GESTA_STATE_TOKEN`. The Worker holds it as a secret and compares it
 in constant time. `--write FILE` makes a new token (32 random bytes) and appends it to a dotenv
 file after the build succeeds, before upload. If a token already exists, init refuses `--write`.
 If upload fails, make the saved token available through the [secret sources](/infrastructure/secrets/)
