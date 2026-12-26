@@ -198,6 +198,22 @@ fn write_history() {
             }
         });
     }
+    // Finish the history before deploying the late consumers. A transfer still in flight
+    // after the merge fence is live traffic, not part of the stamp-sorted replay.
+    let patience = Duration::from_secs(env("BANK_PATIENCE_SECS", 1_800));
+    in_parallel(&accounts, |k, id| {
+        let withdrawals = (0..rounds).filter(|r| r % 3 == k % 3).count();
+        let expected = 2 + withdrawals + rounds * if transfers { 3 } else { 1 };
+        let deadline = Instant::now() + patience;
+        loop {
+            let count = bank.history(id).len();
+            if count == expected {
+                break;
+            }
+            assert!(count < expected && Instant::now() < deadline, "{id}: {count}/{expected}");
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
     println!("{} accounts, {rounds} rounds, written in {:?}", accounts.len(), started.elapsed());
 }
 

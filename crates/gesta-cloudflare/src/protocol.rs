@@ -86,38 +86,8 @@ pub(crate) fn coordinator(model: &str) -> String {
     format!("{model}.vault:rotation")
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) enum VaultAdmin {
-    Start(gesta_host::rotation::Start),
-    Status,
-    Bootstrap(Bootstrap),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bootstrap {
-    pub model: String,
-    pub namespace: String,
-    pub ids: Vec<String>,
-    /// Manifest entries are known holders. Namespace listings also include non-holders.
-    #[serde(default)]
-    pub authoritative: bool,
-    /// A separate attestation after the operator has imported the entire inventory.
-    #[serde(default)]
-    pub verify: bool,
-}
-
-/// The body of every non-2xx response, from objects and from the front.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorBody {
-    pub error: String,
-    /// Whether sending the same request again could succeed.
-    pub retryable: bool,
-    /// "Not yet": retry after this many ms ([`gesta_host::HostError::defer`]); also sent as
-    /// `Retry-After`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub defer: Option<u64>,
-}
+pub use gesta_host::http::ErrorBody;
+pub(crate) use gesta_host::http::{Bootstrap, VaultAdmin};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RecordRequest {

@@ -7,6 +7,11 @@ members = [
     "crates/gesta-macros",
     "crates/gesta-host",
     "crates/gesta-memory",
+    "crates/gesta-sqlite",
+    "crates/gesta-native",
+    "crates/gesta-deploy-native",
+    "crates/gesta-conformance/native",
+    "examples/bank/bank-native",
     "crates/gesta-conformance",
     "crates/gesta-conformance/worker",
     "crates/gesta-cloudflare",
@@ -42,6 +47,9 @@ gesta-core = { path = "crates/gesta-core", version = "=0.6.0" }
 gesta-macros = { path = "crates/gesta-macros", version = "=0.6.0" }
 gesta-host = { path = "crates/gesta-host", version = "=0.6.0" }
 gesta-memory = { path = "crates/gesta-memory", version = "=0.6.0" }
+gesta-sqlite = { path = "crates/gesta-sqlite", version = "=0.6.0" }
+gesta-native = { path = "crates/gesta-native", version = "=0.6.0" }
+gesta-deploy-native = { path = "crates/gesta-deploy-native", version = "=0.6.0" }
 gesta-conformance = { path = "crates/gesta-conformance", version = "=0.6.0" }
 gesta-cloudflare = { path = "crates/gesta-cloudflare", version = "=0.6.0" }
 gesta-client = { path = "crates/gesta-client", version = "=0.6.0" }
@@ -69,6 +77,13 @@ testcontainers-modules = { version = "0.16", features = ["postgres", "blocking"]
 # SCRAM its randomness on wasm.
 tokio-postgres = { version = "0.7", default-features = false, features = ["js", "with-serde_json-1"] }
 bytes = "1"
+hyper = "1"
+hyper-util = "0.1"
+http-body-util = "0.1"
+http = "1"
+url = "2"
+tempfile = "3"
+libc = "0.2"
 pollster = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Cloudflare REST client for the IaC providers (rustls; multipart for Worker uploads).

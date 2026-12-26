@@ -35,18 +35,17 @@
 use std::{pin::pin, time::Duration};
 
 use bank_domain::{
-    ACCESS_KEY, ARCHIVE, Account, Alert, BringForward, LEDGER, compacted, record_alert,
+    ACCESS_KEY, ARCHIVE, Account, Alert, BringForward, LEDGER, compacted,
+    http::{self, Query},
+    record_alert,
 };
 use futures_util::future::{Either, select};
-use gesta_cloudflare::{
-    Bindings, Client, Domain, ModelFn, Revealed, Router, SecretError, consume, query, secret,
-};
-use gesta_core::{Aggregate, Json, Queued, Statement, StreamId, View};
+use gesta_cloudflare::{Bindings, Client, ModelFn, Router, SecretError, consume, query, secret};
+use gesta_core::{Json, Queued, Statement, StreamId};
 use gesta_host::{
     compaction::{KeepError, Keeper, Recall, Removed},
     handlers::Handlers,
 };
-use serde_json::json;
 use worker::{Bucket, Context, Delay, Env, MessageBatch, Method, Request, Response, Result, event};
 
 /// The model this build deploys. The `late-consumers` feature adds consumers to a bank whose
@@ -151,49 +150,23 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
     // ANCHOR_END: access-key-check
     if req.method() == Method::Get {
-        let listing = match req.path().as_str() {
-            "/accounts" => Some(
-                "SELECT id, owner, balance, transactions, holder FROM accounts
-                 ORDER BY id DESC LIMIT 100",
-            ),
-            "/alerts" => Some("SELECT id, account, amount FROM alerts ORDER BY id DESC LIMIT 100"),
-            _ => None,
-        };
         let url = req.url()?;
         let param = |wanted: &str| {
             let found = url.query_pairs().find(|(name, _)| name == wanted);
             found.map(|(_, value)| value.into_owned())
         };
-        let statement = match (listing, req.path().as_str()) {
-            (Some(_), "/accounts") if param("id").is_some() => Some(Statement::new(
-                "SELECT id, owner, balance, transactions, holder FROM accounts WHERE id = ?1",
-                [param("id").unwrap_or_default().into()],
-            )),
-            (Some(sql), _) => Some(Statement::new(sql, [])),
-            (None, "/movements") => Some(Statement::new(
-                "SELECT account, seq, kind, amount, counterparty, note FROM movements
-                 WHERE account = ?1 ORDER BY seq",
-                [param("account").unwrap_or_default().into()],
-            )),
-            (None, _) => None,
-        };
-        if let Some(statement) = statement {
-            return match query(&env.d1_of(LEDGER)?, &statement).await {
-                Ok(rows) => Response::from_json(&rows),
-                Err(error) => Response::error(error, 500),
-            };
-        }
-        let path = req.path();
-        if let Some(id) = path.strip_prefix("/accounts/").and_then(|p| p.strip_suffix("/holder")) {
-            return holder(&env, id).await;
-        }
-        if let Some(id) = path.strip_prefix("/accounts/").and_then(|p| p.strip_suffix("/compacted"))
-        {
-            return removed(&env, id).await;
-        }
-        #[cfg(feature = "postgres")]
-        if path == "/pg/accounts" {
-            return pg_account(&env, &param("id").unwrap_or_default()).await;
+        match http::query(&req.path(), param) {
+            Some(Query::Ledger(statement)) => {
+                return match query(&env.d1_of(LEDGER)?, &statement).await {
+                    Ok(rows) => Response::from_json(&rows),
+                    Err(error) => Response::error(error, 500),
+                };
+            }
+            Some(Query::Holder(statement)) => return holder(&env, &statement).await,
+            Some(Query::Compacted(stream)) => return removed(&env, &stream).await,
+            #[cfg(feature = "postgres")]
+            Some(Query::Postgres(statement)) => return pg_account(&env, &statement).await,
+            _ => {}
         }
     }
     // ANCHOR: router
@@ -207,23 +180,21 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .admin(admin)
         // ANCHOR: reveal-views
         // `?reveal=1` opens the memos in a payment's timeline; every other view stays sealed.
-        .reveal_views(|_, view, _| view == bank_domain::Payments::NAME)
+        .reveal_views(http::reveal_view)
         // ANCHOR_END: reveal-views
         // ANCHOR: watch-aggregates
         // An account's events can be watched; no other aggregate's.
-        .watch_aggregates(|_, aggregate, _| aggregate == bank_domain::Account::NAME)
+        .watch_aggregates(http::watch_aggregate)
         // ANCHOR_END: watch-aggregates
         // ANCHOR: rewrites-hook
         // An account can be deleted; nothing is rewritten through the router.
-        .rewrites(|_, aggregate, _, rewrite| {
-            aggregate == bank_domain::Account::NAME && rewrite == gesta_core::DELETE_REWRITE
-        })
+        .rewrites(http::rewrite)
         // ANCHOR_END: rewrites-hook
         // ANCHOR: projection-reads
         // A read of a projection after a token, for any stream: callers already hold the
         // access key the front checks above. An app whose users may see only their own data
         // checks `streams` here.
-        .projection_reads(|_, _, _| true)
+        .projection_reads(http::projection_read)
         // ANCHOR_END: projection-reads
         .serve(req)
         .await
@@ -233,12 +204,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 // ANCHOR: pg-account
 /// Account `id`'s row in Postgres ([`bank_domain::PgAccounts`]), read through Hyperdrive.
 #[cfg(feature = "postgres")]
-async fn pg_account(env: &Env, id: &str) -> Result<Response> {
-    let statement = Statement::new(
-        "SELECT id, owner, balance, transactions, holder FROM pg_accounts WHERE id = $1",
-        [id.into()],
-    );
-    match gesta_cloudflare::postgres_query(env, bank_domain::PG.name(), &statement).await {
+async fn pg_account(env: &Env, statement: &Statement) -> Result<Response> {
+    match gesta_cloudflare::postgres_query(env, bank_domain::PG.name(), statement).await {
         Ok(rows) => Response::from_json(&rows),
         Err(error) => Response::error(error, 500),
     }
@@ -247,37 +214,27 @@ async fn pg_account(env: &Env, id: &str) -> Result<Response> {
 
 // ANCHOR: holder
 /// The holder of account `id`: the box the ledger keeps, opened by its owner's key.
-async fn holder(env: &Env, id: &str) -> Result<Response> {
-    let statement = Statement::new("SELECT holder FROM accounts WHERE id = ?1", [id.into()]);
-    let rows = match query(&env.d1_of(LEDGER)?, &statement).await {
+async fn holder(env: &Env, statement: &Statement) -> Result<Response> {
+    let rows = match query(&env.d1_of(LEDGER)?, statement).await {
         Ok(rows) => rows,
         Err(error) => return Response::error(error, 500),
-    };
-    let boxed = rows.first().and_then(|row| row.get("holder")).and_then(Json::as_str);
-    let Some(Ok(sealed)) = boxed.map(serde_json::from_str::<Json>) else {
-        return Response::error("no such account, or it has no holder", 404);
     };
     let client = match Client::new(env, MODEL) {
         Ok(client) => client,
         Err(error) => return Response::error(error.to_string(), 500),
     };
-    match client.reveal(&[sealed]).await {
-        Ok(answers) => match answers.into_iter().next() {
-            Some(Ok(Revealed::Value(name))) => Response::from_json(&json!({ "holder": name })),
-            Some(Ok(Revealed::Forgotten)) => Response::from_json(&json!({ "forgotten": true })),
-            Some(Err(error)) => Response::error(error.to_string(), 502),
-            None => Response::error("the vault gave no answer", 502),
-        },
-        Err(error) => Response::error(error.to_string(), error.status()),
+    match http::holder(&client, &rows).await {
+        Ok(value) => Response::from_json(&value),
+        Err((status, message)) => Response::error(message, status),
     }
 }
 // ANCHOR_END: holder
 
 /// The events account `id`'s compactions removed, as [`CompactedPages`] keeps them. A page's name
 /// is its first position, padded, so the bucket lists pages in order.
-async fn removed(env: &Env, id: &str) -> Result<Response> {
+async fn removed(env: &Env, stream: &StreamId) -> Result<Response> {
     let bucket = env.bucket(ARCHIVE.name())?;
-    let prefix = compacted(&StreamId::new(Account::NAME, id));
+    let prefix = compacted(stream);
     let mut events: Vec<Json> = Vec::new();
     let mut cursor = None;
     loop {

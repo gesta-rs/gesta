@@ -9,6 +9,9 @@ sidebar:
 It opens the deployment store only to read [stack references](/infrastructure/stack-references/).
 Without references, you need no Cloudflare credentials.
 
+To run the bank without Workers or Wrangler, use the [native host](/infrastructure/native/).
+The two hosts do not share files.
+
 ```bash
 cargo run -p bank-infra -- dev --port 8788
 ```

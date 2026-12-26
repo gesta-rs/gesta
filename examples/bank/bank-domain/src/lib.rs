@@ -52,6 +52,8 @@ use gesta_host::{
 use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 
+pub mod http;
+
 // ANCHOR: revision
 /// The state revision of [`Account`] and [`AccountSummary`]. The `rev2` feature bumps both, so a
 /// deployment built with it refolds every account and summary from its history: a test of

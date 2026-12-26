@@ -1,0 +1,19 @@
+[package]
+name = "gesta-sqlite"
+description = "SQLite object storage and projection queries for Gesta's in-memory and native hosts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_sqlite/"
+publish = true
+
+[dependencies]
+gesta-core = { workspace = true }
+gesta-host = { workspace = true }
+rusqlite = { workspace = true, features = ["limits"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

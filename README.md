@@ -2,15 +2,17 @@
 
 [![CI](https://github.com/gesta-rs/gesta/actions/workflows/ci.yml/badge.svg)](https://github.com/gesta-rs/gesta/actions/workflows/ci.yml)
 
-A Rust framework for domain-driven backends built with CQRS and event sourcing, running on Cloudflare.
-Each aggregate instance, view key and policy key is a Durable Object with its own SQLite database;
+A Rust framework for domain-driven backends built with CQRS and event sourcing.
+Run the bank [on one Linux or macOS host](website/src/content/docs/infrastructure/native.mdx)
+from a checkout, or deploy to Cloudflare. On Cloudflare each aggregate instance, view key
+and policy key is a Durable Object with its own SQLite database;
 Workers serve the HTTP API. `gesta-deploy-cloudflare` maps a model to Cloudflare resources.
 The generic provider deploys them through the [gesta-iac engine](https://crates.io/crates/gesta-iac)
 and also works without a model.
 Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** [Portable object host contracts](docs/milestones/m29-portable-object-host-contracts.md)
-> passed live verification. The published release, Gesta 0.6.0, requires `gesta-iac` 0.4.1.
+> **Status: pre-alpha.** The [single-node native host](docs/milestones/m30-single-node-native-host.md)
+> is available from a checkout only. The published release, Gesta 0.6.0, requires `gesta-iac` 0.4.1.
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 
@@ -77,7 +79,7 @@ for the Postgres suites) is on the site's Install page (`website/src/content/doc
 |---|---|
 | `crates/` | Domain, runtime, testing, clients, infrastructure, providers and state storage |
 | `examples/first-project` | An independent workspace for the registry release: seat bookings, a Worker and an infra program |
-| `examples/bank` | The reference app: domain and stories, Worker, infra program, end-to-end tests |
+| `examples/bank` | The reference app: domain and stories, native server, Worker, infra program, end-to-end tests |
 | `website/` | The docs site; `website/snippets` holds the code its pages include |
 | `docs/PLAN.md` | The decisions that shape gesta, platform facts, and the milestones to come |
 | `docs/milestones/` | Each finished milestone's record: what shipped, results, decisions, findings |

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ import tomllib
 from urllib.parse import urlsplit
 
 from release import ENGINE, ROOT, engine_requirement, packages
-from state_graph import CLIENT, DEPLOY, MIGRATIONS, NAMED, PROVIDER, check_graph
+from state_graph import CLIENT, DEPLOY, MIGRATIONS, NAMED, NATIVE_TARGET, PROVIDER, check_graph
 
 
 class Registry(BaseHTTPRequestHandler):
@@ -142,6 +143,16 @@ def standalone(work, workspace, env, provider_source, dev):
             check_graph(root, project, build_env)
         return Path(build_env["CARGO_TARGET_DIR"]) / "debug" / name
 
+    # A separate workspace keeps the Worker and Memory out of the native application's graph.
+    native = build("native-booking", "native_booking.rs", runtime +
+                   'first-domain={path="../first-project/domain"}\n'
+                   f'gesta-host="={version}"\ngesta-native="={version}"\n{NATIVE_TARGET}="={version}"\n',
+                   NATIVE_TARGET)
+    native_env = env | {"GESTA_TOKEN_KEY": secrets.token_urlsafe(32)}
+    for phase in ("book", "resume"):
+        subprocess.run([native, phase], cwd=work / "native-booking", env=native_env,
+                       check=True, timeout=30)
+
     account = (runtime + f'{ENGINE}="{engine}"\n{PROVIDER}="={version}"\n{MIGRATIONS}="={version}"\n'
                'base64="0.23"\nfutures-util="0.3"\nserde_json="1"\npollster="1"\n')
     local = build("local-provider", "local_provider.rs", account, PROVIDER)
@@ -218,7 +229,8 @@ def consumer(work, directory, dev):
         env["CARGO_TARGET_DIR"] = str(app / "target")
         provider = next(p for p in found if p["name"] == PROVIDER)
         standalone(work, workspace, env, Path(provider["manifest_path"]).parent, dev)
-        cargo("check", "--features", "gesta-memory/postgres,gesta-cloudflare/postgres", cwd=probe)
+        cargo("check", "--features", "gesta-memory/postgres,gesta-native/postgres,gesta-cloudflare/postgres",
+              cwd=probe)
         cargo("check", "-p", "first-worker", "--features", "gesta-cloudflare/postgres",
               "--target", "wasm32-unknown-unknown")
         state = next(p for p in found if p["name"] == "gesta-state")

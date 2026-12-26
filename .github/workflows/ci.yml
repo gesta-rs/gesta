@@ -70,9 +70,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
-      - name: Check model, deployment, provider and state dependencies (normal and build)
+      - name: Check model, host, deployment, provider and state dependencies (normal and build)
         run: python3 -B scripts/state_graph.py
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo clippy (native servers, Postgres and test hooks)
+        run: >-
+          cargo clippy --locked -p gesta-native -p gesta-deploy-native
+          -p gesta-conformance-native -p bank-native --all-targets --all-features -- -D warnings
       - name: cargo clippy (wasm)
         run: >-
           cargo clippy --locked -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker
@@ -107,7 +111,7 @@ jobs:
         run: |
           tree=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-sqlite-migrations \
             -p gesta-state -p bank-domain -e normal --target wasm32-unknown-unknown --prefix none)
-          found=$(awk '/^(tokio|mio|getrandom) /' <<< "$tree" | sort -u)
+          found=$(awk '/^(tokio|mio|getrandom|rusqlite|libsqlite3-sys|gesta-sqlite|gesta-native) /' <<< "$tree" | sort -u)
           if [ -n "$found" ]; then
             echo "::error::found in the wasm dependency tree: $found"
             exit 1
@@ -117,7 +121,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.mode == 'full'
     name: test (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -130,8 +134,36 @@ jobs:
             args: --profile ci -p gesta-docs
           - shard: bank
             args: --profile ci -p bank-domain
+          - shard: native-host
+            args: -p gesta-sqlite -p gesta-native -p gesta-deploy-native -p bank-native
+          - shard: native-macos
+            os: macos-15
+            args: -p gesta-sqlite -p gesta-native -p gesta-deploy-native -p bank-native
+          - shard: native-fixture
+            native: fixture
+          - shard: native-faults
+            native: faults
+          - shard: native-bank
+            native: bank
+          - shard: native-upgrades
+            native: upgrades
+          - shard: native-postgres
+            native: postgres
           - shard: rest
-            args: --workspace --exclude gesta-memory --exclude gesta-docs --exclude bank-domain
+            args: >-
+              --workspace --exclude gesta-memory --exclude gesta-docs --exclude bank-domain
+              --exclude gesta-sqlite --exclude gesta-native --exclude gesta-deploy-native
+              --exclude gesta-conformance-native --exclude bank-native
+    services:
+      postgres:
+        image: ${{ matrix.native == 'postgres' && 'postgres:17-alpine' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,7 +173,21 @@ jobs:
         with:
           key: ${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked ${{ matrix.args }}
+      - if: matrix.args
+        run: cargo test --locked ${{ matrix.args }}
+      - if: matrix.shard == 'native-host' || matrix.shard == 'native-macos'
+        run: cargo test --locked -p gesta-native --features test-hooks --test restart
+      - if: matrix.shard == 'native-host'
+        name: Kill and reopen the bank
+        run: |
+          python3 -B scripts/native_crash.py
+          python3 -B scripts/native_rotation.py
+          cargo test --locked -p bank-native --features test-hooks --test history
+      - if: matrix.native
+        name: Native subprocess suites
+        run: python3 -B scripts/native.py ${{ matrix.native }}
+        env:
+          GESTA_PG: postgres://postgres@127.0.0.1:5432/postgres
       # Postgres projections against postgres:17-alpine, through testcontainers: Ubuntu's runners
       # have Docker.
       - if: matrix.shard == 'gesta-memory'

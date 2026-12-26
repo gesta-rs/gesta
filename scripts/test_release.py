@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from rehearse import registry
 
-from release import order, validate_tag
+from release import order, release_names, validate_tag
 
 
 def crate(name, deps=(), public=True, version="0.1.0"):
@@ -35,6 +35,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(set(names), {p["name"] for p in packages if p["publish"] != []})
         for dep in ("gesta-state-worker", "gesta-state-client", "gesta-iac-cloudflare"):
             self.assertLess(names.index(dep), names.index("gesta-state-cloudflare"))
+
+    def test_native_and_memory_share_one_sqlite_package_before_either_host(self):
+        members = ["crates/gesta-deploy-native", "crates/gesta-native", "crates/gesta-memory",
+                   "crates/gesta-sqlite", "crates/gesta-host", "crates/gesta-conformance",
+                   "crates/gesta-conformance/native", "examples/bank/bank-native"]
+        packages = [crate("gesta-deploy-native", ["gesta-native"]),
+                    crate("gesta-native", ["gesta-sqlite"]),
+                    crate("gesta-memory", ["gesta-sqlite"]),
+                    crate("gesta-sqlite", ["gesta-host"]), crate("gesta-host"),
+                    crate("gesta-conformance"), crate("gesta-conformance-native", public=False),
+                    crate("bank-native", public=False)]
+        names = order(packages, "0.1.0", "0.4.0")
+        self.assertEqual(set(names), release_names({"members": members}))
+        for host in ("gesta-memory", "gesta-native"):
+            self.assertLess(names.index("gesta-sqlite"), names.index(host))
+        self.assertLess(names.index("gesta-native"), names.index("gesta-deploy-native"))
 
     def test_versioned_dev_dependency_resolves_before_cargo_verifies_package(self):
         suite = crate("gesta-conformance", ["gesta-client"])

@@ -10,6 +10,9 @@ on Cloudflare: each aggregate instance, view key and policy key is a Durable Obj
 SQLite database, and a Worker serves the HTTP API. A native Rust infrastructure-as-code engine
 deploys the whole thing through the Cloudflare REST API.
 
+The [native host](/infrastructure/native/) runs the same domain and HTTP protocol in one
+process on Linux or macOS. It stores each object's SQLite database on local disk.
+
 ## The domain is plain Rust
 
 You write the domain as types and pure functions. An aggregate's `decide` turns a command into

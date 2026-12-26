@@ -34,6 +34,7 @@ mod error;
 pub mod fetch;
 pub mod follow;
 pub mod handlers;
+pub mod http;
 pub mod ingress;
 mod object;
 pub mod projections;

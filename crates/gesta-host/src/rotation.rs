@@ -120,10 +120,11 @@ fn live_key(conn: &dyn SqlConn, model: &str) -> Result<Option<(String, Wrapped)>
     let kind = ObjectKind::from_tag(identity.str(2)?)
         .ok_or_else(|| HostError::corrupt("unknown holder kind"))?;
     if !keys {
-        // Keys came with schema 6. Since [`GROUPED_SINCE`] an aggregate creates its key table
-        // with its first key; a key object still creates it with its identity.
-        let unsealed = kind == ObjectKind::Aggregate && schema >= GROUPED_SINCE;
-        return if schema < 6 || unsealed {
+        // A namespace inventory also visits views, policies and other non-holders.
+        // Only key objects and pre-grouping aggregates require this table at first touch.
+        let required =
+            kind == ObjectKind::Key || (kind == ObjectKind::Aggregate && schema < GROUPED_SINCE);
+        return if schema < 6 || !required {
             Ok(None)
         } else {
             Err(HostError::corrupt("missing holder keys"))
