@@ -37,6 +37,7 @@ fn address(id: &str) -> Address {
     Address::aggregate("Ledger", id)
 }
 
+#[cfg(feature = "test-hooks")]
 async fn paid(host: &Native, id: &str) {
     wait_for_payment(host, id, Duration::from_secs(8)).await;
 }
