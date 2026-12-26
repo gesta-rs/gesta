@@ -5,7 +5,7 @@ use bank_domain::{
     ALERTS, Account, AccountEvent, AccountEvent::*, AccountState, AccountSummary, Alert, Balance,
     Deposit, LEDGER, MIGRATIONS, Open, Rejection, Summary, WELCOME_BONUS, Withdraw, model,
 };
-use gesta_core::bindings::{Binding, R2};
+use gesta_core::bindings::{Binding, BlobStore};
 use gesta_core::{
     Address, Effects, Envelope, Json, Model, Policy, PolicyOf, SendMeta, StoredEvent, StreamId,
 };
@@ -502,7 +502,7 @@ fn a_long_history_refolds_in_the_background() {
 
 // ---- storage at scale ----------------------------------------------------------------------
 
-const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 
 fn game(archive: bool) -> Model {
     let builder = Model::builder("Game");

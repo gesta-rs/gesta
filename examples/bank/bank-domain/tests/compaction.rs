@@ -190,7 +190,7 @@ fn seal_notes_reaches_the_plain_notes_of_a_compacted_account() {
         story = story.given_stored::<Account>("ann.1", "Deposited", 1, payload);
     }
     // What the base build's `Movements` wrote of them: each note as written.
-    let written = gesta_core::Migration {
+    let written = gesta_sqlite_migrations::Migration {
         name: "9999_plain_notes.sql",
         sql: "UPDATE movements SET note = 'plain note ' || seq WHERE seq BETWEEN 2 AND 4;",
     };

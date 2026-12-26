@@ -754,7 +754,7 @@ impl Host {
                     report
                 };
             }
-            Some(Target::Binding { kind: BindingKind::D1, name }) => {
+            Some(Target::Binding { kind: BindingKind::Sql(Dialect::Sqlite), name }) => {
                 let setup = model.as_ref().map_or(&[][..], |model| model.setup(&name));
                 let schema = Schema { dialect: Dialect::Sqlite, setup };
                 let timeout = self.config.call_timeout;
@@ -765,7 +765,7 @@ impl Host {
                     report
                 };
             }
-            Some(Target::Binding { kind: BindingKind::Hyperdrive, name }) => {
+            Some(Target::Binding { kind: BindingKind::Sql(Dialect::Postgres), name }) => {
                 let report = self.deliver_to_postgres(model.as_deref(), &name, lane).await;
                 return if report.failure.is_none() && roll(faults.lose_ack) {
                     LaneReport::failed(lane, "injected fault: acknowledgement lost", true)
@@ -796,7 +796,9 @@ impl Host {
                 };
             }
             // R2 buckets are archives and secrets are read, never outbox targets.
-            Some(Target::Binding { kind: BindingKind::R2 | BindingKind::StoreSecret, .. })
+            Some(Target::Binding {
+                kind: BindingKind::BlobStore | BindingKind::Secret, ..
+            })
             | None => {
                 return LaneReport::failed(lane, format!("unknown target {}", lane.target), false);
             }

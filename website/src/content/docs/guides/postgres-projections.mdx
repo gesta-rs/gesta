@@ -32,6 +32,11 @@ need not be idempotent: `balance = balance + $2` is fine.
 ```rust snippet="examples/bank/bank-infra/src/main.rs#postgres"
 ```
 
+The model requires Postgres, not a connection string. Supply a Hyperdrive handle with
+`.hyperdrive(PG, &config)` and enable `postgres` in the Worker build. `DomainWorker` checks
+both before deployment. With `DomainWorker::from_bundle`, call `.postgres_support()` only
+if the bundle was built with Postgres support. The class export alone cannot tell you that.
+
 `BANK_POSTGRES_URL` is a connection string from any secret source: the environment, `.env`, or
 another [source](/infrastructure/secrets/). `Hyperdrive::from_url` keeps its password a secret,
 so state holds only a hash. The deploy creates the Hyperdrive config, and Cloudflare connects to

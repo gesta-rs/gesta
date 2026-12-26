@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gesta_core::{
     Address, Aggregate, Binding, Counts, Envelope, Handler, Model, ModelBuilder, Projection,
     ProjectionOf, RecallOf, Recalled, Rewrite, RewriteOf, Rewritten, Sql, Stored, StreamId,
-    bindings::D1, directory::Shape,
+    bindings::Sqlite, directory::Shape,
 };
 use gesta_host::{BUILD_RETRY, HostError, Object, PullRequest, PullStep, RunState, RunStatus};
 use gesta_memory::{Bounds, Explorer, JournalEntry, Limits, Memory, SqliteConn};
@@ -28,15 +28,15 @@ impl Handler for LateCopies {
 }
 
 /// A database only the late build binds: the older one cannot name the lane to it.
-const APART: Binding<D1> = Binding::new("APART");
+const APART: Binding<Sqlite> = Binding::new("APART");
 
 /// [`jars::Rows`], added late, in a database of its own.
 struct LateApart;
 
 impl Projection for LateApart {
     const NAME: &'static str = "LateApart";
-    type Database = D1;
-    const DATABASE: Binding<D1> = APART;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = APART;
 }
 
 impl ProjectionOf<Jar> for LateApart {

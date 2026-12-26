@@ -15,7 +15,7 @@ import tomllib
 from urllib.parse import urlsplit
 
 from release import ENGINE, ROOT, engine_requirement, packages
-from state_graph import CLIENT, PROVIDER, check_graph
+from state_graph import CLIENT, DEPLOY, MIGRATIONS, NAMED, PROVIDER, check_graph
 
 
 class Registry(BaseHTTPRequestHandler):
@@ -51,11 +51,32 @@ class Registry(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-class Inventory(BaseHTTPRequestHandler):
-    """A remote-only stage. No Worker or account is needed to run the URL binary."""
-
+class Endpoint(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def reply(self, value):
+        data = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Projection(Endpoint):
+    status = {"stopped": 0, "lanes": []}
+
+    def do_GET(self):
+        if self.path != "/_gesta/projection/Example":
+            return self.send_error(404)
+        if self.headers.get("Authorization") != "Bearer rehearsal":
+            return self.send_error(401)
+        self.reply(self.status)
+
+
+class Inventory(Endpoint):
+    """A remote-only stage. No Worker or account is needed to run the URL binary."""
 
     def do_GET(self):
         path = urlsplit(self.path).path
@@ -69,12 +90,7 @@ class Inventory(BaseHTTPRequestHandler):
             reply = {"rows": 2, "holder": None, "expires_at": None, "moved": None}
         else:
             return self.send_error(404)
-        data = json.dumps(reply).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.reply(reply)
 
 
 @contextmanager
@@ -118,7 +134,7 @@ def standalone(work, workspace, env, provider_source, dev):
             f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\nrust-version="{minimum}"\n'
             '[workspace]\n[dependencies]\n' + dependencies)
         shutil.copyfile(ROOT / "scripts" / source, src / "main.rs")
-        if source == "local_provider.rs":
+        if root in (PROVIDER, NAMED):
             shutil.copytree(provider_source / "tests/support", src / "support")
         print(f"Building standalone {name}", flush=True)
         subprocess.run(["cargo", "build"], cwd=project, env=build_env, check=True)
@@ -126,10 +142,20 @@ def standalone(work, workspace, env, provider_source, dev):
             check_graph(root, project, build_env)
         return Path(build_env["CARGO_TARGET_DIR"]) / "debug" / name
 
-    local = build("local-provider", "local_provider.rs",
-                  f'{ENGINE}="{engine}"\n{PROVIDER}="={version}"\ngesta-core="={version}"\n'
-                  'base64="0.23"\nfutures-util="0.3"\nserde_json="1"\npollster="1"\n', PROVIDER)
+    account = (runtime + f'{ENGINE}="{engine}"\n{PROVIDER}="={version}"\n{MIGRATIONS}="={version}"\n'
+               'base64="0.23"\nfutures-util="0.3"\nserde_json="1"\npollster="1"\n')
+    local = build("local-provider", "local_provider.rs", account, PROVIDER)
     subprocess.run([local], cwd=work / "local-provider", env=env, check=True)
+    subprocess.run([local, "dev", "--stage", "check", "--render-only"],
+                   cwd=work / "local-provider", env=env, check=True)
+    named = build("named-state", "named_state.rs", account + f'{NAMED}="={version}"\n', NAMED)
+    subprocess.run([named], cwd=work / "named-state", env=env, check=True)
+    admin = build("portable-admin", "portable_admin.rs", runtime + f'{DEPLOY}="={version}"\n', DEPLOY)
+    with serving(Projection) as service:
+        status = subprocess.check_output([admin, "projection", "status", "Example", "--url", service.url],
+                                         cwd=work / "portable-admin", env=env | {"GESTA_ADMIN": "rehearsal"})
+        if json.loads(status) != Projection.status:
+            raise ValueError("portable admin did not report the explicit endpoint's projection")
     url = build("url-state", "url_state.rs", runtime +
                 f'{ENGINE}="{engine}"\n{CLIENT}="={version}"\n[features]\nlegacy=[]\n', CLIENT)
     with serving(Inventory) as service:
@@ -210,7 +236,7 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--staged", type=Path)
     source.add_argument("--published", action="store_true")
-    parser.add_argument("--dev", action="store_true", help="also run both Workers locally")
+    parser.add_argument("--dev", action="store_true", help="also run the counter, first project and state Worker locally")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gesta-consumer-") as temp:
         consumer(Path(temp).resolve(), args.staged, args.dev)

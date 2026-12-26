@@ -16,7 +16,7 @@ at once, without rewriting any of them.
 ```
 
 Each person or account whose data is sealed gets a data key of its own. The vault's root key wraps
-every data key. It is a `Binding<StoreSecret>`: the Worker reads it from a Worker secret or from
+every data key. It is a `Binding<Secret>`. The Worker reads it from a Worker secret or from
 Secrets Store, and stories need no value, since the memory runtime derives one from its name.
 
 ## Declare the vault

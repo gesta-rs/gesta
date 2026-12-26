@@ -179,7 +179,8 @@ impl PolicyOf<CounterV1> for Relay {
     }
 }
 
-const ARCHIVE: gesta_core::Binding<gesta_core::bindings::R2> = gesta_core::Binding::new("ARCHIVE");
+const ARCHIVE: gesta_core::Binding<gesta_core::bindings::BlobStore> =
+    gesta_core::Binding::new("ARCHIVE");
 
 fn relayed() -> Model {
     Model::builder("Test")

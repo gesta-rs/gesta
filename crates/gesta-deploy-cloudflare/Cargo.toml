@@ -1,0 +1,27 @@
+[package]
+name = "gesta-deploy-cloudflare"
+description = "Deploy and administer Gesta models on Cloudflare Workers and Durable Objects."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://gesta-rs.github.io/gesta/api/gesta_deploy_cloudflare/"
+publish = true
+
+[dependencies]
+gesta-core = { workspace = true }
+gesta-deploy = { workspace = true }
+gesta-iac = { workspace = true }
+gesta-iac-cloudflare = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+gesta-sqlite-migrations = { workspace = true }
+tempfile = "3"
+pollster = { workspace = true }

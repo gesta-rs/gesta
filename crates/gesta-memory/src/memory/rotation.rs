@@ -272,16 +272,16 @@ impl Memory {
 
 #[cfg(test)]
 mod tests {
-    use gesta_core::{Address, Binding, Vault, bindings::StoreSecret};
+    use gesta_core::{Address, Binding, Vault, bindings::Secret};
     use gesta_host::{KeyAnswer, SqlValue};
 
     use super::*;
     use crate::Crash;
 
-    const A: Binding<StoreSecret> = Binding::new("ROOT_A");
-    const B: Binding<StoreSecret> = Binding::new("ROOT_B");
+    const A: Binding<Secret> = Binding::new("ROOT_A");
+    const B: Binding<Secret> = Binding::new("ROOT_B");
 
-    fn model(root: Binding<StoreSecret>, older: &[Binding<StoreSecret>]) -> Model {
+    fn model(root: Binding<Secret>, older: &[Binding<Secret>]) -> Model {
         let vault = Vault::root(root).older(older.iter().copied());
         Model::builder("Test").vault(vault).build().unwrap()
     }

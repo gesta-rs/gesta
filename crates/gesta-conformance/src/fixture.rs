@@ -39,7 +39,7 @@ pub use profile::VAULT_ROOT;
 use gesta_core::{
     Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handler, Handles, Keys, Model,
     ObjectKind, Policy, PolicyOf, Rewrite, Rewritten, Steps, Stored, Vault, View, ViewOf, When,
-    bindings::{Binding, R2},
+    bindings::{Binding, BlobStore},
     saga,
 };
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 pub const MODEL: &str = "Conformance";
 
 /// Where old history goes.
-pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+pub const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 
 /// The handler projection of every ledger event: the platform's `HttpHandler` posts each
 /// batch of [`RECORDED_BATCH`] entries at most to [`RECORDER_URL`].

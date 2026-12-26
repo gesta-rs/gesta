@@ -12,6 +12,9 @@ members = [
     "crates/gesta-cloudflare",
     "crates/gesta-client",
     "crates/gesta-iac-cloudflare",
+    "crates/gesta-deploy",
+    "crates/gesta-deploy-cloudflare",
+    "crates/gesta-sqlite-migrations",
     "crates/gesta-state",
     "crates/gesta-state-client",
     "crates/gesta-state-cloudflare",
@@ -27,7 +30,7 @@ members = [
 exclude = ["examples/first-project", "spikes"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
@@ -35,18 +38,21 @@ repository = "https://github.com/gesta-rs/gesta"
 publish = false
 
 [workspace.dependencies]
-gesta-core = { path = "crates/gesta-core", version = "=0.5.1" }
-gesta-macros = { path = "crates/gesta-macros", version = "=0.5.1" }
-gesta-host = { path = "crates/gesta-host", version = "=0.5.1" }
-gesta-memory = { path = "crates/gesta-memory", version = "=0.5.1" }
-gesta-conformance = { path = "crates/gesta-conformance", version = "=0.5.1" }
-gesta-cloudflare = { path = "crates/gesta-cloudflare", version = "=0.5.1" }
-gesta-client = { path = "crates/gesta-client", version = "=0.5.1" }
-gesta-iac = "0.4.0"
-gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare", version = "=0.5.1" }
-gesta-state = { path = "crates/gesta-state", version = "=0.5.1" }
-gesta-state-client = { path = "crates/gesta-state-client", version = "=0.5.1" }
-gesta-state-cloudflare = { path = "crates/gesta-state-cloudflare", version = "=0.5.1" }
+gesta-core = { path = "crates/gesta-core", version = "=0.6.0" }
+gesta-macros = { path = "crates/gesta-macros", version = "=0.6.0" }
+gesta-host = { path = "crates/gesta-host", version = "=0.6.0" }
+gesta-memory = { path = "crates/gesta-memory", version = "=0.6.0" }
+gesta-conformance = { path = "crates/gesta-conformance", version = "=0.6.0" }
+gesta-cloudflare = { path = "crates/gesta-cloudflare", version = "=0.6.0" }
+gesta-client = { path = "crates/gesta-client", version = "=0.6.0" }
+gesta-iac = "0.4.1"
+gesta-deploy = { path = "crates/gesta-deploy", version = "=0.6.0" }
+gesta-deploy-cloudflare = { path = "crates/gesta-deploy-cloudflare", version = "=0.6.0" }
+gesta-sqlite-migrations = { path = "crates/gesta-sqlite-migrations", version = "=0.6.0" }
+gesta-iac-cloudflare = { path = "crates/gesta-iac-cloudflare", version = "=0.6.0" }
+gesta-state = { path = "crates/gesta-state", version = "=0.6.0" }
+gesta-state-client = { path = "crates/gesta-state-client", version = "=0.6.0" }
+gesta-state-cloudflare = { path = "crates/gesta-state-cloudflare", version = "=0.6.0" }
 bank-domain = { path = "examples/bank/bank-domain" }
 # Cloudflare Workers SDK: keep `worker` and the installed `worker-build` on the same minor version.
 worker = { version = "0.9.0", features = ["d1", "queue"] }

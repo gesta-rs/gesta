@@ -7,7 +7,7 @@ mod coins;
 use coins::*;
 use gesta_core::{
     Binding, Compaction, Envelope, Json, Model, Projection, ProjectionOf, RollUp, SendMeta, Sql,
-    bindings::D1,
+    bindings::Sqlite,
 };
 use gesta_host::{
     CommandRequest, CommandResponse, DecisionPlan, Finished, Hold, HostError, InstanceRead, Limits,
@@ -304,8 +304,8 @@ struct Ledger;
 
 impl Projection for Ledger {
     const NAME: &'static str = "Ledger";
-    type Database = D1;
-    const DATABASE: Binding<D1> = Binding::new("DB");
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = Binding::new("DB");
     const SETUP: &'static [&'static str] =
         &["CREATE TABLE IF NOT EXISTS entries (pot TEXT NOT NULL)"];
 }

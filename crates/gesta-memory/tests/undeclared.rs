@@ -11,7 +11,7 @@ use gesta_core::{
     Address, Aggregate, Binding, Cx, Effects, Envelope, Handler, Handles, Json, Keys, Model,
     ModelBuilder, ObjectKind, Policy, PolicyOf, Projection, ProjectionOf, RecallOf, Recalled,
     Rewrite, RewriteDone, RewriteFailure, RewriteOf, Rewritten, Sql, Steps, Stored, StreamId, View,
-    ViewOf, When, bindings::D1,
+    ViewOf, When, bindings::Sqlite,
 };
 use gesta_host::{
     BUILD_RETRY, Cursor, HostError, RewriteRequest, RewriteResponse, RunState, SqlValue,
@@ -32,15 +32,15 @@ impl Handler for LateCopies {
 }
 
 /// A database only the late build binds: the older one cannot name the lane to it.
-const APART: Binding<D1> = Binding::new("APART");
+const APART: Binding<Sqlite> = Binding::new("APART");
 
 /// [`jars::Rows`], added late, in a database of its own.
 struct LateApart;
 
 impl Projection for LateApart {
     const NAME: &'static str = "LateApart";
-    type Database = D1;
-    const DATABASE: Binding<D1> = APART;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = APART;
 }
 
 impl ProjectionOf<Jar> for LateApart {
@@ -964,8 +964,8 @@ struct Secrets<const BUG: bool>;
 
 impl<const BUG: bool> Projection for Secrets<BUG> {
     const NAME: &'static str = "Secrets";
-    type Database = D1;
-    const DATABASE: Binding<D1> = jars::DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = jars::DB;
 }
 
 fn secret(event: Option<&Envelope<Jarred>>) -> i64 {

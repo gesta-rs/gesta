@@ -41,7 +41,7 @@ A command that legitimately makes a huge commit is better split into several com
 
 ## Archiving
 
-A model archives when it names an R2 binding:
+A model declares its archive with a `Binding<BlobStore>`:
 
 ```rust snippet="examples/bank/bank-domain/src/lib.rs#archive-binding"
 ```

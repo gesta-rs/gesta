@@ -6,9 +6,9 @@
 
 use gesta_core::{
     Address, Command, CommandIdError, Cx, DefinitionError, Effects, Envelope, Event, Handles, Json,
-    Keys, Migration, Millis, Model, Policy, PolicyOf, Projection, ProjectionOf, Queued, SendMeta,
-    Sql, Statement, StreamId, View, ViewOf, aggregate,
-    bindings::{Binding, D1, Queue, R2},
+    Keys, Millis, Model, Policy, PolicyOf, Projection, ProjectionOf, Queued, SendMeta, Sql,
+    Statement, StreamId, View, ViewOf, aggregate,
+    bindings::{Binding, BlobStore, Queue, Sqlite},
     check_command_id, derive_id,
 };
 use gesta_host::{
@@ -16,6 +16,7 @@ use gesta_host::{
     watch::{Cursor, Frame, Mode},
 };
 use gesta_memory::{Faults, Memory, Story};
+use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -27,12 +28,12 @@ use OrderEvent::Placed;
 // ---------------------------------------------------------------------------------------------
 
 // ANCHOR: bindings
-/// The D1 database the `StockTable` projection writes to.
-pub const WAREHOUSE: Binding<D1> = Binding::new("WAREHOUSE");
+/// The SQLite database the `StockTable` projection writes to.
+pub const WAREHOUSE: Binding<Sqlite> = Binding::new("WAREHOUSE");
 /// The queue `LowStock` sends restock requests to.
 pub const RESTOCK: Binding<Queue<Restock>> = Binding::new("RESTOCK");
-/// The R2 bucket old history is archived to.
-pub const ARCHIVE: Binding<R2> = Binding::new("ARCHIVE");
+/// The blob store for archived history.
+pub const ARCHIVE: Binding<BlobStore> = Binding::new("ARCHIVE");
 // ANCHOR_END: bindings
 
 // ---------------------------------------------------------------------------------------------
@@ -315,8 +316,8 @@ pub struct StockTable;
 
 impl Projection for StockTable {
     const NAME: &'static str = "StockTable";
-    type Database = D1;
-    const DATABASE: Binding<D1> = WAREHOUSE;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = WAREHOUSE;
 }
 
 impl ProjectionOf<Item> for StockTable {
@@ -797,9 +798,10 @@ fn a_consumer_derives_its_command_ids_from_the_message_id() {
 fn the_model_lists_the_bindings_it_needs() {
     // ANCHOR: required-bindings
     assert_eq!(
-        serde_json::to_value(model().bindings()).unwrap(),
+        serde_json::to_value(model().manifest().bindings).unwrap(),
         json!([
             { "name": "ARCHIVE", "kind": "r2", "used_by": ["the history archive"] },
+            { "name": "GESTA_TOKEN_KEY", "kind": "store_secret", "used_by": ["consistency tokens"] },
             { "name": "RESTOCK", "kind": "queue", "used_by": ["policy LowStock"] },
             { "name": "WAREHOUSE", "kind": "d1", "used_by": ["projection StockTable"] },
         ])
@@ -818,13 +820,17 @@ fn one_name_binds_one_kind_of_resource() {
         .projection::<StockTable>(|p| p.of::<Item>())
         .build()
         .unwrap_err();
-    assert_eq!(errors[0].to_string(), "binding WAREHOUSE is used as a queue and as a D1 database");
+    assert_eq!(
+        errors[0].to_string(),
+        "binding WAREHOUSE is used as a queue and as a SQLite database"
+    );
     // ANCHOR_END: binding-conflict
 }
 
 mod infra {
+    use gesta_deploy_cloudflare::DomainWorker;
     use gesta_iac::{Stack, StageId};
-    use gesta_iac_cloudflare::{Bundle, D1Database, DomainWorker, Module, Queue, R2Bucket};
+    use gesta_iac_cloudflare::{Bundle, D1Database, Module, Queue, R2Bucket};
 
     use super::{ARCHIVE, MIGRATIONS, RESTOCK, WAREHOUSE, model};
 
@@ -872,7 +878,9 @@ mod infra {
             .add(&mut stack, "api");
         assert_eq!(
             stack.errors(),
-            ["api: binding ARCHIVE must be a R2 bucket (the history archive)"]
+            [
+                "api: binding ARCHIVE must be a R2 bucket (the history archive); bind it with .r2(..)"
+            ]
         );
 
         // Everything bound: no errors.
@@ -1339,7 +1347,8 @@ mod erasure {
 
     use gesta_core::{
         Aggregate, Binding, Cx, Envelope, Event, Handles, Keys, Model, ObjectKind, Projection,
-        ProjectionOf, RewriteDone, RewriteFailure, RewriteOf, Sql, Steps, When, bindings::D1, saga,
+        ProjectionOf, RewriteDone, RewriteFailure, RewriteOf, Sql, Steps, When, bindings::Sqlite,
+        saga,
     };
     use serde::{Deserialize, Serialize};
 
@@ -1387,7 +1396,7 @@ mod erasure {
     named!(Member, Join);
     named!(Request, Erase);
 
-    const DB: Binding<D1> = Binding::new("DB");
+    const DB: Binding<Sqlite> = Binding::new("DB");
 
     thread_local! {
         /// Whether [`Directory`]'s bug is still there.
@@ -1399,8 +1408,8 @@ mod erasure {
 
     impl Projection for Directory {
         const NAME: &'static str = "Directory";
-        type Database = D1;
-        const DATABASE: Binding<D1> = DB;
+        type Database = Sqlite;
+        const DATABASE: Binding<Sqlite> = DB;
     }
 
     impl ProjectionOf<Member> for Directory {

@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Binding;
 use crate::address::MAX_OBJECT_NAME_LEN;
-use crate::bindings::StoreSecret;
+use crate::bindings::Secret;
 use crate::json::Json;
 
 /// The sentinel's one key.
@@ -158,12 +158,12 @@ pub struct Vault {
 
 impl Vault {
     /// The root key bound as `binding` wraps every new data key.
-    pub fn root(binding: Binding<StoreSecret>) -> Self {
+    pub fn root(binding: Binding<Secret>) -> Self {
         Self { root: binding.name(), older: Vec::new() }
     }
 
     /// Roots that wrapped keys before the current one: they unwrap, and never wrap.
-    pub fn older(mut self, bindings: impl IntoIterator<Item = Binding<StoreSecret>>) -> Self {
+    pub fn older(mut self, bindings: impl IntoIterator<Item = Binding<Secret>>) -> Self {
         self.older.extend(bindings.into_iter().map(|b| b.name()));
         self
     }

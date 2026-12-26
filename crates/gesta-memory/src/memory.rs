@@ -8,8 +8,8 @@ use std::{
 };
 
 use gesta_core::{
-    Address, BindingKind, Control, Dialect, Joiner, Json, Message, Migration, Millis, Model,
-    ObjectKind, Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
+    Address, BindingKind, Control, Dialect, Joiner, Json, Message, Millis, Model, ObjectKind,
+    Queued, SendMeta, SqlArg, Statement, StoredEvent, StreamId, Target,
 };
 use gesta_host::{
     Applied, Archive, ArchiveError, CaughtUp, CommandRequest, CommandResponse, CompactStep,
@@ -26,6 +26,7 @@ use gesta_host::{
     reveal::Answer,
     vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
 };
+use gesta_sqlite_migrations::Migration;
 use sha2::{Digest, Sha256};
 
 mod decide;
@@ -2108,11 +2109,11 @@ impl Inner {
             Some(Target::Binding { kind: BindingKind::Queue, name }) => {
                 self.deliver_to_queue(from, &name, lane)
             }
-            Some(Target::Binding { kind: BindingKind::D1, name }) => {
+            Some(Target::Binding { kind: BindingKind::Sql(Dialect::Sqlite), name }) => {
                 let schema = Schema { dialect: Dialect::Sqlite, setup: model.setup(&name) };
                 self.deliver_to_d1(&name, &schema, lane)
             }
-            Some(Target::Binding { kind: BindingKind::Hyperdrive, name }) => {
+            Some(Target::Binding { kind: BindingKind::Sql(Dialect::Postgres), name }) => {
                 let schema = Schema { dialect: Dialect::Postgres, setup: model.setup(&name) };
                 self.deliver_to_postgres(&name, &schema, lane)
             }
@@ -2196,9 +2197,12 @@ impl Inner {
         Ok(&store.db)
     }
 
-    /// Whether binding `name` is a Postgres database (a Hyperdrive config).
+    /// Whether binding `name` is a Postgres database.
     fn is_postgres(&self, name: &str) -> bool {
-        self.model.bindings().iter().any(|b| b.name == name && b.kind == BindingKind::Hyperdrive)
+        self.model
+            .bindings()
+            .iter()
+            .any(|b| b.name == name && b.kind == BindingKind::Sql(Dialect::Postgres))
     }
 
     /// A handler projection's lane, to the handlers [`Memory::with_handlers`] gave, or into

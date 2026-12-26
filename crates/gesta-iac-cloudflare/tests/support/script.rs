@@ -4,12 +4,12 @@
 //! [`POSTGRES`]: a Hyperdrive config a Worker binds, changed in place, then renamed. And
 //! [`EDGE`]: a KV namespace a Worker binds, and a route and a custom domain that point at it.
 
-use gesta_core::Migration;
 use gesta_iac::{Secret, Stack};
 use gesta_iac_cloudflare::{
     Caching, ConsumerSettings, CustomDomain, D1Database, Hyperdrive, KvNamespace, Module, Queue,
     QueueConsumer, QueueSettings, R2Bucket, Route, SecretsStore, StoreSecret, WorkerScript,
 };
+use gesta_sqlite_migrations::Migration;
 
 use super::{World, run};
 

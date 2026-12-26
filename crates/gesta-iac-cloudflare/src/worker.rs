@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gesta_core::VaultManifest;
-use gesta_core::bindings::{D1, Postgres, R2, StoreSecret as StoreSecretKind};
+use futures_util::future::LocalBoxFuture;
 use gesta_iac::{
     Cx, Detail, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
     ProviderError, Resource, Scope, Secret,
@@ -21,7 +20,6 @@ use crate::classes::{
     self, ALIAS_MODULE, ClassChange, ClassRecord, ClassUpload, EXPORTS_REFUSED, Peer,
 };
 use crate::d1::D1Database;
-use crate::names::{AnyQueue, BindingName};
 use crate::queue::Queue;
 use crate::r2::R2Bucket;
 use crate::secrets_store::StoreSecret;
@@ -42,7 +40,8 @@ pub fn content_type(name: &str) -> &'static str {
     }
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+/// The lowercase SHA-256 fingerprint used for Worker modules and provisioning ids.
+pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -152,7 +151,7 @@ pub enum Binding {
         /// The immutable identity, distinct from a name which can be reused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_id: Option<Input<String>>,
-        /// A model checks that signing and wrapping use different secrets.
+        /// Optional fingerprint of the value for deployment checks, never uploaded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value_sha256: Option<Input<String>>,
     },
@@ -263,26 +262,14 @@ pub struct WorkerScript {
     /// its next step ([`WorkerScript::rename_class`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub class_changes: Vec<ClassChange>,
-    /// [`crate::DomainWorker`] requires a signing secret for consistency tokens, even for
-    /// models without a vault. Other scripts need none.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub signed_tokens: bool,
     /// Serve the script at `https://{name}.{account subdomain}.workers.dev`.
     #[serde(default)]
     pub workers_dev: bool,
     #[serde(default)]
     pub observability: bool,
-    /// The bindings of a model's vault ([`crate::DomainWorker`] sets them from its manifest). A
-    /// deploy that binds a new value to the root is refused unless the old value stays bound to
-    /// one of the older roots: keys wrapped by the old root would never unwrap again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault: Option<VaultManifest>,
-    /// The model whose vault this script serves.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_model: Option<String>,
-    /// The rotation to check before removing older bindings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_retirement: Option<crate::Retirement>,
+    /// Target-owned deployment requirements. These fields stay in state, never in the upload.
+    #[serde(flatten)]
+    pub policy: serde_json::Map<String, Json>,
 }
 
 impl Resource for WorkerScript {
@@ -294,14 +281,9 @@ impl Resource for WorkerScript {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerScriptAttrs {
     pub name: String,
-    /// The deployed vault's model and Cloudflare namespace, pinned at provisioning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vault_namespace: Option<String>,
-    /// Last completed epoch used to retire a root.
-    #[serde(default, skip_serializing_if = "no_retirements")]
-    pub vault_epoch: u64,
+    /// Deployment evidence recorded by the Worker guard.
+    #[serde(flatten)]
+    pub policy: serde_json::Map<String, Json>,
     /// The Worker's id: a Worker made again under the name has another. A row written before
     /// 0.3 has none until its next upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,10 +332,6 @@ pub struct WorkerScriptAttrs {
     pub observability: bool,
     #[serde(default)]
     pub workers_dev: bool,
-}
-
-fn no_retirements(epoch: &u64) -> bool {
-    *epoch == 0
 }
 
 /// A binding as the account reports it: what it points at, but never a secret's value.
@@ -413,12 +391,9 @@ impl WorkerScript {
             bindings: Vec::new(),
             durable_object_classes: Vec::new(),
             class_changes: Vec::new(),
-            signed_tokens: false,
             workers_dev: false,
             observability: true,
-            vault: None,
-            vault_model: None,
-            vault_retirement: None,
+            policy: Default::default(),
         }
     }
 
@@ -563,37 +538,34 @@ impl WorkerScript {
     }
 
     #[must_use]
-    pub fn d1(mut self, binding: impl BindingName<D1>, database: &Handle<D1Database>) -> Self {
+    pub fn d1(mut self, binding: impl Into<String>, database: &Handle<D1Database>) -> Self {
         self.bindings
-            .push(Binding::D1 { name: binding.into_name(), database_id: database.output("id") });
+            .push(Binding::D1 { name: binding.into(), database_id: database.output("id") });
         self
     }
 
     #[must_use]
-    pub fn queue(mut self, binding: impl BindingName<AnyQueue>, queue: &Handle<Queue>) -> Self {
+    pub fn queue(mut self, binding: impl Into<String>, queue: &Handle<Queue>) -> Self {
         self.bindings
-            .push(Binding::Queue { name: binding.into_name(), queue_name: queue.output("name") });
+            .push(Binding::Queue { name: binding.into(), queue_name: queue.output("name") });
         self
     }
 
     #[must_use]
-    pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
+    pub fn r2(mut self, binding: impl Into<String>, bucket: &Handle<R2Bucket>) -> Self {
         self.bindings
-            .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
+            .push(Binding::R2 { name: binding.into(), bucket_name: bucket.output("name") });
         self
     }
 
-    /// Bind a [`Hyperdrive`](crate::Hyperdrive) config: a projection on a `Binding<Postgres>`
-    /// of this name reaches its database through it. The binding names the config by id, which
-    /// an update never changes, so a new password or caching leaves the Worker alone.
+    /// Bind a [`Hyperdrive`](crate::Hyperdrive) config by its stable id.
     #[must_use]
     pub fn hyperdrive(
         mut self,
-        binding: impl BindingName<Postgres>,
+        binding: impl Into<String>,
         config: &Handle<crate::Hyperdrive>,
     ) -> Self {
-        self.bindings
-            .push(Binding::Hyperdrive { name: binding.into_name(), id: config.output("id") });
+        self.bindings.push(Binding::Hyperdrive { name: binding.into(), id: config.output("id") });
         self
     }
 
@@ -612,16 +584,15 @@ impl WorkerScript {
         self
     }
 
-    /// Bind a secret from the account's Secrets Store. The Worker reads it with
-    /// `gesta_cloudflare::secret(&env, BINDING).await`.
+    /// Bind a secret from the account's Secrets Store.
     #[must_use]
     pub fn store_secret(
         mut self,
-        binding: impl BindingName<StoreSecretKind>,
+        binding: impl Into<String>,
         secret: &Handle<StoreSecret>,
     ) -> Self {
         self.bindings.push(Binding::StoreSecret {
-            name: binding.into_name(),
+            name: binding.into(),
             store_id: secret.output("store_id"),
             secret_name: secret.output("name"),
             secret_id: Some(secret.output("id")),
@@ -663,6 +634,80 @@ fn sorted(items: &[String]) -> Vec<String> {
     let mut items = items.to_vec();
     items.sort();
     items
+}
+
+/// A target can require checks before a deployment and record evidence in the same Worker row.
+/// Called only for Workers carrying target fields. The provider owns all account writes.
+pub trait WorkerGuard {
+    /// Validate the desired inputs, deferring references only while planning.
+    fn validate(&self, script: &WorkerScript, resolved: bool) -> Result<(), String>;
+
+    /// Validate one stored copy and any transition from it. Only an update with a successful
+    /// baseline will pass this copy to `prepare` for a live check.
+    fn transition(
+        &self,
+        stored: &WorkerScript,
+        attrs: Option<&WorkerScriptAttrs>,
+        desired: Option<&WorkerScript>,
+        resolved: bool,
+        baseline: bool,
+    ) -> Result<(), String>;
+
+    /// Check the claimed Worker before uploading a version.
+    fn prepare<'a>(
+        &'a self,
+        deployment: WorkerDeployment<'a>,
+    ) -> LocalBoxFuture<'a, Result<WorkerApproval, ProviderError>>;
+
+    /// Refresh the target's evidence from a serving version, on read and after upload.
+    fn observe(
+        &self,
+        script: &WorkerScript,
+        policy: &mut serde_json::Map<String, Json>,
+        settings: &Json,
+        live_classes: &[String],
+    ) -> Result<(), ProviderError>;
+}
+
+/// The inputs, class plan and account observations a guard can inspect.
+#[non_exhaustive]
+pub struct WorkerDeployment<'a> {
+    pub cx: &'a Cx,
+    pub script: &'a WorkerScript,
+    pub prior: Option<&'a Prior<'a, WorkerScript>>,
+    pub settings: Option<&'a Json>,
+    pub classes: &'a ClassUpload,
+    pub name: &'a str,
+    pub workers_dev: bool,
+    provider: &'a WorkerScripts,
+}
+
+impl WorkerDeployment<'_> {
+    /// Resolve the current endpoint from the account, not from user-supplied props.
+    pub async fn url(&self) -> Result<String, ProviderError> {
+        if !self.workers_dev {
+            return Err(ProviderError::new("the Worker has no active workers.dev route"));
+        }
+        Ok(self.provider.url(self.name).await?)
+    }
+
+    /// Check a name against its immutable Secrets Store id without reading its value.
+    pub async fn secret_matches(&self, store: &str, id: &str, name: &str) -> bool {
+        let request = Request::get(format!("/secrets_store/stores/{store}/secrets/{id}"));
+        self.provider.api.call(&request).await.is_ok_and(|resource| {
+            resource.get("id").and_then(Json::as_str) == Some(id)
+                && resource.get("name").and_then(Json::as_str) == Some(name)
+        })
+    }
+}
+
+/// Extra plain-text bindings and evidence for one approved upload.
+#[derive(Default)]
+pub struct WorkerApproval {
+    pub bindings: Vec<(String, String)>,
+    pub policy: serde_json::Map<String, Json>,
+    /// Require a new approval rather than retrying this upload automatically.
+    pub single_use: bool,
 }
 
 /// Creates, updates and deletes [`WorkerScript`]s.
@@ -747,7 +792,7 @@ async fn version_of(api: &Api, name: &str, id: &str) -> Result<Option<Json>, Api
 /// The version the Worker `name` serves, by its latest deployment: its id and what it holds.
 /// None for a Worker with no version, or no Worker. Of a deployment split between versions,
 /// the one with the largest share.
-pub(crate) async fn serving(api: &Api, name: &str) -> Result<Option<(String, Json)>, ApiError> {
+pub async fn serving(api: &Api, name: &str) -> Result<Option<(String, Json)>, ApiError> {
     let request = Request::get(format!("/workers/scripts/{name}/deployments"));
     let deployments = match api.call(&request).await {
         Ok(deployments) => deployments,
@@ -799,6 +844,67 @@ impl OwnedWorker<'_> {
 }
 
 impl WorkerScripts {
+    fn guard(
+        &self,
+        script: &WorkerScript,
+        attrs: Option<&WorkerScriptAttrs>,
+    ) -> Result<Option<&dyn WorkerGuard>, String> {
+        if script.policy.is_empty() && attrs.is_none_or(|a| a.policy.is_empty()) {
+            return Ok(None);
+        }
+        self.api.guard.as_deref().map(Some).ok_or_else(|| {
+            "this Worker requires a deployment guard; install it before managing the Worker".into()
+        })
+    }
+
+    fn check_copy(
+        &self,
+        stored: &WorkerScript,
+        attrs: Option<&WorkerScriptAttrs>,
+        desired: Option<&WorkerScript>,
+        resolved: bool,
+        baseline: bool,
+    ) -> Result<(), String> {
+        if let Some(guard) = self.guard(stored, attrs)? {
+            if desired.is_some_and(|script| script.policy.is_empty()) {
+                return Err("cannot remove a Worker's deployment guard".into());
+            }
+            guard.transition(stored, attrs, desired, resolved, baseline)?;
+        }
+        Ok(())
+    }
+
+    fn check_plan(&self, view: &gesta_iac::Preflight<'_, WorkerScript>) -> Result<(), String> {
+        if let Some(script) = view.desired
+            && let Some(guard) = self.guard(script, None)?
+        {
+            guard.validate(script, view.resolved)?;
+        }
+        let check = |props: &Json, attrs: Option<&Json>, baseline| {
+            let props =
+                WorkerScript::deserialize(props).map_err(|_| "invalid stored Worker props")?;
+            let attrs = attrs
+                .map(WorkerScriptAttrs::deserialize)
+                .transpose()
+                .map_err(|_| "invalid stored Worker attrs")?;
+            self.check_copy(&props, attrs.as_ref(), view.desired, view.resolved, baseline)
+        };
+        if let Some(row) = view.row {
+            let update = matches!(view.operation, gesta_iac::Action::Update);
+            if let Some(prior) = &row.prior {
+                check(&prior.props, Some(&prior.attrs), update)?;
+            }
+            check(&row.props, row.attrs.as_ref(), update && row.prior.is_none())?;
+            for old in &row.old {
+                check(&old.props, old.attrs.as_ref(), false)?;
+            }
+        }
+        if let Some((props, attrs)) = view.listed {
+            check(props, Some(attrs), false)?;
+        }
+        Ok(())
+    }
+
     /// Find a Worker, refusing one with another resource's ownership markers. Workers deployed
     /// before resource tags were introduced must still match the stack and stage.
     pub async fn owned<'a>(
@@ -991,6 +1097,10 @@ impl Provider<WorkerScript> for WorkerScripts {
     /// After the consumers that run it, before what it binds.
     const NUKE_RANK: Option<u8> = Some(1);
 
+    fn preflight(&self, view: &gesta_iac::Preflight<'_, WorkerScript>) -> Option<String> {
+        self.check_plan(view).err()
+    }
+
     /// Workers whose tags name the stage: gesta has tagged every Worker it made.
     async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<WorkerScript>>, ProviderError> {
         let scripts = tagged_scripts(&self.api, scope).await?;
@@ -1007,20 +1117,15 @@ impl Provider<WorkerScript> for WorkerScripts {
                     bindings: Vec::new(),
                     durable_object_classes: Vec::new(),
                     class_changes: Vec::new(),
-                    signed_tokens: false,
                     workers_dev: false,
                     observability: false,
-                    vault: None,
-                    vault_model: None,
-                    vault_retirement: None,
+                    policy: Default::default(),
                 };
                 let attrs = WorkerScriptAttrs {
                     id: s.get("id").and_then(Json::as_str).map(str::to_owned),
                     version_id: None,
                     etag: None,
-                    vault_model: None,
-                    vault_namespace: None,
-                    vault_epoch: 0,
+                    policy: Default::default(),
                     durable_object_classes: Vec::new(),
                     class_records: BTreeMap::new(),
                     aliases: BTreeMap::new(),
@@ -1072,6 +1177,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         props: &WorkerScript,
         attrs: Option<&WorkerScriptAttrs>,
     ) -> Result<Observed<WorkerScriptAttrs>, ProviderError> {
+        self.check_copy(props, attrs, None, false, false).map_err(ProviderError::new)?;
         let Some(seen) = self.observe(cx, props, attrs).await? else {
             return Ok(Observed::Gone);
         };
@@ -1091,16 +1197,16 @@ impl Provider<WorkerScript> for WorkerScripts {
                 binding.target = Some(class.to_owned());
             }
         }
+        let mut policy = attrs.map(|a| a.policy.clone()).unwrap_or_default();
+        if let Some(guard) = self.guard(props, attrs).map_err(ProviderError::new)? {
+            let live = attrs.map_or(&[][..], |a| a.durable_object_classes.as_slice());
+            guard.observe(props, &mut policy, &seen.version, live)?;
+        }
         let found = WorkerScriptAttrs {
             id: seen.id.clone(),
             version_id: seen.version_id.clone(),
             etag: attrs.and_then(|a| a.etag.clone()),
-            vault_model: attrs.and_then(|a| a.vault_model.clone()),
-            vault_namespace: props
-                .vault
-                .as_ref()
-                .and_then(|_| crate::vault::namespace(&seen.version, props)),
-            vault_epoch: attrs.map_or(0, |a| a.vault_epoch),
+            policy,
             durable_object_classes: attrs
                 .map(|a| a.durable_object_classes.clone())
                 .unwrap_or_default(),
@@ -1161,7 +1267,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         if !refused.is_empty() {
             return Some(refused.join("; "));
         }
-        crate::vault::change(news, olds, attrs, false).err()
+        self.check_copy(olds, attrs, Some(news), false, true).err()
     }
 
     async fn reconcile(
@@ -1170,7 +1276,14 @@ impl Provider<WorkerScript> for WorkerScripts {
         news: &WorkerScript,
         prior: Option<Prior<'_, WorkerScript>>,
     ) -> Result<WorkerScriptAttrs, ProviderError> {
-        crate::domain::check_token_keys(news, None).map_err(ProviderError::new)?;
+        let guard = self.guard(news, None).map_err(ProviderError::new)?;
+        if let Some(guard) = guard {
+            guard.validate(news, true).map_err(ProviderError::new)?;
+        }
+        if let Some(prior) = &prior {
+            self.check_copy(prior.props, Some(prior.attrs), Some(news), true, true)
+                .map_err(ProviderError::new)?;
+        }
         let name = news.name.clone().unwrap_or_else(|| cx.physical_name(MAX_SCRIPT_NAME));
         let base = format!("/workers/workers/{name}");
 
@@ -1190,6 +1303,23 @@ impl Provider<WorkerScript> for WorkerScripts {
             Some(seen) => seen,
             None => self.create(cx, &name, news).await?,
         };
+        let approval = match guard {
+            Some(guard) => {
+                guard
+                    .prepare(WorkerDeployment {
+                        cx,
+                        script: news,
+                        prior: prior.as_ref(),
+                        settings: seen.serving(),
+                        classes: &classes,
+                        name: &name,
+                        workers_dev: seen.workers_dev,
+                        provider: self,
+                    })
+                    .await?
+            }
+            None => WorkerApproval::default(),
+        };
         if sorted(&seen.tags) != sorted(&tags(cx)) || seen.observability != news.observability {
             let body = json!({
                 "tags": tags(cx),
@@ -1198,22 +1328,7 @@ impl Provider<WorkerScript> for WorkerScripts {
             self.api.call(&Request::patch(base.clone(), body)).await?;
         }
 
-        // A Worker with no version has no bindings to read: for the vault it is not there yet.
-        let settings = seen.serving();
-        let mut vault_epoch = prior.as_ref().map_or(0, |p| p.attrs.vault_epoch);
-        if let Some(prior) = &prior
-            && let Some(pin) = crate::vault::change(news, prior.props, Some(prior.attrs), true)
-                .map_err(ProviderError::new)?
-        {
-            // The version below drops the roots this retires, so the check comes first, with a
-            // live answer on every try.
-            let settings = settings.ok_or_else(|| ProviderError::new("vault Worker missing"))?;
-            let url = self.url(&name).await?;
-            crate::vault::verify(&self.api, &url, prior, settings, pin).await?;
-            vault_epoch = pin.epoch;
-        }
-
-        let mut bindings = Vec::new();
+        let mut bindings = Vec::with_capacity(news.bindings.len() + approval.bindings.len());
         let mut secrets = Vec::new();
         for binding in &news.bindings {
             if let Some(json) = binding_json(binding, &classes)? {
@@ -1223,7 +1338,12 @@ impl Provider<WorkerScript> for WorkerScripts {
                 secrets.push(name.clone());
             }
         }
-        crate::vault::provision(cx, news, prior.as_ref(), settings, &mut bindings)?;
+        for (name, text) in approval.bindings {
+            if news.bindings.iter().any(|binding| binding.name() == name) {
+                return Err(ProviderError::new("a deployment binding is reserved"));
+            }
+            bindings.push(json!({"type": "plain_text", "name": name, "text": text}));
+        }
         let main_module =
             if classes.aliases.is_empty() { news.main_module.as_str() } else { ALIAS_MODULE };
         let mut modules = Vec::new();
@@ -1263,22 +1383,22 @@ impl Provider<WorkerScript> for WorkerScripts {
         // One request uploads the version and deploys it: Cloudflare applies the `exports` map
         // at the deployment, and checks nothing of a version that is not deployed.
         let request = Request::post(format!("{base}/versions"), version).query("deploy", "true");
-        let uploaded = self.upload(&request, binds_resources).await?;
-        let version_id = uploaded.get("id").and_then(Json::as_str).map(str::to_owned);
-
-        let vault_namespace = match (&news.vault_model, &version_id) {
-            (Some(_), Some(id)) => {
-                let version = version_of(&self.api, &name, id)
-                    .await?
-                    .ok_or_else(|| ProviderError::new("vault Worker missing after upload"))?;
-                crate::vault::namespace(&version, news)
-            }
-            _ => None,
+        let uploaded = if approval.single_use {
+            let mut body = self.api.send_once(&request).await?;
+            body.get_mut("result").map(Json::take).unwrap_or(Json::Null)
+        } else {
+            self.upload(&request, binds_resources).await?
         };
-        if news.vault_model.is_some() && !classes.live.is_empty() && vault_namespace.is_none() {
-            return Err(ProviderError::new(
-                "Cloudflare did not report the model's vault namespace",
-            ));
+        let version_id = uploaded.get("id").and_then(Json::as_str).map(str::to_owned);
+        let mut policy = approval.policy;
+        if let Some(guard) = guard
+            && !policy.is_empty()
+        {
+            let (_, version) = serving(&self.api, &name)
+                .await?
+                .filter(|(id, _)| Some(id) == version_id.as_ref())
+                .ok_or_else(|| ProviderError::new("the uploaded Worker version is not serving"))?;
+            guard.observe(news, &mut policy, &version, &classes.live)?;
         }
 
         // The answer says which tombstones need not be sent again; a transfer is committed once
@@ -1304,9 +1424,7 @@ impl Provider<WorkerScript> for WorkerScripts {
             id: seen.id,
             version_id,
             etag: None,
-            vault_model: news.vault_model.clone(),
-            vault_namespace,
-            vault_epoch,
+            policy,
             durable_object_classes: classes.live,
             class_records: records,
             aliases: classes.aliases,
@@ -1328,6 +1446,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         props: &WorkerScript,
         attrs: Option<&WorkerScriptAttrs>,
     ) -> Result<(), ProviderError> {
+        self.check_copy(props, attrs, None, true, false).map_err(ProviderError::new)?;
         let name = attrs
             .map(|a| a.name.clone())
             .or_else(|| props.name.clone())

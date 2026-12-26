@@ -5,9 +5,9 @@ sidebar:
   order: 5
 ---
 
-A projection keeps tables in a D1 database from events. A view answers one key at a time; a
-projection's tables can be listed, filtered and joined. The same projection can write to Postgres
-instead, and a handler projection writes to any other store:
+A projection updates tables from events. A view answers one key at a time. You can list, filter
+and join a projection's tables. This example uses SQLite, deployed to D1 on Cloudflare.
+For Postgres SQL and handlers that write to other stores, see
 [External projections](/concepts/external-projections/).
 
 ## Define a projection
@@ -15,8 +15,8 @@ instead, and a handler projection writes to any other store:
 ```rust snippet="website/snippets/tests/concepts.rs#projection"
 ```
 
-`Projection` names the projection and the database it writes to: its kind (`type Database = D1`)
-and a `Binding<D1>` ([Bindings](/concepts/bindings/)). `ProjectionOf<A>::project` turns one event into SQL statements
+`Projection` names the projection and declares the SQL dialect with `type Database = Sqlite`
+and a `Binding<Sqlite>` ([Bindings](/concepts/bindings/)). `ProjectionOf<A>::project` turns one event into SQL statements
 with `sql.exec(sql, params)`, or into none if the event does not matter to it. Parameters use `?1`,
 `?2`, … placeholders, and convert from strings, integers, `bool`, `f64` and `Option`.
 
@@ -93,7 +93,8 @@ Worker runs. Each applied migration is recorded by name in `d1_migrations`, the 
 `wrangler d1 migrations apply` uses, so either tool can apply them. A migration's name is a file
 name of ASCII letters, digits, `_`, `-` and `.`, ending in `.sql`.
 
-In a crate, `migrations!` embeds migration files at compile time, from a directory relative to the
+Import `Migration` and `migrations!` from `gesta_sqlite_migrations`. The macro embeds SQL at
+compile time from a directory relative to the
 calling file: `migrations!("../migrations", "0001_stock.sql", "0002_restocks.sql")`. A deployment
 applies them with `D1Database::default().migrations(MIGRATIONS)`
 ([D1 database](/reference/providers/d1-database/)). A migration that was applied cannot change: add

@@ -5,14 +5,15 @@
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Control, Cx, DecisionTag, Effects, Envelope, Event,
-    Group, Handles, Keys, MAX_MARKS, Mark, Member, Message, Migration, Model, Policy, PolicyOf,
-    Projection, ProjectionOf, SendMeta, Span, Sql, Steps, StoredEvent, StreamId, View, ViewOf,
-    bindings::D1, directory::Shape, saga,
+    Group, Handles, Keys, MAX_MARKS, Mark, Member, Message, Model, Policy, PolicyOf, Projection,
+    ProjectionOf, SendMeta, Span, Sql, Steps, StoredEvent, StreamId, View, ViewOf,
+    bindings::Sqlite, directory::Shape, saga,
 };
 use gesta_host::{
     CommandRequest, CommandResponse, DomainExt, HostError, Limits, Note, RunState, Token,
 };
 use gesta_memory::{Bounds, Crash, Explorer, Faults, JournalEntry, Memory};
+use gesta_sqlite_migrations::Migration;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------------------------
@@ -169,7 +170,7 @@ impl Courier {
     }
 }
 
-const DB: Binding<D1> = Binding::new("DB");
+const DB: Binding<Sqlite> = Binding::new("DB");
 
 const MIGRATIONS: &[Migration] = &[Migration {
     name: "0001_tagged.sql",
@@ -182,8 +183,8 @@ struct Tagged;
 
 impl Projection for Tagged {
     const NAME: &'static str = "Tagged";
-    type Database = D1;
-    const DATABASE: Binding<D1> = DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = DB;
 }
 
 impl ProjectionOf<Cell> for Tagged {

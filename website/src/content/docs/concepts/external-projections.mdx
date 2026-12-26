@@ -5,8 +5,8 @@ sidebar:
   order: 19
 ---
 
-A [projection](/concepts/projections/) writes to D1. An external projection writes to a store
-outside Cloudflare's SQLite. The store decides the guarantee:
+The [SQLite example](/concepts/projections/) writes to D1. An external projection writes to
+another store. The delivery guarantee depends on how it writes:
 
 | Tier | Store | Guarantee | Lane |
 |---|---|---|---|
@@ -22,7 +22,7 @@ handler projection, drained by the object's alarm between transactions.
 ```
 
 A Postgres projection is a projection whose `Database` is `Postgres` and whose `DATABASE` is a
-`Binding<Postgres>`, bound to a Hyperdrive config. `project` is the same pure function, run at
+`Binding<Postgres>`. The Cloudflare deployment supplies Hyperdrive. `project` runs at
 commit; its SQL uses Postgres's `$1`, `$2`, … placeholders. Gesta never rewrites a projection's
 SQL.
 

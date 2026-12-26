@@ -4,12 +4,13 @@
 
 A Rust framework for domain-driven backends built with CQRS and event sourcing, running on Cloudflare.
 Each aggregate instance, view key and policy key is a Durable Object with its own SQLite database;
-Workers serve the HTTP API. The Cloudflare provider uses the
-[gesta-iac engine](https://crates.io/crates/gesta-iac) to deploy through the Cloudflare REST API.
+Workers serve the HTTP API. `gesta-deploy-cloudflare` maps a model to Cloudflare resources.
+The generic provider deploys them through the [gesta-iac engine](https://crates.io/crates/gesta-iac)
+and also works without a model.
 Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** Gesta 0.5.0 uses [gesta-iac 0.4.0](https://crates.io/crates/gesta-iac/0.4.0).
-> [Independent infrastructure state](docs/milestones/m27-independent-state.md) passed live verification.
+> **Status: pre-alpha.** [Independent application deployment](docs/milestones/m28-independent-application-deployment.md)
+> passed live verification. Gesta 0.6.0 requires `gesta-iac` 0.4.1.
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 
@@ -20,8 +21,8 @@ crates.io. You don't need a repository checkout or a Cloudflare account.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.5.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.5.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.6.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.6.0/examples/first-project
 cargo test -p first-domain
 ```
 

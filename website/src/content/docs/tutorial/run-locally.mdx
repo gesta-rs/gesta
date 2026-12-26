@@ -40,8 +40,9 @@ projection holds its write ([External projections](/concepts/external-projection
 ```rust snippet="examples/bank/bank-infra/src/main.rs#main"
 ```
 
-`bank-infra` hands the function that declares its stack, `bank`, to a `Runner`, which looks
-secrets up in the environment, then in a `.env` file. That gives it a
+`bank-infra` hands the function that declares its stack, `bank`, to
+`gesta_deploy_cloudflare::Runner`. It looks up secrets in the environment, then in a `.env`
+file. That gives it a
 [command line](/reference/cli/): `plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`,
 `dev`, which this page uses, and `directory seed` and `backfill`, which reach a deployed bank's
 admin routes for [backfill](/concepts/backfill/). `admin_key` names the secret those two send as

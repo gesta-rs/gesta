@@ -1,15 +1,14 @@
 //! `dev`: run a stack's Worker locally under `wrangler dev`, with the bindings the stack declares.
 //!
-//! The stack program runs as for a deploy (so a [`DomainWorker`](crate::DomainWorker) is built),
-//! on a stack that says [`Stack::is_dev`]. From what it declares, `dev` renders
+//! The stack program runs as for a deploy, on a stack that says [`Stack::is_dev`].
+//! From what it declares, `dev` renders
 //! `wrangler.jsonc` into the Worker's directory ([`dev_dir`]: `.gesta/dev/{stage}/` for the
 //! default Worker, `.gesta/dev/{stage}/workers/{fqn}/` for another): the Worker's main module, its Durable Object classes,
 //! D1 databases (with their migrations written out as a `migrations_dir`), queue producers, the
 //! stack's consumers of those queues, R2 buckets, KV namespaces, Secrets Store secrets, Hyperdrive
 //! bindings and vars; Worker secrets that have a value go to `.dev.vars`. A Hyperdrive config's local
 //! connection string ([`Hyperdrive::local`](crate::Hyperdrive::local)) goes to wrangler in its
-//! environment, never to a file. For a model, `dev` makes and keeps any unbound signing key in
-//! `token-key` and vault root in `vault-root`. It then applies the migrations to the local databases,
+//! environment, never to a file. `dev` then applies the migrations to the local databases,
 //! puts each Secrets Store secret's value in the local store (`wrangler secrets-store secret
 //! create`, the value on stdin) and runs `wrangler dev`, with `GESTA_ROW_LOG` on. It relays
 //! wrangler's output unchanged and keeps the rows lines' totals in `rows.json` ([`crate::rows`]).
@@ -26,8 +25,8 @@ use gesta_iac::seal::{KeyWrapper, KeysFn, state_keys};
 use gesta_iac::secrets::{Env, SecretSource, Secrets, SourcesFn};
 use gesta_iac::style::{self, ColorChoice, Role, Styles};
 use gesta_iac::{
-    Declared, Input, Resource, STATE_DIR, Secret, SelectedStore, Stack, StageId, StoreBackend,
-    StoreChoice,
+    Declared, Engine, Input, Resource, ResourceState, STATE_DIR, Secret, SelectedStore, Stack,
+    StageId, StoreBackend, StoreChoice,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as Json, json};
@@ -60,13 +59,6 @@ pub struct DevConfig {
     pub modules: Vec<(String, String)>,
     /// Secrets Store secrets to put in the local store before `wrangler dev` starts.
     pub store_secrets: Vec<LocalStoreSecret>,
-    /// The vault's root binding, when the program binds none: [`write()`] binds a local root,
-    /// made once into `vault-root` under the stage's directory and kept, so local sealed data
-    /// survives restarts.
-    pub local_root: Option<String>,
-    /// [`write()`] makes and keeps a local `GESTA_TOKEN_KEY` in `token-key` when the model's
-    /// Worker has no explicit signer.
-    pub local_token_key: bool,
     /// Per Hyperdrive binding, its local connection string: `wrangler dev` gets it in its
     /// environment ([`local_connection_env`]), so it never touches disk.
     pub hyperdrive: Vec<(String, Secret)>,
@@ -75,11 +67,7 @@ pub struct DevConfig {
 impl std::fmt::Debug for DevConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // `dev_vars` contains the actual Worker secrets.
-        f.debug_struct("DevConfig")
-            .field("config", &self.config)
-            .field("local_root", &self.local_root)
-            .field("local_token_key", &self.local_token_key)
-            .finish_non_exhaustive()
+        f.debug_struct("DevConfig").field("config", &self.config).finish_non_exhaustive()
     }
 }
 
@@ -182,6 +170,32 @@ fn store_id(stack: &Stack, input: &Input<String>) -> Result<String, String> {
 /// Render the local configuration for Worker `worker` (or the stack's only Worker), with paths
 /// under `dir` (absolute, so wrangler can run from anywhere).
 pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConfig, String> {
+    render_with(stack, worker, dir, plain_worker)
+}
+
+/// Add target-specific local bindings to the selected Worker. Receives the stack, the
+/// stack-derived local name (independent of any fixed script name), script and data directory.
+pub type DevBindings = fn(&Stack, &str, WorkerScript, &Path) -> Result<WorkerScript, String>;
+
+fn plain_worker(
+    _: &Stack,
+    _: &str,
+    script: WorkerScript,
+    _: &Path,
+) -> Result<WorkerScript, String> {
+    if !script.policy.is_empty() {
+        return Err("this Worker needs its deployment target's dev bindings".into());
+    }
+    Ok(script)
+}
+
+/// Like [`render`], with the target's local bindings. The target may persist keys under `dir`.
+pub fn render_with(
+    stack: &Stack,
+    worker: Option<&str>,
+    dir: &Path,
+    bindings: DevBindings,
+) -> Result<DevConfig, String> {
     let scripts: Vec<&Declared> =
         stack.resources().iter().filter(|d| d.resource_type == WorkerScript::TYPE).collect();
     let declared = match (worker, scripts.as_slice()) {
@@ -199,9 +213,9 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
             ));
         }
     };
-    let script: WorkerScript = props(declared)?;
-    crate::domain::check_token_keys(&script, Some(stack))?;
     let stage = stack.stage();
+    let local = local_name(stage, &declared.fqn);
+    let script = bindings(stack, &local, props(declared)?, dir)?;
 
     let mut modules = Vec::new();
     let all_files = script.modules.iter().all(|m| matches!(m.source, Source::File { .. }));
@@ -339,15 +353,6 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
         }
     }
 
-    if let Some(model) = &script.vault_model {
-        let namespace = format!("{}-{model}", local_name(stage, &declared.fqn));
-        vars.insert("GESTA_VAULT_NAMESPACE".into(), json!(namespace));
-        // Never certify a pre-existing wrangler directory on first use after an upgrade.
-        if !dir.join("state").exists() || dir.join("vault-indexed").is_file() {
-            vars.insert("GESTA_VAULT_FRESH".into(), json!("1"));
-        }
-    }
-
     let mut consumers = Vec::new();
     for declared_consumer in
         stack.resources().iter().filter(|d| d.resource_type == QueueConsumer::TYPE)
@@ -376,7 +381,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     }
 
     let mut config = json!({
-        "name": script.name.clone().unwrap_or_else(|| local_name(stage, &declared.fqn)),
+        "name": script.name.unwrap_or(local),
         "main": main,
         "compatibility_date": script.compatibility_date,
     });
@@ -411,54 +416,7 @@ pub fn render(stack: &Stack, worker: Option<&str>, dir: &Path) -> Result<DevConf
     if !vars.is_empty() {
         set(&mut config, "vars", Json::Object(vars));
     }
-    let local_root = script
-        .vault
-        .as_ref()
-        .map(|vault| vault.root.clone())
-        .filter(|root| !script.bindings.iter().any(|binding| binding.name() == root));
-    let local_token_key = script.signed_tokens
-        && !script.bindings.iter().any(|binding| binding.name() == crate::domain::TOKEN_KEY);
-    Ok(DevConfig {
-        config,
-        dev_vars,
-        migrations,
-        modules,
-        store_secrets,
-        local_root,
-        local_token_key,
-        hyperdrive,
-    })
-}
-
-/// A local secret for this Worker, made once and kept (32 random bytes in base64url, mode 0600).
-/// Losing `token-key` invalidates outstanding tokens. Losing `vault-root` loses sealed data.
-fn local_key(dir: &Path, file: &str) -> Result<String, String> {
-    use base64::Engine as _;
-    let path = dir.join(file);
-    let read = |path: &Path| {
-        std::fs::read_to_string(path)
-            .map(|text| text.trim().to_owned())
-            .map_err(|e| format!("{}: {e}", path.display()))
-    };
-    if path.exists() {
-        return read(&path);
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("cannot make local {file}: {e}"))?;
-    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(&path) {
-        Ok(mut file) => {
-            writeln!(file, "{key}").map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(key)
-        }
-        // Another `dev` made it first: use theirs.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read(&path),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    Ok(DevConfig { config, dev_vars, migrations, modules, store_secrets, hyperdrive })
 }
 
 /// A `.dev.vars` value: double-quoted, with backslashes, quotes and newlines escaped.
@@ -494,10 +452,6 @@ pub fn dev_dir(cwd: &Path, stack: &Stack, worker: Option<&str>, default: Option<
 pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBuf, String> {
     let io = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
     std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
-    if rendered.config.pointer("/vars/GESTA_VAULT_FRESH").and_then(Json::as_str) == Some("1") {
-        let marker = dir.join("vault-indexed");
-        std::fs::write(&marker, "1").map_err(|e| io(&marker, e))?;
-    }
     let config_path = dir.join("wrangler.jsonc");
     let text = serde_json::to_string_pretty(&rendered.config).map_err(|e| e.to_string())?;
     let header = format!(
@@ -508,30 +462,19 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
     std::fs::write(&config_path, header + &text + "\n").map_err(|e| io(&config_path, e))?;
 
     let vars_path = dir.join(".dev.vars");
-    let root = rendered.local_root.as_ref().map(|_| local_key(dir, "vault-root")).transpose()?;
-    let signer = rendered.local_token_key.then(|| local_key(dir, "token-key")).transpose()?;
-    if rendered.dev_vars.is_empty() && root.is_none() && signer.is_none() {
-        match std::fs::remove_file(&vars_path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(&vars_path, e)),
-            _ => {}
-        }
-    } else {
+    // Recreate the file so stale permissions cannot expose a new secret.
+    match std::fs::remove_file(&vars_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(&vars_path, e)),
+        _ => {}
+    }
+    if !rendered.dev_vars.is_empty() {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&vars_path).map_err(|e| io(&vars_path, e))?;
-        let mut bind = |name: &str, value: &str| {
-            writeln!(file, "{name}={}", dotenv_quote(value)).map_err(|e| io(&vars_path, e))
-        };
         for (name, value) in &rendered.dev_vars {
-            bind(name, value)?;
-        }
-        if let (Some(name), Some(key)) = (&rendered.local_root, root) {
-            bind(name, &key)?;
-        }
-        if let Some(key) = signer {
-            bind(crate::domain::TOKEN_KEY, &key)?;
+            writeln!(file, "{name}={}", dotenv_quote(value)).map_err(|e| io(&vars_path, e))?;
         }
     }
 
@@ -543,7 +486,7 @@ pub fn write(rendered: &DevConfig, stage: &StageId, dir: &Path) -> Result<PathBu
         }
         std::fs::create_dir_all(&path).map_err(|e| io(&path, e))?;
         for file in files {
-            gesta_core::check_migration_name(&file.name)?;
+            gesta_sqlite_migrations::check_migration_name(&file.name)?;
             let target = path.join(&file.name);
             std::fs::write(&target, &file.sql).map_err(|e| io(&target, e))?;
         }
@@ -626,11 +569,7 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 }
 
 /// The command line for a Cloudflare stack: [`gesta_iac::Runner`]'s commands with this
-/// crate's providers, plus `dev`, which looks secrets up through the same sources, and
-/// `directory seed`, `vault inventory`, `vault rotate`, `backfill start|status`,
-/// `rewrite start|status|close` and `projection status|replay|skip`, which reach a deployed
-/// model's admin routes, and `usage`, which reads the account's day against the free plan's
-/// limits.
+/// crate's providers, plus `dev` for local execution and `usage` for account analytics.
 ///
 /// ```ignore
 /// #[tokio::main(flavor = "current_thread")]
@@ -646,8 +585,7 @@ pub struct Runner {
     sources: Option<Box<SourcesFn>>,
     keys: Option<Box<KeysFn>>,
     env_source: bool,
-    admin_key: Option<String>,
-    state: SelectedStore,
+    pub(crate) state: SelectedStore,
     worker: Option<String>,
 }
 
@@ -658,14 +596,12 @@ impl Runner {
             sources: None,
             keys: None,
             env_source: true,
-            admin_key: None,
             state: SelectedStore::new(STATE_DIR),
             worker: None,
         }
     }
 
-    /// The Worker `dev` runs and the admin commands address when `--worker` does not name one:
-    /// for a stack that declares a model Worker beside others (a recorder, a front end).
+    /// The Worker `dev` runs when `--worker` does not name one.
     pub fn worker(mut self, fqn: impl Into<String>) -> Self {
         self.worker = Some(fqn.into());
         self
@@ -695,8 +631,7 @@ impl Runner {
         self
     }
 
-    /// Keys that open the stage's sealed state for every command, `dev` and the admin commands
-    /// included. See [`gesta_iac::Runner::key_wrappers`].
+    /// Keys for every command, including `dev`. See [`gesta_iac::Runner::key_wrappers`].
     pub fn key_wrappers(
         mut self,
         keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
@@ -711,38 +646,74 @@ impl Runner {
         self
     }
 
-    /// The secret the admin commands send as `Authorization: Bearer`. When no source holds
-    /// it, the commands send no key and deploy refuses to retire older vault roots.
-    pub fn admin_key(mut self, secret: impl Into<String>) -> Self {
-        self.admin_key = Some(secret.into());
-        self
+    /// The configured default, before any `--worker` override.
+    pub fn default_worker(&self) -> Option<&str> {
+        self.worker.as_deref()
+    }
+
+    /// Resolve the stage and prepare its secrets without opening a state store.
+    pub async fn stage(&self, stage: Option<&str>) -> Result<(StageId, Secrets), String> {
+        let stage = stage
+            .map(str::to_owned)
+            .or_else(|| std::env::var("GESTA_STAGE").ok())
+            .or_else(|| std::env::var("USER").ok())
+            .ok_or("no stage: pass --stage, or set GESTA_STAGE")?;
+        let stage = StageId::new(&self.stack, stage).map_err(|e| e.to_string())?;
+        let env = self.env_source.then(Env::process);
+        let secrets = Secrets::for_stage(&stage, env, self.sources.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((stage, secrets))
+    }
+
+    /// Open the selected stage with the runner's key wrappers, without locking or writing it.
+    pub async fn read_state(
+        &self,
+        stage: &StageId,
+        secrets: &Secrets,
+        api: &Api,
+        flag: Option<&str>,
+    ) -> Result<Vec<ResourceState>, String> {
+        select_store(&self.state, flag, secrets).await?;
+        let keys = state_keys(secrets, stage, self.keys.as_deref()).map_err(|e| e.to_string())?;
+        let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
+        let engine = Engine::new(&self.state, providers(api));
+        engine.read_with(stage, &keys).await.map_err(|e| e.to_string())
+    }
+
+    /// Check backend registration before dispatching the process's command.
+    pub fn arguments(&self) -> Result<Vec<String>, ExitCode> {
+        if let Err(error) = self.state.check() {
+            eprintln!("error: {error}");
+            return Err(ExitCode::from(2));
+        }
+        Ok(std::env::args().skip(1).collect())
     }
 
     /// Run the command the process's arguments name, and return its exit code.
     pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        if let Err(error) = self.state.check() {
-            eprintln!("error: {error}");
-            return ExitCode::from(2);
-        }
+        let args = match self.arguments() {
+            Ok(args) => args,
+            Err(code) => return code,
+        };
+        self.run_with(&args, program, Api::from_env, plain_worker).await
+    }
+
+    /// Dispatch the process's [`Self::arguments`] with a target's provider factory and
+    /// local bindings. `dev` does not construct an account client.
+    pub async fn run_with(
+        self,
+        args: &[String],
+        program: impl Fn(&mut Stack),
+        api: impl FnOnce() -> Api,
+        bindings: DevBindings,
+    ) -> ExitCode {
         if args.first().is_some_and(|command| crate::usage::handles(command)) {
-            let env = self.env_source.then(Env::process);
-            let sources = self.sources.as_deref();
-            let keys = self.keys.as_deref();
-            return crate::usage::run(&self.stack, &args, env, sources, keys, &self.state).await;
-        }
-        if args.first().is_some_and(|command| crate::admin::handles(command)) {
-            let env = self.env_source.then(Env::process);
-            let (sources, key) = (self.sources.as_deref(), self.admin_key.as_deref());
-            let (keys, worker) = (self.keys.as_deref(), self.worker.as_deref());
-            let state = &self.state;
-            return crate::admin::run(&self.stack, &args, env, sources, keys, key, state, worker)
-                .await;
+            return crate::usage::run(&self, args).await;
         }
         if args.first().map(String::as_str) != Some("dev") {
-            let api = Api::from_env();
             let mut runner =
-                gesta_iac::Runner::new(self.stack, providers(&api)).selector(self.state);
+                gesta_iac::Runner::new(self.stack, providers(&api())).selector(self.state);
             if let Some(sources) = self.sources {
                 runner = runner.secrets(sources);
             }
@@ -752,40 +723,19 @@ impl Runner {
             if !self.env_source {
                 runner = runner.without_env();
             }
-            return runner
-                .run(|stack| {
-                    program(stack);
-                    if let Some(name) = &self.admin_key
-                        && stack
-                            .resources()
-                            .iter()
-                            .any(|r| r.props.get("vault_retirement").is_some())
-                        && let Ok(key) = stack.secret(name)
-                    {
-                        api.set_admin_key(key);
-                    }
-                })
-                .await;
+            return runner.run(program).await;
         }
-        let mut args = match parse(args.get(1..).unwrap_or_default()) {
+        let args = match parse(args.get(1..).unwrap_or_default()) {
             Ok(args) => args,
             Err(e) => {
                 eprintln!("{e}\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         };
-        // `--worker` wins over the program's default.
-        if args.worker.is_none() {
-            args.worker = self.worker.clone();
-        }
-        let default_worker = self.worker.as_deref();
         style::set_children(args.color);
         let env = |name: &str| std::env::var(name).ok();
         let stderr = Styles::new(args.color.enabled(&env, std::io::stderr().is_terminal()));
-        let env = self.env_source.then(Env::process);
-        let (sources, keys) = (self.sources.as_deref(), self.keys.as_deref());
-        let state = &self.state;
-        match dev(&self.stack, args, default_worker, &program, env, sources, keys, state).await {
+        match dev(&self, args, &program, bindings).await {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("{} {error}", stderr.paint(Role::Error, "error:"));
@@ -795,7 +745,7 @@ impl Runner {
     }
 }
 
-pub(crate) async fn select_store(
+async fn select_store(
     store: &SelectedStore,
     flag: Option<&str>,
     secrets: &Secrets,
@@ -804,25 +754,15 @@ pub(crate) async fn select_store(
     store.select(choice, secrets).await.map_err(|e| e.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dev(
-    stack_name: &str,
+    runner: &Runner,
     args: DevArgs,
-    default_worker: Option<&str>,
     program: &dyn Fn(&mut Stack),
-    env: Option<Env>,
-    sources: Option<&SourcesFn>,
-    keys: Option<&KeysFn>,
-    store: &SelectedStore,
+    bindings: DevBindings,
 ) -> Result<ExitCode, String> {
-    let stage = args
-        .stage
-        .or_else(|| std::env::var("GESTA_STAGE").ok())
-        .or_else(|| std::env::var("USER").ok())
-        .ok_or("no stage: pass --stage, or set GESTA_STAGE")?;
-    let stage = StageId::new(stack_name, stage).map_err(|e| e.to_string())?;
-    let secrets =
-        Rc::new(Secrets::for_stage(&stage, env, sources).await.map_err(|e| e.to_string())?);
+    let (stage, secrets) = runner.stage(args.stage.as_deref()).await?;
+    let secrets = Rc::new(secrets);
+    let store = &runner.state;
     let choice =
         store.resolve(args.store.as_deref(), |key| secrets.get(key)).map_err(|e| e.to_string())?;
     let mut stack = Stack::for_dev(stage.clone()).with_secrets(secrets.clone());
@@ -831,7 +771,8 @@ async fn dev(
         return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
     }
     if stack.references_other_stages() {
-        let keys = state_keys(&secrets, &stage, keys).map_err(|e| e.to_string())?;
+        let keys =
+            state_keys(&secrets, &stage, runner.keys.as_deref()).map_err(|e| e.to_string())?;
         let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
         store.select(choice, &secrets).await.map_err(|e| e.to_string())?;
         let reads = stack.read_references(store, &keys).await.map_err(|errors| {
@@ -843,8 +784,9 @@ async fn dev(
         }
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let dir = dev_dir(&cwd, &stack, args.worker.as_deref(), default_worker);
-    let rendered = render(&stack, args.worker.as_deref(), &dir)?;
+    let worker = args.worker.as_deref().or(runner.default_worker());
+    let dir = dev_dir(&cwd, &stack, worker, runner.default_worker());
+    let rendered = render_with(&stack, worker, &dir, bindings)?;
     let config = write(&rendered, &stage, &dir)?;
     println!("Rendered {}", config.display());
     if args.render_only {
@@ -937,7 +879,7 @@ fn seed(mut command: Command, secret: &LocalStoreSecret) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use gesta_core::Migration;
+    use gesta_sqlite_migrations::Migration;
 
     use super::*;
     use crate::{ConsumerSettings, Module};
@@ -1002,10 +944,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dev_and_the_admin_commands_open_a_stage_a_key_service_sealed() {
+    async fn dev_and_stage_readers_open_a_stage_a_key_service_sealed() {
         let token = "a-state-token-0123456789";
         let server = state_worker(token);
-        let env = || {
+        let env = move || {
             Env::from_fn(move |key| {
                 (key == gesta_state_client::STATE_TOKEN).then(|| token.to_owned())
             })
@@ -1029,11 +971,17 @@ mod tests {
         session.apply(&plan).await.unwrap();
         session.close().await.unwrap();
 
-        let read = async |keys| {
-            crate::admin::read_state(&sealed, &secrets, keys, &api, url, &selector()).await
+        let runner = |stack, wrapped| {
+            let runner = Runner::new(stack)
+                .without_env()
+                .backend(gesta_state_client::UrlStore)
+                .secrets(move |_| vec![env().into()]);
+            if wrapped { runner.key_wrappers(|_| vec![Flip.into()]) } else { runner }
         };
-        assert_eq!(read(Some(&*keys)).await.unwrap().len(), 0);
-        let error = read(None).await.unwrap_err();
+        let read =
+            async |wrapped| runner("bank", wrapped).read_state(&sealed, &secrets, &api, url).await;
+        assert_eq!(read(true).await.unwrap().len(), 0);
+        let error = read(false).await.unwrap_err();
         assert!(error.contains("the state of bank/prod is sealed"), "{error}");
 
         // `dev` reads the outputs its program references, and then finds no Worker to run.
@@ -1041,15 +989,13 @@ mod tests {
             let url = stack.reference("bank", "prod").output::<String>("url");
             stack.output("bank", url);
         };
-        let dev = async |keys| {
+        let dev = async |wrapped| {
             let words = ["--stage", "nick", "--state", server.url(), "--render-only"];
             let args = parse(&words.map(str::to_owned)).unwrap();
-            dev("shop", args, None, &program, Some(env()), None, keys, &selector())
-                .await
-                .unwrap_err()
+            dev(&runner("shop", wrapped), args, &program, plain_worker).await.unwrap_err()
         };
-        assert_eq!(dev(Some(&*keys)).await, "the stack declares no Worker");
-        let error = dev(None).await;
+        assert_eq!(dev(true).await, "the stack declares no Worker");
+        let error = dev(false).await;
         assert!(error.contains("cannot read other stages' outputs"), "{error}");
         assert!(error.contains("no key opens bank/prod"), "{error}");
     }
@@ -1058,11 +1004,10 @@ mod tests {
     async fn dev_without_references_needs_no_state_token() {
         let words = ["--stage", "dev", "--state", "http://localhost:1", "--render-only"];
         let args = parse(&words.map(str::to_owned)).unwrap();
-        let selector = SelectedStore::new(STATE_DIR).backend(gesta_state_client::UrlStore);
-        let error =
-            dev("shop", args, None, &|_| {}, None, None, None, &selector).await.unwrap_err();
+        let runner = Runner::new("shop").without_env().backend(gesta_state_client::UrlStore);
+        let error = dev(&runner, args, &|_| {}, plain_worker).await.unwrap_err();
         assert_eq!(error, "the stack declares no Worker");
-        assert!(selector.chosen().is_none());
+        assert!(runner.state.chosen().is_none());
     }
 
     #[test]
@@ -1211,91 +1156,6 @@ mod tests {
         stack.add("api", script);
         let error = render(&stack, None, Path::new("/tmp/dev")).unwrap_err();
         assert!(error.contains("pg") && error.contains("Hyperdrive::local"), "{error}");
-    }
-
-    /// A model that seals under `VAULT_ROOT`, as a Worker built for `dev`.
-    fn sealing_worker(stack: &mut Stack, root: Option<&str>, signer: Option<&str>) {
-        let manifest = gesta_core::Manifest {
-            model: "App".into(),
-            class_name: "AppDomain".into(),
-            binding: "DOMAIN".into(),
-            wire_rev: 1,
-            aggregates: Vec::new(),
-            views: Vec::new(),
-            policies: Vec::new(),
-            projections: Vec::new(),
-            bindings: vec![gesta_core::RequiredBinding {
-                name: "VAULT_ROOT".into(),
-                kind: gesta_core::BindingKind::StoreSecret,
-                used_by: vec!["the vault".into()],
-            }],
-            vault: Some(gesta_core::VaultManifest { root: "VAULT_ROOT".into(), older: Vec::new() }),
-        };
-        let bundle = crate::Bundle {
-            main_module: "index.js".into(),
-            modules: vec![Module::text("index.js", "export class AppDomain {}")],
-            exports: vec!["AppDomain".into()],
-        };
-        let mut worker = crate::DomainWorker::from_bundle(manifest, bundle);
-        if let Some(value) = root {
-            worker = worker.secret("VAULT_ROOT", Secret::new("VAULT_ROOT", value));
-        }
-        if let Some(value) = signer {
-            worker = worker.secret("GESTA_TOKEN_KEY", Secret::new("SIGNER", value));
-        }
-        worker.add(stack, "api");
-    }
-
-    #[test]
-    fn a_vault_root_the_program_leaves_unbound_is_made_once_and_kept() {
-        let stage = StageId::new("app", "dev").unwrap();
-        let mut stack = Stack::for_dev(stage.clone());
-        sealing_worker(&mut stack, None, None);
-        assert_eq!(stack.errors(), [] as [String; 0]);
-        let rendered = render(&stack, None, Path::new("/tmp/dev")).unwrap();
-        assert_eq!(rendered.local_root.as_deref(), Some("VAULT_ROOT"));
-
-        let dir = std::env::temp_dir().join(format!("gesta-dev-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let read = |dir: &Path| {
-            let vars = std::fs::read_to_string(dir.join(".dev.vars")).unwrap();
-            let line = vars.lines().find(|l| l.starts_with("VAULT_ROOT=")).unwrap().to_owned();
-            line.trim_start_matches("VAULT_ROOT=").trim_matches('"').to_owned()
-        };
-        write(&rendered, &stage, &dir).unwrap();
-        let first = read(&dir);
-        assert_eq!(first.len(), 43, "32 bytes of unpadded base64url");
-        let signing_key = std::fs::read_to_string(dir.join("token-key")).unwrap();
-        let signing_key = signing_key.trim();
-        assert_ne!(first, signing_key);
-        let vars = std::fs::read_to_string(dir.join(".dev.vars")).unwrap();
-        assert!(vars.contains(&format!("GESTA_TOKEN_KEY=\"{signing_key}\"")));
-        assert!(
-            !std::fs::read_to_string(dir.join("wrangler.jsonc")).unwrap().contains(signing_key)
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(dir.join("vault-root")).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        write(&rendered, &stage, &dir).unwrap();
-        assert_eq!(read(&dir), first, "local data must survive a restart");
-        assert_eq!(std::fs::read_to_string(dir.join(".dev.vars")).unwrap(), vars);
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        // Explicit Worker secrets take precedence without leaking into `Debug` or the config.
-        let mut stack = Stack::for_dev(stage);
-        let root = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let signer = "avmCGh1uVCoP4zswYCnaCZGK2SWyyo_3XiL8_cCR76Y";
-        sealing_worker(&mut stack, Some(root), Some(signer));
-        let rendered = render(&stack, None, Path::new("/tmp/dev")).unwrap();
-        assert_eq!(rendered.local_root, None);
-        assert!(!rendered.local_token_key);
-        assert!(rendered.dev_vars.iter().any(|(name, _)| name == "VAULT_ROOT"));
-        assert!(rendered.dev_vars.iter().any(|(n, v)| n == "GESTA_TOKEN_KEY" && v == signer));
-        let shown = format!("{rendered:?} {}", rendered.config);
-        assert!(!shown.contains(signer) && !shown.contains(root));
     }
 
     #[test]

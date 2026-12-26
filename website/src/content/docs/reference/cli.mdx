@@ -6,7 +6,8 @@ sidebar:
 ---
 
 `gesta_iac::Runner` supplies the deployment commands. `gesta_iac_cloudflare::Runner` adds
-`dev`, administration and `usage`. Either runner can register [remote stores](#the-state-worker).
+`dev` and `usage`. `gesta_deploy_cloudflare::Runner` includes those commands and adds model
+administration. All three accept [remote stores](#the-state-worker).
 The usage text below comes from the commands themselves.
 
 ## Deploying
@@ -88,7 +89,7 @@ The exit code is 0 on success, 1 when a run fails or is cancelled, and 2 for bad
 
 ## Running locally
 
-`gesta_iac_cloudflare::run` adds `dev`:
+Both Cloudflare runners offer `dev`:
 
 {/* generated:begin dev */}
 
@@ -114,7 +115,7 @@ exits with wrangler's status.
 
 ## Backfill
 
-`gesta_iac_cloudflare::Runner` also adds commands that reach a deployed model's admin routes:
+`gesta_deploy_cloudflare::Runner` uses `gesta_deploy` to call a deployed model's admin routes:
 
 {/* generated:begin admin */}
 
@@ -139,14 +140,11 @@ usage: <program> directory seed [--stage STAGE] [--worker FQN] [--state STORE] [
        <program> projection replay|skip NAME --stream AGGREGATE/ID|--all [--stage STAGE]
                  [--worker FQN] [--url URL] [--state STORE] [--color WHEN]
 
-directory seed wakes every object of the stage's model Worker. It lists the Durable Objects of the
-Worker's classes through the Cloudflare API and posts their ids to /_gesta/touch, 100 at a
-time: an aggregate written before the directory existed lists itself and catches up the
-consumers it feeds. Run it after deploying the first version with backfill. Cloudflare's listing
-trails new objects by minutes, so a seed soon after writes may miss some: run it again later, as
-often as needed. Objects touched again later need no seed.
+directory seed asks the target for stored objects and posts their ids to /_gesta/touch,
+100 at a time. This lets older aggregates list themselves and catch up their consumers.
+If the listing trails new objects, repeat the command later.
 
-vault inventory registers the holders Cloudflare lists. Drain pre-index writers first. A listing
+vault inventory registers the holders the target lists. Drain pre-index writers first. A listing
 can miss objects and cannot certify coverage. --authoritative FILE also imports a complete JSON
 inventory of pre-index holders (model, namespace from status, and ids, an array of object ids).
 Only supply it from an independent source. Run a new rotation after importing holders.
@@ -185,18 +183,23 @@ projection skip drops the entry, keeps its dead letter, and the lane carries on.
 one stream (Account/a-1); --all walks the status until no stopped lane is left that it has not
 resumed. A lane that is no longer stopped is passed over.
 
-The Worker is the stage's model Worker (a script with Durable Object classes) in the state, read
-from the store --state or GESTA_STATE names, as deploy does; --worker picks one of several by
-its id. --url reaches another, such as one under wrangler dev.
-The Worker's admin routes must be on (GESTA_ADMIN). If the program names an admin key
-(Runner::admin_key) and the secret sources hold it, it is sent as Authorization: Bearer.
+Pass --url to contact an explicit endpoint. Otherwise the deployment target selects the
+application. The admin routes must be on (GESTA_ADMIN). When available the admin key is
+sent as Authorization: Bearer.
 ```
 
 {/* generated:end admin */}
 
-`directory seed` needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, to list the Durable
-Objects; `backfill` needs only the Worker. Neither prints the Worker's URL. See
-[Backfill](/concepts/backfill/#runs).
+The runner looks up `--worker` by its full resource name, then uses the default set by
+`Runner::worker` if you omitted the flag. With neither, the stage must have exactly one
+model Worker. Selecting a plain script, even one with Durable Objects, fails before the runner
+sends the admin credential.
+
+`--url` sends the request to the endpoint you supply instead of looking it up in state.
+Use only an endpoint you trust. The runner still reads the bearer key from the stage's
+secret sources. `directory seed` and `vault inventory` reject `--url`: they need the deployed
+Worker's namespaces, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+See [Backfill](/concepts/backfill/#runs) and [vault rotation](/guides/erasing-personal-data/#rotate-the-vault).
 
 ## Usage on the free plan
 

@@ -1238,7 +1238,8 @@ fn a_queue_message_over_the_queue_limit_fails_its_commit() {
 // The archive: old history leaves the object and is read back exactly.
 // ---------------------------------------------------------------------------------------------
 
-const ARCHIVE: gesta_core::Binding<gesta_core::bindings::R2> = gesta_core::Binding::new("ARCHIVE");
+const ARCHIVE: gesta_core::Binding<gesta_core::bindings::BlobStore> =
+    gesta_core::Binding::new("ARCHIVE");
 
 fn archived() -> Model {
     Model::builder("Test")

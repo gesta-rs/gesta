@@ -3,35 +3,47 @@
 use std::path::PathBuf;
 
 use gesta_core::{
-    BindingKind, Manifest,
-    bindings::{D1, Postgres, R2, StoreSecret as StoreSecretKind},
+    BindingKind, Dialect, Manifest,
+    bindings::{BlobStore, Postgres, Secret as SecretKind, Sqlite, check_binding_name},
 };
+pub(crate) use gesta_deploy::requirements::TOKEN_KEY;
+use gesta_deploy::requirements::{self, Capability, Issue, Problem, TOKEN_OLDER};
 use gesta_iac::{Handle, Input, Secret, Stack};
+use gesta_iac_cloudflare::{
+    Binding, BuildOptions, Bundle, D1Database, Hyperdrive, KvNamespace, Module, Queue, R2Bucket,
+    StoreSecret, WorkerScript,
+};
 
-use crate::bundle::{BuildOptions, Bundle};
-use crate::d1::D1Database;
-use crate::hyperdrive::Hyperdrive;
+use crate::WorkerPolicy;
 use crate::names::{AnyQueue, BindingName};
-use crate::queue::Queue;
-use crate::r2::R2Bucket;
-use crate::secrets_store::StoreSecret;
-use crate::worker::{Binding, Module, WorkerScript};
 
 /// The compatibility date gesta's runtime is tested with.
 pub const COMPATIBILITY_DATE: &str = "2026-11-01";
 
-pub(crate) const TOKEN_KEY: &str = "GESTA_TOKEN_KEY";
-const TOKEN_OLDER: &str = "GESTA_TOKEN_OLDER";
-
 /// Check known secrets at declaration, then check again after resolving references, before upload.
 /// A Secrets Store root is compared by its declared hash. Its value never needs to be read back.
 pub(crate) fn check_token_keys(script: &WorkerScript, stack: Option<&Stack>) -> Result<(), String> {
+    check_keys(script, stack, stack.is_none())
+}
+
+pub(crate) fn check_planned_keys(script: &WorkerScript) -> Result<(), String> {
+    check_keys(script, None, false)
+}
+
+fn check_keys(script: &WorkerScript, stack: Option<&Stack>, resolved: bool) -> Result<(), String> {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-    if !script.signed_tokens {
+    let policy = WorkerPolicy::read(script)?;
+    if !policy.signed_tokens {
         return Ok(());
     }
+    let stored_root = policy.vault.as_ref().is_some_and(|vault| {
+        script.bindings.iter().any(|b| {
+            matches!(b, Binding::StoreSecret { name, .. }
+                if name == &vault.root || vault.older.contains(name))
+        })
+    });
     let mut seen = std::collections::BTreeSet::new();
     for name in [TOKEN_KEY, TOKEN_OLDER] {
         let mut bindings = script.bindings.iter().filter(|b| b.name() == name);
@@ -49,7 +61,7 @@ pub(crate) fn check_token_keys(script: &WorkerScript, stack: Option<&Stack>) -> 
         }
         let secret = match secret {
             Input::Value(secret) => secret,
-            Input::Ref(_) if stack.is_some() => continue,
+            Input::Ref(_) if !resolved => continue,
             Input::Ref(_) => return Err(format!("unresolved Worker secret {name}")),
         };
         let value = secret.reveal().map_err(|e| e.to_string())?;
@@ -67,16 +79,31 @@ pub(crate) fn check_token_keys(script: &WorkerScript, stack: Option<&Stack>) -> 
             if !seen.insert(hash) {
                 return Err(format!("duplicate consistency token key in {name}"));
             }
+            // A store reports only a fingerprint. A 32-byte vault root can also have one
+            // padding character, even though a signer must use the unpadded spelling.
+            if stored_root {
+                seen.insert(Secret::new(name, format!("{key}=")).sha256().to_owned());
+            }
         }
     }
-    if let Some(vault) = &script.vault {
+    if let Some(vault) = &policy.vault {
         for binding in &script.bindings {
             let name = binding.name();
             if name != vault.root && !vault.older.iter().any(|older| older == name) {
                 continue;
             }
+            let normalized;
             let hash = match binding {
-                Binding::SecretText { secret: Input::Value(secret), .. } => Some(secret.sha256()),
+                Binding::SecretText { secret: Input::Value(secret), .. } => {
+                    let text = secret.reveal().map_err(|e| e.to_string())?;
+                    let root = text.trim().trim_end_matches('=');
+                    if root == text {
+                        Some(secret.sha256())
+                    } else {
+                        normalized = Secret::new(name, root);
+                        Some(normalized.sha256())
+                    }
+                }
                 Binding::StoreSecret { value_sha256: Some(Input::Value(hash)), .. } => {
                     Some(hash.as_str())
                 }
@@ -97,7 +124,70 @@ pub(crate) fn check_token_keys(script: &WorkerScript, stack: Option<&Stack>) -> 
 
 enum Origin {
     Build { crate_dir: PathBuf, options: BuildOptions },
-    Bundle(Bundle),
+    Bundle { bundle: Bundle, postgres: bool },
+}
+
+impl Origin {
+    fn postgres_remedy(&self) -> Option<&'static str> {
+        match self {
+            Self::Build { options, .. } => {
+                let enabled = options.features.iter().any(|features| {
+                    features.split([',', ' ']).any(|feature| feature == "postgres")
+                });
+                (!enabled).then_some("enable the `postgres` Worker feature in BuildOptions")
+            }
+            Self::Bundle { postgres, .. } => (!postgres)
+                .then_some("declare support on the prebuilt bundle with .postgres_support()"),
+        }
+    }
+}
+
+fn capability(binding: &Binding) -> (&str, Capability) {
+    let kind = match binding {
+        Binding::D1 { .. } => BindingKind::Sql(Dialect::Sqlite),
+        Binding::Hyperdrive { .. } => BindingKind::Sql(Dialect::Postgres),
+        Binding::Queue { .. } => BindingKind::Queue,
+        Binding::R2 { .. } => BindingKind::BlobStore,
+        Binding::SecretText { .. } => BindingKind::Secret,
+        Binding::StoreSecret { .. } => return (binding.name(), Capability::StoredSecret),
+        _ => return (binding.name(), Capability::Other),
+    };
+    (binding.name(), Capability::Direct(kind))
+}
+
+fn diagnostic(issue: Issue<'_>) -> String {
+    let name = issue.name;
+    let users = if issue.used_by.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", issue.used_by.join(", "))
+    };
+    match issue.problem {
+        Problem::Duplicate => return format!("duplicate binding {name}{users}; bind it only once"),
+        Problem::Reserved => return format!("binding {name} is reserved{users}"),
+        Problem::NeedsDirectSecret => {
+            return format!("{name} must be a Worker secret bound with .secret(..){users}");
+        }
+        Problem::Missing if name == TOKEN_KEY => {
+            return format!("bind {name} with .secret(..) to sign consistency tokens{users}");
+        }
+        _ => {}
+    }
+    let (kind, method) = match issue.expected {
+        Some(BindingKind::Sql(Dialect::Sqlite)) => ("D1 database", ".d1(..)"),
+        Some(BindingKind::Sql(Dialect::Postgres)) => ("Hyperdrive config", ".hyperdrive(..)"),
+        Some(BindingKind::Queue) => ("queue", ".queue(..)"),
+        Some(BindingKind::BlobStore) => ("R2 bucket", ".r2(..)"),
+        Some(BindingKind::Secret) => ("secret", ".secret(..) or .store_secret(..)"),
+        None => return format!("unexpected binding {name}"),
+    };
+    if issue.problem == Problem::Missing {
+        format!("the model needs {kind} binding {name}{users}; bind it with {method}")
+    } else {
+        let reason =
+            if issue.problem == Problem::WrongDialect { " (wrong SQL dialect)" } else { "" };
+        format!("binding {name} must be a {kind}{users}{reason}; bind it with {method}")
+    }
 }
 
 /// The Worker of a Gesta model (a crate calling `gesta_cloudflare::export_model!`): a
@@ -140,7 +230,17 @@ impl DomainWorker {
 
     /// Use a bundle built some other way.
     pub fn from_bundle(manifest: Manifest, bundle: Bundle) -> Self {
-        Self::with_origin(manifest, Origin::Bundle(bundle))
+        Self::with_origin(manifest, Origin::Bundle { bundle, postgres: false })
+    }
+
+    /// Declare that a prebuilt bundle includes Postgres projection support. For a source
+    /// build, enable `postgres` in [`BuildOptions::features`] instead.
+    #[must_use]
+    pub fn postgres_support(mut self) -> Self {
+        if let Origin::Bundle { postgres, .. } = &mut self.origin {
+            *postgres = true;
+        }
+        self
     }
 
     fn with_origin(manifest: Manifest, origin: Origin) -> Self {
@@ -190,13 +290,18 @@ impl DomainWorker {
     /// Bind a secret as a Worker secret: a value, or a reference such as another stage's
     /// secret output.
     #[must_use]
-    pub fn secret(mut self, binding: impl Into<String>, secret: impl Into<Input<Secret>>) -> Self {
-        self.bindings.push(Binding::SecretText { name: binding.into(), secret: secret.into() });
+    pub fn secret(
+        mut self,
+        binding: impl BindingName<SecretKind>,
+        secret: impl Into<Input<Secret>>,
+    ) -> Self {
+        self.bindings
+            .push(Binding::SecretText { name: binding.into_name(), secret: secret.into() });
         self
     }
 
     #[must_use]
-    pub fn d1(mut self, binding: impl BindingName<D1>, database: &Handle<D1Database>) -> Self {
+    pub fn d1(mut self, binding: impl BindingName<Sqlite>, database: &Handle<D1Database>) -> Self {
         self.bindings
             .push(Binding::D1 { name: binding.into_name(), database_id: database.output("id") });
         self
@@ -212,7 +317,7 @@ impl DomainWorker {
     /// Bind an R2 bucket: the model's history archive
     /// ([`gesta_core::ModelBuilder::archive`]), say.
     #[must_use]
-    pub fn r2(mut self, binding: impl BindingName<R2>, bucket: &Handle<R2Bucket>) -> Self {
+    pub fn r2(mut self, binding: impl BindingName<BlobStore>, bucket: &Handle<R2Bucket>) -> Self {
         self.bindings
             .push(Binding::R2 { name: binding.into_name(), bucket_name: bucket.output("name") });
         self
@@ -230,14 +335,10 @@ impl DomainWorker {
         self
     }
 
-    /// Bind a [`KvNamespace`](crate::KvNamespace), for the Worker's own code: a model reads
+    /// Bind a [`KvNamespace`], for the Worker's own code: a model reads
     /// and writes none.
     #[must_use]
-    pub fn kv(
-        mut self,
-        binding: impl Into<String>,
-        namespace: &Handle<crate::KvNamespace>,
-    ) -> Self {
+    pub fn kv(mut self, binding: impl Into<String>, namespace: &Handle<KvNamespace>) -> Self {
         self.bindings.push(Binding::KvNamespace {
             name: binding.into(),
             namespace_id: namespace.output("id"),
@@ -250,7 +351,7 @@ impl DomainWorker {
     #[must_use]
     pub fn store_secret(
         mut self,
-        binding: impl BindingName<StoreSecretKind>,
+        binding: impl BindingName<SecretKind>,
         secret: &Handle<StoreSecret>,
     ) -> Self {
         let name = binding.into_name();
@@ -308,11 +409,51 @@ impl DomainWorker {
     /// Build (if asked to) and declare the script as `id`. A failed build, or a bundle that
     /// does not export the model's class, is reported as a stack error.
     pub fn add(self, stack: &mut Stack, id: &str) -> Handle<WorkerScript> {
+        let class = &self.manifest.class_name;
+        let binding = &self.manifest.binding;
+        let root = self.manifest.vault.as_ref().map(|v| v.root.as_str());
+        // Local development supplies only the missing signer and active root.
+        let dev = stack.is_dev();
+        let local = [Some(TOKEN_KEY), root].into_iter().flatten().filter_map(|name| {
+            (dev && !self.bindings.iter().any(|b| b.name() == name))
+                .then_some((name, Capability::Direct(BindingKind::Secret)))
+        });
+        let supplied = self.bindings.iter().map(capability).chain(local);
+        let provisioning = ["GESTA_VAULT_NAMESPACE", "GESTA_VAULT_FRESH"];
+        if provisioning.contains(&binding.as_str()) || binding == TOKEN_OLDER {
+            stack.error(format!("{id}: binding {binding} is reserved"));
+        }
+        let reserved = provisioning.into_iter().chain([binding.as_str()]);
+        for issue in requirements::validate(&self.manifest, supplied, reserved) {
+            stack.error(format!("{id}: {}", diagnostic(issue)));
+        }
+        if let Some(remedy) = self.origin.postgres_remedy() {
+            for required in &self.manifest.bindings {
+                if required.kind == BindingKind::Sql(Dialect::Postgres) {
+                    stack.error(format!(
+                        "{id}: binding {} ({}) needs Postgres support; {remedy}",
+                        required.name,
+                        required.used_by.join(", ")
+                    ));
+                }
+            }
+        }
+        for name in [class, binding].into_iter().chain(&self.renamed_from) {
+            if let Err(reason) = check_binding_name(name) {
+                stack.error(format!("{id}: class or binding name {name:?} {reason}"));
+            }
+        }
+        if self.renamed_from.as_ref() == Some(class)
+            || (self.renamed_from.is_some() && self.received_from.is_some())
+        {
+            stack.error(format!(
+                "{id}: rename {class} from a different class, separately from transfer"
+            ));
+        }
         let bundle = match self.origin {
             Origin::Build { crate_dir, options } => Bundle::build(&crate_dir, options),
-            Origin::Bundle(bundle) => Ok(bundle),
+            Origin::Bundle { bundle, .. } => Ok(bundle),
         };
-        let class = &self.manifest.class_name;
         let mut script = match bundle {
             Ok(bundle) => {
                 if !bundle.exports.contains(class) {
@@ -320,6 +461,14 @@ impl DomainWorker {
                         "{id}: the Worker does not export the model's Durable Object class {class} \
                          (export_model! must use `class = {class}`)"
                     ));
+                }
+                if bundle.modules.first().is_none_or(|m| m.name != bundle.main_module) {
+                    stack.error(format!("{id}: the bundle must start with its main module"));
+                }
+                if let Some(old) = &self.renamed_from
+                    && bundle.exports.contains(old)
+                {
+                    stack.error(format!("{id}: remove the old class export {old} before renaming"));
                 }
                 let mut modules = bundle.modules.into_iter();
                 let mut script = match modules.next() {
@@ -336,7 +485,7 @@ impl DomainWorker {
                 WorkerScript::new(Module::text("index.js", ""), self.compatibility_date)
             }
         };
-        let binding = self.manifest.binding.clone();
+        let binding = self.manifest.binding;
         script = match &self.received_from {
             Some(source) => script.receive_class(binding, class.clone(), source),
             None => script.durable_object(binding, class.clone()),
@@ -344,61 +493,20 @@ impl DomainWorker {
         if let Some(old) = &self.renamed_from {
             script = script.rename_class_aliased(old.clone(), class.clone());
         }
-        let root = self.manifest.vault.as_ref().map(|vault| vault.root.as_str());
-        for required in &self.manifest.bindings {
-            // Signing needs a direct Worker secret. Check it even for an older manifest below.
-            if required.name == TOKEN_KEY {
-                continue;
-            }
-            let bound = self.bindings.iter().find(|b| b.name() == required.name);
-            // `dev` binds a local root the program leaves unbound (`DevConfig::local_root`).
-            if bound.is_none() && stack.is_dev() && root == Some(required.name.as_str()) {
-                continue;
-            }
-            let kind = bound.and_then(|b| match b {
-                Binding::D1 { .. } => Some(BindingKind::D1),
-                Binding::Queue { .. } => Some(BindingKind::Queue),
-                Binding::R2 { .. } => Some(BindingKind::R2),
-                Binding::Hyperdrive { .. } => Some(BindingKind::Hyperdrive),
-                // A vault root is read as either kind (`gesta_cloudflare::secret`).
-                Binding::StoreSecret { .. } | Binding::SecretText { .. } => {
-                    Some(BindingKind::StoreSecret)
-                }
-                _ => None,
-            });
-            if kind != Some(required.kind) {
-                let (name, used_by) = (&required.name, required.used_by.join(", "));
-                let how = match required.kind {
-                    BindingKind::D1 => ".d1(..)",
-                    BindingKind::Queue => ".queue(..)",
-                    BindingKind::R2 => ".r2(..)",
-                    BindingKind::StoreSecret => ".secret(..) or .store_secret(..)",
-                    BindingKind::Hyperdrive => ".hyperdrive(..)",
-                };
-                stack.error(match bound {
-                    None => format!(
-                        "{id}: the model needs {} binding {name} ({used_by}); bind it with {how}",
-                        required.kind
-                    ),
-                    Some(_) => {
-                        format!("{id}: binding {name} must be a {} ({used_by})", required.kind)
-                    }
-                });
-            }
-        }
-        script.bindings.extend(self.bindings);
-        script.vault = self.manifest.vault.clone();
-        if let Some(vault) = &script.vault {
-            script.vault_model = Some(self.manifest.model.clone());
-            script.vault_retirement = self.retirement;
-            for binding in &script.bindings {
-                if matches!(binding.name(), "GESTA_VAULT_NAMESPACE" | "GESTA_VAULT_FRESH") {
-                    stack.error(format!(
-                        "{id}: {} is reserved for vault provisioning",
-                        binding.name()
-                    ));
-                }
-            }
+        // The stack still records props on failure. Never serialize a mistaken secret variable.
+        script.bindings.extend(self.bindings.into_iter().filter(|b| {
+            !matches!(b, Binding::PlainText { name, .. } if matches!(name.as_str(), TOKEN_KEY | TOKEN_OLDER)
+                || self.manifest.vault.as_ref().is_some_and(|v| v.root == *name || v.older.contains(name))
+                || self.manifest.bindings.iter().any(|r| r.name == *name && r.kind == BindingKind::Secret))
+        }));
+        let mut policy = WorkerPolicy {
+            signed_tokens: true,
+            vault: self.manifest.vault,
+            ..WorkerPolicy::default()
+        };
+        if let Some(vault) = &policy.vault {
+            policy.vault_model = Some(self.manifest.model);
+            policy.vault_retirement = self.retirement;
             for root in std::iter::once(&vault.root).chain(&vault.older) {
                 if let Some(Binding::StoreSecret { secret_id, .. }) =
                     script.bindings.iter().find(|b| b.name() == root)
@@ -416,17 +524,32 @@ impl DomainWorker {
                     }
                 }
             }
+        } else if self.retirement.is_some() {
+            stack.error(format!("{id}: cannot retire roots without a vault"));
         }
-        script.signed_tokens = true;
+        policy.write(&mut script);
         if let Err(error) = check_token_keys(&script, Some(stack)) {
             stack.error(format!("{id}: {error}"));
-            // A mistaken `.var(..)` must not put a key into the declared props.
-            script.bindings.retain(|b| !matches!(b.name(), TOKEN_KEY | TOKEN_OLDER));
         }
         script.workers_dev = self.workers_dev;
         for flag in self.compatibility_flags {
             script = script.compatibility_flag(flag);
         }
         stack.add(id, script)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_requires_the_worker_feature_not_a_similarly_named_feature() {
+        let build = |features: &str| Origin::Build {
+            crate_dir: PathBuf::new(),
+            options: BuildOptions { features: vec![features.into()], ..BuildOptions::default() },
+        };
+        assert!(build("postgres-tools").postgres_remedy().is_some());
+        assert!(build("admin,postgres").postgres_remedy().is_none());
     }
 }

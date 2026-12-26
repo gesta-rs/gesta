@@ -5,14 +5,14 @@
 
 use gesta_core::{
     Address, Aggregate, Binding, Command, Cx, Envelope, Event, Handles, Model, Projection,
-    ProjectionOf, SendMeta, Sql, StreamId, bindings::D1,
+    ProjectionOf, SendMeta, Sql, StreamId, bindings::Sqlite,
 };
 use gesta_host::{CommandRequest, CommandResponse, DomainExt, Limits, Outage, Token};
 use gesta_memory::{Crash, Faults, Memory};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const DB: Binding<D1> = Binding::new("DB");
+const DB: Binding<Sqlite> = Binding::new("DB");
 
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
@@ -68,8 +68,8 @@ struct Ledger;
 
 impl Projection for Ledger {
     const NAME: &'static str = "Ledger";
-    type Database = D1;
-    const DATABASE: Binding<D1> = DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = DB;
     const SETUP: &'static [&'static str] = &["CREATE TABLE IF NOT EXISTS ledger (
         stream TEXT NOT NULL,
         seq INTEGER NOT NULL,
@@ -92,8 +92,8 @@ struct Replica;
 
 impl Projection for Deltas {
     const NAME: &'static str = "Deltas";
-    type Database = D1;
-    const DATABASE: Binding<D1> = DB;
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = DB;
     const SETUP: &'static [&'static str] = &["CREATE TABLE IF NOT EXISTS deltas (n INTEGER)"];
 }
 
@@ -105,8 +105,8 @@ impl ProjectionOf<Tally> for Deltas {
 
 impl Projection for Replica {
     const NAME: &'static str = "Replica";
-    type Database = D1;
-    const DATABASE: Binding<D1> = Binding::new("OTHER");
+    type Database = Sqlite;
+    const DATABASE: Binding<Sqlite> = Binding::new("OTHER");
     const SETUP: &'static [&'static str] = Ledger::SETUP;
 }
 

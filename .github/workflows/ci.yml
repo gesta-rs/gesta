@@ -70,13 +70,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
-      - name: Check state and provider dependencies (normal and build)
+      - name: Check model, deployment, provider and state dependencies (normal and build)
         run: python3 -B scripts/state_graph.py
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: cargo clippy (wasm)
         run: >-
           cargo clippy --locked -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker
-          -p gesta-state -p gesta-state-worker
+          -p gesta-sqlite-migrations -p gesta-state -p gesta-state-worker
           --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: cargo clippy (wasm, the bank's late consumers)
         run: >-
@@ -103,11 +103,11 @@ jobs:
             --all-targets -- -D warnings
           cargo clippy --locked -p bank-worker --features late-consumers,totals \
             --target wasm32-unknown-unknown --all-targets -- -D warnings
-      - name: core, host, state and the bank's domain build for wasm without tokio, mio or getrandom
+      - name: Check wasm dependencies of core, host, migrations, state and the bank's domain
         run: |
-          found=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-state -p bank-domain \
-            -e normal --target wasm32-unknown-unknown --prefix none \
-            | grep -E '^(tokio|mio|getrandom) ' | sort -u || true)
+          tree=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-sqlite-migrations \
+            -p gesta-state -p bank-domain -e normal --target wasm32-unknown-unknown --prefix none)
+          found=$(awk '/^(tokio|mio|getrandom) /' <<< "$tree" | sort -u)
           if [ -n "$found" ]; then
             echo "::error::found in the wasm dependency tree: $found"
             exit 1

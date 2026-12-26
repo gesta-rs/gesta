@@ -5,9 +5,9 @@ sidebar:
   order: 1
 ---
 
-A gesta app is deployed by its **infra program**: a small Rust binary that declares what the app
-needs in Cloudflare. Running it plans and applies the changes. There is no configuration file and no
-separate tool to install.
+An infra program is a Rust binary that declares resources and plans and applies changes to them.
+The shop below deploys a plain JavaScript Worker with a SQLite-backed Durable Object. It needs
+no Gesta model.
 
 ## The program
 
@@ -19,6 +19,11 @@ command line (`plan`, `deploy`, `destroy`, `outputs`, `unprotect`, `unlock`, `de
 Cloudflare providers, and keeps state on disk. The commands are listed on the
 [command line](/reference/cli/) page. `gesta_iac_cloudflare::Runner` does the same and also takes
 [secret sources](/infrastructure/secrets/) and [remote stores](/infrastructure/remote-state/).
+
+If any Worker hosts a Gesta model, use `gesta_deploy_cloudflare::Runner` for the whole stack.
+It adds signing and vault checks to the same Worker provider, plus model admin commands.
+Plain Workers in that stack still use `WorkerScript`. The bank's
+[infra program](/tutorial/run-locally/) uses this arrangement.
 
 ## Declaring resources
 
@@ -33,15 +38,16 @@ script and the Worker's queue consumer. The program runs for `plan`, `deploy`, `
 An id is made of ASCII letters, digits, `-` and `_`, at most 64 characters. Ids may be grouped
 into namespaces with `/`, as in `api/worker`. Each id is declared once per stack.
 
-The binding names the Worker uses are typed constants shared with the domain, so a queue's
-binding cannot be passed where a database is expected:
+`WorkerScript` takes binding names as strings. For a model's
+[typed bindings](/concepts/bindings/), use `DomainWorker` instead.
+The shop's D1 schema uses `Migration` from `gesta_sqlite_migrations`:
 
-```rust snippet="website/snippets/tests/infrastructure.rs#bindings"
+```rust snippet="website/snippets/tests/infrastructure.rs#schema"
 ```
 
 ## References
 
-`.d1(DB, &orders)` does not copy the database's id into the Worker's props. It stores a
+`.d1("DB", &orders)` does not copy the database's id into the Worker's props. It stores a
 **reference** to an attribute of `orders` that the cloud reports once the database exists. You can
 make one yourself with `Handle::output`:
 
@@ -144,7 +150,7 @@ A program registers its providers, one per type:
 
 The [engine](https://github.com/gesta-rs/gesta-iac) has its own repository and release schedule.
 `gesta-iac-cloudflare`, `gesta-iac-aws` and `gesta-iac-infisical` all depend on `gesta-iac` and
-implement its traits. If your program uses the engine directly, specify `gesta-iac = "0.4.0"`
+implement its traits. If your program uses the engine directly, specify `gesta-iac = "0.4.1"`
 to match the Cloudflare providers. Cargo treats 0.3 and 0.4 as two crates, with two unrelated
 `Provider` traits.
 
@@ -162,8 +168,8 @@ to a provider that needs 0.4 could produce this tree:
 gesta-iac v0.3.0
 └── gesta-iac-aws v0.1.0
 
-gesta-iac v0.4.0
-└── gesta-iac-cloudflare v0.5.0
+gesta-iac v0.4.1
+└── gesta-iac-cloudflare v0.6.0
 ```
 
 In this example, upgrade `gesta-iac-aws` to 0.2. The 0.2 releases of `gesta-iac-aws`,

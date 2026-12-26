@@ -9,6 +9,27 @@ An infra program deploys straight to Cloudflare through its REST API. Wrangler i
 local [`dev`](/infrastructure/local-dev/). The [tutorial](/tutorial/deploy/) walks through one
 deploy of the bank; this page is the whole procedure.
 
+## Choose the runner
+
+For plain Workers, including SQLite-backed Durable Objects, use `gesta_iac_cloudflare::Runner`.
+For a stack that hosts a Gesta model, use `gesta_deploy_cloudflare::Runner`. It manages the
+model Worker and plain scripts such as the bank's recorder through one Worker provider.
+Both runners use local state unless you select a [remote store](/infrastructure/remote-state/).
+
+## Upgrade a 0.5 deployment
+
+1. Finish any interrupted operation with the release that started it. End that session.
+2. Use Gesta 0.6.0 and `gesta-iac` 0.4.1. Import `DomainWorker`, `COMPATIBILITY_DATE` and
+   the model runner from `gesta_deploy_cloudflare`. Keep Cloudflare resources in
+   `gesta_iac_cloudflare`. Replace the model markers `D1`, `R2` and `StoreSecret` with
+   `Sqlite`, `BlobStore` and `Secret`. Move `Migration` and `migrations!` imports to
+   `gesta_sqlite_migrations`.
+3. Keep the same stack, stage, store, resource ids and secrets. Run `plan` with the same Worker
+   bytes and bindings. Expect no changes. A rebuild that changes the bundle can cause an update.
+
+The upgrade alone needs no `state init`, `state migrate`, key rotation or redeploy.
+To roll back a settled stage, end the current session before starting the old binary.
+
 ## Credentials
 
 ```bash
@@ -157,12 +178,9 @@ Plan for bank/alice:
 ```
 
 New Worker code, vars, bindings or secrets update the Worker in place, and its Durable Objects keep
-their storage. Adding a Durable Object class is an ordinary update. Removing one is refused, because
-it would delete the class's data:
-
-```text
-removing Durable Object classes ["BankDomain"] from script bank-alice-api-<instance> would delete their data; gesta does not do that (yet). Keep them declared, or destroy the script
-```
+their storage. Adding a Durable Object class is an ordinary update. The provider refuses to
+drop a class silently. Declare a [rename, transfer or deletion](/infrastructure/durable-object-classes/)
+so the plan shows what happens to its data.
 
 A model change that alters an aggregate's state or a view's shape needs a revision bump: see
 [Upgrading state](/guides/upgrading-state/).

@@ -5,7 +5,7 @@ use std::{pin::pin, time::Duration};
 use futures_util::future::{Either, select};
 use gesta_core::{
     Json, SqlArg, Statement,
-    bindings::{Binding, D1, Queue},
+    bindings::{Binding, Queue, Sqlite},
 };
 use gesta_host::{
     Lane, LaneReport,
@@ -16,12 +16,12 @@ use worker::{D1Database, Delay, Env, wasm_bindgen::JsValue};
 /// Typed lookups of the bindings a model declares (`env.d1_of(LEDGER)`), so a binding's name
 /// and kind come from the same const the model and the deployment use.
 pub trait Bindings {
-    fn d1_of(&self, binding: Binding<D1>) -> worker::Result<D1Database>;
+    fn d1_of(&self, binding: Binding<Sqlite>) -> worker::Result<D1Database>;
     fn queue_of<M>(&self, binding: Binding<Queue<M>>) -> worker::Result<worker::Queue>;
 }
 
 impl Bindings for Env {
-    fn d1_of(&self, binding: Binding<D1>) -> worker::Result<D1Database> {
+    fn d1_of(&self, binding: Binding<Sqlite>) -> worker::Result<D1Database> {
         self.d1(binding.name())
     }
 
