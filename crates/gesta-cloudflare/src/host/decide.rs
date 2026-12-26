@@ -5,10 +5,11 @@
 
 use std::{rc::Rc, time::Duration};
 
-use gesta_core::{Json, SendMeta};
+use gesta_core::{Json, Millis, SendMeta};
 use gesta_host::{
-    CommandResponse, DecideRequest, DecisionCalls, Finished, Hold, HostError, InstanceRead, Note,
-    Prepare, PrepareAnswer, ReadAnswer, SealKeys, Sender, Verdict, decision,
+    Applied, CommandResponse, DecideRequest, DecisionCalls, DecisionPlan, Finished, Hold,
+    HostError, InstanceRead, Note, Object, Prepare, PrepareAnswer, ReadAnswer, SealKeys, Sender,
+    SqlConn, Verdict, decision, driver::decisions,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use worker::{Delay, Method, console_error, js_sys};
@@ -102,6 +103,46 @@ impl DecisionCalls for Calls<'_> {
     }
 }
 
+impl decisions::Recovery for Calls<'_> {
+    type Error = Failure;
+
+    fn plan<T: 'static>(
+        &mut self,
+        work: impl FnOnce(&dyn SqlConn, &Object, Millis) -> Result<Applied<T>, HostError> + 'static,
+    ) -> Result<T, Failure> {
+        let at = now();
+        self.host.tx(move |db, object| work(db, object, at))
+    }
+
+    fn calls<'a>(&'a mut self, _: &'a DecisionPlan) -> impl DecisionCalls + 'a {
+        Calls { host: self.host, keys: None }
+    }
+
+    fn failed(&mut self, tx: &str, error: HostError, _: bool) -> Result<(), Failure> {
+        console_error!("{}: decision {tx} not finished yet: {error}", self.host.label());
+        Ok(())
+    }
+
+    async fn verdict(&mut self, primary: &str, tx: &str) -> Result<Option<Verdict>, Failure> {
+        let asked = OutcomeRequest { tx: tx.into() };
+        match self.call(primary, protocol::OUTCOME, Some(&asked)).await {
+            Ok(verdict) => Ok(Some(verdict)),
+            Err(error) => {
+                console_error!(
+                    "{}: {primary} did not say what became of {tx}, asking again later: {error}",
+                    self.host.label()
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn answer(&mut self, tx: String, verdict: Verdict) -> Result<(), Failure> {
+        let at = now();
+        self.host.tx(move |db, object| object.answer_ask(db, &tx, verdict, at))
+    }
+}
+
 impl Host {
     /// A client's decision (`/decide`), here at its primary: the named subjects' keys fetched
     /// first, as for a command, then every attempt driven.
@@ -138,37 +179,10 @@ impl Host {
         decision::note(&model, &request, response)
     }
 
-    /// The alarm's decision jobs, each if due: the primary finishes the attempt it holds
-    /// ([`decision::finish`]); a participant asks the primary what became of its intent, and
-    /// applies the answer. A step that fails is logged; its job is re-armed and runs again.
+    /// The due check and each local recovery step run in separate transactions.
     pub(super) async fn decision_jobs(&self) -> Result<(), Failure> {
         let at = now();
         let due = self.tx(move |db, object| object.decision_jobs(db, at))?;
-        let calls = Calls { host: self, keys: None };
-        if due.decide {
-            let at = now();
-            if let Some(plan) = self.tx(move |db, object| object.held_attempt(db, at))?
-                && let Err(error) = decision::finish(&plan, &calls).await
-            {
-                console_error!("{}: decision {} not finished yet: {error}", self.label(), plan.tx);
-            }
-        }
-        if due.ask {
-            let at = now();
-            if let Some((primary, tx)) = self.tx(move |db, object| object.plan_ask(db, at))? {
-                let asked = OutcomeRequest { tx: tx.clone() };
-                match calls.call::<_, Verdict>(&primary, protocol::OUTCOME, Some(&asked)).await {
-                    Ok(verdict) => {
-                        let at = now();
-                        self.tx(move |db, object| object.answer_ask(db, &tx, verdict, at))?;
-                    }
-                    Err(error) => console_error!(
-                        "{}: {primary} did not say what became of {tx}, asking again later: {error}",
-                        self.label()
-                    ),
-                }
-            }
-        }
-        Ok(())
+        decisions::run(&mut Calls { host: self, keys: None }, due).await
     }
 }

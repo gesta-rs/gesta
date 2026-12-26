@@ -8,23 +8,19 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use gesta_core::Millis;
 use gesta_host::{
     Applied, HostError, Object,
+    driver::vault::{self, FAN_OUT, Pass, Rotation, Sealing},
     rotation::{self, Registration, Status, Step},
     vault::Unlocked,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use worker::{Method, ObjectNamespace, Request, Response, Stub};
 
-use super::{DRAIN_RETRY_MS, DrainLease, Failure, Host, body, now, ok};
+use super::{DrainLease, Failure, Host, body, now, ok};
 use crate::{
     protocol::{self, Bootstrap, VaultAdmin, call, coordinator},
     sql::DoSql,
     tx::transaction,
 };
-
-/// The coordinator acknowledges at most this many steps per alarm, even with empty shards.
-const STEPS_PER_ALARM: usize = 16;
-/// Bound outstanding subrequests independently of the number of shards and of page size.
-const FAN_OUT: usize = 6;
 
 #[derive(Serialize, Deserialize)]
 enum Rpc {
@@ -92,12 +88,9 @@ impl Host {
         let work = Rc::new(work);
         let first = work.clone();
         let mut result = self.tx(move |db, object| first(db, object));
-        // A second registration covers a fence that overtook the first. If another rotation
-        // races that one too, let the caller retry rather than holding the request open.
-        for _ in 0..2 {
-            if !matches!(result, Err(Failure::Host(HostError::RegistrationRequired))) {
-                return result;
-            }
+        let mut sealing = Sealing::default();
+        while let Err(Failure::Host(error)) = result {
+            sealing.retry(error)?;
             let id = self.state.id().to_string();
             let root = self.object()?.active_root()?.to_owned();
             let namespace = self.namespace()?;
@@ -110,12 +103,7 @@ impl Host {
                 object.with_registration(&id, permission, || retry(db, object))
             });
         }
-        match result {
-            Err(Failure::Host(HostError::RegistrationRequired)) => {
-                Err(unavailable("the vault moved past the registration"))
-            }
-            other => other,
-        }
+        result
     }
 
     /// Unlike a normal transaction, this neither resolves an object against the current model
@@ -125,9 +113,15 @@ impl Host {
         work: impl FnOnce(&DoSql) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<T, Failure> {
         let db = self.sql();
-        let (value, alarm) =
-            transaction(&self.raw_storage()?, self.raw_storage()?, None, move || work(&db))?;
-        if alarm.is_some() {
+        let (value, alarm) = transaction(
+            &self.raw_storage()?,
+            self.raw_storage()?,
+            self.armed.get().flatten(),
+            move || work(&db),
+        )
+        .inspect_err(|_| self.armed.set(None))?;
+        if let Some(at) = alarm {
+            self.armed.set(Some(Some(at)));
             self.rows.add_alarm();
         }
         Ok(value)
@@ -231,15 +225,8 @@ impl Host {
                 ok(&())
             }
             Rpc::Step(step) => {
-                let (Step::Advance { shard, .. } | Step::Page { shard, .. }) = &step;
-                self.require_shard(*shard)?;
-                ok(&self.maintenance(move |db| match step {
-                    Step::Advance { .. } => {
-                        rotation::advance(db, &step)?;
-                        Ok(Applied::new(Vec::new()))
-                    }
-                    Step::Page { .. } => rotation::page(db, &step).map(Applied::new),
-                })?)
+                self.require_shard(vault::shard(&step))?;
+                ok(&self.maintenance(move |db| vault::apply_shard(db, &step).map(Applied::new))?)
             }
             Rpc::Probe => {
                 let model = self.model()?;
@@ -264,11 +251,7 @@ impl Host {
             VaultAdmin::Status => self.maintenance(|db| rotation::status(db).map(Applied::new))?,
             VaultAdmin::Start(start) => {
                 let vault = self.loaded()?;
-                self.maintenance(move |db| {
-                    let value = rotation::start(db, &start, vault.roots())?;
-                    let alarm = (!value.complete).then(now);
-                    Ok(Applied { value, alarm })
-                })?
+                self.maintenance(move |db| vault::start(db, &start, &vault, now()))?
             }
         };
         let model = self.model()?;
@@ -295,6 +278,14 @@ impl Host {
             return Err(unavailable("the coordinator is busy"));
         }
         let _lease = DrainLease(&self.draining);
+        let result = self.import_page(page, origin).await;
+        if self.again.replace(false) {
+            self.maintenance(|_| Ok(Applied { value: (), alarm: Some(now()) }))?;
+        }
+        result
+    }
+
+    async fn import_page(&self, page: Bootstrap, origin: String) -> Result<Response, Failure> {
         let epoch = self.maintenance(|db| rotation::invalidate_inventory(db).map(Applied::new))?;
         let namespace = &self.namespace()?;
         let own = &self.state.id().to_string();
@@ -327,16 +318,17 @@ impl Host {
 
     /// Advance one shard or visit one page. Do not acknowledge a prefix of a page. A lost
     /// response repeats the same transition or visits, including any successful rewraps.
-    async fn drive_step(&self, step: &Step) -> Result<Vec<String>, Failure> {
-        let (Step::Advance { shard, target, .. } | Step::Page { shard, target, .. }) = step;
-        if self.loaded()?.roots().active_id() != target {
-            return Err(unavailable("rotation target is not active"));
+    async fn drive_step(&self, rotation: &Rotation) -> Result<Vec<String>, Failure> {
+        if rotation.needs_origin() {
+            self.origin()?;
         }
+        let vault = self.loaded()?;
+        let step = rotation.request(&vault)?;
         let namespace = self.namespace()?;
-        let shard = named(&namespace, &shard_name(self.model()?.name(), *shard))?;
+        let shard = named(&namespace, &shard_name(self.model()?.name(), vault::shard(step)))?;
         let ids: Vec<String> = self.rpc(&shard, &Rpc::Step(step.clone())).await?;
-        if let Step::Page { epoch, .. } = step {
-            let visit = &Rpc::Visit { epoch: *epoch, target: target.clone() };
+        if let Some((epoch, target)) = rotation.visits() {
+            let visit = &Rpc::Visit { epoch, target: target.into() };
             let namespace = &namespace;
             stream::iter(&ids)
                 .map(|id| async move { self.rpc::<()>(&holder(namespace, id)?, visit).await })
@@ -349,39 +341,15 @@ impl Host {
 
     pub(super) async fn rotation_alarm(&self, started: Millis) -> Result<(), Failure> {
         let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
-        for index in 1..=STEPS_PER_ALARM {
-            let next = self.maintenance(|db| rotation::next(db).map(Applied::new))?;
-            let Some(step) = next else { return Ok(()) };
-            // A deployment may have replaced the bound namespace since the alarm was set.
-            let result = if index == 1
-                && let Err(error) = self.origin()
-            {
-                Err(error)
-            } else {
-                self.drive_step(&step).await
-            };
-            let ids = match result {
-                Ok(ids) => ids,
-                Err(_) => {
-                    return self.maintenance(move |db| {
-                        rotation::fail(db, &step)?;
-                        Ok(Applied { value: (), alarm: Some(now() + DRAIN_RETRY_MS) })
-                    });
-                }
-            };
-            let handoff = index == STEPS_PER_ALARM || now().saturating_sub(started) >= budget;
-            let complete = self.maintenance(move |db| {
-                let complete = rotation::ack(db, &step, &ids)?.complete;
-                // Keep a wake-up even if the isolate dies between this commit and the next call.
-                let alarm =
-                    (!complete).then(|| if handoff { now() } else { now() + DRAIN_RETRY_MS });
-                Ok(Applied { value: complete, alarm })
-            })?;
-            if complete || handoff {
-                break;
-            }
+        let mut pass = Pass::new(started, budget);
+        loop {
+            let next = self.maintenance(move |db| pass.next(db).map(Applied::new))?;
+            let Some(rotation) = next else { return Ok(()) };
+            let visits = self.drive_step(&rotation).await;
+            let progress = self.maintenance(move |db| rotation.finish(db, visits, now()))?;
+            let Some(more) = progress.more else { return Ok(()) };
+            pass = more;
         }
-        Ok(())
     }
 }
 

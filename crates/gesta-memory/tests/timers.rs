@@ -277,6 +277,40 @@ fn timers_fire_at_their_time_and_once() {
 }
 
 #[test]
+fn registered_wakes_survive_eviction_without_a_work_scan() {
+    let memory = Memory::new(model());
+    accepted(send(&memory, "cold", "place", &Place { expires_in: 5_000 }));
+    memory.evict(&order("cold")).unwrap();
+    memory.run_registered_for(999).unwrap();
+    let start = memory.journal_len();
+    memory.run_registered_for(1).unwrap();
+    assert!(memory.journal_since(start).iter().any(|entry| matches!(
+        entry, JournalEntry::Committed { origin: Origin::Delivery { .. }, events, .. }
+            if events.iter().any(|event| event.kind == "Reminded")
+    )));
+    memory.evict(&order("cold")).unwrap();
+    memory.run_registered_for(4_000).unwrap();
+    assert_eq!(kinds(&memory, "cold"), ["Placed", "Reminded", "Expired"]);
+}
+
+#[test]
+fn early_empty_and_repeated_wakes_preserve_the_deadline() {
+    let memory = Memory::new(model());
+    let target = order("early");
+    accepted(send(&memory, "early", "place", &Place { expires_in: 5_000 }));
+    memory.run_registered_for(1_000).unwrap();
+    memory.set_now(memory.now() - 500);
+    memory.alarm(&target).unwrap();
+    memory.evict(&target).unwrap();
+    memory.run_registered_for(4_499).unwrap();
+    assert!(!state(&memory, "early").expired);
+    memory.run_registered_for(1).unwrap();
+    assert!(state(&memory, "early").expired);
+    memory.alarm(&target).unwrap();
+    assert_eq!(kinds(&memory, "early"), ["Placed", "Reminded", "Expired"]);
+}
+
+#[test]
 fn a_timer_in_the_past_fires_at_once() {
     let memory = Memory::new(model());
     accepted(send(&memory, "o1", "place", &Place { expires_in: 0 }));

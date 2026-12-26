@@ -15,10 +15,11 @@
 //!   one per target, each delivered in order and stopped at its first failure; failures back off and
 //!   dead-letter after `max_attempts`.
 //!
-//! **Transactions are the platform's job.** Every `Object` method must run inside one storage
-//! transaction (rusqlite `BEGIN`/`COMMIT`, Durable Object `transactionSync`); an `Err` must roll it
-//! back. When a method returns [`Applied::alarm`], the platform arms the object's alarm in the same
-//! transaction.
+//! [`driver`] runs the protocol between transactions. A host serializes storage calls at one
+//! address, rolls back on error or panic, and releases storage before external I/O. Commit the
+//! wake in [`Applied::alarm`] with the SQL or guarantee its recovery without another request.
+//! Publish changes only after commit. A fired wake remains the host's responsibility until the
+//! pass finishes or another wake takes over.
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
@@ -28,6 +29,7 @@ pub mod archive;
 pub mod compaction;
 pub mod decision;
 mod domain;
+pub mod driver;
 mod error;
 pub mod fetch;
 pub mod follow;

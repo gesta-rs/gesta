@@ -70,6 +70,9 @@ A pending timer is one outbox row, in a local lane named `~timer:{key}`, due at 
 never delivers local lanes. After each drain, the alarm runs the due ones as local steps: up to 128
 per alarm, oldest first, each in a transaction of its own. Scheduling a timer moves the object's
 alarm to the timer's time, if that is earlier.
+The host [recovers the wake](/how-it-works/crash-safety/#recovering-a-wake) even if no
+client calls the object again. A late wake checks the row that still exists, not the timer
+that originally set the alarm.
 
 So a timer never blocks a delivery lane. A delivery that is backing off does not delay a timer, and
 a timer waiting for its time does not hold back a delivery.

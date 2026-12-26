@@ -12,6 +12,7 @@ use futures_util::future::{join_all, select};
 use gesta_core::{Address, Millis, ObjectKind};
 use gesta_host::{
     Applied, HostError, Token,
+    driver::watch::{self, Tell},
     follow::{
         Ended, Follow, Followed, Follower, Followers, Pushed, Report, Sending, Sent, Standing,
     },
@@ -76,59 +77,52 @@ impl Host {
         self.followers.borrow().as_ref().and_then(Followers::retry_at)
     }
 
-    /// Tell the object's followers where it stands: until each has heard of its changes so far,
-    /// or failed to, with the alarm armed to try again. Whatever fails here is logged, never the
-    /// caller's failure.
-    pub(super) async fn tell(&self) {
-        if let Err(failure) = self.tell_all().await {
-            console_error!("{}: cannot tell its followers: {}", self.label(), failure.describe());
-        }
-    }
-
-    /// After a call that seldom writes: tell the followers if it did (a read that refolded the
-    /// object, say). A call that wrote nothing never waits for the pushes of one that did.
-    pub(super) async fn tell_if(&self, wrote: bool) {
-        if wrote {
-            self.tell().await;
-        }
-    }
-
-    /// The alarm's step: tell the followers, and keep the alarm for a push still to be tried
-    /// again. The alarm that fired may have been its own, set earlier for another job.
-    pub(super) async fn tell_step(&self) {
-        self.tell().await;
-        if let Some(at) = self.follow_floor() {
-            self.arm(at);
-        }
-    }
-
-    async fn tell_all(&self) -> Result<(), Failure> {
+    /// Only acknowledge a delivery after its standing was covered or a retry was armed.
+    /// A duplicate must check again: the first invocation may have lost the handoff.
+    pub(super) async fn tell(&self) -> Result<(), Failure> {
         let kind = self.object()?.address().kind;
         if !matches!(kind, ObjectKind::View | ObjectKind::Part) {
             return Ok(());
         }
         let goal = self.with_followers(|followers| followers.change())?;
-        loop {
+        // Normally all sends finish in a single round. Bound waits too: a regressing
+        // clock can prevent the timeout of a cancelled sender from ever expiring.
+        for _ in 0..=gesta_core::MAX_RELAYS {
             let ended = self.told.next();
             let at = now();
-            if self.with_followers(|followers| followers.due_for(goal, at))? {
-                let standing =
-                    match self.tx(move |db, object| object.standing(db, at).map(Applied::new)) {
-                        Ok(standing) => Rc::new(standing),
-                        // The refold runs in the alarm, which tells the followers after it.
+            match self.with_followers(|followers| watch::tell(followers, goal, at))? {
+                Tell::ReadStanding => {
+                    let standing = match self
+                        .tx(move |db, object| object.standing(db, at).map(Applied::new))
+                    {
+                        Ok(standing) => standing,
+                        // The fresh refold transaction left an alarm to tell followers.
                         Err(Failure::Host(HostError::Refolding { .. })) => return Ok(()),
-                        Err(failure) => return Err(failure),
+                        Err(error) => return Err(error),
                     };
-                let sends = self.with_followers(|followers| followers.start(&standing, at))?;
-                join_all(sends.into_iter().map(|sending| self.send(sending, &standing))).await;
-                continue;
+                    let sends = self.with_followers(|followers| followers.start(&standing, at))?;
+                    join_all(sends.into_iter().map(|sending| self.send(sending, &standing))).await;
+                }
+                Tell::Wait => {
+                    select(pin!(ended), pin!(Delay::from(self.config.push_timeout))).await;
+                }
+                Tell::Finish(retry) => {
+                    if let Some(when) = retry {
+                        self.arm(when)?;
+                    }
+                    return Ok(());
+                }
             }
-            if !self.with_followers(|followers| followers.waiting(goal, at))? {
-                return Ok(());
-            }
-            // Another call's sends carry this one's changes, or must end before they can go.
-            select(pin!(ended), pin!(Delay::from(self.config.push_timeout))).await;
         }
+        Err(Failure::Internal("follower sends did not finish".into()))
+    }
+
+    /// A read may have refolded the object. It waits only if it wrote.
+    pub(super) async fn tell_if(&self, wrote: bool) -> Result<(), Failure> {
+        if wrote {
+            self.tell().await?;
+        }
+        Ok(())
     }
 
     /// One send, from its call to its end.
@@ -138,7 +132,8 @@ impl Host {
         let ended =
             self.with_followers(|followers| followers.ended(sending, standing, sent, &limits, at));
         match ended {
-            Ok(Ended::Done) => {}
+            // Tell::Finish arms the earliest retry once, before answering.
+            Ok(Ended::Done | Ended::Retry(_)) => {}
             Ok(Ended::Left(relay)) => {
                 if let Err(failure) = self.transact(move |db, object| object.unfollow(db, relay)) {
                     // Its row stays: the next push finds it without sockets again.
@@ -149,7 +144,6 @@ impl Host {
                     );
                 }
             }
-            Ok(Ended::Retry(when)) => self.arm(when),
             Ok(Ended::Refused) => {
                 console_error!("{}: {:?} refused its state", self.label(), sending.to);
             }
@@ -171,11 +165,7 @@ impl Host {
             Ok(object) => object,
             Err(failure) => return failed(failure),
         };
-        let address = object.address();
-        let target = match to {
-            Follower::Relay(relay) => Address::relay(address.name.as_str(), relay, &address.key),
-            Follower::Root => address.viewed(),
-        };
+        let target = watch::target(object.address(), to);
         let faults = &self.config.faults;
         let aimed = object.model().object_name(&target);
         let struck = |probability: f64| faults.aimed_at(&aimed) && roll(probability);
@@ -254,7 +244,7 @@ impl Host {
         if let (Some(relay), Some(standing)) = (relay, &standing) {
             self.with_followers(|followers| followers.joined(relay, standing))?;
         }
-        self.tell_if(wrote).await;
+        self.tell_if(wrote).await?;
         Ok(Followed { standing, caught_up })
     }
 
@@ -272,11 +262,8 @@ impl Host {
         }
         self.hold(standing);
         self.push();
-        let open = u64::try_from(self.open_sockets()?.len()).unwrap_or(u64::MAX);
-        let sockets = open.saturating_add(self.opening.get());
-        if sockets == 0 {
-            *self.held.borrow_mut() = None;
-        }
+        let open = self.open_sockets()?.len();
+        let sockets = watch::relay_sockets(&mut self.held.borrow_mut(), open, self.opening.get());
         Ok(Pushed { sockets })
     }
 
@@ -347,7 +334,7 @@ impl Host {
             let report = Report { part, parts, standing };
             wrote |= self.tx_wrote(move |db, object| object.reported(db, &report))?.1;
         }
-        self.tell_if(wrote).await;
+        self.tell_if(wrote).await?;
         match failed {
             Some(error) => Err(Failure::Call(error)),
             None => Ok(caught_up),

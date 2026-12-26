@@ -42,7 +42,8 @@ pub(crate) fn transaction<T: 'static>(
         let result = catch_unwind(AssertUnwindSafe(work))
             .unwrap_or_else(|panic| Err(HostError::Panicked(panic_message(panic.as_ref()))))
             .and_then(|applied| {
-                let alarm = applied.alarm.map(|at| floor.map_or(at, |floor| at.min(floor)));
+                let alarm =
+                    applied.alarm.and_then(|at| gesta_host::driver::earliest(Some(at), floor));
                 if let Some(at) = alarm {
                     set_alarm(&alarms, at)?;
                 }

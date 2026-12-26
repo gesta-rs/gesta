@@ -312,15 +312,30 @@ pub async fn drive(
 /// again), then commit, or abort if one did not prepare. A commit refused at the commit point
 /// aborts the attempt too, and answers why.
 pub async fn finish(plan: &DecisionPlan, calls: &impl DecisionCalls) -> Result<(), HostError> {
-    if prepare_all(calls, plan).await.is_some() {
-        return calls.abort(&plan.tx).await;
+    let prepared = prepare_all(calls, plan).await.is_none();
+    match finish_prepared(&plan.tx, prepared, calls).await? {
+        None => Ok(()),
+        Some(error) => Err(error),
     }
-    match calls.commit(&plan.tx).await {
-        Ok(_) => Ok(()),
+}
+
+/// Finish after the last prepare. `Ok(Some(error))` distinguishes a refused commit that
+/// was successfully aborted from an interrupted finish. Never abort a lost commit answer.
+pub(crate) async fn finish_prepared(
+    tx: &str,
+    prepared: bool,
+    calls: &impl DecisionCalls,
+) -> Result<Option<HostError>, HostError> {
+    if !prepared {
+        calls.abort(tx).await?;
+        return Ok(None);
+    }
+    match calls.commit(tx).await {
+        Ok(_) => Ok(None),
         Err(error @ HostError::Pending { .. }) => Err(error),
         Err(error) => {
-            calls.abort(&plan.tx).await?;
-            Err(error)
+            calls.abort(tx).await?;
+            Ok(Some(error))
         }
     }
 }

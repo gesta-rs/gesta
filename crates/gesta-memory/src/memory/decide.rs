@@ -4,27 +4,45 @@
 
 use std::{borrow::Cow, cell::RefCell};
 
-use gesta_core::{Json, SendMeta, StreamId};
+use gesta_core::{Json, Millis, SendMeta, StreamId};
+pub(super) use gesta_host::driver::decisions::{ASK, DECIDE};
 use gesta_host::{
-    Applied, Attempt, CommandResponse, DecideRequest, DecisionCalls, Finished, Hold, HostError,
-    InstanceRead, Note, Prepare, PrepareAnswer, ReadAnswer, SealKeys, Sender, decision,
-    projections,
+    Applied, Attempt, CommandResponse, DecideRequest, DecisionCalls, DecisionPlan, Finished, Hold,
+    HostError, InstanceRead, Note, Object, Prepare, PrepareAnswer, ReadAnswer, SealKeys, Sender,
+    SqlConn, Verdict, decision, driver::decisions, projections,
 };
 
 use super::{Continuation, Inner, Memory, ints};
 use crate::oracle::Causes;
 use crate::{JournalEntry, Origin};
 
-/// The primary's job and the participant's, as the host names them.
-pub(super) const DECIDE: &str = "decide";
-pub(super) const ASK: &str = "ask";
+/// The explorer already schedules each recovery transaction. Only ordinary requests
+/// and alarms count their own crash points.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Request,
+    Alarm,
+    Explorer,
+}
+
+impl Mode {
+    fn step<T>(
+        self,
+        inner: &mut Inner,
+        name: &str,
+        run: impl FnOnce(&mut Inner) -> Result<T, HostError>,
+    ) -> Result<Option<T>, HostError> {
+        if self == Self::Explorer { run(inner).map(Some) } else { inner.step(name, run) }
+    }
+}
 
 /// A request's calls, in process. A crash at a participant is an object that did not answer;
 /// a crash at the primary ends the request, as an isolate's death ends what it was serving.
 struct Calls<'a> {
     inner: RefCell<&'a mut Inner>,
-    primary: String,
-    command_id: String,
+    primary: &'a str,
+    command_id: &'a str,
+    mode: Mode,
     /// A client's keys; `None` for the model's own decision (a policy's or saga's).
     keys: Option<SealKeys>,
     /// What the request followed, for the oracle: the attempt's events are caused by it.
@@ -34,17 +52,23 @@ struct Calls<'a> {
 impl<'a> Calls<'a> {
     fn new(
         inner: &'a mut Inner,
-        primary: &str,
-        request: &DecideRequest,
+        primary: &'a str,
+        request: &'a DecideRequest,
         keys: Option<SealKeys>,
         causes: Causes,
     ) -> Self {
-        let command_id = request.meta.command_id.clone();
-        Self { inner: RefCell::new(inner), primary: primary.to_string(), command_id, keys, causes }
+        Self {
+            inner: RefCell::new(inner),
+            primary,
+            command_id: &request.meta.command_id,
+            mode: Mode::Request,
+            keys,
+            causes,
+        }
     }
 
     fn ended(&self) -> HostError {
-        HostError::Pending { command_id: self.command_id.clone() }
+        HostError::Pending { command_id: self.command_id.into() }
     }
 }
 
@@ -67,7 +91,7 @@ impl DecisionCalls for Calls<'_> {
         reads: Option<&[InstanceRead]>,
     ) -> Result<Hold, HostError> {
         let mut inner = self.inner.borrow_mut();
-        let name = self.primary.as_str();
+        let name = self.primary;
         let now = inner.clock(name);
         let from = match &self.keys {
             Some(keys) => Sender::Client(keys),
@@ -86,7 +110,7 @@ impl DecisionCalls for Calls<'_> {
         let mut inner = self.inner.borrow_mut();
         let object = prepare.part.object.as_str();
         let now = inner.clock(object);
-        let answer = inner.step(object, |inner| {
+        let answer = self.mode.step(&mut inner, object, |inner| {
             inner.slot(object)?.tx(|db, o| o.prepare_decision(db, prepare, now))
         })?;
         answer.ok_or_else(|| unreachable(object))
@@ -94,115 +118,112 @@ impl DecisionCalls for Calls<'_> {
 
     async fn commit(&self, tx: &str) -> Result<Finished, HostError> {
         let mut inner = self.inner.borrow_mut();
-        let answer = inner.commit_step(&self.primary, tx)?;
+        let name = self.primary;
+        let now = inner.clock(name);
+        let causes = inner.decision_causes.get(tx).cloned().unwrap_or_default();
+        let answer = inner.recording(name, tx, |inner| {
+            self.mode.step(inner, name, |inner| {
+                inner.traced(name, &causes, |inner| {
+                    inner.slot(name)?.tx(|db, o| o.commit_decision(db, tx, now))
+                })
+            })
+        })?;
         answer.ok_or_else(|| self.ended())
     }
 
     async fn abort(&self, tx: &str) -> Result<(), HostError> {
         let mut inner = self.inner.borrow_mut();
-        let name = self.primary.as_str();
-        let now = inner.clock(name);
-        let answer = inner
-            .step(name, |inner| inner.slot(name)?.tx(|db, o| o.abort_decision(db, tx, now)))?;
+        let name = self.primary;
+        let now = if self.mode == Mode::Alarm { inner.now } else { inner.clock(name) };
+        let answer = self.mode.step(&mut inner, name, |inner| {
+            inner.slot(name)?.tx(|db, o| o.abort_decision(db, tx, now))
+        })?;
         answer.ok_or_else(|| self.ended())
     }
 
     async fn pause(&self, _attempt: u32) {}
 }
 
+struct Recovery<'a> {
+    inner: &'a mut Inner,
+    name: &'a str,
+    mode: Mode,
+}
+
+impl decisions::Recovery for Recovery<'_> {
+    // A local crash stops this alarm without returning a storage error.
+    type Error = Option<HostError>;
+
+    fn plan<T: 'static>(
+        &mut self,
+        work: impl FnOnce(&dyn SqlConn, &Object, Millis) -> Result<Applied<T>, HostError> + 'static,
+    ) -> Result<T, Self::Error> {
+        let name = self.name;
+        let now = self.inner.now;
+        self.mode
+            .step(self.inner, name, |inner| inner.slot(name)?.tx(|db, o| work(db, o, now)))?
+            .ok_or(None)
+    }
+
+    fn calls<'a>(&'a mut self, plan: &'a DecisionPlan) -> impl DecisionCalls + 'a {
+        Calls {
+            inner: RefCell::new(self.inner),
+            primary: self.name,
+            command_id: &plan.meta.command_id,
+            mode: self.mode,
+            keys: None,
+            causes: Causes::new(),
+        }
+    }
+
+    fn failed(&mut self, _: &str, error: HostError, aborted: bool) -> Result<(), Self::Error> {
+        match error {
+            HostError::Pending { .. } => Err(None),
+            _ if aborted && self.mode == Mode::Explorer => Ok(()),
+            error => Err(Some(error)),
+        }
+    }
+
+    async fn verdict(&mut self, primary: &str, tx: &str) -> Result<Option<Verdict>, Self::Error> {
+        let verdict = self.mode.step(self.inner, primary, |inner| {
+            inner.slot(primary)?.tx(|db, o| o.decision_outcome(db, tx).map(Applied::new))
+        });
+        match verdict {
+            Err(_) if self.mode == Mode::Explorer => Ok(None),
+            result => Ok(result?),
+        }
+    }
+
+    fn answer(&mut self, tx: String, verdict: Verdict) -> Result<(), Self::Error> {
+        let name = self.name;
+        let now = self.inner.now;
+        let causes = self.inner.decision_causes.get(&tx).cloned().unwrap_or_default();
+        self.inner
+            .recording(name, &tx, |inner| {
+                self.mode.step(inner, name, |inner| {
+                    inner.traced(name, &causes, |inner| {
+                        inner.slot(name)?.tx(|db, o| o.answer_ask(db, &tx, verdict, now))
+                    })
+                })
+            })?
+            .ok_or(None)
+    }
+}
+
 impl Inner {
-    /// One step of `name`'s `decide` or `ask` job, for the explorer: its continuation `next`,
-    /// else the job's first step. Each step is one transaction or call; the continuation lives
-    /// in the isolate, so a crash loses it and the job, re-armed in storage, starts again.
+    /// One boundary chosen by the explorer. Crashes here are separate scheduling choices.
     pub(super) fn decision_step(
         &mut self,
         name: &str,
         job: &str,
         next: Option<Continuation>,
     ) -> Result<Option<Continuation>, HostError> {
-        let now = self.now;
-        Ok(match next {
-            None if job == DECIDE => {
-                let held = self.slot(name)?.tx(|db, o| o.held_attempt(db, now))?;
-                held.map(|plan| {
-                    let prepared = plan.parts.len() <= 1;
-                    if prepared {
-                        Continuation::DecideFinish(plan, true)
-                    } else {
-                        Continuation::DecidePrepare(plan, 0)
-                    }
-                })
-            }
-            None => {
-                let ask = self.slot(name)?.tx(|db, o| o.plan_ask(db, now))?;
-                ask.map(|(primary, tx)| Continuation::AskPrimary { primary, tx })
-            }
-            Some(Continuation::DecidePrepare(plan, index)) => {
-                let Some(prepare) = plan.prepares().nth(index) else {
-                    return Ok(Some(Continuation::DecideFinish(plan, true)));
-                };
-                let object = prepare.part.object.clone();
-                let clock = self.clock(&object);
-                let answer =
-                    self.slot(&object)?.tx(|db, o| o.prepare_decision(db, &prepare, clock));
-                match answer {
-                    Ok(PrepareAnswer::Prepared) if index + 1 < plan.parts.len() - 1 => {
-                        Some(Continuation::DecidePrepare(plan, index + 1))
-                    }
-                    Ok(PrepareAnswer::Prepared) => Some(Continuation::DecideFinish(plan, true)),
-                    _ => Some(Continuation::DecideFinish(plan, false)),
-                }
-            }
-            Some(Continuation::DecideFinish(plan, true)) => {
-                let clock = self.clock(name);
-                let causes = self.decision_causes.get(&plan.tx).cloned().unwrap_or_default();
-                let committed = self.recording(name, &plan.tx, |inner| {
-                    inner.traced(name, &causes, |inner| {
-                        inner.slot(name)?.tx(|db, o| o.commit_decision(db, &plan.tx, clock))
-                    })
-                });
-                // Refused at the commit point: nothing is committed, so the attempt aborts.
-                if committed.is_err() {
-                    self.slot(name)?.tx(|db, o| o.abort_decision(db, &plan.tx, clock))?;
-                }
-                None
-            }
-            Some(Continuation::DecideFinish(plan, false)) => {
-                let clock = self.clock(name);
-                self.slot(name)?.tx(|db, o| o.abort_decision(db, &plan.tx, clock))?;
-                None
-            }
-            Some(Continuation::AskPrimary { primary, tx }) => {
-                let verdict = self.slot(&primary).and_then(|slot| {
-                    slot.tx(|db, o| o.decision_outcome(db, &tx).map(Applied::new))
-                });
-                // A primary that did not answer is asked again at the next ask.
-                verdict.ok().map(|verdict| Continuation::AskAnswer { tx, verdict })
-            }
-            Some(Continuation::AskAnswer { tx, verdict }) => {
-                let causes = self.decision_causes.get(&tx).cloned().unwrap_or_default();
-                self.recording(name, &tx, |inner| {
-                    inner.traced(name, &causes, |inner| {
-                        inner.slot(name)?.tx(|db, o| o.answer_ask(db, &tx, verdict, now))
-                    })
-                })?;
-                None
-            }
-            Some(other) => Some(other),
-        })
-    }
-
-    /// The commit point at `primary`: one step, traced for the causality oracle.
-    fn commit_step(&mut self, primary: &str, tx: &str) -> Result<Option<Finished>, HostError> {
-        let now = self.clock(primary);
-        let causes = self.decision_causes.get(tx).cloned().unwrap_or_default();
-        self.recording(primary, tx, |inner| {
-            inner.step(primary, |inner| {
-                inner.traced(primary, &causes, |inner| {
-                    inner.slot(primary)?.tx(|db, o| o.commit_decision(db, tx, now))
-                })
-            })
-        })
+        let mut recovery = Recovery { inner: self, name, mode: Mode::Explorer };
+        match projections::ready(decisions::step(&mut recovery, job, next)) {
+            Some(Ok(next)) => Ok(next),
+            Some(Err(Some(error))) => Err(error),
+            _ => Ok(None),
+        }
     }
 
     /// The version of aggregate `name`, read without creating its storage: 0 before its first
@@ -240,70 +261,17 @@ impl Inner {
         result
     }
 
-    /// Whether `name`'s job `job` is due.
-    fn job_due(&mut self, name: &str, job: &str) -> Result<bool, HostError> {
+    /// `false` if a local crash ended the alarm. Checking which jobs are due does
+    /// not consume a crash point.
+    pub(super) fn run_decisions(&mut self, name: &str) -> Result<bool, HostError> {
         let now = self.now;
-        let slot = self.slot(name)?;
-        let due = ints(
-            &slot.db,
-            "SELECT 1 FROM gesta_jobs WHERE name = ?1 AND due_at <= ?2",
-            &[job.into(), gesta_host::SqlValue::int(now)],
-        );
-        Ok(!due.is_empty())
-    }
-
-    /// The primary's `decide` job, if due: prepare each participant of the attempt it holds,
-    /// each a step, then commit, or abort if one did not prepare. `false` if a crash ended the
-    /// alarm.
-    pub(super) fn run_decide(&mut self, name: &str) -> Result<bool, HostError> {
-        if !self.job_due(name, DECIDE)? {
-            return Ok(true);
+        let due = self.slot(name)?.tx(|db, o| o.decision_jobs(db, now))?;
+        let mut recovery = Recovery { inner: self, name, mode: Mode::Alarm };
+        match projections::ready(decisions::run(&mut recovery, due)) {
+            Some(Ok(())) => Ok(true),
+            Some(Err(Some(error))) => Err(error),
+            _ => Ok(false),
         }
-        let now = self.now;
-        let held =
-            self.step(name, |inner| inner.slot(name)?.tx(|db, o| o.held_attempt(db, now)))?;
-        let Some(held) = held else { return Ok(false) };
-        let Some(plan) = held else { return Ok(true) };
-        for prepare in plan.prepares() {
-            let object = prepare.part.object.clone();
-            let clock = self.clock(&object);
-            let answer = self.step(&object, |inner| {
-                Ok(inner.slot(&object)?.tx(|db, o| o.prepare_decision(db, &prepare, clock)))
-            })?;
-            if !matches!(answer, Some(Ok(PrepareAnswer::Prepared))) {
-                let aborted = self.step(name, |inner| {
-                    inner.slot(name)?.tx(|db, o| o.abort_decision(db, &plan.tx, now))
-                })?;
-                return Ok(aborted.is_some());
-            }
-        }
-        Ok(self.commit_step(name, &plan.tx)?.is_some())
-    }
-
-    /// The participant's `ask` job, if due: ask the primary about the intent it holds, and
-    /// apply the answer. `false` if a crash ended the alarm.
-    pub(super) fn run_ask(&mut self, name: &str) -> Result<bool, HostError> {
-        if !self.job_due(name, ASK)? {
-            return Ok(true);
-        }
-        let now = self.now;
-        let ask = self.step(name, |inner| inner.slot(name)?.tx(|db, o| o.plan_ask(db, now)))?;
-        let Some(ask) = ask else { return Ok(false) };
-        let Some((primary, tx)) = ask else { return Ok(true) };
-        let verdict = self.step(&primary, |inner| {
-            inner.slot(&primary)?.tx(|db, o| o.decision_outcome(db, &tx).map(Applied::new))
-        })?;
-        // A primary that did not answer is asked again at the next ask.
-        let Some(verdict) = verdict else { return Ok(true) };
-        let causes = self.decision_causes.get(&tx).cloned().unwrap_or_default();
-        let answered = self.recording(name, &tx, |inner| {
-            inner.step(name, |inner| {
-                inner.traced(name, &causes, |inner| {
-                    inner.slot(name)?.tx(|db, o| o.answer_ask(db, &tx, verdict, now))
-                })
-            })
-        })?;
-        Ok(answered.is_some())
     }
 }
 
@@ -332,11 +300,7 @@ impl Inner {
             Attempt::Planned(plan) => {
                 let slot = self.slot(primary)?;
                 if slot.next.is_none() {
-                    slot.next = Some(if plan.parts.len() <= 1 {
-                        Continuation::DecideFinish(plan, true)
-                    } else {
-                        Continuation::DecidePrepare(plan, 0)
-                    });
+                    slot.next = Some(decisions::held(plan));
                 }
                 Err(ended)
             }

@@ -340,6 +340,31 @@ impl Handles<Credit> for Ledger {
     }
 }
 
+/// A timer whose effect is observable without calling its owner again.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Later {
+    pub delay: u64,
+}
+
+impl Command for Later {
+    const NAME: &'static str = "Later";
+    type Reply = ();
+    type Rejection = LedgerRejection;
+}
+
+impl Handles<Later> for Ledger {
+    fn decide(
+        _: &Balance,
+        later: &Later,
+        cx: &Cx<'_>,
+    ) -> Result<Vec<LedgerEvent>, LedgerRejection> {
+        cx.schedule_self(When::After(later.delay), Credit { amount: 7, mirror: true, of: None });
+        Ok(Vec::new())
+    }
+
+    fn reply(_: &Balance, _: &[LedgerEvent]) {}
+}
+
 impl Handles<Bulk> for Ledger {
     fn decide(
         _: &Balance,
@@ -726,6 +751,7 @@ fn build(takings: bool) -> Result<Model, Vec<gesta_core::DefinitionError>> {
         .archive(ARCHIVE)
         .aggregate::<Ledger>(|a| {
             a.handles::<Credit>()
+                .handles::<Later>()
                 .handles::<Debit>()
                 .handles::<Panic>()
                 .handles::<Bulk>()

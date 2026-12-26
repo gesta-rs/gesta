@@ -12,7 +12,8 @@ use gesta_core::Model;
 use gesta_host::{
     Applied, HostError, Limits, Object, SqlConn,
     archive::sha256_hex,
-    rotation::{self, Registration, Start, Status, Step},
+    driver::vault::{self, Pass, Rotation, Sealing},
+    rotation::{self, Registration, Start, Status},
     vault::{KEY_CACHE_CAPACITY, KeyCache, Unlocked},
 };
 
@@ -151,17 +152,20 @@ impl Inner {
         name: &str,
         call: impl Fn(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
     ) -> Result<T, HostError> {
-        match self.slot(name)?.tx(&call) {
-            Err(HostError::RegistrationRequired) => {}
-            result => return result,
+        let mut sealing = Sealing::default();
+        let mut result = self.slot(name)?.tx(&call);
+        while let Err(error) = result {
+            sealing.retry(error)?;
+            let (id, permission) = self.register(name)?;
+            result = self
+                .step(name, |inner| {
+                    inner.slot(name)?.tx(|db, object| {
+                        object.with_registration(&id, permission, || call(db, object))
+                    })
+                })
+                .and_then(|answer| answer.ok_or_else(lost_answer));
         }
-        let (id, permission) = self.register(name)?;
-        self.step(name, |inner| {
-            inner
-                .slot(name)?
-                .tx(|db, object| object.with_registration(&id, permission, || call(db, object)))
-        })?
-        .ok_or_else(lost_answer)
+        result
     }
 
     fn visit(&mut self, id: &str, epoch: u64, target: &str) -> Result<(), HostError> {
@@ -176,28 +180,17 @@ impl Inner {
         })
     }
 
-    fn apply_rotation(&mut self, step: &Step) -> Result<Vec<String>, HostError> {
-        let (Step::Advance { target, .. } | Step::Page { target, .. }) = step;
-        if self.vault.as_ref().ok_or(HostError::NoVault)?.roots().active_id() != target {
-            return Err(HostError::RotationConflict);
-        }
-        match step {
-            Step::Advance { shard, .. } => {
-                self.vault_step(|inner| {
-                    inner.rotation.shard_tx(*shard, |db, _| rotation::advance(db, step))
-                })?;
-                Ok(Vec::new())
-            }
-            Step::Page { shard, epoch, target, .. } => {
-                let ids = self.vault_step(|inner| {
-                    inner.rotation.shard_tx(*shard, |db, _| rotation::page(db, step))
-                })?;
-                for id in &ids {
-                    self.visit(id, *epoch, target)?;
-                }
-                Ok(ids)
+    fn apply_rotation(&mut self, rotation: &Rotation) -> Result<Vec<String>, HostError> {
+        let step = rotation.request(self.vault.as_deref().ok_or(HostError::NoVault)?)?;
+        let ids = self.vault_step(|inner| {
+            inner.rotation.shard_tx(vault::shard(step), |db, _| vault::apply_shard(db, step))
+        })?;
+        if let Some((epoch, target)) = rotation.visits() {
+            for id in &ids {
+                self.visit(id, epoch, target)?;
             }
         }
+        Ok(ids)
     }
 }
 
@@ -209,7 +202,8 @@ impl Memory {
         let vault = inner.vault.clone().ok_or(HostError::NoVault)?;
         let target = vault.roots().active_id().to_owned();
         let start = Start { run: run.into(), epoch, target };
-        inner.control(|db| rotation::start(db, &start, vault.roots()))
+        let now = inner.now;
+        Ok(inner.control(|db| vault::start(db, &start, &vault, now))?.value)
     }
 
     /// The durable rotation cursor, last failure and inventory coverage. Does not drive the pass.
@@ -221,17 +215,13 @@ impl Memory {
     /// entire page has answered. A lost answer leaves that step safe to repeat.
     pub fn rotate_step(&self) -> Result<Status, HostError> {
         let mut inner = self.inner.borrow_mut();
-        let Some(step) = inner.control(rotation::next)? else {
+        let pass = Pass::new(inner.now, 0);
+        let Some(rotation) = inner.control(|db| pass.next(db))? else {
             return inner.control(rotation::status);
         };
-        let ids = match inner.apply_rotation(&step) {
-            Ok(ids) => ids,
-            Err(error) => {
-                inner.control(|db| rotation::fail(db, &step))?;
-                return Err(error);
-            }
-        };
-        inner.control(|db| rotation::ack(db, &step, &ids))
+        let visits = inner.apply_rotation(&rotation);
+        let now = inner.now;
+        inner.control(|db| rotation.finish(db, visits, now))?.value.result
     }
 
     /// Run [`Memory::rotate_start`] and [`Memory::rotate_step`] to completion. After an error,
@@ -273,7 +263,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use gesta_core::{Address, Binding, Vault, bindings::Secret};
-    use gesta_host::{KeyAnswer, SqlValue};
+    use gesta_host::{KeyAnswer, SqlValue, rotation::Step};
 
     use super::*;
     use crate::Crash;
@@ -334,6 +324,39 @@ mod tests {
     }
 
     #[test]
+    fn a_frozen_coordinator_hands_off_and_a_failed_step_keeps_its_cursor() {
+        let memory = Memory::new(model(A, &[]));
+        memory.upgrade(model(B, &[A]));
+        memory.rotate_start("to-b", 0).unwrap();
+        let mut inner = memory.inner.borrow_mut();
+        let now = inner.now;
+        let mut pass = Pass::new(now, 60_000);
+        let advanced = loop {
+            let step = inner.control(|db| pass.next(db)).unwrap().unwrap();
+            let visits = inner.apply_rotation(&step);
+            let commit = inner.control(|db| step.finish(db, visits, now)).unwrap();
+            let status = commit.value.result.unwrap();
+            let Some(more) = commit.value.more else {
+                assert_eq!(commit.alarm, Some(now));
+                break status.advanced;
+            };
+            assert!(commit.alarm.is_some_and(|at| at > now));
+            pass = more;
+        };
+        assert!(advanced > 0 && advanced < rotation::SHARDS);
+
+        let step = inner.control(|db| Pass::new(now, 60_000).next(db)).unwrap().unwrap();
+        // The shard advanced, but its response was lost before the coordinator could commit.
+        inner.apply_rotation(&step).unwrap();
+        let commit = inner.control(|db| step.finish(db, Err(lost_answer()), now)).unwrap();
+        assert!(commit.value.result.is_err() && commit.value.more.is_none());
+        assert!(commit.alarm.is_some_and(|at| at > now));
+        drop(inner);
+        assert_eq!(memory.rotate_status().unwrap().advanced, advanced);
+        assert_eq!(memory.rotate_step().unwrap().advanced, advanced + 1);
+    }
+
+    #[test]
     fn a_delayed_registration_cannot_insert_after_a_visit_even_when_the_root_returns() {
         let memory = Memory::new(model(A, &[]));
         let name = "Test.key:s/late";
@@ -355,6 +378,33 @@ mod tests {
         let tables = "SELECT 1 FROM sqlite_master WHERE name = 'gesta_meta'";
         assert!(memory.object_query(&Address::key("late"), tables).unwrap().is_empty());
         assert!(matches!(make_key(&memory, name), KeyAnswer::Key(_)));
+    }
+
+    #[test]
+    fn a_fenced_insert_gets_one_fresh_permission_before_returning_unavailable() {
+        let memory = Memory::new(model(A, &[]));
+        let mut inner = memory.inner.borrow_mut();
+        let vault = inner.vault.clone().unwrap();
+        for fences in [1, 2] {
+            let name = format!("Test.key:s/race{fences}");
+            let attempts = std::cell::Cell::new(0);
+            let result = inner.sealing_tx(&name, |db, object| {
+                let attempt = attempts.get();
+                attempts.set(attempt + 1);
+                // Present a later floor to the insert. The failed transaction rolls it back
+                // so the next attempt can see either the same race or a usable permission.
+                if (1..=fences).contains(&attempt) {
+                    rotation::visit(db, "Test", &vault, 1, vault.roots().active_id())?;
+                }
+                object.key_get(db, 1)
+            });
+            assert_eq!(attempts.get(), 3);
+            if fences == 1 {
+                assert!(matches!(result, Ok(KeyAnswer::Key(_))));
+            } else {
+                assert!(matches!(result, Err(HostError::VaultUnavailable(_))));
+            }
+        }
     }
 
     #[test]

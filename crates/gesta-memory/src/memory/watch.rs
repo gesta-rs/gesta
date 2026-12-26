@@ -6,21 +6,21 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use gesta_core::{Address, Millis, ObjectKind};
+use gesta_core::{Address, ObjectKind};
+use gesta_host::driver::{
+    earliest,
+    watch::{Channel, Fetch, Replay, dispatch},
+};
 use gesta_host::watch::{
-    self as host_watch, Cursor, FAILED, Frame, LOST, Mode, PING, PONG, Pass, Push, RECONNECT,
-    Reader, Socket, UNSUPPORTED, UNSUPPORTED_REASON,
+    self as host_watch, Cursor, FAILED, Frame, LOST, Mode, PING, PONG, Pass, RECONNECT, Reader,
+    Socket, UNSUPPORTED, UNSUPPORTED_REASON,
 };
 use gesta_host::{
-    Applied, Archive, HistoryEntry, HostError, Object, SegmentRef, Token, panic_message,
-    projections,
+    Applied, Archive, HistoryEntry, HostError, Object, Token, panic_message, projections,
 };
 
 use super::{Inner, MAX_ALARMS, Memory, MemoryError, Slot};
 use crate::SqliteConn;
-
-/// How long the alarm waits before fetching a segment again after a failed read.
-const FETCH_RETRY: Millis = 1_000;
 
 /// A socket an object holds: its attachment, the frames sent and not yet read, and how it
 /// closed.
@@ -32,9 +32,50 @@ pub(super) struct Sock {
 }
 
 /// What a pass sent: the attachments to write next, and the segments sockets wait on.
-pub(super) struct Sent {
+#[derive(Default)]
+struct Sent {
     attach: Vec<(u64, Socket)>,
-    fetches: Vec<(u64, SegmentRef)>,
+    fetches: Vec<(u64, Fetch)>,
+    again: bool,
+}
+
+struct Out<'a> {
+    sock: &'a mut Sock,
+    attach: &'a mut Vec<(u64, Socket)>,
+}
+
+impl Channel for Out<'_> {
+    type Error = std::convert::Infallible;
+
+    fn send(&mut self, frames: Vec<Frame>) -> Result<(), Self::Error> {
+        self.sock.sent.extend(frames);
+        Ok(())
+    }
+
+    fn attach(&mut self, socket: Socket) -> Result<(), Self::Error> {
+        self.attach.push((self.sock.id, socket));
+        Ok(())
+    }
+
+    fn close(&mut self, code: u16, reason: &str) {
+        self.sock.closed = Some((code, reason.to_string()));
+    }
+}
+
+impl Sent {
+    fn send<'a>(sockets: impl Iterator<Item = &'a mut Sock>, pass: Pass, fetch: bool) -> Self {
+        let again = if fetch { Replay::behind(&pass) } else { pass.again };
+        let mut sent = Self { again, ..Self::default() };
+        for (sock, push) in sockets.zip(pass.pushes) {
+            let mut out = Out { sock, attach: &mut sent.attach };
+            let Ok(segment) = dispatch(&mut out, push);
+            if fetch && let Some(segment) = segment {
+                let fetch = Fetch { socket: sock.socket.clone(), segment };
+                sent.fetches.push((sock.id, fetch));
+            }
+        }
+        sent
+    }
 }
 
 impl Slot {
@@ -88,55 +129,44 @@ impl Slot {
 
     /// A pass, its frames sent and its attachments written at once, after a transaction.
     pub(super) fn push_watches(&mut self) {
-        if self.watched() {
-            let sent = self.send_watches();
-            self.attach(sent.attach);
-        } else {
-            self.watch_at = None;
-        }
+        let sent = self.send_watches(false);
+        self.attach(sent.attach);
+        self.arm_watch(Replay::new(sent.again));
     }
 
-    /// The pass: plan, then send each socket its frames (or close it). The attachments are
-    /// returned, to be written by [`Slot::attach`]; a socket whose plan failed closes with
-    /// [`FAILED`].
-    pub(super) fn send_watches(&mut self) -> Sent {
-        let mut sent = Sent { attach: Vec::new(), fetches: Vec::new() };
-        let open: Vec<(u64, Socket)> = self
+    fn send_watches(&mut self, fetch: bool) -> Sent {
+        let sockets: Vec<_> = self
             .sockets
             .iter()
             .filter(|sock| sock.closed.is_none())
-            .map(|sock| (sock.id, sock.socket.clone()))
+            .map(|sock| sock.socket.clone())
             .collect();
-        if open.is_empty() {
-            return sent;
+        self.watch_at = None;
+        if sockets.is_empty() {
+            return Sent::default();
         }
-        let sockets: Vec<Socket> = open.iter().map(|(_, socket)| socket.clone()).collect();
         let now = self.wall;
-        let relay = self.object.address().kind == ObjectKind::Relay;
-        let planned = match relay {
-            true => Ok(self.object.relay_plan(self.following.held.as_ref(), &sockets, now)),
-            false => self.read(|db, object| object.watch_plan(db, &sockets, now)),
+        let planned = if self.object.address().kind == ObjectKind::Relay {
+            Ok(self.object.relay_plan(self.following.held.as_ref(), &sockets, now))
+        } else {
+            self.read(|db, object| object.watch_plan(db, &sockets, now))
         };
+        let open = self.sockets.iter_mut().filter(|sock| sock.closed.is_none());
         match planned {
             Ok(pass) => {
-                for ((id, _), push) in open.iter().zip(pass.pushes.iter().cloned()) {
-                    self.send(*id, push, &mut sent);
-                }
-                self.watch_at = None;
-                self.arm_watch(&pass);
+                self.watch_at = pass.deadline;
+                Sent::send(open, pass, fetch)
             }
             Err(error) => {
-                for (id, _) in &open {
-                    self.close(*id, FAILED, &error.to_string());
+                for sock in open {
+                    sock.closed = Some((FAILED, error.to_string()));
                 }
-                self.watch_at = None;
+                Sent::default()
             }
         }
-        sent
     }
 
-    /// Write the attachments a pass returned.
-    pub(super) fn attach(&mut self, attach: Vec<(u64, Socket)>) {
+    fn attach(&mut self, attach: Vec<(u64, Socket)>) {
         for (id, socket) in attach {
             if let Some(sock) = self.sockets.iter_mut().find(|sock| sock.id == id) {
                 sock.socket = socket;
@@ -144,89 +174,38 @@ impl Slot {
         }
     }
 
-    /// Send socket `id` a page of `segment`, fetched (`bytes`), returning its attachment to
-    /// write next; `None` if the page could not be read from it, to fetch again later.
-    pub(super) fn send_segment(
-        &mut self,
-        id: u64,
-        segment: &SegmentRef,
-        bytes: &[u8],
-    ) -> Option<Sent> {
-        let mut sent = Sent { attach: Vec::new(), fetches: Vec::new() };
+    fn send_segment(&mut self, id: u64, fetch: &Fetch, bytes: &[u8]) -> Option<Sent> {
         let Some(sock) = self.sockets.iter().find(|sock| sock.id == id && sock.closed.is_none())
         else {
-            return Some(sent);
+            return Some(Sent::default());
         };
-        let socket = sock.socket.clone();
+        let current = sock.socket.clone();
+        let now = self.wall;
         let pass =
-            self.read(|db, object| object.watch_segment(db, &socket, segment, Some(bytes))).ok()?;
-        for push in pass.pushes.iter().cloned() {
-            self.send(id, push, &mut sent);
-        }
-        self.arm_watch(&pass);
-        Some(sent)
+            self.read(|db, object| fetch.resume(db, object, &current, Some(bytes), now)).ok()?;
+        let sockets = self.sockets.iter_mut().filter(|sock| sock.id == id);
+        Some(Sent::send(sockets, pass, false))
     }
 
-    fn send(&mut self, id: u64, push: Push, sent: &mut Sent) {
-        let Some(sock) = self.sockets.iter_mut().find(|sock| sock.id == id) else { return };
-        match push {
-            Push::Idle => {}
-            Push::Send { frames, socket } => {
-                sock.sent.extend(frames);
-                sent.attach.push((id, socket));
-            }
-            Push::Fetch(segment) => sent.fetches.push((id, segment)),
-            Push::Close { code, reason } => sock.closed = Some((code, reason.to_string())),
-        }
+    fn arm_watch(&mut self, replay: Replay) {
+        self.watch_at = replay.next(self.watch_at, self.wall);
+        self.alarm = earliest(self.alarm, self.watch_at);
     }
 
-    fn close(&mut self, id: u64, code: u16, reason: &str) {
-        if let Some(sock) = self.sockets.iter_mut().find(|sock| sock.id == id) {
-            sock.closed = Some((code, reason.to_string()));
-        }
-    }
-
-    /// Arm the watch step, and the alarm, for what `pass` left: now if a socket is behind,
-    /// else the earliest deadline, unless either is due sooner.
-    fn arm_watch(&mut self, pass: &Pass) {
-        let at = if pass.again { Some(self.wall) } else { pass.deadline };
-        if let Some(at) = at {
-            self.watch_at = Some(self.watch_at.map_or(at, |due| due.min(at)));
-            self.alarm = Some(self.alarm.map_or(at, |alarm| alarm.min(at)));
-        }
-    }
-
-    /// Put the watch step off until `at`: a fetch failed.
-    pub(super) fn retry_watch(&mut self, at: Millis) {
-        self.watch_at = Some(at);
-        self.alarm = Some(at);
-    }
-
-    /// `f` in a transaction of its own that writes nothing (unless the object's schema needs
-    /// its first-touch upgrade), rolled back if it fails.
+    /// A watch read or follower bookkeeping transaction. Publishing these changes as
+    /// ordinary writes would recurse into the pass that made them.
     pub(super) fn read<T>(
         &mut self,
         f: impl FnOnce(&SqliteConn, &Object) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        self.db.begin()?;
-        let result = catch_unwind(AssertUnwindSafe(|| f(&self.db, &self.object)))
-            .unwrap_or_else(|panic| Err(HostError::Panicked(panic_message(panic.as_ref()))));
-        match result {
-            Ok(value) => {
-                self.db.commit()?;
-                match self.object.take_healed() {
-                    Some(table) => Err(HostError::Healed {
-                        object: self.object.name().to_string(),
-                        table: table.to_string(),
-                    }),
-                    None => Ok(value),
-                }
-            }
-            Err(error) => {
-                let _ = self.db.rollback();
-                self.object.rolled_back(&error);
-                Err(error)
-            }
+        let value = super::transaction(&self.db, |db| f(db, &self.object))
+            .inspect_err(|error| self.object.rolled_back(error))?;
+        match self.object.take_healed() {
+            Some(table) => Err(HostError::Healed {
+                object: self.object.name().to_string(),
+                table: table.to_string(),
+            }),
+            None => Ok(value),
         }
     }
 }
@@ -243,32 +222,38 @@ impl Inner {
     /// segment a socket waits on, fetched (a step) and paged (its sends, then its attachment,
     /// a step each).
     pub(super) fn run_watch(&mut self, name: &str) -> Result<(), HostError> {
-        if !self.slot(name)?.watched() {
+        let slot = self.slot(name)?;
+        if !slot.watched() {
+            slot.watch_at = None;
             return Ok(());
         }
-        let Some(sent) = self.step(name, |inner| Ok(inner.slot(name)?.send_watches()))? else {
+        let Some(sent) = self.step(name, |inner| Ok(inner.slot(name)?.send_watches(true)))? else {
             return Ok(());
         };
-        let Sent { attach, fetches } = sent;
+        let Sent { attach, fetches, again } = sent;
+        let mut replay = Replay::new(again);
         if self.step(name, |inner| inner.slot(name).map(|slot| slot.attach(attach)))?.is_none() {
             return Ok(());
         }
-        let mut failed = false;
-        for (id, segment) in fetches {
-            let read =
-                self.step(name, |inner| Ok(projections::ready(inner.archive.get(&segment.key))))?;
+        for (id, fetch) in fetches {
+            let read = self.step(name, |inner| {
+                Ok(projections::ready(inner.archive.get(&fetch.segment.key)))
+            })?;
             let Some(read) = read else { return Ok(()) };
             let Some(Some(bytes)) = read.and_then(Result::ok) else {
-                failed = true;
+                replay.failed();
                 continue;
             };
             let sent =
-                self.step(name, |inner| Ok(inner.slot(name)?.send_segment(id, &segment, &bytes)))?;
+                self.step(name, |inner| Ok(inner.slot(name)?.send_segment(id, &fetch, &bytes)))?;
             let Some(sent) = sent else { return Ok(()) };
             let Some(sent) = sent else {
-                failed = true;
+                replay.failed();
                 continue;
             };
+            if sent.again {
+                replay.more();
+            }
             if self
                 .step(name, |inner| inner.slot(name).map(|slot| slot.attach(sent.attach)))?
                 .is_none()
@@ -276,10 +261,7 @@ impl Inner {
                 return Ok(());
             }
         }
-        if failed {
-            let at = self.now.saturating_add(FETCH_RETRY);
-            self.slot(name)?.retry_watch(at);
-        }
+        self.slot(name)?.arm_watch(replay);
         Ok(())
     }
 
@@ -298,7 +280,6 @@ impl Inner {
         let key = self.model.object_name(target);
         let pick = u32::try_from(id % u64::from(u32::MAX)).unwrap_or(0);
         let relay = self.model.relay_of(target, pick).filter(|_| mode == Mode::State);
-        let now = self.now;
         if let Some(relay) = relay {
             let name = self.model.object_name(&relay);
             let number = relay.serves().map_or(0, |(number, _)| number);
@@ -308,7 +289,8 @@ impl Inner {
                 false => None,
             };
             let slot = self.slot(&name)?;
-            let socket = slot.object.relay_open(cursor, caught_up, slot.open_sockets(), now)?;
+            let socket =
+                slot.object.relay_open(cursor, caught_up, slot.open_sockets(), slot.wall)?;
             slot.sockets.push(Sock { id, socket, sent: VecDeque::new(), closed: None });
             slot.push_watches();
             return Ok((name, id));
@@ -323,6 +305,7 @@ impl Inner {
         };
         let slot = self.slot(&key)?;
         let open = slot.open_sockets();
+        let now = slot.wall;
         let socket = slot.tx(|db, object| {
             object.watch_open(db, mode, cursor, caught_up, open, now).map(Applied::new)
         })?;
