@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/gesta-rs/gesta/compare/v0.5.1...v0.6.0) - 2026-12-26
+
+### Other
+
+- Separate application deployment from Cloudflare resources
+- update Cargo.toml dependencies
+
 ## [0.5.1](https://github.com/gesta-rs/gesta/compare/v0.5.0...v0.5.1) - 2026-12-26
 
 ### Other
