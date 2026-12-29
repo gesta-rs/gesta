@@ -65,6 +65,11 @@ Each names the milestone that made it. Its record and spec give the reasons in f
   in the object's transaction. A running pass survives as a claim, not a serialized plan.
   Rebuild the deadline index from registrations at startup. Never scan for jobs to make up
   for a missed registration.
+- **Report sends and committed effects separately** (M31). Publish source progress only after
+  the transaction and its wake obligation succeed. A lost report never triggers a retry.
+  A background pass starts a new trace. Keep trace context out of durable state. Applications
+  own native export. Keep Worker capture off where the platform can record identifiers,
+  tokens or exception text before filtering.
 - **One Durable Object class per model** (M2). Objects are named `{Model}.{kind}:{Name}/{key}` and are
   reached with `stub.fetch` and JSON, since Rust Durable Objects cannot be JavaScript RPC targets.
   `export_model!` expands the class in the user's crate.
@@ -341,6 +346,9 @@ Memory and Cloudflare share drain and recovery steps. [Record](milestones/m29-po
 
 **M30: Single-node native host** — ✅ done 2026-12-26.
 The native bank recovers committed work on local SQLite without a request. [Record](milestones/m30-single-node-native-host.md).
+
+**M31: OpenTelemetry for the object runtime** — ✅ done 2026-12-29.
+Native stages support opt-in telemetry. Worker diagnostics stay local. [Record](milestones/m31-opentelemetry-for-the-object-runtime.md).
 
 ## Milestones to come
 
