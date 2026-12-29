@@ -354,6 +354,26 @@ impl Native {
         })
     }
 
+    pub(crate) fn inspect_unallocated<T>(
+        &self,
+        object: &Object,
+        work: impl FnOnce(&dyn SqlConn, &Object) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let db = SqliteConn::open_in_memory()?;
+        self.object_transaction(
+            &db,
+            object,
+            |db, before| {
+                let value = work(db, object)?;
+                if db.total_changes() != before {
+                    return Err(failure("write to an unallocated object during a read"));
+                }
+                Ok(value)
+            },
+            |_| {},
+        )
+    }
+
     fn inspect<T>(
         &self,
         name: &str,
@@ -363,14 +383,7 @@ impl Native {
         self.check_live()?;
         if !self.stage.allocated(name)? {
             let object = self.build_object(name)?;
-            let db = SqliteConn::open_in_memory()?;
-            return self.transaction(&db, |db| {
-                let value = work(db, &object)?;
-                if db.total_changes() != 0 {
-                    return Err(failure("write to an unallocated object during a read"));
-                }
-                Ok(value)
-            });
+            return self.inspect_unallocated(&object, work);
         }
         let slot = self.slot(name)?;
         self.apply(&slot, publish, |db, o| work(db, o).map(Applied::new)).or_else(|error| {

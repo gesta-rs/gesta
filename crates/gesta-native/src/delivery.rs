@@ -1,13 +1,13 @@
 //! In-process object delivery. The source owns the plan; only the receiver can decide
 //! whether a failed batch rolled back and can be retried as individual messages.
 
-use gesta_core::Message;
+use gesta_core::{Control, Message, ObjectKind};
 use gesta_host::{
-    DeliverResponse, HostError, ItemOutcome, LaneReport,
+    DeliverResponse, HostError, ItemOutcome, LaneReport, Note, Object,
     driver::delivery::{self, Call, Receive},
 };
 
-use crate::{Pass, barrier, now};
+use crate::{Native, Pass, barrier, failure, now};
 
 fn overloaded(error: &HostError) -> bool {
     matches!(error, HostError::Answered { status: 503, defer: Some(_), .. })
@@ -21,6 +21,31 @@ fn interrupted(call: Call<'_>, mut prefix: DeliverResponse, error: HostError) ->
         call.report(Ok(prefix))
     } else {
         call.interrupted(prefix, error.to_string())
+    }
+}
+
+impl Native {
+    pub(crate) fn receive_one(
+        &self,
+        object: &Object,
+        message: &Message,
+    ) -> Result<Note, HostError> {
+        let address = object.address();
+        // An unlisted leaf answers a pass in the reply. Close still needs a durable fence.
+        if address.kind == ObjectKind::Directory
+            && matches!(message, Message::Control { control: Control::Pass { .. } })
+            && !self.limits.directory.is_inner(&address.key)
+            && !self.stage.allocated(object.name())?
+        {
+            return self.inspect_unallocated(object, |db, object| {
+                let answer = object.receive(db, message, now())?;
+                if answer.alarm.is_some() {
+                    return Err(failure("unallocated directory leaf requested an alarm"));
+                }
+                Ok(answer.value)
+            });
+        }
+        self.tx(object.name(), |db, object| object.receive(db, message, now()))
     }
 }
 
@@ -64,7 +89,7 @@ impl Pass {
                 Message::Decide { decision, payload, meta } => {
                     self.host.deliver_decide(target, decision, payload, meta).await
                 }
-                message => self.host.tx(target, |db, object| object.receive(db, message, now())),
+                message => self.host.receive_one(&object, message),
             };
             match received {
                 Ok(note) => {
@@ -97,7 +122,7 @@ impl Pass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gesta_host::{DeliverItem, Lane, Note};
+    use gesta_host::{DeliverItem, Lane};
 
     #[test]
     fn interrupted_prefix_keeps_saga_reply_and_only_overload_waives_attempt() {

@@ -115,6 +115,10 @@ model features. The client discovers the listener through a private Unix socket 
 that are not in memory. An interrupted listing fails the command. An explicit `--url` does
 not receive the stage credential or inventory.
 
+A [directory walk](/how-it-works/backfill/#the-directory) can visit a leaf without creating
+a file. An empty leaf with no registration answers a pass in memory. Listing an instance or
+closing a rewrite run still creates durable state. Existing files stay in the inventory.
+
 ## Keep the stage intact
 
 Use a dedicated directory on local disk. Let the program create it or make it empty with

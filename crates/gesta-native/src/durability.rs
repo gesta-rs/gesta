@@ -253,3 +253,48 @@ async fn failed_replacement_stops_service_and_retains_the_claim() {
     assert!(!running && due.unwrap() <= crate::now());
     assert_eq!(host.read(&target).await.unwrap().version, 1);
 }
+
+#[test]
+fn empty_leaf_passes_leave_no_file_but_close_survives_restart() {
+    use gesta_core::{Control, Message};
+    use gesta_host::Note;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stage");
+    let host = open(&path).unwrap();
+    let hash = gesta_core::directory::hash_of("Ledger", "a");
+    let leaf = &format!("Disk.dir:Ledger/{}", &hash[..2]);
+    let parent = &format!("Disk.dir:Ledger/{}", &hash[..1]);
+    let target = "rewrite:Redact.r1";
+    let pass = Message::Control {
+        control: Control::Pass {
+            target: target.into(),
+            pass: 1,
+            from: parent.into(),
+            go: false,
+            input: serde_json::Value::Null,
+            served: 0,
+        },
+    };
+    let node = host.object(leaf).unwrap();
+    for _ in 0..2 {
+        let Note::Answered { answers } = host.receive_one(&node, &pass).unwrap() else {
+            panic!("missing empty report");
+        };
+        assert!(matches!(answers.as_slice(), [Control::Report { report }]
+            if report.empty && report.from == *leaf && report.target == target && report.pass == 1));
+        assert!(!host.stage.allocated(leaf).unwrap());
+    }
+    let close =
+        Message::Control { control: Control::Close { target: target.into(), from: parent.into() } };
+    host.receive_one(&node, &close).unwrap();
+    assert!(host.stage.allocated(leaf).unwrap());
+    drop(host);
+    let host = open(&path).unwrap();
+    let node = host.object(leaf).unwrap();
+    let listing = Message::Control {
+        control: Control::List { id: "a".into(), moved: false, holding: vec![], since: 0 },
+    };
+    host.receive_one(&node, &listing).unwrap();
+    assert!(matches!(host.receive_one(&node, &pass), Ok(Note::Duplicate)));
+}
