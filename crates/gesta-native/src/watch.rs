@@ -19,6 +19,7 @@ use gesta_host::driver::{
     watch::{Channel, Fetch, Replay, dispatch},
 };
 use gesta_host::follow::{Followers, Standing};
+use gesta_host::observe::{CloseReason, Declared, Fact, Operation, Outcome, Scope};
 use gesta_host::watch::{Cursor, FAILED, Mode};
 use gesta_host::{Archive, HostError, Token};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -80,6 +81,7 @@ pub(crate) struct Subscription {
     name: String,
     id: u64,
     inbox: Inbox,
+    reason: CloseReason,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -87,7 +89,9 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut groups = self.host.watches.groups.borrow_mut();
         if let Some(group) = groups.get_mut(&self.name) {
-            group.sockets.remove(&self.id);
+            if let Some(mut out) = group.sockets.remove(&self.id) {
+                let _ = out.finish(&self.host.telemetry, self.reason);
+            }
             if group.sockets.is_empty() {
                 // A relay or unwritten target has no durable wake. Reconcile its entry
                 // promptly instead of retaining every disconnected address for a full age.
@@ -109,6 +113,26 @@ impl Native {
         cursor: Option<Cursor>,
         after: Option<&Token>,
     ) -> Result<Subscription, HostError> {
+        let sub = self
+            .telemetry
+            .serve(
+                Operation::Watch,
+                || Declared::target(&self.model, target),
+                self.reserve_watch(target, mode, cursor, after),
+                |_| Outcome::Accepted,
+            )
+            .await?;
+        self.push_watches(&sub.name);
+        Ok(sub)
+    }
+
+    async fn reserve_watch(
+        &self,
+        target: &Address,
+        mode: Mode,
+        cursor: Option<Cursor>,
+        after: Option<&Token>,
+    ) -> Result<Subscription, HostError> {
         let after = after.map(|token| self.verify_token(token)).transpose()?;
         if !matches!(target.kind, ObjectKind::Aggregate | ObjectKind::View) {
             return Err(HostError::NotWatchable(target.to_string()));
@@ -119,7 +143,7 @@ impl Native {
             .try_acquire_owned()
             .map_err(|_| HostError::TooManyWatchers { object: key.clone(), limit: MAX_WATCHERS })?;
         let caught_up = match after {
-            Some(token) => Some(self.caught_up(&key, &token).await?),
+            Some(token) => Some(self.caught_up(&key, &token, || {}).await?),
             None => {
                 self.ask_parts(&key, None)?;
                 None
@@ -159,7 +183,7 @@ impl Native {
             })?;
             (socket, None)
         };
-        let (out, inbox) = Out::new(socket, Arc::clone(&self.watches.bytes));
+        let (out, inbox) = Out::new(socket, Arc::clone(&self.watches.bytes), &self.telemetry);
         {
             let mut groups = self.watches.groups.borrow_mut();
             let group = groups.entry(name.clone()).or_default();
@@ -168,9 +192,14 @@ impl Native {
             }
             group.sockets.insert(id, out);
         }
-        let sub = Subscription { host: self.clone(), name, id, inbox, _slot: slot };
-        self.push_watches(&sub.name);
-        Ok(sub)
+        Ok(Subscription {
+            host: self.clone(),
+            name,
+            id,
+            inbox,
+            reason: CloseReason::Client,
+            _slot: slot,
+        })
     }
 
     pub(crate) fn follower_due(&self, name: &str) -> Option<Millis> {
@@ -211,10 +240,10 @@ impl Native {
             let Some(group) = groups.get_mut(name) else { break };
             let pass = match plan {
                 Ok(pass) => pass,
-                Err(error) => {
-                    eprintln!("{name}: watch plan failed: {error}");
+                Err(_) => {
+                    eprintln!("gesta.watch.plan_failed");
                     for out in group.sockets.values_mut() {
-                        out.close(FAILED, "watch failed");
+                        out.channel(&self.telemetry).close(FAILED, "watch failed");
                     }
                     break;
                 }
@@ -225,7 +254,7 @@ impl Native {
             }
             for (&id, push) in batch.iter().zip(pass.pushes) {
                 if let Some(out) = group.sockets.get_mut(&id)
-                    && let Ok(Some(segment)) = dispatch(out, push)
+                    && let Ok(Some(segment)) = dispatch(&mut out.channel(&self.telemetry), push)
                     && fetch
                 {
                     fetches.push((id, Fetch { socket: out.socket.clone(), segment }));
@@ -260,7 +289,7 @@ impl Native {
                     Ok(pin) => group.pin = pin,
                     Err(_) => {
                         for out in group.sockets.values_mut() {
-                            out.close(FAILED, "watch storage unavailable");
+                            out.channel(&self.telemetry).close(FAILED, "watch storage unavailable");
                         }
                         return;
                     }
@@ -299,7 +328,34 @@ impl Native {
             let Some((_, first)) = group.first() else { continue };
             last = Some(&first.segment.key);
             let bytes = match self.resources.archive() {
-                Some(archive) => archive.get(&first.segment.key).await.ok().flatten(),
+                Some(archive) => {
+                    let scope = self.telemetry.start().map(|start| {
+                        Scope::begin(move |outcome| {
+                            self.telemetry.emit(Fact::Progress {
+                                job: gesta_host::driver::Job::Watch,
+                                outcome,
+                                elapsed: start.elapsed(),
+                                items: (outcome == Outcome::Succeeded).then_some(1),
+                            });
+                        })
+                    });
+                    let result = self
+                        .trace_activity(
+                            "gesta.archive.get",
+                            archive.get(&first.segment.key),
+                            Result::is_ok,
+                        )
+                        .await;
+                    let bytes = result.ok().flatten();
+                    if let Some(scope) = scope {
+                        scope.finish(if bytes.is_some() {
+                            Outcome::Succeeded
+                        } else {
+                            Outcome::Unavailable
+                        });
+                    }
+                    bytes
+                }
                 None => None,
             };
             barrier("watch-fetch");
@@ -329,12 +385,12 @@ impl Native {
                             .and_then(|group| group.sockets.get_mut(id))
                         {
                             for push in page.pushes {
-                                let _ = dispatch(out, push);
+                                let _ = dispatch(&mut out.channel(&self.telemetry), push);
                             }
                         }
                     }
-                    Err(error) => {
-                        eprintln!("{name}: retrying watch replay: {error}");
+                    Err(_) => {
+                        eprintln!("gesta.watch.replay_failed");
                         replay.failed();
                     }
                 }

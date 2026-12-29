@@ -11,6 +11,7 @@ use gesta_core::{
 };
 use gesta_host::{
     CommandRequest, CommandResponse, DomainExt, HostError, Limits, Note, RunState, Token,
+    observe::{Fact, Warning},
 };
 use gesta_memory::{Bounds, Crash, Explorer, Faults, JournalEntry, Memory};
 use gesta_sqlite_migrations::Migration;
@@ -480,7 +481,7 @@ fn a_merging_key_keeps_the_marks_of_what_it_buffers() {
 
 #[test]
 fn a_cause_that_never_comes_is_given_up_after_the_park_timeout() {
-    let memory = Memory::new(logged());
+    let memory = Memory::new(logged()).with_observations();
     memory.send(&cell("b"), &put("p1", "t", &[])).unwrap();
     // An internal delivery with a missing cause: a has no event 9.
     let forged = Mark {
@@ -503,7 +504,20 @@ fn a_cause_that_never_comes_is_given_up_after_the_park_timeout() {
             if object == "Test.view:Log/t")
     });
     assert!(warned, "{:?}", memory.journal());
+    assert_eq!(warnings(&memory), [(Warning::ParkExpired, 1)]);
     assert_eq!(memory.inbox_violations().unwrap(), Vec::<String>::new());
+}
+
+fn warnings(memory: &Memory) -> Vec<(Warning, usize)> {
+    let observations = memory.take_observations();
+    assert!(!format!("{observations:?}").contains("s3cret"));
+    observations
+        .into_iter()
+        .filter_map(|obs| match obs.fact {
+            Fact::Warning { kind, count } => Some((kind, count)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -539,7 +553,7 @@ fn a_commit_inheriting_a_full_token_drops_the_oldest_marks_beyond_the_cap() {
         panic!("p1 was not accepted");
     };
     assert_eq!(Token::decode(&receipt.token).unwrap().marks().count(), MAX_MARKS);
-    let memory = Memory::new(relayed());
+    let memory = Memory::new(relayed()).with_observations();
     memory.set_limits(root_only()).unwrap();
     let mut request = put("p2", "t", &["b"]);
     request.meta.after = receipt.token;
@@ -554,6 +568,7 @@ fn a_commit_inheriting_a_full_token_drops_the_oldest_marks_beyond_the_cap() {
         .collect();
     let at = |object: &str| JournalEntry::MarksDropped { object: object.into(), count: 1 };
     assert_eq!(dropped, [at("Test.agg:Cell/a"), at("Test.agg:Cell/b")]);
+    assert_eq!(warnings(&memory), [(Warning::DroppedMarks, 1); 2]);
     assert_eq!(log_of(&memory, "t"), ["a", "b"], "the route kept, the oldest mark dropped");
 }
 
@@ -846,7 +861,7 @@ fn a_merge_passes_an_event_the_view_cannot_apply() {
 /// nothing reported.
 #[test]
 fn a_delivery_that_rolls_back_gives_nothing_up() {
-    let memory = overdue();
+    let memory = overdue().with_observations();
     memory.set_limits(Limits { max_value_bytes: LONG, ..Limits::default() }).unwrap();
     memory.send(&cell("long"), &put("p2", "t", &[])).unwrap();
     let long = delivery(&memory, "long", 1, Vec::new());
@@ -856,6 +871,7 @@ fn a_delivery_that_rolls_back_gives_nothing_up() {
     assert_eq!(refused(&memory), Vec::<String>::new());
     let parked = memory.object_query(&log("t"), "SELECT 1 FROM gesta_parked").unwrap();
     assert_eq!(parked.len(), 1);
+    assert!(warnings(&memory).is_empty());
 }
 
 /// A member dead-lettered on its way dead-letters the rest, whether they are parked already or
@@ -886,7 +902,7 @@ fn what_a_refusal_quotes_is_stored_nowhere() {
         .view::<Log>(|v| v.of::<Cell>())
         .build()
         .unwrap();
-    let memory = Memory::new(erasable);
+    let memory = Memory::new(erasable).with_observations();
     for (n, (id, path)) in
         [("told", &["s3cret"][..]), ("poison", &[]), ("b", &[])].into_iter().enumerate()
     {
@@ -899,6 +915,8 @@ fn what_a_refusal_quotes_is_stored_nowhere() {
     memory.settle().unwrap();
     assert_eq!(given_up(&memory, "t").len(), 2);
     assert!(refused(&memory)[0].contains("s3cret"), "the reason quotes it: {:?}", refused(&memory));
+    let reasons = refused(&memory);
+    assert_eq!(warnings(&memory), [(Warning::RefusedView, reasons.len())]);
 
     pollster::block_on(memory.delete::<Cell>("told", "gone")).unwrap();
     memory.settle().unwrap();

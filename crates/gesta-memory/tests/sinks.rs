@@ -17,6 +17,7 @@ use gesta_host::fetch::HttpHandler;
 use gesta_host::{
     CommandRequest, CommandResponse, DomainExt, HostError, Limits, STATUS_ROWS, Token,
     handlers::{Entry, HandlerOf, Handlers, RewriteEntry, SinkError},
+    observe::{EntryClass, Fact, LaneFamily, Level, Metric, Operation, Outcome, Value},
 };
 use gesta_memory::{EndpointFaults, FakeEndpoint, Faults, Memory};
 use serde::{Deserialize, Serialize};
@@ -188,6 +189,231 @@ fn stream(id: &str) -> StreamId {
 }
 
 #[test]
+fn observations_preserve_the_schedule_and_separate_wait_from_delivery() {
+    fn run(record: bool) -> (Memory, Vec<gesta_memory::Observation>) {
+        let (memory, recorder) = memory(2);
+        let memory = if record { memory.with_observations() } else { memory };
+        memory
+            .set_limits(Limits {
+                base_backoff: 100,
+                max_backoff: 100,
+                projection_outage: 0,
+                ..Limits::default()
+            })
+            .unwrap();
+        recorder.0.borrow_mut().script = vec![Answer::Unavailable];
+        let token = add(&memory, "private-canary", 1);
+        assert!(memory.projected("Feed", &token).unwrap().caught_up);
+        memory.settle().unwrap();
+        let observations = memory.take_observations();
+        assert!(memory.take_observations().is_empty());
+        (memory, observations)
+    }
+
+    let (control, off) = run(false);
+    assert!(off.is_empty());
+    let (recorded, facts) = run(true);
+    assert_eq!(recorded.fingerprint().unwrap(), control.fingerprint().unwrap());
+    assert_eq!(recorded.journal(), control.journal());
+    assert_eq!(recorded.now(), control.now());
+    assert_eq!(facts, run(true).1);
+    assert!(!format!("{facts:?}").contains("private-canary"));
+
+    let mut waits = Vec::new();
+    let mut recoveries = Vec::new();
+    let mut unavailable = 0;
+    for observation in facts {
+        match observation.fact {
+            Fact::Operation { operation: Operation::Projected, outcome, elapsed, .. } => {
+                waits.push((outcome, elapsed.as_millis()));
+            }
+            Fact::Entries { class: EntryClass::Unavailable, count } => unavailable += count,
+            Fact::Entries { class: EntryClass::Retrying | EntryClass::Dead, .. } => {
+                panic!("an outage spent an attempt")
+            }
+            _ => {}
+        }
+        observation.fact.measurements(|metric, value| {
+            if metric == Metric::OutageDuration {
+                recoveries.push(value);
+            }
+        });
+    }
+    assert_eq!(waits, [(Outcome::CaughtUp, 100)]);
+    assert_eq!(unavailable, 1);
+    assert_eq!(recoveries, [Value::Seconds(0.1)]);
+}
+
+#[test]
+fn a_lost_batch_answer_repeats_the_send_not_the_append() {
+    let (memory, recorder) = memory(2);
+    // Finish directory registration before counting this lane's outstanding entries.
+    add(&memory, "a", 0);
+    memory.settle().unwrap();
+    recorder.0.borrow_mut().calls.clear();
+    let memory = memory.with_observations();
+    let target = Address::aggregate("Tally", "a");
+    for n in 1..=3 {
+        add(&memory, "a", n);
+    }
+    memory.set_faults(Faults { lose_ack: 1.0, ..Faults::default() });
+    memory.alarm(&target).unwrap();
+    assert_eq!(calls(&recorder), [vec![2, 3], vec![4]]);
+    assert_eq!(held(&recorder, "a"), [1, 2, 3, 4]);
+    assert_eq!(memory.pending().unwrap(), 3);
+    let before = memory.take_observations();
+    let batches: Vec<_> = before
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Send { lane, entries, outcome, .. } => {
+                assert_eq!(lane.family, LaneFamily::Sink);
+                assert_eq!(lane.projection.unwrap().name(), "Feed");
+                Some((entries, outcome))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(batches, [(2, Outcome::Succeeded), (1, Outcome::Failed)]);
+    assert!(
+        !before
+            .iter()
+            .any(|r| matches!(r.fact, Fact::Entries { class: EntryClass::Delivered, .. }))
+    );
+
+    memory.set_faults(Faults::default());
+    memory.settle().unwrap();
+    assert_eq!(held(&recorder, "a"), [1, 2, 3, 4]);
+    assert_eq!(memory.read(&target).unwrap().version, 4);
+    let after = memory.take_observations();
+    let sends: Vec<_> = before
+        .iter()
+        .chain(&after)
+        .filter_map(|r| match r.fact {
+            Fact::Send { lane, entries, .. } if lane.family == LaneFamily::Sink => Some(entries),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sends, calls(&recorder).iter().map(Vec::len).collect::<Vec<_>>());
+    assert!(!after.iter().any(|r| matches!(r.fact, Fact::Commit { .. })));
+    assert_eq!(
+        after
+            .iter()
+            .filter_map(|r| match r.fact {
+                Fact::Entries { class: EntryClass::Delivered, count } => Some(count),
+                _ => None,
+            })
+            .sum::<usize>(),
+        3
+    );
+}
+
+#[test]
+fn only_a_wait_reaching_the_deadline_expires() {
+    for (backoff, expired) in [(5_000, true), (5_001, false)] {
+        let (memory, recorder) = memory(1);
+        let memory = memory.with_observations();
+        memory
+            .set_limits(Limits { base_backoff: backoff, max_backoff: backoff, ..Limits::default() })
+            .unwrap();
+        recorder.0.borrow_mut().down = true;
+        let token = add(&memory, "a", 1);
+        assert!(!memory.projected("Feed", &token).unwrap().caught_up);
+        let facts = memory.take_observations();
+        assert_eq!(
+            facts.iter().filter(|r| r.fact == Fact::WaitExpired(Operation::Projected)).count(),
+            usize::from(expired)
+        );
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|r| matches!(
+                    r.fact,
+                    Fact::Operation {
+                        operation: Operation::Projected,
+                        outcome: Outcome::NotCaughtUp,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn the_default_outage_threshold_is_checked_only_on_unavailable_answers() {
+    use gesta_host::Change;
+    let (memory, recorder) = memory(1);
+    let memory = memory.with_observations();
+    memory.set_limits(Limits { base_backoff: 1, max_backoff: 1, ..Limits::default() }).unwrap();
+    recorder.0.borrow_mut().down = true;
+    let target = Address::aggregate("Tally", "a");
+    add(&memory, "a", 1);
+    memory.alarm(&target).unwrap();
+    memory.advance(MINUTE - 1);
+    memory.alarm(&target).unwrap();
+    memory.advance(1);
+    let transitions = || {
+        memory
+            .take_observations()
+            .iter()
+            .filter_map(|r| match r.fact {
+                Fact::Transition { change, .. } => Some(change),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(transitions().is_empty());
+    assert_eq!(calls(&recorder), [vec![1], vec![1]]);
+    memory.alarm(&target).unwrap();
+    memory.advance(1);
+    memory.alarm(&target).unwrap();
+    assert_eq!(transitions(), [Change::Outage { elapsed: MINUTE }]);
+    recorder.0.borrow_mut().down = false;
+    memory.advance(1);
+    memory.settle().unwrap();
+    assert_eq!(transitions(), [Change::Recovered { elapsed: MINUTE + 2 }]);
+    assert_eq!(held(&recorder, "a"), [1]);
+}
+
+#[test]
+fn a_failed_resume_emits_nothing_and_a_success_names_the_action_once() {
+    use gesta_host::{Change, Resume};
+
+    let (memory, recorder) = memory(1);
+    let memory = memory.with_observations();
+    memory.set_limits(Limits { max_attempts: 1, ..Limits::default() }).unwrap();
+    recorder.0.borrow_mut().refuse.insert(1);
+    add(&memory, "a", 1);
+    memory.settle().unwrap();
+    memory.replay("Feed", &stream("a")).unwrap();
+    memory.settle().unwrap();
+    memory.skip("Feed", &stream("a")).unwrap();
+    assert!(memory.skip("Feed", &stream("a")).is_err());
+    let changes: Vec<_> = memory
+        .take_observations()
+        .into_iter()
+        .filter_map(|obs| {
+            let Fact::Transition { lane, change, action } = obs.fact else { return None };
+            assert_eq!(lane.projection.unwrap().name(), "Feed");
+            if change == Change::Stopped {
+                assert_eq!(obs.fact.log(), Some((Level::Error, "gesta.lane.stopped")));
+            }
+            Some((change, action))
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (Change::Stopped, None),
+            (Change::Resumed, Some(Resume::Replay)),
+            (Change::Stopped, None),
+            (Change::Resumed, Some(Resume::Skip)),
+        ]
+    );
+}
+
+#[test]
 fn a_memory_refuses_handlers_that_miss_a_declared_pair() {
     let error = Memory::new(model(10)).with_handlers(Handlers::new()).err().unwrap();
     assert!(error.contains("no handler for Feed of Tally"), "{error}");
@@ -277,6 +503,7 @@ fn an_unavailable_store_counts_no_attempt_and_its_events_wait() {
 #[test]
 fn a_successful_retry_past_the_threshold_never_reports_an_outage() {
     let (memory, recorder) = memory(2);
+    let memory = memory.with_observations();
     memory.set_limits(Limits { projection_outage: 50, ..Limits::default() }).unwrap();
     // Hold any status reports in the outbox so a recovery cannot mask a false alarm.
     memory.set_fault_targets(["Test.proj:Feed/"]);
@@ -288,6 +515,7 @@ fn a_successful_retry_past_the_threshold_never_reports_an_outage() {
     memory.settle_for(950).unwrap();
     assert_eq!(held(&recorder, "a"), [1]);
     assert_eq!(memory.pending().unwrap(), 0);
+    assert!(!memory.take_observations().iter().any(|r| matches!(r.fact, Fact::Transition { .. })));
 }
 
 #[test]

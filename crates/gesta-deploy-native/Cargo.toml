@@ -9,11 +9,15 @@ repository.workspace = true
 documentation = "https://gesta-rs.github.io/gesta/api/gesta_deploy_native/"
 publish = true
 
+[features]
+telemetry = ["dep:opentelemetry", "gesta-native/telemetry"]
+
 [dependencies]
 gesta-core = { workspace = true }
 gesta-deploy = { workspace = true }
 gesta-host = { workspace = true }
 gesta-native = { workspace = true }
+opentelemetry = { workspace = true, optional = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 rusqlite = { workspace = true }

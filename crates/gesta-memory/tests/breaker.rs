@@ -195,6 +195,45 @@ fn an_outage_counts_no_attempt_dead_letters_nothing_and_backs_off_to_the_maximum
 }
 
 #[test]
+fn crossing_the_default_outage_threshold_needs_an_unavailable_answer() {
+    use gesta_host::{Change, observe::Fact};
+
+    for recover_early in [true, false] {
+        let memory = Memory::new(model()).with_observations();
+        let start = memory.now();
+        memory.take_down("DB");
+        add(&memory, "a", 1);
+        memory.settle_for(MINUTE - 1).unwrap();
+        let calls = memory.database_calls("DB");
+        memory.advance(1);
+        assert_eq!(memory.database_calls("DB"), calls);
+        assert_eq!(memory.projection_status("Ledger").unwrap().unavailable, 0);
+        if !recover_early {
+            memory.settle_for(MINUTE).unwrap();
+            assert_outage(&memory, start);
+        }
+        memory.bring_up("DB");
+        memory.settle_for(5 * MINUTE).unwrap();
+        assert_eq!(ledger(&memory), [1]);
+        let changes: Vec<_> = memory
+            .take_observations()
+            .into_iter()
+            .filter_map(|obs| match obs.fact {
+                Fact::Transition { change, .. } => Some(change),
+                _ => None,
+            })
+            .collect();
+        if recover_early {
+            assert!(changes.is_empty());
+        } else {
+            assert!(
+                matches!(changes.as_slice(), [Change::Outage { elapsed }, Change::Recovered { elapsed: end }] if *elapsed >= MINUTE && end > elapsed)
+            );
+        }
+    }
+}
+
+#[test]
 fn the_failed_retry_at_the_threshold_reports_the_first_failure_even_after_a_restart() {
     let memory = Memory::new(model());
     memory
@@ -426,7 +465,9 @@ fn a_dead_letter_between_applied_events_never_opens_the_breaker() {
 
 #[test]
 fn caught_up_waits_for_the_database_and_names_what_was_skipped() {
-    let memory = Memory::new(model());
+    use gesta_host::observe::{Fact, LaneFamily, Operation, Outcome};
+
+    let memory = Memory::new(model()).with_observations();
     add(&memory, "a", 1);
     let token = add(&memory, "a", -2);
     let caught_up = pollster::block_on(memory.caught_up::<Ledger>(&token)).unwrap();
@@ -438,4 +479,22 @@ fn caught_up_waits_for_the_database_and_names_what_was_skipped() {
     let skipped: Vec<_> = caught_up.skipped.iter().map(|s| (s.stream.to_string(), s.seq)).collect();
     assert_eq!(skipped, [("Tally/a".to_string(), 2)]);
     assert_eq!(ledger(&memory), [1]);
+    let mut batches = Vec::new();
+    let mut waits = Vec::new();
+    for obs in memory.take_observations() {
+        match obs.fact {
+            Fact::Send { lane, entries, outcome, .. } if lane.family == LaneFamily::Sqlite => {
+                batches.push((entries, outcome))
+            }
+            Fact::Operation { operation: Operation::Projected, outcome, .. } => waits.push(outcome),
+            _ => {}
+        }
+    }
+    assert!(batches.starts_with(&[
+        (2, Outcome::Failed),
+        (2, Outcome::Rejected),
+        (1, Outcome::Succeeded),
+        (1, Outcome::Rejected)
+    ]));
+    assert_eq!(waits, [Outcome::NotCaughtUp, Outcome::CaughtUp]);
 }

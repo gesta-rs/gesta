@@ -9,6 +9,7 @@ use gesta_core::{Address, Millis, ObjectKind};
 use gesta_host::{
     Applied, HostError, Object, SqlConn,
     driver::{self, Committed},
+    observe::Transaction,
     panic_message,
 };
 use gesta_sqlite::SqliteConn;
@@ -157,7 +158,7 @@ impl Native {
                 due = driver::earliest(due, Some(now()));
             }
             if let Some(at) = due {
-                self.arm(&name, at);
+                self.schedule.borrow_mut().insert(&name, at, running);
             }
         }
         Ok(())
@@ -251,6 +252,48 @@ impl Native {
         WRITE.set(hook);
     }
 
+    fn object_transaction<T>(
+        &self,
+        db: &SqliteConn,
+        object: &Object,
+        work: impl FnOnce(&SqliteConn, u64) -> Result<T, HostError>,
+        committed: impl FnOnce(&T),
+    ) -> Result<T, HostError> {
+        #[cfg(feature = "telemetry")]
+        let span = self.telemetry.transaction();
+        let observation =
+            self.telemetry.isolate(|| (Transaction::begin(object), std::time::Instant::now()));
+        let before = db.total_changes();
+        let result = self.transaction(db, |db| work(db, before));
+        if let Ok(value) = &result {
+            committed(value);
+        }
+        if let Some((guard, start)) = observation {
+            self.telemetry.isolate(|| {
+                guard.finish(
+                    db.total_changes() != before,
+                    result.as_ref().err(),
+                    start.elapsed(),
+                    |fact| {
+                        #[cfg(feature = "telemetry")]
+                        span.transaction_fact(fact);
+                        self.telemetry.emit(fact);
+                    },
+                );
+            });
+        }
+        #[cfg(feature = "telemetry")]
+        span.outcome(
+            result.as_ref().err().map_or(
+                gesta_host::observe::Outcome::Succeeded,
+                gesta_host::observe::Outcome::error,
+            ),
+        );
+        object.take_warnings();
+        object.take_refused();
+        result.inspect_err(|e| object.rolled_back(e))
+    }
+
     fn apply<T>(
         &self,
         slot: &Slot,
@@ -259,9 +302,10 @@ impl Native {
     ) -> Result<T, HostError> {
         let object = &slot.object;
         let name = object.name();
-        let outcome = self
-            .transaction(&slot.db, |db| {
-                let before = db.total_changes();
+        let outcome = self.object_transaction(
+            &slot.db,
+            object,
+            |db, before| {
                 let Applied { value, mut alarm } = work(db, object)?;
                 let wrote = publish && db.total_changes() != before;
                 if wrote && follows(object.address(), self) {
@@ -274,18 +318,20 @@ impl Native {
                     barrier("before-commit");
                 }
                 Ok(Committed { value, wrote, armed: alarm })
-            })
-            .inspect_err(|e| object.rolled_back(e))?;
-        if outcome.wrote {
-            #[cfg(feature = "test-hooks")]
-            if let Some(written) = WRITE.get() {
-                written(name);
-            }
-            barrier("committed");
-        }
-        if let Some(at) = outcome.armed {
-            self.record_arm(name, at);
-        }
+            },
+            |outcome| {
+                if outcome.wrote {
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(written) = WRITE.get() {
+                        written(name);
+                    }
+                    barrier("committed");
+                }
+                if let Some(at) = outcome.armed {
+                    self.record_arm(name, at);
+                }
+            },
+        )?;
         if object.take_healed().is_some() {
             eprintln!("native object repaired missing protocol tables");
         }

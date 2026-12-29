@@ -6,8 +6,8 @@ sidebar:
 ---
 
 From a Gesta checkout, use Rust 1.91 or newer and a C compiler for bundled SQLite. The
-default bank needs no Cloudflare account, Worker tools or Postgres. The native crates are
-not in the published 0.6.0 release.
+default bank needs no Cloudflare account, Worker tools or Postgres. Gesta 0.7.0 includes
+the native host. The telemetry feature requires a checkout.
 
 ## Start a stage
 
@@ -64,6 +64,43 @@ On the second it starts the scheduler and waits for the view to catch up.
 Supervise the scheduler alongside any listeners. If it exits, stop serving and restart.
 Use the same `DomainExt` calls as in memory. A local client has no HTTP authorization layer.
 Do not hand it to untrusted code.
+
+## Observe a local stage
+
+```bash
+BANK_TELEMETRY=1 OTEL_SERVICE_NAME=bank \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+  cargo run -p bank-native --features telemetry -- serve --data ./bank-data
+```
+
+Start a local OTLP receiver first. The bank sends HTTP/protobuf traces, logs and metrics to
+one loopback IP and port. Export requires both the feature and `BANK_TELEMETRY=1`. The bank
+refuses per-signal endpoints, exporter headers and row logging. It accepts `service.version`
+and `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES`. Never put credentials or
+customer data in these labels.
+
+The bank samples 1% of new traces by default. For an isolated test set
+`OTEL_TRACES_SAMPLER=always_on`. `always_off` leaves logs and metrics running. Set
+`OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG` between
+`0` and `1` to choose a rate. Public requests ignore incoming trace headers.
+An alarm starts a new trace. No trace context is stored with an event or an outbox entry.
+
+Spans and logs each have 2,048 queue slots. Exports take at most 512 records per batch.
+The bank drops new records when a queue fills. It collects metrics every 60 seconds.
+Stop with SIGINT or SIGTERM for a final flush. The bank waits up to 10 seconds and reports
+known losses locally. A failed export does not prove the receiver lost the batch.
+
+To embed the host, enable `telemetry` and use `Application::with_meter` or
+`Stage::open_with_meter`. Open under your tracing subscriber. The stage uses that dispatch
+and takes the active parent at each call, not at open. Your application owns sampling,
+filtering, the meter provider and shutdown. Keep callbacks nonblocking. Configure the
+provider to retain the supplied histogram boundaries and limit each instrument to 256
+attribute sets including overflow. With Rust SDK 0.32 reserve two slots for the empty
+set and overflow. See the [bank example](https://github.com/gesta-rs/gesta/tree/main/examples/bank/bank-native/src)
+for the subscriber and provider setup.
+
+See [Observing the object runtime](/guides/observability/) for the signal catalogue,
+series costs and how to distinguish a lost answer from a second debit.
 
 ## Administer the running process
 

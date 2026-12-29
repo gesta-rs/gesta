@@ -58,6 +58,8 @@ are ES modules, `.wasm` is WebAssembly.
 | `class_changes` | `Vec<ClassChange>` | none | update while a step is due ([Durable Object classes](#durable-object-classes)) |
 | `workers_dev` | `bool` | `false` | update |
 | `observability` | `bool` | `true` from `new` | update |
+| `logs` | `Option<WorkerLogs>` | unmanaged | update |
+| `traces` | `Option<WorkerTraces>` | unmanaged | update |
 | `policy` | `serde_json::Map<String, Value>` | empty | the deployment guard checks model-specific settings |
 
 Only a change of `name`, including setting or clearing a fixed name, replaces the script. The new
@@ -72,6 +74,31 @@ binds a class that Worker defines. The builders take ordinary binding names, as 
 Leave `policy` empty on a plain script. For model Workers the guard records signing and
 vault settings directly in the existing state row. The provider never uploads these fields as
 Cloudflare API settings.
+
+## Observability
+
+`.observability(bool)` sets the legacy switch. Cloudflare treats it as
+[shorthand for logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/),
+not traces. A nested switch takes precedence. A declaration cannot enable a signal with the
+parent off. [Model Workers](/reference/providers/domain-worker/#capture-and-export) have
+stricter checks.
+
+`.logs(WorkerLogs::new(true))` and `.traces(WorkerTraces::new(true))` manage enablement.
+Use `false` to disable a signal without losing its other settings. Both builders accept
+`.sampling_rate(rate)` from zero through one, `.persist(bool)` and `.destinations(names)`.
+Only logs accept `.invocation_logs(bool)`.
+
+Destinations are names of existing account resources, never credentials or endpoints. A list
+replaces the whole set. An empty list clears it. The plan shows additions and removals against
+the last managed list. When taking ownership, it warns that unlisted destinations will be removed.
+The provider refuses to activate inherited destinations unless you declare the list.
+
+Omit a field to leave it alone, including during adoption. Removing a declaration stops drift
+checks and repairs for those fields. It does **not** stop export. Disable the signal or clear
+its destinations in a separate deployment first.
+
+Old rows need no migration. Exhaustive Rust literals for `WorkerScript` and `WorkerScriptAttrs`
+need `logs: None` and `traces: None`. Add the fields or `..` to exhaustive patterns.
 
 ## Attributes
 
@@ -90,7 +117,8 @@ Cloudflare API settings.
 | `compatibility_flags` | `Vec<String>` | no | sorted |
 | `bindings` | `Vec<BindingAttrs>` | no | each binding's `name`, `type` and `target`: the class (`{script}/{class}` for another Worker's), database or namespace id, queue or bucket name, var text, or `store_id/secret_name`; none for a secret |
 | `tags` | `Vec<String>` | no | sorted: gesta's markers and any others |
-| `observability` | `bool` | no | whether Workers Logs is on |
+| `observability` | `bool` | no | the legacy switch |
+| `logs`, `traces` | `Option<WorkerSignalAttrs>` | no | observed managed settings, with defaults resolved and destination names sorted |
 | `workers_dev` | `bool` | no | whether the workers.dev route is on |
 | `policy` | `serde_json::Map<String, Value>` | no | deployment data such as a vault's physical namespace and completed epoch |
 
@@ -140,7 +168,9 @@ tags and its observability, before it has any code. A name that is already taken
 10040) is a create whose answer was lost, or a Worker made since the read. The provider reads it
 and claims it like any other.
 
-If the Worker's tags or observability differ, one `PATCH` sets them.
+The provider merges declared settings into a fresh read. A tag-only `PATCH` omits
+observability. After a settings change, even if the reply was lost, the provider reads the
+Worker again before uploading. It checks the settings again after deployment.
 
 Then it posts one version with `deploy=true`: the main module, compatibility date and flags,
 bindings, and each module as base64. When the script has Durable Object classes, the version

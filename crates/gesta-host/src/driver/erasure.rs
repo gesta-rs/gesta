@@ -5,6 +5,8 @@ use std::mem;
 
 use gesta_core::Millis;
 
+use crate::observe::Outcome;
+
 use super::{
     Store,
     continuation::{Continuation, Fetched},
@@ -163,7 +165,7 @@ impl Job {
                 More
             }
             Some(RewriteSwap(_, false)) => {
-                runner.tx(|db, object, now| object.rewrite_retry_later(db, now))?;
+                runner.tx(retry_rewrite)?;
                 Done
             }
             Some(CompactFetch(segment)) => {
@@ -217,13 +219,21 @@ async fn rewrite<R: Runner>(
     })
 }
 
+fn retry_rewrite(db: &dyn SqlConn, object: &Object, now: Millis) -> Result<Applied<()>, HostError> {
+    object.job_step(super::Job::Rewrite, Outcome::Retrying);
+    object.rewrite_retry_later(db, now)
+}
+
 fn rewrite_error<R: Runner>(runner: &mut R, error: HostError) -> Result<Progress, R::Error> {
     match error {
         HostError::Archive(_) | HostError::VaultUnavailable(_) => {
-            runner.tx(|db, object, now| object.rewrite_retry_later(db, now))?;
+            runner.tx(retry_rewrite)?;
         }
         HostError::Panicked(panic) => {
-            runner.tx(move |db, object, now| object.rewrite_panicked(db, &panic, now))?;
+            runner.tx(move |db, object, now| {
+                object.job_step(super::Job::Rewrite, Outcome::Failed);
+                object.rewrite_panicked(db, &panic, now)
+            })?;
         }
         error => return Err(error.into()),
     }

@@ -37,6 +37,8 @@ pub mod handlers;
 pub mod http;
 pub mod ingress;
 mod object;
+#[doc(hidden)]
+pub mod observe;
 pub mod projections;
 pub mod reveal;
 pub mod rotation;

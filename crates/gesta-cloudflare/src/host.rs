@@ -10,10 +10,10 @@ use std::{
 use futures_util::future::{join_all, select};
 use gesta_core::{Address, Dialect, Joiner, Json, Message, Millis, Model, Plan, Target};
 use gesta_host::{
-    Applied, Archive, Change, CommandRequest, DecideRequest, DeliverItem, DeliverRequest,
-    DeliverResponse, HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneChange, LaneReport,
-    LocalStep, Object, Prepare, Projected, PullAnswer, PullRequest, PullStep, ReadAfter,
-    RemovedPage, Resume, RewriteRequest, RewriteResponse, RewriteStep, SealKeys, SegmentRef, Token,
+    Applied, Archive, CommandRequest, DecideRequest, DeliverItem, DeliverRequest, DeliverResponse,
+    HistoryPage, HostError, ItemOutcome, KeyAnswer, Lane, LaneReport, LocalStep, Object, Prepare,
+    Projected, PullAnswer, PullRequest, PullStep, ReadAfter, RemovedPage, Resume, RewriteRequest,
+    RewriteResponse, RewriteStep, SealKeys, SegmentRef, Token,
     compaction::{self, KeepError},
     follow::{Followers, Report, Standing},
     handlers::{self, Handlers},
@@ -22,14 +22,15 @@ use gesta_host::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use worker::{
-    Date, Delay, Env, Method, ObjectNamespace, Request, Response, State, console_error,
-    console_log, console_warn, js_sys, worker_sys::DurableObjectStorage,
+    Date, Delay, Env, Method, ObjectNamespace, Request, Response, State, js_sys,
+    worker_sys::DurableObjectStorage,
 };
 
 use crate::{
     Config, HandlersFn, ModelFn,
     archive::R2Archive,
     config::MAX_READ_WAIT,
+    console::{self, emit},
     d1, load_model,
     models::{install_panic_hook, load_handlers},
     protocol::{
@@ -43,6 +44,12 @@ use crate::{
     vault,
     waiters::Deliveries,
 };
+
+#[cfg(feature = "local-observe")]
+use crate::observe::elapsed;
+use gesta_host::observe::{AlarmPhase, Fact, Warning};
+#[cfg(feature = "local-observe")]
+use gesta_host::observe::{Lane as ObservedLane, Operation, Outcome, Scope, Transaction};
 
 mod alarm;
 mod decide;
@@ -146,7 +153,21 @@ impl Failure {
     fn respond(&self) -> worker::Result<Response> {
         match self {
             Failure::Host(error) => {
-                error_response(error.status(), &error.to_string(), error.retryable(), error.defer())
+                let response = error_response(
+                    error.status(),
+                    &error.to_string(),
+                    error.retryable(),
+                    error.defer(),
+                )?;
+                #[cfg(feature = "local-observe")]
+                if let Some(class) = match error {
+                    HostError::Pending { .. } => Some("pending"),
+                    HostError::Contended { .. } => Some("conflict"),
+                    _ => None,
+                } {
+                    let _ = response.headers().set(protocol::DECISION_HEADER, class);
+                }
+                Ok(response)
             }
             Failure::BadRequest(error) => error_response(400, error, false, None),
             Failure::NotFound(error) => error_response(404, error, false, None),
@@ -241,38 +262,63 @@ impl Host {
 
     /// Drain the outbox, then log what the alarm wrote.
     pub async fn alarm(&self) -> worker::Result<Response> {
-        let response = self.drain_alarm().await;
+        let mut phase = AlarmPhase::Drain;
+        #[cfg(feature = "local-observe")]
+        let scope = {
+            let start = now();
+            let lateness = self
+                .armed
+                .get()
+                .flatten()
+                .map(|at| Duration::from_millis(start.saturating_sub(at)));
+            Scope::begin(move |outcome| {
+                emit(Fact::Alarm { outcome, elapsed: elapsed(start), lateness })
+            })
+        };
+        let response = console::pass(self.drain_alarm(&mut phase)).await;
+        if response.is_err() {
+            emit(Fact::AlarmFailure(AlarmPhase::Handoff));
+        }
+        #[cfg(feature = "local-observe")]
+        scope.finish(match &response {
+            Err(_) | Ok((_, true)) => Outcome::Failed,
+            Ok((_, false)) => Outcome::Succeeded,
+        });
         self.log_rows(On::Alarm);
-        response
+        response.map(|(response, _)| response)
     }
 
     fn replace_alarm(&self, at: Millis) -> worker::Result<()> {
-        let raw =
-            self.raw_storage().map_err(|failure| worker::Error::RustError(failure.describe()))?;
-        set_alarm(&raw, at).map_err(|error| worker::Error::RustError(error.to_string()))?;
+        let failed = || worker::Error::RustError("gesta.alarm.failed".into());
+        let raw = self.raw_storage().map_err(|_| failed())?;
+        set_alarm(&raw, at).map_err(|_| failed())?;
         self.rows.add_alarm();
         self.armed.set(Some(Some(at)));
         Ok(())
     }
 
-    async fn drain_alarm(&self) -> worker::Result<Response> {
+    // A failed pass that handed off a retry still answers the platform successfully.
+    async fn drain_alarm(&self, phase: &mut AlarmPhase) -> worker::Result<(Response, bool)> {
         self.armed.set(Some(None));
         if self.draining.replace(true) {
             self.again.set(true);
             self.replace_alarm(now())?;
-            return Response::ok("already draining");
+            return Ok((Response::ok("already draining")?, false));
         }
         let _lease = DrainLease(&self.draining);
         self.again.set(false);
         self.load_vault().await;
         let started = now();
         let outcome = match self.is_coordinator() {
-            Ok(true) => self.rotation_alarm(started).await,
-            Ok(false) => self.run_pass(started).await,
+            Ok(true) => {
+                *phase = AlarmPhase::Background;
+                self.rotation_alarm(started).await
+            }
+            Ok(false) => self.run_pass(started, phase).await,
             Err(error) => Err(error),
         };
-        if let Err(failure) = &outcome {
-            console_error!("{}: alarm failed: {}", self.label(), failure.describe());
+        if outcome.is_err() {
+            emit(Fact::AlarmFailure(*phase));
         }
         if let Some(at) = driver::handoff(
             now(),
@@ -282,7 +328,7 @@ impl Host {
         ) {
             self.replace_alarm(at)?;
         }
-        Response::ok("drained")
+        Ok((Response::ok("drained")?, outcome.is_err()))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -431,7 +477,17 @@ impl Host {
                     }
                 };
                 let lane = format!("sink:{projection}");
-                ok(&self.tx(move |db, object| object.resume_lane(db, &lane, resume, now))?)
+                let change =
+                    self.tx(move |db, object| object.resume_lane(db, &lane, resume, now))?;
+                let transition = self.object.try_borrow().ok().and_then(|loaded| {
+                    loaded
+                        .as_ref()
+                        .map(|object| Fact::transition(object.model(), &change, Some(resume)))
+                });
+                if let Some(transition) = transition {
+                    emit(transition);
+                }
+                ok(&change)
             }
             (Method::Get, protocol::WATCH) => self.open_watch(req, &query).await,
             (Method::Get, protocol::EVENTS) => {
@@ -517,8 +573,8 @@ impl Host {
                 Ok(note) => receive.accept(note),
                 Err(error) => {
                     let object = self.object().map_err(Failure::into_host);
-                    if let Some(reason) = receive.refuse(object.as_deref(), &error) {
-                        console_error!("{}: refused {reason}", self.label());
+                    if receive.refuse(object.as_deref(), &error).is_some() {
+                        emit(Fact::Warning { kind: Warning::RefusedView, count: 1 });
                     }
                 }
             }
@@ -528,7 +584,13 @@ impl Host {
 
     /// Wait until this view key has applied what `token` lists, or `wait` runs out; then read.
     async fn read_after(&self, token: Rc<Token>, wait: Duration) -> Result<ReadAfter, Failure> {
-        let caught_up = self.caught_up_within(token, wait).await?;
+        let (caught_up, expired) = self.caught_up_within(token, wait).await?;
+        #[cfg(feature = "local-observe")]
+        if expired {
+            emit(Fact::WaitExpired(Operation::ReadAfter));
+        }
+        #[cfg(not(feature = "local-observe"))]
+        let _ = expired;
         let (snapshot, wrote) = self.tx_wrote(|db, object| object.read(db).map(Applied::new))?;
         self.tell_if(wrote).await?;
         Ok(ReadAfter { snapshot, caught_up })
@@ -539,11 +601,16 @@ impl Host {
     /// and each transaction that writes wakes the wait for a re-check ([`Host::tx`]). An
     /// overflowed token ([`Token::overflowed`]) never catches up: it answers at once. A split
     /// view's root asks the partitions the token names, which wait.
-    async fn caught_up_within(&self, token: Rc<Token>, wait: Duration) -> Result<bool, Failure> {
+    /// The second flag means this waiter expired. Partition answers carry no expiry reason.
+    async fn caught_up_within(
+        &self,
+        token: Rc<Token>,
+        wait: Duration,
+    ) -> Result<(bool, bool), Failure> {
         if self.object()?.root_of().is_some() {
             let overflowed = token.overflowed();
             let named = (!overflowed).then_some(token);
-            return Ok(self.ask_parts(named, wait).await? && !overflowed);
+            return Ok((self.ask_parts(named, wait).await? && !overflowed, false));
         }
         let deadline = now().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
         loop {
@@ -553,7 +620,7 @@ impl Host {
                 self.tx(move |db, object| object.caught_up(db, &check).map(Applied::new))?;
             let remaining = deadline.saturating_sub(now());
             if caught_up || remaining == 0 || token.overflowed() {
-                return Ok(caught_up);
+                return Ok((caught_up, !caught_up && !token.overflowed() && !wait.is_zero()));
             }
             select(pin!(applied), pin!(Delay::from(Duration::from_millis(remaining)))).await;
         }
@@ -576,6 +643,10 @@ impl Host {
                 self.tx(move |db, object| object.projected(db, &asked, seq).map(Applied::new))?;
             let remaining = deadline.saturating_sub(now());
             if answer.caught_up || remaining == 0 {
+                #[cfg(feature = "local-observe")]
+                if !answer.caught_up && !wait.is_zero() {
+                    emit(Fact::WaitExpired(Operation::Projected));
+                }
                 return Ok(answer);
             }
             select(pin!(written), pin!(Delay::from(Duration::from_millis(remaining)))).await;
@@ -612,24 +683,27 @@ impl Host {
     }
 
     /// A `pg:` lane, through Hyperdrive binding `name` (the `postgres` feature).
-    async fn deliver_to_postgres(
-        &self,
-        model: Option<&Model>,
-        name: &str,
-        lane: &Lane,
-    ) -> LaneReport {
+    async fn deliver_to_postgres(&self, model: &Model, name: &str, lane: &Lane) -> LaneReport {
         #[cfg(feature = "postgres")]
         {
-            let setup = model.map_or(&[][..], |model| model.setup(name));
+            let setup = model.setup(name);
             let schema = Schema { dialect: Dialect::Postgres, setup };
-            crate::postgres::apply_lane(&self.env, name, &schema, lane, self.config.call_timeout)
-                .await
+            crate::postgres::apply_lane(
+                &self.env,
+                name,
+                &schema,
+                lane,
+                self.config.call_timeout,
+                #[cfg(feature = "local-observe")]
+                ObservedLane::classify(model, &lane.target),
+            )
+            .await
         }
         #[cfg(not(feature = "postgres"))]
         {
             let _ = (model, name);
             let error = "this Worker was built without gesta-cloudflare's `postgres` feature";
-            console_error!("lane {}: {error}", lane.target);
+            console::error("gesta.postgres.disabled");
             LaneReport::unavailable(lane, error)
         }
     }
@@ -648,17 +722,31 @@ impl Host {
         // Faults aimed elsewhere (`GESTA_FAULT_TARGETS`) never strike this lane.
         let aimed = faults.aimed_at(&lane.target);
         let roll = |probability: f64| aimed && roll(probability);
-        if roll(faults.fail_delivery) {
-            return LaneReport::failed(lane, "injected fault: delivery failed", true);
-        }
-        if roll(faults.overloaded) {
-            return LaneReport::unavailable(lane, "injected fault: the target is overloaded");
+        #[cfg(feature = "local-observe")]
+        let dispatch = now();
+        let injected = if roll(faults.fail_delivery) {
+            Some(LaneReport::failed(lane, "injected fault: delivery failed", true))
+        } else if roll(faults.overloaded) {
+            Some(LaneReport::unavailable(lane, "injected fault: the target is overloaded"))
+        } else {
+            None
+        };
+        if let Some(report) = injected {
+            #[cfg(feature = "local-observe")]
+            if let Ok(model) = self.model()
+                && !matches!(delivery::route(&model, from, lane), Route::Unknown)
+                && let Some(fact) = Fact::send(&model, lane, &report, elapsed(dispatch))
+            {
+                emit(fact);
+            }
+            return report;
         }
         use gesta_host::driver::delivery::{self, CallError as DeliveryError, Route};
 
         let Ok(model) = self.model() else { return delivery::unknown(lane) };
         let timeout = self.config.call_timeout;
-        let report = match delivery::route(&model, from, lane) {
+        let route = delivery::route(&model, from, lane);
+        let report = match route {
             Route::Object(addressed) => {
                 let stub = match namespace.get_by_name(&addressed.lane.target) {
                     Ok(stub) => stub,
@@ -666,6 +754,8 @@ impl Host {
                         return addressed.report(Err(DeliveryError::Transport(error.to_string())));
                     }
                 };
+                #[cfg(feature = "local-observe")]
+                let start = now();
                 let result = call::<_, DeliverResponse>(
                     &stub,
                     Method::Post,
@@ -674,7 +764,7 @@ impl Host {
                     timeout,
                 )
                 .await;
-                return addressed.report(match result {
+                let report = addressed.report(match result {
                     Ok(_) if roll(faults.lose_ack) => {
                         Err(DeliveryError::Transport("injected fault: acknowledgement lost".into()))
                     }
@@ -692,25 +782,61 @@ impl Host {
                         Err(DeliveryError::Transport(error.to_string()))
                     }
                 });
+                #[cfg(feature = "local-observe")]
+                if let Some(fact) = Fact::send(&model, lane, &report, elapsed(start)) {
+                    emit(fact);
+                }
+                return report;
             }
-            Route::Queue(name) => queues::send_lane(&self.env, &name, lane, timeout).await,
+            Route::Queue(name) => {
+                queues::send_lane(
+                    &self.env,
+                    &name,
+                    lane,
+                    timeout,
+                    #[cfg(feature = "local-observe")]
+                    ObservedLane::classify(&model, &lane.target),
+                )
+                .await
+            }
             Route::Sqlite(name) => {
                 let schema = Schema { dialect: Dialect::Sqlite, setup: model.setup(&name) };
-                d1::apply_lane(&self.env, &name, &schema, lane, timeout).await
+                d1::apply_lane(
+                    &self.env,
+                    &name,
+                    &schema,
+                    lane,
+                    timeout,
+                    #[cfg(feature = "local-observe")]
+                    ObservedLane::classify(&model, &lane.target),
+                )
+                .await
             }
-            Route::Postgres(name) => self.deliver_to_postgres(Some(&model), &name, lane).await,
+            Route::Postgres(name) => self.deliver_to_postgres(&model, &name, lane).await,
             to @ (Route::Sink | Route::Keeper) => {
                 let handlers = match self.load_handlers(&model) {
                     Ok(handlers) => handlers,
                     // A deployment mistake: no attempt is spent, and a fixed deploy carries on.
                     Err(error) => {
-                        console_error!("{from}: lane {}: {error}", lane.target);
+                        console::error("gesta.handlers.unavailable");
                         return LaneReport::unavailable(lane, error);
                     }
                 };
+                #[cfg(not(feature = "local-observe"))]
                 match to {
                     Route::Keeper => compaction::deliver(&handlers, &model, lane).await,
                     _ => handlers::deliver(&handlers, &model, lane).await,
+                }
+                #[cfg(feature = "local-observe")]
+                {
+                    let observed = ObservedLane::classify(&model, &lane.target);
+                    let begin = |entries| Some(crate::observe::send(observed, entries));
+                    match to {
+                        Route::Keeper => {
+                            compaction::deliver_observed(&handlers, &model, lane, begin).await
+                        }
+                        _ => handlers::deliver_observed(&handlers, &model, lane, begin).await,
+                    }
                 }
             }
             Route::Unknown => return delivery::unknown(lane),
@@ -768,6 +894,8 @@ impl Host {
         let storage = self.raw_storage()?;
         let alarms = self.raw_storage()?;
         let inner = object.clone();
+        #[cfg(feature = "local-observe")]
+        let (capture, start) = (Transaction::begin(&object), now());
         let result = transaction(&storage, alarms, floor, move || work(&db, &inner)).map(
             |(value, alarm)| {
                 if let Some(at) = alarm {
@@ -777,50 +905,9 @@ impl Host {
                 Committed { value, wrote: written.get() > 0, armed: alarm }
             },
         );
-        let warnings = object.take_warnings();
-        if result.is_ok() {
-            for reason in object.take_refused() {
-                console_error!("{}: refused {reason}", self.label());
-            }
-        }
-        if let (Ok(_), Some(table)) = (&result, object.take_healed()) {
-            console_warn!(
-                "{}: {table} was missing, so this call created every table: a group created \
-                 too late",
-                self.label()
-            );
-        }
-        if result.is_ok() && warnings.dropped_marks > 0 {
-            console_warn!(
-                "{}: dropped {} marks over the cap of {}: causal order for their targets is no \
-                 longer guaranteed",
-                self.label(),
-                warnings.dropped_marks,
-                gesta_core::MAX_MARKS
-            );
-        }
-        if result.is_ok() && warnings.overdue > 0 {
-            console_warn!(
-                "{}: applied {} parked events out of order: their causes never came",
-                self.label(),
-                warnings.overdue
-            );
-        }
-        if result.is_ok() && warnings.oversized_parts > 0 {
-            console_warn!(
-                "{}: recorded {} decided parts past GESTA_MAX_COMMIT_BYTES: a participant \
-                 does not refuse what was decided",
-                self.label(),
-                warnings.oversized_parts
-            );
-        }
-        if result.is_ok() && warnings.undecided > 0 {
-            console_warn!(
-                "{}: dropped {} copies of removed events that a rewrite could not decide",
-                self.label(),
-                warnings.undecided
-            );
-        }
+        #[cfg(feature = "local-observe")]
+        capture.finish(written.get() > 0, result.as_ref().err(), elapsed(start), emit);
+        self.diagnostics(&object, result.as_ref().err());
         match result {
             Ok(committed) => Ok(committed),
             Err(error) => {
@@ -829,8 +916,16 @@ impl Host {
                     let (db, at) = (self.sql(), now());
                     let inner = object.clone();
                     let raw = || self.raw_storage().map_err(Failure::into_host);
-                    let result =
-                        transaction(&raw()?, raw()?, floor, move || inner.schedule_refold(&db, at));
+                    let (storage, alarms) = (raw()?, raw()?);
+                    #[cfg(feature = "local-observe")]
+                    let (capture, written, start) =
+                        (Transaction::begin(&object), db.written(), now());
+                    let result = transaction(&storage, alarms, floor, move || {
+                        inner.schedule_refold(&db, at)
+                    });
+                    #[cfg(feature = "local-observe")]
+                    capture.finish(written.get() > 0, result.as_ref().err(), elapsed(start), emit);
+                    self.diagnostics(&object, result.as_ref().err());
                     match result {
                         Ok((_, Some(at))) => {
                             self.rows.add_alarm();
@@ -845,6 +940,27 @@ impl Host {
                     Ok(())
                 })
                 .map_err(Failure::Host)
+            }
+        }
+    }
+
+    fn diagnostics(&self, object: &Object, error: Option<&HostError>) {
+        let warnings = object.take_warnings();
+        let refused = object.take_refused();
+        // On rollback the object must still see a failed repair so it can schedule it again.
+        let repaired = error.is_none() && object.take_healed().is_some();
+        // Transaction::finish already published these counts when recording local facts.
+        #[cfg(feature = "local-observe")]
+        let _ = (warnings, refused, repaired);
+        #[cfg(not(feature = "local-observe"))]
+        match error {
+            Some(HostError::StorageFull { .. }) => emit(Fact::StorageRefused),
+            Some(_) => {}
+            None => {
+                if repaired {
+                    emit(Fact::Warning { kind: Warning::RepairedSchema, count: 1 });
+                }
+                Fact::warnings(warnings, refused.len(), emit);
             }
         }
     }
@@ -976,13 +1092,9 @@ impl gesta_host::driver::Store for Erasure<'_> {
         &mut self,
         work: impl FnOnce(&dyn gesta_host::SqlConn, &Object) -> Result<Applied<T>, HostError> + 'static,
     ) -> Result<T, Failure> {
-        self.host.tx(move |db, object| work(db, object)).inspect_err(|failure| {
-            console_error!(
-                "{}: erasure transaction failed: {}",
-                self.host.label(),
-                failure.describe()
-            );
-        })
+        self.host
+            .tx(move |db, object| work(db, object))
+            .inspect_err(|_| console::error("gesta.erasure.transaction_failed"))
     }
 }
 
@@ -1005,13 +1117,7 @@ impl gesta_host::driver::erasure::Runner for Erasure<'_> {
             .host
             .key_tx(true, move |db, object| page.apply(db, object, at))
             .await
-            .inspect_err(|failure| {
-                console_error!(
-                    "{}: rewrite step failed: {}",
-                    self.host.label(),
-                    failure.describe()
-                );
-            })?;
+            .inspect_err(|_| console::error("gesta.rewrite.step_failed"))?;
         // key_tx has dropped every one-shot registration callback by this point.
         Ok((step, Rc::unwrap_or_clone(input)))
     }
@@ -1019,7 +1125,7 @@ impl gesta_host::driver::erasure::Runner for Erasure<'_> {
     async fn keys(&mut self, subjects: &[String]) -> Result<SealKeys, Failure> {
         self.host.fetch_named(subjects, true).await.map_err(|failure| {
             let problem = failure.describe();
-            console_error!("{}: rewrite key fetch failed: {problem}", self.host.label());
+            console::error("gesta.rewrite.keys_failed");
             HostError::VaultUnavailable(problem).into()
         })
     }
@@ -1029,8 +1135,8 @@ impl gesta_host::driver::erasure::Runner for Erasure<'_> {
             Some(archive) => archive.get(key).await.map_err(|error| error.to_string()),
             None => Err("archived history, but no archive bound".into()),
         };
-        if let Err(problem) = &result {
-            console_error!("{}: archive read failed, retrying later: {problem}", self.host.label());
+        if result.is_err() {
+            console::error("gesta.archive.read_failed");
         }
         Ok(result)
     }
@@ -1042,16 +1148,16 @@ impl gesta_host::driver::erasure::Runner for Erasure<'_> {
             }
             None => Err("archived history, but no archive bound".into()),
         };
-        if let Err(problem) = &result {
-            console_error!("{}: rewrite put failed, retrying later: {problem}", self.host.label());
+        if result.is_err() {
+            console::error("gesta.rewrite.put_failed");
         }
         Ok(result.is_ok())
     }
 
     async fn keep(&mut self, page: &RemovedPage) -> Result<Result<(), KeepError>, Failure> {
         let kept = self.host.keep(page).await;
-        if let Err(KeepError(problem)) = &kept {
-            console_error!("{}: keeper failed, retrying later: {problem}", self.host.label());
+        if kept.is_err() {
+            console::error("gesta.keeper.failed");
         }
         Ok(kept)
     }
@@ -1068,7 +1174,7 @@ impl Host {
         let at = now();
         match self.tx(move |db, object| tx.run(db, object, at)) {
             Err(Failure::Host(error)) if folding => {
-                console_error!("{}: refold step failed: {error}", self.label());
+                console::error("gesta.refold.failed");
                 let retry = Transaction::recover_refold(error)?;
                 let at = now();
                 self.tx(move |db, object| retry.run(db, object, at))
@@ -1096,19 +1202,13 @@ impl Host {
             let progress = match action {
                 Action::Tx(tx) => self.history_tx(tx)?,
                 Action::Archive(call) => {
-                    call.execute(archive, |error| {
-                        console_error!("{}: {job} archive operation failed: {error}", self.label());
-                    })
-                    .await
+                    call.execute(archive, |_| console::error("gesta.archive.failed")).await
                 }
                 Action::Pull(request) => {
-                    let answer = self.pull(&request).await.inspect_err(|error| {
-                        console_error!(
-                            "{}: pull from {} failed, retrying later: {error}",
-                            self.label(),
-                            request.source
-                        );
-                    });
+                    let answer = self
+                        .pull(&request)
+                        .await
+                        .inspect_err(|_| console::error("gesta.pull.failed"));
                     history::pulled(answer.ok(), |tx| self.history_tx(tx))?
                 }
             };
@@ -1241,7 +1341,7 @@ impl Host {
                     *self.object.borrow_mut() = None;
                 }
             }
-            Err(error) => console_error!("{}: {error}", self.label()),
+            Err(_) => console::error("gesta.vault.unavailable"),
         }
     }
 
@@ -1325,26 +1425,26 @@ impl Host {
         DoSql::counted(self.state.storage().sql(), self.rows.clone())
     }
 
-    /// The object's name for the row log: its id's name, else, for an instance reached by id,
-    /// the name its database holds once loaded.
-    fn row_name(&self) -> String {
-        let loaded = self.object.try_borrow().ok().and_then(|object| object.clone());
-        match loaded {
-            Some(object) => object.name().to_owned(),
-            None => self.label(),
-        }
-    }
-
     /// Take what this call wrote and, with `GESTA_ROW_LOG` on, log it. A socket handler writes
     /// nothing, so it leaves the count to the fetch or alarm it may have interleaved with, and
     /// logs only an instance's first call.
     fn log_rows(&self, on: On) {
         let counted = if on == On::Socket { (0, 0) } else { self.rows.take() };
+        #[cfg(feature = "local-observe")]
+        if on != On::Socket {
+            emit(Fact::WorkerRows { rows: counted.0, alarms: counted.1 });
+        }
         let fresh = self.fresh.replace(false);
-        if self.config.row_log
-            && let Some(line) = row_line(&self.row_name(), on, counted, fresh)
-        {
-            console_log!("{line}");
+        if self.config.row_log {
+            let line = {
+                let loaded = self.object.try_borrow().ok();
+                let object = loaded.as_deref().and_then(Option::as_deref);
+                let target = object.map(|object| (object.model().as_ref(), object.address()));
+                row_line(target, on, counted, fresh)
+            };
+            if let Some(line) = line {
+                console::rows(&line);
+            }
         }
     }
 }

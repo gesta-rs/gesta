@@ -187,7 +187,7 @@ A root that a secret source holds is bound as it would be deployed. An older roo
 `dev` runs wrangler with `GESTA_ROW_LOG` on. Each Durable Object call that writes rows logs a line:
 
 ```json
-{"gesta":"rows","object":"Bank.view:Balances/a-1","on":"alarm","rows":14,"alarms":1,"fresh":false}
+{"gesta":"rows","object":"view:Balances","on":"alarm","rows":14,"alarms":1,"fresh":false}
 ```
 
 `rows` sums the `rowsWritten` of the call's statements, and `alarms` counts its `setAlarm` calls,
@@ -198,8 +198,9 @@ line counts what was written since the last line: the totals are exact, their sp
 `fetch` and `alarm` approximate.
 
 `dev` passes wrangler's output through unchanged and keeps the lines' totals in
-`.gesta/dev/STAGE/rows.json`. It groups them by the object's kind and type, the part of its name
-between the model's `.` and the first `/`, then by `on`:
+`.gesta/dev/STAGE/rows.json`. The model Worker reports the kind and declared type, never an
+object key or platform id. An unresolved type is `unknown`. The tally groups lines by `object`,
+then by `on`:
 
 ```json
 {

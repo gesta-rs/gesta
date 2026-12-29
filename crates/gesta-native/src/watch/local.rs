@@ -49,7 +49,9 @@ impl Watch for Native {
 
 impl Watcher {
     fn close(&mut self, closed: Closed) {
-        self.subscription = None;
+        if let Some(mut subscription) = self.subscription.take() {
+            subscription.reason = gesta_host::observe::CloseReason::watch(closed.0);
+        }
         self.pending = None;
         self.closed = Some(closed);
     }

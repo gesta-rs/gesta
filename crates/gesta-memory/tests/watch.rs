@@ -9,6 +9,7 @@ use gesta_core::bindings::{Binding, BlobStore};
 use gesta_core::directory::Shape;
 use gesta_core::{Aggregate, Envelope, Keys, View, ViewOf};
 use gesta_core::{Json, Model, SendMeta};
+use gesta_host::observe::{CloseReason, Fact, Operation, Outcome};
 use gesta_host::watch::{Cursor, Frame, Mode, PING, PONG, UNSUPPORTED, UNSUPPORTED_REASON};
 use gesta_host::{CommandRequest, DomainError, Limits, SqlValue, Token};
 use gesta_memory::{Bounds, Crash, Explorer, Faults, Memory, Story, Watcher};
@@ -196,6 +197,58 @@ fn a_view_keys_events_watch_replays_its_inbox() {
 }
 
 #[test]
+fn replay_uses_virtual_time_and_socket_close_is_terminal() {
+    let memory = watching().with_observations();
+    memory
+        .set_limits(Limits { watch_page_rows: 1, watch_max_sockets: 1, ..Limits::default() })
+        .unwrap();
+    for n in 1..=3 {
+        fill(&memory, "a", n);
+    }
+    let mut watch = memory.watch(&pot("a"), Mode::Events, None, None).unwrap();
+    assert!(memory.watch(&pot("a"), Mode::Events, None, None).is_err());
+    let opening = memory.take_observations();
+    let outcomes: Vec<_> = opening
+        .iter()
+        .filter_map(|record| match record.fact {
+            Fact::Operation { operation: Operation::Watch, outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes, [Outcome::Accepted, Outcome::Unavailable]);
+    assert!(
+        !opening
+            .iter()
+            .any(|record| matches!(record.fact, Fact::WatchReplay { .. } | Fact::WatchClose(_)))
+    );
+    memory.advance(17);
+    assert_eq!(watch.message("unsupported"), None);
+    drop(watch);
+    let cancelled = memory.take_observations();
+    assert!(matches!(cancelled.as_slice(), [
+        gesta_memory::Observation { fact: Fact::WatchReplay { elapsed, outcome: Outcome::Cancelled }, .. },
+        gesta_memory::Observation { fact: Fact::WatchClose(CloseReason::Client), .. }
+    ] if elapsed.as_millis() == 17));
+
+    let mut watch = memory.watch(&pot("a"), Mode::Events, None, None).unwrap();
+    memory.advance(23);
+    assert_eq!(frames(&mut watch).last(), Some(&Frame::Live { position: 3 }));
+    fill(&memory, "a", 4);
+    assert_eq!(log(&mut watch), vec![json!([4])]);
+    drop(watch);
+    let complete = memory.take_observations();
+    let mut lifecycle = complete.iter().filter_map(|record| match record.fact {
+        fact @ (Fact::WatchReplay { .. } | Fact::WatchClose(_)) => Some(fact),
+        _ => None,
+    });
+    assert!(
+        matches!(lifecycle.next(), Some(Fact::WatchReplay { elapsed, outcome: Outcome::Succeeded }) if elapsed.as_millis() == 23)
+    );
+    assert_eq!(lifecycle.next(), Some(Fact::WatchClose(CloseReason::Client)));
+    assert_eq!(lifecycle.next(), None);
+}
+
+#[test]
 fn events_frames_hold_at_most_a_page_of_rows_and_bytes() {
     let memory = watching();
     memory.set_limits(Limits { watch_page_rows: 2, ..Limits::default() }).unwrap();
@@ -215,7 +268,7 @@ fn events_frames_hold_at_most_a_page_of_rows_and_bytes() {
 
 #[test]
 fn an_events_watch_replays_archived_segments_then_the_local_tail() {
-    let memory = watching();
+    let memory = watching().with_observations();
     memory.set_limits(Limits { archive_keep: 2, segment_rows: 3, ..Limits::default() }).unwrap();
     for n in 1..=9 {
         fill(&memory, "a", n);
@@ -228,6 +281,26 @@ fn an_events_watch_replays_archived_segments_then_the_local_tail() {
         replay.iter().filter_map(Json::as_array).flatten().filter_map(Json::as_u64).collect();
     assert_eq!(positions, (1..=9).collect::<Vec<_>>());
     assert_eq!(replay.last(), Some(&json!({ "live": 9 })));
+    let observations = memory.take_observations();
+    assert!(observations.iter().any(|record| matches!(
+        record.fact,
+        Fact::Progress {
+            job: gesta_host::driver::Job::Watch,
+            outcome: Outcome::Succeeded,
+            items: Some(1),
+            ..
+        }
+    )));
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|record| matches!(
+                record.fact,
+                Fact::WatchReplay { outcome: Outcome::Succeeded, .. }
+            ))
+            .count(),
+        1
+    );
 }
 
 #[test]

@@ -201,12 +201,36 @@ pub(crate) fn json_response(value: &impl Serialize, status: u16) -> worker::Resu
 }
 
 /// Call an object: `path` with an optional JSON body, expecting a 2xx JSON answer within `timeout`.
-pub(crate) async fn call<B: Serialize, R: DeserializeOwned>(
+pub(crate) fn call<B: Serialize, R: DeserializeOwned>(
     stub: &Stub,
     method: Method,
     path: &str,
     body: Option<&B>,
     timeout: Duration,
+) -> impl Future<Output = Result<R, CallError>> {
+    exchange(
+        stub,
+        method,
+        path,
+        body,
+        timeout,
+        #[cfg(feature = "local-observe")]
+        None,
+    )
+}
+
+// Pending, held and contended all cross the private object boundary as 503.
+// The local fixture carries just the missing class, never an error message.
+#[cfg(feature = "local-observe")]
+pub(crate) const DECISION_HEADER: &str = "x-gesta-local-decision";
+
+pub(crate) async fn exchange<B: Serialize, R: DeserializeOwned>(
+    stub: &Stub,
+    method: Method,
+    path: &str,
+    body: Option<&B>,
+    timeout: Duration,
+    #[cfg(feature = "local-observe")] decision: Option<&mut Option<gesta_host::observe::Outcome>>,
 ) -> Result<R, CallError> {
     let request =
         build_request(method, path, body).map_err(|e| CallError::Transport(e.to_string()))?;
@@ -214,6 +238,17 @@ pub(crate) async fn call<B: Serialize, R: DeserializeOwned>(
         let mut response = stub.fetch_with_request(request).await?;
         let status = response.status_code();
         let text = response.text().await?;
+        #[cfg(feature = "local-observe")]
+        if status == 503
+            && let Some(decision) = decision
+        {
+            use gesta_host::observe::Outcome;
+            *decision = match response.headers().get(DECISION_HEADER).ok().flatten().as_deref() {
+                Some("pending") => Some(Outcome::Pending),
+                Some("conflict") => Some(Outcome::Conflict),
+                _ => None,
+            };
+        }
         Ok::<_, worker::Error>((status, text))
     };
     let (status, text) = match select(pin!(exchange), pin!(Delay::from(timeout))).await {

@@ -12,7 +12,7 @@ use std::{
     rc::Rc,
 };
 
-use gesta_core::{BindingKind, Dialect, Json, Model, Queued, Statement};
+use gesta_core::{BindingKind, Dialect, Json, Queued, Statement};
 use gesta_host::{
     HostError, Lane, LaneReport,
     archive::sha256_hex,
@@ -221,7 +221,13 @@ impl Resources {
         self.0.postgres.get(name).ok_or_else(|| failure(format!("unknown Postgres binding {name}")))
     }
 
-    pub(crate) async fn deliver(&self, model: &Model, route: Route<'_>, lane: &Lane) -> LaneReport {
+    pub(crate) async fn deliver(
+        &self,
+        host: &crate::Native,
+        route: Route<'_>,
+        lane: &Lane,
+    ) -> LaneReport {
+        let model = &host.model;
         match route {
             Route::Queue(name) => match self.0.queues.get(&name) {
                 Some(spool) => spool.accept(lane),
@@ -230,7 +236,10 @@ impl Resources {
             Route::Sqlite(name) => match self.sqlite(&name) {
                 Ok(db) => {
                     let schema = Schema { dialect: Dialect::Sqlite, setup: model.setup(&name) };
-                    projections::apply_lane(db, &schema, lane).await
+                    projections::apply_lane_observed(db, &schema, lane, |entries| {
+                        host.batch(lane, entries)
+                    })
+                    .await
                 }
                 Err(e) => LaneReport::failed(lane, e.to_string(), true),
             },
@@ -238,7 +247,10 @@ impl Resources {
             Route::Postgres(name) => match self.postgres(&name) {
                 Ok(db) => {
                     let schema = Schema { dialect: Dialect::Postgres, setup: model.setup(&name) };
-                    projections::apply_lane(db, &schema, lane).await
+                    projections::apply_lane_observed(db, &schema, lane, |entries| {
+                        host.batch(lane, entries)
+                    })
+                    .await
                 }
                 Err(e) => LaneReport::failed(lane, e.to_string(), true),
             },

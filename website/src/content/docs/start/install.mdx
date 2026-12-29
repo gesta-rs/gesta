@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-The seat booking example uses [Gesta 0.6.0 from crates.io](https://crates.io/crates/gesta-core/0.6.0).
+The seat booking example uses [Gesta 0.7.0 from crates.io](https://crates.io/crates/gesta-core/0.7.0).
 With stable Rust 1.91 or later, you can [start a project](#start-a-project) and
 [test it in memory](#test-in-memory) without cloning Gesta.
 
@@ -59,12 +59,12 @@ Deploys do not use wrangler: gesta calls the Cloudflare REST API directly.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.6.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.6.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.7.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.7.0/examples/first-project
 ```
 
 This extracts only `examples/first-project/` from the
-[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.6.0).
+[release archive](https://github.com/gesta-rs/gesta/releases/tag/v0.7.0).
 Run the remaining commands from `booking`, the root of your new Cargo workspace.
 
 ## Registry dependencies

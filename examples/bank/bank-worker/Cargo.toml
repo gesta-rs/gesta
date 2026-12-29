@@ -20,6 +20,8 @@ serde_json = { workspace = true }
 worker = { workspace = true }
 
 [features]
+# Only for the isolated workerd witness. No test routes in ordinary builds.
+local-observe = ["gesta-cloudflare/local-observe"]
 rev2 = ["bank-domain/rev2"]
 vault-overlap = ["bank-domain/vault-overlap"]
 # Deploy `bank_domain::definition_with_late_consumers` (`BANK_FEATURES=late-consumers`).

@@ -12,6 +12,10 @@ use gesta_host::driver::{
 };
 use gesta_host::follow::{Ended, Followed, Follower, Followers, Report, Sending, Sent, Standing};
 use gesta_host::{Applied, HostError, Token};
+use gesta_host::{
+    driver::Job,
+    observe::{Fact, Outcome},
+};
 
 use super::{Inner, MemoryError, Slot};
 
@@ -141,7 +145,18 @@ impl Inner {
         let Some(begun) = begun else { return Ok(false) };
         let Some((standing, sends)) = begun else { return Ok(true) };
         for sending in sends {
-            let sent = self.send_standing(name, sending.to, &standing)?;
+            let start = self.now;
+            let sent = self.send_standing(name, sending.to, &standing);
+            self.record(|_| {
+                let outcome = sent.as_ref().map_or_else(Outcome::error, Outcome::follower);
+                Fact::Progress {
+                    job: Job::Followers,
+                    outcome,
+                    elapsed: std::time::Duration::from_millis(self.now.saturating_sub(start)),
+                    items: (outcome == Outcome::Succeeded).then_some(1),
+                }
+            });
+            let sent = sent?;
             let ended = self.step(name, |inner| inner.end_send(name, sending, &standing, sent))?;
             if ended.is_none() {
                 return Ok(false);

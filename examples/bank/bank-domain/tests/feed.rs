@@ -104,6 +104,120 @@ fn a_read_after_a_receipt_waits_until_the_recorder_holds_its_write() {
 // ANCHOR_END: feed-handled
 
 #[test]
+fn a_lost_feed_answer_and_outage_do_not_block_the_refund_or_duplicate_the_debit() {
+    use std::{cell::Cell, rc::Rc};
+
+    use bank_domain::{AccountEvent, PAYMENT_TIMEOUT, Pay, Payments};
+    use gesta_core::{View, derive_id};
+    use gesta_host::{
+        Change, Limits,
+        fetch::{Fetch, HttpRequest, HttpResponse},
+        observe::{EntryClass, Fact, LaneFamily, Outcome},
+    };
+
+    #[derive(Clone, Default)]
+    struct Transport {
+        recorder: FakeEndpoint,
+        armed: Rc<Cell<bool>>,
+        down: Rc<Cell<bool>>,
+        unavailable: Rc<Cell<usize>>,
+    }
+
+    impl Fetch for Transport {
+        async fn post(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+            if self.down.get() {
+                self.unavailable.set(self.unavailable.get() + 1);
+                return Ok(HttpResponse { status: 503, body: String::new() });
+            }
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            let debit = body["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["stream"] == "Account/ann.1" && entry["kind"] == "Debited");
+            let response = self.recorder.post(request).await?;
+            if debit && self.armed.replace(false) && (200..300).contains(&response.status) {
+                self.down.set(true);
+                return Err("lost-answer-canary".into());
+            }
+            Ok(response)
+        }
+    }
+
+    let transport = Transport::default();
+    let handlers = feed(transport.clone(), RECORDER, None).keeper::<BringForward, _>(Discard);
+    let memory = Memory::new(bank_domain::model()).with_handlers(handlers).unwrap();
+    memory.migrate(LEDGER.name(), MIGRATIONS).unwrap();
+    memory.set_limits(Limits { projection_outage: 0, ..Limits::default() }).unwrap();
+    let id = "ann.1";
+    let payer = account(id);
+    let stream = StreamId::new("Account", id);
+    send(&memory, id, Open::NAME, json!({ "owner": "ann" }));
+    send(&memory, id, Deposit::NAME, json!({ "amount": 100 }));
+    memory.settle().unwrap();
+    let initial = memory.read(&payer).unwrap().state["balance"].clone();
+    assert_eq!(transport.recorder.held(&stream.to_string()), all_of(&memory, id));
+
+    let memory = memory.with_observations();
+    transport.armed.set(true);
+    let request = CommandRequest {
+        command: Pay::NAME.into(),
+        payload: json!({ "to": "zed.1", "amount": 30 }),
+        meta: SendMeta { command_id: "pay-refund".into(), ..SendMeta::default() },
+    };
+    assert!(matches!(memory.send(&payer, &request).unwrap(), CommandResponse::Accepted { .. }));
+    memory.run_registered_for(PAYMENT_TIMEOUT).unwrap();
+    assert!(transport.down.get() && transport.unavailable.get() > 0);
+    let payment = derive_id(&["pay-refund", "payment"]);
+    let view = memory.read(&Address::view(Payments::NAME, payment)).unwrap();
+    let lines: <Payments as View>::State = serde_json::from_value(view.state).unwrap();
+    assert!(matches!(lines.last().unwrap().event, AccountEvent::Refunded { amount: 30, .. }));
+    assert_eq!(memory.read(&payer).unwrap().state["balance"], initial);
+    let history = memory.events(&stream).unwrap();
+    let debit = history.iter().find(|event| event.kind == "Debited").unwrap().seq;
+    assert_eq!(history.iter().filter(|event| event.kind == "Debited").count(), 1);
+    assert_eq!(transport.recorder.held(&stream.to_string()).last(), Some(&debit));
+    assert_eq!(memory.projection_status(Feed::NAME).unwrap().unavailable, 1);
+
+    transport.down.set(false);
+    memory.run_registered_for(HOUR).unwrap();
+    let status = memory.projection_status(Feed::NAME).unwrap();
+    assert_eq!(status.unavailable, 0);
+    assert!(status.lanes.is_empty());
+    assert!(memory.dead_letters(&payer).unwrap().is_empty());
+    assert_eq!(transport.recorder.held(&stream.to_string()), all_of(&memory, id));
+    let arrivals = transport.recorder.arrivals(&stream.to_string());
+    assert_eq!(arrivals.iter().filter(|seq| **seq == debit).count(), 2);
+    let entries = transport.recorder.entries();
+    for event in history {
+        assert_eq!(entries[&format!("Feed/{stream}/{}", event.seq)]["kind"], event.kind);
+    }
+
+    let mut changes = Vec::new();
+    let mut unavailable = 0;
+    let observations = memory.take_observations();
+    assert!(!format!("{observations:?}").contains("lost-answer-canary"));
+    for observation in observations {
+        match observation.fact {
+            Fact::Send { lane, outcome: Outcome::Unavailable, .. }
+                if lane.family == LaneFamily::Sink =>
+            {
+                unavailable += 1
+            }
+            Fact::Transition { lane, change, .. } if lane.family == LaneFamily::Sink => {
+                changes.push(change)
+            }
+            Fact::Entries { class: EntryClass::Retrying | EntryClass::Dead, .. } => {
+                panic!("an unavailable Feed spent an attempt")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(unavailable, 1 + transport.unavailable.get());
+    assert!(matches!(changes.as_slice(), [Change::Outage { .. }, Change::Recovered { .. }]));
+}
+
+#[test]
 fn a_refused_entry_stops_its_accounts_feed_until_it_is_replayed() {
     let recorder = FakeEndpoint::new();
     let memory = bank(&recorder);

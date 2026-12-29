@@ -31,8 +31,10 @@ use super::recall::{Recall, Recalling};
 use super::rewritten::Pending;
 use super::{ARCHIVE_RETRY, Applied, Cols, Cursor, Object};
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
+use crate::driver::Job;
 use crate::ingress::{self, SealKeys, SealPlan};
 use crate::object::HistoryPage;
+use crate::observe::Outcome as JobOutcome;
 use crate::projections::DROPPED;
 use crate::schema::TableGroup;
 use crate::token::Token;
@@ -381,12 +383,16 @@ impl Object {
                 Some(row) if Cols::new(row, "rewrite job").u64(0)? <= now => {}
                 _ => return Ok(Applied::new(RewriteStep::Idle)),
             }
+            self.job_step(Job::Rewrite, JobOutcome::Succeeded);
             let step = match kind {
                 ObjectKind::View | ObjectKind::Part => {
                     self.rewrite_pass(conn, fetched, keys, now)?
                 }
                 _ => self.rewrite_once(conn, fetched, keys, now)?,
             };
+            if matches!(step, RewriteStep::Idle) {
+                self.job_outcome(JobOutcome::Deferred);
+            }
             Ok(Applied { value: step, alarm: self.next_alarm(conn)? })
         })
     }
@@ -639,6 +645,7 @@ impl Object {
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         let Some(active) = self.active_rewrite(conn)? else {
+            self.job_idle();
             conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[REWRITE_JOB.into()])?;
             return Ok(RewriteStep::Idle);
         };
@@ -718,6 +725,7 @@ impl Object {
         if active.deletes() {
             let notices = self.notices(conn, active, &entries, &[])?;
             self.stage_notices(conn, &notices, now)?;
+            self.job_items(entries.len() as u64);
             self.advance_rewrite(conn, active, last, entries.len() as u64, now)?;
             return Ok(RewriteStep::More);
         }
@@ -732,6 +740,7 @@ impl Object {
                 }
                 let notices = self.notices(conn, active, &entries, &changes)?;
                 self.stage_notices(conn, &notices, now)?;
+                self.job_items(entries.len() as u64);
                 self.advance_rewrite(conn, active, last, changes.len() as u64, now)?;
             }
             Pass::Stops(error) => self.stop_rewrite(conn, active, &error, now)?,
@@ -755,6 +764,7 @@ impl Object {
         if active.deletes() {
             let notices = self.notices(conn, active, &entries, &[])?;
             self.stage_notices(conn, &notices, now)?;
+            self.job_items(entries.len() as u64);
             self.advance_rewrite(conn, active, segment.last, entries.len() as u64, now)?;
             return Ok(RewriteStep::More);
         }
@@ -767,6 +777,7 @@ impl Object {
             Pass::Changes(changes, made) => (changes, made),
         };
         if changes.is_empty() {
+            self.job_items(entries.len() as u64);
             self.advance_rewrite(conn, active, segment.last, 0, now)?;
             return Ok(RewriteStep::More);
         }
@@ -832,6 +843,7 @@ impl Object {
         if let Some(key) = &active.pending_key {
             self.queue_garbage(conn, key, now)?;
         }
+        self.job_outcome(JobOutcome::Failed);
         let through = if active.deletes() { active.cursor } else { active.through };
         self.change_in(
             conn,
@@ -862,6 +874,7 @@ impl Object {
         self.guard(|| {
             self.prepare(conn)?;
             if self.address.kind.folds_view() {
+                self.job_step(Job::Rewrite, JobOutcome::Succeeded);
                 let step = self.pass_swap(conn, put, now)?;
                 return Ok(Applied { value: step, alarm: self.next_alarm(conn)? });
             }
@@ -871,7 +884,12 @@ impl Object {
             if active.pending_key.as_deref() != Some(put.segment.key.as_str()) {
                 return Ok(Applied::new(RewriteStep::More));
             }
+            self.job_step(Job::Rewrite, JobOutcome::Succeeded);
             let segment = &put.segment;
+            // The rewrite may cover only a suffix or prefix of an archived page.
+            if active.cursor < segment.first && active.through >= segment.last {
+                self.job_items(segment.count);
+            }
             let rows = self.query_in(
                 conn,
                 TableGroup::Archive,
@@ -1443,6 +1461,7 @@ impl Object {
                 &[SqlValue::int(id), LEFT_OUT.into()],
             )?;
         }
+        self.job_items(rows.len() as u64);
         self.stage(conn, &done, now)?;
         let id = active.id.as_str();
         match COPY_TABLES.get(at + 1) {
@@ -1709,6 +1728,7 @@ impl Object {
             let problem = format!("history ends at {cursor}, before {}", active.through);
             return Err(HostError::corrupt(problem));
         };
+        self.job_items(entries.len() as u64);
         let events: Vec<StoredEvent> = entries.into_iter().map(|entry| entry.event).collect();
         let state = kit.fold(state, &events)?;
         let staged = serde_json::json!({ "rev": rev, "state": state });
@@ -1814,7 +1834,10 @@ impl Object {
         now: Millis,
     ) -> Result<RewriteStep, HostError> {
         let state = match active.error {
-            Some(_) => FAILED,
+            Some(_) => {
+                self.job_outcome(JobOutcome::Failed);
+                FAILED
+            }
             None => DONE,
         };
         // The receipt's token: a read of a key the rewrite reached waits for the key's pass.

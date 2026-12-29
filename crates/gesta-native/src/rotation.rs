@@ -194,9 +194,16 @@ impl Native {
             index.running.set(false);
             return Ok(());
         };
-        let visits = self.apply_rotation(&operation);
-        let applied = self.control(|db| operation.finish(db, visits, now()))?;
-        index.running.set(applied.alarm.is_some());
-        applied.value.result.map(|_| ())
+        self.trace_activity(
+            "gesta.key.rotation",
+            async {
+                let visits = self.apply_rotation(&operation);
+                let applied = self.control(|db| operation.finish(db, visits, now()))?;
+                index.running.set(applied.alarm.is_some());
+                applied.value.result.map(|_| ())
+            },
+            Result::is_ok,
+        )
+        .await
     }
 }

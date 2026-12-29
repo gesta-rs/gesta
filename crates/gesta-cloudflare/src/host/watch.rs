@@ -23,7 +23,7 @@ use gesta_host::{
     },
 };
 use worker::{
-    Request, Response, WebSocket, WebSocketIncomingMessage, WebSocketPair, console_error,
+    Request, Response, WebSocket, WebSocketIncomingMessage, WebSocketPair,
     wasm_bindgen::JsValue,
     web_sys,
     worker_sys::{WebSocketRequestResponsePair, ext::WebSocketExt},
@@ -31,6 +31,8 @@ use worker::{
 
 use super::{Failure, Host, follow::Opening, now};
 use crate::{protocol::upgrades, rows::On, tx::js_message};
+#[cfg(feature = "local-observe")]
+use gesta_host::observe::{CloseReason, Declared, Fact, Operation, Outcome, Scope};
 
 /// `readyState` of an open socket.
 const OPEN: u16 = 1;
@@ -47,6 +49,62 @@ impl Host {
         req: &Request,
         query: &HashMap<String, String>,
     ) -> Result<Response, Failure> {
+        #[cfg(feature = "local-observe")]
+        let handshake = {
+            let start = crate::observe::now();
+            Scope::begin(move |outcome| {
+                // Only use a type the serving path has already resolved.
+                let target = self
+                    .object
+                    .borrow()
+                    .as_ref()
+                    .and_then(|object| Declared::target(object.model(), object.address()));
+                crate::observe::emit(Fact::Operation {
+                    operation: Operation::Watch,
+                    target,
+                    outcome,
+                    elapsed: crate::observe::elapsed(start),
+                });
+            })
+        };
+        let accepted = self.accept_watch(req, query).await;
+        #[cfg(feature = "local-observe")]
+        handshake.finish(match &accepted {
+            Ok(_) => Outcome::Accepted,
+            Err(Failure::Host(error)) => Outcome::error(error),
+            Err(Failure::BadRequest(_) | Failure::NotFound(_) | Failure::UpgradeRequired) => {
+                Outcome::Invalid
+            }
+            Err(Failure::Call(error)) if error.retryable() => Outcome::Unavailable,
+            Err(_) => Outcome::Failed,
+        });
+        let (pair, wrote, _opening) = accepted?;
+        let server: &web_sys::WebSocket = pair.server.as_ref();
+        if let Err(error) = self.push_pass() {
+            close(server, FAILED, "watch failed");
+            return Err(error);
+        }
+        #[cfg(feature = "local-observe")]
+        let pending = Scope::begin(|outcome| {
+            if outcome == Outcome::Cancelled {
+                observed::closed(server, CloseReason::Client);
+            }
+        });
+        let told = self.tell_if(wrote).await;
+        #[cfg(feature = "local-observe")]
+        pending.finish(Outcome::Succeeded);
+        if let Err(error) = told {
+            close(server, FAILED, "watch failed");
+            return Err(error);
+        }
+        Response::from_websocket(pair.client).map_err(|e| Failure::Internal(e.to_string()))
+    }
+
+    async fn accept_watch(
+        &self,
+        req: &Request,
+        query: &HashMap<String, String>,
+    ) -> Result<(WebSocketPair, bool, Option<Opening<'_>>), Failure> {
         if !upgrades(req) {
             return Err(Failure::UpgradeRequired);
         }
@@ -63,11 +121,11 @@ impl Host {
         self.object()?.watch_check(mode, cursor, after.is_some())?;
         let relay = self.is_relay()?;
         // Counted until the socket is accepted, so that a push meanwhile finds the relay in use.
-        let _opening = relay.then(|| Opening::new(&self.opening));
+        let opening = relay.then(|| Opening::new(&self.opening));
         let caught_up = match after {
             after if relay => self.join_for_watch(after.as_ref()).await?,
             Some(token) => {
-                Some(self.caught_up_within(Rc::new(token), self.config.read_wait).await?)
+                Some(self.caught_up_within(Rc::new(token), self.config.read_wait).await?.0)
             }
             None => {
                 self.ask_stale_parts().await?;
@@ -90,21 +148,20 @@ impl Host {
         raw.accept_websocket_with_tags(server, vec![JsValue::from_str(mode.as_str())])
             .map_err(js)?;
         self.floor.set(None);
+        #[cfg(feature = "local-observe")]
+        if mode == Mode::Events {
+            observed::replaying(server);
+        }
         // Both the auto-response and attachment survive hibernation.
         let accepted = raw
             .set_websocket_auto_response(&ping)
             .and_then(|_| server.serialize_attachment(JsValue::from_str(&attachment)))
-            .map_err(js)
-            .and_then(|_| self.push_pass());
+            .map_err(js);
         if let Err(error) = accepted {
             close(server, FAILED, "watch failed");
             return Err(error);
         }
-        if let Err(error) = self.tell_if(wrote).await {
-            close(server, FAILED, "watch failed");
-            return Err(error);
-        }
-        Response::from_websocket(pair.client).map_err(|e| Failure::Internal(e.to_string()))
+        Ok((pair, wrote, opening))
     }
 
     /// The push pass, after a transaction that wrote ([`Host::tx`]) or a socket's accept: plan
@@ -115,8 +172,8 @@ impl Host {
         if self.floor.get() == Some(None) {
             return;
         }
-        if let Err(error) = self.push_pass() {
-            console_error!("{}: watch push failed: {}", self.label(), error.describe());
+        if self.push_pass().is_err() {
+            crate::console::error("gesta.watch.push_failed");
         }
     }
 
@@ -130,21 +187,21 @@ impl Host {
         let pass = match self.plan(&watchers, at) {
             Ok(pass) => pass,
             Err(error) => {
-                self.fail_all(&watchers, &error);
+                self.fail_all(&watchers);
                 return Err(error);
             }
         };
         let next = Replay::new(pass.again).next(pass.deadline, at);
         for ((ws, _), push) in watchers.iter().zip(pass.pushes) {
-            if let Err(error) = dispatch(&mut Out(ws), push) {
-                console_error!("{}: watch send failed: {error}", self.label());
+            if dispatch(&mut Out(ws), push).is_err() {
+                crate::console::error("gesta.watch.send_failed");
             }
         }
         self.floor.set(Some(next));
         if let Some(when) = next
             && let Err(error) = self.arm(when)
         {
-            self.fail_all(&watchers, &error);
+            self.fail_all(&watchers);
             return Err(error);
         }
         Ok(())
@@ -160,8 +217,8 @@ impl Host {
         }
         let pass = match self.plan(&watchers, now()) {
             Ok(pass) => pass,
-            Err(error) => {
-                self.fail_all(&watchers, &error);
+            Err(_) => {
+                self.fail_all(&watchers);
                 return Ok(());
             }
         };
@@ -171,9 +228,7 @@ impl Host {
             match dispatch(&mut Out(&ws), push) {
                 Ok(Some(segment)) => fetches.push((ws, Fetch { socket, segment })),
                 Ok(None) => {}
-                Err(error) => {
-                    console_error!("{}: watch send failed: {error}", self.label());
-                }
+                Err(_) => crate::console::error("gesta.watch.send_failed"),
             }
         }
         self.floor.set(Some(pass.deadline));
@@ -190,11 +245,22 @@ impl Host {
                         break;
                     }
                     let fetched = match &archive {
-                        Some(archive) => archive.get(key).await.map_err(|e| e.to_string()),
+                        Some(archive) => {
+                            #[cfg(feature = "local-observe")]
+                            let step = observed::fetch();
+                            let result = archive.get(key).await;
+                            #[cfg(feature = "local-observe")]
+                            step.finish(if matches!(result, Ok(Some(_))) {
+                                Outcome::Succeeded
+                            } else {
+                                Outcome::Unavailable
+                            });
+                            result.map_err(|e| e.to_string())
+                        }
                         None => Err("archived history, but no archive bound".to_string()),
                     };
-                    let bytes = Rc::new(fetched.unwrap_or_else(|error| {
-                        console_error!("{}: cannot fetch {key} for a watch: {error}", self.label());
+                    let bytes = Rc::new(fetched.unwrap_or_else(|_| {
+                        crate::console::error("gesta.watch.fetch_failed");
                         None
                     }));
                     segments.insert(key.clone(), Rc::clone(&bytes));
@@ -206,8 +272,8 @@ impl Host {
             }
             let current = match attachment(&ws) {
                 Ok(socket) => socket,
-                Err(error) => {
-                    console_error!("{}: unreadable watch attachment: {error}", self.label());
+                Err(_) => {
+                    crate::console::error("gesta.watch.attachment_failed");
                     close(&ws, FAILED, "no attachment");
                     continue;
                 }
@@ -222,17 +288,13 @@ impl Host {
                         replay.more();
                     }
                     for push in page.pushes {
-                        if let Err(error) = dispatch(&mut Out(&ws), push) {
-                            console_error!("{}: watch send failed: {error}", self.label());
+                        if dispatch(&mut Out(&ws), push).is_err() {
+                            crate::console::error("gesta.watch.send_failed");
                         }
                     }
                 }
-                Err(error) => {
-                    console_error!(
-                        "{}: a watch's archived page failed, retrying: {}",
-                        self.label(),
-                        error.describe()
-                    );
+                Err(_) => {
+                    crate::console::error("gesta.watch.page_failed");
                     replay.failed();
                 }
             }
@@ -291,6 +353,15 @@ impl Host {
         // Its deadline may have been the earliest: read the attachments again when next needed.
         self.floor.set(None);
         let ws: &web_sys::WebSocket = ws.as_ref();
+        #[cfg(feature = "local-observe")]
+        observed::closed(
+            ws,
+            if code == usize::from(gesta_host::watch::LOST) {
+                CloseReason::Failure
+            } else {
+                CloseReason::Client
+            },
+        );
         match u16::try_from(code) {
             // 1005 (no status) and 1006 (no close frame) cannot be sent back.
             Ok(code @ (1000..=1004 | 1007..=1014 | 3000..=4999)) => close(ws, code, &reason),
@@ -303,8 +374,8 @@ impl Host {
         Ok(())
     }
 
-    pub async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> worker::Result<()> {
-        console_error!("{}: socket error: {error}", self.label());
+    pub async fn websocket_error(&self, ws: WebSocket, _: worker::Error) -> worker::Result<()> {
+        crate::console::error("gesta.watch.socket_failed");
         close(ws.as_ref(), FAILED, "socket error");
         self.floor.set(None);
         self.log_rows(On::Socket);
@@ -323,11 +394,8 @@ impl Host {
         let sockets = self.open_sockets()?;
         let read = |ws: web_sys::WebSocket| match attachment(&ws) {
             Ok(socket) => Some((ws, socket)),
-            Err(error) => {
-                console_error!(
-                    "{}: closing a socket that has no attachment: {error}",
-                    self.label()
-                );
+            Err(_) => {
+                crate::console::error("gesta.watch.attachment_failed");
                 close(&ws, FAILED, "no attachment");
                 None
             }
@@ -346,13 +414,8 @@ impl Host {
     }
 
     /// A pass failed: close every socket with 1011, so each client resumes from its cursor.
-    fn fail_all(&self, watchers: &[Watcher], failure: &Failure) {
-        console_error!(
-            "{}: the push pass failed, closing {} sockets: {}",
-            self.label(),
-            watchers.len(),
-            failure.describe()
-        );
+    fn fail_all(&self, watchers: &[Watcher]) {
+        crate::console::error("gesta.watch.close_all");
         for (ws, _) in watchers {
             close(ws, FAILED, "push failed");
         }
@@ -394,7 +457,12 @@ impl Channel for Out<'_> {
 
     fn attach(&mut self, socket: Socket) -> Result<(), String> {
         let attachment = socket.encode().map_err(|e| e.to_string())?;
-        self.0.serialize_attachment(JsValue::from_str(&attachment)).map_err(|e| js_message(&e))
+        self.0.serialize_attachment(JsValue::from_str(&attachment)).map_err(|e| js_message(&e))?;
+        #[cfg(feature = "local-observe")]
+        if socket.live {
+            observed::live(self.0);
+        }
+        Ok(())
     }
 
     fn close(&mut self, code: u16, reason: &str) {
@@ -403,8 +471,78 @@ impl Channel for Out<'_> {
 }
 
 fn close(ws: &web_sys::WebSocket, code: u16, reason: &str) {
+    #[cfg(feature = "local-observe")]
+    observed::closed(ws, CloseReason::watch(code));
     // A socket already closing refuses another close: nothing more to do.
     let _closed = ws.close_with_code_and_reason(code, reason);
+}
+
+// Keep the probe out of hibernation attachments. Weak keys do not pin sockets.
+// A cold isolate omits replay duration when it no longer knows the start.
+#[cfg(feature = "local-observe")]
+mod observed {
+    use super::*;
+    use worker::js_sys::WeakMap;
+
+    thread_local! {
+        // Number: replay start. True: close already counted, including a server
+        // close followed by the platform's close callback. Absent: no replay.
+        static WATCHES: WeakMap = WeakMap::new();
+    }
+
+    pub(super) fn fetch() -> Scope<impl FnOnce(Outcome)> {
+        let start = crate::observe::now();
+        Scope::begin(move |outcome| {
+            crate::observe::emit(Fact::Progress {
+                job: gesta_host::driver::Job::Watch,
+                outcome,
+                elapsed: crate::observe::elapsed(start),
+                items: (outcome == Outcome::Succeeded).then_some(1),
+            })
+        })
+    }
+
+    pub(super) fn replaying(ws: &web_sys::WebSocket) {
+        WATCHES.with(|watches| {
+            watches.set(ws, &JsValue::from_f64(crate::observe::now() as f64));
+        });
+    }
+
+    pub(super) fn live(ws: &web_sys::WebSocket) {
+        WATCHES.with(|watches| {
+            if let Some(start) = watches.get(ws).as_f64() {
+                watches.delete(ws);
+                replay(start, Outcome::Succeeded);
+            }
+        });
+    }
+
+    pub(super) fn closed(ws: &web_sys::WebSocket, reason: CloseReason) {
+        WATCHES.with(|watches| {
+            let prior = watches.get(ws);
+            if prior.as_bool() == Some(true) {
+                return;
+            }
+            watches.set(ws, &JsValue::TRUE);
+            if let Some(start) = prior.as_f64() {
+                replay(
+                    start,
+                    match reason {
+                        CloseReason::Client | CloseReason::Reauthorize => Outcome::Cancelled,
+                        _ => Outcome::Failed,
+                    },
+                );
+            }
+            crate::observe::emit(Fact::WatchClose(reason));
+        });
+    }
+
+    fn replay(start: f64, outcome: Outcome) {
+        crate::observe::emit(Fact::WatchReplay {
+            outcome,
+            elapsed: crate::observe::elapsed(start as Millis),
+        });
+    }
 }
 
 fn js(error: JsValue) -> Failure {

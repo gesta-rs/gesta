@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gesta_core::Millis;
@@ -13,6 +13,7 @@ use gesta_host::{
         earliest,
     },
     handlers,
+    observe::{AlarmPhase, Fact, Outcome},
 };
 use tokio::{
     task::{JoinHandle, JoinSet, yield_now},
@@ -39,7 +40,7 @@ struct Running {
 #[derive(Default)]
 pub(crate) struct Schedule {
     by_time: BTreeSet<(Millis, u64, String)>,
-    by_name: HashMap<String, (Millis, u64)>,
+    by_name: HashMap<String, (Millis, u64, bool)>,
     running: HashMap<String, Running>,
     ticket: u64,
 }
@@ -55,26 +56,27 @@ impl Schedule {
     fn next(&self) -> Option<Millis> {
         self.by_time.first().map(|entry| entry.0)
     }
-    fn insert(&mut self, name: &str, at: Millis) -> bool {
-        if let Some(&(old, ticket)) = self.by_name.get(name) {
+    pub(crate) fn insert(&mut self, name: &str, at: Millis, recovered: bool) -> bool {
+        if let Some(&(old, ticket, _)) = self.by_name.get(name) {
             if old <= at {
                 return false;
             }
             self.by_time.remove(&(old, ticket, name.to_owned()));
         }
         self.ticket = self.ticket.wrapping_add(1);
-        self.by_name.insert(name.to_owned(), (at, self.ticket));
+        self.by_name.insert(name.to_owned(), (at, self.ticket, recovered));
         self.by_time.insert((at, self.ticket, name.to_owned()));
         true
     }
-    fn claim(&mut self, at: Millis) -> Option<String> {
+    fn claim(&mut self, at: Millis) -> Option<(String, Option<Millis>)> {
         if self.next()? > at {
             return None;
         }
         let (_, _, name) = self.by_time.pop_first()?;
-        self.by_name.remove(&name);
+        let (due, _, recovered) = self.by_name.remove(&name)?;
         self.running.insert(name.clone(), Running::default());
-        Some(name)
+        // Recovery schedules an immediate pass. The interrupted pass lost its deadline.
+        Some((name, (!recovered).then_some(due)))
     }
 }
 
@@ -92,7 +94,7 @@ impl Native {
             if at <= now() {
                 live.again = true;
             }
-        } else if schedule.insert(name, at) {
+        } else if schedule.insert(name, at, false) {
             self.changed.notify_waiters();
         }
     }
@@ -103,7 +105,7 @@ impl Native {
                 live.external = earliest(live.external, Some(at));
                 live.again |= at <= now();
             }
-        } else if schedule.insert(name, at) {
+        } else if schedule.insert(name, at, false) {
             self.changed.notify_waiters();
         }
     }
@@ -142,9 +144,10 @@ impl Native {
                 self.resources.consume().await?;
             }
             while jobs.len() < CONCURRENT {
-                let Some(name) = self.schedule.borrow_mut().claim(now()) else { break };
-                let host = self.clone();
-                jobs.spawn_local(OWNER.scope(name.clone(), async move { host.pass(&name).await }));
+                let at = now();
+                let Some((name, due)) = self.schedule.borrow_mut().claim(at) else { break };
+                let pass = Pass::claim(self.clone(), name.clone(), at, due);
+                jobs.spawn_local(OWNER.scope(name, pass.run()));
             }
             let alarm = if jobs.len() < CONCURRENT { self.schedule.borrow().next() } else { None };
             let next = earliest(alarm, earliest(queue, rotation));
@@ -166,18 +169,82 @@ impl Native {
         }
     }
 
-    async fn pass(&self, name: &str) -> Result<(), HostError> {
-        if !self.stage.allocated(name)? {
-            // A relay or a watch of a never-written address has no durable work.
-            self.watch_step(name).await?;
-            let live = self.finish_pass(name)?;
-            if let Some(at) = earliest(self.watch_due(name), live.external) {
-                self.arm(name, at);
-            }
-            return Ok(());
+    fn finish_pass(&self, name: &str) -> Result<Running, HostError> {
+        self.schedule.borrow_mut().running.remove(name).ok_or_else(|| failure("lost alarm claim"))
+    }
+}
+
+struct Timing {
+    start: Instant,
+    lateness: Option<Duration>,
+    phase: AlarmPhase,
+}
+
+impl Pass {
+    pub(crate) fn claim(host: Native, name: String, at: Millis, due: Option<Millis>) -> Self {
+        let timing = host.telemetry.start().map(|start| Timing {
+            start,
+            lateness: due.map(|due| Duration::from_millis(at.saturating_sub(due))),
+            phase: AlarmPhase::Claim,
+        });
+        Self { host, name, timing }
+    }
+
+    fn phase(&mut self, phase: AlarmPhase) {
+        if let Some(timing) = &mut self.timing {
+            timing.phase = phase;
         }
-        let slot = self.slot(name)?;
-        let future = self.transaction(&slot.db, |db| {
+    }
+
+    fn finish(&mut self, outcome: Outcome) {
+        if let Some(timing) = self.timing.take() {
+            self.host.telemetry.isolate(|| {
+                if outcome != Outcome::Succeeded {
+                    self.host.telemetry.emit(Fact::AlarmFailure(timing.phase));
+                }
+                self.host.telemetry.emit(Fact::Alarm {
+                    outcome,
+                    elapsed: timing.start.elapsed(),
+                    lateness: timing.lateness,
+                });
+            });
+        }
+    }
+
+    async fn run(mut self) -> Result<(), HostError> {
+        #[cfg(feature = "telemetry")]
+        if self.host.telemetry.enabled() {
+            let host = self.host.clone();
+            let span = host.telemetry.alarm();
+            return span
+                .during(host.telemetry.pass(async {
+                    let result = self.drive().await;
+                    let outcome = result.as_ref().copied().unwrap_or(Outcome::Failed);
+                    self.finish(outcome);
+                    span.outcome(outcome);
+                    result.map(|_| ())
+                }))
+                .await;
+        }
+        let result = self.drive().await;
+        self.finish(result.as_ref().copied().unwrap_or(Outcome::Failed));
+        result.map(|_| ())
+    }
+
+    async fn drive(&mut self) -> Result<Outcome, HostError> {
+        if !self.host.stage.allocated(&self.name)? {
+            // A relay or a watch of a never-written address has no durable work.
+            self.phase(AlarmPhase::Background);
+            self.host.watch_step(&self.name).await?;
+            self.phase(AlarmPhase::Handoff);
+            let live = self.host.finish_pass(&self.name)?;
+            if let Some(at) = earliest(self.host.watch_due(&self.name), live.external) {
+                self.host.arm(&self.name, at);
+            }
+            return Ok(Outcome::Succeeded);
+        }
+        let slot = self.host.slot(&self.name)?;
+        let future = self.host.transaction(&slot.db, |db| {
             let (due, running) = registration(db)?;
             if running {
                 return Err(failure("object already claimed"));
@@ -187,37 +254,50 @@ impl Native {
             Ok(future)
         })?;
         barrier("claimed");
-        let mut pass = Pass { host: self.clone(), name: name.to_owned() };
-        let result = Box::pin(driver::run(
-            &mut pass,
-            self.limits.rows_per_lane,
-            PASS_BUDGET.as_millis() as u64,
-        ))
-        .await;
-        self.check_live()?;
+        self.phase(AlarmPhase::Drain);
+        let rows = self.host.limits.rows_per_lane;
+        let result = Box::pin(driver::run(self, rows, PASS_BUDGET.as_millis() as u64)).await;
+        self.host.check_live()?;
+        let failed_phase = self.timing.as_ref().map(|t| t.phase);
+        self.phase(AlarmPhase::Handoff);
         barrier("before-handoff");
-        let live = self.finish_pass(name)?;
+        let name = &self.name;
+        let live = self.host.finish_pass(name)?;
         let at = now();
         let due = self
+            .host
             .transaction(&slot.db, |db| {
                 let jobs = if result.is_ok() { slot.object.next_due(db)? } else { future };
-                let due =
-                    live.reconcile(at, earliest(jobs, self.follower_due(name)), result.is_err());
+                let due = live.reconcile(
+                    at,
+                    earliest(jobs, self.host.follower_due(name)),
+                    result.is_err(),
+                );
                 set_wake(db, due, false)?;
                 Ok(due)
             })
             .inspect_err(|error| slot.object.rolled_back(error))?;
         barrier("handed-off");
-        if let Some(at) = earliest(due, self.watch_due(name)) {
-            self.arm(name, at);
+        if let Some(at) = earliest(due, self.host.watch_due(name)) {
+            self.host.arm(name, at);
         }
         if result.is_err() {
-            eprintln!("native alarm pass failed; retry scheduled");
+            if let Some(phase) = failed_phase {
+                self.phase(phase);
+            }
+            if !self.host.telemetry.enabled() {
+                eprintln!("native alarm pass failed; retry scheduled");
+            }
+            return Ok(Outcome::Failed);
         }
-        Ok(())
+        Ok(Outcome::Succeeded)
     }
-    fn finish_pass(&self, name: &str) -> Result<Running, HostError> {
-        self.schedule.borrow_mut().running.remove(name).ok_or_else(|| failure("lost alarm claim"))
+}
+
+// The task owns the claim even before its first poll.
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.finish(Outcome::Cancelled);
     }
 }
 
@@ -229,6 +309,7 @@ impl Drop for Supervisor {
 }
 
 pub(crate) struct Pass {
+    timing: Option<Timing>,
     pub host: Native,
     pub name: String,
 }
@@ -256,16 +337,26 @@ pub(crate) fn roll(key: &str) -> bool {
 }
 
 impl Pass {
-    async fn route(&self, lane: &Lane) -> LaneReport {
+    async fn route(&self, lane: &Lane, route: Route<'_>) -> LaneReport {
         let host = &self.host;
-        match delivery::route(&host.model, &self.name, lane) {
+        match route {
             Route::Object(call) => self.deliver_object(call).await,
-            Route::Sink => handlers::deliver(&host.handlers, &host.model, lane).await,
-            Route::Keeper => compaction::deliver(&host.handlers, &host.model, lane).await,
+            Route::Sink => {
+                handlers::deliver_observed(&host.handlers, &host.model, lane, |entries| {
+                    host.batch(lane, entries)
+                })
+                .await
+            }
+            Route::Keeper => {
+                compaction::deliver_observed(&host.handlers, &host.model, lane, |entries| {
+                    host.batch(lane, entries)
+                })
+                .await
+            }
             Route::Unknown => delivery::unknown(lane),
             route => {
                 let queue = matches!(route, Route::Queue(_));
-                let report = host.resources.deliver(&host.model, route, lane).await;
+                let report = host.resources.deliver(host, route, lane).await;
                 if queue {
                     host.changed.notify_waiters();
                 }
@@ -274,27 +365,99 @@ impl Pass {
         }
     }
     async fn send_lane(&self, lane: &Lane) -> LaneReport {
+        #[cfg(feature = "telemetry")]
+        if self.host.telemetry.enabled() {
+            let span = self.host.telemetry.delivery(lane, &self.host.model);
+            let report = span.during(self.send_inner(lane)).await;
+            let outcome = match Fact::send(&self.host.model, lane, &report, Duration::ZERO) {
+                Some(Fact::Send { outcome, .. }) => outcome,
+                _ => Outcome::Succeeded,
+            };
+            span.outcome(outcome);
+            return report;
+        }
+        self.send_inner(lane).await
+    }
+
+    async fn send_inner(&self, lane: &Lane) -> LaneReport {
+        let route = delivery::route(&self.host.model, &self.name, lane);
+        let separate_batches =
+            matches!(route, Route::Sink | Route::Keeper | Route::Sqlite(_) | Route::Postgres(_));
+        let known = !matches!(route, Route::Unknown);
+        let start = if known && !separate_batches { self.host.telemetry.start() } else { None };
         #[cfg(feature = "test-hooks")]
         {
             if roll("GESTA_FAULT_OVERLOADED") {
-                return LaneReport::unavailable(lane, "injected overload");
+                return self.injected(
+                    lane,
+                    known,
+                    LaneReport::unavailable(lane, "injected overload"),
+                );
             }
             if roll("GESTA_FAULT_DELIVER") {
-                return LaneReport::failed(lane, "injected failure", true);
+                return self.injected(
+                    lane,
+                    known,
+                    LaneReport::failed(lane, "injected failure", true),
+                );
             }
         }
-        let report = timeout(CALL_TIMEOUT, self.route(lane))
+        let report = timeout(CALL_TIMEOUT, self.route(lane, route))
             .await
             .unwrap_or_else(|_| LaneReport::failed(lane, "delivery timed out", true));
         #[cfg(feature = "test-hooks")]
-        if report.failure.is_none() && roll("GESTA_FAULT_ACK") {
-            return LaneReport::failed(lane, "lost acknowledgement", true);
+        let report = if report.failure.is_none() && roll("GESTA_FAULT_ACK") {
+            LaneReport::failed(lane, "lost acknowledgement", true)
+        } else {
+            report
+        };
+        if let Some(start) = start {
+            self.sent(lane, &report, start.elapsed());
         }
         report
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn injected(&self, lane: &Lane, known: bool, report: LaneReport) -> LaneReport {
+        if known {
+            self.sent(lane, &report, Duration::ZERO);
+        }
+        report
+    }
+
+    fn sent(&self, lane: &Lane, report: &LaneReport, elapsed: Duration) {
+        self.host.telemetry.isolate(|| {
+            if let Some(fact) = Fact::send(&self.host.model, lane, report, elapsed) {
+                self.host.telemetry.emit(fact);
+            }
+        });
     }
 }
 
 impl Alarm for Pass {
+    #[cfg(feature = "telemetry")]
+    async fn drain(&mut self, at: Millis) -> Result<(Option<DrainSummary>, Millis), HostError> {
+        if !self.host.telemetry.enabled() {
+            return driver::drain(self, at).await;
+        }
+        let host = self.host.clone();
+        let span = host.telemetry.drain();
+        let result = span.during(driver::drain(self, at)).await;
+        span.outcome(match &result {
+            Ok((Some(_), _)) => Outcome::Succeeded,
+            Ok((None, _)) => Outcome::Cancelled,
+            Err(_) => Outcome::Failed,
+        });
+        result
+    }
+    fn observing(&self) -> bool {
+        self.host.telemetry.enabled()
+    }
+
+    fn lap(&mut self, elapsed: Duration, outcome: Outcome) {
+        self.host.telemetry.emit(Fact::Drain { elapsed, outcome });
+    }
+
     async fn deliver(&mut self, plan: &DrainPlan) -> Vec<LaneReport> {
         let reports =
             futures_util::future::join_all(plan.lanes.iter().map(|lane| self.send_lane(lane)))
@@ -306,6 +469,9 @@ impl Alarm for Pass {
         reports
     }
     fn observed(&mut self, summary: DrainSummary) {
+        self.host.telemetry.isolate(|| {
+            Fact::drain(&self.host.model, &summary, |fact| self.host.telemetry.emit(fact))
+        });
         if !summary.dead.is_empty() {
             eprintln!("native delivery dead-lettered {} entries", summary.dead.len());
         }
@@ -314,6 +480,7 @@ impl Alarm for Pass {
         }
     }
     async fn background(&mut self, job: Job) -> Result<bool, HostError> {
+        self.phase(AlarmPhase::Background);
         match job {
             Job::Local => {
                 for _ in 0..self.host.limits.rows_per_lane.max(1) {
@@ -358,15 +525,15 @@ mod tests {
     #[test]
     fn advancing_one_deadline_does_not_starve_an_equal_peer() {
         let mut schedule = Schedule::default();
-        schedule.insert("a", 90);
-        schedule.insert("a", 10);
-        schedule.insert("b", 10);
+        schedule.insert("a", 90, false);
+        schedule.insert("a", 10, false);
+        schedule.insert("b", 10, false);
         assert_eq!(schedule.claim(9), None);
-        assert_eq!(schedule.claim(10).as_deref(), Some("a"));
+        assert_eq!(schedule.claim(10), Some(("a".into(), Some(10))));
         schedule.running.remove("a");
-        schedule.insert("a", 10);
-        assert_eq!(schedule.claim(10).as_deref(), Some("b"));
-        assert_eq!(schedule.claim(10).as_deref(), Some("a"));
+        schedule.insert("a", 10, true);
+        assert_eq!(schedule.claim(10), Some(("b".into(), Some(10))));
+        assert_eq!(schedule.claim(10), Some(("a".into(), None)));
         assert_eq!(schedule.next(), None);
     }
 }

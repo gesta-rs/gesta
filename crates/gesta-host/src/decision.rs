@@ -211,6 +211,11 @@ pub enum Sender<'a> {
 /// platform implements them over its transport; [`drive`] puts them in order.
 #[allow(async_fn_in_trait)]
 pub trait DecisionCalls {
+    /// Total primary attempts, once per answered invocation, including a terminal error.
+    fn attempts(&self, _count: u32) {}
+    /// A participant explicitly refused prepare because its version changed or it was held.
+    fn prepare_conflict(&self) {}
+
     /// Read a participant (`/decision/read`).
     async fn read(&self, object: &str) -> Result<ReadAnswer, HostError>;
     /// Decide and hold, at the primary. `None`: a participant was held, so only a receipt or a
@@ -277,34 +282,41 @@ pub async fn drive(
     let names = involved(model, limits, request)?;
     let participants = names.get(1..).unwrap_or_default();
     let attempts = limits.decide_attempts.max(1);
-    for attempt in 1..=attempts {
-        if attempt > 1 {
-            calls.pause(attempt - 1).await;
-        }
-        let plan = match hold(request, participants, calls).await? {
-            Attempt::Answered(response) => return Ok(response),
-            Attempt::Again => continue,
-            Attempt::Planned(plan) => plan,
-        };
-        if let Some(error) = prepare_all(calls, &plan).await {
-            calls.abort(&plan.tx).await?;
-            match error {
-                Some(error) => return Err(error),
-                None => continue,
+    let mut count = 0;
+    let result = async {
+        for attempt in 1..=attempts {
+            if attempt > 1 {
+                calls.pause(attempt - 1).await;
             }
-        }
-        match calls.commit(&plan.tx).await {
-            Ok(Finished::Committed(response)) => return Ok(response),
-            Ok(Finished::Aborted) => continue,
-            Err(error @ HostError::Pending { .. }) => return Err(error),
-            Err(error) => {
-                // Refused at the commit point (its part too large): nothing is committed.
+            count = attempt;
+            let plan = match hold(request, participants, calls).await? {
+                Attempt::Answered(response) => return Ok(response),
+                Attempt::Again => continue,
+                Attempt::Planned(plan) => plan,
+            };
+            if let Some(error) = prepare_all(calls, &plan).await {
                 calls.abort(&plan.tx).await?;
-                return Err(error);
+                match error {
+                    Some(error) => return Err(error),
+                    None => continue,
+                }
+            }
+            match calls.commit(&plan.tx).await {
+                Ok(Finished::Committed(response)) => return Ok(response),
+                Ok(Finished::Aborted) => continue,
+                Err(error @ HostError::Pending { .. }) => return Err(error),
+                Err(error) => {
+                    // Refused at the commit point (its part too large): nothing is committed.
+                    calls.abort(&plan.tx).await?;
+                    return Err(error);
+                }
             }
         }
+        Err(HostError::Contended { command_id: request.meta.command_id.clone(), attempts })
     }
-    Err(HostError::Contended { command_id: request.meta.command_id.clone(), attempts })
+    .await;
+    calls.attempts(count);
+    result
 }
 
 /// Finish an attempt its request left, as the primary's `decide` job does
@@ -461,7 +473,10 @@ async fn prepare_all(calls: &impl DecisionCalls, plan: &DecisionPlan) -> Option<
     for prepare in plan.prepares() {
         match calls.prepare(&prepare).await {
             Ok(PrepareAnswer::Prepared) => {}
-            Ok(PrepareAnswer::Conflict { .. } | PrepareAnswer::Held) => return Some(None),
+            Ok(PrepareAnswer::Conflict { .. } | PrepareAnswer::Held) => {
+                calls.prepare_conflict();
+                return Some(None);
+            }
             Err(HostError::Unreachable { .. }) => return Some(None),
             Err(error) => return Some(Some(error)),
         }

@@ -85,6 +85,9 @@ url = "2"
 tempfile = "3"
 libc = "0.2"
 pollster = "1"
+opentelemetry = { version = "0.32", default-features = false, features = ["metrics"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-opentelemetry = { version = "0.33", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # Cloudflare REST client for the IaC providers (rustls; multipart for Worker uploads).
 reqwest = { version = "0.13", features = ["multipart", "query"] }

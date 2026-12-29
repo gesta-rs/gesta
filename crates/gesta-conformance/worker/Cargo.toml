@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 worker = { workspace = true }
 
 [features]
+local-observe = ["gesta-cloudflare/local-observe"]
 rev2 = ["gesta-conformance/rev2"]
 # The fixture before its `Takings` view (`wrangler.rolled-back.toml`).
 rolled-back = ["gesta-conformance/rolled-back"]

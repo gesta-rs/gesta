@@ -24,6 +24,9 @@ use crate::queue::Queue;
 use crate::r2::R2Bucket;
 use crate::secrets_store::StoreSecret;
 
+mod signals;
+pub use signals::{WorkerLogs, WorkerSettings, WorkerSignal, WorkerSignalAttrs, WorkerTraces};
+
 /// The longest script name: it is also the first label of its workers.dev host name.
 pub const MAX_SCRIPT_NAME: usize = 63;
 
@@ -267,6 +270,12 @@ pub struct WorkerScript {
     pub workers_dev: bool,
     #[serde(default)]
     pub observability: bool,
+    /// `None` leaves the nested log settings alone, including any destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<WorkerLogs>,
+    /// `None` leaves the nested trace settings alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traces: Option<WorkerTraces>,
     /// Target-owned deployment requirements. These fields stay in state, never in the upload.
     #[serde(flatten)]
     pub policy: serde_json::Map<String, Json>,
@@ -330,6 +339,12 @@ pub struct WorkerScriptAttrs {
     pub tags: Vec<String>,
     #[serde(default)]
     pub observability: bool,
+    /// Observed values of the managed Workers Logs fields, for drift comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<WorkerSignalAttrs>,
+    /// Observed values of the managed Workers Traces fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traces: Option<WorkerSignalAttrs>,
     #[serde(default)]
     pub workers_dev: bool,
 }
@@ -393,6 +408,8 @@ impl WorkerScript {
             class_changes: Vec::new(),
             workers_dev: false,
             observability: true,
+            logs: None,
+            traces: None,
             policy: Default::default(),
         }
     }
@@ -623,9 +640,24 @@ impl WorkerScript {
         self
     }
 
+    /// Set the legacy Workers Logs switch (default `true`). Does not manage nested fields.
     #[must_use]
     pub fn observability(mut self, enabled: bool) -> Self {
         self.observability = enabled;
+        self
+    }
+
+    /// Manage Workers Logs enablement and the specified fields only.
+    #[must_use]
+    pub fn logs(mut self, logs: WorkerLogs) -> Self {
+        self.logs = Some(logs);
+        self
+    }
+
+    /// Manage Workers Traces enablement and the specified fields only.
+    #[must_use]
+    pub fn traces(mut self, traces: WorkerTraces) -> Self {
+        self.traces = Some(traces);
         self
     }
 }
@@ -641,6 +673,21 @@ fn sorted(items: &[String]) -> Vec<String> {
 pub trait WorkerGuard {
     /// Validate the desired inputs, deferring references only while planning.
     fn validate(&self, script: &WorkerScript, resolved: bool) -> Result<(), String>;
+
+    /// Override the legacy logs default on a new empty Worker only. Never applied on adoption.
+    fn initial_logs(&self) -> Option<bool> {
+        None
+    }
+
+    /// Inspect live settings and the result of merging the declaration. On drift inspection
+    /// and confirmation both arguments are the settings the account actually reported.
+    fn check_settings(
+        &self,
+        _observed: &WorkerSettings,
+        _effective: &WorkerSettings,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
 
     /// Validate one stored copy and any transition from it. Only an update with a successful
     /// baseline will pass this copy to `prepare` for a live check.
@@ -730,7 +777,7 @@ struct Seen {
     name: String,
     id: Option<String>,
     tags: Vec<String>,
-    observability: bool,
+    worker: Json,
     workers_dev: bool,
     /// Whether each version has a preview URL on workers.dev. Anything but `false` counts as on.
     previews: bool,
@@ -744,9 +791,8 @@ struct Seen {
 
 impl Seen {
     /// A Worker as a read, a create or a `PATCH` answers it, serving `version`.
-    fn of(cx: &Cx, name: &str, worker: &Json, version: Option<(String, Json)>) -> Self {
-        let tags = strings(worker, "tags");
-        let flag = |path: &str| worker.pointer(path).and_then(Json::as_bool).unwrap_or(false);
+    fn of(cx: &Cx, name: &str, worker: Json, version: Option<(String, Json)>) -> Self {
+        let tags = strings(&worker, "tags");
         let (version_id, version) = match version {
             Some((id, version)) => (Some(id), version),
             None => (None, Json::Null),
@@ -756,9 +802,9 @@ impl Seen {
             id: worker.get("id").and_then(Json::as_str).map(str::to_owned),
             owner: owner_of(cx.stack(), cx.stage(), cx.fqn(), &tags),
             tags,
-            observability: flag("/observability/enabled"),
-            workers_dev: flag("/subdomain/enabled"),
-            previews: previews(worker),
+            workers_dev: worker.pointer("/subdomain/enabled") == Some(&Json::Bool(true)),
+            previews: previews(&worker),
+            worker,
             version_id,
             version,
         }
@@ -875,10 +921,11 @@ impl WorkerScripts {
     }
 
     fn check_plan(&self, view: &gesta_iac::Preflight<'_, WorkerScript>) -> Result<(), String> {
-        if let Some(script) = view.desired
-            && let Some(guard) = self.guard(script, None)?
-        {
-            guard.validate(script, view.resolved)?;
+        if let Some(script) = view.desired {
+            script.validate_signals()?;
+            if let Some(guard) = self.guard(script, None)? {
+                guard.validate(script, view.resolved)?;
+            }
         }
         let check = |props: &Json, attrs: Option<&Json>, baseline| {
             let props =
@@ -963,7 +1010,7 @@ impl WorkerScripts {
             Err(e) => return Err(e),
         };
         let version = serving(&self.api, name).await?;
-        Ok(Some(Seen::of(cx, name, &worker, version)))
+        Ok(Some(Seen::of(cx, name, worker, version)))
     }
 
     /// The Worker under the name `props` (or `attrs`) gives it, and whose its tags say it is.
@@ -993,13 +1040,15 @@ impl WorkerScripts {
         name: &str,
         news: &WorkerScript,
     ) -> Result<Seen, ProviderError> {
-        let body = json!({
-            "name": name,
-            "tags": tags(cx),
-            "observability": { "enabled": news.observability },
-        });
+        let mut settings = json!({});
+        let guard = self.guard(news, None).map_err(ProviderError::new)?;
+        if let Some(enabled) = guard.and_then(WorkerGuard::initial_logs) {
+            set(&mut settings, "logs", json!({ "enabled": enabled }));
+        }
+        news.settings(&mut settings)?;
+        let body = json!({ "name": name, "tags": tags(cx), "observability": settings });
         match self.api.call(&Request::post("/workers/workers", body)).await {
-            Ok(worker) => Ok(Seen::of(cx, name, &worker, None)),
+            Ok(worker) => Ok(Seen::of(cx, name, worker, None)),
             Err(e) if e.has_code(NAME_TAKEN) => {
                 let seen = self.seen(cx, name).await?.ok_or(e)?;
                 cx.claim(&format!("Worker {name}"), &seen.owner)?;
@@ -1007,6 +1056,43 @@ impl WorkerScripts {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn current(
+        &self,
+        base: &str,
+        seen: &Seen,
+        tags: &[String],
+    ) -> Result<Json, ProviderError> {
+        let worker = self.api.call(&Request::get(base)).await?;
+        if seen.id.as_deref().is_none_or(str::is_empty)
+            || worker.get("id").and_then(Json::as_str) != seen.id.as_deref()
+            || sorted(&strings(&worker, "tags")) != sorted(tags)
+        {
+            return Err(ProviderError::new("Worker identity or tags changed; inspect and retry"));
+        }
+        Ok(worker)
+    }
+
+    /// Confirm an update from the Worker itself, not the PATCH response or version metadata.
+    async fn confirm_settings(
+        &self,
+        base: &str,
+        seen: &Seen,
+        expected: &WorkerSettings,
+        guard: Option<&dyn WorkerGuard>,
+        tags: &[String],
+    ) -> Result<(), ProviderError> {
+        let actual = WorkerSettings::read(&self.current(base, seen, tags).await?)?;
+        if let Some(guard) = guard {
+            guard.check_settings(&actual, &actual)?;
+        }
+        if actual != *expected {
+            return Err(ProviderError::new(
+                "Worker observability settings changed; inspect and retry",
+            ));
+        }
+        Ok(())
     }
 
     async fn url(&self, name: &str) -> Result<String, ApiError> {
@@ -1119,6 +1205,8 @@ impl Provider<WorkerScript> for WorkerScripts {
                     class_changes: Vec::new(),
                     workers_dev: false,
                     observability: false,
+                    logs: None,
+                    traces: None,
                     policy: Default::default(),
                 };
                 let attrs = WorkerScriptAttrs {
@@ -1136,6 +1224,8 @@ impl Provider<WorkerScript> for WorkerScripts {
                     bindings: Vec::new(),
                     tags: sorted(&strings(s, "tags")),
                     observability: false,
+                    logs: None,
+                    traces: None,
                     workers_dev: false,
                     name,
                 };
@@ -1178,7 +1268,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         attrs: Option<&WorkerScriptAttrs>,
     ) -> Result<Observed<WorkerScriptAttrs>, ProviderError> {
         self.check_copy(props, attrs, None, false, false).map_err(ProviderError::new)?;
-        let Some(seen) = self.observe(cx, props, attrs).await? else {
+        let Some(mut seen) = self.observe(cx, props, attrs).await? else {
             return Ok(Observed::Gone);
         };
         let bindings =
@@ -1197,8 +1287,16 @@ impl Provider<WorkerScript> for WorkerScripts {
                 binding.target = Some(class.to_owned());
             }
         }
+        let settings = WorkerSettings::read(&seen.worker)?;
+        let (logs, traces) = settings.managed(props);
         let mut policy = attrs.map(|a| a.policy.clone()).unwrap_or_default();
         if let Some(guard) = self.guard(props, attrs).map_err(ProviderError::new)? {
+            if attrs.is_some() {
+                guard.check_settings(&settings, &settings)?;
+            } else {
+                // A create probe can adopt an unsafe Worker with an explicit disable.
+                guard.check_settings(&settings, &props.effective(&mut seen.worker, &settings)?)?;
+            }
             let live = attrs.map_or(&[][..], |a| a.durable_object_classes.as_slice());
             guard.observe(props, &mut policy, &seen.version, live)?;
         }
@@ -1223,7 +1321,9 @@ impl Provider<WorkerScript> for WorkerScripts {
             compatibility_flags: sorted(&strings(&seen.version, "compatibility_flags")),
             bindings: observed,
             tags: sorted(&seen.tags),
-            observability: seen.observability,
+            observability: settings.enabled,
+            logs,
+            traces,
             workers_dev: seen.workers_dev,
             name: seen.name,
         };
@@ -1254,7 +1354,9 @@ impl Provider<WorkerScript> for WorkerScripts {
         _olds: Option<&WorkerScript>,
         attrs: Option<&WorkerScriptAttrs>,
     ) -> Vec<Detail> {
-        classes::plan(news, attrs).details
+        let mut details = classes::plan(news, attrs).details;
+        news.signal_details(attrs, &mut details);
+        details
     }
 
     fn refuse(
@@ -1276,6 +1378,7 @@ impl Provider<WorkerScript> for WorkerScripts {
         news: &WorkerScript,
         prior: Option<Prior<'_, WorkerScript>>,
     ) -> Result<WorkerScriptAttrs, ProviderError> {
+        news.validate_signals().map_err(ProviderError::new)?;
         let guard = self.guard(news, None).map_err(ProviderError::new)?;
         if let Some(guard) = guard {
             guard.validate(news, true).map_err(ProviderError::new)?;
@@ -1299,12 +1402,14 @@ impl Provider<WorkerScript> for WorkerScripts {
         }
 
         // Ensure the Worker exists, marked as this resource's before it has any code.
-        let seen = match observed {
+        let mut seen = match observed {
             Some(seen) => seen,
             None => self.create(cx, &name, news).await?,
         };
         let approval = match guard {
             Some(guard) => {
+                let observed = WorkerSettings::read(&seen.worker)?;
+                guard.check_settings(&observed, &news.effective(&mut seen.worker, &observed)?)?;
                 guard
                     .prepare(WorkerDeployment {
                         cx,
@@ -1320,12 +1425,38 @@ impl Provider<WorkerScript> for WorkerScripts {
             }
             None => WorkerApproval::default(),
         };
-        if sorted(&seen.tags) != sorted(&tags(cx)) || seen.observability != news.observability {
-            let body = json!({
-                "tags": tags(cx),
-                "observability": { "enabled": news.observability },
-            });
-            self.api.call(&Request::patch(base.clone(), body)).await?;
+        // Approval can itself do I/O. Merge against a fresh copy after claim, never the plan
+        // or the observation from before approval.
+        let mut worker = self.current(&base, &seen, &seen.tags).await?;
+        let observed = WorkerSettings::read(&worker)?;
+        let effective = news.effective(&mut worker, &observed)?;
+        if let Some(guard) = guard {
+            guard.check_settings(&observed, &effective)?;
+        }
+        let desired_tags = tags(cx);
+        let change_tags = sorted(&seen.tags) != sorted(&desired_tags);
+        let change_settings = observed != effective;
+        if change_tags || change_settings {
+            let mut body = json!({});
+            if change_tags {
+                set(&mut body, "tags", json!(desired_tags));
+            }
+            if change_settings {
+                let settings = worker
+                    .get_mut("observability")
+                    .map(Json::take)
+                    .ok_or_else(|| ProviderError::new("missing Worker observability settings"))?;
+                set(&mut body, "observability", settings);
+            }
+            // A retry with a stale nested object could erase someone else's settings.
+            if let Err(error) = self.api.send_once(&Request::patch(base.clone(), body)).await
+                && !error.may_have_taken_effect()
+            {
+                return Err(error.into());
+            }
+        }
+        if change_tags || change_settings {
+            self.confirm_settings(&base, &seen, &effective, guard, &desired_tags).await?;
         }
 
         let mut bindings = Vec::with_capacity(news.bindings.len() + approval.bindings.len());
@@ -1383,7 +1514,8 @@ impl Provider<WorkerScript> for WorkerScripts {
         // One request uploads the version and deploys it: Cloudflare applies the `exports` map
         // at the deployment, and checks nothing of a version that is not deployed.
         let request = Request::post(format!("{base}/versions"), version).query("deploy", "true");
-        let uploaded = if approval.single_use {
+        // A lost guarded upload needs fresh evidence before another version can be sent.
+        let uploaded = if guard.is_some() || approval.single_use {
             let mut body = self.api.send_once(&request).await?;
             body.get_mut("result").map(Json::take).unwrap_or(Json::Null)
         } else {
@@ -1417,8 +1549,10 @@ impl Provider<WorkerScript> for WorkerScripts {
             let body = json!({
                 "subdomain": { "enabled": news.workers_dev, "previews_enabled": false },
             });
-            self.api.call(&Request::patch(base, body)).await?;
+            self.api.call(&Request::patch(base.clone(), body)).await?;
         }
+        self.confirm_settings(&base, &seen, &effective, guard, &desired_tags).await?;
+        let (logs, traces) = effective.managed(news);
         let url = if news.workers_dev { Some(self.url(&name).await?) } else { None };
         Ok(WorkerScriptAttrs {
             id: seen.id,
@@ -1433,8 +1567,10 @@ impl Provider<WorkerScript> for WorkerScripts {
             compatibility_date: news.compatibility_date.clone(),
             compatibility_flags: sorted(&news.compatibility_flags),
             bindings: BindingAttrs::all(&bindings),
-            tags: sorted(&tags(cx)),
-            observability: news.observability,
+            tags: sorted(&desired_tags),
+            observability: effective.enabled,
+            logs,
+            traces,
             workers_dev: news.workers_dev,
             name,
         })

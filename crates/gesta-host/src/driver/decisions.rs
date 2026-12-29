@@ -18,6 +18,9 @@ pub const ASK: &str = "ask";
 pub trait Recovery {
     type Error;
 
+    /// A held primary attempt was found. Idle probes and participant inquiries do not count.
+    fn resumed(&mut self) {}
+
     /// One planning transaction, with the current scheduling time. It re-arms the job
     /// before the driver can make a call.
     fn plan<T: 'static>(
@@ -58,16 +61,26 @@ pub async fn step<R: Recovery>(
     use Continuation::{AskAnswer, AskPrimary, DecideFinish, DecidePrepare};
 
     Ok(match next {
-        None if job == DECIDE => recovery.plan(|db, o, now| o.held_attempt(db, now))?.map(held),
+        None if job == DECIDE => recovery.plan(|db, o, now| o.held_attempt(db, now))?.map(|plan| {
+            recovery.resumed();
+            held(plan)
+        }),
         None if job == ASK => recovery
             .plan(|db, o, now| o.plan_ask(db, now))?
             .map(|(primary, tx)| AskPrimary { primary, tx }),
         Some(DecidePrepare(plan, index)) => {
             let prepared = match plan.prepares().nth(index) {
-                Some(prepare) => matches!(
-                    recovery.calls(&plan).prepare(&prepare).await,
-                    Ok(PrepareAnswer::Prepared)
-                ),
+                Some(prepare) => {
+                    let calls = recovery.calls(&plan);
+                    match calls.prepare(&prepare).await {
+                        Ok(PrepareAnswer::Prepared) => true,
+                        Ok(PrepareAnswer::Conflict { .. } | PrepareAnswer::Held) => {
+                            calls.prepare_conflict();
+                            false
+                        }
+                        Err(_) => false,
+                    }
+                }
                 None => false,
             };
             if prepared && index + 2 < plan.parts.len() {

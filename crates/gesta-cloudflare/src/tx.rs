@@ -49,8 +49,11 @@ pub(crate) fn transaction<T: 'static>(
                 }
                 Ok((applied.value, alarm))
             });
-        let thrown =
-            result.as_ref().err().map(|e| JsValue::from(js_sys::Error::new(&e.to_string())));
+        // JS needs only a rollback signal. The actual error stays in the Rust slot.
+        let thrown = result
+            .as_ref()
+            .err()
+            .map(|_| JsValue::from(js_sys::Error::new("gesta.transaction.rollback")));
         *out.borrow_mut() = Some(result);
         thrown.map_or(Ok(JsValue::UNDEFINED), Err)
     }));

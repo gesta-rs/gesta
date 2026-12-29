@@ -11,7 +11,7 @@ It adds one [`WorkerScript`](/reference/providers/worker-script/) to the stack a
 a `Handle<WorkerScript>`, so consumers and outputs use the same handle as for a plain script.
 
 Use `gesta_deploy_cloudflare::Runner` for the stack, even if it also declares plain scripts.
-It installs the guard that checks signing keys and vault changes. The generic runner refuses
+It installs the guard that checks signing keys, vault changes and capture settings. The generic runner refuses
 a guarded Worker, including one already in state. Replacing the declaration with a plain
 `WorkerScript` cannot turn off those checks.
 
@@ -56,14 +56,42 @@ vault's root key ([The vault](#the-vault)). `.var` sets a
 | `.secret(binding, secret)` | none | a direct Worker secret |
 | `.store_secret(binding, &secret)` | none | a Secrets Store secret, immutable for vault roots |
 | `.workers_dev(bool)` | `false` | serve the script on workers.dev |
+| `.observability(bool)` | `true` | legacy switch, overridden by the nested logs setting |
+| `.logs(WorkerLogs)` | unmanaged | explicitly disable Workers Logs or manage its inactive settings |
+| `.traces(WorkerTraces)` | unmanaged | explicitly disable Workers Traces or manage its inactive settings |
 | `.renamed_from(old)` | none | rename the model's class from `old`, keeping its objects |
 | `.received_from(&worker)` | none | take the model's class, with its objects, from another Worker |
 
-The script's name is always derived from the stack, stage and id, and observability is on. The
+The script's name is always derived from the stack, stage and id. The
 compatibility date is the one gesta's runtime is tested with; change it only to test another.
 
 The resulting [`WorkerScript` props](/reference/providers/worker-script/#props) determine
 what changes. A rebuild that changes `modules` uploads a new version.
+
+## Capture and export
+
+| Signal | Supported on a model Worker | Local workerd evidence |
+|---|---|---|
+| Framework diagnostics | Structured local console records and optional development row counts | Framework fields omit keys, URLs, payloads and error text |
+| Workers Logs and external log destinations | Off | Platform envelopes included Durable Object ids and exceptions |
+| Automatic and custom traces | Off, even at zero sampling | Automatic spans included paths, queries, object ids and handler errors. Custom spans require automatic tracing |
+| Metrics | Platform metrics only | No verified Worker transport for application histograms or summaries |
+
+A fresh model Worker starts with nested logs off. This overrides the legacy shorthand without
+taking ownership of the nested switch on later deployments. Gesta never applies that creation
+default to an existing Worker. On adoption, update and recovery, the guard checks Worker-level
+settings, not just the serving version. Missing evidence blocks upload. Keep Logpush, tail
+consumers and Issues off too.
+
+For an older Worker with capture on, add `.logs(WorkerLogs::new(false))` and
+`.traces(WorkerTraces::new(false))` and deploy without `--refresh`. The provider preserves
+destination names and verifies the disable before it uploads code. See
+[settings ownership](/reference/providers/worker-script/#observability).
+
+`drift` and `--refresh` report unsafe settings even if the program does not manage them.
+A cached no-op plan makes no live check. Dashboard changes can start capture immediately.
+Gesta does not monitor the account continuously or remove data already captured. Application
+logs and platform records do not pass through the framework's field checks.
 
 ## Checks
 

@@ -26,6 +26,8 @@ use super::{
     ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object,
     park::{Arriving, Staged},
 };
+use crate::driver::Job;
+use crate::observe::Outcome;
 use crate::schema::TableGroup;
 use crate::{HostError, Note, PullAnswer, PullRequest, SqlConn, SqlValue, archive::SegmentRef};
 
@@ -363,6 +365,7 @@ impl Object {
                 conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[MERGE_JOB.into()])?;
                 return Ok(Applied { value: MergeStep::Idle, alarm: self.next_alarm(conn)? });
             }
+            self.job_step(Job::Merge, Outcome::Succeeded);
             if let Some(answer) = pulled {
                 self.store_pull(conn, answer)?;
             }
@@ -415,6 +418,7 @@ impl Object {
                 Some(Blocked::Pull(request)) => MergeStep::Pull(request),
                 Some(Blocked::FeedEnd | Blocked::Member) => {
                     // The `FeedEnd` or the member on its way reschedules the job.
+                    self.job_outcome(Outcome::Deferred);
                     conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[MERGE_JOB.into()])?;
                     MergeStep::Idle
                 }
@@ -424,6 +428,7 @@ impl Object {
                     MergeStep::Done
                 }
             };
+            self.job_items(taken as u64);
             alarm = alarm.or(self.next_alarm(conn)?);
             Ok(Applied { value: step, alarm })
         })

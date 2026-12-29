@@ -40,6 +40,14 @@ on a `Memory` value names the trait: `DomainExt::send`. Inside a function generi
 
 ## Reach a Worker over HTTP
 
+The native HTTP client sends no trace context by default. With its `telemetry` feature,
+`Http::trace_to` opts into client spans and sends the client span's `traceparent` only to
+the named origin. Scheme, host and effective port must match. The client does not follow
+redirects in this mode, even after `timeout` changes. It sends neither baggage nor trace
+context on WebSockets. On a native server, pass `true` to `http::server_span` only for
+a peer authenticated independently of request headers. Missing, repeated or malformed
+parents start new traces.
+
 ```rust snippet="examples/bank/bank-e2e/tests/payments.rs#http-client"
 ```
 
