@@ -93,7 +93,10 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Publish the stage evidence, clear only matching dirtiness and reopen the
   gate with the stage acknowledgement. Recover each receipt after takeover,
   including the terminal receipt.
-- [ ] Use terminal evidence for writer promotion and capacity release.
+- [x] Use the terminal publication receipt for writer promotion and capacity
+  release. Preserve the current head and completed result after the next open.
+- [ ] Recover a second operation from published evidence without the previous
+  journal. Reclaim objects only after their last reference is gone.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
