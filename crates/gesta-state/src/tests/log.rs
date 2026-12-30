@@ -194,6 +194,30 @@ fn history_of_an_unknown_stage_is_empty_and_stores_nothing() {
 }
 
 #[test]
+fn an_existing_stage_keeps_the_last_tied_baseline_and_every_entry_at_the_horizon() {
+    let server = server().with_config(Config::with_history_days(1).unwrap());
+    server.set_now(DAY);
+    let first = token(&server, "first", "n1");
+    assert_eq!(put(&server, first, "r1", "web", b"old").status, 204);
+    assert_eq!(put(&server, first, "r2", "web", b"baseline").status, 204);
+    server.raw("app/test", "DROP INDEX state_log_by_at").unwrap();
+    server.advance(1);
+    assert_eq!(put(&server, first, "r3", "db", b"db").status, 204);
+    assert_eq!(put(&server, first, "r4", "web", b"new").status, 204);
+
+    server.advance(DAY);
+    let second = token(&server, "second", "n2");
+    assert_eq!(delete(&server, second, "r5", "web").status, 204);
+    let (entries, floor) = history(&server);
+    assert_eq!(floor, Some(3));
+    assert_eq!(entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [5, 4, 3, 2]);
+    assert_eq!(rebuild(&entries, 3)["web"].as_slice(), b"baseline");
+    assert_eq!(rebuild(&entries, 4)["web"].as_slice(), b"new");
+    assert!(!rebuild(&entries, 5).contains_key("web"));
+    server.raw("app/test", "DROP INDEX state_log_by_at").unwrap();
+}
+
+#[test]
 fn pruning_removes_at_most_100_entries_per_write() {
     let server = server().with_config(Config::with_history_days(1).unwrap());
     server.set_now(DAY);
@@ -205,7 +229,9 @@ fn pruning_removes_at_most_100_entries_per_write() {
     let mut left = Vec::new();
     for i in 0..3 {
         assert_eq!(put(&server, token, &format!("late{i}"), "web", b"v").status, 204);
-        left.push(history(&server).0.len());
+        let (entries, _) = history(&server);
+        assert_eq!(entries.last().unwrap().seq, [101, 201, 250][i]);
+        left.push(entries.len());
     }
     // 249 superseded entries go 100 a write; the 250th is web's baseline.
     assert_eq!(left, [151, 52, 4]);

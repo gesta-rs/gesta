@@ -257,22 +257,27 @@ const CREATE: [&str; 5] = [
     "CREATE INDEX IF NOT EXISTS state_log_by_fqn ON state_log (fqn, seq)",
 ];
 
+// SQLite breaks ties on the rowid (seq). Since append never decreases at, this is seq order.
+const CREATE_LOG_BY_AT: &str = "CREATE INDEX IF NOT EXISTS state_log_by_at ON state_log (at)";
+
 /// Entries a write prunes: older than the horizon (`?1`), and not needed to rebuild the stage at
 /// any seq inside it. An fqn keeps its newest entry older than the horizon, its baseline,
 /// unless that is a delete with nothing older left: then the fqn is absent either way.
+/// Times never decrease, so if the next entry for this fqn hasn't expired, no later one has.
 const PRUNE: &str = "DELETE FROM state_log WHERE seq IN (
     SELECT o.seq FROM state_log o
     WHERE o.at < ?1 AND (
         o.fqn IS NULL
-        OR EXISTS (
-            SELECT 1 FROM state_log n WHERE n.fqn = o.fqn AND n.seq > o.seq AND n.at < ?1
-        )
+        OR (
+            SELECT n.at FROM state_log n WHERE n.fqn = o.fqn AND n.seq > o.seq
+            ORDER BY n.seq LIMIT 1
+        ) < ?1
         OR (
             o.op IN ('delete', 'delete_outputs')
             AND NOT EXISTS (SELECT 1 FROM state_log x WHERE x.fqn = o.fqn AND x.seq < o.seq)
         )
     )
-    ORDER BY o.seq LIMIT ?2
+    ORDER BY o.at, o.seq LIMIT ?2
 )";
 
 const CLEAR_LEASE: &str = "UPDATE state_meta
@@ -372,6 +377,8 @@ impl<S: Sql + ?Sized> Stage<'_, S> {
             body.expires_at = Some(meta.expires_at);
             return Err(Stop::Answer(Response::error(409, &body)));
         }
+        // Existing stages skip create(). Install the index on the next lease, not on every write.
+        self.sql.exec(CREATE_LOG_BY_AT, &[])?;
         let lease = Lease {
             token: meta.token.saturating_add(1),
             expires_at: self.now.saturating_add(take.ttl_ms),
@@ -791,4 +798,27 @@ fn keyring_summary(body: &[u8]) -> Option<Vec<u8>> {
         .map(str::to_owned)
         .collect();
     serde_json::to_vec(&KeyringSummary { active: active.to_owned(), wrappers }).ok()
+}
+
+#[test]
+fn pruning_seeks_expired_entries_and_their_neighbors_without_sorting() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    for statement in CREATE.into_iter().chain([CREATE_LOG_BY_AT]) {
+        db.execute(statement, []).unwrap();
+    }
+    let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {PRUNE}")).unwrap();
+    let plan = explain
+        .query_map([1, PRUNE_ENTRIES as i64], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(plan.contains("SEARCH o USING INDEX state_log_by_at (at<?)"), "{plan}");
+    for alias in ["n", "x"] {
+        let search = format!("SEARCH {alias} ");
+        let indexed =
+            plan.lines().any(|line| line.starts_with(&search) && line.contains("state_log_by_fqn"));
+        assert!(indexed, "{plan}");
+    }
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 }
