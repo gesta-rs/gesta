@@ -90,8 +90,10 @@ to the external engine repository. Check for intervening changes before implemen
   Recover after takeover before installation, after it and after shadow creation.
 - [x] Apply ownership batches against the pinned previous owners. Persist each
   batch with its cursor and flip the complete shadow under the closed gate.
-- [ ] Publish the stage evidence, clear only matching dirtiness and reopen the
-  gate with the stage acknowledgement. Recover each receipt after takeover.
+- [x] Publish the stage evidence, clear only matching dirtiness and reopen the
+  gate with the stage acknowledgement. Recover each receipt after takeover,
+  including the terminal receipt.
+- [ ] Use terminal evidence for writer promotion and capacity release.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
