@@ -217,6 +217,24 @@ acknowledgement frees the work pool and opening slot. `Registry::completed_opera
 still returns the receipt after the next operation opens. Retrying an old
 release cannot credit the new operation.
 
+## Historical resource reads
+
+Pass the result of `Registry::current_base` to `Registry::pin_resources`.
+The stage compares the head, gate, ownership epoch and dirty set under one
+lock. A changed sample returns `restart`. A visible head still awaiting final
+release returns `incomplete`. A stage allows 64 pins for 60 seconds each.
+
+`Registry::pinned_resource` follows the pinned resource index to the sealed
+record. A later deploy cannot change that read. Call `Registry::unpin_resources`
+when done. After release or expiry the reader must start again.
+
+The memory and local registries queue a superseded head's edges after its
+last reader leaves. `Registry::begin_reclamation` returns one ticket.
+`Registry::release_edge` removes the child only on its last reference and
+queues its outgoing edges in the same transaction. If the reply is lost,
+begin again to recover the ticket and replay the release. Call
+`Registry::acknowledge_reclamation` before taking the next ticket.
+
 These are transaction rules for store implementations. They do not change how the
 legacy CLI deploys resources.
 
