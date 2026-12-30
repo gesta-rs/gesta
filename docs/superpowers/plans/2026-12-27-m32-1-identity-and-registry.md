@@ -101,8 +101,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Retain completed heads for pinned resource reads in memory and on disk.
   Journal each release and replay its effect after restart. Exercise shared
   branch children and identical versions under distinct leaves.
-- [ ] Extend pins to pending publication, dirty pages and retained history.
-  Exercise bounded range reads and cleanup alongside the physical page store.
+- [x] Pin a visible publication before final release. Keep dirty membership by
+  root, page the pinned ids and retain completed heads until a writer-set
+  deadline. Test readers that outlive publication and history expiry.
+- [ ] Exercise bounded resource range reads and cleanup alongside the physical
+  page store. Replace the local registry snapshot with per-object storage.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
