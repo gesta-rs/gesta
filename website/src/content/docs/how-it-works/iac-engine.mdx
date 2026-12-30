@@ -125,6 +125,16 @@ provider what happened. It cannot create the successor until it reopens the
 matching `deleted_prior` record. It then checks absence at the new lookup and
 uses the separate creation dispatch.
 
+After takeover, `Registry::recover_plan` rebuilds the admitted plan from the
+store. Use `FrozenPlan::dispatch_ids` to find its dispatches. For a bound
+copy, `Registry::recover_existing_input` returns the sealed approval and the
+resource, ownership and evidence paths from the published predecessor.
+Recovery does not need the previous operation's journal.
+
+A delete-first replacement keeps the successor approval even before it has
+a journal entry. Reading that approval does not authorize creation. The
+writer must still authenticate the deletion result first.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
