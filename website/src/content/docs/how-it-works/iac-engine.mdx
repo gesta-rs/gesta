@@ -42,6 +42,26 @@ is pending, the successor gets a recovery-only grant for that operation. It can
 repeat the same reservation but cannot add a key or start another operation.
 A reservation alone never authorizes a provider call.
 
+## Ownership and publication
+
+The engine's `ownership` module separates a provisional claim from an active owner.
+The stage checks the parent, type and name. `ClaimIndex` checks the resource id and
+physical instance across stages. If a create loses its reply, the claim stays inactive
+until the stage verifies the observed copy.
+
+An `Owner` lists the current copy first, then any older copies awaiting cleanup.
+Cleanup checks both the policy captured for the copy and the policy in effect now.
+Protection in either refuses cleanup. Otherwise, retention in either keeps the copy.
+
+`Publication` checks a decided manifest against the stage's installation acknowledgement.
+It compares the complete previous owner for each change, including outstanding copies.
+The registry can switch to the new owner set while reads are still blocked. Only a
+matching stage acknowledgement reopens reads. The stage needs that open-gate receipt
+to report completion.
+
+These are transaction rules for store implementations. They do not change how the
+legacy CLI deploys resources.
+
 ## Typed declaration reservations
 
 `DeclarationIndex::plan` matches each declaration under its parent in a pinned stage.
