@@ -170,6 +170,15 @@ verified head, clears the matching dirty set and records the receipt together.
 The gate stays open. After a lost reply, the next writer can read either result
 with `Registry::publication_result`. Replay never advances either counter twice.
 
+`Registry::install_publication` installs the head named by the decision and
+records the stage acknowledgement in the same transaction. A recovery writer
+can inspect that head with `Registry::installed_head`. Current reads stay
+fenced and the dirty set stays intact.
+
+`Registry::begin_ownership` uses the recorded acknowledgement to start an
+invisible set of ownership changes. After a lost reply, repeating the call
+returns the stored cursor without advancing the gate sequence.
+
 `Publication` checks a decided manifest against the stage's installation acknowledgement.
 It compares the complete previous owner for each change, including outstanding copies.
 The registry can switch to the new owner set while reads are still blocked. Only a
