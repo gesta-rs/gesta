@@ -179,11 +179,15 @@ fenced and the dirty set stays intact.
 invisible set of ownership changes. After a lost reply, repeating the call
 returns the stored cursor without advancing the gate sequence.
 
-`Publication` checks a decided manifest against the stage's installation acknowledgement.
-It compares the complete previous owner for each change, including outstanding copies.
-The registry can switch to the new owner set while reads are still blocked. Only a
-matching stage acknowledgement reopens reads. The stage needs that open-gate receipt
-to report completion.
+`Registry::expand_owners` checks each branch against the next pending page.
+`Registry::stage_owners` compares each previous owner with the pinned record,
+including outstanding copies. It commits the changes, the remaining leaf and
+the cursor together. A successor can repeat the last batch with a fresh grant.
+
+`Registry::publish_owners` switches to the new owner set only after the last
+leaf and an exact batch count. Its acknowledgement leaves reads fenced and
+the dirty set intact. Only a matching stage acknowledgement reopens reads.
+The stage needs that open-gate receipt to report completion.
 
 These are transaction rules for store implementations. They do not change how the
 legacy CLI deploys resources.
