@@ -34,7 +34,7 @@ class Bank:
         self.env = env
 
     @contextmanager
-    def run(self, barrier=None):
+    def run(self, barrier=None, *, flush=False):
         command = [self.binary, "serve", "--data", self.data, "--listen", "127.0.0.1:0",
                    "--recorder", "127.0.0.1:0"]
         env = self.env | ({"GESTA_TEST_BARRIER": barrier} if barrier else {})
@@ -58,6 +58,10 @@ class Bank:
                         first = lines.get(timeout=30)
                     else:
                         yield
+                        if flush:
+                            proc.terminate()
+                            if proc.wait(timeout=15):
+                                raise RuntimeError("bank failed during telemetry flush")
                         return
                 if not barrier or first != f"barrier {barrier}":
                     raise RuntimeError(f"bank failed before {barrier}")

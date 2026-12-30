@@ -1,7 +1,7 @@
 use gesta_core::{Address, Joiner, Json, ObjectKind, Plan, StreamId};
 use gesta_host::{
     CompactionStatus, DeadLetter, HostError, LaneChange, ProjectionStatus, Resume, RunStatus,
-    Touched,
+    Touched, observe::Fact,
 };
 
 use super::refused;
@@ -69,7 +69,10 @@ impl Native {
         if !self.stage.allocated(&source)? {
             return Err(HostError::NotStopped { lane });
         }
-        self.tx(&source, |db, object| object.resume_lane(db, &lane, resume, now()))
+        let change = self.tx(&source, |db, object| object.resume_lane(db, &lane, resume, now()))?;
+        self.telemetry
+            .isolate(|| self.telemetry.emit(Fact::transition(&self.model, &change, Some(resume))));
+        Ok(change)
     }
 
     /// Messages this object gave up delivering, oldest first.

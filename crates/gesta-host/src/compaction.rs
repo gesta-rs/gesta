@@ -175,10 +175,33 @@ async fn recall(handlers: &Handlers, model: &Model, recall: &Recall<'_>) -> Resu
 /// first the keeper does not take. A failure counts no attempt: the lane waits, and sends it
 /// again until the keeper takes it.
 pub async fn deliver(handlers: &Handlers, model: &Model, lane: &Lane) -> LaneReport {
+    deliver_observed(handlers, model, lane, crate::observe::unobserved).await
+}
+
+/// Each recall is a separate send. A refusal leaves the suffix unsent.
+#[doc(hidden)]
+pub async fn deliver_observed<F: FnOnce(crate::observe::Outcome)>(
+    handlers: &Handlers,
+    model: &Model,
+    lane: &Lane,
+    mut begin: impl FnMut(usize) -> Option<crate::observe::Scope<F>>,
+) -> LaneReport {
+    use crate::observe::Outcome;
     let mut outcomes = Vec::with_capacity(lane.items.len());
     for item in &lane.items {
         let taken = match Recall::read(&item.message) {
-            Some(next) => recall(handlers, model, &next).await,
+            Some(next) => {
+                let scope = begin(1);
+                let answer = recall(handlers, model, &next).await;
+                if let Some(scope) = scope {
+                    scope.finish(if answer.is_ok() {
+                        Outcome::Succeeded
+                    } else {
+                        Outcome::Unavailable
+                    });
+                }
+                answer
+            }
             None => {
                 Err(KeepError(format!("a {} lane holds a message it cannot send", lane.target)))
             }

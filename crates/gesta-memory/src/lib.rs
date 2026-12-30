@@ -34,7 +34,8 @@ pub use endpoint::{EndpointFaults, FakeEndpoint};
 pub use explore::{Bounds, Explored, Explorer, Failure, Fault, Step, World};
 pub use gesta_host::Limits;
 pub use memory::{
-    Crash, Faults, JournalEntry, Memory, MemoryError, Origin, Settled, SinkEntry, WatchId, Watcher,
+    Crash, Faults, JournalEntry, Memory, MemoryError, Observation, Origin, Settled, SinkEntry,
+    WatchId, Watcher,
 };
 pub use sqlite::SqliteConn;
 pub use story::{Story, Then};

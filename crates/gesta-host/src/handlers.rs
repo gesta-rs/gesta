@@ -293,6 +293,18 @@ fn item(message: &Message) -> Option<Item<'_>> {
 /// projection's batch (one at a time when the lane is [`Lane::narrow`]), in order, stopping at
 /// the first call that fails.
 pub async fn deliver(handlers: &Handlers, model: &Model, lane: &Lane) -> LaneReport {
+    deliver_observed(handlers, model, lane, crate::observe::unobserved).await
+}
+
+/// A dropped event consumes a row but makes no call. Narrow retries each have their own scope.
+#[doc(hidden)]
+pub async fn deliver_observed<F: FnOnce(crate::observe::Outcome)>(
+    handlers: &Handlers,
+    model: &Model,
+    lane: &Lane,
+    mut begin: impl FnMut(usize) -> Option<crate::observe::Scope<F>>,
+) -> LaneReport {
+    use crate::observe::Outcome;
     let Some(projection) = lane.target.strip_prefix("sink:") else {
         return LaneReport::failed(lane, format!("{} is not a sink lane", lane.target), false);
     };
@@ -366,9 +378,17 @@ pub async fn deliver(handlers: &Handlers, model: &Model, lane: &Lane) -> LaneRep
             None if writes.is_empty() => handler.rewrite(projection, &rewrites),
             None => handler.write(projection, &writes),
         };
+        let scope = begin(size);
         let answer = CatchUnwind(call).await.unwrap_or_else(|panic| {
             Err(SinkError::Refused(format!("the handler panicked: {panic}")))
         });
+        if let Some(scope) = scope {
+            scope.finish(match &answer {
+                Ok(()) => Outcome::Succeeded,
+                Err(SinkError::Unavailable(_)) => Outcome::Unavailable,
+                Err(SinkError::Refused(_)) => Outcome::Rejected,
+            });
+        }
         match answer {
             Ok(()) => {
                 outcomes.extend((0..size).map(|_| ItemOutcome::Delivered { note: Note::Applied }));

@@ -36,6 +36,56 @@ pub type Request = hyper::Request<Incoming>;
 pub type Response = hyper::Response<Full<Bytes>>;
 pub type Router<'a> = http::Router<'a, Native>;
 
+/// Start the single server span for an HTTP request under the application's dispatch.
+/// Pass `true` only for an ingress that authenticated the peer independently of headers.
+/// Public, missing, invalid or repeated parents start a fresh trace. No baggage is imported.
+/// Instrument the request future, not the lifetime of an upgraded socket.
+#[cfg(feature = "telemetry")]
+pub fn server_span(headers: &HeaderMap, trusted_peer: bool) -> tracing::Span {
+    use opentelemetry::{Context, trace::TraceContextExt};
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+    let span = tracing::info_span!(target: "gesta", parent: None, "gesta.http",
+        otel.kind = "server", http.response.status_code = tracing::field::Empty);
+    if trusted_peer && let Some(parent) = trace_parent(headers) {
+        let _ = span.set_parent(Context::new().with_remote_span_context(parent));
+    }
+    span
+}
+
+#[cfg(feature = "telemetry")]
+fn trace_parent(headers: &HeaderMap) -> Option<opentelemetry::trace::SpanContext> {
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+    let mut values = headers.get_all("traceparent").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() || value.len() != 55 || value.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut fields = value.split('-');
+    if fields.next()? != "00" {
+        return None;
+    }
+    let trace = fields.next()?;
+    let span = fields.next()?;
+    let flags = fields.next()?;
+    if trace.len() != 32
+        || span.len() != 16
+        || flags.len() != 2
+        || !trace.bytes().chain(span.bytes()).chain(flags.bytes()).all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let context = SpanContext::new(
+        TraceId::from_hex(trace).ok()?,
+        SpanId::from_hex(span).ok()?,
+        TraceFlags::new(u8::from_str_radix(flags, 16).ok()? & 1),
+        true,
+        TraceState::default(),
+    );
+    context.is_valid().then_some(context)
+}
+
 const CONNECTIONS: usize = 256;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 

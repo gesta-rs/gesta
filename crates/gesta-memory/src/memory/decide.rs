@@ -9,7 +9,10 @@ pub(super) use gesta_host::driver::decisions::{ASK, DECIDE};
 use gesta_host::{
     Applied, Attempt, CommandResponse, DecideRequest, DecisionCalls, DecisionPlan, Finished, Hold,
     HostError, InstanceRead, Note, Object, Prepare, PrepareAnswer, ReadAnswer, SealKeys, Sender,
-    SqlConn, Verdict, decision, driver::decisions, projections,
+    SqlConn, Verdict, decision,
+    driver::decisions,
+    observe::{Declared, Fact, Operation, Outcome},
+    projections,
 };
 
 use super::{Continuation, Inner, Memory, ints};
@@ -77,6 +80,14 @@ fn unreachable(object: &str) -> HostError {
 }
 
 impl DecisionCalls for Calls<'_> {
+    fn attempts(&self, count: u32) {
+        self.inner.borrow().record(|_| Fact::Attempts { recovery: false, count });
+    }
+
+    fn prepare_conflict(&self) {
+        self.inner.borrow().record(|_| Fact::PrepareConflict);
+    }
+
     async fn read(&self, object: &str) -> Result<ReadAnswer, HostError> {
         let mut inner = self.inner.borrow_mut();
         let now = inner.clock(object);
@@ -153,6 +164,10 @@ struct Recovery<'a> {
 impl decisions::Recovery for Recovery<'_> {
     // A local crash stops this alarm without returning a storage error.
     type Error = Option<HostError>;
+
+    fn resumed(&mut self) {
+        self.inner.record(|_| Fact::Attempts { recovery: true, count: 1 });
+    }
 
     fn plan<T: 'static>(
         &mut self,
@@ -266,12 +281,26 @@ impl Inner {
     pub(super) fn run_decisions(&mut self, name: &str) -> Result<bool, HostError> {
         let now = self.now;
         let due = self.slot(name)?.tx(|db, o| o.decision_jobs(db, now))?;
+        if !due.decide && !due.ask {
+            return Ok(true);
+        }
         let mut recovery = Recovery { inner: self, name, mode: Mode::Alarm };
-        match projections::ready(decisions::run(&mut recovery, due)) {
+        let result = match projections::ready(decisions::run(&mut recovery, due)) {
             Some(Ok(())) => Ok(true),
             Some(Err(Some(error))) => Err(error),
             _ => Ok(false),
-        }
+        };
+        self.record(|_| Fact::Progress {
+            job: gesta_host::driver::Job::Decisions,
+            elapsed: std::time::Duration::from_millis(self.now.saturating_sub(now)),
+            outcome: match &result {
+                Ok(true) => Outcome::Succeeded,
+                Ok(false) => Outcome::Cancelled,
+                Err(error) => Outcome::error(error),
+            },
+            items: None,
+        });
+        result
     }
 }
 
@@ -293,6 +322,7 @@ impl Inner {
         let held = decision::hold(request, participants, &calls);
         let ended = calls.ended();
         let held = projections::ready(held).unwrap_or_else(|| Err(ended.clone()));
+        calls.attempts(1);
         drop(calls);
         match held? {
             Attempt::Answered(response) => Ok(response),
@@ -357,8 +387,12 @@ impl Memory {
     /// [`HostError::Pending`]: its `decide` job finishes the attempt, and a resend answers the
     /// receipt.
     pub fn decide(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
-        let request = self.admit_decision(request)?;
-        self.decide_admitted(&request, false)
+        self.observed(
+            Operation::Decision,
+            |model| Declared::decision(model, &request.decision),
+            || self.decide_admitted(self.admit_decision(request)?.as_ref(), false),
+            Outcome::command,
+        )
     }
 
     /// The explorer stops after the hold. The primary finishes the attempt in scheduled steps.

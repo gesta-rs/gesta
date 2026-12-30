@@ -4,7 +4,10 @@ use gesta_core::{
     Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Json, Keys, Model, Policy,
     PolicyOf, SendMeta, StreamId, View, ViewOf,
 };
-use gesta_host::{CommandRequest, CommandResponse, HostError};
+use gesta_host::{
+    CommandRequest, CommandResponse, HostError,
+    observe::{Fact, Operation},
+};
 use gesta_memory::{ArchiveFaults, Crash, Faults, JournalEntry, Limits, Memory, Story};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -795,13 +798,14 @@ impl ViewOf<CounterV1> for PerSeq {
 
 #[test]
 fn a_commit_reaching_more_view_keys_than_a_token_lists_gets_a_flagged_token() {
+    use gesta_host::observe::Outcome;
     use gesta_host::{MAX_MARKS, Token};
     let model = Model::builder("Test")
         .aggregate::<CounterV1>(|a| a.handles::<Add>())
         .view::<PerSeq>(|v| v.of::<CounterV1>())
         .build()
         .unwrap();
-    let memory = Memory::new(model);
+    let memory = Memory::new(model).with_observations();
     memory.set_skew(&counter("behind"), -20_000);
     let stream = StreamId::new("Counter", "c");
     let meta = |id: &str| SendMeta { command_id: id.into(), ..SendMeta::default() };
@@ -828,6 +832,32 @@ fn a_commit_reaching_more_view_keys_than_a_token_lists_gets_a_flagged_token() {
     assert!(!read.caught_up);
     assert_eq!(read.snapshot.version, 0);
     assert_eq!(memory.pending().unwrap(), pending, "nothing delivered");
+    let observations = memory.take_observations();
+    let operations: Vec<_> = observations
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Operation { operation, outcome, .. } => Some((operation, outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            (Operation::Record, Outcome::Accepted),
+            (Operation::Record, Outcome::Accepted),
+            (Operation::ReadAfter, Outcome::Overflow),
+        ]
+    );
+    assert_eq!(
+        observations
+            .iter()
+            .filter_map(|r| match r.fact {
+                Fact::Commit { events, .. } => Some(events),
+                _ => None,
+            })
+            .sum::<u64>(),
+        MAX_MARKS as u64 + 4
+    );
     // Nor once everything is delivered: it cannot confirm anything.
     memory.settle().unwrap();
     let read = memory.read_after(&Address::view("PerSeq", "4"), &token).unwrap();
@@ -1395,7 +1425,9 @@ fn dead_letters(memory: &Memory) -> usize {
 
 #[test]
 fn a_state_rev_bump_refolds_an_archived_history_in_bounded_steps() {
-    let memory = archived_counter(Limits { refold_pages: 2, ..small_segments() });
+    use gesta_host::observe::Outcome;
+    let memory =
+        archived_counter(Limits { refold_pages: 2, ..small_segments() }).with_observations();
     memory.upgrade(archived_v2());
 
     // Too long a history to refold within a request: "not yet" until the background refold is
@@ -1403,6 +1435,13 @@ fn a_state_rev_bump_refolds_an_archived_history_in_bounded_steps() {
     let refused = memory.send(&counter("c"), &add("58", 58)).unwrap_err();
     assert!(matches!(refused, HostError::Refolding { through: 0, of: 57 }), "{refused:?}");
     assert_eq!(refused.defer(), Some(gesta_host::REFOLDING_RETRY));
+    let first = memory.take_observations();
+    assert!(first.iter().any(|r| r.fact == Fact::RefoldSchedule { outcome: Outcome::Succeeded }));
+    assert!(first.iter().any(|r| matches!(
+        r.fact,
+        Fact::Operation { operation: Operation::Command, outcome: Outcome::Unavailable, .. }
+    )));
+    assert!(!first.iter().any(|r| matches!(r.fact, Fact::Commit { .. })));
     assert!(matches!(memory.read(&counter("c")), Err(HostError::Refolding { .. })));
 
     let settled = memory.settle().unwrap();
@@ -1420,6 +1459,15 @@ fn a_state_rev_bump_refolds_an_archived_history_in_bounded_steps() {
     let sum = memory.read(&Address::view("Sum", "all")).unwrap();
     assert_eq!((sum.state, sum.version), (tally, 58));
     assert_eq!(dead_letters(&memory), 0);
+    let appended: Vec<_> = memory
+        .take_observations()
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Commit { events, .. } => Some(events),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(appended, [1], "the refolds did not append events");
 }
 
 #[test]

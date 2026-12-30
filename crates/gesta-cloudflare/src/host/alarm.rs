@@ -12,10 +12,15 @@ struct Pass<'a> {
     started: Millis,
     background_start: Millis,
     budget: Millis,
+    phase: &'a mut AlarmPhase,
 }
 
 impl Host {
-    pub(super) async fn run_pass(&self, started: Millis) -> Result<(), Failure> {
+    pub(super) async fn run_pass(
+        &self,
+        started: Millis,
+        phase: &mut AlarmPhase,
+    ) -> Result<(), Failure> {
         let budget = u64::try_from(self.config.drain_budget.as_millis()).unwrap_or(u64::MAX);
         let mut pass = Pass {
             host: self,
@@ -25,6 +30,7 @@ impl Host {
             started,
             background_start: started,
             budget,
+            phase,
         };
         driver::run(&mut pass, self.config.limits.rows_per_lane, budget).await?;
         Ok(())
@@ -45,6 +51,16 @@ impl Store for Pass<'_> {
 }
 
 impl Alarm for Pass<'_> {
+    #[cfg(feature = "local-observe")]
+    fn observing(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "local-observe")]
+    fn lap(&mut self, elapsed: Duration, outcome: Outcome) {
+        emit(Fact::Drain { elapsed, outcome });
+    }
+
     async fn deliver(&mut self, plan: &DrainPlan) -> Vec<LaneReport> {
         join_all(
             plan.lanes
@@ -55,46 +71,11 @@ impl Alarm for Pass<'_> {
     }
 
     fn observed(&mut self, summary: DrainSummary) {
-        let from = self.object.name();
-        for dead in &summary.dead {
-            console_error!(
-                "{from}: dead-lettered a message to {} after {} attempts: {}",
-                dead.target,
-                dead.attempts,
-                dead.error
-            );
-        }
-        for refused in &summary.not_erased {
-            console_error!(
-                "{from}: projection {}'s database refused a batch of rewrite {} and still \
-                     holds what it erases; it is sent again until taken: {}",
-                refused.projection,
-                refused.rewrite,
-                refused.error
-            );
-        }
-        for LaneChange { lane, change } in &summary.changes {
-            match change {
-                Change::BreakerOpened => console_error!(
-                    "{from}: lane {lane}'s breaker opened: nothing more is dead-lettered \
-                         until a batch applies"
-                ),
-                Change::BreakerClosed => console_warn!("{from}: lane {lane}'s breaker closed"),
-                Change::Stopped => console_error!(
-                    "{from}: lane {lane} stopped behind a dead-lettered entry: replay or skip it"
-                ),
-                Change::Resumed => console_warn!("{from}: lane {lane} resumed"),
-                Change::Outage { elapsed } => {
-                    console_error!("{from}: lane {lane} outage: unavailable for {elapsed} ms")
-                }
-                Change::Recovered { elapsed } => {
-                    console_warn!("{from}: lane {lane} recovered after {elapsed} ms")
-                }
-            }
-        }
+        Fact::drain(self.object.model(), &summary, emit);
     }
 
     async fn background(&mut self, job: Job) -> Result<bool, Failure> {
+        *self.phase = AlarmPhase::Background;
         let host = self.host;
         let pages = host.config.limits.refold_pages.max(1);
         let started = self.background_start;
@@ -109,13 +90,11 @@ impl Alarm for Pass<'_> {
                     let Some(lane) = due.into_iter().next() else { break };
                     match driver::local(self, lane, Failure::into_host)? {
                         driver::Local::Ran(LocalStep::Idle) => break,
-                        driver::Local::Failed(Some(dead)) => console_error!(
-                            "{}: dead-lettered a local step for {} after {} attempts: {}",
-                            host.label(),
-                            dead.target,
-                            dead.attempts,
-                            dead.error
-                        ),
+                        #[cfg(not(feature = "local-observe"))]
+                        driver::Local::Failed(Some(_)) => emit(Fact::Entries {
+                            class: gesta_host::observe::EntryClass::Dead,
+                            count: 1,
+                        }),
                         _ => {}
                     }
                 }

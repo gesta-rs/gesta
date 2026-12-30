@@ -240,13 +240,94 @@ fn a_group_made_in_a_call_that_rolls_back_is_gone_and_made_again() {
     assert_eq!(with_lazy(&memory).get("Test.agg:Ledger/a"), Some(&set(&["rewrites"])));
 }
 
+#[test]
+fn timing_a_commit_and_planning_heads_add_no_sql_or_wakes() {
+    use gesta_host::{
+        Object, Row, SqlConn, SqlError, SqlValue,
+        observe::{Fact, Transaction},
+    };
+    use gesta_sqlite::SqliteConn;
+    use std::{cell::Cell, sync::Arc, time::Duration};
+
+    struct Counted {
+        db: SqliteConn,
+        queries: Cell<usize>,
+        sizes: Cell<usize>,
+    }
+    impl SqlConn for Counted {
+        fn query(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, SqlError> {
+            self.queries.set(self.queries.get() + 1);
+            self.db.query(sql, params)
+        }
+        fn database_size(&self) -> Result<u64, SqlError> {
+            self.sizes.set(self.sizes.get() + 1);
+            self.db.database_size()
+        }
+    }
+
+    let run = |enabled: bool| {
+        let source = Object::new(Arc::new(coins::viewed()), coins::pot("a")).unwrap();
+        let db = Counted {
+            db: SqliteConn::open_in_memory().unwrap(),
+            queries: Cell::new(0),
+            sizes: Cell::new(0),
+        };
+        let mut facts = Vec::new();
+        let mut wakes = Vec::new();
+        for _ in 0..2 {
+            let guard = enabled.then(|| Transaction::begin(&source));
+            let before = db.db.total_changes();
+            db.db.begin().unwrap();
+            let result = source.handle(&db, &coins::filling("first", 3), 100).unwrap();
+            db.db.commit().unwrap();
+            wakes.push(result.alarm);
+            if let Some(guard) = guard {
+                guard.finish(db.db.total_changes() != before, None, Duration::ZERO, |fact| {
+                    facts.push(fact)
+                });
+            }
+        }
+        let guard = enabled.then(|| Transaction::begin(&source));
+        let before = db.db.total_changes();
+        db.db.begin().unwrap();
+        let plan = source.plan_drain(&db, 137).unwrap();
+        db.db.commit().unwrap();
+        wakes.push(plan.alarm);
+        if let Some(guard) = guard {
+            guard.finish(db.db.total_changes() != before, None, Duration::ZERO, |fact| {
+                facts.push(fact)
+            });
+            let delays: Vec<_> = facts
+                .iter()
+                .filter_map(|fact| match fact {
+                    Fact::OutboxLateness { delay, .. } => Some(delay.as_millis()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!plan.value.is_empty());
+            assert_eq!(delays, vec![37; plan.value.lanes.len()]);
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|fact| matches!(fact, Fact::Commit { events: 1, bytes: Some(_), .. }))
+                    .count(),
+                1
+            );
+        }
+        (db.queries.get(), db.sizes.get(), db.db.total_changes(), wakes, plan.value)
+    };
+    assert_eq!(run(false), run(true));
+}
+
 /// A table found missing (a write before its group was made: a bug) fails the call that finds
 /// it. The next call creates every table and commits, and memory answers it with `Healed`; the
 /// object then works through commands, deliveries and reads, holding every table, as an object
 /// made before groups did, and creates nothing more.
 #[test]
 fn a_missing_table_is_healed_by_creating_every_table() {
-    let memory = Memory::new(coins::viewed());
+    use gesta_host::observe::{Fact, Warning};
+
+    let memory = Memory::new(coins::viewed()).with_observations();
     coins::fill(&memory, "a", 5);
     memory.settle().unwrap();
     memory.object_query(&coins::pot("a"), "DROP TABLE gesta_receipts").unwrap();
@@ -259,8 +340,15 @@ fn a_missing_table_is_healed_by_creating_every_table() {
         };
         memory.send(&coins::pot("a"), &request)
     };
+    memory.take_observations();
     let error = fill(6).unwrap_err();
     assert!(error.to_string().contains("no such table: gesta_receipts"), "{error}");
+    assert!(
+        !memory
+            .take_observations()
+            .iter()
+            .any(|obs| matches!(obs.fact, Fact::Commit { .. } | Fact::Warning { .. }))
+    );
     match fill(6) {
         Err(HostError::Healed { object, table }) => {
             assert_eq!((object.as_str(), table.as_str()), ("Coins.agg:Pot/a", "gesta_receipts"));
@@ -275,4 +363,22 @@ fn a_missing_table_is_healed_by_creating_every_table() {
     assert_eq!(coins::balance(&memory, "a").0, json!(18));
     assert_eq!(coins::state(&memory, &coins::purse("a")), json!(18));
     assert_eq!(memory.tables().unwrap()["Coins.agg:Pot/a"], every);
+    let observations = memory.take_observations();
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|obs| matches!(
+                obs.fact,
+                Fact::Warning { kind: Warning::RepairedSchema, count: 1 }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|obs| matches!(obs.fact, Fact::Commit { events: 1, .. }))
+            .count(),
+        2
+    );
 }

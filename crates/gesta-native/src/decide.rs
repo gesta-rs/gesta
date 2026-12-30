@@ -10,6 +10,7 @@ use gesta_host::{
     HostError, InstanceRead, Note, Object, Prepare, PrepareAnswer, ReadAnswer, Sender, SqlConn,
     Verdict, decision,
     driver::{Store, decisions},
+    observe::Fact,
     panic_message,
 };
 
@@ -31,6 +32,14 @@ fn primary_error(command_id: &str, error: HostError) -> HostError {
 }
 
 impl DecisionCalls for Calls<'_> {
+    fn attempts(&self, count: u32) {
+        self.host.telemetry.emit(Fact::Attempts { recovery: false, count });
+    }
+
+    fn prepare_conflict(&self) {
+        self.host.telemetry.emit(Fact::PrepareConflict);
+    }
+
     async fn read(&self, name: &str) -> Result<ReadAnswer, HostError> {
         tokio::task::yield_now().await;
         self.host.read_tx(name, |db, object| Ok(object.decision_read(db, now())?.value))
@@ -49,10 +58,25 @@ impl DecisionCalls for Calls<'_> {
     }
 
     async fn prepare(&self, prepare: &Prepare) -> Result<PrepareAnswer, HostError> {
-        tokio::task::yield_now().await;
-        let answer = self
-            .host
-            .tx(&prepare.part.object, |db, object| object.prepare_decision(db, prepare, now()))?;
+        let work = async {
+            tokio::task::yield_now().await;
+            self.host
+                .tx(&prepare.part.object, |db, object| object.prepare_decision(db, prepare, now()))
+        };
+        #[cfg(feature = "telemetry")]
+        let answer = {
+            use gesta_host::observe::Outcome;
+            let span = self.host.telemetry.activity("gesta.decision.prepare");
+            let result = span.during(work).await;
+            span.outcome(match &result {
+                Ok(PrepareAnswer::Prepared) => Outcome::Succeeded,
+                Ok(_) => Outcome::Conflict,
+                Err(error) => Outcome::error(error),
+            });
+            result?
+        };
+        #[cfg(not(feature = "telemetry"))]
+        let answer = work.await?;
         if answer == PrepareAnswer::Prepared {
             barrier("participant-prepared");
         }
@@ -146,6 +170,10 @@ impl Native {
 impl decisions::Recovery for Pass {
     type Error = HostError;
 
+    fn resumed(&mut self) {
+        self.host.telemetry.emit(Fact::Attempts { recovery: true, count: 1 });
+    }
+
     fn plan<T: 'static>(
         &mut self,
         work: impl FnOnce(&dyn SqlConn, &Object, Millis) -> Result<Applied<T>, HostError> + 'static,
@@ -185,7 +213,32 @@ impl decisions::Recovery for Pass {
 impl Pass {
     pub(crate) async fn recover_decisions(&mut self) -> Result<(), HostError> {
         let due = self.transaction(|db, object| object.decision_jobs(db, now()))?;
-        decisions::run(self, due).await
+        if !due.decide && !due.ask {
+            return Ok(());
+        }
+        let Some(start) = self.host.telemetry.start() else {
+            return decisions::run(self, due).await;
+        };
+        use gesta_host::observe::{Outcome, Scope};
+        let host = self.host.clone();
+        #[cfg(feature = "telemetry")]
+        let span = host.telemetry.activity(gesta_host::driver::Job::Decisions.span());
+        let scope = Scope::begin(|outcome| {
+            #[cfg(feature = "telemetry")]
+            span.outcome(outcome);
+            host.telemetry.emit(Fact::Progress {
+                job: gesta_host::driver::Job::Decisions,
+                outcome,
+                elapsed: start.elapsed(),
+                items: None,
+            });
+        });
+        let work = decisions::run(self, due);
+        #[cfg(feature = "telemetry")]
+        let work = span.during(work);
+        let result = work.await;
+        scope.finish(result.as_ref().err().map_or(Outcome::Succeeded, Outcome::error));
+        result
     }
 }
 

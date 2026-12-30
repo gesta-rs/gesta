@@ -19,7 +19,7 @@ Both runners use local state unless you select a [remote store](/infrastructure/
 ## Upgrade a 0.5 deployment
 
 1. Finish any interrupted operation with the release that started it. End that session.
-2. Use Gesta 0.6.0 and `gesta-iac` 0.4.1. Import `DomainWorker`, `COMPATIBILITY_DATE` and
+2. Use Gesta 0.7.0 and `gesta-iac` 0.4.1. Import `DomainWorker`, `COMPATIBILITY_DATE` and
    the model runner from `gesta_deploy_cloudflare`. Keep Cloudflare resources in
    `gesta_iac_cloudflare`. Replace the model markers `D1`, `R2` and `StoreSecret` with
    `Sqlite`, `BlobStore` and `Secret`. Move `Migration` and `migrations!` imports to

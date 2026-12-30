@@ -12,10 +12,11 @@ use gesta_core::bindings::{Binding, Queue as QueueOf, Sqlite};
 use gesta_core::{BindingKind, Dialect, Manifest, RequiredBinding, VaultManifest};
 use gesta_deploy_cloudflare::{DomainGuard, DomainWorker, RotationReader};
 use gesta_iac::{
-    Action, Engine, MemoryStore, Plan, PlanOptions, Secret, Stack, StateStore, StepResult,
+    Action, Engine, MemoryStore, Plan, PlanOptions, Secret, Stack, StateStore, StepResult, Verdict,
 };
 use gesta_iac_cloudflare::{
-    ALIAS_MODULE, Bundle, D1Database, Hyperdrive, Module, Queue, WorkerScript,
+    ALIAS_MODULE, Bundle, D1Database, Hyperdrive, Module, Queue, WorkerLogs, WorkerScript,
+    WorkerTraces,
 };
 use pollster::FutureExt as _;
 use serde_json::{Value as Json, json};
@@ -42,10 +43,13 @@ fn plain() -> WorkerScript {
     .durable_object("DOMAIN", "NewDomain")
 }
 
-fn signed(stack: &mut Stack) {
+fn domain() -> DomainWorker {
     DomainWorker::from_bundle(renamed_manifest(), bundle("NewDomain"))
         .secret("GESTA_TOKEN_KEY", token_key())
-        .add(stack, "api");
+}
+
+fn signed(stack: &mut Stack) {
+    domain().add(stack, "api");
 }
 
 fn downgrade(stack: &mut Stack) {
@@ -56,6 +60,217 @@ fn no_writes_since(world: &World, index: usize) {
     let requests = world.cloud.requests.borrow();
     let sent = &requests[index..];
     assert!(sent.iter().all(|request| request.starts_with("GET ")), "{sent:?}");
+}
+
+fn refusal(result: Result<(Plan, gesta_iac::Report), gesta_iac::Error>) -> String {
+    let error = match result {
+        Err(error) => error.to_string(),
+        Ok((_, report)) => report
+            .steps
+            .into_iter()
+            .find_map(|step| match step.result {
+                StepResult::Failed(error) => Some(error),
+                _ => None,
+            })
+            .expect("unsafe deployment succeeded"),
+    };
+    assert!(!error.contains("outside-sink") && !error.contains(TOKEN_KEY));
+    error
+}
+
+#[test]
+fn active_capture_is_refused_at_plan_time_even_at_zero_sampling() {
+    for signal in ["logs", "traces"] {
+        let world = World::default();
+        let program = |stack: &mut Stack| {
+            let worker = domain().observability(true);
+            if signal == "logs" {
+                worker.logs(WorkerLogs::new(true).sampling_rate(0.0).invocation_logs(false))
+            } else {
+                worker.traces(
+                    WorkerTraces::new(true).sampling_rate(0.0).destinations(["outside-sink"]),
+                )
+            }
+            .add(stack, "api");
+        };
+        let result = run(&guarded(&world), Some(&program));
+        assert!(result.is_err());
+        assert!(refusal(result).contains(signal));
+        no_writes_since(&world, 0);
+    }
+}
+
+#[test]
+fn a_guarded_adoption_refuses_an_export_the_plain_provider_preserves() {
+    // DomainWorker derives names. Use its signing policy on a fixed-name declaration
+    // so --adopt sees the same unmarked Worker as the generic provider test.
+    let mut declaration = Stack::new(stage());
+    signed(&mut declaration);
+    let signed: WorkerScript =
+        serde_json::from_value(declaration.resources()[0].props.clone()).unwrap();
+    let program = |stack: &mut Stack| {
+        let mut worker = plain().name("site").secret("GESTA_TOKEN_KEY", token_key());
+        worker.policy = signed.policy.clone();
+        stack.add("api", worker);
+    };
+    let adopt = PlanOptions { refresh: false, adopt: true };
+    let world = World::default();
+    world.cloud.scripts.borrow_mut().insert("site".into(), Script::exporting());
+    let error = refusal(run_with(&guarded(&world), Some(&program), adopt));
+    assert!(error.contains("traces"));
+    no_writes_since(&world, 0);
+
+    world.cloud.scripts.borrow_mut().get_mut("site").unwrap().observability_fields["traces"]["enabled"] =
+        json!(false);
+    let safe = world.cloud.scripts.borrow()["site"].observability_fields.clone();
+    let (plan, report) = run_with(&guarded(&world), Some(&program), adopt).unwrap();
+    assert_eq!(plan.steps()[0].action, Action::Adopt);
+    assert!(report.succeeded());
+    assert_eq!(world.cloud.observability_patches.get(), 0);
+    assert_eq!(world.cloud.scripts.borrow()["site"].observability_fields, safe);
+    assert!(!deploy(&world, &program).has_changes());
+}
+
+#[test]
+fn a_guarded_adoption_can_disable_inherited_capture_but_not_guess_unreadable_fields() {
+    let world = World::default();
+    let mut declaration = Stack::new(stage());
+    signed(&mut declaration);
+    let signed: WorkerScript =
+        serde_json::from_value(declaration.resources()[0].props.clone()).unwrap();
+    let program = |stack: &mut Stack| {
+        let mut worker = plain().name("site").secret("GESTA_TOKEN_KEY", token_key());
+        worker.policy = signed.policy.clone();
+        stack.add("api", worker.traces(WorkerTraces::new(false)));
+    };
+    let adopt = PlanOptions { refresh: false, adopt: true };
+    for malformed in [
+        json!({"logs": null}),
+        json!({"traces":{"enabled":"false"}}),
+        json!({"logs":{"enabled":false,"destinations":null}}),
+        json!({"logs":{"enabled":false},"issues":{"enabled":true}}),
+    ] {
+        let mut outside = Script::exporting();
+        outside.observability_fields = malformed;
+        world.cloud.scripts.borrow_mut().insert("site".into(), outside);
+        refusal(run_with(&guarded(&world), Some(&program), adopt));
+        no_writes_since(&world, 0);
+    }
+    world.cloud.scripts.borrow_mut().insert("site".into(), Script::exporting());
+    let (_, report) = run_with(&guarded(&world), Some(&program), adopt).unwrap();
+    assert!(report.succeeded());
+    let worker = &world.cloud.scripts.borrow()["site"];
+    assert_eq!(worker.observability_fields["traces"]["enabled"], false);
+    assert_eq!(worker.observability_fields["traces"]["destinations"], json!(["outside-sink"]));
+}
+
+#[test]
+fn a_new_shell_and_a_resumed_upload_both_need_worker_level_evidence() {
+    let world = World::default();
+    world.cloud.before("POST /workers/workers", |cloud| cloud.omit_observability.set(true));
+    refusal(run(&guarded(&world), Some(&signed)));
+    let name = world.cloud.script_named("app-test-api");
+    assert!(deployed_api(&world).version.is_none());
+    world.cloud.omit_observability.set(false);
+    world.cloud.scripts.borrow_mut().get_mut(&name).unwrap().observability_fields =
+        Script::exporting().observability_fields;
+    let start = world.cloud.request_count();
+    assert!(refusal(run(&guarded(&world), Some(&signed))).contains("traces"));
+    no_writes_since(&world, start);
+    assert!(deployed_api(&world).version.is_none());
+}
+
+#[test]
+fn inherited_capture_blocks_drift_refresh_and_an_unrefreshed_update_without_takeover() {
+    for signal in ["logs", "traces"] {
+        let world = World::default();
+        deploy(&world, &signed);
+        let name = world.cloud.script_named("app-test-api");
+        let shell = deployed_api(&world);
+        assert!(shell.observability);
+        assert_eq!(shell.observability_fields["logs"]["enabled"], false);
+        assert_ne!(shell.observability_fields["traces"]["enabled"], true);
+        let mut unsafe_settings = Script::exporting().observability_fields;
+        if signal == "logs" {
+            // No nested switch: the legacy enabled parent turns logs on.
+            unsafe_settings = json!({});
+        }
+        world.cloud.scripts.borrow_mut().get_mut(&name).unwrap().observability_fields =
+            unsafe_settings.clone();
+        let start = world.cloud.request_count();
+        let drift = guarded(&world).drift(&stage(), &[]).block_on().unwrap();
+        let Verdict::Failed(error) = &drift.rows[0].verdict else {
+            panic!("expected unsafe drift")
+        };
+        assert!(error.contains(signal) && !error.contains("outside-sink"));
+        assert!(refusal(run_with(&guarded(&world), Some(&signed), REFRESH)).contains(signal));
+        let changed = |stack: &mut Stack| {
+            domain().compatibility_flag("nodejs_compat").add(stack, "api");
+        };
+        assert!(refusal(run(&guarded(&world), Some(&changed))).contains(signal));
+        no_writes_since(&world, start);
+        assert_eq!(deployed_api(&world).observability_fields, unsafe_settings);
+    }
+}
+
+#[test]
+fn an_explicit_disable_preserves_the_destination_and_is_confirmed_before_upload() {
+    let world = World::default();
+    deploy(&world, &signed);
+    let name = world.cloud.script_named("app-test-api");
+    world.cloud.scripts.borrow_mut().get_mut(&name).unwrap().observability_fields = json!({"logs": {"enabled": true, "destinations": ["outside-sink"], "invocation_logs": true}});
+    let disable = |stack: &mut Stack| {
+        domain().logs(WorkerLogs::new(false)).compatibility_flag("nodejs_compat").add(stack, "api");
+    };
+    let start = world.cloud.request_count();
+    deploy(&world, &disable);
+    let requests = world.cloud.requests.borrow();
+    let sent = &requests[start..];
+    let patch = sent.iter().position(|r| r.starts_with("PATCH ")).unwrap();
+    let upload =
+        sent.iter().position(|r| r.ends_with("/versions") && r.starts_with("POST ")).unwrap();
+    assert!(sent[patch + 1..upload].contains(&format!("GET /workers/workers/{name}")));
+    let settings = deployed_api(&world).observability_fields;
+    assert_eq!(settings["logs"]["enabled"], false);
+    assert_eq!(settings["logs"]["destinations"], json!(["outside-sink"]));
+    assert_eq!(settings["logs"]["invocation_logs"], true);
+}
+
+#[test]
+fn a_lost_disable_answer_requires_confirmation_before_domain_code_can_be_uploaded() {
+    let world = World::default();
+    deploy(&world, &signed);
+    let name = world.cloud.script_named("app-test-api");
+    let original = deployed_api(&world).number;
+    world.cloud.scripts.borrow_mut().get_mut(&name).unwrap().observability_fields =
+        Script::exporting().observability_fields;
+    let disable = |stack: &mut Stack| {
+        domain()
+            .logs(WorkerLogs::new(false))
+            .traces(WorkerTraces::new(false))
+            .compatibility_flag("nodejs_compat")
+            .add(stack, "api");
+    };
+    world.cloud.fail_on("PATCH /workers/workers/", When::After);
+    world.cloud.before("PATCH /workers/workers/", |cloud| cloud.omit_observability.set(true));
+    refusal(run(&guarded(&world), Some(&disable)));
+    let patched = deployed_api(&world);
+    assert_eq!(patched.number, original);
+    assert_eq!(patched.observability_fields["traces"]["enabled"], false);
+    assert_eq!(patched.observability_fields["traces"]["destinations"], json!(["outside-sink"]));
+    assert_eq!(patched.observability_fields["traces"]["head_sampling_rate"], 0.25);
+
+    let start = world.cloud.request_count();
+    refusal(run(&guarded(&world), Some(&disable)));
+    no_writes_since(&world, start);
+    world.cloud.omit_observability.set(false);
+    deploy(&world, &disable);
+    let deployed = deployed_api(&world);
+    assert_eq!(deployed.number, original + 1);
+    assert_eq!(deployed.observability_fields, patched.observability_fields);
+    assert_eq!(world.cloud.observability_patches.get(), 1);
+    assert!(!deploy(&world, &disable).has_changes());
+    assert_eq!(guarded(&world).drift(&stage(), &[]).block_on().unwrap().exit_code(), 0);
 }
 
 #[test]

@@ -26,7 +26,7 @@ use tokio_postgres::{
     Client, Config, Row,
     types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked},
 };
-use worker::{Delay, Env, console_warn, postgres_tls::PassthroughTls};
+use worker::{Delay, Env, postgres_tls::PassthroughTls};
 
 /// How long [`query`] waits to connect, and then for its rows.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,9 +57,20 @@ pub(crate) async fn apply_lane(
     schema: &Schema<'_>,
     lane: &Lane,
     timeout: Duration,
+    #[cfg(feature = "local-observe")] observed: gesta_host::observe::Lane,
 ) -> LaneReport {
     let db = Pg { env, name, timeout, client: RefCell::new(None), lost: Cell::new(false) };
-    projections::apply_lane(&db, schema, lane).await
+    #[cfg(not(feature = "local-observe"))]
+    {
+        projections::apply_lane(&db, schema, lane).await
+    }
+    #[cfg(feature = "local-observe")]
+    {
+        projections::apply_lane_observed(&db, schema, lane, |entries| {
+            Some(crate::observe::send(observed, entries))
+        })
+        .await
+    }
 }
 
 struct Pg<'a> {
@@ -136,8 +147,8 @@ async fn connect(env: &Env, name: &str) -> Result<Client, String> {
     let (client, connection) =
         config.connect_raw(socket, PassthroughTls).await.map_err(|e| format!("signing in: {e}"))?;
     worker::wasm_bindgen_futures::spawn_local(async move {
-        if let Err(error) = connection.await {
-            console_warn!("gesta: a Postgres connection ended: {error}");
+        if connection.await.is_err() {
+            crate::console::error("gesta.postgres.disconnected");
         }
     });
     Ok(client)

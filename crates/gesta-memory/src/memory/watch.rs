@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
-use gesta_core::{Address, ObjectKind};
+use gesta_core::{Address, Millis, ObjectKind};
 use gesta_host::driver::{
     earliest,
     watch::{Channel, Fetch, Replay, dispatch},
 };
+use gesta_host::observe::{CloseReason, Declared, Fact, Operation, Outcome};
 use gesta_host::watch::{
     self as host_watch, Cursor, FAILED, Frame, LOST, Mode, PING, PONG, Pass, RECONNECT, Reader,
     Socket, UNSUPPORTED, UNSUPPORTED_REASON,
@@ -19,7 +21,9 @@ use gesta_host::{
     Applied, Archive, HistoryEntry, HostError, Object, Token, panic_message, projections,
 };
 
-use super::{Inner, MAX_ALARMS, Memory, MemoryError, Slot};
+use super::{
+    Inner, MAX_ALARMS, Memory, MemoryError, Observation, Records, Slot, observations::Failure,
+};
 use crate::SqliteConn;
 
 /// A socket an object holds: its attachment, the frames sent and not yet read, and how it
@@ -29,6 +33,41 @@ pub(super) struct Sock {
     socket: Socket,
     sent: VecDeque<Frame>,
     closed: Option<(u16, String)>,
+    replay: Option<Millis>,
+}
+
+#[derive(Clone, Copy)]
+struct Signals<'a> {
+    records: Option<&'a Records>,
+    at: Millis,
+}
+
+impl Signals<'_> {
+    fn replay(self, sock: &mut Sock, outcome: Outcome) {
+        if let Some(start) = sock.replay.take()
+            && let Some(records) = self.records
+        {
+            let elapsed = Duration::from_millis(self.at.saturating_sub(start));
+            records
+                .borrow_mut()
+                .push(Observation { at: self.at, fact: Fact::WatchReplay { outcome, elapsed } });
+        }
+    }
+
+    fn close(self, sock: &mut Sock, reason: CloseReason) {
+        if sock.closed.is_none()
+            && let Some(records) = self.records
+        {
+            self.replay(
+                sock,
+                match reason {
+                    CloseReason::Client | CloseReason::Reauthorize => Outcome::Cancelled,
+                    _ => Outcome::Failed,
+                },
+            );
+            records.borrow_mut().push(Observation { at: self.at, fact: Fact::WatchClose(reason) });
+        }
+    }
 }
 
 /// What a pass sent: the attachments to write next, and the segments sockets wait on.
@@ -42,6 +81,7 @@ struct Sent {
 struct Out<'a> {
     sock: &'a mut Sock,
     attach: &'a mut Vec<(u64, Socket)>,
+    signals: Signals<'a>,
 }
 
 impl Channel for Out<'_> {
@@ -58,16 +98,22 @@ impl Channel for Out<'_> {
     }
 
     fn close(&mut self, code: u16, reason: &str) {
+        self.signals.close(self.sock, CloseReason::watch(code));
         self.sock.closed = Some((code, reason.to_string()));
     }
 }
 
 impl Sent {
-    fn send<'a>(sockets: impl Iterator<Item = &'a mut Sock>, pass: Pass, fetch: bool) -> Self {
+    fn send<'a>(
+        sockets: impl Iterator<Item = &'a mut Sock>,
+        pass: Pass,
+        fetch: bool,
+        signals: Signals<'_>,
+    ) -> Self {
         let again = if fetch { Replay::behind(&pass) } else { pass.again };
         let mut sent = Self { again, ..Self::default() };
         for (sock, push) in sockets.zip(pass.pushes) {
-            let mut out = Out { sock, attach: &mut sent.attach };
+            let mut out = Out { sock, attach: &mut sent.attach, signals };
             let Ok(segment) = dispatch(&mut out, push);
             if fetch && let Some(segment) = segment {
                 let fetch = Fetch { socket: sock.socket.clone(), segment };
@@ -123,6 +169,8 @@ impl Slot {
     /// Drop every socket's connection, as a build that no longer hosts the object does.
     pub(super) fn drop_connections(&mut self) {
         for sock in &mut self.sockets {
+            Signals { records: self.observations.as_ref(), at: self.wall }
+                .close(sock, CloseReason::Failure);
             sock.closed.get_or_insert_with(|| (LOST, String::new()));
         }
     }
@@ -151,14 +199,16 @@ impl Slot {
         } else {
             self.read(|db, object| object.watch_plan(db, &sockets, now))
         };
+        let signals = Signals { records: self.observations.as_ref(), at: self.wall };
         let open = self.sockets.iter_mut().filter(|sock| sock.closed.is_none());
         match planned {
             Ok(pass) => {
                 self.watch_at = pass.deadline;
-                Sent::send(open, pass, fetch)
+                Sent::send(open, pass, fetch, signals)
             }
             Err(error) => {
                 for sock in open {
+                    signals.close(sock, CloseReason::Failure);
                     sock.closed = Some((FAILED, error.to_string()));
                 }
                 Sent::default()
@@ -170,6 +220,10 @@ impl Slot {
         for (id, socket) in attach {
             if let Some(sock) = self.sockets.iter_mut().find(|sock| sock.id == id) {
                 sock.socket = socket;
+                if sock.socket.live {
+                    Signals { records: self.observations.as_ref(), at: self.wall }
+                        .replay(sock, Outcome::Succeeded);
+                }
             }
         }
     }
@@ -184,7 +238,12 @@ impl Slot {
         let pass =
             self.read(|db, object| fetch.resume(db, object, &current, Some(bytes), now)).ok()?;
         let sockets = self.sockets.iter_mut().filter(|sock| sock.id == id);
-        Some(Sent::send(sockets, pass, false))
+        Some(Sent::send(
+            sockets,
+            pass,
+            false,
+            Signals { records: self.observations.as_ref(), at: self.wall },
+        ))
     }
 
     fn arm_watch(&mut self, replay: Replay) {
@@ -198,8 +257,7 @@ impl Slot {
         &mut self,
         f: impl FnOnce(&SqliteConn, &Object) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        let value = super::transaction(&self.db, |db| f(db, &self.object))
-            .inspect_err(|error| self.object.rolled_back(error))?;
+        let value = self.commit(|db, object| f(db, object).map(Applied::new))?.value;
         match self.object.take_healed() {
             Some(table) => Err(HostError::Healed {
                 object: self.object.name().to_string(),
@@ -221,32 +279,43 @@ impl Inner {
     /// The alarm's watch step: a pass (its sends, then its attachments, a step each), then each
     /// segment a socket waits on, fetched (a step) and paged (its sends, then its attachment,
     /// a step each).
-    pub(super) fn run_watch(&mut self, name: &str) -> Result<(), HostError> {
+    pub(super) fn run_watch(&mut self, name: &str) -> Result<bool, HostError> {
         let slot = self.slot(name)?;
         if !slot.watched() {
             slot.watch_at = None;
-            return Ok(());
+            return Ok(true);
         }
         let Some(sent) = self.step(name, |inner| Ok(inner.slot(name)?.send_watches(true)))? else {
-            return Ok(());
+            return Ok(false);
         };
         let Sent { attach, fetches, again } = sent;
         let mut replay = Replay::new(again);
         if self.step(name, |inner| inner.slot(name).map(|slot| slot.attach(attach)))?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         for (id, fetch) in fetches {
             let read = self.step(name, |inner| {
-                Ok(projections::ready(inner.archive.get(&fetch.segment.key)))
+                let start = inner.now;
+                let read = projections::ready(inner.archive.get(&fetch.segment.key));
+                inner.record(|_| {
+                    let found = matches!(read, Some(Ok(Some(_))));
+                    Fact::Progress {
+                        job: gesta_host::driver::Job::Watch,
+                        outcome: if found { Outcome::Succeeded } else { Outcome::Unavailable },
+                        elapsed: Duration::from_millis(inner.now.saturating_sub(start)),
+                        items: found.then_some(1),
+                    }
+                });
+                Ok(read)
             })?;
-            let Some(read) = read else { return Ok(()) };
+            let Some(read) = read else { return Ok(false) };
             let Some(Some(bytes)) = read.and_then(Result::ok) else {
                 replay.failed();
                 continue;
             };
             let sent =
                 self.step(name, |inner| Ok(inner.slot(name)?.send_segment(id, &fetch, &bytes)))?;
-            let Some(sent) = sent else { return Ok(()) };
+            let Some(sent) = sent else { return Ok(false) };
             let Some(sent) = sent else {
                 replay.failed();
                 continue;
@@ -258,11 +327,11 @@ impl Inner {
                 .step(name, |inner| inner.slot(name).map(|slot| slot.attach(sent.attach)))?
                 .is_none()
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         self.slot(name)?.arm_watch(replay);
-        Ok(())
+        Ok(true)
     }
 
     /// Open a socket on `target`'s object, or on one of its relays (each in turn), after waiting
@@ -275,6 +344,50 @@ impl Inner {
         cursor: Option<Cursor>,
         after: Option<&Token>,
     ) -> Result<(String, u64), MemoryError> {
+        let start = self.now;
+        let id = self.next_socket;
+        let (name, slot, socket) = match self.reserve_watch(target, mode, cursor, after) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.record(|model| Fact::Operation {
+                    operation: Operation::Watch,
+                    target: Declared::target(model, target),
+                    outcome: error.outcome(),
+                    elapsed: Duration::from_millis(self.now.saturating_sub(start)),
+                });
+                return Err(error);
+            }
+        };
+        if let Some(records) = &slot.observations {
+            records.borrow_mut().push(Observation {
+                at: slot.wall,
+                fact: Fact::Operation {
+                    operation: Operation::Watch,
+                    target: Declared::target(&slot.model, target),
+                    outcome: Outcome::Accepted,
+                    elapsed: Duration::from_millis(slot.wall.saturating_sub(start)),
+                },
+            });
+        }
+        let replay = (mode == Mode::Events && slot.observations.is_some()).then_some(slot.wall);
+        slot.sockets.push(Sock { id, socket, sent: VecDeque::new(), closed: None, replay });
+        if slot.object.address().kind != ObjectKind::Relay {
+            slot.record_point();
+        }
+        slot.push_watches();
+        Ok((name, id))
+    }
+
+    fn reserve_watch(
+        &mut self,
+        target: &Address,
+        mode: Mode,
+        cursor: Option<Cursor>,
+        after: Option<&Token>,
+    ) -> Result<(String, &mut Slot, Socket), MemoryError> {
+        let verified =
+            after.map(|token| self.token_keys.verify(self.model.name(), token)).transpose()?;
+        let after = verified.as_ref();
         let id = self.next_socket;
         self.next_socket += 1;
         let key = self.model.object_name(target);
@@ -291,9 +404,7 @@ impl Inner {
             let slot = self.slot(&name)?;
             let socket =
                 slot.object.relay_open(cursor, caught_up, slot.open_sockets(), slot.wall)?;
-            slot.sockets.push(Sock { id, socket, sent: VecDeque::new(), closed: None });
-            slot.push_watches();
-            return Ok((name, id));
+            return Ok((name, slot, socket));
         }
         self.slot(&key)?.object.watch_check(mode, cursor, after.is_some())?;
         let caught_up = match after {
@@ -309,10 +420,7 @@ impl Inner {
         let socket = slot.tx(|db, object| {
             object.watch_open(db, mode, cursor, caught_up, open, now).map(Applied::new)
         })?;
-        slot.sockets.push(Sock { id, socket, sent: VecDeque::new(), closed: None });
-        slot.record_point();
-        slot.push_watches();
-        Ok((key, id))
+        Ok((key, slot, socket))
     }
 
     fn sock(&mut self, name: &str, id: u64) -> Option<&mut Sock> {
@@ -336,10 +444,18 @@ impl Inner {
         }
     }
 
-    fn drop_socket(&mut self, name: &str, id: u64) {
+    fn drop_socket(&mut self, name: &str, id: u64, reason: CloseReason) {
+        let signals = Signals { records: self.observations.as_ref(), at: self.now };
         for slots in [&mut self.objects, &mut self.orphans] {
             if let Some(slot) = slots.get_mut(name) {
-                slot.sockets.retain(|sock| sock.id != id);
+                slot.sockets.retain_mut(|sock| {
+                    if sock.id == id {
+                        signals.close(sock, reason);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
     }
@@ -367,9 +483,8 @@ impl Memory {
         cursor: Option<Cursor>,
         after: Option<&Token>,
     ) -> Result<Watcher<'_>, MemoryError> {
-        let after = after.map(|token| self.verify_token(token)).transpose()?;
         let mut inner = self.inner.borrow_mut();
-        let (name, id) = inner.open_watch(target, mode, cursor, after.as_ref())?;
+        let (name, id) = inner.open_watch(target, mode, cursor, after)?;
         Ok(Watcher {
             memory: self,
             target: target.clone(),
@@ -412,7 +527,7 @@ impl Watcher<'_> {
                     }
                 }
                 Taken::Closed(code, reason) => {
-                    inner.drop_socket(&self.name, id);
+                    inner.drop_socket(&self.name, id, CloseReason::watch(code));
                     self.id = None;
                     self.closed = Some((code, reason));
                     return Ok(None);
@@ -447,7 +562,7 @@ impl Watcher<'_> {
             return Some(PONG.to_string());
         }
         if let Some(id) = self.id.take() {
-            self.memory.inner.borrow_mut().drop_socket(&self.name, id);
+            self.memory.inner.borrow_mut().drop_socket(&self.name, id, CloseReason::Client);
         }
         self.closed = Some((UNSUPPORTED, UNSUPPORTED_REASON.to_string()));
         None
@@ -456,7 +571,7 @@ impl Watcher<'_> {
     /// Drop the connection, as a lost network does; frames not yet read are lost.
     pub fn disconnect(&mut self) {
         if let Some(id) = self.id.take() {
-            self.memory.inner.borrow_mut().drop_socket(&self.name, id);
+            self.memory.inner.borrow_mut().drop_socket(&self.name, id, CloseReason::Failure);
             self.closed = Some((LOST, String::new()));
         }
     }
@@ -526,7 +641,7 @@ impl Drop for Watcher<'_> {
         if let Some(id) = self.id.take()
             && let Ok(mut inner) = self.memory.inner.try_borrow_mut()
         {
-            inner.drop_socket(&self.name, id);
+            inner.drop_socket(&self.name, id, CloseReason::Client);
         }
     }
 }
@@ -574,7 +689,7 @@ impl Inner {
                     Taken::Closed(code, reason) => {
                         held.id = None;
                         held.closed = Some((code, reason));
-                        self.drop_socket(&name, id);
+                        self.drop_socket(&name, id, CloseReason::watch(code));
                         break;
                     }
                     Taken::Nothing => break,
@@ -697,7 +812,7 @@ impl Memory {
         let (name, id) = (held.at.clone(), held.id.take());
         held.closed = Some((LOST, String::new()));
         if let Some(id) = id {
-            inner.drop_socket(&name, id);
+            inner.drop_socket(&name, id, CloseReason::Failure);
         }
     }
 

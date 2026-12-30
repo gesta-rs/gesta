@@ -41,6 +41,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Ok(client) => client,
         Err(error) => return Response::error(error.to_string(), 500),
     };
+    #[cfg(feature = "local-observe")]
+    if req.path() == "/_test/observations" && req.method() == worker::Method::Post {
+        return observations(&client).await;
+    }
     if req.path() == "/id" {
         return object_id(&client, &req);
     }
@@ -69,6 +73,60 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .projection_reads(|_, _, streams| streams.iter().all(|s| !s.id.ends_with(":hidden")))
         .serve(req)
         .await
+}
+
+/// Run in an otherwise idle local isolate, where the front and objects share the wasm instance.
+/// Return only checks, never the diagnostic buffer.
+#[cfg(feature = "local-observe")]
+async fn observations(client: &Client) -> Result<Response> {
+    use gesta_cloudflare::{DomainExt, Sent, take_local_observations};
+    use gesta_host::observe::{EntryClass, Fact, Operation, Outcome};
+
+    let id = format!("probe-{}", worker::Date::now().as_millis());
+    let credit = fixture::Credit { amount: 1, mirror: false, of: None };
+    take_local_observations();
+    let first = client.send::<fixture::Ledger, _>(&id, &credit, "one").await;
+    let second = client.send::<fixture::Ledger, _>(&id, &credit, "one").await;
+    let caught_up = if let Ok(Sent::Accepted { receipt, .. }) = &first
+        && let Ok(token) = gesta_host::Token::decode(&receipt.token)
+    {
+        client.handled::<fixture::Recorded>(&token).await.is_ok_and(|answer| answer.caught_up)
+    } else {
+        false
+    };
+    let (facts, lost) = take_local_observations();
+    let mut commands = facts.iter().filter_map(|fact| match fact {
+        Fact::Operation { operation: Operation::Command, outcome, .. } => Some(*outcome),
+        _ => None,
+    });
+    let events: u64 = facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Commit { events, .. } => Some(*events),
+            _ => None,
+        })
+        .sum();
+    Response::from_json(&serde_json::json!({
+        "accepted": matches!(first, Ok(Sent::Accepted { receipt, .. }) if !receipt.duplicate),
+        "duplicate": matches!(second, Ok(Sent::Accepted { receipt, .. }) if receipt.duplicate),
+        "one_append": events == 1,
+        "caught_up": caught_up && facts.iter().any(|fact| matches!(fact, Fact::Operation {
+            operation: Operation::Projected, outcome: Outcome::CaughtUp, ..
+        })),
+        "sent_batch": facts.iter().any(|fact| matches!(fact, Fact::Send {
+            lane, entries: 1, outcome: Outcome::Succeeded, ..
+        } if lane.projection.is_some_and(|name| name.name() == "Recorded"))),
+        "acknowledged": facts.iter().any(|fact| matches!(fact, Fact::Entries {
+            class: EntryClass::Delivered, count: 1..,
+        })),
+        "completed_lap": facts.iter().any(|fact| matches!(fact, Fact::Drain {
+            outcome: Outcome::Succeeded, ..
+        })),
+        "two_commands": commands.next() == Some(Outcome::Accepted)
+            && commands.next() == Some(Outcome::Duplicate) && commands.next().is_none(),
+        "wrote_rows": facts.iter().any(|fact| matches!(fact, Fact::WorkerRows { rows, .. } if *rows > 0)),
+        "complete": lost == 0,
+    }))
 }
 
 /// `GET /pg/balances?ledger=`: the ledger's row of [`fixture::Balances`] in Postgres, or `null`.

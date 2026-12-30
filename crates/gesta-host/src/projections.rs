@@ -290,13 +290,22 @@ pub async fn run<D: Database>(
     schema: &Schema<'_>,
     statements: Vec<Statement>,
 ) -> Result<Vec<Vec<Json>>, DbError> {
-    match db.batch(statements.clone()).await {
+    run_observed(db, schema, statements, || crate::observe::unobserved(0)).await
+}
+
+async fn run_observed<F: FnOnce(crate::observe::Outcome)>(
+    db: &impl Database,
+    schema: &Schema<'_>,
+    statements: Vec<Statement>,
+    mut begin: impl FnMut() -> Option<crate::observe::Scope<F>>,
+) -> Result<Vec<Vec<Json>>, DbError> {
+    match write_batch(db, statements.clone(), begin()).await {
         Err(error) if error.kind == DbErrorKind::MissingTable => {
             db.batch(schema.setup_statements()).await.map_err(|setup| match setup.kind {
                 DbErrorKind::Unreachable => setup,
                 _ => DbError::new(DbErrorKind::Refused, format!("{error}; setting up: {setup}")),
             })?;
-            db.batch(statements).await.map_err(|again| match again.kind {
+            write_batch(db, statements, begin()).await.map_err(|again| match again.kind {
                 DbErrorKind::MissingTable => DbError::new(DbErrorKind::Refused, again.message),
                 _ => again,
             })
@@ -396,6 +405,17 @@ pub(crate) fn item(projection: &str, seq: u64, source: &StreamId) -> String {
 
 /// Apply a `d1:` or `pg:` lane's items to `db`, in order.
 pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
+    apply_lane_observed(db, schema, lane, crate::observe::unobserved).await
+}
+
+/// Count the initial batch and each fallback write, not setup or checkpoint reads.
+#[doc(hidden)]
+pub async fn apply_lane_observed<D: Database, F: FnOnce(crate::observe::Outcome)>(
+    db: &D,
+    schema: &Schema<'_>,
+    lane: &Lane,
+    mut begin: impl FnMut(usize) -> Option<crate::observe::Scope<F>>,
+) -> LaneReport {
     let mut items = Vec::with_capacity(lane.items.len());
     for item in &lane.items {
         items.push(match &item.message {
@@ -424,7 +444,12 @@ pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -
         });
     }
     let applied = |n: usize| (0..n).map(|_| ItemOutcome::Delivered { note: Note::Applied });
-    let first = match run(db, schema, transaction(schema, &items)).await {
+    if items.is_empty() {
+        return LaneReport::from_outcomes(lane, &[]);
+    }
+    let first = match run_observed(db, schema, transaction(schema, &items), || begin(items.len()))
+        .await
+    {
         Ok(_) => return LaneReport::from_outcomes(lane, &applied(items.len()).collect::<Vec<_>>()),
         Err(error) if error.kind == DbErrorKind::Unreachable => {
             return LaneReport::unavailable(lane, error.message);
@@ -448,7 +473,7 @@ pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -
             outcomes.push(ItemOutcome::Delivered { note: Note::Duplicate });
             continue;
         }
-        match run(db, schema, transaction(schema, [item])).await {
+        match run_observed(db, schema, transaction(schema, [item]), || begin(1)).await {
             Ok(_) => outcomes.push(ItemOutcome::Delivered { note: Note::Applied }),
             // Applied already: the event's batch, or the rewrite's (by its handler, or by the
             // event's batch projected again).
@@ -476,6 +501,26 @@ pub async fn apply_lane<D: Database>(db: &D, schema: &Schema<'_>, lane: &Lane) -
         }
     }
     LaneReport::from_outcomes(lane, &outcomes)
+}
+
+async fn write_batch(
+    db: &impl Database,
+    statements: Vec<Statement>,
+    scope: Option<crate::observe::Scope<impl FnOnce(crate::observe::Outcome)>>,
+) -> Result<Vec<Vec<Json>>, DbError> {
+    use crate::observe::Outcome;
+    let answer = db.batch(statements).await;
+    if let Some(scope) = scope {
+        scope.finish(match answer.as_ref().err().map(|e| e.kind) {
+            None => Outcome::Succeeded,
+            Some(DbErrorKind::Unreachable) => Outcome::Unavailable,
+            Some(DbErrorKind::Waiting) => Outcome::Deferred,
+            Some(DbErrorKind::MissingTable) => Outcome::Failed,
+            Some(DbErrorKind::Fence | DbErrorKind::RewriteFence) => Outcome::Duplicate,
+            Some(_) => Outcome::Rejected,
+        });
+    }
+    answer
 }
 
 async fn checkpoints<'a, D: Database>(

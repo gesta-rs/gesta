@@ -12,6 +12,7 @@ use gesta_core::{
 use gesta_host::{
     CommandRequest, CommandResponse, DecisionPlan, Finished, Hold, HostError, InstanceRead, Limits,
     Object, PrepareAnswer, ReadAnswer, Receipt, SealKeys, Sender, Token, TokenKeys, Verdict,
+    observe::{Fact, Operation, Outcome, Warning},
 };
 use gesta_memory::{Bounds, Crash, Explorer, JournalEntry, Memory, SqliteConn, Story, World};
 use serde_json::json;
@@ -272,6 +273,7 @@ fn a_held_instance_is_not_rolled_up() {
 fn the_primarys_decide_job_finishes_an_attempt_its_request_left() {
     let memory = memory();
     fill(&memory, "a", 10);
+    let memory = memory.with_observations();
     crashing(&memory, HOLD, Crash::After);
     memory.decide(&shift("m-1", "a", &["b"], 4)).expect_err("the request died");
 
@@ -283,6 +285,36 @@ fn the_primarys_decide_job_finishes_an_attempt_its_request_left() {
     let receipt = accepted(memory.decide(&shift("m-1", "a", &["b"], 4)));
     assert!(receipt.duplicate);
     assert_eq!(receipt.reply, json!([6, 4]));
+    let facts = memory.take_observations();
+    let attempts: Vec<_> = facts
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Attempts { recovery, count } => Some((recovery, count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, [(false, 1), (true, 1), (false, 1)]);
+    let recovered = facts.iter().filter_map(|r| match r.fact {
+        Fact::Progress { job: gesta_host::driver::Job::Decisions, outcome, .. } => Some(outcome),
+        _ => None,
+    });
+    assert!(recovered.eq([Outcome::Succeeded]));
+    let requests: Vec<_> = facts
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Operation { operation: Operation::Decision, outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, [Outcome::Pending, Outcome::Duplicate]);
+    let appends: Vec<_> = facts
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Commit { events, .. } if events > 0 => Some(events),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(appends, [1, 1]);
 }
 
 #[test]
@@ -465,7 +497,7 @@ fn crashes_before_and_after_every_step_converge_to_the_uncrashed_result() {
 
 #[test]
 fn a_participant_whose_version_moved_since_the_read_aborts_the_attempt_and_a_resend_retries() {
-    let memory = memory();
+    let memory = memory().with_observations();
     fill(&memory, "a", 10);
     crashing(&memory, HOLD, Crash::After);
     memory.decide(&shift("m-1", "a", &["b"], 4)).expect_err("the request died");
@@ -475,6 +507,10 @@ fn a_participant_whose_version_moved_since_the_read_aborts_the_attempt_and_a_res
     memory.settle().expect("settle");
 
     assert_eq!(held(&memory), (0, 0), "b's prepare conflicted and the job aborted");
+    assert_eq!(
+        memory.take_observations().iter().filter(|r| r.fact == Fact::PrepareConflict).count(),
+        1
+    );
     assert_eq!(balance(&memory, "a"), (json!(10), 1));
     assert_eq!(balance(&memory, "b"), (json!(7), 1));
     let receipt = accepted(memory.decide(&shift("m-1", "a", &["b"], 4)));
@@ -486,7 +522,7 @@ fn a_participant_whose_version_moved_since_the_read_aborts_the_attempt_and_a_res
 /// must not refuse what was decided. The journal says so.
 #[test]
 fn a_participants_part_is_recorded_past_the_commit_cap_with_a_warning() {
-    let memory = memory();
+    let memory = memory().with_observations();
     fill(&memory, "a", 200);
     accepted(memory.decide(&scatter("m-1", "a", "b", 200)));
     // The primary has committed; `b` has its intent. Now nothing may grow an object.
@@ -503,6 +539,15 @@ fn a_participants_part_is_recorded_past_the_commit_cap_with_a_warning() {
         })
         .collect();
     assert_eq!(warned, [("Coins.agg:Pot/b".to_string(), 1)]);
+    let warnings: Vec<_> = memory
+        .take_observations()
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Warning { kind, count } => Some((kind, count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings, [(Warning::OversizedParts, 1)]);
     assert_eq!(held(&memory), (0, 0));
 }
 

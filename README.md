@@ -11,8 +11,9 @@ The generic provider deploys them through the [gesta-iac engine](https://crates.
 and also works without a model.
 Inspired by [Alchemy](https://alchemy.run).
 
-> **Status: pre-alpha.** The [single-node native host](docs/milestones/m30-single-node-native-host.md)
-> is available from a checkout only. The published release, Gesta 0.6.0, requires `gesta-iac` 0.4.1.
+> **Status: pre-alpha.** Gesta 0.7.0 includes the [single-node native host](docs/milestones/m30-single-node-native-host.md)
+> and requires `gesta-iac` 0.4.1. A checkout adds [opt-in native telemetry](docs/milestones/m31-opentelemetry-for-the-object-runtime.md)
+> and local Worker diagnostics.
 > See the [roadmap](https://gesta-rs.github.io/gesta/project/roadmap/) for planned work and
 > the [milestone records](docs/milestones/) for verification results and known limits.
 
@@ -23,8 +24,8 @@ crates.io. You don't need a repository checkout or a Cloudflare account.
 
 ```bash
 mkdir booking && cd booking
-curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.6.0.tar.gz |
-  tar -xz --strip-components=3 gesta-0.6.0/examples/first-project
+curl -fsSL https://github.com/gesta-rs/gesta/archive/refs/tags/v0.7.0.tar.gz |
+  tar -xz --strip-components=3 gesta-0.7.0/examples/first-project
 cargo test -p first-domain
 ```
 

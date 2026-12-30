@@ -87,10 +87,22 @@ pub struct Script {
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
     pub observability: bool,
+    /// Worker-level observability fields other than `enabled`.
+    pub observability_fields: Json,
     pub etag: String,
 }
 
 impl Script {
+    /// An unmarked Worker already exporting traces to an account destination.
+    pub fn exporting() -> Self {
+        let mut worker = Self::outside(&[]);
+        worker.observability_fields = json!({
+            "logs": {"enabled": false},
+            "traces": {"enabled": true, "destinations": ["outside-sink"], "head_sampling_rate": 0.25, "persist": false}
+        });
+        worker
+    }
+
     /// A script uploaded outside gesta: one module, no bindings, tagged with `tags`.
     pub fn outside(tags: &[&str]) -> Self {
         Self {
@@ -107,7 +119,8 @@ impl Script {
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             compatibility_date: "2025-01-01".into(),
             compatibility_flags: Vec::new(),
-            observability: false,
+            observability: true,
+            observability_fields: json!({}),
             etag: "etag-outside".into(),
         }
     }
@@ -233,6 +246,10 @@ pub enum When {
 #[derive(Debug, Default)]
 pub struct Cloudflare {
     pub scripts: RefCell<BTreeMap<String, Script>>,
+    /// Simulate a Worker response without evidence of the capture settings.
+    pub omit_observability: Cell<bool>,
+    /// Count replacements even when the submitted values happen to match.
+    pub observability_patches: Cell<usize>,
     /// Durable Object namespaces, and transfers pending and committed.
     pub namespaces: RefCell<Namespaces>,
     /// id → (name, location hint)
@@ -783,7 +800,7 @@ impl Cloudflare {
                 }
             }
             (Method::Get, ["workers", "workers"]) => Ok(Json::Array(
-                self.scripts.borrow().iter().map(|(name, s)| worker_json(name, s)).collect(),
+                self.scripts.borrow().iter().map(|(name, s)| self.worker_json(name, s)).collect(),
             )),
             (Method::Post, ["workers", "workers"]) => {
                 let name = body["name"].as_str().unwrap_or_default().to_owned();
@@ -808,17 +825,18 @@ impl Cloudflare {
                     tags: Vec::new(),
                     compatibility_date: String::new(),
                     compatibility_flags: Vec::new(),
-                    observability: false,
+                    observability: true,
+                    observability_fields: json!({}),
                     etag: format!("etag-{}", self.request_count()),
                 };
                 patch_worker(&mut script, &body);
-                let answer = worker_json(&name, &script);
+                let answer = self.worker_json(&name, &script);
                 self.scripts.borrow_mut().insert(name, script);
                 Ok(answer)
             }
             (Method::Get, ["workers", "workers", key]) => {
                 match self.worker_named(key).and_then(|n| {
-                    self.scripts.borrow().get(&n).map(|script| worker_json(&n, script))
+                    self.scripts.borrow().get(&n).map(|script| self.worker_json(&n, script))
                 }) {
                     Some(worker) => Ok(worker),
                     None => not_found(10007, "Worker"),
@@ -833,8 +851,11 @@ impl Cloudflare {
                 let Some(script) = scripts.get_mut(&name) else {
                     return not_found(10007, "Worker");
                 };
+                if body.get("observability").is_some() {
+                    self.observability_patches.update(|count| count + 1);
+                }
                 patch_worker(script, &body);
-                Ok(worker_json(&name, script))
+                Ok(self.worker_json(&name, script))
             }
             (Method::Delete, ["workers", "workers", key]) => match self.worker_named(key) {
                 Some(name) => self.delete_worker(&name),
@@ -1724,10 +1745,13 @@ impl Cloudflare {
         let etag = format!("etag-{}", self.request_count());
         let version = format!("version-{}", self.request_count());
         // The Worker holds its tags and observability: a version changes neither.
-        let (tags, observability) = match existing.filter(|_| versioned) {
-            Some(worker) => (worker.tags.clone(), worker.observability),
+        let (tags, observability, observability_fields) = match existing.filter(|_| versioned) {
+            Some(worker) => {
+                (worker.tags.clone(), worker.observability, worker.observability_fields.clone())
+            }
             None => {
-                (strings("tags"), metadata["observability"]["enabled"].as_bool().unwrap_or(false))
+                let (enabled, fields) = observability_of(&metadata["observability"]);
+                (strings("tags"), enabled, fields)
             }
         };
         let script = Script {
@@ -1747,6 +1771,7 @@ impl Cloudflare {
             compatibility_date: metadata["compatibility_date"].as_str().unwrap_or_default().into(),
             compatibility_flags: strings("compatibility_flags"),
             observability,
+            observability_fields,
             etag: etag.clone(),
         };
         let mut answer = if versioned {
@@ -1833,23 +1858,40 @@ fn settings_json(name: &str, script: &Script, namespaces: &Namespaces) -> Json {
         "compatibility_date": script.compatibility_date,
         "compatibility_flags": script.compatibility_flags,
         "tags": script.tags,
-        "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
+        "observability": observability_json(script),
         "usage_model": "standard",
-        "logpush": false,
-    })
-}
-
-/// A Worker as the Workers API reports it.
-fn worker_json(name: &str, script: &Script) -> Json {
-    json!({
-        "id": script.id,
-        "name": name,
-        "tags": script.tags,
-        "observability": { "enabled": script.observability, "head_sampling_rate": 1 },
-        "subdomain": { "enabled": script.workers_dev, "previews_enabled": script.previews },
         "logpush": false,
         "tail_consumers": [],
     })
+}
+
+fn observability_of(value: &Json) -> (bool, Json) {
+    let mut fields = value.as_object().cloned().unwrap_or_default();
+    let enabled = fields.remove("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    (enabled, Json::Object(fields))
+}
+
+fn observability_json(script: &Script) -> Json {
+    let mut settings = json!({"enabled": script.observability, "head_sampling_rate": 1});
+    merge(&mut settings, &script.observability_fields);
+    settings
+}
+
+impl Cloudflare {
+    fn worker_json(&self, name: &str, script: &Script) -> Json {
+        let mut worker = json!({
+            "id": script.id,
+            "name": name,
+            "tags": script.tags,
+            "subdomain": { "enabled": script.workers_dev, "previews_enabled": script.previews },
+            "logpush": false,
+            "tail_consumers": [],
+        });
+        if !self.omit_observability.get() {
+            worker["observability"] = observability_json(script);
+        }
+        worker
+    }
 }
 
 /// What a create or a `PATCH` of a Worker sets: only what the body holds.
@@ -1857,8 +1899,9 @@ fn patch_worker(script: &mut Script, body: &Json) {
     if let Some(tags) = body["tags"].as_array() {
         script.tags = tags.iter().filter_map(Json::as_str).map(str::to_owned).collect();
     }
-    if let Some(enabled) = body["observability"]["enabled"].as_bool() {
-        script.observability = enabled;
+    // PATCH merges top-level keys, but replaces the entire nested object.
+    if let Some(settings) = body.get("observability") {
+        (script.observability, script.observability_fields) = observability_of(settings);
     }
     if let Some(enabled) = body["subdomain"]["enabled"].as_bool() {
         script.workers_dev = enabled;

@@ -2,8 +2,10 @@
 //! need retained tracking. After a cold start the durable rows identify everyone to tell.
 
 use gesta_core::{Address, ObjectKind};
+use gesta_host::driver::Job;
 use gesta_host::driver::watch::{self, Tell};
 use gesta_host::follow::{Ended, Follower, Followers, HotStatus, Report, Sent, Standing};
+use gesta_host::observe::{Fact, Outcome};
 use gesta_host::{HostError, Object, Token};
 
 #[cfg(feature = "test-hooks")]
@@ -81,7 +83,7 @@ impl Native {
                 match self.tx(&target, |db, root| root.reported(db, &report)) {
                     Ok(()) => Sent::Told { sockets: None },
                     Err(error) => {
-                        eprintln!("{target}: partition report failed: {error}");
+                        eprintln!("gesta.follower.report_failed");
                         Sent::Failed { retryable: error.retryable() }
                     }
                 }
@@ -119,7 +121,25 @@ impl Native {
                 Err(error) => return Err(error),
             };
             for sending in followers.start(&standing, at) {
+                let start = self.telemetry.start();
+                #[cfg(feature = "telemetry")]
+                let span = self.telemetry.activity(Job::Followers.span());
+                #[cfg(feature = "telemetry")]
+                let sent =
+                    span.during(async { self.send_standing(&object, sending.to, &standing) }).await;
+                #[cfg(not(feature = "telemetry"))]
                 let sent = self.send_standing(&object, sending.to, &standing);
+                if let Some(start) = start {
+                    let outcome = Outcome::follower(&sent);
+                    #[cfg(feature = "telemetry")]
+                    span.outcome(outcome);
+                    self.telemetry.emit(Fact::Progress {
+                        job: Job::Followers,
+                        outcome,
+                        elapsed: start.elapsed(),
+                        items: (outcome == Outcome::Succeeded).then_some(1),
+                    });
+                }
                 if let Ended::Left(relay) =
                     followers.ended(sending, &standing, sent, &self.limits, now())
                 {

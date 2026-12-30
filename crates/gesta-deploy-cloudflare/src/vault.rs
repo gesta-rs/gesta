@@ -12,7 +12,7 @@ use gesta_deploy::admin::{root_id, rotation_status};
 use gesta_iac::{Input, Prior, ProviderError, Secret};
 use gesta_iac_cloudflare::{
     Binding, ClassChange, WorkerApproval, WorkerDeployment, WorkerGuard, WorkerScript,
-    WorkerScriptAttrs,
+    WorkerScriptAttrs, WorkerSettings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -186,8 +186,44 @@ impl DomainGuard {
     }
 }
 
+fn check_capture(logs: bool, traces: bool) -> Result<(), String> {
+    if traces {
+        return Err("Worker traces can capture URLs and object ids; disable traces explicitly with WorkerTraces::new(false)".into());
+    }
+    if logs {
+        return Err("Worker logs can capture object ids and exceptions; disable logs explicitly with WorkerLogs::new(false)".into());
+    }
+    Ok(())
+}
+
 impl WorkerGuard for DomainGuard {
+    fn initial_logs(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn check_settings(
+        &self,
+        _observed: &WorkerSettings,
+        effective: &WorkerSettings,
+    ) -> Result<(), ProviderError> {
+        check_capture(effective.logs.enabled, effective.traces.enabled)
+            .map_err(ProviderError::new)?;
+        if effective.logpush != Some(false)
+            || effective.tail_consumers != Some(false)
+            || effective.issues
+        {
+            return Err(ProviderError::new(
+                "cannot establish safe Worker logs; verify Logpush, tail consumers and Issues are off",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self, script: &WorkerScript, resolved: bool) -> Result<(), String> {
+        check_capture(
+            script.logs.as_ref().is_some_and(|s| s.enabled),
+            script.traces.as_ref().is_some_and(|s| s.enabled),
+        )?;
         let policy = WorkerPolicy::read(script)?;
         if !policy.signed_tokens || policy.vault.is_some() != policy.vault_model.is_some() {
             return Err("a model Worker requires signed tokens and a model for its vault".into());

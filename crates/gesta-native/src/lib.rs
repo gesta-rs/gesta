@@ -27,6 +27,7 @@ mod delivery;
 mod durability;
 mod history;
 pub mod http;
+mod observe;
 pub mod resources;
 mod rotation;
 mod scheduler;
@@ -60,6 +61,7 @@ pub struct Native(Rc<Inner>);
 
 #[doc(hidden)]
 pub struct Inner {
+    telemetry: observe::Adapter,
     model: Arc<Model>,
     tokens: TokenKeys,
     vault: Option<Rc<Unlocked>>,

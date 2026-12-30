@@ -24,6 +24,8 @@ use gesta_core::{
 use serde::{Deserialize, Serialize};
 
 use super::{ARCHIVE_RETRY, Applied, Cols, HistoryPage, Object};
+use crate::driver::Job;
+use crate::observe::Outcome;
 use crate::schema::TableGroup;
 use crate::{HostError, STORAGE_FULL_RETRY, SqlConn, SqlValue, archive::SegmentRef};
 
@@ -445,6 +447,7 @@ impl Object {
             "UPDATE gesta_jobs SET due_at = ?1 WHERE name = ?2",
             &[SqlValue::int(until), DISCOVER_JOB.into()],
         )?;
+        self.job_outcome(Outcome::Deferred);
         Ok(Applied { value: DiscoverStep::Waiting, alarm: self.next_alarm(conn)? })
     }
 
@@ -510,6 +513,7 @@ impl Object {
                 Some(row) if Cols::new(row, "discover job").u64(0)? <= now => {}
                 _ => return Ok(Applied::new(DiscoverStep::Idle)),
             }
+            self.job_step(Job::Discover, Outcome::Succeeded);
             let version = self.version(conn)?;
             let (lagging, _) = self.reconcile_routes(conn, version, now)?;
             if lagging.is_empty() {
@@ -628,6 +632,7 @@ impl Object {
                     &[SqlValue::int(last), target.into()],
                 )?;
             }
+            self.job_items(last.saturating_sub(through));
             let step = if done { DiscoverStep::Done } else { DiscoverStep::More };
             Ok(Applied { value: step, alarm: self.next_alarm(conn)? })
         })

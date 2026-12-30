@@ -341,6 +341,24 @@ fn memory_conforms() {
 }
 
 #[test]
+fn recording_preserves_conformance_under_the_same_faults() {
+    let _server = server();
+    let faults = Faults { fail_delivery: 0.35, lose_ack: 0.35, seed: 1, ..Faults::default() };
+    let control = InMemory::new(faults);
+    check(&control);
+    let InMemory { memory, recorder } = InMemory::new(faults);
+    let observed = InMemory { memory: memory.with_observations(), recorder };
+    check(&observed);
+    assert_eq!(observed.memory.now(), control.memory.now());
+    assert_eq!(observed.memory.steps(), control.memory.steps());
+    assert!(observed.memory.journal() == control.memory.journal(), "recording changed the journal");
+    assert!(
+        observed.recorder.entries() == control.recorder.entries(),
+        "recording changed the endpoint"
+    );
+}
+
+#[test]
 fn memory_conforms_under_faults() {
     let _server = server();
     for seed in [1, 2, 3, 99] {

@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "bank-domain"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-core",
  "gesta-host",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "bank-e2e"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bank-domain",
  "futures-util",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "bank-infra"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bank-domain",
  "gesta-deploy-cloudflare",
@@ -213,25 +213,37 @@ dependencies = [
 
 [[package]]
 name = "bank-native"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bank-domain",
  "gesta-client",
+ "gesta-conformance",
  "gesta-core",
  "gesta-deploy-native",
  "gesta-host",
  "gesta-native",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "pollster",
+ "prost",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "url",
 ]
 
 [[package]]
 name = "bank-ops"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-iac",
  "gesta-iac-cloudflare",
@@ -242,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "bank-worker"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bank-domain",
  "futures-util",
@@ -336,7 +348,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "prost",
- "rand",
+ "rand 0.10.5",
  "regex",
  "rustls",
  "rustls-pki-types",
@@ -377,7 +389,7 @@ dependencies = [
  "hex",
  "indexmap 2.14.2",
  "prost",
- "rand",
+ "rand 0.10.5",
  "serde_json",
  "sha2 0.10.9",
  "shlex",
@@ -502,7 +514,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.3.2",
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -847,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "fake-http"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde_json",
 ]
@@ -882,7 +894,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b597ae9512a7f3f2090ee1093de133ae1e4fd3c91911d6d18572a89eb4e8034b"
 dependencies = [
- "rand",
+ "rand 0.10.5",
  "serde",
  "tracing",
  "web-time",
@@ -984,6 +996,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
+name = "futures-executor"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
 name = "futures-io"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1041,11 +1064,12 @@ dependencies = [
 
 [[package]]
 name = "gesta-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "gesta-core",
  "gesta-host",
+ "opentelemetry",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -1054,11 +1078,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
+ "tracing-opentelemetry",
 ]
 
 [[package]]
 name = "gesta-cloudflare"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1073,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-conformance"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "gesta-client",
@@ -1090,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-conformance-native"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-conformance",
  "gesta-core",
@@ -1107,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-conformance-worker"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-cloudflare",
  "gesta-conformance",
@@ -1119,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-macros",
  "serde",
@@ -1130,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-deploy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "gesta-core",
@@ -1143,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-deploy-cloudflare"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1162,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-deploy-native"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "gesta-core",
@@ -1170,6 +1196,7 @@ dependencies = [
  "gesta-host",
  "gesta-native",
  "getrandom 0.4.4",
+ "opentelemetry",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1180,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-docs"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bank-domain",
  "fake-http",
@@ -1201,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-host"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chacha20poly1305",
  "gesta-core",
@@ -1238,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-iac-cloudflare"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "fake-http",
@@ -1260,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-macros"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1269,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-memory"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-core",
  "gesta-host",
@@ -1287,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-native"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1302,6 +1329,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "opentelemetry",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1313,12 +1341,14 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-tungstenite",
+ "tracing",
+ "tracing-opentelemetry",
  "url",
 ]
 
 [[package]]
 name = "gesta-sqlite"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-core",
  "gesta-host",
@@ -1329,11 +1359,11 @@ dependencies = [
 
 [[package]]
 name = "gesta-sqlite-migrations"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "gesta-state"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "rusqlite",
@@ -1345,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-state-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fake-http",
  "futures-util",
@@ -1361,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-state-cloudflare"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -1380,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "gesta-state-worker"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "gesta-state",
  "serde_json",
@@ -1402,6 +1432,18 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
@@ -1409,8 +1451,8 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi",
- "rand_core",
+ "r-efi 7.2.0",
+ "rand_core 0.10.1",
  "wasm-bindgen",
 ]
 
@@ -2037,6 +2079,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2179,6 +2227,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2285,6 +2342,88 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
+name = "opentelemetry"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0142c63252a9e054e68a4c61a5778f7b14f576274d593f8ce883d191a099682"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "opentelemetry-appender-tracing"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c0080f0dc1d7c786f467cd85a4e395fcab11ee852004f39a29a18ab7c25d837"
+dependencies = [
+ "opentelemetry",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "opentelemetry-http"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5683015d09e2df236ef005b17f6f196f0d5f6313c4fa43a7b6a53b52776e4331"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "opentelemetry",
+ "reqwest",
+]
+
+[[package]]
+name = "opentelemetry-otlp"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9966929966d17620d7c316c643ba62631826e10021409357772d5eea84f62c35"
+dependencies = [
+ "http",
+ "opentelemetry",
+ "opentelemetry-http",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost",
+ "reqwest",
+ "thiserror",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56d658ba1faf63f7b9c492cfbe6e0ec365440a16132d3270c1065f7b33f1b638"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b59f80e1ac4d5ff7a2db8fb6c80badb7f0f3f858211fba08dd9aaec750894f9"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "percent-encoding",
+ "portable-atomic",
+ "rand 0.9.5",
+ "thiserror",
+]
 
 [[package]]
 name = "parking_lot"
@@ -2471,7 +2610,7 @@ dependencies = [
  "hmac",
  "md-5",
  "memchr",
- "rand",
+ "rand 0.10.5",
  "sha2 0.11.3",
  "stringprep",
 ]
@@ -2503,6 +2642,15 @@ name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
+
+[[package]]
+name = "ppv-lite86"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
+dependencies = [
+ "zerocopy",
+]
 
 [[package]]
 name = "proc-macro2"
@@ -2566,7 +2714,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
- "rand",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -2604,9 +2752,25 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+
+[[package]]
+name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rand"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
+dependencies = [
+ "rand_chacha",
+ "rand_core 0.9.5",
+]
 
 [[package]]
 name = "rand"
@@ -2616,7 +2780,26 @@ checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
- "rand_core",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
+dependencies = [
+ "getrandom 0.3.4",
 ]
 
 [[package]]
@@ -2631,7 +2814,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
- "rand_core",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2701,6 +2884,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -3139,6 +3323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3434,6 +3627,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3525,7 +3727,7 @@ dependencies = [
  "pin-project-lite",
  "postgres-protocol",
  "postgres-types",
- "rand",
+ "rand 0.10.5",
  "socket2",
  "tokio",
  "tokio-util",
@@ -3702,6 +3904,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+ "valuable",
+]
+
+[[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-opentelemetry"
+version = "0.33.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adbc64cba7137545b8044cb1fe9814f7aacf3c6b5f9b45be8bb5db538befdb26"
+dependencies = [
+ "js-sys",
+ "opentelemetry",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "web-time",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
+dependencies = [
+ "nu-ansi-term",
+ "sharded-slab",
+ "smallvec",
+ "thread_local",
+ "tracing-core",
+ "tracing-log",
 ]
 
 [[package]]
@@ -3721,7 +3963,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand",
+ "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
  "sha1",
@@ -3848,6 +4090,12 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcpkg"
@@ -4330,6 +4578,26 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zerocopy"
+version = "0.8.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
+dependencies = [
+ "zerocopy-derive",
+]
+
+[[package]]
+name = "zerocopy-derive"
+version = "0.8.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

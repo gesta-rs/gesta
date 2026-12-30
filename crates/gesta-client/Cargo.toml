@@ -10,7 +10,13 @@ documentation = "https://gesta-rs.github.io/gesta/api/gesta_client/"
 publish = true
 
 # Native only. HTTP and watches run on the caller's tokio runtime.
+[features]
+telemetry = ["dep:tracing", "dep:tracing-opentelemetry", "dep:opentelemetry"]
+
 [dependencies]
+tracing = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true, features = ["trace"] }
 futures-util = { workspace = true, features = ["sink"] }
 gesta-core = { workspace = true }
 gesta-host = { workspace = true }
