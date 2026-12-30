@@ -27,6 +27,21 @@ A local registry and legacy state cannot share a root. Moving a directory preser
 store identity. A copy is a backup, not an independent store. `check_distinct` detects
 copies opened together, but cannot detect a disconnected copy.
 
+## Writer leases
+
+`Registry::acquire` takes a registered stage id, a `Lease` and the store's clock.
+A lease lasts 1,000 to 600,000 ms. Retry acquisition with the original nonce. After
+renewal, use the returned grant. The old expiry no longer matches.
+
+`Registry::reserve_declaration` checks the grant and writes the provisional key in
+one transaction. A separate `check_writer` call tells you whether a grant is current
+at that instant. It cannot authorize a later write.
+
+Expiry, release and administrative break leave reservations intact. If a reservation
+is pending, the successor gets a recovery-only grant for that operation. It can
+repeat the same reservation but cannot add a key or start another operation.
+A reservation alone never authorizes a provider call.
+
 ## Typed declaration reservations
 
 `DeclarationIndex::plan` matches each declaration under its parent in a pinned stage.
