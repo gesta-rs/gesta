@@ -142,6 +142,13 @@ evidence in both indexes and a matching physical id from the provider. After
 delete-first replacement the checkpoint can still hold evidence for the deleted
 copy. The candidate owner must omit it. This check does not open the gate.
 
+`Registry::prepare_observed` checks the whole frozen plan under the writer
+lease. It accepts successful creates, updates and replacements. An unknown
+outcome or a missing observation blocks preparation. The registry pins the
+proofs and returns the starting cursor for inventory verification. If the reply
+is lost, the next writer can submit the same manifest to recover the cursor.
+Preparation does not publish the candidate head.
+
 `Publication` checks a decided manifest against the stage's installation acknowledgement.
 It compares the complete previous owner for each change, including outstanding copies.
 The registry can switch to the new owner set while reads are still blocked. Only a
