@@ -11,6 +11,22 @@ provider call, so a run interrupted at any point resumes where it stopped. How t
 on [Stacks and resources](/infrastructure/stacks-and-resources/); this page is how the engine
 works.
 
+## Store registration
+
+`gesta_iac::registry::Registry` keeps a store's inventory in memory or under one local root.
+Only `initialize` creates the store and its `default` project. `lookup` reads the project,
+stack, stage binding and membership generation together. A preview of a missing stage
+leaves the inventory unchanged.
+
+Each project creation or stage registration advances the membership generation once.
+If the reply is lost, repeat the same request with the original candidates. The receipt
+returns the original result. Use a new lookup for current membership. If membership
+changes between listing pages, start the listing again.
+
+A local registry and legacy state cannot share a root. Moving a directory preserves its
+store identity. A copy is a backup, not an independent store. `check_distinct` detects
+copies opened together, but cannot detect a disconnected copy.
+
 ## Typed declaration reservations
 
 `DeclarationIndex::plan` matches each declaration under its parent in a pinned stage.

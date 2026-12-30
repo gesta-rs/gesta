@@ -24,6 +24,10 @@ deploy don't determine where state lives. By default the engine writes under the
 .gesta/state/{stack}/{stage}/
 ```
 
+The CLI uses the legacy file layout. Do not initialize an engine
+[registry](/how-it-works/iac-engine/#store-registration) over these files. The engine
+refuses both that operation and opening a registered root as legacy state.
+
 Each resource is one JSON file, named after its id with `/` written as `.`. A stack with `photos`
 and `web/site` keeps `photos.json` and `web.site.json`. Run the program from the same directory
 every time, or it will not find its state and will plan to create everything again.
