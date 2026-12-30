@@ -97,9 +97,13 @@ to the external engine repository. Check for intervening changes before implemen
   persisted v9 declaration rows before and after each write. Retry by operation and typed
   path, resolve parents and ordinary dependencies to ids, and read recorded attributes from
   the pinned predecessor. Reject stale pins, collisions and late aborts.
-- [ ] Run those transitions under authenticated grants in the memory, local and remote
-  stores. Commit each reservation before the owner request. Enforce the publication fence
-  and registry retirement before publishing or releasing a stage key.
+- [x] Fence provisional declaration writes in memory and local transactions. Exercise
+  acquisition, renewal, release, administrative break, generation exhaustion, expiry
+  and takeover. Recover only the pending operation. Check the v9 grant and action matrix.
+- [ ] Send only the reserved ids and instance to the registry for an owner claim. Run
+  the reservation protocol under remote grants. Enforce the publication fence and
+  registry retirement before publishing or releasing a stage key. Promote a recovery
+  writer only after both authorities confirm completion.
 - [ ] Cover same-name queue and bucket, same child name under two typed parents, ambiguous
   shorthand, exact duplicate siblings, escaped slash, invalid escape, double encoding, invalid
   UTF-8, reserved token and each size limit at the boundary and one beyond.
