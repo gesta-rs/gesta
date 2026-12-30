@@ -314,16 +314,40 @@ pub(crate) const UPGRADES: &[Upgrade] = &[
     ),
 ];
 
-/// Run after [`STATEMENTS`] and any upgrade, on every object holding the index's group: what
-/// needs the newest columns.
+/// Run after [`STATEMENTS`] and any upgrade, and when a lazy group is first created.
+/// Objects already at the current schema pick up new indexes on their next preparation.
 pub(crate) const INDEXES: &[(TableGroup, &str)] = &[
     (TableGroup::Core, "CREATE INDEX IF NOT EXISTS gesta_outbox_lane ON gesta_outbox (lane, id)"),
+    (TableGroup::Log, "CREATE INDEX IF NOT EXISTS gesta_held_route ON gesta_held (route, id)"),
+    (TableGroup::Archive, "CREATE INDEX IF NOT EXISTS gesta_garbage_at ON gesta_garbage (at, key)"),
+    (
+        TableGroup::Archive,
+        "CREATE INDEX IF NOT EXISTS gesta_segments_unsealed ON gesta_segments (log, first)
+     WHERE sealed = 0",
+    ),
+    (
+        TableGroup::Heard,
+        "CREATE INDEX IF NOT EXISTS gesta_rewritten_at_time ON gesta_rewritten_at (at)",
+    ),
+    (
+        TableGroup::Status,
+        "CREATE INDEX IF NOT EXISTS gesta_status_since ON gesta_status (since, stream, lane)",
+    ),
+    (
+        TableGroup::Status,
+        "CREATE INDEX IF NOT EXISTS gesta_outages_since ON gesta_outages (since, stream, lane)",
+    ),
     // The rewrite in progress, asked by every command and drain: partial, so it holds one row at
     // most. A query uses it only if it repeats this `WHERE` word for word.
     (
         TableGroup::Rewrites,
         "CREATE INDEX IF NOT EXISTS gesta_rewrites_active ON gesta_rewrites (id)
      WHERE state NOT IN ('done', 'failed')",
+    ),
+    (
+        TableGroup::Rewrites,
+        "CREATE INDEX IF NOT EXISTS gesta_rewrites_finished ON gesta_rewrites (finished)
+     WHERE finished IS NOT NULL",
     ),
 ];
 

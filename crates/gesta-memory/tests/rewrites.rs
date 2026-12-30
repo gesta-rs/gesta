@@ -46,6 +46,8 @@ fn the_schema_8_upgrade_adds_the_floor_the_rewrite_count_and_the_tables_of_group
     object.ensure_table(&db, "gesta_segments").unwrap();
     // What schema 7 wrote: none of the tables schema 8 added.
     for statement in [
+        "DROP INDEX gesta_held_route",
+        "DROP INDEX gesta_segments_unsealed",
         "ALTER TABLE gesta_meta DROP COLUMN floor",
         "ALTER TABLE gesta_meta DROP COLUMN rewrites",
         "DROP TABLE IF EXISTS gesta_rewrites",
@@ -71,6 +73,21 @@ fn the_schema_8_upgrade_adds_the_floor_the_rewrite_count_and_the_tables_of_group
         )
         .unwrap();
     assert_eq!(rows(tables), [[json!("gesta_garbage")], [json!("gesta_segment_sources")]]);
+    let indexes = db
+        .query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+             ('gesta_held_route', 'gesta_segments_unsealed', 'gesta_garbage_at') ORDER BY name",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        rows(indexes),
+        [
+            [json!("gesta_garbage_at")],
+            [json!("gesta_held_route")],
+            [json!("gesta_segments_unsealed")],
+        ]
+    );
 }
 
 /// A view key's inbox segment records, for each source it holds, the lowest and highest `seq`:

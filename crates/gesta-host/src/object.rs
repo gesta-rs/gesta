@@ -53,6 +53,38 @@ use crate::{
     schema::{self, INDEXES, STATEMENTS, TableGroup, TableGroups},
 };
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod query_plans;
+
+// Seek past each lane's entire backlog in (lane, id). Fetch just its first row before
+// filtering by due time: an earlier retry must hold back every later message.
+macro_rules! lane_heads {
+    ($select:literal) => {
+        concat!(
+            "WITH RECURSIVE lanes(lane) AS (
+                SELECT MIN(lane) FROM gesta_outbox
+                UNION ALL
+                SELECT (SELECT lane FROM gesta_outbox WHERE lane > l.lane ORDER BY lane LIMIT 1)
+                FROM lanes l WHERE l.lane IS NOT NULL
+             ), heads AS (
+                SELECT o.id, o.lane, o.next_at, o.attempts FROM lanes l CROSS JOIN gesta_outbox o
+                WHERE o.id = (SELECT id FROM gesta_outbox WHERE lane = l.lane ORDER BY id LIMIT 1)
+                  AND l.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
+             ) ",
+            $select
+        )
+    };
+}
+
+const DRAIN_SUMMARY: &str =
+    lane_heads!("SELECT MIN(next_at), (SELECT COUNT(*) FROM gesta_outbox) FROM heads");
+
+// Segments never overlap. Check the end only after seeking to the closest start, even
+// when the requested position is newer than the entire archive.
+const HISTORY_SEGMENT: &str = "SELECT log, first, last, count, key, sha256, bytes FROM (
+    SELECT * FROM gesta_segments WHERE log = ?1 AND first <= ?2 ORDER BY first DESC LIMIT 1
+) WHERE sealed = 1 AND last >= ?2";
+
 const DRAIN_JOB: &str = "drain";
 /// Deletes receipts older than the retention window.
 const PRUNE_JOB: &str = "prune";
@@ -1428,12 +1460,7 @@ impl Object {
     /// end makes the job due again. Otherwise a Worker's alarm would wake for them at once, plan
     /// nothing and wake again.
     fn rearm_drain(&self, conn: &dyn SqlConn, now: Millis) -> Result<u64, HostError> {
-        let next = conn.query(
-            "SELECT MIN(o.next_at), (SELECT COUNT(*) FROM gesta_outbox) FROM gesta_outbox o
-             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
-               AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)",
-            &[],
-        )?;
+        let next = conn.query(DRAIN_SUMMARY, &[])?;
         let row = next.first().ok_or_else(|| HostError::corrupt("outbox summary"))?;
         let cols = Cols::new(row, "outbox summary");
         let due = match cols.get(0)? {
@@ -1454,12 +1481,7 @@ impl Object {
 
     /// When the earliest lane the drain does not hold back is due, while the instance rewrites.
     fn next_unheld(&self, conn: &dyn SqlConn) -> Result<Option<Millis>, HostError> {
-        let heads = conn.query(
-            "SELECT o.lane, o.next_at FROM gesta_outbox o
-             WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
-               AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)",
-            &[],
-        )?;
+        let heads = conn.query(lane_heads!("SELECT lane, next_at FROM heads"), &[])?;
         let mut next: Option<Millis> = None;
         for head in &heads {
             let cols = Cols::new(head, "outbox head");
@@ -2087,11 +2109,10 @@ impl Object {
             // A lane is due when its *head* is due: later rows never overtake a backed-off head.
             // Local lanes are the object's own to run ([`Object::run_local`]).
             let heads = conn.query(
-                "SELECT o.lane FROM gesta_outbox o
-                 WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
-                   AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
-                   AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
-                 ORDER BY o.id LIMIT ?2",
+                lane_heads!(
+                    "SELECT lane FROM heads WHERE next_at <= ?1 AND lane NOT LIKE '~%'
+                     ORDER BY id LIMIT ?2"
+                ),
                 &[SqlValue::int(now), limit],
             )?;
             let mut plan = DrainPlan::default();
@@ -2220,13 +2241,8 @@ impl Object {
             if !self.exists(conn)? {
                 return Ok(Work::default());
             }
-            let heads = conn.query(
-                "SELECT o.lane, o.next_at, o.attempts FROM gesta_outbox o
-                 WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
-                   AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
-                 ORDER BY o.id",
-                &[],
-            )?;
+            let heads = conn
+                .query(lane_heads!("SELECT lane, next_at, attempts FROM heads ORDER BY id"), &[])?;
             let mut work = Work::default();
             let hold = self.rewriting(conn)?.is_some();
             for head in &heads {
@@ -2603,7 +2619,7 @@ impl Object {
             self.prepare(conn)?;
             let heads = conn.query(
                 "SELECT o.lane FROM gesta_outbox o
-                 WHERE o.lane LIKE '~%' AND o.next_at <= ?1
+                 WHERE o.lane GLOB '~*' AND o.next_at <= ?1
                    AND o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
                  ORDER BY o.next_at, o.id",
                 &[SqlValue::int(now)],
@@ -3161,8 +3177,7 @@ impl Object {
             let sealed = self.query_in(
                 conn,
                 TableGroup::Archive,
-                "SELECT log, first, last, count, key, sha256, bytes FROM gesta_segments
-                 WHERE log = ?1 AND sealed = 1 AND first <= ?2 AND last >= ?2",
+                HISTORY_SEGMENT,
                 &[log.as_str().into(), SqlValue::int(next)],
             )?;
             if let Some(row) = sealed.first() {
