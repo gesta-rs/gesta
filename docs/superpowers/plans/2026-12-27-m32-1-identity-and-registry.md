@@ -76,8 +76,11 @@ to the external engine repository. Check for intervening changes before implemen
   delete-first calls before deletion. Reopen `deleted_prior` before creation.
 - [x] Verify each observed provider journal and its copies against the publication
   checkpoint and candidate head. Check both replacement orders in `journal_recovery`.
-- [ ] Run the proof for every observed resource under the stage's prepare fence.
-  Bind the complete checkpoint to live operation roots before deciding.
+- [x] Prepare successful provider creates, updates and replacements in the memory
+  and local registries. Check every observation and the live checkpoint roots under
+  the writer fence. Pin the evidence and return the initial inventory cursor.
+- [ ] Verify inventory and reachability in bounded steps before deciding. Extend
+  preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
