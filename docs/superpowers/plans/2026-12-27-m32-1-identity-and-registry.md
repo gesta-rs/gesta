@@ -69,8 +69,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Authenticate and settle sealed journals for updates, both replacement orders,
   cleanup and deletion. Compare recovered payloads with v9. Require the linked
   `deleted_prior` before opening a replacement create.
-- [ ] Run existing-copy provider calls under the registry fence and commit their
-  results. Bind observed provider ownership evidence to the publication checkpoint.
+- [x] Fence updates, deletes and cleanup in the memory and local registries. Verify
+  predecessor paths and the physical copy before admission. Test expiry on each side
+  of the call and recover lost replies without sending another mutation.
+- [ ] Reserve the new instance and execute both replacement orders. Bind observed
+  provider ownership evidence to the publication checkpoint.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
