@@ -11,6 +11,19 @@ provider call, so a run interrupted at any point resumes where it stopped. How t
 on [Stacks and resources](/infrastructure/stacks-and-resources/); this page is how the engine
 works.
 
+## Typed declaration reservations
+
+`DeclarationIndex::plan` matches each declaration under its parent in a pinned stage.
+Planning allocates no ids. A reservation assigns each new provider resource a logical id
+and an instance id. The stage records the parent id, type and local name with that pair
+and the operation id. Repeating the operation after a lost answer reuses the pair, even
+if the program declares siblings in a different order.
+
+The bound graph looks up attributes by logical id. Ordinary references use the current
+results. Recorded references use the previous revision and return `null` for a new target.
+A reservation alone does not authorize a provider call. The legacy CLI still accepts only
+flat stacks with unique names.
+
 ## The graph comes from references
 
 A resource's props can use another resource's attribute: `handle.output("id")` makes an
