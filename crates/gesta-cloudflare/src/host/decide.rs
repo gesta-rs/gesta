@@ -12,7 +12,7 @@ use gesta_host::{
     SqlConn, Verdict, decision, driver::decisions,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use worker::{Delay, Method, console_error, js_sys};
+use worker::{Delay, Method, js_sys};
 
 use super::{Failure, Host, now};
 use crate::protocol::{self, CallError, OutcomeRequest, call};
@@ -55,6 +55,16 @@ impl Calls<'_> {
 }
 
 impl DecisionCalls for Calls<'_> {
+    #[cfg(feature = "local-observe")]
+    fn attempts(&self, count: u32) {
+        crate::observe::emit(gesta_host::observe::Fact::Attempts { recovery: false, count });
+    }
+
+    #[cfg(feature = "local-observe")]
+    fn prepare_conflict(&self) {
+        crate::observe::emit(gesta_host::observe::Fact::PrepareConflict);
+    }
+
     async fn read(&self, object: &str) -> Result<ReadAnswer, HostError> {
         self.call::<(), _>(object, protocol::DECISION_READ, None).await
     }
@@ -106,6 +116,11 @@ impl DecisionCalls for Calls<'_> {
 impl decisions::Recovery for Calls<'_> {
     type Error = Failure;
 
+    #[cfg(feature = "local-observe")]
+    fn resumed(&mut self) {
+        crate::observe::emit(gesta_host::observe::Fact::Attempts { recovery: true, count: 1 });
+    }
+
     fn plan<T: 'static>(
         &mut self,
         work: impl FnOnce(&dyn SqlConn, &Object, Millis) -> Result<Applied<T>, HostError> + 'static,
@@ -118,8 +133,8 @@ impl decisions::Recovery for Calls<'_> {
         Calls { host: self.host, keys: None }
     }
 
-    fn failed(&mut self, tx: &str, error: HostError, _: bool) -> Result<(), Failure> {
-        console_error!("{}: decision {tx} not finished yet: {error}", self.host.label());
+    fn failed(&mut self, _: &str, _: HostError, _: bool) -> Result<(), Failure> {
+        crate::console::error("gesta.decision.pending");
         Ok(())
     }
 
@@ -127,11 +142,8 @@ impl decisions::Recovery for Calls<'_> {
         let asked = OutcomeRequest { tx: tx.into() };
         match self.call(primary, protocol::OUTCOME, Some(&asked)).await {
             Ok(verdict) => Ok(Some(verdict)),
-            Err(error) => {
-                console_error!(
-                    "{}: {primary} did not say what became of {tx}, asking again later: {error}",
-                    self.host.label()
-                );
+            Err(_) => {
+                crate::console::error("gesta.decision.verdict_unavailable");
                 Ok(None)
             }
         }
@@ -183,6 +195,28 @@ impl Host {
     pub(super) async fn decision_jobs(&self) -> Result<(), Failure> {
         let at = now();
         let due = self.tx(move |db, object| object.decision_jobs(db, at))?;
-        decisions::run(&mut Calls { host: self, keys: None }, due).await
+        if !due.decide && !due.ask {
+            return Ok(());
+        }
+        #[cfg(feature = "local-observe")]
+        let scope = {
+            let start = now();
+            gesta_host::observe::Scope::begin(move |outcome| {
+                crate::observe::emit(gesta_host::observe::Fact::Progress {
+                    job: gesta_host::driver::Job::Decisions,
+                    outcome,
+                    elapsed: crate::observe::elapsed(start),
+                    items: None,
+                });
+            })
+        };
+        let result = decisions::run(&mut Calls { host: self, keys: None }, due).await;
+        #[cfg(feature = "local-observe")]
+        scope.finish(if result.is_ok() {
+            gesta_host::observe::Outcome::Succeeded
+        } else {
+            gesta_host::observe::Outcome::Failed
+        });
+        result
     }
 }

@@ -605,6 +605,7 @@ impl Object {
         for entry in &entries {
             kit.apply(self.consumer_key(), &mut state, &entry.source, &entry.event, &[])?;
         }
+        self.job_items(entries.len() as u64);
         let through = entries.last().map_or(through, |entry| entry.position);
         if through < self.load(conn)?.version {
             self.ensure(conn, TableGroup::Heard)?;

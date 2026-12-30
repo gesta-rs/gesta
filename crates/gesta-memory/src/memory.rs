@@ -5,6 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use gesta_core::{
@@ -20,7 +21,9 @@ use gesta_host::{
     SqlConn, SqlValue, Token, TokenKeys, Work,
     compaction::{self, KeepError},
     handlers::{self, Handlers},
-    ingress, panic_message, projections,
+    ingress,
+    observe::{AlarmPhase, Declared, Fact, Operation, Outcome, Transaction},
+    panic_message, projections,
     projections::Schema,
     reveal::Answer,
     vault::{Entropy, KEY_CACHE_CAPACITY, KeyCache, RootKey, Roots, Unlocked},
@@ -32,10 +35,13 @@ mod alarm;
 mod decide;
 use gesta_host::driver::{self, Committed};
 mod follow;
+mod observations;
 mod rotation;
 mod watch;
 
 use follow::FOLLOW;
+pub use observations::Observation;
+use observations::{Records, Sends};
 pub use watch::{WatchId, Watcher};
 
 use crate::{
@@ -342,6 +348,7 @@ fn is_lane_or_close_report(message: &Message) -> bool {
 
 struct Slot {
     db: SqliteConn,
+    observations: Option<Records>,
     object: Object,
     alarm: Option<Millis>,
     /// The object's clock when this slot was last handed out ([`Inner::slot`]).
@@ -400,6 +407,16 @@ fn transaction<T>(
 }
 
 impl Slot {
+    fn turn(&mut self, wall: Millis, observations: Option<&Records>) -> &mut Self {
+        self.wall = wall;
+        if self.observations.is_none()
+            && let Some(records) = observations
+        {
+            self.observations = Some(records.clone());
+        }
+        self
+    }
+
     /// One transaction: commit on `Ok`, roll back on `Err` or panic (as Durable Objects do).
     /// An operation refused because a refold must run in the background schedules it, in a
     /// transaction of its own (as the Cloudflare host does), so the job outlives the rollback.
@@ -420,15 +437,26 @@ impl Slot {
         f: impl FnOnce(&SqliteConn, &Object) -> Result<Applied<T>, HostError>,
     ) -> Result<Committed<T>, HostError> {
         let writes = self.db.total_changes();
-        let applied = transaction(&self.db, |db| f(db, &self.object))
-            .inspect_err(|error| self.object.rolled_back(error))?;
-        let armed = applied.alarm.map(|at| {
+        let guard =
+            self.observations.as_ref().map(|records| (records, Transaction::begin(&self.object)));
+        let result = transaction(&self.db, |db| f(db, &self.object));
+        let armed = result.as_ref().ok().and_then(|applied| applied.alarm).map(|at| {
             driver::earliest(self.watch_at, self.follow_at()).map_or(at, |floor| at.min(floor))
         });
         if let Some(at) = armed {
             self.alarm = Some(at);
         }
-        Ok(Committed { value: applied.value, wrote: self.db.total_changes() != writes, armed })
+        let wrote = self.db.total_changes() != writes;
+        if let Some((records, guard)) = guard {
+            // No virtual time passes in a SQLite transaction. Detach before rollback
+            // recovery, watch publication or any other transaction on this object.
+            let mut records = records.borrow_mut();
+            guard.finish(wrote, result.as_ref().err(), Duration::ZERO, |fact| {
+                records.push(Observation { at: self.wall, fact });
+            });
+        }
+        let applied = result.inspect_err(|error| self.object.rolled_back(error))?;
+        Ok(Committed { value: applied.value, wrote, armed })
     }
 
     fn run<T>(
@@ -599,6 +627,7 @@ struct Inner {
     fault_targets: Vec<String>,
     rng: u64,
     journal: Vec<JournalEntry>,
+    observations: Option<Records>,
     /// Every message each queue received, duplicates included.
     queues: BTreeMap<String, Vec<Queued>>,
     /// Stand-ins for D1 databases, by binding name, created on first use.
@@ -661,6 +690,7 @@ impl Inner {
                         Slot {
                             db,
                             object,
+                            observations: None,
                             alarm: None,
                             now,
                             model,
@@ -679,8 +709,14 @@ impl Inner {
             }
         };
         slot.now = now;
-        slot.wall = wall;
+        slot.turn(wall, self.observations.as_ref());
         Ok(slot)
+    }
+
+    fn slots(&mut self) -> impl Iterator<Item = &mut Slot> {
+        let now = self.now;
+        let observations = self.observations.as_ref();
+        self.objects.values_mut().map(move |slot| slot.turn(now, observations))
     }
 
     /// The keys of the named subjects `value` seals under ([`Memory::fetch_keys`]).
@@ -1285,19 +1321,23 @@ impl Inner {
     }
 
     fn run_alarm(&mut self, name: &str) -> Result<usize, HostError> {
-        let slot = self.slot(name)?;
-        slot.alarm = None;
-        slot.watch_at = slot.watch_at.filter(|at| *at > slot.wall);
-        let mut pass = alarm::Pass { inner: self, name };
-        let result = projections::ready(driver::run(&mut pass, 1, 0))
-            .ok_or_else(|| HostError::Corrupt("memory alarm suspended".into()))
-            .and_then(std::convert::identity);
-        if result.is_err() {
-            let at = self.now;
-            let slot = self.slot(name)?;
-            if let Some(when) = driver::handoff(at, slot.alarm, false, true) {
-                slot.alarm = Some(when);
+        let start = self.now;
+        let mut pass = alarm::Pass::new(self, name);
+        let result = pass.run();
+        if pass.inner.observations.is_some() {
+            let outcome = match &result {
+                Err(error) => Outcome::error(error),
+                Ok(_) if pass.interrupted => Outcome::Cancelled,
+                Ok(_) => Outcome::Succeeded,
+            };
+            if result.is_err() || pass.interrupted {
+                pass.inner.record(|_| Fact::AlarmFailure(pass.phase));
             }
+            pass.inner.record(|_| Fact::Alarm {
+                outcome,
+                elapsed: Duration::from_millis(pass.inner.now.saturating_sub(start)),
+                lateness: pass.deadline.map(|at| Duration::from_millis(start.saturating_sub(at))),
+            });
         }
         result
     }
@@ -1329,7 +1369,7 @@ impl Inner {
     }
 
     fn run_local_step(&mut self, name: &str, lane: &str) -> Result<(), HostError> {
-        let mut pass = alarm::Pass { inner: self, name };
+        let mut pass = alarm::Pass::new(self, name);
         match driver::local(&mut pass, lane.to_string(), std::convert::identity)? {
             driver::Local::Ran(LocalStep::Handled { command, response }) => {
                 let address = self.slot(name)?.object.address().clone();
@@ -1576,9 +1616,7 @@ impl Inner {
             return self.restart(from);
         }
         let summary = self.complete(from, &[report], now)?;
-        for dead in summary.dead {
-            self.journal.push(JournalEntry::DeadLettered { from: from.to_string(), dead });
-        }
+        self.observed_drain(from, summary);
         Ok(())
     }
 
@@ -1589,7 +1627,7 @@ impl Inner {
             return self.local_step(name, job);
         }
         if job == WATCH {
-            return self.run_watch(name);
+            return self.run_watch(name).map(|_| ());
         }
         if job == FOLLOW {
             return self.tell(name).map(|_| ());
@@ -1649,33 +1687,37 @@ impl Inner {
         use gesta_host::driver::delivery::{self, Route};
 
         let model = self.objects.get(from).map_or_else(|| self.model.clone(), |s| s.model.clone());
-        match delivery::route(&model, from, lane) {
+        let mut sends = Sends::new(self, &model, lane);
+        let report = match delivery::route(&model, from, lane) {
             Route::Object(call) => {
                 let report = self.deliver_to_object(call);
                 // Finish the push even on a lost answer. During rollout an absent receiver
                 // has no followers and its not-hosted deferral still stands.
                 if self.stepwise {
-                    return report;
-                }
-                match self.tell(&lane.target) {
-                    Ok(true) | Err(HostError::UnknownObject(_)) => report,
-                    Ok(false) => LaneReport::failed(lane, "crash during a push", true),
-                    Err(error) => LaneReport::failed(lane, error.to_string(), true),
+                    report
+                } else {
+                    match self.tell(&lane.target) {
+                        Ok(true) | Err(HostError::UnknownObject(_)) => report,
+                        Ok(false) => LaneReport::failed(lane, "crash during a push", true),
+                        Err(error) => LaneReport::failed(lane, error.to_string(), true),
+                    }
                 }
             }
             Route::Queue(name) => self.deliver_to_queue(from, &name, lane),
             Route::Sqlite(name) => {
                 let schema = Schema { dialect: Dialect::Sqlite, setup: model.setup(&name) };
-                self.deliver_to_d1(&name, &schema, lane)
+                self.deliver_to_d1(&name, &schema, lane, &mut sends)
             }
             Route::Postgres(name) => {
                 let schema = Schema { dialect: Dialect::Postgres, setup: model.setup(&name) };
-                self.deliver_to_postgres(&name, &schema, lane)
+                self.deliver_to_postgres(&name, &schema, lane, &mut sends)
             }
-            Route::Sink => self.deliver_to_sink(&model, lane),
-            Route::Keeper => self.deliver_to_keeper(&model, lane),
-            Route::Unknown => delivery::unknown(lane),
-        }
+            Route::Sink => self.deliver_to_sink(&model, lane, &mut sends),
+            Route::Keeper => self.deliver_to_keeper(&model, lane, &mut sends),
+            Route::Unknown => return delivery::unknown(lane),
+        };
+        sends.finish(&report);
+        report
     }
 
     fn database(&mut self, name: &str) -> Result<&FakeD1, MemoryError> {
@@ -1690,34 +1732,54 @@ impl Inner {
     }
 
     /// The same code the Durable Object host runs, against an in-memory SQLite database.
-    fn deliver_to_d1(&mut self, name: &str, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
+    fn deliver_to_d1(
+        &mut self,
+        name: &str,
+        schema: &Schema<'_>,
+        lane: &Lane,
+        sends: &mut Sends<'_>,
+    ) -> LaneReport {
         if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let report = match self.database(name) {
             Ok(db) => {
-                projections::ready(projections::apply_lane(db, schema, lane)).unwrap_or_else(|| {
+                let batches = sends.batches();
+                projections::ready(projections::apply_lane_observed(db, schema, lane, |n| {
+                    batches.begin(n)
+                }))
+                .unwrap_or_else(|| {
                     LaneReport::failed(lane, "the in-memory database cannot wait", false)
                 })
             }
             Err(error) => LaneReport::failed(lane, error.to_string(), true),
         };
         if report.failure.is_none() && self.loses_ack(&lane.target) {
-            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+            return sends.lost_ack();
         }
         report
     }
 
     /// The same code the Worker runs over Hyperdrive, against a database of the test Postgres
     /// server (the `postgres` feature).
-    fn deliver_to_postgres(&mut self, name: &str, schema: &Schema<'_>, lane: &Lane) -> LaneReport {
+    fn deliver_to_postgres(
+        &mut self,
+        name: &str,
+        schema: &Schema<'_>,
+        lane: &Lane,
+        sends: &mut Sends<'_>,
+    ) -> LaneReport {
         if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         #[cfg(feature = "postgres")]
         let report = match self.postgres(name) {
             Ok(db) => {
-                projections::ready(projections::apply_lane(db, schema, lane)).unwrap_or_else(|| {
+                let batches = sends.batches();
+                projections::ready(projections::apply_lane_observed(db, schema, lane, |n| {
+                    batches.begin(n)
+                }))
+                .unwrap_or_else(|| {
                     LaneReport::failed(lane, "the Postgres connection cannot wait", false)
                 })
             }
@@ -1731,7 +1793,7 @@ impl Inner {
             LaneReport::failed(lane, error, false)
         };
         if report.failure.is_none() && self.loses_ack(&lane.target) {
-            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+            return sends.lost_ack();
         }
         report
     }
@@ -1763,49 +1825,70 @@ impl Inner {
     /// A handler projection's lane, to the handlers [`Memory::with_handlers`] gave, or into
     /// memory's own record of it. A handler must finish without waiting on anything memory does
     /// not drive.
-    fn deliver_to_sink(&mut self, model: &Model, lane: &Lane) -> LaneReport {
+    fn deliver_to_sink(&mut self, model: &Model, lane: &Lane, sends: &mut Sends<'_>) -> LaneReport {
         if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: delivery failed", true);
         }
         let Some(handlers) = self.handlers.clone() else {
             let report = self.record_sink(model, lane);
             if report.failure.is_none() && self.loses_ack(&lane.target) {
-                return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+                return sends.lost_ack();
             }
             return report;
         };
-        let Some(report) = projections::ready(handlers::deliver(&handlers, model, lane)) else {
+        let batches = sends.batches();
+        let Some(report) =
+            projections::ready(handlers::deliver_observed(&handlers, model, lane, |n| {
+                batches.begin(n)
+            }))
+        else {
             let error = "the handler waited on something memory does not drive";
             return LaneReport::failed(lane, error, true);
         };
         if report.failure.is_none() && self.loses_ack(&lane.target) {
-            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+            return sends.lost_ack();
         }
         report
     }
 
     /// A keeper's lane, to the keeper [`Memory::with_handlers`] gave, or memory's own record.
-    fn deliver_to_keeper(&mut self, model: &Model, lane: &Lane) -> LaneReport {
+    fn deliver_to_keeper(
+        &mut self,
+        model: &Model,
+        lane: &Lane,
+        sends: &mut Sends<'_>,
+    ) -> LaneReport {
         // As on Cloudflare, an injected fault is a plain failure, and counts an attempt.
         if self.fails(&lane.target) {
             return LaneReport::failed(lane, "injected fault: the keeper failed", true);
         }
         let report = match self.handlers.clone() {
-            Some(handlers) => projections::ready(compaction::deliver(&handlers, model, lane))
+            Some(handlers) => {
+                let batches = sends.batches();
+                projections::ready(compaction::deliver_observed(&handlers, model, lane, |n| {
+                    batches.begin(n)
+                }))
                 .unwrap_or_else(|| {
                     let error = "the keeper waited on something memory does not drive";
                     LaneReport::unavailable(lane, error)
-                }),
+                })
+            }
             None => {
+                let batches = sends.batches();
                 for item in &lane.items {
                     if let Message::Recall { source, rewrite, name, input, through, .. } =
                         &item.message
-                        && self.first_recall(&lane.target, source, rewrite)
                     {
-                        let kept = self.kept.entry(source.to_string()).or_default();
-                        kept.retain(|seq, event| {
-                            *seq > *through || recall_kept(model, name, input, event)
-                        });
+                        let scope = batches.begin(1);
+                        if self.first_recall(&lane.target, source, rewrite) {
+                            let kept = self.kept.entry(source.to_string()).or_default();
+                            kept.retain(|seq, event| {
+                                *seq > *through || recall_kept(model, name, input, event)
+                            });
+                        }
+                        if let Some(scope) = scope {
+                            scope.finish(Outcome::Succeeded);
+                        }
                     }
                 }
                 let applied = || ItemOutcome::Delivered { note: Note::Applied };
@@ -1816,7 +1899,7 @@ impl Inner {
             }
         };
         if report.failure.is_none() && self.loses_ack(&lane.target) {
-            return LaneReport::failed(lane, "injected fault: acknowledgement lost", true);
+            return sends.lost_ack();
         }
         report
     }
@@ -2128,6 +2211,7 @@ impl Memory {
                 rng: 0,
                 orphans: BTreeMap::new(),
                 journal: Vec::new(),
+                observations: None,
                 queues: BTreeMap::new(),
                 databases: BTreeMap::new(),
                 #[cfg(feature = "postgres")]
@@ -2227,7 +2311,9 @@ impl Memory {
         let address = Address::aggregate(stream.aggregate.as_str(), stream.id.as_str());
         let name = inner.model.object_name(&address);
         let (now, lane) = (inner.now, format!("sink:{projection}"));
-        inner.slot(&name)?.tx(|db, object| object.resume_lane(db, &lane, resume, now))?;
+        let change =
+            inner.slot(&name)?.tx(|db, object| object.resume_lane(db, &lane, resume, now))?;
+        inner.record(|model| Fact::transition(model, &change, Some(resume)));
         Ok(())
     }
 
@@ -2338,8 +2424,7 @@ impl Memory {
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, HostError> {
-        let request = self.admit_command(request)?;
-        self.send_admitted(target, &request, None)
+        self.submit(target, request, None)
     }
 
     /// The keys of the named subjects `value` seals under, as a Worker fetches them before a
@@ -2358,8 +2443,21 @@ impl Memory {
         request: &CommandRequest,
         keys: &SealKeys,
     ) -> Result<CommandResponse, HostError> {
-        let request = self.admit_command(request)?;
-        self.send_admitted(target, &request, Some(keys))
+        self.submit(target, request, Some(keys))
+    }
+
+    fn submit(
+        &self,
+        target: &Address,
+        request: &CommandRequest,
+        keys: Option<&SealKeys>,
+    ) -> Result<CommandResponse, HostError> {
+        self.observed(
+            Operation::Command,
+            |model| Declared::target(model, target),
+            || self.send_admitted(target, self.admit_command(request)?.as_ref(), keys),
+            Outcome::command,
+        )
     }
 
     /// The explorer may already have fetched the named keys in a separate step.
@@ -2480,8 +2578,12 @@ impl Memory {
         events: &[Json],
         meta: &SendMeta,
     ) -> Result<CommandResponse, HostError> {
-        let meta = self.admit_record(meta)?;
-        self.record_as(stream, events, &[], &meta)
+        self.observed(
+            Operation::Record,
+            |model| Declared::aggregate(model, &stream.aggregate),
+            || self.record_as(stream, events, &[], self.admit_record(meta)?.as_ref()),
+            Outcome::command,
+        )
     }
 
     /// [`Memory::record`] for history written by older code: each event as stored, with its kind
@@ -2492,11 +2594,19 @@ impl Memory {
         events: &[(String, u32, Json)],
         meta: &SendMeta,
     ) -> Result<CommandResponse, HostError> {
-        let meta = self.admit_record(meta)?;
-        let payloads: Vec<Json> = events.iter().map(|(_, _, payload)| payload.clone()).collect();
-        let stored_as: Vec<(String, u32)> =
-            events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
-        self.record_as(stream, &payloads, &stored_as, &meta)
+        self.observed(
+            Operation::Record,
+            |model| Declared::aggregate(model, &stream.aggregate),
+            || {
+                let meta = self.admit_record(meta)?;
+                let payloads: Vec<Json> =
+                    events.iter().map(|(_, _, payload)| payload.clone()).collect();
+                let stored_as: Vec<(String, u32)> =
+                    events.iter().map(|(kind, rev, _)| (kind.clone(), *rev)).collect();
+                self.record_as(stream, &payloads, &stored_as, &meta)
+            },
+            Outcome::command,
+        )
     }
 
     fn record_as(
@@ -2521,9 +2631,16 @@ impl Memory {
     }
 
     pub fn read(&self, target: &Address) -> Result<Snapshot, HostError> {
-        let mut inner = self.inner.borrow_mut();
-        let name = inner.model.object_name(target);
-        inner.read(&name, None)
+        self.observed(
+            Operation::Read,
+            |model| Declared::target(model, target),
+            || {
+                let mut inner = self.inner.borrow_mut();
+                let name = inner.model.object_name(target);
+                inner.read(&name, None)
+            },
+            |_| Outcome::Succeeded,
+        )
     }
 
     /// Read `target`, a split view's key once it has asked the partitions `token` names, running
@@ -2551,12 +2668,19 @@ impl Memory {
     /// to run first (the deliveries were dead-lettered), or at once, running nothing, for an
     /// overflowed token ([`Token::overflowed`]).
     pub fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, MemoryError> {
-        let token = self.verify_token(token)?;
-        let mut inner = self.inner.borrow_mut();
-        let name = inner.model.object_name(target);
-        let caught_up = inner.catch_up(&name, &token)?;
-        let snapshot = inner.read(&name, None)?;
-        Ok(ReadAfter { snapshot, caught_up })
+        self.observed(
+            Operation::ReadAfter,
+            |model| Declared::target(model, target),
+            || {
+                let token = self.verify_token(token)?;
+                let mut inner = self.inner.borrow_mut();
+                let name = inner.model.object_name(target);
+                let caught_up = inner.catch_up(&name, &token)?;
+                let snapshot = inner.read(&name, None)?;
+                Ok(ReadAfter { snapshot, caught_up })
+            },
+            |answer| Outcome::wait(token.overflowed(), answer.caught_up),
+        )
     }
 
     /// Whether `projection` has delivered what `token` lists for it
@@ -2565,6 +2689,15 @@ impl Memory {
     /// answers `caught_up: false`. A token naming more than [`gesta_host::MAX_PROJECTED_STREAMS`]
     /// of its streams is refused; an overflowed one answers at once, not caught up.
     pub fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, MemoryError> {
+        self.observed(
+            Operation::Projected,
+            |model| Declared::projection(model, projection),
+            || self.wait_projected(projection, token),
+            |answer| Outcome::wait(token.overflowed(), answer.caught_up),
+        )
+    }
+
+    fn wait_projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, MemoryError> {
         let token = self.verify_token(token)?;
         let mut inner = self.inner.borrow_mut();
         if !inner.model.projections().any(|name| name == projection) {
@@ -2590,7 +2723,12 @@ impl Memory {
             if answer.caught_up {
                 return Ok(answer);
             }
-            let Some(next) = inner.next_due(Some(deadline)) else { return Ok(answer) };
+            let Some(next) = inner.next_due(Some(deadline)) else {
+                if inner.now >= deadline {
+                    inner.record(|_| Fact::WaitExpired(Operation::Projected));
+                }
+                return Ok(answer);
+            };
             alarms += 1;
             if alarms >= MAX_ALARMS {
                 return Err(MemoryError::NotSettling(alarms));
@@ -2904,7 +3042,7 @@ impl Memory {
     pub fn pending(&self) -> Result<u64, HostError> {
         let mut inner = self.inner.borrow_mut();
         let mut total = 0;
-        for slot in inner.objects.values_mut() {
+        for slot in inner.slots() {
             total += slot.tx(|db, object| object.pending(db).map(Applied::new))?;
         }
         Ok(total)
@@ -3362,7 +3500,7 @@ impl Memory {
     pub(crate) fn dead_letter_count(&self) -> Result<usize, HostError> {
         let mut inner = self.inner.borrow_mut();
         let mut count = 0;
-        for slot in inner.objects.values_mut() {
+        for slot in inner.slots() {
             count += slot.tx(|db, object| object.dead_letters(db).map(Applied::new))?.len();
         }
         Ok(count)

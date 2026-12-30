@@ -6,6 +6,8 @@
 
 use std::cell::Cell;
 
+use gesta_core::{Address, Model, ObjectKind};
+use gesta_host::observe::Declared;
 use serde::Serialize;
 
 /// Rows written and alarms set since the count was last taken.
@@ -53,7 +55,7 @@ struct RowLine<'a> {
 /// The line a call logs: `None` when it wrote no rows, set no alarm and was not the instance's
 /// first.
 pub(crate) fn row_line(
-    object: &str,
+    target: Option<(&Model, &Address)>,
     on: On,
     (rows, alarms): (u64, u64),
     fresh: bool,
@@ -61,6 +63,21 @@ pub(crate) fn row_line(
     if rows == 0 && alarms == 0 && !fresh {
         return None;
     }
+    // Never derive this label from a platform ID or by slicing the object name.
+    let group = target.map(|(model, address)| {
+        let name = match address.kind {
+            ObjectKind::Directory => Declared::aggregate(model, &address.name).map(Declared::name),
+            ObjectKind::Projection => {
+                Declared::projection(model, &address.name).map(Declared::name)
+            }
+            ObjectKind::Relay => {
+                model.consumer(ObjectKind::View, &address.name).map(|kit| kit.name())
+            }
+            _ => Declared::target(model, address).map(Declared::name),
+        };
+        format!("{}:{}", address.kind, name.unwrap_or("unknown"))
+    });
+    let object = group.as_deref().unwrap_or("unknown");
     serde_json::to_string(&RowLine { gesta: "rows", object, on, rows, alarms, fresh }).ok()
 }
 
@@ -70,23 +87,28 @@ mod tests {
 
     #[test]
     fn a_call_that_wrote_logs_one_json_line() {
-        let line = row_line("Bank.view:Balances/a-1", On::Alarm, (14, 1), false);
-        let expected = r#"{"gesta":"rows","object":"Bank.view:Balances/a-1","on":"alarm","rows":14,"alarms":1,"fresh":false}"#;
+        let line = row_line(None, On::Alarm, (14, 1), false);
+        let expected = r#"{"gesta":"rows","object":"unknown","on":"alarm","rows":14,"alarms":1,"fresh":false}"#;
         assert_eq!(line.as_deref(), Some(expected));
     }
 
     #[test]
     fn a_quiet_call_logs_nothing_unless_it_is_the_instances_first() {
-        assert_eq!(row_line("Bank.agg:Account/a", On::Fetch, (0, 0), false), None);
-        let first = row_line("Bank.agg:Account/a", On::Socket, (0, 0), true).unwrap();
+        assert_eq!(row_line(None, On::Fetch, (0, 0), false), None);
+        let first = row_line(None, On::Socket, (0, 0), true).unwrap();
         assert!(first.ends_with(r#""on":"socket","rows":0,"alarms":0,"fresh":true}"#), "{first}");
     }
 
     #[test]
-    fn a_name_is_escaped() {
-        let line = row_line("Bank.agg:Account/a\"b", On::Fetch, (1, 0), false).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["object"], "Bank.agg:Account/a\"b");
+    fn hostile_names_and_keys_share_one_group() {
+        let model = Model::builder("Probe").build().unwrap();
+        for key in ["private-key", "private/key?after=secret"] {
+            let target = Address::new(ObjectKind::Aggregate, "private-type", key);
+            let line = row_line(Some((&model, &target)), On::Fetch, (1, 0), false).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["object"], "agg:unknown");
+            assert!(!line.contains("private"));
+        }
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub struct Application {
     limits: Limits,
     read_wait: u64,
     watch_age: Option<u64>,
+    #[cfg(feature = "telemetry")]
+    meter: Option<opentelemetry::metrics::Meter>,
 }
 
 impl Application {
@@ -49,6 +51,8 @@ impl Application {
             limits: Limits::default(),
             read_wait: 5_000,
             watch_age: None,
+            #[cfg(feature = "telemetry")]
+            meter: None,
         }
     }
 
@@ -82,6 +86,14 @@ impl Application {
         self
     }
 
+    /// Record metrics through the application's meter. `open` captures the tracing dispatch,
+    /// not the current span. Closing this stage never shuts down the application's SDK.
+    #[cfg(feature = "telemetry")]
+    pub fn with_meter(mut self, meter: opentelemetry::metrics::Meter) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+
     /// Check declarations and resolved values without creating a stage or binding a listener.
     pub fn check(&self) -> Result<(), String> {
         self.resolve().map(drop)
@@ -103,18 +115,24 @@ impl Application {
         gesta_native::barrier("deploy-pending");
         let resources = self.resources.open(&stage).map_err(message)?;
         gesta_native::barrier("deploy-provisioned");
-        let host = stage
-            .open(Config {
-                model: self.model,
-                tokens,
-                vault,
-                limits,
-                read_wait: self.read_wait,
-                watch_age: limits.watch_max_age,
-                handlers: self.handlers,
-                resources,
-            })
-            .map_err(message)?;
+        let config = Config {
+            model: self.model,
+            tokens,
+            vault,
+            limits,
+            read_wait: self.read_wait,
+            watch_age: limits.watch_max_age,
+            handlers: self.handlers,
+            resources,
+        };
+        #[cfg(feature = "telemetry")]
+        let host = match self.meter {
+            Some(meter) => stage.open_with_meter(config, meter),
+            None => stage.open(config),
+        };
+        #[cfg(not(feature = "telemetry"))]
+        let host = stage.open(config);
+        let host = host.map_err(message)?;
         plan.activate(&host)?;
         Ok(host)
     }

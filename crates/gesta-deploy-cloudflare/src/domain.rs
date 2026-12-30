@@ -11,7 +11,7 @@ use gesta_deploy::requirements::{self, Capability, Issue, Problem, TOKEN_OLDER};
 use gesta_iac::{Handle, Input, Secret, Stack};
 use gesta_iac_cloudflare::{
     Binding, BuildOptions, Bundle, D1Database, Hyperdrive, KvNamespace, Module, Queue, R2Bucket,
-    StoreSecret, WorkerScript,
+    StoreSecret, WorkerLogs, WorkerScript, WorkerTraces,
 };
 
 use crate::WorkerPolicy;
@@ -214,6 +214,9 @@ pub struct DomainWorker {
     compatibility_flags: Vec<String>,
     bindings: Vec<Binding>,
     workers_dev: bool,
+    observability: bool,
+    logs: Option<WorkerLogs>,
+    traces: Option<WorkerTraces>,
     renamed_from: Option<String>,
     received_from: Option<Handle<WorkerScript>>,
     retirement: Option<crate::Retirement>,
@@ -251,6 +254,9 @@ impl DomainWorker {
             compatibility_flags: Vec::new(),
             bindings: Vec::new(),
             workers_dev: false,
+            observability: true,
+            logs: None,
+            traces: None,
             renamed_from: None,
             received_from: None,
             retirement: None,
@@ -276,6 +282,27 @@ impl DomainWorker {
     #[must_use]
     pub fn compatibility_flag(mut self, flag: impl Into<String>) -> Self {
         self.compatibility_flags.push(flag.into());
+        self
+    }
+
+    /// Set the legacy observability switch. An inherited active signal still blocks deployment.
+    #[must_use]
+    pub fn observability(mut self, enabled: bool) -> Self {
+        self.observability = enabled;
+        self
+    }
+
+    /// Manage Workers Logs. Use `WorkerLogs::new(false)` to disable inherited capture.
+    #[must_use]
+    pub fn logs(mut self, logs: WorkerLogs) -> Self {
+        self.logs = Some(logs);
+        self
+    }
+
+    /// Manage Workers Traces. The guard refuses enabled traces, even at zero sampling.
+    #[must_use]
+    pub fn traces(mut self, traces: WorkerTraces) -> Self {
+        self.traces = Some(traces);
         self
     }
 
@@ -532,6 +559,9 @@ impl DomainWorker {
             stack.error(format!("{id}: {error}"));
         }
         script.workers_dev = self.workers_dev;
+        script.observability = self.observability;
+        script.logs = self.logs;
+        script.traces = self.traces;
         for flag in self.compatibility_flags {
             script = script.compatibility_flag(flag);
         }

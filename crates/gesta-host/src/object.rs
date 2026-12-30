@@ -17,7 +17,9 @@ use gesta_core::{
 use crate::KeyAnswer;
 use crate::SqlError;
 use crate::archive::{self, HistoryEntry, Log, SegmentRef};
+use crate::driver::Job;
 use crate::ingress::{self, SealKeys, SealPlan, Site};
+use crate::observe::Outcome as JobOutcome;
 use crate::vault::{DataKey, Unlocked, Wrapped};
 
 mod compact;
@@ -28,6 +30,7 @@ mod follow;
 mod garbage;
 mod keys;
 mod merge;
+pub(crate) mod observation;
 mod park;
 mod reasons;
 mod recall;
@@ -418,6 +421,7 @@ pub struct Object {
     /// Events given up because the view could not apply them, and why, since
     /// [`Object::take_refused`] last asked.
     refused: RefCell<Vec<String>>,
+    pending: RefCell<Option<observation::Pending>>,
 }
 
 /// What a platform logs after a transaction ([`Object::take_warnings`]).
@@ -485,6 +489,7 @@ impl Object {
             healed: Cell::new(None),
             warnings: Cell::new(Warnings::default()),
             refused: RefCell::default(),
+            pending: RefCell::default(),
         })
     }
 
@@ -955,6 +960,9 @@ impl Object {
                 bytes: usize::try_from(added).unwrap_or(usize::MAX),
                 limit: usize::try_from(self.limits.max_commit_bytes).unwrap_or(usize::MAX),
             });
+        }
+        if let Some(pending) = self.pending.borrow_mut().as_mut() {
+            pending.appended(events, added);
         }
         Ok(Applied {
             value: CommandResponse::Accepted {
@@ -2037,6 +2045,9 @@ impl Object {
     /// Refuse to write once storage reaches the budget ([`Limits::storage_budget`]).
     fn check_storage(&self, conn: &dyn SqlConn) -> Result<(), HostError> {
         let size = conn.database_size()?;
+        if let Some(pending) = self.pending.borrow_mut().as_mut() {
+            pending.budget(size);
+        }
         if size >= self.limits.storage_budget {
             return Err(HostError::StorageFull { size, budget: self.limits.storage_budget });
         }
@@ -2086,18 +2097,30 @@ impl Object {
             };
             // A lane is due when its *head* is due: later rows never overtake a backed-off head.
             // Local lanes are the object's own to run ([`Object::run_local`]).
-            let heads = conn.query(
-                "SELECT o.lane FROM gesta_outbox o
-                 WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
-                   AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
-                   AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
-                 ORDER BY o.id LIMIT ?2",
-                &[SqlValue::int(now), limit],
-            )?;
+            macro_rules! heads {
+                ($columns:literal) => {
+                    concat!("SELECT ", $columns, " FROM gesta_outbox o
+                     WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
+                       AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
+                       AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
+                     ORDER BY o.id LIMIT ?2")
+                };
+            }
+            let sql = if self.pending.borrow().is_some() {
+                heads!("o.lane, o.next_at")
+            } else {
+                heads!("o.lane")
+            };
+            let heads = conn.query(sql, &[SqlValue::int(now), limit])?;
             let mut plan = DrainPlan::default();
             for head in &heads {
                 let target = Cols::new(head, "outbox head").str(0)?;
                 if let Some(lane) = self.lane(conn, target, hold)? {
+                    if let Some(pending) = self.pending.borrow_mut().as_mut()
+                        && let Some(at) = head.get(1).and_then(SqlValue::as_u64)
+                    {
+                        pending.head(self, target, now.saturating_sub(at));
+                    }
                     plan.lanes.push(lane);
                 }
                 if plan.lanes.len() >= self.limits.lanes {
@@ -2136,6 +2159,13 @@ impl Object {
             let due = due && !target.starts_with(LOCAL) && !self.stopped(conn, target)?;
             let hold = self.rewriting(conn)?.is_some();
             let lane = if due { self.lane(conn, target, hold)? } else { None };
+            if lane.is_some()
+                && let Some(pending) = self.pending.borrow_mut().as_mut()
+                && let Some(at) =
+                    head.first().and_then(|row| row.first()).and_then(SqlValue::as_u64)
+            {
+                pending.head(self, target, now.saturating_sub(at));
+            }
             Ok(Applied { value: lane, alarm })
         })
     }
@@ -2633,15 +2663,22 @@ impl Object {
                 return idle();
             }
             self.prepare(conn)?;
-            let rows = conn.query(
+            let sql = if self.pending.borrow().is_some() {
+                "SELECT id, target, body, next_at, last_error IS NOT NULL FROM gesta_outbox
+                 WHERE lane = ?1 ORDER BY id LIMIT 1"
+            } else {
                 "SELECT id, target, body, next_at FROM gesta_outbox WHERE lane = ?1
-                 ORDER BY id LIMIT 1",
-                &[lane.into()],
-            )?;
+                 ORDER BY id LIMIT 1"
+            };
+            let rows = conn.query(sql, &[lane.into()])?;
             let Some(row) = rows.first() else { return idle() };
             let cols = Cols::new(row, "local step");
-            if cols.u64(3)? > now {
+            let due = cols.u64(3)?;
+            if due > now {
                 return idle();
+            }
+            if let Some(pending) = self.pending.borrow_mut().as_mut() {
+                pending.dispatch(lane, now - due, row.get(4).and_then(SqlValue::as_u64) == Some(0));
             }
             let (id, target) = (cols.i64(0)?, cols.str(1)?.to_string());
             let step = if target != self.name {
@@ -2726,6 +2763,11 @@ impl Object {
             };
             // A local lane has no breaker: nothing changes that a drain would report.
             let failed = self.fail_row(conn, &failure, false, now, &mut Vec::new())?;
+            if let Some(failure) = &failed
+                && let Some(pending) = self.pending.borrow_mut().as_mut()
+            {
+                pending.failed(lane, failure);
+            }
             self.rearm_drain(conn, now)?;
             let dead = match failed {
                 Some(Failed::Dead(dead)) => Some(dead),
@@ -2988,6 +3030,7 @@ impl Object {
                 Some(row) if Cols::new(row, "archive job").u64(0)? <= now => {}
                 _ => return none(),
             }
+            self.job_step(Job::Archive, JobOutcome::Succeeded);
             if let Some(segment) = self.pending_segment(conn, log)? {
                 let rows = self.log_rows(conn, log, segment.first, segment.last)?;
                 let bytes = archive::encode(&self.name, log, &rows)?;
@@ -2998,10 +3041,12 @@ impl Object {
                 return Ok(Applied::new(Some(SegmentPlan { segment, bytes })));
             }
             let Some((first, upto)) = self.archive_range(conn, log)? else {
+                self.job_idle();
                 conn.exec("DELETE FROM gesta_jobs WHERE name = ?1", &[ARCHIVE_JOB.into()])?;
                 return Ok(Applied { value: None, alarm: self.next_alarm(conn)? });
             };
             let Some(last) = self.page_end(conn, log, first - 1, upto - first + 1)? else {
+                self.job_idle();
                 return none();
             };
             let rows = self.log_rows(conn, log, first, last)?;
@@ -3076,6 +3121,8 @@ impl Object {
             if self.pending_segment(conn, segment.log)?.as_ref() != Some(segment) {
                 return Ok(Applied::new(()));
             }
+            self.job_step(Job::Archive, JobOutcome::Succeeded);
+            self.job_items(segment.count);
             let (table, position) = (segment.log.table(), segment.log.position());
             conn.exec(
                 &format!("DELETE FROM {table} WHERE {position} BETWEEN ?1 AND ?2"),
@@ -3261,6 +3308,9 @@ impl Object {
         conn: &dyn SqlConn,
         now: Millis,
     ) -> Result<Applied<()>, HostError> {
+        if let Some(pending) = self.pending.borrow_mut().as_mut() {
+            pending.refold = true;
+        }
         self.guard(|| {
             if self.log().is_none() || !self.exists(conn)? {
                 return Ok(Applied::new(()));
@@ -3301,6 +3351,7 @@ impl Object {
                 Some(row) if Cols::new(row, "refold job").u64(0)? <= now => {}
                 _ => return idle(),
             }
+            self.job_step(Job::Refold, JobOutcome::Succeeded);
             let target = self.state_rev()?;
             let meta = self.load(conn)?;
             if meta.state_rev == target {
@@ -3349,6 +3400,7 @@ impl Object {
                 )?;
                 return self.finish_refold(conn);
             };
+            self.job_items(entries.len() as u64);
             match self.address.kind {
                 ObjectKind::Aggregate => {
                     let events: Vec<StoredEvent> = entries.into_iter().map(|e| e.event).collect();

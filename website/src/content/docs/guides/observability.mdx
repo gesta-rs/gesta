@@ -1,0 +1,232 @@
+---
+title: Observing the object runtime
+description: Use OpenTelemetry and in-memory observations to distinguish a repeated request, a committed write and a retried delivery in the bank.
+sidebar:
+  order: 18
+---
+
+The bank's Feed receives the same debit twice. Did the account lose money twice?
+Check the account history first. The recorder can commit a batch and lose its answer.
+The bank then sends the batch again, even though the account committed only one debit.
+
+Gesta measures the serving call, the object write and the delivery separately. Use those
+measurements to locate a failure. Use stored state, receipts and the destination's records to
+establish what happened. A process can die after commit but before reporting it. Never repeat
+a business operation to fill a gap in telemetry.
+
+## See the difference in memory
+
+Start with a [bank in memory](/guides/clients/#run-it-in-memory). Open an account and settle
+the welcome bonus before recording. In this test `account` names that account, `address` is its
+aggregate address, `before` is its balance and `command` is a fresh command ID. Keep the ID and
+payload the same for both calls.
+
+```rust snippet="website/snippets/tests/observability.rs#repeated-deposit"
+```
+
+Both calls return an accepted receipt. The helper below checks the serving outcome and sums
+only new events on committed writes. Take the observations before settling again, or the
+window can also contain work done by policies and other objects.
+
+```rust snippet="website/snippets/tests/observability.rs#command-observations"
+```
+
+`with_observations` starts a fresh recording. `take_observations` empties that buffer without
+advancing the scheduler or consuming the journal. Times use the virtual clock. The typed facts
+are for workspace tests, not an application callback API. Use [stories](/guides/testing-with-stories/)
+to test business effects independently.
+
+## Choose what to collect
+
+- **Native.** Start a loopback OTLP HTTP/protobuf receiver. Follow [Observe a local stage](/infrastructure/native/#observe-a-local-stage)
+  for the bank command, resource settings and embedding API. Both the `telemetry` feature and
+  `BANK_TELEMETRY=1` are required for bank export. The executable owns the subscriber, meter
+  provider and shutdown. Keep synchronous callbacks nonblocking. They must not panic, do I/O
+  or call back into Gesta.
+- **Memory.** The recorder above is off by default. It stores observations locally until you
+  take them. No collector is involved.
+- **Workers.** Use platform metrics and local diagnostics. Only the isolated workerd fixture
+  uses `local-observe`. Its buffer holds at most 4,096 facts per isolate and counts omissions.
+  Concurrent invocations can interleave. Neither a Worker OTLP exporter nor application metric
+  summaries are available. Don't deploy the test fixture. See [Capture and export](/reference/providers/domain-worker/#capture-and-export)
+  for the deployment guard and [Worker settings](/reference/providers/worker-script/#observability)
+  for ownership of existing settings.
+
+### Sampling and cost
+
+The native bank samples 1% of new trace roots by default. Use `OTEL_TRACES_SAMPLER=always_on`
+for an isolated synthetic run. `always_off` still records metrics and logs. Expect periodic
+metrics every 60 seconds. Each of the log and span queues holds 2,048 records and exports up
+to 512 at once. A full queue drops new records. Allow 5 seconds per export and 10 seconds total
+for shutdown, including the final flush.
+
+Budget by distinct attribute sets **per instrument**, not by trace sample rate. The reference
+provider caps each instrument at 256 sets, including overflow. Include `otel.metric.overflow`
+when summing totals. You lose the breakdown for excess sets. For a shared provider, preserve
+the histogram boundaries and [configure its limits](/infrastructure/native/#observe-a-local-stage).
+
+| Histogram | Finite upper bounds |
+| --- | --- |
+| Seconds | 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900 |
+| Counts | 0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1,024, 4,096 |
+| Bytes | Powers of four from 256 bytes through 4 GiB |
+
+A classic histogram in seconds costs 19 series per set: 16 finite buckets, an infinite bucket,
+sum and count. At the cap that's 4,864 series for one instrument on one instance. Native
+histograms have a different cost. Before enabling export, add up all instruments, application
+and SDK series, resource labels, stages and overlapping replicas during rollout. Compare your
+estimate with the destination's active series under normal load and with many distinct model
+names. If either exceeds budget, reduce dimensions or buckets and measure again.
+
+### Trust and privacy
+
+Public ingress starts a fresh trace. Accept a remote `traceparent` only after authenticating
+the peer independently. A sampling flag grants no access. For outgoing HTTP, [opt in by exact
+origin](/guides/clients/#reach-a-worker-over-http). The client sends its own span's context,
+not raw incoming headers. Traced requests do not follow redirects. No baggage or WebSocket
+context travels with them. Don't forward context to arbitrary handler URLs.
+
+An alarm starts a new trace. Each send gets its own span. Gesta stores no trace context in an
+event or outbox row. Even at full sampling, you cannot link a restarted alarm to the request
+that queued it. A batch can have several producers. Trace IDs establish neither order nor
+identity.
+
+Keep object and subject keys, command IDs, lane strings, tokens, bodies, URLs, headers, SQL and
+error text out of telemetry. Hashing a key still creates a series per key. Use only safe
+resource labels for `service.name`, `service.version` and `deployment.environment.name`.
+Application logs and platform records bypass Gesta's field checks. Worker envelopes can expose
+object IDs and automatic spans can include a consistency token in the query string. Keep
+Worker log capture and tracing off even at zero sampling. Collector filters act too late.
+Keep `GESTA_ROW_LOG` local and separate from export.
+
+## Signal catalogue
+
+The native instrumentation scope is `gesta`. The tables give the instrument name, kind and
+unit, and the allowed attributes. Prefix each attribute with `gesta.`. Counters add deltas.
+Histograms take one sample at the stated boundary. An unavailable measurement contributes no
+sample. A zero duration is possible in Memory and between I/O calls on Workers. It isn't CPU
+time.
+
+### Requests and writes
+
+| Instrument | Kind and unit | Attributes | What it measures |
+| --- | --- | --- | --- |
+| `gesta.operation.count` | Counter, operations | `operation`, `target`, `outcome` | One serving call, not each HTTP or client wrapper |
+| `gesta.operation.duration` | Histogram, s | `operation`, `target`, `outcome` | The same call through its result, including any wait |
+| `gesta.commit.duration` | Histogram, s | `object.kind`, `outcome` | Write transaction, including failure, excluding read-only work |
+| `gesta.commit.size` | Histogram, By | `object.kind` | Committed protocol size when measured |
+| `gesta.event.appended` | Counter, events | `object.kind` | New domain events, excluding copies, refolds, rewrites and roll-ups |
+| `gesta.decision.attempts` | Histogram, attempts | `recovery` | Known attempts per primary invocation, not participant calls |
+
+`operation` is `command`, `record`, `decision`, `read`, `read_after`, `projected` or `watch`.
+A watch call ends at acceptance. Replay ends at `live` or interruption. `target`
+is a declared type or `unknown`. `object.kind` is `aggregate`, `view`, `policy`, `directory`,
+`run`, `saga`, `key`, `projection`, `part` or `relay`. `recovery` is a boolean.
+
+The shared `outcome` vocabulary depends on the work. `accepted` and `duplicate` distinguish
+receipts. `id_reused` means the ID was reused for different content. A domain `rejected`
+result is distinct from `invalid`, `conflict` and `failed`. A `pending` decision is unresolved.
+Waits distinguish `caught_up`, `not_caught_up` and `overflow`. An overflow can return immediately,
+so don't count it as a timeout. Other outcomes are `succeeded`, `cancelled`, `unavailable`,
+`deferred`, `retrying` and `dead`.
+
+### Alarms and delivery
+
+| Instrument | Kind and unit | Attributes | What it measures |
+| --- | --- | --- | --- |
+| `gesta.alarm.duration` | Histogram, s | `outcome` | Pass through handoff of the next wake or failure |
+| `gesta.alarm.lateness` | Histogram, s | None | Delay at entry if the scheduled wake is known |
+| `gesta.alarm.failure` | Counter, failures | `phase` | Failed pass, including failed handoff after a successful drain |
+| `gesta.delivery.duration` | Histogram, s | `lane.family`, `projection`, `outcome` | One transport call, even if completion later rolls back |
+| `gesta.delivery.batch.size` | Histogram, entries | `lane.family`, `projection`, `outcome` | Entries in that call, not the whole plan |
+| `gesta.delivery.entries` | Counter, entries | `entry.class` | Committed completion totals across lanes |
+| `gesta.outbox.remaining` | Histogram, rows | None | Rows left after each completed lap, including zero |
+| `gesta.outbox.lateness` | Histogram, s | `lane.family` | Delay past the scheduled send at planning for each admitted nonlocal head |
+| `gesta.lane.transition` | Counter, transitions | `lane.family`, `projection`, `transition`, `action` | Committed change, including an admin resume |
+| `gesta.outage.duration` | Histogram, s | `lane.family`, `projection` | Elapsed outage on recovery only |
+| `gesta.protocol.warning` | Counter, items | `warning` | Affected items, not log lines |
+| `gesta.erasure.refused` | Counter, refusals | `projection`, `erasure.class` | Refused delete or rewrite that still needs delivery |
+
+- `phase` is `claim`, `drain`, `background` or `handoff`. `lane.family` is `object`, `sqlite`,
+  `postgres`, `sink`, `keeper`, `queue` or `decision`. A named sink can provide a declared
+  `projection`. An unresolved name becomes `unknown`. A shared SQL binding has no such split.
+- `entry.class` is `delivered`, `retrying`, `deferred`, `unavailable`, `held` or `dead`.
+  Only source acknowledgements count as delivered. A held erasure can also count as refused.
+  A dead sink head stays queued. Don't add these counts as independent failures.
+- `transition` is `outage`, `recovered`, `breaker_opened`, `breaker_closed`, `stopped` or
+  `resumed`. An admin resume adds `action` of `replay` or `skip`.
+- `warning` is `dropped_marks`, `park_expired`, `oversized_parts`, `undecided_recall`,
+  `refused_view` or `repaired_schema`. `erasure.class` is `delete` or `rewrite`.
+
+### Local work, maintenance and diagnostics
+
+| Instrument | Kind and unit | Attributes | What it measures |
+| --- | --- | --- | --- |
+| `gesta.local.step` | Counter, steps | `local.kind`, `outcome` | Local result, counting retries and dead letters only after completion commits |
+| `gesta.local.lateness` | Histogram, s | `local.kind` | Dispatch delay against the current scheduled deadline |
+| `gesta.timer.lateness` | Histogram, s | None | Subset still carrying an original timer deadline |
+| `gesta.job.duration` | Histogram, s | `job.family`, `outcome` | Active step, including a wait or failure, not an idle probe |
+| `gesta.job.items` | Counter, items | `job.family`, `outcome` | Items processed when known, not bytes or completed jobs |
+| `gesta.storage.size` | Histogram, By | None | Size at an existing budget check |
+| `gesta.storage.refused` | Counter, refusals | `refusal` | Storage `full`, even on rollback |
+| `gesta.storage.rows.written` | Counter, rows | None | Worker row accounting only |
+| `gesta.storage.alarms.set` | Counter, alarms | None | Worker alarm sets only |
+| `gesta.watch.replay.duration` | Histogram, s | `outcome` | Replay until live or interrupted, not time connected |
+| `gesta.watch.close` | Counter, closes | `reason` | Classified [watch close](/guides/watching/#close-codes), not individual frames |
+| `gesta.telemetry.dropped` | Counter, records | `signal`, `reason` | Known discarded records through an independent metric path |
+
+`local.kind` is `timer` or `saga_outcome`. A deferral moves the deadline even if it spends no
+attempt. It excludes that timer from `timer.lateness`, as does a recorded retry. Replacement
+starts a fresh timer. A crash before recording failure can leave the original deadline intact.
+Don't add the two lateness distributions.
+
+`job.family` identifies `decisions`, `refold`, `discover`, `merge`, `archive`, `rewrite`,
+`compact`, `garbage`, `followers` or `watch`. Count active maintenance transactions, not the
+elapsed time of a whole job. A follower send and a watch archive read each count as one step.
+Local timers and saga outcomes have their own instruments. Key rotation has a native span only.
+
+Watch close reasons are `client`, `reauthorize`, `slow_reader` and `failure`. A cold Worker
+can lose the replay start time. It omits that duration rather than estimating it. Worker cost
+totals can span interleaved invocations. Don't attribute them to one request.
+
+The native bank reports dropped `trace` and `log` records by `queue_full` or `export_failed`.
+A failed export means the sender abandoned the records. The receiver may have accepted them.
+Check shutdown diagnostics for failed batches, including metric export failures. Unsampled
+spans, unsupported signals and local Worker omissions are separate from this counter.
+
+### Read spans and logs together
+
+For a sampled native request, follow `gesta.http` to the serving span such as `gesta.command`
+and look for `gesta.object.commit`. A rejection before dispatch has only a transport result.
+On the scheduler side, follow `gesta.alarm`, `gesta.outbox.drain`, `gesta.delivery` and, for a
+projection, `gesta.projection.write`. A cancelled future can close a span as `cancelled`.
+A process kill can lose the span altogether.
+
+Look for `gesta.dependency.outage` and `gesta.dependency.recovered`, `gesta.breaker.opened`
+and `gesta.breaker.closed`, or `gesta.lane.stopped` and `gesta.lane.resumed`. The native host
+can group repeated failures within an alarm. Read `gesta.count` on `gesta.delivery.dead_lettered`,
+`gesta.erasure.refused`, `gesta.protocol.warning`, `gesta.schema.repaired`, `gesta.storage.full`
+and `gesta.alarm.failed` rather than counting lines.
+
+## Troubleshoot the bank
+
+1. **Check the payment independently of Feed.** In the [bank fault test](https://github.com/gesta-rs/gesta/blob/main/examples/bank/bank-domain/tests/feed.rs),
+   the destination account never opens. The recorder accepts `Debited`, loses the answer and
+   then returns 503 without writing. Keep the scheduler and listeners running. Check the payment
+   view for `Refunded`, the payer's balance for restoration and the account history for one debit.
+   The payment deadline is 20 seconds. Feed can still be behind when the refund commits.
+2. **Distinguish an outage from a stop.** Filter sends by `projection=Feed` and `outcome=unavailable`.
+   The lost answer and 503 both qualify. Neither spends an attempt. The default threshold is
+   60 seconds. Only another unavailable result at or beyond it reports the outage. The test
+   sets `Limits::projection_outage` to zero, or `GESTA_PROJECTION_OUTAGE_MS=0` on Workers.
+   A shorter outage at the default can produce neither transition.
+3. **Check current status.** Use [projection status](/infrastructure/native/#administer-the-running-process),
+   not a subtraction of transition counters across restarts. A 422 refusal follows a different
+   path: look for a dead letter and a stopped lane. Fix the [handler](/guides/writing-a-handler/#answer-for-the-store)
+   before replay. Skip only if you intend to omit the entry. If sends cease unexpectedly, check
+   `gesta.alarm.failure` by phase. Remaining rows include future timers and blocked work, so the
+   histogram isn't a gauge of due work.
+4. **Verify recovery at both ends.** Restore normal recorder responses. For the isolated test
+   expect one outage and one recovery, no stop and no spent retries. Check that the recorder
+   holds one logical copy of each entry in account order despite repeated arrivals. Then verify
+   that the source acknowledged the lane. Neither a successful send nor a trace alone proves both.

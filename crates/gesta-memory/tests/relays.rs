@@ -50,6 +50,30 @@ fn versions(memory: &Memory, watcher: &mut Watcher<'_>) -> Vec<u64> {
 }
 
 #[test]
+fn only_an_active_relay_send_reports_follower_progress() {
+    use gesta_host::{
+        driver::Job,
+        observe::{Fact, Outcome},
+    };
+
+    let memory = memory(relayed(1)).with_observations();
+    let mut watcher = watch(&memory);
+    assert_eq!(versions(&memory, &mut watcher), [0]);
+    memory.take_observations();
+    ticks(&memory, "a", &[1]);
+    assert_eq!(versions(&memory, &mut watcher), [1]);
+    memory.settle().unwrap();
+    let observations = memory.take_observations();
+    let mut sends = observations.iter().filter_map(|record| match record.fact {
+        Fact::Progress { job: Job::Followers, outcome, items, .. } => Some((outcome, items)),
+        _ => None,
+    });
+    assert_eq!(sends.next(), Some((Outcome::Succeeded, Some(1))));
+    assert_eq!(sends.next(), None);
+    assert!(!observations.iter().any(|record| matches!(record.fact, Fact::WatchReplay { .. })));
+}
+
+#[test]
 fn a_watcher_through_a_relay_is_shown_each_state_and_resumes_at_another() {
     let memory = memory(relayed(2));
     ticks(&memory, "a", &[1]);

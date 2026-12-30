@@ -59,6 +59,8 @@ fn limits() -> Result<Limits, String> {
         base_backoff: 20,
         max_backoff: 500,
         max_attempts: 50,
+        #[cfg(feature = "test-hooks")]
+        projection_outage: number("GESTA_PROJECTION_OUTAGE_MS", defaults.projection_outage)?,
         archive_keep: number("BANK_ARCHIVE_KEEP", defaults.archive_keep)?,
         segment_rows: number("BANK_SEGMENT_ROWS", defaults.segment_rows)?,
         watch_max_age: number("BANK_WATCH_MAX_AGE_MS", defaults.watch_max_age)?,
@@ -95,6 +97,8 @@ pub fn application(
     let fetch = NativeFetch::new().map_err(|e| e.to_string())?;
     #[cfg(feature = "late-consumers")]
     let audit = fetch.clone();
+    #[cfg(feature = "test-hooks")]
+    let fetch = recorder::ScriptedFetch::new(fetch);
     let handlers = bank_domain::feed(fetch, &url, Some(key)).keeper::<BringForward, _>(keeper);
     #[cfg(feature = "late-consumers")]
     let handlers = bank_domain::audit(handlers, audit, &url, Some(key));

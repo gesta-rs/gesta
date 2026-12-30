@@ -3,11 +3,13 @@
 
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::observe::Adapter;
 use futures_util::{SinkExt, StreamExt};
 use gesta_host::driver::watch::Channel;
-use gesta_host::watch::{FAILED, Frame, PING, PONG, Socket, UNSUPPORTED, UNSUPPORTED_REASON};
+use gesta_host::observe::{CloseReason, Fact, Outcome};
+use gesta_host::watch::{FAILED, Frame, Mode, PING, PONG, Socket, UNSUPPORTED, UNSUPPORTED_REASON};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
@@ -34,6 +36,19 @@ pub(super) struct Out {
     close: Option<oneshot::Sender<Closed>>,
     bytes: Arc<Semaphore>,
     stage: Arc<Semaphore>,
+    replay: Option<Replay>,
+}
+
+struct Replay {
+    start: Instant,
+    #[cfg(feature = "telemetry")]
+    span: Option<crate::observe::ReplaySpan>,
+}
+
+pub(super) struct Writer<'a> {
+    out: &'a mut Out,
+    adapter: &'a Adapter,
+    pressure: bool,
 }
 
 pub(super) struct Inbox {
@@ -42,11 +57,56 @@ pub(super) struct Inbox {
 }
 
 impl Out {
-    pub fn new(socket: Socket, stage: Arc<Semaphore>) -> (Self, Inbox) {
+    pub fn new(socket: Socket, stage: Arc<Semaphore>, adapter: &Adapter) -> (Self, Inbox) {
         let (send, batches) = mpsc::channel(QUEUED_PAGES);
         let (close, closed) = oneshot::channel();
         let bytes = Arc::new(Semaphore::new(SOCKET_BYTES));
-        (Self { socket, send, close: Some(close), bytes, stage }, Inbox { batches, closed })
+        let replay = if socket.mode == Mode::Events {
+            adapter.start().map(|start| Replay {
+                start,
+                #[cfg(feature = "telemetry")]
+                span: adapter.replay(),
+            })
+        } else {
+            None
+        };
+        (Self { socket, send, close: Some(close), bytes, stage, replay }, Inbox { batches, closed })
+    }
+
+    pub fn channel<'a>(&'a mut self, adapter: &'a Adapter) -> Writer<'a> {
+        Writer { out: self, adapter, pressure: false }
+    }
+
+    fn finish_replay(&mut self, adapter: &Adapter, outcome: Outcome) {
+        if let Some(replay) = self.replay.take() {
+            #[cfg(feature = "telemetry")]
+            if let Some(span) = replay.span {
+                span.outcome(outcome);
+            }
+            adapter.isolate(|| {
+                adapter.emit(Fact::WatchReplay { elapsed: replay.start.elapsed(), outcome })
+            });
+        }
+    }
+
+    // The close sender belongs to the first close, whether from dispatch or the reader.
+    pub fn finish(
+        &mut self,
+        adapter: &Adapter,
+        reason: CloseReason,
+    ) -> Option<oneshot::Sender<Closed>> {
+        let sender = self.close.take()?;
+        if adapter.enabled() {
+            self.finish_replay(
+                adapter,
+                match reason {
+                    CloseReason::Client | CloseReason::Reauthorize => Outcome::Cancelled,
+                    _ => Outcome::Failed,
+                },
+            );
+            adapter.emit(Fact::WatchClose(reason));
+        }
+        Some(sender)
     }
 
     pub fn open(&self) -> bool {
@@ -69,39 +129,46 @@ impl Write for Size {
     }
 }
 
-impl Channel for Out {
+impl Channel for Writer<'_> {
     type Error = ();
 
     fn send(&mut self, frames: Vec<Frame>) -> Result<(), ()> {
-        let slot = self.send.try_reserve().map_err(|_| ())?;
-        if !self.socket.live && matches!(frames.first(), Some(Frame::Events { .. })) {
+        let slot = self.out.send.try_reserve().map_err(|error| {
+            self.pressure = matches!(error, mpsc::error::TrySendError::Full(_));
+        })?;
+        if !self.out.socket.live && matches!(frames.first(), Some(Frame::Events { .. })) {
             crate::barrier("watch-replay");
         }
         let mut size = Size::default();
         for frame in &frames {
             serde_json::to_writer(&mut size, frame).map_err(|_| ())?;
         }
-        let reserve =
-            |pool: &Arc<Semaphore>| Arc::clone(pool).try_acquire_many_owned(size.0).map_err(|_| ());
+        let mut reserve = |pool: &Arc<Semaphore>| {
+            Arc::clone(pool).try_acquire_many_owned(size.0).map_err(|_| self.pressure = true)
+        };
         slot.send(Batch {
             frames: frames.into_iter(),
-            _socket: reserve(&self.bytes)?,
-            _stage: reserve(&self.stage)?,
+            _socket: reserve(&self.out.bytes)?,
+            _stage: reserve(&self.out.stage)?,
         });
         crate::barrier("watch-send");
-        if self.socket.live {
+        if self.out.socket.live {
             crate::barrier("watch-live");
         }
         Ok(())
     }
 
     fn attach(&mut self, socket: Socket) -> Result<(), ()> {
-        self.socket = socket;
+        self.out.socket = socket;
+        if self.out.socket.live {
+            self.out.finish_replay(self.adapter, Outcome::Succeeded);
+        }
         Ok(())
     }
 
     fn close(&mut self, code: u16, reason: &str) {
-        if let Some(close) = self.close.take() {
+        let cause = if self.pressure { CloseReason::SlowReader } else { CloseReason::watch(code) };
+        if let Some(close) = self.out.finish(self.adapter, cause) {
             let _ = close.send((code, reason.to_owned()));
         }
     }
@@ -119,6 +186,15 @@ impl Inbox {
 }
 
 impl Subscription {
+    fn written<E>(&mut self, result: Result<Result<(), E>, tokio::time::error::Elapsed>) -> bool {
+        self.reason = match result {
+            Ok(Ok(())) => return true,
+            Ok(Err(_)) => CloseReason::Failure,
+            Err(_) => CloseReason::SlowReader,
+        };
+        false
+    }
+
     /// The subscription was reserved before 101. Include any changes during the handshake.
     pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         mut self,
@@ -131,8 +207,11 @@ impl Subscription {
                     Err(close) => break close,
                     Ok(mut batch) => {
                         for frame in &mut batch.frames {
-                            let Ok(text) = serde_json::to_string(&frame) else { return };
-                            if !matches!(timeout(WRITE_WAIT, ws.send(Message::text(text))).await, Ok(Ok(()))) {
+                            let Ok(text) = serde_json::to_string(&frame) else {
+                                self.reason = CloseReason::Failure;
+                                return;
+                            };
+                            if !self.written(timeout(WRITE_WAIT, ws.send(Message::text(text))).await) {
                                 return;
                             }
                         }
@@ -144,7 +223,7 @@ impl Subscription {
                     Some(Ok(Message::Pong(_))) => continue,
                     // Tungstenite has queued the protocol response. Flush idle sockets too.
                     Some(Ok(Message::Ping(_))) => {
-                        if !matches!(timeout(WRITE_WAIT, ws.flush()).await, Ok(Ok(()))) {
+                        if !self.written(timeout(WRITE_WAIT, ws.flush()).await) {
                             return;
                         }
                         continue;
@@ -154,10 +233,13 @@ impl Subscription {
                         return;
                     }
                     Some(Ok(_)) => break (UNSUPPORTED, UNSUPPORTED_REASON.to_owned()),
-                    Some(Err(_)) | None => return,
+                    Some(Err(_)) | None => {
+                        self.reason = CloseReason::Failure;
+                        return;
+                    }
                 },
             };
-            if !matches!(timeout(WRITE_WAIT, ws.send(outgoing)).await, Ok(Ok(()))) {
+            if !self.written(timeout(WRITE_WAIT, ws.send(outgoing)).await) {
                 return;
             }
         };
@@ -184,12 +266,22 @@ mod tests {
         };
         let frame = Frame::Live { position: 1 };
         let budget = Arc::new(Semaphore::new(serde_json::to_vec(&frame).unwrap().len()));
-        let (mut out, mut inbox) = Out::new(socket.clone(), budget);
+        let adapter = Adapter::default();
+        adapter.capture();
+        let (mut out, mut inbox) = Out::new(socket.clone(), budget, &adapter);
         let push = Push::Send {
             frames: vec![Frame::Events { entries: Vec::new() }, frame],
             socket: Socket { cursor: Some(Cursor::Events(1)), live: true, ..socket.clone() },
         };
-        assert!(dispatch(&mut out, push).is_err());
+        assert!(dispatch(&mut out.channel(&adapter), push).is_err());
+        assert!(out.finish(&adapter, CloseReason::Client).is_none());
+        assert!(matches!(
+            adapter.take().as_slice(),
+            [
+                Fact::WatchReplay { outcome: Outcome::Failed, .. },
+                Fact::WatchClose(CloseReason::SlowReader)
+            ]
+        ));
         assert_eq!(out.socket, socket);
         assert!(inbox.batches.try_recv().is_err());
         assert!(matches!(inbox.recv().await, Err((FAILED, _))));

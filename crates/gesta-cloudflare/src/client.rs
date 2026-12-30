@@ -26,6 +26,42 @@ use crate::{
     },
 };
 
+#[cfg(feature = "local-observe")]
+use gesta_host::observe::{Declared, Operation, Outcome};
+
+// Keep `?` and early returns inside the measured call. The ordinary build runs the original
+// block directly, without an extra future, model lookup or clock read.
+macro_rules! serving {
+    ($op:ident, $target:expr, $classify:expr, $work:block $(,)?) => {{
+        #[cfg(not(feature = "local-observe"))]
+        {
+            $work
+        }
+        #[cfg(feature = "local-observe")]
+        {
+            let scope = crate::observe::operation(Operation::$op, $target);
+            let result: Result<_, ClientError> = async { $work }.await;
+            scope.finish(($classify)(&result));
+            result
+        }
+    }};
+}
+
+#[cfg(feature = "local-observe")]
+fn failed(error: &ClientError) -> Outcome {
+    match error.status() {
+        409 => Outcome::Conflict,
+        400..=499 => Outcome::Invalid,
+        503 | 507 => Outcome::Unavailable,
+        _ => Outcome::Failed,
+    }
+}
+
+#[cfg(feature = "local-observe")]
+fn submitted(result: &Result<CommandResponse, ClientError>) -> Outcome {
+    result.as_ref().map_or_else(failed, Outcome::command)
+}
+
 /// Reaches a model's objects from a Worker (the front, or any other Worker with the binding).
 ///
 /// Every call is raced against a timeout, so a hung object (see the panic notes in the crate docs)
@@ -196,15 +232,24 @@ impl Client {
         events: Vec<Json>,
         meta: SendMeta,
     ) -> Result<CommandResponse, ClientError> {
-        check_command_id(&meta.command_id)?;
-        let meta = if meta.after.is_empty() {
-            meta
-        } else {
-            self.tokens.admit(self.model.name(), &meta)?
-        };
-        let stub = self.stub(&Address::aggregate(&stream.aggregate, &stream.id), None)?;
-        let request = RecordRequest { events, meta };
-        self.submit(&stub, protocol::RECORD, &request).await
+        serving!(Record, Declared::aggregate(&self.model, &stream.aggregate), submitted, {
+            check_command_id(&meta.command_id)?;
+            let meta = if meta.after.is_empty() {
+                meta
+            } else {
+                self.tokens.admit(self.model.name(), &meta)?
+            };
+            let stub = self.stub(&Address::aggregate(&stream.aggregate, &stream.id), None)?;
+            let request = RecordRequest { events, meta };
+            self.submit(
+                &stub,
+                protocol::RECORD,
+                &request,
+                #[cfg(feature = "local-observe")]
+                None,
+            )
+            .await
+        })
     }
 
     /// Only object responses carry claims the front can sign, including on a duplicate.
@@ -213,8 +258,14 @@ impl Client {
         stub: &Stub,
         path: &str,
         request: &impl serde::Serialize,
+        #[cfg(feature = "local-observe")] decision: Option<&mut Option<Outcome>>,
     ) -> Result<CommandResponse, ClientError> {
+        #[cfg(not(feature = "local-observe"))]
         let response = call(stub, Method::Post, path, Some(request), self.timeout).await?;
+        #[cfg(feature = "local-observe")]
+        let response =
+            protocol::exchange(stub, Method::Post, path, Some(request), self.timeout, decision)
+                .await?;
         Ok(self.tokens.sign_response(self.model.name(), response)?)
     }
 
@@ -532,23 +583,48 @@ impl Domain for Client {
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, ClientError> {
-        check_command_id(&request.meta.command_id)?;
-        let request = self.tokens.command(self.model.name(), request)?;
-        let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
-        self.submit(&stub, protocol::COMMAND, request.as_ref()).await
+        serving!(Command, Declared::target(&self.model, target), submitted, {
+            check_command_id(&request.meta.command_id)?;
+            let request = self.tokens.command(self.model.name(), request)?;
+            let stub = self.stub(target, Some(ObjectKind::Aggregate))?;
+            self.submit(
+                &stub,
+                protocol::COMMAND,
+                request.as_ref(),
+                #[cfg(feature = "local-observe")]
+                None,
+            )
+            .await
+        })
     }
 
     /// Sent to the primary, the instance the command involves whose object name sorts first,
     /// which drives every attempt.
     async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, ClientError> {
-        check_command_id(&request.meta.command_id)?;
-        let request = self.tokens.decision(self.model.name(), request)?;
-        let names = decision::involved(&self.model, &self.limits, &request)?;
-        let primary = names.first().and_then(|name| self.model.parse_object_name(name));
-        let primary =
-            primary.ok_or_else(|| ClientError::UnknownObject(request.decision.clone()))?;
-        let stub = self.stub(&primary, Some(ObjectKind::Aggregate))?;
-        self.submit(&stub, protocol::DECIDE, request.as_ref()).await
+        #[cfg(feature = "local-observe")]
+        let mut class = None;
+        serving!(
+            Decision,
+            Declared::decision(&self.model, &request.decision),
+            |result| class.unwrap_or_else(|| submitted(result)),
+            {
+                check_command_id(&request.meta.command_id)?;
+                let request = self.tokens.decision(self.model.name(), request)?;
+                let names = decision::involved(&self.model, &self.limits, &request)?;
+                let primary = names.first().and_then(|name| self.model.parse_object_name(name));
+                let primary =
+                    primary.ok_or_else(|| ClientError::UnknownObject(request.decision.clone()))?;
+                let stub = self.stub(&primary, Some(ObjectKind::Aggregate))?;
+                self.submit(
+                    &stub,
+                    protocol::DECIDE,
+                    request.as_ref(),
+                    #[cfg(feature = "local-observe")]
+                    Some(&mut class),
+                )
+                .await
+            }
+        )
     }
 
     async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, ClientError> {
@@ -556,7 +632,14 @@ impl Domain for Client {
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, ClientError> {
-        self.get(target, protocol::READ).await
+        serving!(
+            Read,
+            Declared::target(&self.model, target),
+            |result: &Result<Snapshot, ClientError>| result
+                .as_ref()
+                .map_or_else(failed, |_| Outcome::Succeeded),
+            { self.get(target, protocol::READ).await }
+        )
     }
 
     async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, ClientError> {
@@ -566,12 +649,33 @@ impl Domain for Client {
     /// Its object waits, up to the configured `GESTA_READ_WAIT_MS`, until it has applied
     /// what the token lists.
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, ClientError> {
-        let token = self.tokens.verify(self.model.name(), token)?;
-        let stub = self.stub(target, Some(ObjectKind::View))?;
-        let wait = self.read_wait;
-        // Encoded tokens are URL-safe.
-        let path = format!("{}?after={}&wait={}", protocol::READ, token.encode(), wait.as_millis());
-        Ok(call::<(), ReadAfter>(&stub, Method::Get, &path, None, self.timeout + wait).await?)
+        #[cfg(feature = "local-observe")]
+        let mut overflow = false;
+        serving!(
+            ReadAfter,
+            Declared::target(&self.model, target),
+            |result: &Result<ReadAfter, ClientError>| result
+                .as_ref()
+                .map_or_else(failed, |answer| Outcome::wait(overflow, answer.caught_up)),
+            {
+                let token = self.tokens.verify(self.model.name(), token)?;
+                #[cfg(feature = "local-observe")]
+                {
+                    overflow = token.overflowed();
+                }
+                let stub = self.stub(target, Some(ObjectKind::View))?;
+                let wait = self.read_wait;
+                // Encoded tokens are URL-safe.
+                let path = format!(
+                    "{}?after={}&wait={}",
+                    protocol::READ,
+                    token.encode(),
+                    wait.as_millis()
+                );
+                Ok(call::<(), ReadAfter>(&stub, Method::Get, &path, None, self.timeout + wait)
+                    .await?)
+            }
+        )
     }
 
     /// Each subject's holder opens its boxes, all holders at once. A holder that cannot be
@@ -642,34 +746,51 @@ impl Client {
         token: &Token,
         allow: impl FnOnce(&ProjectionRead) -> bool,
     ) -> Result<CaughtUp, ClientError> {
-        let token = self.tokens.verify(self.model.name(), token)?;
-        let read = token.projection_read(projection)?;
-        if !allow(&read) {
-            return Err(ClientError::Refused {
-                status: 403,
-                error: format!("cannot read projection {projection} after this token"),
-            });
-        }
-        self.check_projection(projection)?;
-        let ProjectionRead::Ask(streams) = read else { return Ok(CaughtUp::default()) };
-        let wait = self.read_wait.as_millis();
-        let asks = streams.into_iter().map(|(source, seq)| async move {
-            let address = Address::aggregate(&source.aggregate, &source.id);
-            let stub = self.stub(&address, Some(ObjectKind::Aggregate))?;
-            let path =
-                format!("{}?projection={projection}&seq={seq}&wait={wait}", protocol::PROJECTED);
-            let answer = call::<(), Projected>(
-                &stub,
-                Method::Get,
-                &path,
-                None,
-                self.timeout + self.read_wait,
-            )
-            .await?;
-            Ok::<_, ClientError>((source, answer))
-        });
-        let answers = futures_util::future::join_all(asks).await;
-        Ok(CaughtUp::of(answers.into_iter().collect::<Result<Vec<_>, _>>()?))
+        #[cfg(feature = "local-observe")]
+        let mut overflow = false;
+        serving!(
+            Projected,
+            Declared::projection(&self.model, projection),
+            |result: &Result<CaughtUp, ClientError>| result
+                .as_ref()
+                .map_or_else(failed, |answer| Outcome::wait(overflow, answer.caught_up)),
+            {
+                let token = self.tokens.verify(self.model.name(), token)?;
+                #[cfg(feature = "local-observe")]
+                {
+                    overflow = token.overflowed();
+                }
+                let read = token.projection_read(projection)?;
+                if !allow(&read) {
+                    return Err(ClientError::Refused {
+                        status: 403,
+                        error: format!("cannot read projection {projection} after this token"),
+                    });
+                }
+                self.check_projection(projection)?;
+                let ProjectionRead::Ask(streams) = read else { return Ok(CaughtUp::default()) };
+                let wait = self.read_wait.as_millis();
+                let asks = streams.into_iter().map(|(source, seq)| async move {
+                    let address = Address::aggregate(&source.aggregate, &source.id);
+                    let stub = self.stub(&address, Some(ObjectKind::Aggregate))?;
+                    let path = format!(
+                        "{}?projection={projection}&seq={seq}&wait={wait}",
+                        protocol::PROJECTED
+                    );
+                    let answer = call::<(), Projected>(
+                        &stub,
+                        Method::Get,
+                        &path,
+                        None,
+                        self.timeout + self.read_wait,
+                    )
+                    .await?;
+                    Ok::<_, ClientError>((source, answer))
+                });
+                let answers = futures_util::future::join_all(asks).await;
+                Ok(CaughtUp::of(answers.into_iter().collect::<Result<Vec<_>, _>>()?))
+            }
+        )
     }
 }
 

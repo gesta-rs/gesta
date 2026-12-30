@@ -6,6 +6,8 @@
 
 mod bank;
 mod recorder;
+#[cfg(feature = "telemetry")]
+mod telemetry;
 
 use std::{
     env, fmt::Display, future::pending, net::SocketAddr, path::PathBuf, process::ExitCode, rc::Rc,
@@ -18,15 +20,55 @@ const USAGE: &str = "bank-native check|serve --data DIR [--listen 127.0.0.1:8788
                      bank-native admin --data DIR COMMAND ...\n\
                      Set BANK_TOKEN_KEY, BANK_VAULT_ROOT and BANK_ACCESS_KEY. Set GESTA_ADMIN=1 to enable admin.";
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match LocalSet::new().run_until(run()).await {
+fn main() -> ExitCode {
+    match execute() {
         Ok(code) => code,
         Err(message) => {
             eprintln!("bank-native: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn execute() -> Result<ExitCode, String> {
+    #[cfg(feature = "telemetry")]
+    let sdk = telemetry::start()?;
+    #[cfg(not(feature = "telemetry"))]
+    if env::var_os("BANK_TELEMETRY").is_some_and(|value| value != "0") {
+        return Err("enable the telemetry feature to set BANK_TELEMETRY".into());
+    }
+    let serve = || {
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(message)?;
+        let local = LocalSet::new();
+        runtime.block_on(local.run_until(run(
+            #[cfg(feature = "telemetry")]
+            sdk.as_ref(),
+        )))
+    };
+    #[cfg(feature = "telemetry")]
+    if let Some(active) = &sdk {
+        let result = tracing::dispatcher::with_default(active.dispatch(), serve);
+        if let Some(active) = sdk {
+            active.shutdown();
+        }
+        return result;
+    }
+    serve()
+}
+
+async fn stop() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).map_err(message)?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result.map_err(message),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map_err(message)
 }
 
 fn param(req: &Request, name: &str) -> Option<String> {
@@ -47,7 +89,9 @@ fn address(input: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| "expected a loopback address and port".into())
 }
 
-async fn run() -> Result<ExitCode, String> {
+async fn run(
+    #[cfg(feature = "telemetry")] sdk: Option<&telemetry::Telemetry>,
+) -> Result<ExitCode, String> {
     let mut args = env::args().skip(1).peekable();
     let command = args.next().ok_or(USAGE)?;
     let check = match command.as_str() {
@@ -97,7 +141,10 @@ async fn run() -> Result<ExitCode, String> {
     let sink = TcpListener::bind(destination).await.map_err(message)?;
     let addr = front.local_addr().map_err(message)?;
     let destination = sink.local_addr().map_err(message)?;
-    let host = bank::application(model, &key, addr, destination)?.open(&dir)?;
+    let app = bank::application(model, &key, addr, destination)?;
+    #[cfg(feature = "telemetry")]
+    let app = if let Some(sdk) = sdk { app.with_meter(sdk.meter()) } else { app };
+    let host = app.open(&dir)?;
     let db = host.resources().recorder(recorder::STORE).map_err(message)?;
     let admin = env::var("GESTA_ADMIN").is_ok_and(|value| value == "1");
     let control =
@@ -105,10 +152,31 @@ async fn run() -> Result<ExitCode, String> {
     let scheduler = host.start();
     let key: Rc<str> = key.into();
     let sink_key = key.clone();
-    let bank = serve(front, move |req| bank::route(req, host.clone(), key.clone(), admin));
+    #[cfg(feature = "telemetry")]
+    let tracing = sdk.is_some();
+    let bank = serve(front, move |req| {
+        #[cfg(feature = "telemetry")]
+        let span = tracing.then(|| gesta_native::http::server_span(req.headers(), false));
+        let route = bank::route(req, host.clone(), key.clone(), admin);
+        #[cfg(not(feature = "telemetry"))]
+        {
+            route
+        }
+        #[cfg(feature = "telemetry")]
+        async move {
+            if let Some(span) = span {
+                use tracing::Instrument;
+                let answer = route.instrument(span.clone()).await;
+                span.record("http.response.status_code", answer.status().as_u16());
+                return answer;
+            }
+            route.await
+        }
+    });
     let recorder = serve(sink, move |req| recorder::route(req, db.clone(), sink_key.clone()));
     println!("READY http://{addr} http://{destination}");
     tokio::select! {
+        result = stop() => return result.map(|_| ExitCode::SUCCESS),
         result = bank => result.map_err(message)?,
         result = recorder => result.map_err(message)?,
         result = scheduler => result.map_err(message)?.map_err(message)?,

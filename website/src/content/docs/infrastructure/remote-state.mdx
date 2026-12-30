@@ -24,8 +24,8 @@ all accept `backend` calls. Add only the stores you use to the native program's 
 | Store | Crate | Registration | Store commands |
 |---|---|---|---|
 | Local files | `gesta-iac` 0.4.1 | built in | no extra commands |
-| Service URL | `gesta-state-client` 0.6.0 | `UrlStore` | `state list` |
-| Cloudflare name | `gesta-state-cloudflare` 0.6.0 | `Opener::default()` | `state init`, `state list`, `state destroy` |
+| Service URL | `gesta-state-client` 0.7.0 | `UrlStore` | `state list` |
+| Cloudflare name | `gesta-state-cloudflare` 0.7.0 | `Opener::default()` | `state init`, `state list`, `state destroy` |
 
 The example accepts both remote forms. The `state` call makes `cloudflare` the default.
 Omit that call to keep local files as the default. Registering Cloudflare resource providers

@@ -303,13 +303,34 @@ impl Stage {
     }
     /// Recover all registrations without dispatching. Activate and supervise [`Native::start`]
     /// before accepting traffic.
-    pub fn open(self, mut config: Config) -> Result<Native, HostError> {
+    pub fn open(self, config: Config) -> Result<Native, HostError> {
+        self.open_inner(config, Default::default())
+    }
+
+    /// Use the supplied meter and the current tracing dispatch for this stage.
+    /// The caller owns the subscriber, SDK, sampling policy and shutdown. Callbacks must
+    /// be nonblocking, must not panic and must not call back into the host.
+    #[cfg(feature = "telemetry")]
+    pub fn open_with_meter(
+        self,
+        config: Config,
+        meter: opentelemetry::metrics::Meter,
+    ) -> Result<Native, HostError> {
+        self.open_inner(config, crate::observe::Adapter::new(meter))
+    }
+
+    fn open_inner(
+        self,
+        mut config: Config,
+        telemetry: crate::observe::Adapter,
+    ) -> Result<Native, HostError> {
         if self.model != config.model.name() {
             return Err(failure("model changed after stage lock"));
         }
         config.limits.watch_max_age = config.watch_age;
         let rotation = Rotation::open(&self, &config.model, config.vault.as_deref())?;
         let host = Native(Rc::new(Inner {
+            telemetry,
             model: config.model,
             tokens: config.tokens,
             vault: config.vault,

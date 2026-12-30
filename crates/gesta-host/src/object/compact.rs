@@ -31,6 +31,8 @@ use gesta_core::{
 use super::reasons::LEFT_OUT;
 use super::{Applied, Cols, Object, REFOLD_JOB};
 use crate::archive::{HistoryEntry, Log, SegmentRef};
+use crate::driver::Job;
+use crate::observe::Outcome;
 use crate::schema::TableGroup;
 use crate::{
     Compacted, CompactionStatus, HELD_RETRY, HostError, REFOLDING_RETRY, SqlConn, SqlValue,
@@ -203,8 +205,10 @@ impl Object {
                 Some(row) if Cols::new(row, "compact job").u64(0)? <= now => {}
                 _ => return Ok(Applied::new(CompactStep::Idle)),
             }
+            self.job_step(Job::Compact, Outcome::Succeeded);
             if self.rewriting(conn)?.is_some() {
                 // Its pages may still change. The rewrite's end wakes the job.
+                self.job_outcome(Outcome::Deferred);
                 return self.end_compaction(conn, CompactStep::Idle);
             }
             if let Some(kit) = self.roll_up_due(conn)? {
@@ -254,6 +258,7 @@ impl Object {
     ) -> Result<Applied<CompactStep>, HostError> {
         self.guard(|| {
             self.prepare(conn)?;
+            self.job_step(Job::Compact, Outcome::Deferred);
             let again = || Ok(Applied { value: CompactStep::More, alarm: self.next_alarm(conn)? });
             if self.floor(conn)?.saturating_add(1) != page.first
                 || self.rewriting(conn)?.is_some()
@@ -279,6 +284,8 @@ impl Object {
                 }
                 _ => return again(),
             }
+            self.job_outcome(Outcome::Succeeded);
+            self.job_items(page.events.len() as u64);
             self.record_holders(conn, &page.events)?;
             conn.exec(
                 "UPDATE gesta_meta SET floor = ?1 WHERE id = 1",
@@ -327,6 +334,7 @@ impl Object {
             if error.retryable() || self.roll_up_due(conn)?.is_none() {
                 return self.compact_later(conn, &error.to_string(), now);
             }
+            self.job_step(Job::Compact, Outcome::Failed);
             self.ensure(conn, TableGroup::Compaction)?;
             conn.exec(
                 "INSERT INTO gesta_compaction (id, refused, error) VALUES (1, ?1, ?2)
@@ -365,6 +373,7 @@ impl Object {
         error: &str,
         now: Millis,
     ) -> Result<Applied<()>, HostError> {
+        self.job_step(Job::Compact, Outcome::Retrying);
         let rows = self.query_in(
             conn,
             TableGroup::Compaction,
@@ -527,6 +536,7 @@ impl Object {
             "UPDATE gesta_jobs SET due_at = ?1 WHERE name = ?2",
             &[SqlValue::int(now.saturating_add(wait)), COMPACT_JOB.into()],
         )?;
+        self.job_outcome(Outcome::Deferred);
         Ok(Applied { value: CompactStep::Idle, alarm: self.next_alarm(conn)? })
     }
 

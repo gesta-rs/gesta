@@ -8,7 +8,10 @@ use gesta_core::{
     Address, Aggregate, Command, Cx, Effects, Envelope, Event, Handles, Json, Model, Policy,
     PolicyOf, SendMeta, StreamId, When,
 };
-use gesta_host::{CommandRequest, CommandResponse, Limits};
+use gesta_host::{
+    CommandRequest, CommandResponse, Limits,
+    observe::{Fact, LocalKind, Operation, Outcome},
+};
 use gesta_memory::{Bounds, Crash, Explorer, Faults, JournalEntry, Memory, Origin, Story};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -375,7 +378,7 @@ fn a_cancelled_timer_never_fires() {
 
 #[test]
 fn scheduling_a_key_again_replaces_its_timer() {
-    let memory = Memory::new(model());
+    let memory = Memory::new(model()).with_observations();
     accepted(send(&memory, "o1", "place", &Place { expires_in: 60_000 }));
     memory.settle().unwrap();
     memory.advance(100);
@@ -385,9 +388,21 @@ fn scheduling_a_key_again_replaces_its_timer() {
     memory.advance(1_000);
     memory.settle().unwrap();
     assert_eq!(state(&memory, "o1").reminders, 0, "the first reminder was replaced");
+    memory.evict(&Address::policy("Reminder", "o1")).unwrap();
     memory.advance(2_000);
     memory.settle().unwrap();
     assert_eq!(state(&memory, "o1").reminders, 1, "the second fires at its own time");
+    let dispatches: Vec<_> = memory
+        .take_observations()
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Dispatch { kind: LocalKind::Timer, delay, original_deadline } => {
+                Some((delay.as_millis(), original_deadline))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatches, [(0, true)]);
     memory.advance(10_000);
     memory.settle().unwrap();
     assert_eq!(state(&memory, "o1").reminders, 1, "and only once");
@@ -395,9 +410,15 @@ fn scheduling_a_key_again_replaces_its_timer() {
 
 #[test]
 fn a_rejected_decision_schedules_nothing() {
-    let memory = Memory::new(model());
+    let memory = Memory::new(model()).with_observations();
     let refused = send(&memory, "o1", "refuse", &Refuse {});
     assert!(matches!(refused, CommandResponse::Rejected { .. }), "{refused:?}");
+    let records = memory.take_observations();
+    assert!(records.iter().any(|r| matches!(
+        r.fact,
+        Fact::Operation { operation: Operation::Command, outcome: Outcome::Rejected, .. }
+    )));
+    assert!(!records.iter().any(|r| matches!(r.fact, Fact::Commit { events: 1.., .. })));
     memory.advance(60_000);
     memory.settle().unwrap();
     assert_eq!(memory.pending().unwrap(), 0);
@@ -565,7 +586,7 @@ fn an_outbox_from_schema_4_keeps_its_messages() {
 
 #[test]
 fn a_panicking_timer_is_dead_lettered_without_retries() {
-    let memory = Memory::new(model());
+    let memory = Memory::new(model()).with_observations();
     memory.set_limits(Limits { max_attempts: 3, base_backoff: 100, ..Limits::default() }).unwrap();
     accepted(send(&memory, "o1", "doom", &Doom {}));
     memory.advance(10);
@@ -576,4 +597,30 @@ fn a_panicking_timer_is_dead_lettered_without_retries() {
     });
     let dead = dead.expect("dead-lettered");
     assert_eq!(dead.attempts, 1, "a panic is not retried: domain code is deterministic");
+    let records = memory.take_observations();
+    let timer: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r.fact {
+            Fact::Local { kind: LocalKind::Timer, outcome } => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timer, [Outcome::Dead]);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(
+                r.fact,
+                Fact::Dispatch { kind: LocalKind::Timer, original_deadline: true, .. }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r.fact, Fact::Operation { operation: Operation::Command, .. }))
+            .count(),
+        1
+    );
 }

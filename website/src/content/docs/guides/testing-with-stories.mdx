@@ -201,6 +201,16 @@ one object's `alarm`), so a test can look at the outbox in between. `journal` li
 observable in order: commits, rejections, refused events, dead letters and queue messages, each with
 what caused it.
 
+Use `Memory::with_observations()` to record calls, writes, alarms, deliveries and protocol
+warnings on the virtual clock. `take_observations()` returns the facts in order and empties
+only that buffer. It does not advance time or settle work. Use the journal instead when an
+assertion needs an object key, command payload or error text.
+
+A duplicate receipt counts as a call, not a new append. A lost acknowledgement can produce
+several sends for one committed delivery. Check the receiver's state to prove its effect.
+For a timer, distinguish lateness at its original deadline from lateness at a retry. Only
+the first includes a sample for the original deadline.
+
 Other methods read what a deployment would hide: `events` and `history` (every event, archived ones
 included), `storage` (bytes an object uses), `segments` (its archived segments), `queue` (every
 message a queue received, duplicates included) and `query` (SQL against a D1 stand-in, or a real

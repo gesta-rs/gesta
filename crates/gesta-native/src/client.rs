@@ -8,7 +8,9 @@ use gesta_core::{Address, Json, ObjectKind, SendMeta, StoredEvent, StreamId, che
 use gesta_host::{
     Applied, CaughtUp, CommandRequest, CommandResponse, Compacted, DecideRequest, Domain,
     HostError, Object, ProjectionRead, ReadAfter, RewriteRequest, RewriteResponse, SealKeys,
-    Snapshot, SqlConn, Token, reveal::Answer,
+    Snapshot, SqlConn, Token,
+    observe::{Declared, Operation, Outcome},
+    reveal::Answer,
 };
 use tokio::{sync::Notify, time::Instant};
 
@@ -66,20 +68,29 @@ impl Native {
         events: Vec<Json>,
         meta: SendMeta,
     ) -> Result<CommandResponse, HostError> {
-        check_command_id(&meta.command_id)?;
-        let meta = if meta.after.is_empty() {
-            meta
-        } else {
-            self.tokens.admit(self.model.name(), &meta)?
-        };
-        let name = self.source(stream)?;
-        let payload = Json::Array(events);
-        let Json::Array(events) = &payload else {
-            return Err(HostError::Corrupt("expected an event batch".into()));
-        };
-        self.submit(&name, &payload, |db, object, keys| {
-            object.record_with_keys(db, events, &[], &meta, keys, now())
-        })
+        self.telemetry
+            .serve(
+                Operation::Record,
+                || Declared::aggregate(&self.model, &stream.aggregate),
+                async {
+                    check_command_id(&meta.command_id)?;
+                    let meta = if meta.after.is_empty() {
+                        meta
+                    } else {
+                        self.tokens.admit(self.model.name(), &meta)?
+                    };
+                    let name = self.source(stream)?;
+                    let payload = Json::Array(events);
+                    let Json::Array(events) = &payload else {
+                        return Err(HostError::Corrupt("expected an event batch".into()));
+                    };
+                    self.submit(&name, &payload, |db, object, keys| {
+                        object.record_with_keys(db, events, &[], &meta, keys, now())
+                    })
+                },
+                Outcome::command,
+            )
+            .await
     }
 
     /// Read stream history, including sealed archive segments.
@@ -93,7 +104,12 @@ impl Native {
         Ok(entries.into_iter().map(|entry| entry.event).collect())
     }
 
-    pub(crate) async fn caught_up(&self, name: &str, verified: &Token) -> Result<bool, HostError> {
+    pub(crate) async fn caught_up(
+        &self,
+        name: &str,
+        verified: &Token,
+        expired: impl FnOnce(),
+    ) -> Result<bool, HostError> {
         let split = self.object(name)?.root_of().is_some();
         if verified.overflowed() {
             if split {
@@ -101,7 +117,7 @@ impl Native {
             }
             return Ok(false);
         }
-        wait(&self.changed, self.read_wait, || {
+        wait(&self.changed, self.read_wait, expired, || {
             let ready = if split {
                 self.ask_parts(name, Some(verified))?
             } else {
@@ -118,27 +134,47 @@ impl Native {
         token: &Token,
         allow: impl FnOnce(&ProjectionRead) -> bool,
     ) -> Result<CaughtUp, HostError> {
-        let read = self.verify_token(token)?.projection_read(projection)?;
-        if !allow(&read) {
-            return Err(refused(
-                403,
-                format!("cannot read projection {projection} after this token"),
-            ));
-        }
-        self.check_projection(projection)?;
-        let ProjectionRead::Ask(streams) = read else { return Ok(CaughtUp::default()) };
-        // A token bounds the fan-out. Wait concurrently, not one full timeout per stream.
-        let asks = streams.into_iter().map(|(source, seq)| async move {
-            let name = self.source(&source)?;
-            let answer = wait(&self.changed, self.read_wait, || {
-                let answer =
-                    self.read_tx(&name, |db, object| object.projected(db, projection, seq))?;
-                Ok((answer.caught_up, answer))
-            })
-            .await?;
-            Ok::<_, HostError>((source, answer))
-        });
-        Ok(CaughtUp::of(try_join_all(asks).await?))
+        self.telemetry
+            .serve(
+                Operation::Projected,
+                || Declared::projection(&self.model, projection),
+                async {
+                    let read = self.verify_token(token)?.projection_read(projection)?;
+                    if !allow(&read) {
+                        return Err(refused(
+                            403,
+                            format!("cannot read projection {projection} after this token"),
+                        ));
+                    }
+                    self.check_projection(projection)?;
+                    let ProjectionRead::Ask(streams) = read else {
+                        return Ok((CaughtUp::default(), true));
+                    };
+                    // A token bounds the fan-out. Wait concurrently, not one full timeout per stream.
+                    let expired = std::cell::Cell::new(false);
+                    let on_expiry = || {
+                        if self.telemetry.enabled() && !expired.replace(true) {
+                            self.telemetry
+                                .emit(gesta_host::observe::Fact::WaitExpired(Operation::Projected));
+                        }
+                    };
+                    let asks = streams.into_iter().map(|(source, seq)| async move {
+                        let name = self.source(&source)?;
+                        let answer = wait(&self.changed, self.read_wait, on_expiry, || {
+                            let answer = self.read_tx(&name, |db, object| {
+                                object.projected(db, projection, seq)
+                            })?;
+                            Ok((answer.caught_up, answer))
+                        })
+                        .await?;
+                        Ok::<_, HostError>((source, answer))
+                    });
+                    Ok((CaughtUp::of(try_join_all(asks).await?), false))
+                },
+                |(answer, overflow)| Outcome::wait(*overflow, answer.caught_up),
+            )
+            .await
+            .map(|(answer, _)| answer)
     }
 }
 
@@ -150,16 +186,32 @@ impl Domain for Native {
         target: &Address,
         request: &CommandRequest,
     ) -> Result<CommandResponse, HostError> {
-        check_command_id(&request.meta.command_id)?;
-        let request = self.tokens.command(self.model.name(), request)?;
-        let name = self.address(target, Some(ObjectKind::Aggregate))?;
-        self.submit(&name, &request.payload, |db, object, keys| {
-            object.handle_with_keys(db, &request, keys, now())
-        })
+        self.telemetry
+            .serve(
+                Operation::Command,
+                || Declared::target(&self.model, target),
+                async {
+                    check_command_id(&request.meta.command_id)?;
+                    let request = self.tokens.command(self.model.name(), request)?;
+                    let name = self.address(target, Some(ObjectKind::Aggregate))?;
+                    self.submit(&name, &request.payload, |db, object, keys| {
+                        object.handle_with_keys(db, &request, keys, now())
+                    })
+                },
+                Outcome::command,
+            )
+            .await
     }
 
     async fn decision(&self, request: &DecideRequest) -> Result<CommandResponse, HostError> {
-        self.decide(request).await
+        self.telemetry
+            .serve(
+                Operation::Decision,
+                || Declared::decision(&self.model, &request.decision),
+                self.decide(request),
+                Outcome::command,
+            )
+            .await
     }
 
     async fn merge_tokens(&self, left: &Token, right: &Token) -> Result<Token, HostError> {
@@ -167,19 +219,43 @@ impl Domain for Native {
     }
 
     async fn read(&self, target: &Address) -> Result<Snapshot, HostError> {
-        let name = self.address(target, None)?;
-        if target.kind == ObjectKind::View {
-            self.ask_parts(&name, None)?;
-        }
-        self.read_tx(&name, |db, object| object.read(db))
+        self.telemetry
+            .serve(
+                Operation::Read,
+                || Declared::target(&self.model, target),
+                async {
+                    let name = self.address(target, None)?;
+                    if target.kind == ObjectKind::View {
+                        self.ask_parts(&name, None)?;
+                    }
+                    self.read_tx(&name, |db, object| object.read(db))
+                },
+                |_| Outcome::Succeeded,
+            )
+            .await
     }
 
     async fn read_after(&self, target: &Address, token: &Token) -> Result<ReadAfter, HostError> {
-        let verified = self.verify_token(token)?;
-        let name = self.address(target, Some(ObjectKind::View))?;
-        let caught_up = self.caught_up(&name, &verified).await?;
-        let snapshot = self.read_tx(&name, |db, object| object.read(db))?;
-        Ok(ReadAfter { snapshot, caught_up })
+        self.telemetry
+            .serve(
+                Operation::ReadAfter,
+                || Declared::target(&self.model, target),
+                async {
+                    let verified = self.verify_token(token)?;
+                    let name = self.address(target, Some(ObjectKind::View))?;
+                    let caught_up = self
+                        .caught_up(&name, &verified, || {
+                            self.telemetry
+                                .emit(gesta_host::observe::Fact::WaitExpired(Operation::ReadAfter));
+                        })
+                        .await?;
+                    let snapshot = self.read_tx(&name, |db, object| object.read(db))?;
+                    Ok((ReadAfter { snapshot, caught_up }, verified.overflowed()))
+                },
+                |(answer, overflow)| Outcome::wait(*overflow, answer.caught_up),
+            )
+            .await
+            .map(|(answer, _)| answer)
     }
 
     async fn projected(&self, projection: &str, token: &Token) -> Result<CaughtUp, HostError> {
@@ -210,11 +286,17 @@ impl Domain for Native {
         let subjects = self.read_tx(&name, |db, object| object.rewrite_subjects(db, request))?;
         let keys = self.rewrite_keys(&subjects)?;
         let answer = if self.stage.allocated(&name)? {
-            wait(&self.changed, self.read_wait, || {
-                let answer =
-                    self.registered(&name, |db, object| object.rewrite(db, request, &keys, now()))?;
-                Ok((!matches!(answer, RewriteResponse::Accepted { .. }), answer))
-            })
+            wait(
+                &self.changed,
+                self.read_wait,
+                || {},
+                || {
+                    let answer = self.registered(&name, |db, object| {
+                        object.rewrite(db, request, &keys, now())
+                    })?;
+                    Ok((!matches!(answer, RewriteResponse::Accepted { .. }), answer))
+                },
+            )
             .await?
         } else {
             // Rewriting an absent instance returns a zero-change receipt without creating it.
@@ -242,6 +324,7 @@ fn refused(status: u16, error: String) -> HostError {
 async fn wait<T>(
     changed: &Notify,
     millis: u64,
+    expired: impl FnOnce(),
     mut check: impl FnMut() -> Result<(bool, T), HostError>,
 ) -> Result<T, HostError> {
     let started = Instant::now();
@@ -250,11 +333,16 @@ async fn wait<T>(
         let notified = changed.notified();
         let (done, answer) = check()?;
         let remaining = budget.saturating_sub(started.elapsed());
-        if done || remaining.is_zero() {
+        if done {
+            return Ok(answer);
+        }
+        if remaining.is_zero() {
+            expired();
             return Ok(answer);
         }
         drop(answer);
         if tokio::time::timeout(remaining, notified).await.is_err() {
+            expired();
             return check().map(|(_, answer)| answer);
         }
     }
@@ -273,14 +361,19 @@ mod tests {
     async fn a_commit_during_the_check_is_not_lost() {
         let changed = Notify::new();
         let mut point = 0;
-        let mut read = pin!(wait(&changed, 60_000, || {
-            let seen = point;
-            if seen == 0 {
-                point = 1;
-                changed.notify_waiters();
+        let mut read = pin!(wait(
+            &changed,
+            60_000,
+            || panic!("unexpected expiry"),
+            || {
+                let seen = point;
+                if seen == 0 {
+                    point = 1;
+                    changed.notify_waiters();
+                }
+                Ok((seen == 1, seen))
             }
-            Ok((seen == 1, seen))
-        }));
+        ));
         assert_eq!(poll!(&mut read), Poll::Ready(Ok(1)));
     }
 
@@ -288,7 +381,12 @@ mod tests {
     async fn unrelated_commits_do_not_release_a_read() {
         let changed = Notify::new();
         let point = Cell::new(0);
-        let mut read = pin!(wait(&changed, 60_000, || Ok((point.get() >= 2, point.get()))));
+        let mut read = pin!(wait(
+            &changed,
+            60_000,
+            || panic!("unexpected expiry"),
+            || Ok((point.get() >= 2, point.get()))
+        ));
         assert!(poll!(&mut read).is_pending());
         point.set(1);
         changed.notify_waiters();

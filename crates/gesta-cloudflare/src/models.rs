@@ -59,10 +59,10 @@ pub fn load_handlers(build: HandlersFn, env: &Env, model: &Model) -> BuiltHandle
     built
 }
 
-/// Log panics to the console before the instance aborts. Installed once per isolate.
+/// A fixed panic event only. The payload and source location stay out of the console.
 pub(crate) fn install_panic_hook() {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
-        std::panic::set_hook(Box::new(|info| worker::console_error!("gesta: {info}")));
+        std::panic::set_hook(Box::new(|_| crate::console::error("gesta.panic")));
     });
 }

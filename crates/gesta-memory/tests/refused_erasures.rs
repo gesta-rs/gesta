@@ -285,6 +285,7 @@ fn a_held_erasure_is_reported_however_long_the_status_object_is_away() {
 /// is final opens the breaker at once.
 #[test]
 fn a_refused_erasure_is_logged_without_what_the_database_quotes() {
+    use gesta_host::observe::{EntryClass, Fact};
     let (db, now) = (SqliteConn::open_in_memory().unwrap(), 1);
     let source = Object::new(std::sync::Arc::new(model::<RIGHT>()), jar("a")).unwrap();
     source.handle(&db, &put("1", 1, "secret-a"), now).unwrap();
@@ -309,6 +310,44 @@ fn a_refused_erasure_is_logged_without_what_the_database_quotes() {
     let [refused] = summary.not_erased.as_slice() else { panic!("{summary:?}") };
     assert_eq!((refused.projection.as_str(), refused.rewrite.as_str()), ("Rows", "r1"));
     assert!(!format!("{summary:?}").contains("secret-a"), "{summary:?}");
+    let mut facts = Vec::new();
+    Fact::drain(source.model(), &summary, |fact| facts.push(fact));
+    assert!(!format!("{facts:?}").contains("secret-a"));
+    assert_eq!(
+        facts
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::ErasureRefused { projection, delete } =>
+                    Some((projection.unwrap().name(), *delete)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [("Rows", false)]
+    );
+    assert!(facts.contains(&Fact::Entries { class: EntryClass::Held, count: 1 }));
+}
+
+#[test]
+fn a_late_completion_does_not_recount_the_acknowledged_prefix() {
+    use gesta_host::observe::{EntryClass, Fact};
+
+    let db = SqliteConn::open_in_memory().unwrap();
+    let source = Object::new(std::sync::Arc::new(model::<RIGHT>()), jar("a")).unwrap();
+    source.handle(&db, &put("1", 1, "secret-a"), 1).unwrap();
+    let plan = source.plan_drain(&db, 1).unwrap().value;
+    let lane = plan.lanes.iter().find(|lane| lane.target == "d1:DB").unwrap();
+    let applied = ItemOutcome::Delivered { note: Note::Applied };
+    let report = LaneReport::from_outcomes(lane, &[applied]);
+    let mut delivered = Vec::new();
+    for now in [2, 3] {
+        let summary = source.complete_drain(&db, std::slice::from_ref(&report), now).unwrap().value;
+        Fact::drain(source.model(), &summary, |fact| {
+            if let Fact::Entries { class: EntryClass::Delivered, count } = fact {
+                delivered.push((now, count));
+            }
+        });
+    }
+    assert_eq!(delivered, [(2, 1)]);
 }
 
 /// An erasure refused until its breaker opened, its handler then fixed.

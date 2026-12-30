@@ -3,7 +3,9 @@
 
 use gesta_core::Millis;
 
+use super::Job;
 use super::continuation::{Continuation as C, DISCOVER, Fetched, GARBAGE, MERGE, REFOLD};
+use crate::observe::Outcome;
 use crate::{
     Applied, Archive, ArchiveError, DiscoverStep, HostError, MergeStep, Object, PullAnswer,
     RefoldStep, SegmentPlan, SegmentRef, SqlConn,
@@ -102,6 +104,16 @@ impl Transaction {
         now: Millis,
     ) -> Result<Applied<Progress>, HostError> {
         use Progress as P;
+        // These turns consume the answer of an actual call. The other turns mark
+        // activity only after the object has checked the job and its deadline.
+        match &self {
+            Self::RefoldFailed => object.job_step(Job::Refold, Outcome::Retrying),
+            Self::PullFailed => object.job_step(Job::Merge, Outcome::Retrying),
+            Self::Seal(_, false) => object.job_step(Job::Archive, Outcome::Retrying),
+            Self::Collect(_, true) => object.job_step(Job::Garbage, Outcome::Succeeded),
+            Self::Collect(_, false) => object.job_step(Job::Garbage, Outcome::Retrying),
+            _ => {}
+        }
         Ok(match self {
             Self::Refold(fetched) => {
                 map(object.refold(db, page(&fetched), now)?, |step| match step {

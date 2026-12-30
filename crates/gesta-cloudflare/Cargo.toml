@@ -21,5 +21,7 @@ tokio-postgres = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 
 [features]
+# Isolate-local test FIFO. Adds no exporter, console output or observation route.
+local-observe = []
 # `pg:` lanes: Postgres projections through Hyperdrive. Adds about 440 KB to a Worker's wasm.
 postgres = ["dep:tokio-postgres", "dep:bytes", "worker/tokio-postgres"]

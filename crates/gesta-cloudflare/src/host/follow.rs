@@ -18,10 +18,15 @@ use gesta_host::{
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
-use worker::{Delay, Method, console_error};
+use worker::{Delay, Method};
 
 use super::{Failure, Host, now, roll};
 use crate::protocol::{self, CallError, call};
+#[cfg(feature = "local-observe")]
+use gesta_host::{
+    driver::Job,
+    observe::{Fact, Outcome, Scope},
+};
 
 /// Counts a watch being opened at a relay until its socket is accepted, or its request ends.
 pub(super) struct Opening<'a>(&'a Cell<u64>);
@@ -127,7 +132,21 @@ impl Host {
 
     /// One send, from its call to its end.
     async fn send(&self, sending: Sending, standing: &Standing) {
+        #[cfg(feature = "local-observe")]
+        let scope = {
+            let start = crate::observe::now();
+            Scope::begin(move |outcome| {
+                crate::observe::emit(Fact::Progress {
+                    job: Job::Followers,
+                    outcome,
+                    elapsed: crate::observe::elapsed(start),
+                    items: (outcome == Outcome::Succeeded).then_some(1),
+                })
+            })
+        };
         let sent = self.send_standing(sending.to, standing).await;
+        #[cfg(feature = "local-observe")]
+        scope.finish(Outcome::follower(&sent));
         let (at, limits) = (now(), self.config.limits);
         let ended =
             self.with_followers(|followers| followers.ended(sending, standing, sent, &limits, at));
@@ -135,21 +154,13 @@ impl Host {
             // Tell::Finish arms the earliest retry once, before answering.
             Ok(Ended::Done | Ended::Retry(_)) => {}
             Ok(Ended::Left(relay)) => {
-                if let Err(failure) = self.transact(move |db, object| object.unfollow(db, relay)) {
+                if self.transact(move |db, object| object.unfollow(db, relay)).is_err() {
                     // Its row stays: the next push finds it without sockets again.
-                    console_error!(
-                        "{}: cannot remove relay {relay}: {}",
-                        self.label(),
-                        failure.describe()
-                    );
+                    crate::console::error("gesta.relay.remove_failed");
                 }
             }
-            Ok(Ended::Refused) => {
-                console_error!("{}: {:?} refused its state", self.label(), sending.to);
-            }
-            Err(failure) => {
-                console_error!("{}: a push was lost: {}", self.label(), failure.describe());
-            }
+            Ok(Ended::Refused) => crate::console::error("gesta.push.refused"),
+            Err(_) => crate::console::error("gesta.push.lost"),
         }
         self.told.applied();
     }
@@ -157,13 +168,12 @@ impl Host {
     /// Call follower `to` with `standing`, under the faults of a lane's delivery: like one, it is
     /// tried again until it succeeds.
     async fn send_standing(&self, to: Follower, standing: &Standing) -> Sent {
-        let failed = |failure: Failure| {
-            console_error!("{}: a push failed: {}", self.label(), failure.describe());
-            Sent::Failed { retryable: true }
-        };
         let object = match self.object() {
             Ok(object) => object,
-            Err(failure) => return failed(failure),
+            Err(_) => {
+                crate::console::error("gesta.push.failed");
+                return Sent::Failed { retryable: true };
+            }
         };
         let target = watch::target(object.address(), to);
         let faults = &self.config.faults;
@@ -195,7 +205,7 @@ impl Host {
             Ok(sockets) => Sent::Told { sockets },
             Err(error) => {
                 if !error.retryable() {
-                    console_error!("{}: {to:?} answered {error}", self.label());
+                    crate::console::error("gesta.push.rejected");
                 }
                 Sent::Failed { retryable: error.retryable() }
             }
@@ -225,7 +235,7 @@ impl Host {
         let caught_up = match after {
             Some(token) => {
                 let wait = ask.wait.map_or(self.config.read_wait, Duration::from_millis);
-                Some(self.caught_up_within(Rc::new(token), wait).await?)
+                Some(self.caught_up_within(Rc::new(token), wait).await?.0)
             }
             None => {
                 self.ask_stale_parts().await?;

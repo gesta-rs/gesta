@@ -21,9 +21,30 @@ use crate::{CALL_TIMEOUT, Native, PASS_BUDGET, Pass, barrier, failure, now};
 const UNBOUND: &str = "archived history, but no archive bound";
 
 impl Native {
+    pub(crate) async fn trace_activity<T>(
+        &self,
+        name: &'static str,
+        work: impl Future<Output = T>,
+        succeeded: impl FnOnce(&T) -> bool,
+    ) -> T {
+        #[cfg(feature = "telemetry")]
+        if self.telemetry.enabled() {
+            use gesta_host::observe::Outcome;
+            let span = self.telemetry.activity(name);
+            let result = span.during(work).await;
+            span.outcome(if succeeded(&result) { Outcome::Succeeded } else { Outcome::Failed });
+            return result;
+        }
+        #[cfg(not(feature = "telemetry"))]
+        let _ = (name, succeeded);
+        work.await
+    }
+
     async fn fetch_segment(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let archive = self.resources.archive().ok_or_else(|| UNBOUND.to_owned())?;
-        archive.get(key).await.map_err(|error| error.to_string())
+        self.trace_activity("gesta.archive.get", archive.get(key), Result::is_ok)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) async fn history(
@@ -126,9 +147,28 @@ impl Pass {
             let progress = match action {
                 Action::Tx(tx) => self.history_tx(tx)?,
                 Action::Archive(call) => {
-                    let progress = call
-                        .execute(self.host.resources.archive(), |_| {
-                            eprintln!("{job}: archive operation failed");
+                    let name = match &call {
+                        history::ArchiveCall::Refold(_) | history::ArchiveCall::Discover(_) => {
+                            "gesta.archive.get"
+                        }
+                        history::ArchiveCall::Put(_) => "gesta.archive.put",
+                        history::ArchiveCall::Delete(_) => "gesta.archive.delete",
+                    };
+                    let work = call.execute(self.host.resources.archive(), |_| {
+                        eprintln!("{job}: archive operation failed");
+                    });
+                    let progress = self
+                        .host
+                        .trace_activity(name, work, |step| {
+                            matches!(
+                                step.next,
+                                Some(
+                                    Continuation::RefoldFold(_, Ok(Some(_)))
+                                        | Continuation::DiscoverRoute(_, Some(_))
+                                        | Continuation::ArchiveSeal(_, true)
+                                        | Continuation::GarbageCollect(_, true)
+                                )
+                            )
                         })
                         .await;
                     if matches!(progress.next, Some(Continuation::ArchiveSeal(_, true))) {
@@ -137,7 +177,11 @@ impl Pass {
                     progress
                 }
                 Action::Pull(request) => {
-                    let answer = match self.host.pull(&request).await {
+                    let answer = match self
+                        .host
+                        .trace_activity("gesta.merge.pull", self.host.pull(&request), Result::is_ok)
+                        .await
+                    {
                         Ok(answer) => Some(answer),
                         Err(
                             HostError::Archive(_)
@@ -215,7 +259,12 @@ impl erasure::Runner for Erasure<'_> {
         sha256: [u8; 32],
     ) -> Result<bool, HostError> {
         self.uploaded = match self.pass.host.resources.archive() {
-            Some(archive) => archive.put(key, bytes, sha256).await.is_ok(),
+            Some(archive) => self
+                .pass
+                .host
+                .trace_activity("gesta.archive.put", archive.put(key, bytes, sha256), Result::is_ok)
+                .await
+                .is_ok(),
             None => false,
         };
         Ok(self.uploaded)
@@ -223,7 +272,9 @@ impl erasure::Runner for Erasure<'_> {
 
     async fn keep(&mut self, page: &RemovedPage) -> Result<Result<(), KeepError>, HostError> {
         let host = &self.pass.host;
-        let kept = timeout(CALL_TIMEOUT, compaction::keep(&host.handlers, &host.model, page))
+        let work = timeout(CALL_TIMEOUT, compaction::keep(&host.handlers, &host.model, page));
+        let kept = host
+            .trace_activity("gesta.compaction.keep", work, |kept| matches!(kept, Ok(Ok(()))))
             .await
             .unwrap_or_else(|_| Err(KeepError("keeper timed out".into())));
         if kept.is_ok() && !page.events.is_empty() {

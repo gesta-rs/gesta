@@ -12,7 +12,7 @@ use futures_util::future::{Either, select};
 use gesta_core::{Message, Queued};
 use gesta_host::{ItemOutcome, Lane, LaneReport, MAX_QUEUE_MESSAGE_BYTES, Note};
 use serde::de::DeserializeOwned;
-use worker::{Delay, Env, MessageBatch, MessageExt, console_error};
+use worker::{Delay, Env, MessageBatch, MessageExt};
 
 /// Most messages one `send_batch` takes.
 const BATCH_MESSAGES: usize = 100;
@@ -27,6 +27,7 @@ pub(crate) async fn send_lane(
     queue: &str,
     lane: &Lane,
     timeout: Duration,
+    #[cfg(feature = "local-observe")] observed: gesta_host::observe::Lane,
 ) -> LaneReport {
     let binding = match env.queue(queue) {
         Ok(binding) => binding,
@@ -58,8 +59,17 @@ pub(crate) async fn send_lane(
             ));
             break;
         }
-        let send = binding.send_batch(batch.to_vec());
-        match select(pin!(send), pin!(Delay::from(timeout))).await {
+        #[cfg(feature = "local-observe")]
+        let scope = crate::observe::send(observed, batch.len());
+        let send = pin!(binding.send_batch(batch.to_vec()));
+        let deadline = pin!(Delay::from(timeout));
+        let result = select(send, deadline).await;
+        #[cfg(feature = "local-observe")]
+        scope.finish(match &result {
+            Either::Left((Ok(()), _)) => gesta_host::observe::Outcome::Succeeded,
+            _ => gesta_host::observe::Outcome::Failed,
+        });
+        match result {
             Either::Left((Ok(()), _)) => {
                 outcomes.extend(batch.iter().map(|_| ItemOutcome::Delivered { note: Note::Sent }));
             }
@@ -122,13 +132,12 @@ where
     M: DeserializeOwned,
     F: Fn(Queued<M>) -> Fut,
     Fut: Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
 {
-    let queue = batch.queue();
+    crate::models::install_panic_hook();
     let messages = match batch.messages() {
         Ok(messages) => messages,
-        Err(error) => {
-            console_error!("{queue}: cannot read the batch: {error}");
+        Err(_) => {
+            crate::console::error("gesta.queue.batch_failed");
             batch.retry_all();
             return;
         }
@@ -136,17 +145,16 @@ where
     for message in messages {
         let queued = match serde_json::from_value::<Queued<M>>(message.body().clone()) {
             Ok(queued) => queued,
-            Err(error) => {
-                console_error!("{queue}: dropping message {}: {error}", message.id());
+            Err(_) => {
+                crate::console::error("gesta.queue.dropped");
                 message.ack();
                 continue;
             }
         };
-        let id = queued.id.clone();
         match handle(queued).await {
             Ok(()) => message.ack(),
-            Err(error) => {
-                console_error!("{queue}: message {id} failed (will retry): {error}");
+            Err(_) => {
+                crate::console::error("gesta.queue.retry");
                 message.retry();
             }
         }

@@ -126,11 +126,39 @@ pub enum Job {
     Watch,
 }
 
+impl Job {
+    #[doc(hidden)]
+    pub fn span(self) -> &'static str {
+        match self {
+            Self::Local => "gesta.local",
+            Self::Decisions => "gesta.decision.recovery",
+            Self::Refold => "gesta.refold",
+            Self::Discover => "gesta.backfill",
+            Self::Merge => "gesta.merge",
+            Self::Archive => "gesta.archive",
+            Self::Rewrite => "gesta.rewrite",
+            Self::Compact => "gesta.compaction",
+            Self::Garbage => "gesta.garbage",
+            Self::Followers => "gesta.follower.send",
+            Self::Watch => "gesta.watch.replay",
+        }
+    }
+}
+
 /// I/O and observations for one alarm. Delivery can run independent lanes concurrently, but
 /// returns their reports in plan order. `None` from completion or `false` from a job means the
 /// instance was interrupted and its supervisor has taken responsibility for the wake.
 #[allow(async_fn_in_trait)]
 pub trait Alarm: Store {
+    /// Only a timed lap needs the additional clock read after completion.
+    fn observing(&self) -> bool {
+        false
+    }
+    fn lap(&mut self, _elapsed: std::time::Duration, _outcome: crate::observe::Outcome) {}
+    /// Wrap one plan, its concurrent sends and source completion in a platform scope.
+    async fn drain(&mut self, at: Millis) -> Result<(Option<DrainSummary>, Millis), Self::Error> {
+        drain(self, at).await
+    }
     async fn deliver(&mut self, plan: &DrainPlan) -> Vec<LaneReport>;
     fn complete(
         &mut self,
@@ -144,6 +172,17 @@ pub trait Alarm: Store {
     async fn background(&mut self, job: Job) -> Result<bool, Self::Error>;
 }
 
+/// One lap of [`run`], including the completion clock used for the pass budget.
+pub async fn drain<A: Alarm + ?Sized>(
+    host: &mut A,
+    at: Millis,
+) -> Result<(Option<DrainSummary>, Millis), A::Error> {
+    let plan = host.transaction(move |db, object| object.plan_drain(db, at))?;
+    let reports = host.deliver(&plan).await;
+    let finished = host.now();
+    host.complete(&plan, reports, finished).map(|summary| (summary, finished))
+}
+
 /// At most `rounds` productive drain laps within `budget` milliseconds. Always do the first
 /// completion, even with no due lanes: it also releases parked events and rearms retries.
 pub async fn run<A: Alarm>(host: &mut A, rounds: usize, budget: Millis) -> Result<usize, A::Error> {
@@ -151,10 +190,20 @@ pub async fn run<A: Alarm>(host: &mut A, rounds: usize, budget: Millis) -> Resul
     let mut delivered = 0;
     for _ in 0..rounds.max(1) {
         let at = host.now();
-        let plan = host.transaction(move |db, object| object.plan_drain(db, at))?;
-        let reports = host.deliver(&plan).await;
-        let finished = host.now();
-        let Some(summary) = host.complete(&plan, reports, finished)? else { return Ok(delivered) };
+        let result = host.drain(at).await;
+        if host.observing() {
+            use crate::observe::Outcome;
+            let elapsed = std::time::Duration::from_millis(host.now().saturating_sub(at));
+            host.lap(
+                elapsed,
+                match &result {
+                    Ok((Some(_), _)) => Outcome::Succeeded,
+                    Ok((None, _)) => Outcome::Cancelled,
+                    Err(_) => Outcome::Failed,
+                },
+            );
+        }
+        let (Some(summary), finished) = result? else { return Ok(delivered) };
         let more = summary.remaining > 0 && summary.retrying == 0 && summary.delivered > 0;
         delivered += summary.delivered;
         host.observed(summary);

@@ -82,6 +82,11 @@ jobs:
           cargo clippy --locked -p gesta-cloudflare -p bank-worker -p gesta-conformance-worker
           -p gesta-sqlite-migrations -p gesta-state -p gesta-state-worker
           --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Check local Worker observations
+        run: |
+          cargo test --locked -p gesta-cloudflare --lib --features local-observe
+          cargo clippy --locked -p bank-worker -p gesta-conformance-worker --features local-observe \
+            --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: cargo clippy (wasm, the bank's late consumers)
         run: >-
           cargo clippy --locked -p bank-worker --features late-consumers
@@ -107,11 +112,18 @@ jobs:
             --all-targets -- -D warnings
           cargo clippy --locked -p bank-worker --features late-consumers,totals \
             --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Check native telemetry stays opt-in
+        run: |
+          tree=$(cargo tree --locked -p gesta-client -p gesta-native -p gesta-deploy-native -p bank-native -e normal --prefix none)
+          if grep -Eq '^(opentelemetry[^ ]*|tracing-opentelemetry|tracing-subscriber) ' <<< "$tree"; then
+            echo "::error::telemetry SDK in default native graph"
+            exit 1
+          fi
       - name: Check wasm dependencies of core, host, migrations, state and the bank's domain
         run: |
           tree=$(cargo tree --locked -p gesta-core -p gesta-host -p gesta-sqlite-migrations \
             -p gesta-state -p bank-domain -e normal --target wasm32-unknown-unknown --prefix none)
-          found=$(awk '/^(tokio|mio|getrandom|rusqlite|libsqlite3-sys|gesta-sqlite|gesta-native) /' <<< "$tree" | sort -u)
+          found=$(awk '/^(tokio|mio|getrandom|rusqlite|libsqlite3-sys|gesta-sqlite|gesta-native|opentelemetry[^ ]*|tracing-opentelemetry|tracing-subscriber) /' <<< "$tree" | sort -u)
           if [ -n "$found" ]; then
             echo "::error::found in the wasm dependency tree: $found"
             exit 1
@@ -177,6 +189,9 @@ jobs:
         run: cargo test --locked ${{ matrix.args }}
       - if: matrix.shard == 'native-host' || matrix.shard == 'native-macos'
         run: cargo test --locked -p gesta-native --features test-hooks --test restart
+      - if: matrix.shard == 'native-host'
+        name: Verify local OTLP export and application subscriber
+        run: cargo test --locked -p bank-native --features telemetry,test-hooks --bin bank-native --test subscriber --test telemetry --test durable_links
       - if: matrix.shard == 'native-host'
         name: Kill and reopen the bank
         run: |

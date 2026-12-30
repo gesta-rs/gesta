@@ -44,10 +44,16 @@
 mod archive;
 mod client;
 mod config;
+mod console;
 mod d1;
 mod fetch;
 mod host;
 mod models;
+#[cfg(feature = "local-observe")]
+mod observe;
+#[cfg(feature = "local-observe")]
+#[doc(hidden)]
+pub use observe::take_local_observations;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod protocol;

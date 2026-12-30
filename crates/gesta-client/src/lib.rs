@@ -84,6 +84,10 @@ pub struct Http {
     base: String,
     client: reqwest::Client,
     authorization: Option<String>,
+    #[cfg(feature = "telemetry")]
+    trace_origin: Option<reqwest::Url>,
+    #[cfg(feature = "telemetry")]
+    timeout: Duration,
 }
 
 /// Why an [`Http`] call failed.
@@ -148,7 +152,15 @@ impl Http {
             .timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { base: url.trim_end_matches('/').to_string(), client, authorization: None }
+        Self {
+            base: url.trim_end_matches('/').to_string(),
+            client,
+            authorization: None,
+            #[cfg(feature = "telemetry")]
+            trace_origin: None,
+            #[cfg(feature = "telemetry")]
+            timeout: Duration::from_secs(60),
+        }
     }
 
     /// Send `Authorization: Bearer {key}` with every call.
@@ -160,10 +172,46 @@ impl Http {
     /// Give up on a call after `timeout`. A read after a token waits inside the Worker for up
     /// to its `GESTA_READ_WAIT_MS`: keep this longer.
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
+        let builder = reqwest::Client::builder().timeout(timeout);
+        #[cfg(feature = "telemetry")]
+        let builder = if self.trace_origin.is_some() {
+            builder.redirect(reqwest::redirect::Policy::none())
+        } else {
+            builder
+        };
+        if let Ok(client) = builder.build() {
             self.client = client;
+            #[cfg(feature = "telemetry")]
+            {
+                self.timeout = timeout;
+            }
         }
         self
+    }
+
+    /// Trace HTTP calls and inject the client span's W3C `traceparent` only for this
+    /// exact trusted origin (scheme, host and effective port). No redirects, baggage or
+    /// WebSocket propagation. Requires an application tracing bridge for injection.
+    #[cfg(feature = "telemetry")]
+    pub fn trace_to(mut self, origin: &str) -> Result<Self, Error> {
+        let invalid = || Error::Request("expected a trusted HTTP(S) origin".into());
+        let url = reqwest::Url::parse(origin).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        self.client = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| Error::Request("could not configure traced HTTP client".into()))?;
+        self.trace_origin = Some(url);
+        Ok(self)
     }
 
     /// The base URL calls go to.
@@ -354,10 +402,38 @@ impl Http {
         let transport = |error: reqwest::Error| {
             Error::Transport(format!("{method} {}: {}", error_path(path), error.without_url()))
         };
-        let response = request.send().await.map_err(transport)?;
-        let status = response.status().as_u16();
-        let text = response.text().await.map_err(transport)?;
-        Ok(Answer { status, text })
+        let send = |request: reqwest::RequestBuilder| async move {
+            let response = request.send().await.map_err(transport)?;
+            let status = response.status().as_u16();
+            let text = response.text().await.map_err(transport)?;
+            Ok(Answer { status, text })
+        };
+        #[cfg(feature = "telemetry")]
+        if let Some(origin) = &self.trace_origin {
+            use opentelemetry::trace::TraceContextExt;
+            use tracing::Instrument;
+            use tracing_opentelemetry::OpenTelemetrySpanExt;
+            let span = tracing::info_span!(target: "gesta", "gesta.http.client", otel.kind = "client",
+                http.response.status_code = tracing::field::Empty);
+            if reqwest::Url::parse(&url).is_ok_and(|url| url.origin() == origin.origin()) {
+                let context = span.context();
+                let current = context.span();
+                let parent = current.span_context();
+                if parent.is_valid() {
+                    let value = format!(
+                        "00-{}-{}-{:02x}",
+                        parent.trace_id(),
+                        parent.span_id(),
+                        u8::from(parent.is_sampled())
+                    );
+                    request = request.header("traceparent", value);
+                }
+            }
+            let answer = send(request).instrument(span.clone()).await?;
+            span.record("http.response.status_code", answer.status);
+            return Ok(answer);
+        }
+        send(request).await
     }
 }
 

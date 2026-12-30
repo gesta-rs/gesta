@@ -95,9 +95,18 @@ pub(crate) async fn apply_lane(
     schema: &Schema<'_>,
     lane: &Lane,
     timeout: Duration,
+    #[cfg(feature = "local-observe")] observed: gesta_host::observe::Lane,
 ) -> LaneReport {
     match env.d1(name) {
+        #[cfg(not(feature = "local-observe"))]
         Ok(db) => projections::apply_lane(&Db { db, timeout }, schema, lane).await,
+        #[cfg(feature = "local-observe")]
+        Ok(db) => {
+            projections::apply_lane_observed(&Db { db, timeout }, schema, lane, |entries| {
+                Some(crate::observe::send(observed, entries))
+            })
+            .await
+        }
         // A missing binding is a deployment mistake; retry, so fixing the binding recovers.
         Err(error) => LaneReport::failed(lane, format!("D1 binding {name}: {error}"), true),
     }

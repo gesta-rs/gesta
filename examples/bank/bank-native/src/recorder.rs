@@ -184,6 +184,62 @@ pub async fn route(mut req: Request, db: Rc<Connection>, key: Rc<str>) -> Respon
     result.unwrap_or_else(|_| error(500, "recorder database error"))
 }
 
+// A private, per-process script for the Feed transport. The parent arms it after catch-up
+// and restores service only after observing the refund. Neither listener exposes a fault API.
+#[cfg(feature = "test-hooks")]
+pub(crate) use script::ScriptedFetch;
+
+#[cfg(feature = "test-hooks")]
+mod script {
+    use std::{fs, io::Write, path::PathBuf};
+
+    use gesta_host::fetch::{Fetch, HttpRequest, HttpResponse};
+    use gesta_native::resources::NativeFetch;
+
+    pub(crate) struct ScriptedFetch {
+        fetch: NativeFetch,
+        dir: Option<PathBuf>,
+    }
+
+    impl ScriptedFetch {
+        pub(crate) fn new(fetch: NativeFetch) -> Self {
+            Self { fetch, dir: std::env::var_os("BANK_TEST_FEED_FAULT").map(PathBuf::from) }
+        }
+    }
+
+    impl Fetch for ScriptedFetch {
+        async fn post(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+            let Some(dir) = &self.dir else {
+                return self.fetch.post(request).await;
+            };
+            if dir.join("down").exists() {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(dir.join("unavailable"))
+                    .and_then(|mut file| file.write_all(b"x"))
+                    .map_err(|_| "fault journal failed")?;
+                return Ok(HttpResponse { status: 503, body: String::new() });
+            }
+            let armed = dir.join("armed");
+            let debit = if armed.exists() {
+                let stream = fs::read_to_string(&armed).map_err(|_| "fault script failed")?;
+                let batch: super::Batch =
+                    serde_json::from_str(&request.body).map_err(|_| "invalid Feed batch")?;
+                batch.entries.iter().any(|entry| entry.stream == stream && entry.kind == "Debited")
+            } else {
+                false
+            };
+            let answer = self.fetch.post(request).await?;
+            if debit && (200..300).contains(&answer.status) {
+                fs::rename(armed, dir.join("down")).map_err(|_| "fault script failed")?;
+                return Err("canary-lost-feed-answer".into());
+            }
+            Ok(answer)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

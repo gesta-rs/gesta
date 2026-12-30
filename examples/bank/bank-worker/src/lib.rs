@@ -149,6 +149,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Err(error) => return Response::error(error.to_string(), 500),
     }
     // ANCHOR_END: access-key-check
+    #[cfg(feature = "local-observe")]
+    if req.method() == Method::Post && req.path() == "/_test/observations" {
+        return observations();
+    }
     if req.method() == Method::Get {
         let url = req.url()?;
         let param = |wanted: &str| {
@@ -199,6 +203,72 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .serve(req)
         .await
     // ANCHOR_END: router
+}
+
+/// Only the isolated local fixture shares a wasm instance across the front and objects.
+/// Take frequently so unrelated alarm and read facts cannot fill the diagnostic buffer.
+#[cfg(feature = "local-observe")]
+fn observations() -> Result<Response> {
+    use gesta_host::{
+        Change,
+        observe::{EntryClass, Fact, Lane, LaneFamily, Operation, Outcome},
+    };
+
+    let feed = |lane: Lane| {
+        lane.family == LaneFamily::Sink && lane.projection.is_some_and(|name| name.name() == "Feed")
+    };
+    let (facts, lost) = gesta_cloudflare::take_local_observations();
+    let mut events = 0u64;
+    let mut rows = 0u64;
+    let mut alarms = 0u64;
+    let mut accepted = 0;
+    let mut duplicate = 0;
+    let mut reused = 0;
+    let mut rejected = 0;
+    let mut writes = 0;
+    let mut failures = 0;
+    let mut unavailable = 0usize;
+    let mut spent = 0usize;
+    let mut outages = 0;
+    let mut recoveries = 0;
+    let mut unexpected = 0;
+    for fact in facts {
+        match fact {
+            Fact::Commit { events: count, .. } => events += count,
+            Fact::WorkerRows { rows: written, alarms: scheduled } => {
+                rows += written;
+                alarms += scheduled;
+            }
+            Fact::Operation { operation: Operation::Command, outcome, .. } => match outcome {
+                Outcome::Accepted => accepted += 1,
+                Outcome::Duplicate => duplicate += 1,
+                Outcome::IdReused => reused += 1,
+                Outcome::Rejected => rejected += 1,
+                _ => unexpected += 1,
+            },
+            Fact::Send { lane, outcome, .. } if feed(lane) => match outcome {
+                Outcome::Succeeded => writes += 1,
+                Outcome::Unavailable => failures += 1,
+                _ => unexpected += 1,
+            },
+            Fact::Entries { class: EntryClass::Unavailable, count } => unavailable += count,
+            Fact::Entries { class: EntryClass::Retrying | EntryClass::Dead, count } => {
+                spent += count;
+            }
+            Fact::Transition { lane, change, .. } if feed(lane) => match change {
+                Change::Outage { .. } => outages += 1,
+                Change::Recovered { .. } => recoveries += 1,
+                _ => unexpected += 1,
+            },
+            _ => {}
+        }
+    }
+    Response::from_json(&serde_json::json!({
+        "events": events, "accepted": accepted, "duplicate": duplicate, "reused": reused,
+        "rejected": rejected, "writes": writes, "failures": failures, "unavailable": unavailable,
+        "spent": spent, "outages": outages, "recoveries": recoveries, "unexpected": unexpected,
+        "lost": lost, "rows": rows, "alarms": alarms,
+    }))
 }
 
 // ANCHOR: pg-account

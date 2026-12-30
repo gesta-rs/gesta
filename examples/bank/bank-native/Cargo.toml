@@ -8,6 +8,15 @@ license.workspace = true
 publish = false
 
 [dependencies]
+opentelemetry = { workspace = true, features = ["logs", "trace"], optional = true }
+opentelemetry_sdk = { version = "0.32", features = ["spec_unstable_metrics_views"], optional = true }
+pollster = { workspace = true, optional = true }
+opentelemetry-otlp = { version = "0.32", optional = true }
+opentelemetry-appender-tracing = { version = "0.32", optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { version = "0.3", optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["blocking"], optional = true }
 bank-domain.workspace = true
 gesta-core.workspace = true
 gesta-deploy-native.workspace = true
@@ -19,12 +28,24 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "macros"] }
 url.workspace = true
 
+[[example]]
+name = "measure_otlp"
+required-features = ["telemetry"]
+
 [dev-dependencies]
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+prost = "0.14"
 gesta-client.workspace = true
+gesta-conformance.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "time"] }
 
 [features]
+telemetry = [
+    "gesta-deploy-native/telemetry", "gesta-native/telemetry", "gesta-client/telemetry", "dep:opentelemetry",
+    "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-appender-tracing",
+    "dep:tracing", "dep:tracing-subscriber", "dep:tracing-opentelemetry", "dep:reqwest", "dep:pollster",
+]
 rev2 = ["bank-domain/rev2"]
 vault-overlap = ["bank-domain/vault-overlap"]
 late-consumers = []
