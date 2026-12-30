@@ -221,15 +221,29 @@ release cannot credit the new operation.
 
 Pass the result of `Registry::current_base` to `Registry::pin_resources`.
 The stage compares the head, gate, ownership epoch and dirty set under one
-lock. A changed sample returns `restart`. A visible head still awaiting final
-release returns `incomplete`. A stage allows 64 pins for 60 seconds each.
+lock. A changed sample returns `restart`. A closed gate returns `fenced`.
+Once the gate opens or a stage-only swap commits, readers can pin the new
+head without waiting for the writer to release capacity. A stage allows
+64 pins for 60 seconds each.
 
 `Registry::pinned_resource` follows the pinned resource index to the sealed
 record. A later deploy cannot change that read. Call `Registry::unpin_resources`
 when done. After release or expiry the reader must start again.
 
+Two pins of the same revision can see different dirty producers.
+`Registry::pinned_dirty` returns up to 256 resource ids from the pin's dirty
+set. Resume after the last id. Clearing the live set does not change the page
+a reader gets.
+
+An active writer can call `Registry::retain_history` with a completed base
+and a deadline in milliseconds. Repeating the call can extend that deadline
+but cannot shorten it. `Registry::pin_history` opens the retained head by
+digest. At the deadline new reads return `restart`. Existing readers keep
+their original expiry.
+
 The memory and local registries queue a superseded head's edges after its
-last reader leaves. `Registry::begin_reclamation` returns one ticket.
+last reader leaves and its history deadline passes. `Registry::begin_reclamation`
+returns one ticket.
 `Registry::release_edge` removes the child only on its last reference and
 queues its outgoing edges in the same transaction. If the reply is lost,
 begin again to recover the ticket and replay the release. Call
