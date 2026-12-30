@@ -96,6 +96,17 @@ cannot authorize a third call.
 These calls are opt-in. They do not change how the existing deploy command
 calls `reconcile`.
 
+## Recovering a replacement
+
+`JournalReader` checks each sealed journal against its indexed version, approved
+intent, predecessor revision and capacity reservation. `VerifiedJournal::settle`
+builds the next sealed record. It does not call a provider or commit a write.
+
+For create-first replacement, the new copy's observation still lists the old
+copy for cleanup. For delete-first replacement, the deletion and creation have
+different dispatch ids. Opening the creation requires the matching deletion's
+`deleted_prior` record. A pending deletion or an unknown result is not enough.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
