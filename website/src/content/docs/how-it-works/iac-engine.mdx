@@ -186,8 +186,16 @@ the cursor together. A successor can repeat the last batch with a fresh grant.
 
 `Registry::publish_owners` switches to the new owner set only after the last
 leaf and an exact batch count. Its acknowledgement leaves reads fenced and
-the dirty set intact. Only a matching stage acknowledgement reopens reads.
-The stage needs that open-gate receipt to report completion.
+the dirty set intact.
+
+`Registry::publish_stage` checks the registry acknowledgement and closed gate
+sequence. It clears the dirty set only if it still matches the checkpoint.
+Recovery reads now see the cleared generation. Current reads still wait for
+`Registry::open_gate` to accept the stage acknowledgement.
+
+`Registry::finish_publication` records the terminal receipt from the open
+gate receipt. After takeover, replaying these steps returns the same receipts
+without advancing the dirty generation or gate sequence again.
 
 These are transaction rules for store implementations. They do not change how the
 legacy CLI deploys resources.
