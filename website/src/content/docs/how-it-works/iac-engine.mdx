@@ -18,13 +18,13 @@ A resource's props can use another resource's attribute: `handle.output("id")` m
 one-entry object:
 
 ```text
-{"$gesta:ref": {"fqn": "db", "path": ["id"]}}
+{"$gesta:ref": {"target": "Cloudflare.D1Database=db", "fqn": "db", "path": ["id"]}}
 ```
 
 Walking a resource's props for these objects yields its upstream resources: those edges are the
-dependency graph. A handle exists only once `Stack::add` returns it, so a reference can only point
-at a resource declared earlier. Declaration order is a topological order, and a cycle cannot be
-written.
+dependency graph. `Stack::handle` can reserve a typed name before `Stack::add` fills it.
+An ordinary reference must point to a resource already declared in this evaluation.
+A handle from an earlier evaluation is invalid even if both programs use the same names.
 
 A **recorded reference**, `handle.recorded("name")`, carries `"recorded": true` and adds no edge.
 It reads the attribute as state held it before the run, so it can name a resource declared later,

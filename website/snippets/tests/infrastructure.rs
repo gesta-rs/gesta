@@ -144,7 +144,8 @@ fn a_program_declares_resources_and_the_references_between_them() {
     assert_eq!(
         api.props["bindings"][1],
         json!({ "type": "d1", "name": "DB",
-                "database_id": { "$gesta:ref": { "fqn": "orders", "path": ["id"] } } })
+                "database_id": { "$gesta:ref": { "target": "Cloudflare.D1Database=orders",
+                    "fqn": "orders", "path": ["id"] } } })
     );
 }
 
@@ -189,8 +190,8 @@ fn mistakes_are_reported_together_when_planning() {
         "\
 the stack is invalid:
   - invalid resource id \"bad id\": may only contain ASCII letters, digits, '-' and '_'
-  - resource \"emails\" is declared twice
-  - sender references \"elsewhere\", which is not declared before it"
+  - resource \"emails\" is declared twice at Cloudflare.Queue=emails
+  - sender references \"elsewhere\" from another evaluation"
     );
 }
 

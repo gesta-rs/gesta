@@ -475,12 +475,9 @@ mod tests {
         assert_eq!(diff(&route("api.example.com/*", "api", Some("example.org"))), replace);
         // A Worker not known yet is an update.
         let mut pending = olds.clone();
-        pending.script = Input::Ref(gesta_iac::Reference {
-            fqn: "api".into(),
-            path: vec!["name".into()],
-            secret: false,
-            recorded: false,
-        });
+        let mut stack =
+            gesta_iac::Stack::new(gesta_iac::StageAddress::in_default("app", "test").unwrap());
+        pending.script = stack.handle::<crate::WorkerScript>("api").output("name");
         assert_eq!(diff(&pending), Diff::Update);
     }
 }

@@ -197,6 +197,7 @@ pub fn render_with(
     bindings: DevBindings,
 ) -> Result<DevConfig, String> {
     stack.stage().require_default().map_err(|e| e.to_string())?;
+    stack.check_legacy_layout()?;
     let scripts: Vec<&Declared> =
         stack.resources().iter().filter(|d| d.resource_type == WorkerScript::TYPE).collect();
     let declared = match (worker, scripts.as_slice()) {
@@ -437,6 +438,7 @@ pub fn dev_dir(
     default: Option<&str>,
 ) -> Result<PathBuf, String> {
     stack.stage().require_default().map_err(|e| e.to_string())?;
+    stack.check_legacy_layout()?;
     let stage = cwd.join(DEV_DIR).join(stack.stage().stage());
     let only = || {
         let mut scripts =
