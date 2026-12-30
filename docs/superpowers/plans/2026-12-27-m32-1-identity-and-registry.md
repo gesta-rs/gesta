@@ -145,6 +145,10 @@ to the external engine repository. Check for intervening changes before implemen
   Walk the inventory against the predecessor. Reject missing versions, substituted heads or
   deltas, different bytes under a known id, changed owner copies and mismatched acknowledgements.
   Pin availability independently from current producers. Reject unreachable page requests.
+- [x] Authenticate sealed approvals against the frozen dispatch index. Check the v9 re-diff
+  ceilings and ordered roots. In memory and local registries, mark initial creates dirty,
+  journal pending work and admit one attempt. Recover the sealed evidence after takeover.
+  Refuse stale versions and replaying a journal write as a second dispatch.
 - [ ] Bind concurrent dispatch indexes to the approved plan and checkpoint. Lose responses on
   both replacement calls. Recover before and after decision. Assert failed, unknown, successful
   and unstarted steps separately. Require an explicit writer grant for recovery work.
