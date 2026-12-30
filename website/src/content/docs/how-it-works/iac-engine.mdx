@@ -160,6 +160,16 @@ cursor version and a limit. Each step compares at most four page ids and 256
 version references. A stale cursor cannot advance the walk. Once the last
 entry matches, replaying preparation returns the verification proof.
 
+For an ownership change, `Registry::decide_publication` checks the stored proof,
+records the decision and closes the gate in one transaction. `Registry::current_base`
+then returns `fenced`, even before installation. The open gate sequence comes
+from the stage snapshot, `Base::gate_sequence`. It starts at zero.
+
+For an update that keeps the same owner, `Registry::swap_stage` installs the
+verified head, clears the matching dirty set and records the receipt together.
+The gate stays open. After a lost reply, the next writer can read either result
+with `Registry::publication_result`. Replay never advances either counter twice.
+
 `Publication` checks a decided manifest against the stage's installation acknowledgement.
 It compares the complete previous owner for each change, including outstanding copies.
 The registry can switch to the new owner set while reads are still blocked. Only a
