@@ -60,8 +60,11 @@ to the external engine repository. Check for intervening changes before implemen
   A structural pass checks bytes or shape, not the
   backend response. The mutation suite changes loaded data after checksum verification.
   Run every case on the actual implementations, including the static subset.
-- [ ] Implement `Provider::recover` in the engine. Require finality before retrying and
-  test the default inconclusive result, mismatched evidence and lost journal writes.
+- [x] Add typed `Provider::recover` and opt-in initial creates. Test the default
+  inconclusive result, a wrong scope, an impossible deletion result, oversized attrs,
+  a lost reply and a writer expiring before the journal write.
+- [ ] Persist correlated evidence and authorize retry only after a final negative proof.
+  Reject mismatched evidence. Cover updates, both replacement orders and deletion.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
