@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/gesta-rs/gesta/compare/v0.8.0...v0.8.1) - 2026-12-30
+
+### Other
+
+- Use indexed lane heads with and without drain telemetry
+- Merge main to pick up runtime telemetry and the 0.8 release
+- Index Durable Object queries and skip outbox backlogs
+
 ## [0.8.0](https://github.com/gesta-rs/gesta/compare/v0.7.0...v0.8.0) - 2026-12-30
 
 ### Other
