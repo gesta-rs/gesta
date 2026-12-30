@@ -42,6 +42,25 @@ is pending, the successor gets a recovery-only grant for that operation. It can
 repeat the same reservation but cannot add a key or start another operation.
 A reservation alone never authorizes a provider call.
 
+## Capacity before ownership
+
+`Registry::configure_capacity` sets logical quotas for a memory or local store.
+Each stage has an opening allowance and a work pool. All stages share the registry
+pool. `open_operation` charges 4,096 bytes for the header separately from the work.
+
+`capacity_step` commits one charge or acknowledgement at a time. Retry a lost reply
+with the same reservation and quote. Changing an allowance conflicts even if the total
+is unchanged. A successor inherits the charges.
+
+`FrozenPlan::verify` checks the public dispatch index. Blocked work counts toward
+capacity. Two replacement steps for one resource count once. The registry checks each
+allowance against the store's costs. The stage must confirm that answer before
+`reserve_owner` accepts the proposed resource and instance.
+
+A pre-claim abort closes admission before crediting the registry, then the stage.
+The opening slot stays charged until terminal recovery. These logical quotas do not
+reserve physical disk space or authorize provider dispatch.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
