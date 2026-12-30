@@ -74,6 +74,22 @@ next writer reads the sealed approval and journal with `read_dispatch` and check
 the provider before attempting recovery. Replaying the same journal write returns
 the stored version. A late result cannot replace a newer one.
 
+## A create with no reply
+
+`Registry::execute_create` calls a `CreateProvider` with the approved props,
+scope, lookup and dispatch id. The provider checks the destination before
+admission. A transport error or a result too large to journal leaves the effect
+`unknown`. The registry keeps the reservation and dirty mark.
+
+`Registry::recover_create` asks `Provider::recover` about that same dispatch.
+A provider must show that the original call made the copy or that it definitively
+refused the call without an effect. A missing copy alone proves neither.
+The default answer is `Inconclusive`. Even proof that the call can no longer
+take effect (`NotAppliedFinal`) does not itself send a retry.
+
+These calls are opt-in. They do not change how the existing deploy command
+calls `reconcile`.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
