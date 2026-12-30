@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gesta_iac::seal::KeyWrapper;
 use gesta_iac::secrets::SecretSource;
-use gesta_iac::{Secret, Stack, StageId, StoreBackend, StoreChoice};
+use gesta_iac::{Secret, Stack, StageAddress, StoreBackend, StoreChoice};
 use gesta_iac_cloudflare::{Api, Runner as Cloudflare, WorkerScript};
 
 use crate::domain::{TOKEN_KEY, check_token_keys};
@@ -46,7 +46,7 @@ impl Runner {
     /// Resolve additional secret sources for each stage.
     pub fn secrets(
         mut self,
-        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+        sources: impl Fn(&StageAddress) -> Vec<Box<dyn SecretSource>> + 'static,
     ) -> Self {
         self.cloudflare = self.cloudflare.secrets(sources);
         self
@@ -55,7 +55,7 @@ impl Runner {
     /// Keys that open the stage's sealed state, including for `dev` and admin commands.
     pub fn key_wrappers(
         mut self,
-        keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
+        keys: impl Fn(&StageAddress) -> Vec<Box<dyn KeyWrapper>> + 'static,
     ) -> Self {
         self.cloudflare = self.cloudflare.key_wrappers(keys);
         self
@@ -177,7 +177,7 @@ mod tests {
     use crate::DomainWorker;
 
     fn sealing_worker(root: Option<&str>, signer: Option<&str>) -> Stack {
-        let mut stack = Stack::for_dev(StageId::new("app", "dev").unwrap());
+        let mut stack = Stack::for_dev(StageAddress::in_default("app", "dev").unwrap());
         let manifest = Manifest {
             model: "App".into(),
             class_name: "AppDomain".into(),

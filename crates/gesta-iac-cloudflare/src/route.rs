@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
-    ProviderError, Resource, Scope,
+    Cx, Diff, DiscoveryScope, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior,
+    Provider, ProviderError, Resource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -241,7 +241,7 @@ impl Provider<Route> for Routes {
     /// A route has no `name` for its line, so the note gives its pattern and zone.
     async fn nuking(
         &self,
-        _scope: &Scope<'_>,
+        _scope: &DiscoveryScope<'_>,
         props: Route,
         attrs: &RouteAttrs,
     ) -> Result<Nuking<Route>, ProviderError> {
@@ -250,7 +250,7 @@ impl Provider<Route> for Routes {
 
     /// Routes, in every zone of the account, whose script is one of the stage's Workers (by
     /// tags). A zone the token cannot read lists none.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Route>>, ProviderError> {
+    async fn list(&self, scope: &DiscoveryScope<'_>) -> Result<Vec<Listed<Route>>, ProviderError> {
         let scripts = tagged_names(&self.api, scope).await?;
         if scripts.is_empty() {
             return Ok(Vec::new());

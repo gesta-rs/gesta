@@ -17,8 +17,8 @@ use std::time::Duration;
 use gesta_iac::secrets::{Secrets, append_to_dotenv};
 use gesta_iac::style::Styles;
 use gesta_iac::{
-    BoxFuture, DynStore, Engine, Error, MemoryStore, Secret, StageId, StoreBackend, StoreChoice,
-    StoreOpener,
+    BoxFuture, DynStore, Engine, Error, MemoryStore, Secret, StageAddress, StoreBackend,
+    StoreChoice, StoreOpener,
 };
 use gesta_iac_cloudflare::{
     Api, Bundle, Http, OwnedWorker, WorkerScript, WorkerScripts, providers,
@@ -232,7 +232,7 @@ pub fn state_worker(
 pub async fn deploy_state_worker(api: &Api, script: WorkerScript) -> Result<(), String> {
     let name = script.name.clone().unwrap_or_default();
     let engine = Engine::new(MemoryStore::new(), providers(api));
-    let stage = StageId::new(STACK, STAGE).map_err(|e| e.to_string())?;
+    let stage = StageAddress::in_default(STACK, STAGE).map_err(|e| e.to_string())?;
     let session = engine.open(&stage).await.map_err(|e| e.to_string())?;
     let mut stack = session.stack().await;
     stack.add(RESOURCE, script);
@@ -265,7 +265,7 @@ fn not_a_state_worker(name: &str, errors: Vec<String>) -> String {
 }
 
 /// Why `state destroy` must not delete the store, if it must not: a stage still holds rows.
-pub fn destroy_refusal(summaries: &[(StageId, Summary)]) -> Option<String> {
+pub fn destroy_refusal(summaries: &[(StageAddress, Summary)]) -> Option<String> {
     let holding: Vec<String> = summaries
         .iter()
         .filter(|(_, summary)| summary.rows > 0)

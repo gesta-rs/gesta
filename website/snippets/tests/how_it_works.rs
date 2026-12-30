@@ -10,7 +10,7 @@ use gesta_core::{Address, SendMeta, StoredEvent, StreamId, hlc};
 use gesta_host::{CommandRequest, CommandResponse, HostError, MAX_TOKEN_LEN, Mark, Receipt, Token};
 use gesta_iac::{
     Cx, Engine, MemoryStore, Observed, Owner, Prior, Provider, ProviderError, Providers, Resource,
-    StageId, Status,
+    StageAddress, Status,
 };
 use gesta_memory::{Crash, Faults, JournalEntry, Limits, Memory};
 use serde::{Deserialize, Serialize};
@@ -424,7 +424,7 @@ async fn an_interrupted_create_resumes_with_the_same_instance_id() {
     // ANCHOR: write-ahead
     let notes = Notes { lose_answers: Rc::new(RefCell::new(1)), ..Notes::default() };
     let engine = Engine::new(MemoryStore::new(), Providers::new().with(notes.clone()));
-    let stage = StageId::new("docs", "dev").unwrap();
+    let stage = StageAddress::in_default("docs", "dev").unwrap();
     let deploy = || async {
         let session = engine.open(&stage).await.unwrap();
         let mut stack = session.stack().await;

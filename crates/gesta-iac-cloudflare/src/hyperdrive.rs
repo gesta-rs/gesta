@@ -1,8 +1,8 @@
 //! Hyperdrive configs: a Worker's pooled connection to a Postgres database.
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Listed, Observed, Owner, Prior, Provider, ProviderError, Resource, Scope,
-    Secret,
+    Cx, Diff, DiscoveryScope, Evidence, Listed, Observed, Owner, Prior, Provider, ProviderError,
+    Resource, Secret,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -448,7 +448,10 @@ impl Provider<Hyperdrive> for HyperdriveConfigs {
 
     /// Configs under a name of the stage's shape: Hyperdrive keeps no marker. After the Workers
     /// that bind them.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Hyperdrive>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<Hyperdrive>>, ProviderError> {
         let found = self.api.list(&Request::get(CONFIGS)).await?;
         Ok(found
             .iter()

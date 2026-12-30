@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Handle, Input, Listed as Found, Observed, Owner, Prior, Provider,
-    ProviderError, Resource, Scope, Secret,
+    Cx, Diff, DiscoveryScope, Evidence, Handle, Input, Listed as Found, Observed, Owner, Prior,
+    Provider, ProviderError, Resource, Secret,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -398,7 +398,10 @@ impl Provider<StoreSecret> for StoreSecrets {
 
     /// Secrets whose comment names the stage (`gesta {stack}/{stage} {fqn}`), in every store of
     /// the account.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Found<StoreSecret>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Found<StoreSecret>>, ProviderError> {
         let ours = format!("gesta {}/{} ", scope.stack, scope.stage);
         let mut found = Vec::new();
         for store in listed(self.api.list(&Request::get(STORES)).await?) {

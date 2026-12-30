@@ -26,7 +26,7 @@ cargo run -p bank-infra -- nuke --stage alice
 ```
 
 ```text
-Nuke for shop/dev (state: 4 rows):
+Nuke for default/shop/dev (state: 4 rows):
   - delete  shop-dev-logs-i0004    Example.Bucket  state
   - delete  site                   Example.Site    state
     keep    shop-archive           Example.Bucket  state: retained
@@ -52,7 +52,7 @@ cargo run -p bank-infra -- nuke --yes --stage alice
 ```
 
 ```text
-Nuke for shop/dev (state: 4 rows):
+Nuke for default/shop/dev (state: 4 rows):
   - delete  shop-dev-logs-i0004    Example.Bucket  state
   - delete  site                   Example.Site    state
     keep    shop-archive           Example.Bucket  state: retained

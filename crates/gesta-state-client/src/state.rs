@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use futures_util::future::LocalBoxFuture;
-use gesta_iac::{Entry, History, Lock, Op, StageId, StateStore, StoreError};
+use gesta_iac::{Entry, History, Lock, Op, StageAddress, StateStore, StoreError};
 use gesta_state::http::{LEASE_HEADER, Method, PROTOCOL_HEADER, REQUEST_HEADER, Request, Response};
 use gesta_state::wire::{
     Broken, HistoryPage, Lease, RowsPage, Stages, Summary, TakeLease, Version,
@@ -138,7 +138,7 @@ pub struct DurableStateStore {
     heartbeat: Connect,
     token: Arc<str>,
     ttl: Duration,
-    leases: RefCell<BTreeMap<StageId, Held>>,
+    leases: RefCell<BTreeMap<StageAddress, Held>>,
 }
 
 /// A lease this client holds.
@@ -221,7 +221,7 @@ impl DurableStateStore {
         &self,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<(Vec<StageId>, Option<String>), StoreError> {
+    ) -> Result<(Vec<StageAddress>, Option<String>), StoreError> {
         let request = self.stages_request(after, limit);
         Self::decode_stages(&request, exchange(&*self.transport, &request).await)
     }
@@ -240,7 +240,7 @@ impl DurableStateStore {
     fn decode_stages(
         request: &Request,
         outcome: Result<Response, String>,
-    ) -> Result<(Vec<StageId>, Option<String>), StoreError> {
+    ) -> Result<(Vec<StageAddress>, Option<String>), StoreError> {
         let response = match outcome {
             Ok(response) if response.status == 200 => response,
             outcome => return Err(refusal(&"the state store", request, outcome)),
@@ -252,7 +252,7 @@ impl DurableStateStore {
             .stages
             .into_iter()
             .map(|name| {
-                StageId::new(&name.stack, &name.stage)
+                StageAddress::in_default(&name.stack, &name.stage)
                     .map_err(|e| StoreError::Corrupt { at: at(request), message: e.to_string() })
             })
             .collect::<Result<_, _>>()?;
@@ -260,18 +260,25 @@ impl DurableStateStore {
     }
 
     /// What `stage` holds: its rows, its live lease's holder and expiry, and its moved marker.
-    pub async fn summary(&self, stage: &StageId) -> Result<Summary, StoreError> {
-        self.json(stage, &self.request(Method::Get, stage, "/summary")).await
+    pub async fn summary(&self, stage: &StageAddress) -> Result<Summary, StoreError> {
+        self.json(stage, &self.request(Method::Get, stage, "/summary")?).await
     }
 
-    fn request(&self, method: Method, stage: &StageId, rest: &str) -> Request {
-        Request::new(method, format!("/v1/s/{}/{}{rest}", stage.stack(), stage.stage()))
+    fn request(
+        &self,
+        method: Method,
+        stage: &StageAddress,
+        rest: &str,
+    ) -> Result<Request, StoreError> {
+        stage.require_default()?;
+        let path = format!("/v1/s/{}/{}{rest}", stage.stack_name(), stage.stage());
+        Ok(Request::new(method, path)
             .header("authorization", format!("Bearer {}", self.token))
-            .header(PROTOCOL_HEADER, PROTOCOL.to_string())
+            .header(PROTOCOL_HEADER, PROTOCOL.to_string()))
     }
 
     /// Send `request`: a success or 404 is returned, anything else becomes the error it means.
-    async fn call(&self, stage: &StageId, request: &Request) -> Result<Response, StoreError> {
+    async fn call(&self, stage: &StageAddress, request: &Request) -> Result<Response, StoreError> {
         match exchange(&*self.transport, request).await {
             Ok(response) if (200..300).contains(&response.status) || response.status == 404 => {
                 Ok(response)
@@ -282,7 +289,7 @@ impl DurableStateStore {
 
     async fn json<T: DeserializeOwned>(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         request: &Request,
     ) -> Result<T, StoreError> {
         let response = self.call(stage, request).await?;
@@ -298,11 +305,12 @@ impl DurableStateStore {
     /// A write under the stage's lease, with a fresh request id.
     async fn write(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         method: Method,
         rest: &str,
         body: &[u8],
     ) -> Result<(), StoreError> {
+        let request = self.request(method, stage, rest)?;
         let (token, id) = {
             let leases = self.leases.borrow();
             let held = leases
@@ -312,8 +320,7 @@ impl DurableStateStore {
             held.requests.set(n);
             (held.token, format!("{}-{n}", held.nonce))
         };
-        let request = self
-            .request(method, stage, rest)
+        let request = request
             .header(LEASE_HEADER, token.to_string())
             .header(REQUEST_HEADER, id)
             .body(body.to_vec());
@@ -369,20 +376,18 @@ fn nonce() -> Result<String, StoreError> {
 }
 
 impl StateStore for DurableStateStore {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
+        let take = self.request(Method::Post, stage, "/lease")?;
         let nonce = nonce()?;
         let ttl_ms = u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX);
-        let take = self.request(Method::Post, stage, "/lease").json(&TakeLease {
-            holder: holder.to_owned(),
-            nonce: nonce.clone(),
-            ttl_ms,
-        });
+        let take =
+            take.json(&TakeLease { holder: holder.to_owned(), nonce: nonce.clone(), ttl_ms });
         let lease: Lease = self.json(stage, &take).await?;
         let lease_path = format!("/lease/{}", lease.token);
-        let release = self.request(Method::Delete, stage, &lease_path);
+        let release = self.request(Method::Delete, stage, &lease_path)?;
         let heartbeat = match Heartbeat::start(
             self.heartbeat.clone(),
-            self.request(Method::Put, stage, &lease_path),
+            self.request(Method::Put, stage, &lease_path)?,
             release.clone(),
             self.ttl / 3,
         ) {
@@ -419,11 +424,11 @@ impl StateStore for DurableStateStore {
         }))
     }
 
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         let mut rows = BTreeMap::new();
         let mut after: Option<String> = None;
         loop {
-            let mut request = self.request(Method::Get, stage, "/rows");
+            let mut request = self.request(Method::Get, stage, "/rows")?;
             if let Some(after) = &after {
                 request = request.query("after", after);
             }
@@ -436,40 +441,40 @@ impl StateStore for DurableStateStore {
         }
     }
 
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write(stage, Method::Put, &format!("/rows/{}", encode_segment(fqn)), row).await
     }
 
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         self.write(stage, Method::Delete, &format!("/rows/{}", encode_segment(fqn)), &[]).await
     }
 
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        let request = self.request(Method::Get, stage, "/keyring");
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
+        let request = self.request(Method::Get, stage, "/keyring")?;
         let response = self.call(stage, &request).await?;
         Ok((response.status == 200).then_some(response.body))
     }
 
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.write(stage, Method::Put, "/keyring", keyring).await
     }
 
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        let request = self.request(Method::Get, stage, "/outputs");
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
+        let request = self.request(Method::Get, stage, "/outputs")?;
         let response = self.call(stage, &request).await?;
         Ok((response.status == 200).then_some(response.body))
     }
 
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.write(stage, Method::Put, "/outputs", record).await
     }
 
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.write(stage, Method::Delete, "/outputs", &[]).await
     }
 
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
-        let request = self.request(Method::Get, stage, "/moved");
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
+        let request = self.request(Method::Get, stage, "/moved")?;
         let response = self.call(stage, &request).await?;
         if response.status != 200 {
             return Ok(None);
@@ -480,33 +485,33 @@ impl StateStore for DurableStateStore {
         })
     }
 
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         match to {
             Some(to) => self.write(stage, Method::Put, "/moved", to.as_bytes()).await,
             None => self.write(stage, Method::Delete, "/moved", &[]).await,
         }
     }
 
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         self.write(stage, Method::Put, "/migrated", from.as_bytes()).await
     }
 
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         // An id of its own, so a retry after a lost answer still names the holder it broke.
         let request =
-            self.request(Method::Delete, stage, "/lease").header(REQUEST_HEADER, nonce()?);
+            self.request(Method::Delete, stage, "/lease")?.header(REQUEST_HEADER, nonce()?);
         let broken: Broken = self.json(stage, &request).await?;
         Ok(broken.holder)
     }
 
     async fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<History>, StoreError> {
         let mut request = self
-            .request(Method::Get, stage, "/history")
+            .request(Method::Get, stage, "/history")?
             .query("limit", limit.clamp(1, gesta_state::stage::PAGE_ROWS));
         if let Some(before) = before {
             request = request.query("before", before);
@@ -532,7 +537,7 @@ impl StateStore for DurableStateStore {
 
     async fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {

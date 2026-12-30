@@ -82,14 +82,14 @@ cargo run -p bank-infra -- deploy --stage $USER
 ```
 
 ```text
-Plan for bank/<stage>:
+Plan for default/bank/<stage>:
   + create                     ledger          Cloudflare.D1Database
   + create                     alerts          Cloudflare.Queue
   + create                     archive         Cloudflare.R2Bucket
   + create                     api             Cloudflare.WorkerScript
   + create                     alert-consumer  Cloudflare.QueueConsumer
 5 to create, 0 to update, 0 to replace, 0 to delete, 0 unchanged.
-Deploy bank/<stage>? [y/N] y
+Deploy default/bank/<stage>? [y/N] y
 …
 5 done, 0 failed, 0 blocked, 0 deferred.
 Outputs:
@@ -132,7 +132,7 @@ cargo run -p bank-infra -- deploy --stage $USER
 ```
 
 ```text
-Plan for bank/<stage>:
+Plan for default/bank/<stage>:
   No changes (5 unchanged).
 ```
 

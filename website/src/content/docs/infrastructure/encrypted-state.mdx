@@ -33,7 +33,7 @@ cargo run -p bank-infra -- state seal --stage prod
 ```
 
 ```text
-Sealed the state of bank/prod (5 rows); its keyring holds key:3f9a1c2d4e5f6a7b.
+Sealed the state of default/bank/prod (5 rows); its keyring holds key:3f9a1c2d4e5f6a7b.
 ```
 
 A stage with no state yet needs no `state seal`: its first run with a key seals it. A stage that
@@ -41,7 +41,7 @@ has state is sealed only by `state seal`. Until then, every other command with a
 it:
 
 ```text
-error: the state of bank/prod is not sealed, but a key was given: seal its 5 rows explicitly, with state seal. If it was sealed before, its keyring was removed and its rows cannot be trusted
+error: the state of default/bank/prod is not sealed, but a key was given: seal its 5 rows explicitly, with state seal. If it was sealed before, its keyring was removed and its rows cannot be trusted
 ```
 
 A sealed stage whose keyring was removed, and whose rows were replaced with plaintext ones, looks
@@ -52,7 +52,7 @@ Once sealed, every command needs the key, except `unlock` and `state keygen`. Wi
 stops before the program runs:
 
 ```text
-error: the state of bank/prod is sealed, and no key was given: set GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE (its keyring holds key:3f9a1c2d4e5f6a7b)
+error: the state of default/bank/prod is sealed, and no key was given: set GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE (its keyring holds key:3f9a1c2d4e5f6a7b)
 ```
 
 `state seal` on a sealed stage says so and changes nothing.
@@ -71,7 +71,7 @@ opened by several of each: a team passphrase and a CI key, say. A
 key too, and then no copy of it leaves the service.
 
 When no source holds either variable, a stage whose keyring holds a passphrase asks for it at a
-terminal: `Passphrase for bank/prod: `. Typing is not echoed. `state seal`, with neither set, asks for
+terminal: `Passphrase for default/bank/prod: `. Typing is not echoed. `state seal`, with neither set, asks for
 a new passphrase twice. Nothing is asked when the input is not a terminal.
 
 A value from any source is hidden from output, like every secret. A [`Command`](/infrastructure/secrets/#commands)
@@ -130,7 +130,7 @@ stage, and only unchanged. Each of these fails authentication:
 The error names the stage and the row (or the keyring), and the run writes nothing:
 
 ```text
-error: the row archive of bank/prod failed authentication: a wrong key, a changed file, or one moved from another resource or stage
+error: the row archive of default/bank/prod failed authentication: a wrong key, a changed file, or one moved from another resource or stage
 ```
 
 Every row is checked when a run opens the stage, before the program runs.
@@ -155,7 +155,7 @@ replacing `state rekey` ask first, unless `--yes` is given. Each writes the keyr
 leaves the old keys or the new ones. Each prints what opens the stage now:
 
 ```text
-The keyring of bank/prod holds key:3f9a1c2d4e5f6a7b, passphrase:81c0e2b4d6f8a1c3.
+The keyring of default/bank/prod holds key:3f9a1c2d4e5f6a7b, passphrase:81c0e2b4d6f8a1c3.
 ```
 
 Changing keys does not touch the rows: the data key stays the same. Someone who kept a copy of the
@@ -168,7 +168,7 @@ cargo run -p bank-infra -- state rekey --rotate-data-key --stage prod
 ```
 
 ```text
-Sealed the 5 rows of bank/prod under a new data key, d2, and dropped d1.
+Sealed the 5 rows of default/bank/prod under a new data key, d2, and dropped d1.
 ```
 
 The new data key is wrapped by the same keys and passphrases as the old one, so the run needs all of

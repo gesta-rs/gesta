@@ -7,7 +7,7 @@
 use bank_domain::{ALERTS, ARCHIVE, LEDGER, MIGRATIONS, VAULT_ROOT};
 use gesta_deploy_cloudflare::{COMPATIBILITY_DATE, DomainGuard, DomainWorker, WorkerPolicy};
 use gesta_iac::{
-    Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageId,
+    Diff, Engine, Error, Input, MemoryStore, Provider, Resource, Secret, Stack, StageAddress,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -35,8 +35,8 @@ fn main_module() -> Module {
     Module::text("index.js", WORKER_JS)
 }
 
-fn stage() -> StageId {
-    StageId::new("bank", "dev").unwrap()
+fn stage() -> StageAddress {
+    StageAddress::in_default("bank", "dev").unwrap()
 }
 
 /// An account that holds nothing but the zone `example.com`: every other listing is empty. It

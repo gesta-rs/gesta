@@ -316,7 +316,7 @@ fn referenced_signing_keys_must_be_valid_and_distinct_after_resolution() {
     let world = World::sealed();
     let engine = guarded(&world);
     let publish = |value: &str| {
-        let source = gesta_iac::StageId::new("keys", "test").unwrap();
+        let source = gesta_iac::StageAddress::in_default("keys", "test").unwrap();
         let session = engine.open(&source).block_on().unwrap();
         let mut stack = session.stack().block_on();
         stack.output_secret("signing", &Secret::new("TOKEN", value));

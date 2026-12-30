@@ -15,7 +15,7 @@ use gesta_iac::secrets::{Command, DotEnv, SecretSource};
 use gesta_iac::{
     Cli, Cx, Diff, Engine, GeneratedSecret, Input, LocalFileStore, Lock, MemoryStore, Observed,
     Owner, Prior, Provider, ProviderError, Providers, Removal, Resource, ResourceState, Secret,
-    Stack, StageId, StateStore, Status, StoreError,
+    Stack, StageAddress, StateStore, Status, StoreError,
 };
 use gesta_iac_cloudflare::{
     Api, D1Database, Module, Queue, QueueConsumer, R2Bucket, WorkerScript, providers, render_dev,
@@ -111,8 +111,8 @@ mod binary_with_remote_state {
     }
 }
 
-fn dev() -> StageId {
-    StageId::new("shop", "dev").unwrap()
+fn dev() -> StageAddress {
+    StageAddress::in_default("shop", "dev").unwrap()
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn a_first_plan_creates_everything_and_needs_no_account() {
     assert_eq!(
         plan.to_string(),
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   + create                     orders        Cloudflare.D1Database
   + create                     emails        Cloudflare.Queue
   + create                     uploads       Cloudflare.R2Bucket
@@ -637,14 +637,17 @@ async fn a_plan_shows_every_kind_of_change() {
     let (code, _) = world.cli(&v1, "deploy --yes").await;
     assert_eq!(code, 0);
     let (code, out) = world.cli(&v1, "deploy").await;
-    assert_eq!((code, out.as_str()), (0, "Plan for shop/dev:\n  No changes (5 unchanged).\n"));
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "Plan for default/shop/dev:\n  No changes (5 unchanged).\n")
+    );
 
     let (code, out) = world.cli(&v2, "plan").await;
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    photos   Example.Bucket
   ~ update                     site     Example.Site  (known after apply: photos.id)
   ± replace (delete first)     archive  Example.Bucket
@@ -707,7 +710,7 @@ async fn the_plan_is_a_ceiling() {
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    photos     Example.Bucket
   ~ update                     on-upload  Example.Trigger  (known after apply: photos.id)
 0 to create, 1 to update, 1 to replace, 0 to delete, 0 unchanged.
@@ -724,7 +727,7 @@ Plan for shop/dev:
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    on-upload  Example.Trigger
   - delete 1 old copy          photos     Example.Bucket
 0 to create, 0 to update, 1 to replace, 0 to delete, 1 with old copies to delete, 1 unchanged.
@@ -763,7 +766,7 @@ async fn a_failure_blocks_what_depends_on_it_and_defers_deletes() {
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    photos   Example.Bucket  (resuming: left Replacing)
   ~ update                     site     Example.Site  (known after apply: photos.id)
   - delete                     logs     Example.Bucket
@@ -858,50 +861,50 @@ impl Crashing<'_> {
 }
 
 impl StateStore for Crashing<'_> {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder).await
     }
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage).await
     }
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put(stage, fqn, row).await
     }
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn).await
     }
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.keyring(stage).await
     }
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put_keyring(stage, keyring).await
     }
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.outputs(stage).await
     }
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put_outputs(stage, record).await
     }
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete_outputs(stage).await
     }
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.moved(stage).await
     }
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         self.write()?;
         self.inner.set_moved(stage, to).await
     }
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.migrated(stage, from).await
     }
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.force_unlock(stage).await
     }
 }
@@ -943,7 +946,7 @@ async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
 
     let (code, out) = world.cli_on(&store, &v1, "plan").await;
     assert_eq!(code, 1, "{out}");
-    assert!(out.starts_with("error: shop/dev is locked by process "), "{out}");
+    assert!(out.starts_with("error: default/shop/dev is locked by process "), "{out}");
     assert!(
         out.ends_with(
             "/.gesta/state/shop/dev/.lock); if that run is no longer running, unlock it\n"
@@ -953,7 +956,7 @@ async fn a_lock_left_by_a_dead_run_is_removed_with_unlock() {
 
     let (code, out) = world.cli_on(&store, &v1, "unlock").await;
     assert_eq!(code, 0, "{out}");
-    assert!(out.starts_with("Unlocked shop/dev, held by process "), "{out}");
+    assert!(out.starts_with("Unlocked default/shop/dev, held by process "), "{out}");
     assert_eq!(world.cli_on(&store, &v1, "plan").await.0, 0);
 }
 
@@ -972,7 +975,7 @@ fn secrets_are_kept_as_a_name_and_a_hash() {
 // ---- secret sources ------------------------------------------------------------------------
 
 // ANCHOR: sources
-fn sources(stage: &StageId) -> Vec<Box<dyn SecretSource>> {
+fn sources(stage: &StageAddress) -> Vec<Box<dyn SecretSource>> {
     vec![
         DotEnv::file(format!(".env.{}", stage.stage())).optional().into(),
         Command::new("op", ["read", "op://shop/{key}/credential"])
@@ -997,7 +1000,7 @@ mod key_services {
     use super::*;
 
     // ANCHOR: key-services
-    fn keys(stage: &StageId) -> Vec<Box<dyn KeyWrapper>> {
+    fn keys(stage: &StageAddress) -> Vec<Box<dyn KeyWrapper>> {
         vec![Keeper::new(format!("gesta-{}", stage.stage())).into()]
     }
 
@@ -1041,7 +1044,8 @@ mod key_services {
             };
             let send = async {
                 // Keeper's own policy says who may use a key for which stage.
-                let stage = [("stack", context.stage.stack()), ("stage", context.stage.stage())];
+                let stage =
+                    [("stack", context.stage.stack_name()), ("stage", context.stage.stage())];
                 let url = http::url(url, &["keys", &self.key, action], &stage)?;
                 let request = Request::post(url, json!(bytes).to_string()).bearer(token);
                 Http::new()?.send(&request, |answer| answer.status() >= 500).await
@@ -1157,7 +1161,7 @@ mod key_services {
         // Another key passes over the wrapping: Keeper is not asked.
         let asked = server.seen().len();
         let error = open(engine("gesta-prod", &vars)).await.unwrap_err();
-        assert!(error.contains("shop/dev, which holds keeper:"), "{error}");
+        assert!(error.contains("default/shop/dev, which holds keeper:"), "{error}");
         assert_eq!(server.seen().len(), asked);
 
         // A Keeper that lost the key, a token it does not know, and no token at all.
@@ -1198,7 +1202,7 @@ fn an_engine_with_a_state_key_seals_what_it_writes() {
     let keyring = engine.store().keyring(&dev()).block_on().unwrap().unwrap();
     wrong.store().put_keyring(&dev(), &keyring).block_on().unwrap();
     let error = wrong.open(&dev()).block_on().unwrap_err().to_string();
-    assert!(error.contains("does not open the keyring of shop/dev"), "{error}");
+    assert!(error.contains("does not open the keyring of default/shop/dev"), "{error}");
 }
 
 // ANCHOR: stack-secret
@@ -1220,7 +1224,7 @@ async fn a_secret_comes_from_the_first_source_that_holds_it() {
     let file = dir.join(".env");
     std::fs::write(&file, "API_KEY=from-the-file-0123456789\n").unwrap();
     let from_file =
-        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+        move |_: &StageAddress| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
     let engine = Engine::new(MemoryStore::new(), providers(&Api::from_env()));
     async fn plan(cli: Cli<'_, MemoryStore>) -> (u8, String) {
         let mut out = Vec::new();
@@ -1291,7 +1295,7 @@ async fn a_protected_resource_is_never_deleted_or_replaced() {
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   + create                     photos  Example.Bucket
   + create                     logs    Example.Bucket
 2 to create, 0 to update, 0 to replace, 0 to delete, 0 unchanged.
@@ -1356,7 +1360,7 @@ async fn protection_is_lifted_by_a_deploy_without_it_or_by_unprotect() {
     assert_eq!(code, 0, "{out}");
     assert!(
         out.starts_with(
-            "Plan for shop/dev:\n    unprotect                  photos  Example.Bucket\n"
+            "Plan for default/shop/dev:\n    unprotect                  photos  Example.Bucket\n"
         ),
         "{out}"
     );
@@ -1368,7 +1372,7 @@ async fn protection_is_lifted_by_a_deploy_without_it_or_by_unprotect() {
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
     protect                    photos  Example.Bucket
 0 to create, 0 to update, 0 to replace, 0 to delete, 2 unchanged.
 "
@@ -1378,7 +1382,7 @@ Plan for shop/dev:
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         out,
-        "Let plans delete or replace photos in shop/dev? [y/N] Unprotected photos in shop/dev. \
+        "Let plans delete or replace photos in default/shop/dev? [y/N] Unprotected photos in default/shop/dev. \
          A deploy that protects it again will.\n"
     );
     let (code, out) = world.cli(&protected, "destroy --yes").await;
@@ -1396,7 +1400,7 @@ fn history(stack: &mut Stack) {
 #[test]
 fn production_history_is_protected_and_never_force_destroyed() {
     for (stage, force_destroy) in [("prod", false), ("dev", true)] {
-        let mut stack = Stack::new(StageId::new("shop", stage).unwrap());
+        let mut stack = Stack::new(StageAddress::in_default("shop", stage).unwrap());
         history(&mut stack);
         let archive = &stack.resources()[0];
         assert_eq!(archive.removal, Removal::Protect);
@@ -1547,7 +1551,7 @@ async fn drift_finds_what_changed_and_a_refreshed_deploy_repairs_it() {
     assert_eq!(
         out,
         "\
-Drift for shop/dev:
+Drift for default/shop/dev:
   in sync  archive  Example.Bucket
   in sync  assets   Example.Bucket
   missing  logs     Example.Bucket
@@ -1559,13 +1563,13 @@ Drift for shop/dev:
 
     // A plan trusts state; a refreshed plan reads first.
     let (_, out) = world.cli(&v1, "plan").await;
-    assert_eq!(out, "Plan for shop/dev:\n  No changes (5 unchanged).\n");
+    assert_eq!(out, "Plan for default/shop/dev:\n  No changes (5 unchanged).\n");
     let (code, out) = world.cli(&v1, "deploy --refresh --yes").await;
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   Refreshed 5 resources: 1 drifted, 1 missing.
   ~ update                     site     Example.Site  (drifted: title)
   + create                     logs     Example.Bucket  (missing)
@@ -1608,7 +1612,7 @@ async fn a_resource_under_a_fixed_name_is_taken_over_only_with_adopt() {
     assert_eq!(
         out,
         "\
-Plan for shop/dev:
+Plan for default/shop/dev:
   ~ adopt                      archive  Example.Bucket  (--adopt: it has no gesta markers)
 0 to create, 0 to update, 0 to replace, 0 to delete, 1 to adopt, 0 unchanged.
   ~ adopt                      archive  done
@@ -1639,7 +1643,7 @@ async fn a_retained_resource_is_forgotten_never_deleted() {
     assert_eq!(
         out,
         "\
-Destroy for shop/dev:
+Destroy for default/shop/dev:
   - forget                     archive  Example.Bucket
   - delete                     logs     Example.Bucket
 0 to create, 0 to update, 0 to replace, 1 to delete, 1 to forget, 0 unchanged.
@@ -1660,7 +1664,7 @@ async fn state_forget_removes_one_row_and_leaves_the_resource() {
     let (code, out) = world.cli(&v1, "state forget assets --yes").await;
     assert_eq!(
         (code, out.as_str()),
-        (0, "Forgot assets in shop/dev. Its resources are still in the cloud.\n")
+        (0, "Forgot assets in default/shop/dev. Its resources are still in the cloud.\n")
     );
     assert!(world.cloud.take_log().is_empty());
     assert!(world.cloud.named("bucket", "assets").is_some());
@@ -1683,7 +1687,7 @@ async fn nuke_lists_what_the_stage_made_and_deletes_it_with_yes() {
     let world = World::default();
     world.cli(&guarded, "deploy --yes").await;
     let listing = "\
-Nuke for shop/dev (state: 4 rows):
+Nuke for default/shop/dev (state: 4 rows):
   - delete  shop-dev-logs-i0004    Example.Bucket  state
   - delete  site                   Example.Site    state
     keep    shop-archive           Example.Bucket  state: retained
@@ -1710,7 +1714,7 @@ Nuke for shop/dev (state: 4 rows):
 // ---- Durable Object classes ----------------------------------------------------------------
 
 mod classes {
-    use gesta_iac::{Detail, Input, Provider, Stack, StageId};
+    use gesta_iac::{Detail, Input, Provider, Stack, StageAddress};
     use gesta_iac_cloudflare::{
         Api, ClassChange, Module, WorkerScript, WorkerScriptAttrs, WorkerScripts,
     };
@@ -1761,7 +1765,7 @@ mod classes {
     // ANCHOR_END: transfer
 
     fn declared(program: fn(&mut Stack), id: &str) -> WorkerScript {
-        let mut stack = Stack::new(StageId::new("shop", "dev").unwrap());
+        let mut stack = Stack::new(StageAddress::in_default("shop", "dev").unwrap());
         program(&mut stack);
         assert!(stack.errors().is_empty(), "{:?}", stack.errors());
         let resource = stack.resources().iter().find(|r| r.fqn == id).unwrap();
@@ -1844,7 +1848,7 @@ mod classes {
 
     #[test]
     fn a_transfer_names_its_peer_without_depending_on_it() {
-        let mut stack = Stack::new(StageId::new("shop", "dev").unwrap());
+        let mut stack = Stack::new(StageAddress::in_default("shop", "dev").unwrap());
         moving(&mut stack);
         assert!(stack.errors().is_empty(), "{:?}", stack.errors());
         // Neither waits for the other: each reads the other as state held it before the run.

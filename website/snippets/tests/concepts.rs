@@ -829,7 +829,7 @@ fn one_name_binds_one_kind_of_resource() {
 
 mod infra {
     use gesta_deploy_cloudflare::DomainWorker;
-    use gesta_iac::{Stack, StageId};
+    use gesta_iac::{Stack, StageAddress};
     use gesta_iac_cloudflare::{Bundle, D1Database, Module, Queue, R2Bucket};
 
     use super::{ARCHIVE, MIGRATIONS, RESTOCK, WAREHOUSE, model};
@@ -849,7 +849,7 @@ mod infra {
 
     #[test]
     fn a_deployment_must_bind_what_the_model_needs() {
-        let mut stack = Stack::new(StageId::new("warehouse", "dev").unwrap());
+        let mut stack = Stack::new(StageAddress::in_default("warehouse", "dev").unwrap());
         // ANCHOR: bind-in-stack
         let database = stack.add("database", D1Database::default().migrations(MIGRATIONS));
         let restock = stack.add("restock", Queue::default());
@@ -867,7 +867,7 @@ mod infra {
         // ANCHOR_END: bind-in-stack
 
         // Bound under the right name, but to the wrong kind of resource.
-        let mut stack = Stack::new(StageId::new("warehouse", "dev").unwrap());
+        let mut stack = Stack::new(StageAddress::in_default("warehouse", "dev").unwrap());
         let database = stack.add("database", D1Database::default().migrations(MIGRATIONS));
         let restock = stack.add("restock", Queue::default());
         DomainWorker::from_bundle(model().manifest(), bundle())
@@ -884,7 +884,7 @@ mod infra {
         );
 
         // Everything bound: no errors.
-        let mut stack = Stack::new(StageId::new("warehouse", "dev").unwrap());
+        let mut stack = Stack::new(StageAddress::in_default("warehouse", "dev").unwrap());
         let database = stack.add("database", D1Database::default().migrations(MIGRATIONS));
         let restock = stack.add("restock", Queue::default());
         let archive = stack.add("archive", R2Bucket::default());

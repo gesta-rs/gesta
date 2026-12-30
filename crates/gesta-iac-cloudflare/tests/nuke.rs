@@ -9,19 +9,19 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use gesta_iac::{Engine, Nuke, NukeOptions, NukeReport, Stack, StageId, StateStore, Verdict};
+use gesta_iac::{Engine, Nuke, NukeOptions, NukeReport, Stack, StageAddress, StateStore, Verdict};
 use gesta_iac_cloudflare::{CustomDomain, KvNamespace, Module, Route, WorkerScript};
 use serde_json::json;
 use support::*;
 
 const EMPTY: NukeOptions = NukeOptions { empty_buckets: true };
 
-fn testing() -> StageId {
-    StageId::new("app", "testing").unwrap()
+fn testing() -> StageAddress {
+    StageAddress::in_default("app", "testing").unwrap()
 }
 
 /// Plan and apply `program` on `stage`.
-fn deploy_on(world: &World, stage: &StageId, program: fn(&mut Stack)) {
+fn deploy_on(world: &World, stage: &StageAddress, program: fn(&mut Stack)) {
     let engine = world.engine();
     let report = pollster::block_on(async {
         let session = engine.open(stage).await.unwrap();
@@ -170,7 +170,7 @@ fn a_dry_run_finds_the_stage_by_tags_names_and_state_and_nothing_else() {
         ]
     );
     let rendered = nuke.to_string();
-    assert!(rendered.starts_with("Nuke for app/test (state: 7 rows):\n"), "{rendered}");
+    assert!(rendered.starts_with("Nuke for default/app/test (state: 7 rows):\n"), "{rendered}");
     assert!(rendered.ends_with("Run again with --yes to delete 5 resources.\n"), "{rendered}");
     // Nothing that is not the stage's is printed.
     for name in ["app-testing", "outside-script", "ledger", "events", "assets", "SHARED"] {
@@ -214,7 +214,7 @@ fn nuke_deletes_what_uses_a_resource_before_it_and_leaves_its_neighbours_alone()
     assert!(drift.rows.iter().all(|r| r.verdict == Verdict::InSync), "{drift}");
     assert_eq!(outside_shape(&world.cloud), outside);
     let (nothing, _) = nuke(&world, NukeOptions::default(), false);
-    assert_eq!(nothing.to_string(), "Nothing found for app/test.\n");
+    assert_eq!(nothing.to_string(), "Nothing found for default/app/test.\n");
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn without_state_the_markers_and_name_shapes_find_what_the_stage_made() {
              objects",
         ]
     );
-    assert!(listed.to_string().starts_with("Nuke for app/test (no state):\n"));
+    assert!(listed.to_string().starts_with("Nuke for default/app/test (no state):\n"));
 
     let (_, report) = nuke(&lost, EMPTY, true);
     assert_eq!(report.unwrap().to_string(), "Deleted 5 resources and removed 0 rows.\n");
@@ -262,7 +262,7 @@ fn a_stage_whose_names_extend_the_prefix_is_found_by_name_and_says_so() {
     // app/test-b's names start `app-test-`: without state, their shape alone cannot tell them
     // from app/test's. Its Worker and store secret carry markers, and are told apart.
     let world = World::default();
-    deploy_on(&world, &StageId::new("app", "test-b").unwrap(), v1);
+    deploy_on(&world, &StageAddress::in_default("app", "test-b").unwrap(), v1);
     // Buckets whose names contain the prefix but have no instance suffix. They sort first, so
     // the stage's bucket is on the listing's second page.
     for name in ["app-test-aaa", "app-test-abc"] {

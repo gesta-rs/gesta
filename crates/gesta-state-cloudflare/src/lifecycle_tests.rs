@@ -163,8 +163,8 @@ fn destroy_yes_requires_a_complete_empty_inventory_and_the_same_worker() {
     let owned = || scripts.owned(STATE_SCRIPT, STACK, STAGE, RESOURCE).block_on().unwrap().unwrap();
     let server = Arc::new(Mutex::new(Server::new("inventory-token")));
     let store = Paged { server: server.clone(), fail_next: false }.client();
-    let last = StageId::new("z", "prod").unwrap();
-    for stage in [&StageId::new("a", "dev").unwrap(), &last] {
+    let last = StageAddress::in_default("z", "prod").unwrap();
+    for stage in [&StageAddress::in_default("a", "dev").unwrap(), &last] {
         let lock = store.lock(stage, "seed").block_on().unwrap();
         if stage == &last {
             store.put(stage, "db", b"row").block_on().unwrap();
@@ -175,7 +175,7 @@ fn destroy_yes_requires_a_complete_empty_inventory_and_the_same_worker() {
     let error = destroy(owned(), &failed, STATE_SCRIPT, true).block_on().unwrap_err();
     assert_eq!(error, gesta_iac::StoreError::Unauthorized.to_string());
     let error = destroy(owned(), &store, STATE_SCRIPT, true).block_on().unwrap_err();
-    assert!(error.contains("z/prod (1 row)"), "{error}");
+    assert!(error.contains("default/z/prod (1 row)"), "{error}");
     assert_eq!(world.cloud.scripts.borrow()[STATE_SCRIPT], original);
 
     let lock = store.lock(&last, "teardown").block_on().unwrap();

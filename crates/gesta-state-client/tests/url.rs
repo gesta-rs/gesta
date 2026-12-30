@@ -2,7 +2,9 @@
 
 use fake_http::{Reply, Server};
 use gesta_iac::secrets::{Env, Secrets};
-use gesta_iac::{Error, SelectedStore, StageId, StateStore, StoreBackend, StoreChoice, StoreError};
+use gesta_iac::{
+    Error, SelectedStore, StageAddress, StateStore, StoreBackend, StoreChoice, StoreError,
+};
 use gesta_state::PROTOCOL;
 use gesta_state_client::{DurableStateStore, HttpTransport, STATE_TOKEN, UrlStore, open_url};
 use serde_json::json;
@@ -37,7 +39,7 @@ async fn registration_probes_before_the_first_authenticated_read() {
     let choice = selector.resolve(Some(server.url()), |_| Ok(None)).unwrap();
     assert!(server.seen().is_empty());
     selector.select(choice, &secrets().await).await.unwrap();
-    let stage = StageId::new("web", "prod").unwrap();
+    let stage = StageAddress::in_default("web", "prod").unwrap();
     assert_eq!(selector.outputs(&stage).await.unwrap().unwrap(), b"opaque record");
     let seen = server.seen();
     assert_eq!(seen.len(), 2);

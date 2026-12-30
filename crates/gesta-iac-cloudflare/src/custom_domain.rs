@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
-    ProviderError, Resource, Scope,
+    Cx, Diff, DiscoveryScope, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior,
+    Provider, ProviderError, Resource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -216,7 +216,7 @@ impl Provider<CustomDomain> for CustomDomains {
     /// A custom domain has no `name` for its line, so the note gives its hostname.
     async fn nuking(
         &self,
-        _scope: &Scope<'_>,
+        _scope: &DiscoveryScope<'_>,
         props: CustomDomain,
         attrs: &CustomDomainAttrs,
     ) -> Result<Nuking<CustomDomain>, ProviderError> {
@@ -224,7 +224,10 @@ impl Provider<CustomDomain> for CustomDomains {
     }
 
     /// Custom domains whose Worker is one of the stage's (by tags).
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<CustomDomain>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<CustomDomain>>, ProviderError> {
         let scripts = tagged_names(&self.api, scope).await?;
         if scripts.is_empty() {
             return Ok(Vec::new());
