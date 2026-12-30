@@ -84,8 +84,14 @@ admission. A transport error or a result too large to journal leaves the effect
 `Registry::recover_create` asks `Provider::recover` about that same dispatch.
 A provider must show that the original call made the copy or that it definitively
 refused the call without an effect. A missing copy alone proves neither.
-The default answer is `Inconclusive`. Even proof that the call can no longer
-take effect (`NotAppliedFinal`) does not itself send a retry.
+The default answer is `Inconclusive`.
+
+`NotAppliedFinal` means the call had no effect and can no longer take effect.
+The registry saves that proof for the current attempt. `Registry::retry_create`
+checks the destination again and consumes the proof before sending the same
+approved call. It keeps the dispatch id and lookup but advances the attempt
+number. If the reply is lost again, a delayed proof for the first attempt
+cannot authorize a third call.
 
 These calls are opt-in. They do not change how the existing deploy command
 calls `reconcile`.
