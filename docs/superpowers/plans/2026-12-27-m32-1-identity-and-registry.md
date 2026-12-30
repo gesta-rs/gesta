@@ -66,8 +66,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Check all six provider correlation fields. For initial creates, persist the final
   negative result against the current attempt. Consume it once under the writer fence.
   Reject a delayed proof even when two attempts share an unknown journal version.
-- [ ] Cover updates, both replacement orders and deletion. Bind observed provider
-  ownership evidence to the publication checkpoint.
+- [x] Authenticate and settle sealed journals for updates, both replacement orders,
+  cleanup and deletion. Compare recovered payloads with v9. Require the linked
+  `deleted_prior` before opening a replacement create.
+- [ ] Run existing-copy provider calls under the registry fence and commit their
+  results. Bind observed provider ownership evidence to the publication checkpoint.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
