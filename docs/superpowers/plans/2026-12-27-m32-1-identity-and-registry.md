@@ -74,7 +74,10 @@ to the external engine repository. Check for intervening changes before implemen
   of the call and recover lost replies without sending another mutation.
 - [x] Reserve the new instance and execute both replacement orders. Charge both
   delete-first calls before deletion. Reopen `deleted_prior` before creation.
-- [ ] Bind observed provider ownership evidence to the publication checkpoint.
+- [x] Verify each observed provider journal and its copies against the publication
+  checkpoint and candidate head. Check both replacement orders in `journal_recovery`.
+- [ ] Run the proof for every observed resource under the stage's prepare fence.
+  Bind the complete checkpoint to live operation roots before deciding.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
