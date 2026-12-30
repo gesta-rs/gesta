@@ -82,9 +82,12 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Check typed reachability at admission for successful provider operations.
   Compare staged inventory pages in bounded steps. Resume from the stored cursor
   and retain the final verification proof instead of resetting progress.
-- [ ] Bind the publication decision to the stored verification proof and close
-  the registry gate. Extend preparation to removals, reductions and partial results
-  with outstanding work.
+- [x] Bind ownership decisions to the stored verification proof and close the
+  registry gate in the same transaction. Swap stage-only updates without closing
+  the gate. Recover both results after takeover.
+- [ ] Install the decided candidate against the pinned predecessor. Persist the
+  stage acknowledgement and begin the ownership shadow under the closed gate.
+- [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
