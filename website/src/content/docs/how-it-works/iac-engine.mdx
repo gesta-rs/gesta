@@ -142,12 +142,23 @@ evidence in both indexes and a matching physical id from the provider. After
 delete-first replacement the checkpoint can still hold evidence for the deleted
 copy. The candidate owner must omit it. This check does not open the gate.
 
+Before preparation, `Registry::stage_inventory` accepts the inventory pages
+tail first. Each page lists new pages and resource versions in digest order.
+Supply the changed index paths, including the predecessor paths and ownership
+delta, with the candidate proofs. The stage derives the expected inventory
+from those paths, independently of the submitted list.
+
 `Registry::prepare_observed` checks the whole frozen plan under the writer
 lease. It accepts successful creates, updates and replacements. An unknown
 outcome or a missing observation blocks preparation. The registry pins the
 proofs and returns the starting cursor for inventory verification. If the reply
 is lost, the next writer can submit the same manifest to recover the cursor.
 Preparation does not publish the candidate head.
+
+`Registry::verify_inventory` takes the manifest digest, operation, expected
+cursor version and a limit. Each step compares at most four page ids and 256
+version references. A stale cursor cannot advance the walk. Once the last
+entry matches, replaying preparation returns the verification proof.
 
 `Publication` checks a decided manifest against the stage's installation acknowledgement.
 It compares the complete previous owner for each change, including outstanding copies.
