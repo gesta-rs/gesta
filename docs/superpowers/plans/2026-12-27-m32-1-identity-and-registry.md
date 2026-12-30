@@ -95,8 +95,10 @@ to the external engine repository. Check for intervening changes before implemen
   including the terminal receipt.
 - [x] Use the terminal publication receipt for writer promotion and capacity
   release. Preserve the current head and completed result after the next open.
-- [ ] Recover a second operation from published evidence without the previous
-  journal. Reclaim objects only after their last reference is gone.
+- [x] Recover a delete-first replacement from the frozen plan, sealed approvals
+  and published predecessor after releasing the previous journal. Check both
+  lost replies in memory and on disk.
+- [ ] Reclaim immutable objects only after their last reference is gone.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
