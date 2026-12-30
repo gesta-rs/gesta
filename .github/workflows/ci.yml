@@ -173,6 +173,9 @@ jobs:
         with:
           key: ${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: matrix.shard == 'rest'
+        name: Verify the vendored M32 contract before state conformance
+        run: cargo run --locked -p m32-fixtures
       - if: matrix.args
         run: cargo test --locked ${{ matrix.args }}
       - if: matrix.shard == 'native-host' || matrix.shard == 'native-macos'
