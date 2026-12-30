@@ -100,6 +100,15 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Fence provisional declaration writes in memory and local transactions. Exercise
   acquisition, renewal, release, administrative break, generation exhaustion, expiry
   and takeover. Recover only the pending operation. Check the v9 grant and action matrix.
+- [x] Implement the ownership transaction rules in the engine. Keep sibling keys out of
+  claims. Check initial claims, ambiguous dispatch, retired ids, exact prior owners,
+  outstanding copies, namespace conflicts and captured versus effective cleanup policy.
+- [x] Exercise the publication fence from a decided manifest through the terminal receipt.
+  Verify transferred branches, leaf slices, count and byte splits, replay across takeover,
+  and refusal of stale acknowledgements. Keep owner changes invisible until gate reopen.
+- [ ] Persist the ownership transactions and paged frontier in each store. Require confirmed
+  capacity and a frozen plan before accepting claims. Verify the predecessor, sealed evidence
+  and inventory before deciding. Crash and reopen at every publication boundary.
 - [ ] Send only the reserved ids and instance to the registry for an owner claim. Run
   the reservation protocol under remote grants. Enforce the publication fence and
   registry retirement before publishing or releasing a stage key. Promote a recovery
