@@ -61,6 +61,19 @@ A pre-claim abort closes admission before crediting the registry, then the stage
 The opening slot stays charged until terminal recovery. These logical quotas do not
 reserve physical disk space or authorize provider dispatch.
 
+## Before the first create
+
+In the memory and local registries, `mark_dirty` records which resources a create
+may change. `record_create` checks the sealed approval against the frozen plan,
+then saves the pending journal and the chosen action together. Neither step
+authorizes a provider call.
+
+`admit_create` checks the current writer, dirty generation, pending version and
+provider re-diff. Only the first admission succeeds. If the reply is lost, the
+next writer reads the sealed approval and journal with `read_dispatch` and checks
+the provider before attempting recovery. Replaying the same journal write returns
+the stored version. A late result cannot replace a newer one.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
