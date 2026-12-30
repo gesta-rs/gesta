@@ -96,6 +96,18 @@ cannot authorize a third call.
 These calls are opt-in. They do not change how the existing deploy command
 calls `reconcile`.
 
+## Changing a published copy
+
+`Registry::bind_existing` verifies the resource, ownership generation and
+provider evidence against the predecessor head. Updates and deletes target
+the current copy. Cleanup targets an old copy.
+
+After the dirty mark and pending journal, `execute_existing` asks the
+`ExistingProvider` to check the owner and physical id at the pinned lookup.
+If the writer expires during that check, the registry refuses the mutation.
+If it expires after sending the request, the successor uses `recover_existing`
+to settle the original attempt without sending it again.
+
 ## Recovering a replacement
 
 `JournalReader` checks each sealed journal against its indexed version, approved
