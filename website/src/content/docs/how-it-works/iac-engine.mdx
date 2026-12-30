@@ -114,10 +114,16 @@ to settle the original attempt without sending it again.
 intent, predecessor revision and capacity reservation. `VerifiedJournal::settle`
 builds the next sealed record. It does not call a provider or commit a write.
 
-For create-first replacement, the new copy's observation still lists the old
-copy for cleanup. For delete-first replacement, the deletion and creation have
-different dispatch ids. Opening the creation requires the matching deletion's
-`deleted_prior` record. A pending deletion or an unknown result is not enough.
+`Registry::reserve_replacement` reserves the new instance before either copy
+changes. For create-first, the provider checks ownership of the old copy and
+absence at the new lookup. The new copy's observation lists the old copy for
+cleanup.
+
+For delete-first, supply both approvals up front. The registry reserves room
+for both results. If the deletion loses its reply, the next writer asks the
+provider what happened. It cannot create the successor until it reopens the
+matching `deleted_prior` record. It then checks absence at the new lookup and
+uses the separate creation dispatch.
 
 ## Ownership and publication
 
