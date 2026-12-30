@@ -90,8 +90,11 @@ to the external engine repository. Check for intervening changes before implemen
   paths, routing or provider discovery. Keep physical names and v1 sealing inputs unchanged.
 - [ ] Bind sessions to the registry at acquisition. Verify current membership and generations
   independently of a replayed registration. Exercise the released engine in downstream builds.
-- [ ] Test provisional new parents with new children, foreign handles, reordered program
-  evaluation on retry and an abandoned plan. No provisional slot reaches durable state.
+- [x] Match typed provider declarations against a pinned tree with `Stack::match_declarations`.
+  Test provisional parents and children, foreign handles, same-name siblings, repeated and
+  reordered evaluation, and an abandoned program in `tests/declarations.rs`.
+- [ ] Retry a durable reservation by operation and path after a crash. Check that no
+  provisional slot reaches durable state.
 - [ ] Cover same-name queue and bucket, same child name under two typed parents, ambiguous
   shorthand, exact duplicate siblings, escaped slash, invalid escape, double encoding, invalid
   UTF-8, reserved token and each size limit at the boundary and one beyond.
