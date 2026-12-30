@@ -136,6 +136,12 @@ An `Owner` lists the current copy first, then any older copies awaiting cleanup.
 Cleanup checks both the policy captured for the copy and the policy in effect now.
 Protection in either refuses cleanup. Otherwise, retention in either keeps the copy.
 
+`VerifiedJournal::verify_checkpoint` checks one observed resource against the
+manifest's checkpoint and candidate head. Each active copy needs the same sealed
+evidence in both indexes and a matching physical id from the provider. After
+delete-first replacement the checkpoint can still hold evidence for the deleted
+copy. The candidate owner must omit it. This check does not open the gate.
+
 `Publication` checks a decided manifest against the stage's installation acknowledgement.
 It compares the complete previous owner for each change, including outstanding copies.
 The registry can switch to the new owner set while reads are still blocked. Only a
