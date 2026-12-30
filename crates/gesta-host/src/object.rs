@@ -62,7 +62,7 @@ mod query_plans;
 // Seek past each lane's entire backlog in (lane, id). Fetch just its first row before
 // filtering by due time: an earlier retry must hold back every later message.
 macro_rules! lane_heads {
-    ($select:literal) => {
+    ($($select:literal),+) => {
         concat!(
             "WITH RECURSIVE lanes(lane) AS (
                 SELECT MIN(lane) FROM gesta_outbox
@@ -74,7 +74,7 @@ macro_rules! lane_heads {
                 WHERE o.id = (SELECT id FROM gesta_outbox WHERE lane = l.lane ORDER BY id LIMIT 1)
                   AND l.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
              ) ",
-            $select
+            $($select),+
         )
     };
 }
@@ -2121,17 +2121,18 @@ impl Object {
             // Local lanes are the object's own to run ([`Object::run_local`]).
             macro_rules! heads {
                 ($columns:literal) => {
-                    concat!("SELECT ", $columns, " FROM gesta_outbox o
-                     WHERE o.id = (SELECT MIN(i.id) FROM gesta_outbox i WHERE i.lane = o.lane)
-                       AND o.next_at <= ?1 AND o.lane NOT LIKE '~%'
-                       AND o.lane NOT IN (SELECT lane FROM gesta_lanes WHERE stopped_id IS NOT NULL)
-                     ORDER BY o.id LIMIT ?2")
+                    lane_heads!(
+                        "SELECT ",
+                        $columns,
+                        " FROM heads WHERE next_at <= ?1 AND lane NOT LIKE '~%'
+                         ORDER BY id LIMIT ?2"
+                    )
                 };
             }
             let sql = if self.pending.borrow().is_some() {
-                heads!("o.lane, o.next_at")
+                heads!("lane, next_at")
             } else {
-                heads!("o.lane")
+                heads!("lane")
             };
             let heads = conn.query(sql, &[SqlValue::int(now), limit])?;
             let mut plan = DrainPlan::default();
