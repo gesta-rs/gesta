@@ -117,10 +117,13 @@ to the external engine repository. Check for intervening changes before implemen
 - [ ] Define store capabilities for authenticated identity, conditional registration, paged
   listing, ownership reservation, publication, pinned read and recovery. Implement memory
   and local stores. Keep provider-specific types and network protocols out of the engine.
-- [ ] Implement atomic store bootstrap and registration receipts. Race empty-root initialization,
-  drop the first success, reopen with the same request, then retry with conflicting arguments.
-  Test missing metadata over legacy data, an expected-id mismatch and a moved root versus a
-  copied root. A failed first lease leaves one registered empty stage.
+- [x] Implement explicit bootstrap, project creation, registration receipts and paged
+  discovery in the engine's memory and local registries. Race bootstrap and registration,
+  replay lost replies across reopen, and refuse conflicting arguments, stale cursors,
+  mixed legacy roots, wrong store pins and copied roots opened together.
+- [ ] Persist initiating requests before sending them. Publish revision zero and verify a
+  failed first lease leaves one registered empty stage. Repeat the races over the remote
+  protocol. Verify historical receipts after rename and retirement.
 - [ ] Verify the bounded publication manifest and head against the shared object dictionary.
   Walk the inventory against the predecessor. Reject missing versions, substituted heads or
   deltas, different bytes under a known id, changed owner copies and mismatched acknowledgements.
