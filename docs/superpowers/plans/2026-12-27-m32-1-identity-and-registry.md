@@ -106,11 +106,15 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Exercise the publication fence from a decided manifest through the terminal receipt.
   Verify transferred branches, leaf slices, count and byte splits, replay across takeover,
   and refusal of stale acknowledgements. Keep owner changes invisible until gate reopen.
-- [ ] Persist the ownership transactions and paged frontier in each store. Require confirmed
-  capacity and a frozen plan before accepting claims. Verify the predecessor, sealed evidence
-  and inventory before deciding. Crash and reopen at every publication boundary.
-- [ ] Send only the reserved ids and instance to the registry for an owner claim. Run
-  the reservation protocol under remote grants. Enforce the publication fence and
+- [x] Charge opening, stage and shared registry quotas in memory and local stores.
+  Bind the complete quote to its request and reservation. Verify the public dispatch tree,
+  count distinct resources and confirm each allowance before reserving an initial provider
+  copy. Test partial charges, takeover, replay, contention and pre-claim release.
+- [x] Commit the provisional row before reserving its exact ids and instance in the registry.
+  Require the admitted plan root and reject unrelated copies and recovery-only claims.
+- [ ] Persist publication and its paged frontier in each store. Verify the predecessor,
+  sealed evidence and inventory before deciding. Crash and reopen at every boundary.
+- [ ] Run the reservation protocol under remote grants. Enforce the publication fence and
   registry retirement before publishing or releasing a stage key. Promote a recovery
   writer only after both authorities confirm completion.
 - [ ] Cover same-name queue and bucket, same child name under two typed parents, ambiguous
@@ -151,8 +155,9 @@ to the external engine repository. Check for intervening changes before implemen
   With 10,000 synthetic resources change one, then deploy unchanged. Count payload writes:
   one then zero. Bound index writes by touched paths and splits. Read through long version
   histories, expire a pin mid-page and interrupt every cleanup batch.
-- [ ] Reserve capacity at both authorities before dispatch. Inject refusal on either side,
-  a provider exceeding its declared outcome, interrupted release and cleanup exhaustion.
+- [ ] Bind store costs to the production schema and provider ceilings. Check sealed intents,
+  capacity, dirtiness and the pending journal at dispatch. Inject a provider exceeding its
+  declared outcome, interrupted terminal release and cleanup exhaustion.
   Assert zero calls on refusal and durable recovery evidence after an ambiguous success.
 - [ ] Add project selection and relative or qualified references. Test default project,
   missing remote project, identical names across projects, unused registrations, stale
