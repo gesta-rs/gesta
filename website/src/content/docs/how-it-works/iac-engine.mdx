@@ -197,6 +197,16 @@ Recovery reads now see the cleared generation. Current reads still wait for
 gate receipt. After takeover, replaying these steps returns the same receipts
 without advancing the dirty generation or gate sequence again.
 
+A recovery writer presents that receipt to `Registry::promote`. The proposed
+grant keeps the same lease and token. It becomes usable only after
+`Registry::activate` confirms it at the stage. A takeover invalidates an
+earlier proposal.
+
+The active writer releases the registry charge first. The final stage
+acknowledgement frees the work pool and opening slot. `Registry::completed_operation`
+still returns the receipt after the next operation opens. Retrying an old
+release cannot credit the new operation.
+
 These are transaction rules for store implementations. They do not change how the
 legacy CLI deploys resources.
 
