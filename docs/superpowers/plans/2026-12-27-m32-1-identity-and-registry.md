@@ -98,7 +98,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Recover a delete-first replacement from the frozen plan, sealed approvals
   and published predecessor after releasing the previous journal. Check both
   lost replies in memory and on disk.
-- [ ] Reclaim immutable objects only after their last reference is gone.
+- [x] Retain completed heads for pinned resource reads in memory and on disk.
+  Journal each release and replay its effect after restart. Exercise shared
+  branch children and identical versions under distinct leaves.
+- [ ] Extend pins to pending publication, dirty pages and retained history.
+  Exercise bounded range reads and cleanup alongside the physical page store.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
