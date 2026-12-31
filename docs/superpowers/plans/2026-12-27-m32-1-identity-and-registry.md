@@ -132,8 +132,9 @@ to the external engine repository. Check for intervening changes before implemen
   unchanged resource and evidence, including after release takeover.
 - [x] Compare the phase, journal and prior obligations roots. Record refused
   and blocked resolutions and page outstanding work across takeover.
-- [ ] Prepare and publish partial checkpoints with the settled obligations
-  and availability indexes. Preserve the last successful deployment.
+- [x] Prepare and publish partial checkpoints with the settled obligations
+  and availability indexes. Preserve the deployment counter. Recover between
+  ownership batches and retain failed and blocked work after capacity release.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
