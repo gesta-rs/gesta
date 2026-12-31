@@ -248,6 +248,7 @@ pub(super) fn begin(sql: &impl Sql, req: &Request, now: u64) -> Result<Response>
                 fence,
                 token: prior.map_or(0, |l| l.token),
                 operation: None,
+                promoted: None,
                 phase: Phase::Fencing,
             }
         }
@@ -325,10 +326,18 @@ pub(super) fn admit(
     resume(&lease, &resolved.binding.locator)
 }
 
+fn promoted(grant: &Grant, receipt: &Receipt) -> Response {
+    match receipt {
+        Receipt::Publication { .. } => Response::json(200, receipt),
+        Receipt::Abort { .. } => result(grant),
+    }
+}
+
 pub(super) fn promote(
     sql: &impl Sql,
     grant: &Grant,
     receipt: &Receipt,
+    local_head: Option<&str>,
     now: u64,
 ) -> Result<Response> {
     let resolved = current(sql, &grant.fence)?;
@@ -338,18 +347,46 @@ pub(super) fn promote(
         return Err(conflict("stale_writer"));
     }
     live(grant.fence.expires_ms, now)?;
-    if lease.phase == Phase::Ready && lease.operation.is_none() && receipt.matches(grant) {
-        let work = storage::snapshot(sql, &grant.fence.stage)?;
-        if work.pending.is_none() && work.receipt.as_ref() == Some(receipt) {
-            return Ok(result(&lease.grant()));
-        }
+    if lease.resuming(grant) && lease.promoted.as_ref() == Some(receipt) {
+        return Ok(promoted(&lease.grant(), receipt));
     }
     if lease.grant() != *grant {
         return Err(conflict("stale_writer"));
     }
-    storage::terminal(sql, grant, receipt)?;
     match &lease.phase {
         Phase::Ready => {
+            // A stage-only swap has no registry gate. Only the authenticated
+            // stage may attest to its installed head and terminal receipt.
+            if let Some(head) = local_head
+                && storage::snapshot(sql, &grant.fence.stage)?.receipt.as_ref() != Some(receipt)
+            {
+                let Receipt::Publication { operation, stage, .. } = receipt else {
+                    return Err(conflict("incomplete"));
+                };
+                if !receipt.matches(grant) {
+                    return Err(conflict("incomplete"));
+                }
+                super::capacity::require_admitted(sql, grant, operation)?;
+                if sql
+                    .query(
+                        "UPDATE v2_writer_work SET pending=?2,head=?3,receipt=?4
+                     WHERE stage=?1 AND decision_head IS NULL
+                     AND (pending IS NULL OR (pending=?2 AND (receipt IS NULL OR receipt=?4)))
+                     RETURNING 1",
+                        &[
+                            Value::text(stage),
+                            Value::text(operation),
+                            Value::text(head),
+                            storage::encode(receipt)?,
+                        ],
+                    )?
+                    .is_empty()
+                {
+                    return Err(conflict("incomplete"));
+                }
+            } else {
+                storage::terminal(sql, grant, receipt)?;
+            }
             lease.phase = Phase::Promoting(receipt.clone());
             storage::save(sql, &lease)?;
         }
@@ -373,21 +410,34 @@ fn finish(sql: &impl Sql, lease: &Lease, response: Response) -> Result<Response>
     Ok(response)
 }
 
-pub(super) fn confirm(sql: &impl Sql, grant: &Grant, now: u64) -> Result<Response> {
+pub(super) fn confirm(
+    sql: &impl Sql,
+    grant: &Grant,
+    receipt: Option<&Receipt>,
+    now: u64,
+) -> Result<Response> {
     let mut lease = storage::required(sql, &grant.fence.stage)?;
     if lease.fence != grant.fence || lease.token != grant.token {
         return Err(conflict("stale_writer"));
     }
     current(sql, &lease.fence)?;
     live(lease.fence.expires_ms, now)?;
+    if let Some(receipt) = receipt {
+        match &lease.phase {
+            Phase::Ready if lease.grant() == *grant && lease.promoted.as_ref() == Some(receipt) => {
+            }
+            Phase::Promoting(saved) if saved == receipt && lease.grant().promote() == *grant => {
+                storage::activate(sql, &mut lease, receipt)?;
+                lease.phase = Phase::Ready;
+                storage::save(sql, &lease)?;
+            }
+            _ => return Err(conflict("ack_mismatch")),
+        }
+        return Ok(promoted(grant, receipt));
+    }
     match &lease.phase {
         Phase::Ready if lease.grant() == *grant => return Ok(result(grant)),
         Phase::Activating(_) | Phase::Renewing { .. } if lease.grant() == *grant => {}
-        Phase::Promoting(receipt) if lease.grant().promote() == *grant => {
-            storage::terminal(sql, &lease.grant(), receipt)?;
-            storage::settle(sql, &grant.fence.stage)?;
-            lease.operation = None;
-        }
         _ => return Err(conflict("ack_mismatch")),
     }
     lease.phase = Phase::Ready;

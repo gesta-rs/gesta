@@ -35,7 +35,7 @@ fn clear(sql: &impl Sql, ck: &Json) -> Result<()> {
     Ok(())
 }
 
-fn complete(sql: &impl Sql, m: &Json, header: &mut Json) -> Result<Response> {
+fn complete(sql: &impl Sql, grant: &Grant, m: &Json, header: &mut Json) -> Result<Response> {
     let r = receipt(m)?;
     let stage = m["stage"].as_str().ok_or_else(corrupt)?;
     let op = m["operation"].as_str().ok_or_else(corrupt)?;
@@ -48,17 +48,26 @@ fn complete(sql: &impl Sql, m: &Json, header: &mut Json) -> Result<Response> {
         &[Value::text(stage), storage::encode(&r)?],
     )?;
     mark(sql, header, "completed")?;
-    Ok(Response::json(200, &r))
+    completed(grant, r, m)
 }
 
-pub(super) fn local(sql: &impl Sql, ck: &Json, m: &Json, mut header: Json) -> Result<Response> {
+pub(super) fn local(
+    sql: &impl Sql,
+    grant: &Grant,
+    ck: &Json,
+    m: &Json,
+    mut header: Json,
+) -> Result<Response> {
     swap(sql, m)?;
     clear(sql, ck)?;
-    complete(sql, m, &mut header)
+    complete(sql, grant, m, &mut header)
 }
 
 pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Result<Response> {
     if let Some(r) = result(sql, op)? {
+        if grant.mode == Mode::RecoveryOnly {
+            return completed(grant, r, &checkpoint::load(sql, op)?.1);
+        }
         return Ok(Response::json(200, &r));
     }
     let mut header = operation::load(sql, grant, op)?;
@@ -123,7 +132,7 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Re
             if phase != "published" || *gate != expected {
                 return Err(conflict("ack_mismatch"));
             }
-            complete(sql, m, &mut header)
+            complete(sql, grant, m, &mut header)
         }
         _ => Err(bad_request()),
     }

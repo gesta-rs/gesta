@@ -43,6 +43,7 @@ pub(super) fn bind(sql: &impl Sql, locator: &str, fence: &Fence, now: u64) -> Re
         fence: fence.clone(),
         token,
         operation: snapshot.pending.clone(),
+        promoted: None,
         phase: Phase::Bound,
     };
     storage::save_binding(sql, &snapshot)?;
@@ -64,20 +65,18 @@ pub(super) fn activate(
     }
     live(lease.fence.expires_ms, now)?;
     match (&lease.phase, receipt) {
-        (Phase::Ready, _) if lease.grant() == *grant => {}
+        (Phase::Ready, _) if lease.grant() == *grant && lease.promoted.as_ref() == receipt => {}
         (Phase::Bound, None) if lease.grant() == *grant => {
             lease.phase = Phase::Ready;
             storage::save(sql, &lease)?;
         }
         (Phase::Ready, Some(receipt)) if lease.grant().promote() == *grant => {
-            storage::terminal(sql, &lease.grant(), receipt)?;
-            storage::settle(sql, &grant.fence.stage)?;
-            lease.operation = None;
+            storage::activate(sql, &mut lease, receipt)?;
             storage::save(sql, &lease)?;
         }
         _ => return Err(conflict("grant_mismatch")),
     }
-    Ok(send(None, Action::Confirm(grant.clone())))
+    Ok(send(None, Action::Confirm { grant: grant.clone(), receipt: receipt.cloned() }))
 }
 
 pub(super) fn extend(
@@ -101,7 +100,7 @@ pub(super) fn extend(
     } else {
         lease.check(eligible, now)?;
     }
-    Ok(send(None, Action::Confirm(eligible.clone())))
+    Ok(send(None, Action::Confirm { grant: eligible.clone(), receipt: None }))
 }
 
 pub(super) fn close(sql: &impl Sql, locator: &str, fence: &Fence) -> Result<Response> {
@@ -121,7 +120,13 @@ pub(super) fn close(sql: &impl Sql, locator: &str, fence: &Fence) -> Result<Resp
     };
     storage::save(
         sql,
-        &Lease { fence: fence.clone(), token, operation: None, phase: Phase::Closed },
+        &Lease {
+            fence: fence.clone(),
+            token,
+            operation: None,
+            promoted: None,
+            phase: Phase::Closed,
+        },
     )?;
     Ok(send(None, Action::Closed(fence.clone())))
 }

@@ -139,6 +139,7 @@ struct Lease {
     fence: Fence,
     token: u64,
     operation: Option<String>,
+    promoted: Option<Receipt>,
     phase: Phase,
 }
 
@@ -150,6 +151,19 @@ impl Lease {
             operation: self.operation.clone(),
             token: self.token,
         }
+    }
+
+    // A lost resume reply may leave the client holding the recovery grant.
+    // This exception permits only the terminal exchange, not ordinary work.
+    fn resuming(&self, grant: &Grant) -> bool {
+        grant.mode == Mode::RecoveryOnly
+            && self.fence == grant.fence
+            && self.token == grant.token
+            && match &self.phase {
+                Phase::Promoting(receipt) => receipt.matches(grant),
+                Phase::Ready => self.promoted.as_ref().is_some_and(|r| r.matches(grant)),
+                _ => false,
+            }
     }
 
     fn check(&self, grant: &Grant, now: u64) -> Result<()> {
@@ -178,7 +192,7 @@ pub struct Rpc {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Action {
-    Checked,
+    Checked { resume_only: bool },
     Work(work::Work),
     Result { stage: String, store: String, operation: String },
     Publication { grant: Grant, operation: String, step: publication::Step },
@@ -189,7 +203,8 @@ enum Action {
     Admit { fence: Fence, token: u64, snapshot: Snapshot },
     Activate { grant: Grant, receipt: Option<Receipt> },
     ExtendLease { eligible: Grant, previous_expiry: u64 },
-    Confirm(Grant),
+    Promote { grant: Grant, receipt: Receipt, local_head: Option<String> },
+    Confirm { grant: Grant, receipt: Option<Receipt> },
     Close(Fence),
     Closed(Fence),
 }
@@ -281,7 +296,12 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
         (Some(locator), Action::ExtendLease { eligible, previous_expiry }) => {
             stage::extend(sql, locator, eligible, *previous_expiry, now_ms)
         }
-        (None, Action::Confirm(grant)) => registry::confirm(sql, grant, now_ms),
+        (None, Action::Promote { grant, receipt, local_head }) => {
+            registry::promote(sql, grant, receipt, local_head.as_deref(), now_ms)
+        }
+        (None, Action::Confirm { grant, receipt }) => {
+            registry::confirm(sql, grant, receipt.as_ref(), now_ms)
+        }
         (Some(locator), Action::Close(fence)) => stage::close(sql, locator, fence),
         (None, Action::Closed(fence)) => registry::closed(sql, fence),
         _ => Err(bad_request()),
@@ -292,7 +312,7 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
 /// Trusted registry entry point after the stage reports a terminal receipt.
 /// The returned activation still needs stage acceptance and registry confirmation.
 pub fn promote(sql: &impl Sql, grant: &Grant, receipt: &Receipt, now_ms: u64) -> Reply {
-    registry::promote(sql, grant, receipt, now_ms).or_else(Failure::into_response)
+    registry::promote(sql, grant, receipt, None, now_ms).or_else(Failure::into_response)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

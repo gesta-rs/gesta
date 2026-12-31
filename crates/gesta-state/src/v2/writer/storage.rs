@@ -230,8 +230,11 @@ pub(super) fn reconcile(sql: &impl Sql, stage: &str, report: &Snapshot) -> Resul
 pub(super) fn terminal(sql: &impl Sql, grant: &Grant, receipt: &Receipt) -> Result<()> {
     let stage = &grant.fence.stage;
     let work = snapshot(sql, stage)?;
+    // If the registry credited its pool just before a lost release reply,
+    // only the stage still has a pending slot. Both retain the exact receipt.
+    let publication = matches!(receipt, Receipt::Publication { .. });
     if !receipt.matches(grant)
-        || work.pending != grant.operation
+        || (work.pending != grant.operation && !(publication && work.pending.is_none()))
         || work.receipt.as_ref() != Some(receipt)
     {
         return Err(conflict("incomplete"));
@@ -239,13 +242,26 @@ pub(super) fn terminal(sql: &impl Sql, grant: &Grant, receipt: &Receipt) -> Resu
     if matches!(receipt, Receipt::Abort { head, .. } if *head != work.head)
         || sql
             .query(
-                "SELECT 1 FROM v2_writer_work WHERE stage=?1 AND reservations=0",
-                &[Value::text(stage)],
+                "SELECT 1 FROM v2_writer_work WHERE stage=?1 AND decision_head IS NULL
+                 AND ((?2 AND pending IS NOT NULL) OR reservations=0)",
+                &[Value::text(stage), Value::int(u64::from(publication))],
             )?
             .is_empty()
     {
         return Err(conflict("incomplete"));
     }
+    Ok(())
+}
+
+pub(super) fn activate(sql: &impl Sql, lease: &mut Lease, receipt: &Receipt) -> Result<()> {
+    terminal(sql, &lease.grant(), receipt)?;
+    // Publication still owns the opening slot until capacity release. Abort
+    // instead requires the release to have finished before promotion.
+    if matches!(receipt, Receipt::Abort { .. }) {
+        settle(sql, &lease.fence.stage)?;
+    }
+    lease.operation = None;
+    lease.promoted = Some(receipt.clone());
     Ok(())
 }
 

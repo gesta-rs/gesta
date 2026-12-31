@@ -66,11 +66,14 @@ impl Routed<'_> {
         if reply.status != 202 {
             return reply;
         }
-        let Ok(Rpc { locator: Some(locator), action: Action::Checked }) =
+        let Ok(Rpc { locator: Some(locator), action: Action::Checked { resume_only } }) =
             crate::v2::continuation(&reply)
         else {
             return crate::v2::unavailable();
         };
+        if resume_only && work.path != "resume" {
+            return Response::json(409, &serde_json::json!({"error":"grant_mismatch"}));
+        }
         send(Some(&locator), Action::Work(work))
     }
 }
@@ -159,15 +162,26 @@ pub(super) fn check(sql: &impl Sql, req: &Request, now: u64) -> Result<Response>
     let grant: Grant = serde_json::from_slice(&req.body).map_err(|_| bad_request())?;
     storage::registry(sql)?;
     let resolved = current(sql, &grant.fence)?;
-    storage::required(sql, &grant.fence.stage)?.check(&grant, now)?;
-    Ok(send(Some(&resolved.binding.locator), Action::Checked))
+    let lease = storage::required(sql, &grant.fence.stage)?;
+    let resume_only = lease.resuming(&grant);
+    if resume_only {
+        super::live(grant.fence.expires_ms, now)?;
+    } else {
+        lease.check(&grant, now)?;
+    }
+    Ok(send(Some(&resolved.binding.locator), Action::Checked { resume_only }))
 }
 
 pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Result<Response> {
     let (grant, operation) = parts(&work.path, &work.body)?;
     let stage = &grant.fence.stage;
     storage::stage(sql, locator, stage, &grant.fence.store)?;
-    storage::required(sql, stage)?.check(&grant, now)?;
+    let lease = storage::required(sql, stage)?;
+    if work.path == "resume" && lease.resuming(&grant) {
+        super::live(grant.fence.expires_ms, now)?;
+    } else {
+        lease.check(&grant, now)?;
+    }
     if let Some((op, suffix)) = recovery(&work.path) {
         return super::recovery::read(sql, &grant, op, suffix, &work.body);
     }

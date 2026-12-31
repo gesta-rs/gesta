@@ -28,6 +28,9 @@ pub(in super::super) fn begin(
         return Err(bad_request());
     }
     let receipt = publication::result(sql, operation)?.ok_or_else(|| conflict("incomplete"))?;
+    if grant.mode == Mode::RecoveryOnly && matches!(receipt, Receipt::Publication { .. }) {
+        return Err(conflict("incomplete"));
+    }
     let debit = ledger::load(sql, grant, operation)?.ok_or_else(|| conflict("missing_charge"))?;
     check_id(&debit.quote.reservation.id, id)?;
     if released(sql, grant, operation)? {
@@ -85,11 +88,12 @@ pub(in super::super) fn apply(
     if work.pending.as_ref().is_some_and(|prior| prior != op) {
         return Err(conflict("wrong_operation"));
     }
+    if work.pending.is_some() && work.receipt.as_ref() != Some(&release.receipt) {
+        return Err(conflict("ack_mismatch"));
+    }
     if stage_side {
         let header = operation::load(sql, grant, op)?;
-        if header.get("phase").and_then(Json::as_str) != Some("releasing")
-            || work.receipt.as_ref() != Some(&release.receipt)
-        {
+        if header.get("phase").and_then(Json::as_str) != Some("releasing") {
             return Err(conflict("ack_mismatch"));
         }
     } else if !sql

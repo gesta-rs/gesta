@@ -56,6 +56,21 @@ pub(super) fn result(sql: &impl Sql, operation: &str) -> Result<Option<Receipt>>
     rows.first().and_then(|row| row.first()).map(storage::decode).transpose()
 }
 
+fn completed(grant: &Grant, receipt: Receipt, manifest: &Json) -> Result<Response> {
+    if grant.mode == Mode::Active {
+        return Ok(Response::json(200, &receipt));
+    }
+    if !receipt.matches(grant) {
+        return Err(conflict("wrong_operation"));
+    }
+    let local_head = if manifest["delta_root"].is_null() {
+        Some(manifest["candidate_head"].as_str().ok_or_else(corrupt)?.to_owned())
+    } else {
+        None
+    };
+    Ok(send(None, Action::Promote { grant: grant.clone(), receipt, local_head }))
+}
+
 pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> Result<Response> {
     let op = body["operation"].as_str().ok_or_else(bad_request)?;
     if body.as_object().map(|m| m.len()) != Some(3) {
@@ -64,6 +79,9 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> 
     if let Some(r) = result(sql, op)? {
         if !matches!(&r,Receipt::Publication{manifest,..} if body["manifest"]==*manifest) {
             return Err(conflict("manifest_mismatch"));
+        }
+        if grant.mode == Mode::RecoveryOnly && path == "resume" {
+            return completed(grant, r, &checkpoint::load(sql, op)?.1);
         }
         return Ok(Response::json(200, &r));
     }
@@ -79,7 +97,7 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> 
         return Err(conflict("wrong_authority"));
     }
     if local {
-        return install::local(sql, &ck, &manifest, header);
+        return install::local(sql, grant, &ck, &manifest, header);
     }
     sql.exec("CREATE TABLE IF NOT EXISTS v2_installs(operation TEXT PRIMARY KEY NOT NULL,sequence INTEGER NOT NULL,ack BLOB NOT NULL)",&[])?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_published_members(operation TEXT NOT NULL,resource TEXT NOT NULL,delta BLOB NOT NULL,PRIMARY KEY(operation,resource))",&[])?;

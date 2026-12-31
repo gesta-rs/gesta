@@ -432,8 +432,96 @@ fn takeover_recovers_every_lost_publication_acknowledgement() {
         assert_eq!(successor["mode"], "recovery_only", "step {step}");
         check(&server, "first-resume", Some(successor));
         check(&server, "first-result", None);
-        check(&server, "first-release", Some(successor));
+        check(&server, "first-release", Some(&active(successor)));
     }
+}
+
+fn active(recovery: &Json) -> Json {
+    let mut grant = recovery.clone();
+    grant["mode"] = json!("active");
+    grant["operation"] = Json::Null;
+    grant
+}
+
+#[test]
+fn lost_promotion_replies_replay_only_the_terminal_resume_and_preserve_the_slot() {
+    for stop in 0..=10 {
+        let (server, predecessor) = decided();
+        let terminal = check(&server, "first-completed", Some(&predecessor));
+        server.set_now(61000);
+        let takeover: Json =
+            serde_json::from_slice(&server.serve(&request("takeover", None)).body).unwrap();
+        let recovery = &takeover["grant"];
+        assert_eq!(recovery["mode"], "recovery_only");
+        let promoted = active(recovery);
+        denied(server.serve(&request("first-release", Some(&promoted))), "grant_mismatch");
+        denied(server.serve(&request("first-release", Some(recovery))), "incomplete");
+        let resume = request("first-resume", Some(recovery));
+        let mut queue = server.queue().unwrap();
+        assert!(queue.send(1, resume.clone()));
+        for _ in 0..stop {
+            if queue.step(1) == Some(Barrier::Reply) {
+                break;
+            }
+        }
+        drop(queue);
+        assert_eq!(server.serve(&resume), Response::json(200, &terminal), "step {stop}");
+        denied(server.serve(&request("first-release", Some(recovery))), "grant_mismatch");
+        denied(server.serve(&request("first-resume", Some(&predecessor))), "stale_writer");
+        let wrong = change(resume.clone(), 970, |b| b["manifest"] = json!("a".repeat(64)));
+        denied(server.serve(&wrong), "manifest_mismatch");
+        let next = change(request("first-open", Some(&promoted)), 971, |body| {
+            body["operation"] = json!(format!("{:032x}", 972));
+            body["requested_capacity"] = json!(format!("{:032x}", 973));
+            body["predecessor"] =
+                case("first-prepare")["input"]["request"]["body"]["manifest"]["candidate_head"]
+                    .clone();
+        });
+        denied(server.serve(&next), "wrong_operation");
+        check(&server, "first-release", Some(&promoted));
+        assert_eq!(server.serve(&next).status, 200);
+        assert_eq!(server.serve(&resume), Response::json(200, &terminal));
+        server.set_now(121000);
+        denied(server.serve(&resume), "lease_lost");
+    }
+}
+
+#[test]
+fn a_lost_index_credit_and_delayed_promotion_confirmation_survive_another_takeover() {
+    let (server, first) = decided();
+    check(&server, "first-completed", Some(&first));
+    let mut queue = server.queue().unwrap();
+    assert!(queue.send(1, request("first-release", Some(&first))));
+    // Stop after the index credit, before the stage receives it.
+    for _ in 0..3 {
+        assert_eq!(queue.step(1), Some(Barrier::After));
+        assert_eq!(queue.step(1), Some(Barrier::Before));
+    }
+    server.set_now(61000);
+    let second: Json =
+        serde_json::from_slice(&server.serve(&request("takeover", None)).body).unwrap();
+    assert!(queue.send(2, request("first-resume", Some(&second["grant"]))));
+    // The stage has activated, but confirmation is still in flight.
+    for _ in 0..4 {
+        assert_eq!(queue.step(2), Some(Barrier::After));
+        assert_eq!(queue.step(2), Some(Barrier::Before));
+    }
+    server.set_now(121000);
+    let third: Json =
+        serde_json::from_slice(&server.serve(&request("second-takeover", None)).body).unwrap();
+    assert_eq!(third["grant"]["mode"], "recovery_only");
+    for id in [1, 2] {
+        assert_eq!(queue.step(id), Some(Barrier::After));
+        assert_eq!(queue.step(id), Some(Barrier::Reply));
+        denied(queue.receive(id).unwrap(), "stale_writer");
+    }
+    let resume = change(request("first-resume", Some(&third["grant"])), 980, |_| {});
+    assert_eq!(
+        server.serve(&resume),
+        Response::json(200, &case("first-resume")["expect"]["ok"]["body"])
+    );
+    let release = change(request("first-release", Some(&active(&third["grant"]))), 981, |_| {});
+    assert_eq!(server.serve(&release), Response::json(200, &json!({"released":true})));
 }
 
 #[test]
