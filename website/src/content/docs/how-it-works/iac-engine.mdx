@@ -255,6 +255,18 @@ queues its outgoing edges in the same transaction. If the reply is lost,
 begin again to recover the ticket and replay the release. Call
 `Registry::acknowledge_reclamation` before taking the next ticket.
 
+## Planning resource index changes
+
+`Registry::plan_resources` reads the head named by a read pin. Pass changes
+in strictly increasing resource id order. Supply a sealed frame to insert or
+replace a resource and `None` to remove it. An expired pin returns `Restart`.
+
+The planner reads the paths to changed keys. A split or merge can change
+a separator, so the proof may also need a neighboring page. Unchanged
+subtrees keep their digests. `ResourceIndexPlan` separates predecessor
+proofs from new pages and frames. Planning alone does not publish a head
+or remove a resource from state.
+
 ## Local object files
 
 The local registry stores inventory pages, prepared index pages and sealed
