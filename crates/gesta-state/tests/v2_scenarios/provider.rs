@@ -12,6 +12,7 @@ pub(super) struct Cloud {
     updates: u64,
     deletes: u64,
     sequence: u64,
+    oversized: Option<String>,
 }
 impl Cloud {
     pub fn new(initial: &Json) -> Self {
@@ -50,6 +51,15 @@ impl Cloud {
             }
         };
         assert_eq!(step["proof"], proof);
+    }
+    pub(super) fn outstanding(&self, id: &str, instance: &str) -> bool {
+        self.deferred.values().any(|(d, i)| d == id && i == instance)
+            && !self.instances.contains(instance)
+    }
+    pub(super) fn oversized(&self, id: &str, instance: &str) -> Vec<u8> {
+        assert_eq!(self.oversized.as_deref(), Some(id));
+        assert!(self.applied.get(id).is_some_and(|copy| copy == instance));
+        vec![0; gesta_iac::record::MAX_FRAME + 1]
     }
     pub fn check(&self, expected: &Json) {
         assert!(self.deferred.is_empty() && self.permits.is_empty());
@@ -121,6 +131,9 @@ impl Schedule {
                 }
             );
             cloud.observe(id, &instance, step);
+            if step["proof"] == "deleted" && action == "replace_delete_first" {
+                self.observed_delete(step);
+            }
             return;
         }
         assert!(started);
@@ -129,6 +142,9 @@ impl Schedule {
         assert_eq!(cloud.permits.remove(id).unwrap(), self.grant);
         assert!(!cloud.sends.iter().any(|d| d == id));
         cloud.sends.push(id.into());
+        if step["result"] == "oversized" {
+            assert!(cloud.oversized.replace(id.into()).is_none());
+        }
         if step["result"] == "definitive_refusal" {
             return;
         }

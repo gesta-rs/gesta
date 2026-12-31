@@ -7,6 +7,8 @@
 mod arbitration;
 #[path = "v2_scenarios/discovery.rs"]
 mod discovery;
+#[path = "v2_scenarios/evidence.rs"]
+mod evidence;
 #[path = "v2_scenarios/gc.rs"]
 mod gc;
 #[path = "v2_scenarios/initial.rs"]
@@ -206,7 +208,11 @@ impl Schedule {
                 self.grant = Json::Null;
                 self.holder.clear();
                 self.duplicate = None;
-                self.boundaries.push("fresh provider and keys".into());
+                assert_eq!(step["available"], json!(["store", "provider", "keys"]));
+                self.retry = None;
+                self.held_wire.clear();
+                self.delivered.clear();
+                self.cleanup = None;
             }
             "restart" => {
                 self.collection.restart();
@@ -331,7 +337,7 @@ impl Schedule {
             "steps/stale-client" | "steps/replan" | "steps/publish-during-bind" => {
                 self.boundaries.push(path.into())
             }
-            "steps/retry-not-proven" | "steps/fail-not-proven" => self.boundaries.push(path.into()),
+            "steps/retry-not-proven" | "steps/fail-not-proven" => self.absent(&fixture),
             "steps/reclaim-prior"
             | "steps/gc-pinned"
             | "steps/gc-begin"

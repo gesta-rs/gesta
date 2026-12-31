@@ -23,13 +23,12 @@ mod ledger_discovery {
     schedules!(true; aborted_claim,abandoned_capacity,dirty_before_intent,replay_after_takeover,
         lost_charge_ack,partial_charge_takeover,release_interrupted,freeze_crash,admission_reply_lost,
         confirmation_crash,confirmation_reply_lost,aggregate_admission_lost,abort_wins,decision_wins,
-        dirty_advanced,ownership_batch_crash);
+        dirty_advanced,ownership_batch_crash,late_provider_success,fresh_client_recovery,capacity_exhausted);
 }
 mod projected {
     use super::*;
     schedules!(false;
-        capacity_offline,late_provider_success,pinned_reader,cleanup_crash,
-        bounds_fencing,fresh_client_recovery,capacity_exhausted);
+        capacity_offline,pinned_reader,cleanup_crash,bounds_fencing);
 }
 
 pub(super) fn exists(db: &Db, table: &str) -> bool {
@@ -107,22 +106,14 @@ impl Schedule {
             "steps/check-empty" => self.check_state(ok),
             "steps/capacity-full" => {
                 let free = self.store.balances();
-                assert!(free["stage_free"].as_i64().unwrap() < input["bytes"].as_i64().unwrap());
-                self.boundaries.push(path.into());
+                let debit = free["stage_free"]
+                    .as_u64()
+                    .unwrap()
+                    .checked_sub(input["bytes"].as_u64().unwrap())
+                    .ok_or("capacity");
+                assert_eq!(debit.unwrap_err(), fixture["expect"]["error"]);
             }
-            "steps/emergency" => {
-                // The regular journal accepts the same sealed unknown frame; there is no
-                // server command to reduce an oversized external provider result.
-                let req = self.command(&mut case("wire/record-create-unknown"), &Json::Null);
-                let reply = self.store.serve(&req);
-                assert_eq!(reply.status, 200);
-                assert_eq!(body(&reply)["version"], ok["version"]);
-                assert_eq!(
-                    scalar::<String>(stage, "SELECT reservation FROM v2_capacity WHERE released=0"),
-                    input["reservation"]
-                );
-                self.boundaries.push(path.into());
-            }
+            "steps/emergency" => self.emergency(fixture),
             "steps/journal-unknown" => {
                 let mut entry: Json =
                     serde_json::from_str(&scalar::<String>(stage, "SELECT entry FROM v2_journal"))
