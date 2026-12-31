@@ -257,11 +257,14 @@ begin again to recover the ticket and replay the release. Call
 
 ## Local object files
 
-After final release, the local registry stores each published index page
-and sealed frame in a private file under `.registry/objects-{stage}/`.
-The file name is the content digest. The registry record keeps membership
-and references, so opening a pinned range does not read unrelated frames.
-Move or back up the entire root, not just the registry record.
+The local registry stores inventory pages, prepared index pages and sealed
+frames in private files under `.registry/objects-{stage}/`. Each file name
+is the content digest. Staging a file does not make it visible to readers.
+
+Final release transfers references to the published head without rewriting
+the files. Cleanup keeps a file while either a pending operation or the
+published catalog needs it. Move or back up the entire root, not just the
+registry record.
 
 The writer journals the affected ids before creating files. It syncs new
 files before switching `current` and removes retired files only after the
