@@ -1,6 +1,7 @@
 //! Bind the proposed revision to the current operation, not the writer that happened
 //! to finish it. A takeover can continue the same preparation, never replace it.
 mod evidence;
+mod local;
 mod partial;
 use super::*;
 use crate::sql::Value;
@@ -148,6 +149,8 @@ pub(super) fn freeze(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respo
     }
     if ck["result"] == "partial" {
         partial::frozen(sql, ck)?;
+    } else if ck["result"] == "success" && local::only_updates(sql, op)? {
+        local::frozen(sql, ck)?;
     }
     schema(sql)?;
     *header.get_mut("checkpoint").ok_or_else(corrupt)? = json!(hash);
@@ -201,6 +204,19 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
     objects.length("inventory", m["inventory"].as_str().ok_or_else(mismatch)?)?;
     if ck["result"] == "partial" {
         partial::candidate(sql, ck, m, &prior, &candidate)?;
+    } else if ck["result"] == "success" {
+        let op = ck["operation"].as_str().ok_or_else(corrupt)?;
+        let local = local::only_updates(sql, op)?;
+        if local == changes {
+            return Err(conflict("wrong_authority"));
+        }
+        if local
+            && (candidate.pointer("/roots/ownership") != prior.pointer("/roots/ownership")
+                || candidate.pointer("/roots/evidence") != prior.pointer("/roots/evidence")
+                || (ck["plan_root"].is_null() && candidate.get("roots") != prior.get("roots")))
+        {
+            return Err(conflict("stale_owner"));
+        }
     }
     Ok(())
 }

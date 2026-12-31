@@ -27,7 +27,7 @@ fn corrupt() -> SqlError {
     SqlError("invalid stage operation record".into())
 }
 
-fn schema(sql: &impl Sql) -> Result<()> {
+pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     // One preallocated opening slot per stage. Occupying the slot debits the whole
     // allowance until terminal cleanup, independently of the work reservation.
     sql.exec(

@@ -12,6 +12,14 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
         &[],
     )?;
     sql.exec(
+        "CREATE INDEX IF NOT EXISTS v2_reverse_branches ON v2_object_paths(stage,kind,child) WHERE child IS NOT NULL",
+        &[],
+    )?;
+    sql.exec(
+        "CREATE INDEX IF NOT EXISTS v2_reverse_versions ON v2_object_paths(stage,kind,json_extract(CAST(entry AS TEXT),'$.value.version')) WHERE kind='resources' AND child IS NULL",
+        &[],
+    )?;
+    sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_objects (
             stage TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL,
             size INTEGER NOT NULL, depth INTEGER NOT NULL,

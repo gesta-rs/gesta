@@ -47,7 +47,7 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn parse<T: serde::de::DeserializeOwned + Serialize>(req: &Request) -> Result<T> {
+pub(super) fn parse<T: serde::de::DeserializeOwned + Serialize>(req: &Request) -> Result<T> {
     let args: T = serde_json::from_slice(&req.body).map_err(|_| bad_request())?;
     // Re-encoding through the sorted JSON map rejects extra fields and absent nulls.
     if serde_json::to_vec(&json!(&args)).map_err(|_| bad_request())? != req.body {
@@ -56,7 +56,7 @@ fn parse<T: serde::de::DeserializeOwned + Serialize>(req: &Request) -> Result<T>
     Ok(args)
 }
 
-fn header<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
+pub(super) fn header<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
     let mut fields = req.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(key));
     let (_, value) = fields.next()?;
     fields.next().is_none().then_some(value)

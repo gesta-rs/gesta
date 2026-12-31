@@ -126,7 +126,12 @@ fn check_version(
     Ok(())
 }
 
-pub(super) fn record(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Response> {
+pub(super) fn record(
+    sql: &impl Sql,
+    grant: &Grant,
+    body: &Json,
+    owners: &claim::existing::Owners,
+) -> Result<Response> {
     let text = |key: &str| body[key].as_str().ok_or_else(bad_request);
     let op = text("operation")?;
     let mut header = operation::load(sql, grant, op)?;
@@ -198,6 +203,9 @@ pub(super) fn record(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respo
     validate_transition(current.as_ref(), expected, &plan.action, outcome)?;
     if outcome == "pending" {
         plan.admit(sql, grant, &header, body)?;
+        if plan.action == "update" {
+            owners.update(sql, &header, resource, &plan.instance)?;
+        }
     }
     check_version(sql, grant, op, &version, length)?;
     let predecessor = match &current {

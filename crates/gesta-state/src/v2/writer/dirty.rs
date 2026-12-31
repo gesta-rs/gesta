@@ -7,7 +7,12 @@ fn corrupt() -> SqlError {
     SqlError("invalid dirty state".into())
 }
 
-pub(super) fn mark(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Response> {
+pub(super) fn mark(
+    sql: &impl Sql,
+    grant: &Grant,
+    body: &Json,
+    owners: &claim::existing::Owners,
+) -> Result<Response> {
     let expected =
         body.get("expected_generation").and_then(Json::as_u64).ok_or_else(bad_request)?;
     let operation = body.get("operation").and_then(Json::as_str).ok_or_else(bad_request)?;
@@ -59,6 +64,10 @@ pub(super) fn mark(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respons
         if sql.query("SELECT 1 FROM v2_declarations d JOIN v2_dispatches p ON p.resource=d.resource
             WHERE d.resource=?1 AND p.operation=?2 AND (d.status='published' OR (d.operation=?2 AND d.status='reserved' AND d.confirmed=1)) LIMIT 1",
             &[Value::text(id),Value::text(operation)])?.is_empty(){return Err(conflict("stale_owner"))}
+        for row in sql.query("SELECT DISTINCT instance FROM v2_dispatches WHERE operation=?1 AND resource=?2 AND action='update'",
+            &[Value::text(operation), Value::text(id)])? {
+            owners.update(sql,&header,id,row.first().and_then(Value::as_str).ok_or_else(corrupt)?)?;
+        }
         inserts.push(id);
     }
     if replay {

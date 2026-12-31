@@ -11,6 +11,7 @@ pub(super) struct Walk {
     reached: u64,
     unmatched_versions: u64,
     pending: u64,
+    updates: Option<Updates>,
 }
 
 fn schema(sql: &impl Sql) -> Result<()> {
@@ -262,6 +263,36 @@ impl Edge {
     }
 }
 
+// Equal subtrees still cancel. For each visited leaf, check the corresponding
+// slot through the other admitted index, independent of page splits and merges.
+#[derive(Serialize, Deserialize)]
+struct Updates {
+    prior: String,
+    candidate: String,
+    remaining: u64,
+}
+
+impl Updates {
+    fn check(&mut self, store: &Store<'_, impl Sql>, entry: &Json, prior: bool) -> Result<()> {
+        let resource = text(entry, "key")?;
+        let other = if prior { &self.candidate } else { &self.prior };
+        let opposite = store
+            .objects
+            .entry("resources", other, resource)?
+            .ok_or_else(|| conflict("stale_owner"))?;
+        if prior || opposite == *entry {
+            return Ok(());
+        }
+        if store.sql.query("SELECT 1 FROM v2_dispatches WHERE operation=?1 AND resource=?2 AND action='update' LIMIT 1",
+            &[Value::text(store.op), Value::text(resource)])?.is_empty() {
+            return Err(conflict("outside_scope"));
+        }
+        store.uploaded("resource", text(entry.get("value").ok_or_else(corrupt)?, "version")?)?;
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(mismatch)?;
+        Ok(())
+    }
+}
+
 fn slots(
     store: &Store<'_, impl Sql>,
     walk: &mut Walk,
@@ -270,6 +301,9 @@ fn slots(
     prior: bool,
 ) -> Result<()> {
     for entry in entries {
+        if let Some(updates) = &mut walk.updates {
+            updates.check(store, entry, prior)?;
+        }
         let slot = entry.get("value").ok_or_else(corrupt)?;
         let id = text(slot, "version")?;
         if !prior
@@ -295,6 +329,28 @@ pub(super) fn begin(
     let old = recovery::predecessor(sql, checkpoint)?;
     let new = store.read("head", text(manifest, "candidate_head")?, false)?;
     let mut walk = Walk::default();
+    if checkpoint["result"] == "success"
+        && manifest["delta_root"].is_null()
+        && !checkpoint["plan_root"].is_null()
+    {
+        let root = |head: &Json| {
+            head.pointer("/roots/resources")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .ok_or_else(mismatch)
+        };
+        let rows = sql.query(
+            "SELECT count(DISTINCT resource) FROM v2_dispatches WHERE operation=?1",
+            &[Value::text(op)],
+        )?;
+        let remaining =
+            rows.first().and_then(|r| r.first()).and_then(Value::as_u64).ok_or_else(corrupt)?;
+        let updates = Updates { prior: root(&old)?, candidate: root(&new)?, remaining };
+        if updates.prior == updates.candidate {
+            return Err(conflict("incomplete"));
+        }
+        walk.updates = Some(updates);
+    }
     let mut versions = Versions::default();
     let inventory =
         Inventory::read(&store, &mut walk, &mut versions, text(manifest, "inventory")?)?;
@@ -442,6 +498,9 @@ impl Walk {
         }
         self.pending = self.pending.checked_sub(consumed).ok_or_else(corrupt)?;
         let done = self.pending == 0 && branch.is_none();
+        if done && self.updates.as_ref().is_some_and(|u| u.remaining != 0) {
+            return Err(conflict("incomplete"));
+        }
         if done && (self.reached != self.listed || self.unmatched_versions != 0) {
             return Err(mismatch());
         }

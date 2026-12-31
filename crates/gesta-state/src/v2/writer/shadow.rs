@@ -16,7 +16,7 @@ fn corrupt() -> SqlError {
     SqlError("invalid ownership transfer".into())
 }
 
-fn schema(sql: &impl Sql) -> Result<()> {
+pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_owner_heads(
             stage TEXT PRIMARY KEY NOT NULL, generation INTEGER NOT NULL)",
@@ -56,7 +56,7 @@ fn schema(sql: &impl Sql) -> Result<()> {
     Ok(())
 }
 
-fn visible_change(sql: &impl Sql, stage: &str, resource: &str) -> Result<Option<Json>> {
+pub(super) fn visible_change(sql: &impl Sql, stage: &str, resource: &str) -> Result<Option<Json>> {
     let rows = sql.query(
         "SELECT claim FROM v2_owner_changes WHERE stage=?1 AND resource=?2
          AND generation <= (SELECT generation FROM v2_owner_heads WHERE stage=?1)

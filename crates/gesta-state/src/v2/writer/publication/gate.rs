@@ -8,6 +8,30 @@ fn schema(sql: &impl Sql) -> Result<()> {
     Ok(())
 }
 
+fn closed(sql: &impl Sql, stage: &str) -> Result<bool> {
+    schema(sql)?;
+    Ok(!sql
+        .query(
+            "SELECT 1 FROM v2_gates WHERE stage=?1 AND closed_by IS NOT NULL",
+            &[Value::text(stage)],
+        )?
+        .is_empty())
+}
+
+pub(in super::super) fn open_gate(sql: &impl Sql, stage: &str) -> Result<()> {
+    if closed(sql, stage)? {
+        return Err(conflict("fenced"));
+    }
+    Ok(())
+}
+
+pub(in super::super) fn open_epoch(sql: &impl Sql, stage: &str) -> Result<Option<u64>> {
+    if closed(sql, stage)? {
+        return Ok(None);
+    }
+    Ok(Some(storage::snapshot(sql, stage)?.ownership_epoch))
+}
+
 fn decision(manifest: &Json, sequence: u64) -> Result<Json> {
     Ok(
         json!({"operation":manifest["operation"],"stage":manifest["stage"],"manifest":checkpoint::id(manifest)?,"revision":manifest["revision"],"gate_sequence":sequence,"phase":"decided"}),

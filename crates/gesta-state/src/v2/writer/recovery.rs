@@ -36,7 +36,7 @@ fn fields(body: &Json, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn valid(id: &str, len: usize) -> bool {
+pub(super) fn valid(id: &str, len: usize) -> bool {
     id.len() == len && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

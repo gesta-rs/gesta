@@ -1,5 +1,6 @@
 //! Commit the private typed key before requesting the global resource id. A lost
 //! reply leaves an inactive reservation, never a second candidate or active owner.
+pub(super) mod existing;
 pub(super) mod unused;
 use super::*;
 use crate::sql::Value;

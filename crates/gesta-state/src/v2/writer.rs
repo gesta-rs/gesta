@@ -9,6 +9,7 @@ mod journal;
 mod obligations;
 mod operation;
 mod publication;
+mod read_pin;
 mod recovery;
 mod shadow;
 mod verify;
@@ -193,7 +194,8 @@ pub struct Rpc {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Action {
-    Checked { resume_only: bool },
+    Reader(read_pin::Message),
+    Checked { resume_only: bool, owners: claim::existing::Owners },
     Work(work::Work),
     Result { stage: String, store: String, operation: String },
     Publication { grant: Grant, operation: String, step: publication::Step },
@@ -224,11 +226,14 @@ fn route(req: &Request) -> Option<(&str, &str)> {
 }
 
 pub fn matches(req: &Request) -> bool {
-    route(req).is_some() || publication::route(req).is_some()
+    route(req).is_some() || publication::route(req).is_some() || read_pin::route(req).is_some()
 }
 
 /// Start or resume a public lease request inside the registry transaction.
 pub fn begin(sql: &impl Sql, req: &Request, now_ms: u64) -> Reply {
+    if let Some((stage, path)) = read_pin::route(req) {
+        return read_pin::begin(sql, stage, path, req).or_else(Failure::into_response);
+    }
     if let Some((stage, op)) = publication::route(req) {
         return publication::status(sql, stage, op).or_else(Failure::into_response);
     }
@@ -268,6 +273,9 @@ pub(super) use work::CHECK;
 /// Run one private acknowledgement in the receiving object's transaction.
 pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
     match (&rpc.locator, &rpc.action) {
+        (locator, Action::Reader(message)) => {
+            read_pin::step(sql, locator.as_deref(), message, now_ms)
+        }
         (Some(locator), Action::Work(work)) => work::stage(sql, locator, work, now_ms),
         (Some(locator), Action::Result { stage, store, operation }) => {
             publication::report(sql, locator, stage, store, operation)

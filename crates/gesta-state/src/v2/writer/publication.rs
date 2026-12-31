@@ -5,6 +5,7 @@ mod install;
 mod transfer;
 use super::*;
 use crate::sql::Value;
+pub(super) use gate::{open_epoch, open_gate};
 use serde_json::Value as Json;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,7 +72,13 @@ fn completed(grant: &Grant, receipt: Receipt, manifest: &Json) -> Result<Respons
     Ok(send(None, Action::Promote { grant: grant.clone(), receipt, local_head }))
 }
 
-pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> Result<Response> {
+pub(super) fn handle(
+    sql: &impl Sql,
+    grant: &Grant,
+    path: &str,
+    body: &Json,
+    owners: &claim::existing::Owners,
+) -> Result<Response> {
     let op = body["operation"].as_str().ok_or_else(bad_request)?;
     if body.as_object().map(|m| m.len()) != Some(3) {
         return Err(bad_request());
@@ -97,6 +104,7 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> 
         return Err(conflict("wrong_authority"));
     }
     if local {
+        owners.check_epoch(&ck)?;
         return install::local(sql, grant, &ck, &manifest, header);
     }
     sql.exec("CREATE TABLE IF NOT EXISTS v2_installs(operation TEXT PRIMARY KEY NOT NULL,sequence INTEGER NOT NULL,ack BLOB NOT NULL)",&[])?;

@@ -388,6 +388,97 @@ fn proof_binds_the_exact_inventory_and_checkpoint() {
     );
 }
 
+fn reader(id: u64, revision: u64) -> Request {
+    change(request("pin-before", None), 1000 + id, |body| {
+        body["revision"] = json!(revision);
+        body["id"] = json!(format!("{id:032x}"));
+    })
+}
+fn pinned(pin: &Json, kind: &str, id: &Json) -> Request {
+    let target = format!(
+        "/v2/stages/{}/{kind}/{}?pin={}",
+        pin["stage"].as_str().unwrap(),
+        id.as_str().unwrap(),
+        pin["id"].as_str().unwrap()
+    );
+    Request::from_target(Method::Get, &target)
+        .header("authorization", "Bearer test")
+        .header("gesta-state-protocol", "2")
+}
+fn ok(server: &Server, req: &Request) -> Json {
+    let reply = server.serve(req);
+    let body = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, 200, "{body}");
+    body
+}
+#[test]
+fn a_reader_is_not_live_until_the_registry_rechecks_its_sample() {
+    let (server, grant) = prepared();
+    let old = ok(&server, &reader(1, 0));
+    assert_eq!(old["dirty"]["generation"], 1);
+    let mut pending = old.clone();
+    pending["id"] = json!(format!("{:032x}", 2));
+    let mut delayed = server.queue().unwrap();
+    assert!(delayed.send(1, reader(2, 0)));
+    for _ in 0..2 {
+        assert_eq!(delayed.step(1), Some(Barrier::After));
+        assert_eq!(delayed.step(1), Some(Barrier::Before));
+    }
+    let read = pinned(&pending, "pages", &old["head"]);
+    denied(server.serve(&read), "restart");
+    check(&server, "first-verify-0", Some(&grant));
+    check(&server, "first-verify-1", Some(&grant));
+    check(&server, "first-decide", Some(&grant));
+    denied(server.serve(&reader(3, 0)), "fenced");
+    check(&server, "first-resume", Some(&grant));
+    assert_eq!(delayed.step(1), Some(Barrier::After));
+    assert_eq!(delayed.step(1), Some(Barrier::Reply));
+    denied(delayed.receive(1).unwrap(), "restart");
+    denied(server.serve(&read), "restart");
+    let now = ok(&server, &reader(4, 1));
+    assert_eq!(now["ownership_epoch"], 1);
+    assert_eq!(now["gate_sequence"], 2);
+    assert_eq!(now["dirty"], json!({"generation":2,"root":null}));
+    let before = ok(&server, &pinned(&old, "pages", &old["head"]));
+    assert_eq!(before["dirty"], old["dirty"]);
+    assert_eq!(before["revision"], 0);
+    let head = ok(&server, &pinned(&now, "pages", &now["head"]));
+    let resources = &head["page"]["roots"]["resources"];
+    let page = ok(&server, &pinned(&now, "pages", resources));
+    let version = &page["page"]["entries"][0]["value"]["version"];
+    assert_eq!(ok(&server, &pinned(&now, "versions", version))["revision"], 1);
+    denied(server.serve(&pinned(&old, "pages", resources)), "not_reachable");
+    denied(server.serve(&pinned(&old, "versions", version)), "not_reachable");
+    denied(
+        server.serve(&pinned(&now, "pages", &head["page"]["roots"]["ownership"])),
+        "not_reachable",
+    );
+}
+
+#[test]
+fn expired_and_released_pins_stop_authorizing_reads_and_free_slots() {
+    let (server, _) = start();
+    for id in 1..=64 {
+        ok(&server, &reader(id, 0));
+    }
+    let pin = ok(&server, &reader(1, 0));
+    let read = pinned(&pin, "pages", &pin["head"]);
+    denied(server.serve(&reader(65, 0)), "pin_limit");
+    let release = change(request("unpin-before", None), 2000, |b| b["id"] = pin["id"].clone());
+    for _ in 0..2 {
+        assert_eq!(ok(&server, &release), json!({"released":true}));
+    }
+    denied(server.serve(&read), "restart");
+    let last = ok(&server, &reader(65, 0));
+    let read = pinned(&last, "pages", &last["head"]);
+    server.advance(59999);
+    assert_eq!(ok(&server, &read)["revision"], 0);
+    server.advance(1);
+    denied(server.serve(&read), "restart");
+    denied(server.serve(&reader(65, 0)), "restart");
+    ok(&server, &reader(66, 0));
+}
+
 fn decided() -> (Server, Json) {
     let (server, grant) = prepared();
     check(&server, "first-verify-0", Some(&grant));
@@ -557,6 +648,11 @@ impl SqlStore {
     }
 
     fn begin(&self, req: &Request) -> Response {
+        match gesta_state::front::route_v2(req, Some("test")) {
+            gesta_state::front::Route::Index => (),
+            gesta_state::front::Route::Respond(response) => return response,
+            _ => panic!("unexpected v2 route"),
+        }
         let routed = writer::routed(req).unwrap();
         let answer = Self::transaction(&self.index, |db| {
             gesta_state::v2::index(db, &routed.request, self.now)
@@ -592,8 +688,8 @@ fn scenario(file: &str, name: &str) -> Json {
     serde_json::from_str(data.lines().find(|line| line.starts_with(&prefix)).unwrap()).unwrap()
 }
 
-fn partial(chain: bool) -> (SqlStore, Json) {
-    let mut server = SqlStore {
+fn authorities() -> (SqlStore, Json) {
+    let server = SqlStore {
         index: Db(rusqlite::Connection::open_in_memory().unwrap()),
         stage: Db(rusqlite::Connection::open_in_memory().unwrap()),
         now: 1000,
@@ -602,6 +698,249 @@ fn partial(chain: bool) -> (SqlStore, Json) {
         check(&server, name, None);
     }
     let grant = check(&server, "initial-lease", None)["grant"].take();
+    (server, grant)
+}
+
+// Seed only the declared predecessor closure. In these two scenarios all
+// three indexes are leaves, and both version edges point to sealed records.
+fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use gesta_state::v2::objects::Objects;
+    use rusqlite::params;
+    let (mut server, _) = authorities();
+    server.now = initial["now_ms"].as_u64().unwrap();
+    let grant = &initial["active"];
+    let stage = grant["stage"].as_str().unwrap();
+    let writer: writer::Grant = serde_json::from_value(grant.clone()).unwrap();
+    let lease=serde_json::to_vec(&json!({"fence":writer.fence,"operation":writer.operation,"token":writer.token,"phase":"Ready","promoted":null})).unwrap();
+    let data = |file: &str| -> Json {
+        serde_json::from_reader(
+            std::fs::File::open(format!(
+                "{}/../../docs/superpowers/fixtures/m32-1/v9/{file}.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let objects = data("objects");
+    let versions = data("versions");
+    let id = initial["head"].as_str().unwrap();
+    let head = &objects[id];
+    let store = Objects::open(&server.stage, stage).unwrap();
+    for (root, kind, record) in [
+        ("resources", "resources", Some("resource")),
+        ("ownership", "ownership", None),
+        ("evidence", "evidence_index", Some("evidence")),
+    ] {
+        let page = head["roots"][root].as_str().unwrap();
+        if let Some(role) = record {
+            for entry in objects[page]["entries"].as_array().unwrap() {
+                let version = entry["value"]["version"].as_str().unwrap();
+                store
+                    .put(
+                        role,
+                        version,
+                        URL_SAFE_NO_PAD.decode(versions[version].as_str().unwrap()).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        store.put(kind, page, serde_json::to_vec(&objects[page]).unwrap()).unwrap();
+    }
+    store.put("head", id, serde_json::to_vec(head).unwrap()).unwrap();
+    let owner = &initial["owner"];
+    let resource = owner["resource"].as_str().unwrap();
+    let operation = owner["operation"].as_str().unwrap();
+    let epoch = head["ownership_epoch"].as_i64().unwrap();
+    for db in [&server.index.0, &server.stage.0] {
+        db.execute(
+            "UPDATE v2_writers SET lease=?2,deadline=?3 WHERE stage=?1",
+            params![stage, lease, grant["expires_ms"].as_i64().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE v2_writer_work SET head=?2,ownership_epoch=?3 WHERE stage=?1",
+            params![stage, id, epoch],
+        )
+        .unwrap();
+    }
+    let index = &server.index.0;
+    index.execute_batch("CREATE TABLE v2_gates(stage TEXT PRIMARY KEY,sequence INTEGER NOT NULL,closed_by TEXT);
+        CREATE TABLE v2_owner_heads(stage TEXT PRIMARY KEY,generation INTEGER NOT NULL);
+        CREATE TABLE v2_owner_changes(stage TEXT,resource TEXT,generation INTEGER,claim BLOB,disposition BLOB,PRIMARY KEY(stage,resource,generation));").unwrap();
+    index
+        .execute(
+            "INSERT INTO v2_gates VALUES(?1,?2,NULL)",
+            params![stage, initial["gate_sequence"].as_i64().unwrap()],
+        )
+        .unwrap();
+    index.execute("INSERT INTO v2_owner_heads VALUES(?1,?2)", params![stage, epoch]).unwrap();
+    index
+        .execute(
+            "INSERT INTO v2_owner_changes VALUES(?1,?2,?3,?4,?5)",
+            params![stage, resource, epoch, serde_json::to_vec(registry_owner).unwrap(), b"null"],
+        )
+        .unwrap();
+    let local = &server.stage.0;
+    local.execute_batch("CREATE TABLE v2_declarations(resource TEXT PRIMARY KEY,operation TEXT,instance TEXT UNIQUE,parent TEXT,token TEXT,name TEXT,status TEXT,confirmed INTEGER,depth INTEGER,UNIQUE(parent,token,name));
+        CREATE TABLE v2_published_members(operation TEXT,resource TEXT,delta BLOB,PRIMARY KEY(operation,resource));").unwrap();
+    local
+        .execute(
+            "INSERT INTO v2_declarations VALUES(?1,?2,?3,'',?4,'archive','published',1,1)",
+            params![
+                resource,
+                operation,
+                initial["instances"][0].as_str().unwrap(),
+                owner["type"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
+    local
+        .execute(
+            "INSERT INTO v2_published_members VALUES(?1,?2,?3)",
+            params![
+                operation,
+                resource,
+                serde_json::to_vec(&json!({"before":null,"after":owner})).unwrap()
+            ],
+        )
+        .unwrap();
+    (server, grant.clone())
+}
+
+fn local_plan(server: &SqlStore, grant: &Json, prefix: &str) {
+    check(server, &format!("{prefix}-open"), Some(grant));
+    check(server, "reserve-capacity", Some(grant));
+    if prefix == "update" {
+        check(server, "put-ordinary-update-approved-intent", Some(grant));
+        check(server, "put-ordinary-update-plan", Some(grant));
+    }
+    let frozen = check(server, &format!("{prefix}-freeze"), Some(grant));
+    let admit = change(request("admit-plan", Some(grant)), 12100, |b| {
+        b["plan_root"] = frozen["plan_root"].clone()
+    });
+    let bounds = scenario("participants", &format!("bounds-{prefix}-confirm"));
+    let reply = server.serve(&admit);
+    assert_eq!(reply.status, 200);
+    assert_eq!(serde_json::from_slice::<Json>(&reply.body).unwrap(), bounds["expect"]["ok"]);
+}
+
+#[test]
+fn update_rejects_another_predecessor_and_substituted_owner_at_the_same_generation() {
+    let initial = &scenario("scenarios", "ordinary-update")["input"]["initial"];
+    let mut other = initial["owner"].clone();
+    other["instances"][0]["evidence"] = json!(format!("{:032x}", 44));
+    let (server, grant) = prior_stage(initial, &other);
+    denied(server.serve(&request("local-open", Some(&grant))), "stale_plan");
+    local_plan(&server, &grant, "update");
+    denied(server.serve(&request("update-mark", Some(&grant))), "stale_owner");
+    let header = read_recovery(&server, &grant, "header", json!({}));
+    assert_eq!(header["dirty"], initial["dirty"]);
+    assert_eq!(header["phase"], "reserved");
+}
+
+#[test]
+fn ordinary_update_and_no_op_swap_only_the_stage_and_replay_the_terminal_answer() {
+    for (name, prefix) in [("ordinary-update", "update"), ("local-only", "local")] {
+        let trace = scenario("scenarios", name);
+        let initial = &trace["input"]["initial"];
+        let (server, grant) = prior_stage(initial, &initial["owner"]);
+        local_plan(&server, &grant, prefix);
+        let apply = |name: &str| check(&server, name, Some(&grant));
+        apply(&format!("{prefix}-mark"));
+        if prefix == "update" {
+            let stale = change(request("record-update", Some(&grant)), 12101, |body| {
+                body["dirty_generation"] = json!(0)
+            });
+            denied(server.serve(&stale), "stale_dirty");
+            let receipt = apply("record-update");
+            let dispatch = &scenario("steps", "dispatch-update")["input"];
+            let header = read_recovery(&server, &grant, "header", json!({}));
+            assert_eq!(header["dirty"]["generation"], dispatch["dirty_generation"]);
+            let pending = read_recovery(
+                &server,
+                &grant,
+                "journal",
+                json!({"root":header["journal_root"],"resource":initial["owner"]["resource"],"dispatch":dispatch["dispatch"]}),
+            );
+            assert_eq!(pending["entry"]["operation"], dispatch["operation"]);
+            assert_eq!(pending["entry"]["version"], dispatch["version"]);
+            assert_eq!(pending["entry"]["outcome"], "pending");
+            assert_eq!(receipt["version"], dispatch["version"]);
+            let intent = read_recovery(
+                &server,
+                &grant,
+                "intent",
+                json!({"root":header["plan_root"],"dispatch":dispatch["dispatch"]}),
+            );
+            assert_eq!(intent["entry"]["value"]["instance"], initial["instances"][0]);
+            apply("record-update-done");
+            apply("put-ordinary-update-resource");
+            apply("put-ordinary-update-resources");
+        }
+        apply(&format!("put-{name}-inventory"));
+        apply(&format!("put-{name}-head"));
+        for kind in ["evidence", "evidence-index", "affected"] {
+            apply(&format!("put-first-deploy-race-{kind}"));
+        }
+        let replaced =
+            change(request(&format!("{prefix}-checkpoint"), Some(&grant)), 12102, |body| {
+                body["checkpoint"]["evidence_root"] = Json::Null
+            });
+        denied(server.serve(&replaced), "missing_evidence");
+        apply(&format!("{prefix}-checkpoint"));
+        apply(&format!("{prefix}-prepare"));
+        apply(&format!("{prefix}-verify-0"));
+        let wrong_authority = change(request("first-decide", Some(&grant)), 12103, |body| {
+            body["manifest"] =
+                case(&format!("{prefix}-swap"))["input"]["request"]["body"]["manifest"].clone();
+        });
+        denied(server.serve(&wrong_authority), "wrong_authority");
+        let swapped = apply(&format!("{prefix}-swap"));
+        assert_eq!(apply(&format!("{prefix}-repeat-swap")), swapped);
+        apply(&format!("{prefix}-release"));
+        assert_eq!(check(&server, &format!("{prefix}-result"), None)["receipt"], swapped);
+        let expected = &trace["expect"]["ok"];
+        let index = &server.index.0;
+        let owner: Vec<u8> = index
+            .query_row(
+                "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Json>(&owner).unwrap(), expected["owner"]);
+        let sequence: i64 = index
+            .query_row("SELECT sequence FROM v2_gates WHERE closed_by IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(initial["gate_sequence"], sequence);
+        let decisions: i64 =
+            index.query_row("SELECT count(*) FROM v2_decisions", [], |r| r.get(0)).unwrap();
+        assert_eq!(expected["registry_publications"], decisions);
+        let (head, generation): (String, i64) = server
+            .stage
+            .0
+            .query_row(
+                "SELECT head,generation FROM v2_writer_work JOIN v2_dirty USING(stage)
+             WHERE root IS NULL AND ownership_epoch=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(expected["head"], head);
+        assert_eq!(generation, if prefix == "update" { 2 } else { 1 });
+        for db in [&server.stage.0, index] {
+            let used:i64=db.query_row(
+                "SELECT used FROM v2_capacity_pool,v2_writer_work WHERE pending IS NULL AND reservations=0",
+                [],|r|r.get(0)).unwrap();
+            assert_eq!(used, 0);
+        }
+    }
+}
+
+fn partial(chain: bool) -> (SqlStore, Json) {
+    let (mut server, grant) = authorities();
     for name in [
         "partial-open",
         "reserve-capacity",

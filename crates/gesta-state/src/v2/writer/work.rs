@@ -1,3 +1,4 @@
+use super::claim::existing;
 use super::{
     Action, Grant, Result, Rpc, bad_request, capacity, conflict, current, operation, refuse, send,
     storage,
@@ -51,10 +52,11 @@ pub(super) struct Work {
     request: String,
     fingerprint: String,
     body: Json,
+    owners: existing::Owners,
 }
 
-/// Keep the original arguments in the front. The registry sees only the grant,
-/// never a stage's typed paths, plan, or uploaded private records.
+/// The registry sees the grant and opaque owner lookups, never a stage's
+/// typed paths, plan, or uploaded private records.
 pub struct Routed<'a> {
     pub request: Cow<'a, Request>,
     work: Option<Work>,
@@ -63,11 +65,11 @@ pub struct Routed<'a> {
 impl Routed<'_> {
     /// Attach the original arguments only after the registry selects the locator.
     pub fn forward(self, reply: Response) -> Response {
-        let Some(work) = self.work else { return reply };
+        let Some(mut work) = self.work else { return reply };
         if reply.status != 202 {
             return reply;
         }
-        let Ok(Rpc { locator: Some(locator), action: Action::Checked { resume_only } }) =
+        let Ok(Rpc { locator: Some(locator), action: Action::Checked { resume_only, owners } }) =
             crate::v2::continuation(&reply)
         else {
             return crate::v2::unavailable();
@@ -75,6 +77,7 @@ impl Routed<'_> {
         if resume_only && work.path != "resume" {
             return Response::json(409, &serde_json::json!({"error":"grant_mismatch"}));
         }
+        work.owners = owners;
         send(Some(&locator), Action::Work(work))
     }
 }
@@ -141,7 +144,30 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     if unique(req, LEASE_HEADER) != Some(grant.token.to_string().as_str()) {
         return Err(refuse(400, "lease_mismatch"));
     }
-    let gate = Request::new(Method::Post, CHECK).json(&grant);
+    let mut gate = Request::new(Method::Post, CHECK).json(&grant);
+    match path {
+        "journal" if body.get("outcome").and_then(Json::as_str) == Some("pending") => {
+            let id = body
+                .get("resource")
+                .and_then(Json::as_str)
+                .filter(|id| valid(id))
+                .ok_or_else(bad_request)?;
+            gate = gate.query("owner", id);
+        }
+        "dirty" => {
+            let members = body
+                .get("members")
+                .and_then(Json::as_array)
+                .filter(|a| a.len() <= 256)
+                .ok_or_else(bad_request)?;
+            for member in members {
+                let id = member.as_str().filter(|id| valid(id)).ok_or_else(bad_request)?;
+                gate = gate.query("owner", id);
+            }
+        }
+        "swap" | "resume" => gate = gate.query("publication", "1"),
+        _ => (),
+    }
     let mut path = path.to_owned();
     if !req.query.is_empty() {
         let target = req.target();
@@ -150,7 +176,13 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
         }
         path.push_str(target.strip_prefix(&req.path).ok_or_else(bad_request)?);
     }
-    let work = Work { path, request: request.into(), fingerprint: digest(&req.body), body };
+    let work = Work {
+        path,
+        request: request.into(),
+        fingerprint: digest(&req.body),
+        body,
+        owners: existing::Owners::default(),
+    };
     Ok(Routed { request: Cow::Owned(gate), work: Some(work) })
 }
 
@@ -170,7 +202,8 @@ pub(super) fn check(sql: &impl Sql, req: &Request, now: u64) -> Result<Response>
     } else {
         lease.check(&grant, now)?;
     }
-    Ok(send(Some(&resolved.binding.locator), Action::Checked { resume_only }))
+    let owners = existing::sample(sql, &grant, &req.query)?;
+    Ok(send(Some(&resolved.binding.locator), Action::Checked { resume_only, owners }))
 }
 
 pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Result<Response> {
@@ -211,7 +244,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     let reply = match work.path.as_str() {
         "open" => operation::open(sql, &grant, &work.body)?,
         path @ ("resume" | "decide" | "swap") => {
-            super::publication::handle(sql, &grant, path, &work.body)?
+            super::publication::handle(sql, &grant, path, &work.body, &work.owners)?
         }
         path @ ("capacity/begin-release" | "capacity/release") => {
             capacity::release::begin(sql, &grant, path, &work.body)?
@@ -219,8 +252,8 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         "checkpoint" => super::checkpoint::freeze(sql, &grant, &work.body)?,
         "prepare" => super::checkpoint::prepare(sql, &grant, &work.body)?,
         "verify" => super::verify::advance(sql, &grant, &work.body)?,
-        "dirty" => super::dirty::mark(sql, &grant, &work.body)?,
-        "journal" => super::journal::record(sql, &grant, &work.body)?,
+        "dirty" => super::dirty::mark(sql, &grant, &work.body, &work.owners)?,
+        "journal" => super::journal::record(sql, &grant, &work.body, &work.owners)?,
         "obligations" => super::obligations::replace(sql, &grant, &work.body, fresh)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,
         "owners/reserve" => super::claim::reserve(sql, &grant, &work.body)?,
