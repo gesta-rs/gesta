@@ -39,7 +39,7 @@ to the external engine repository. Check for intervening changes before implemen
   orders. Recover from store, provider and keys alone. Verify outcome CAS, declaration and
   obligations CAS, partial charge and release receipts, promotion after abort and terminal
   reads. Reject an implementation that reads another authority's dictionary directly.
-- [ ] Run the [offline fixture validator](../../../crates/m32-fixtures/src/main.rs) from
+- [x] Run the [offline fixture validator](../../../crates/m32-fixtures/src/main.rs) from
   the repository root. Keep it private and independent of every production Gesta crate:
 
   ```bash
@@ -211,8 +211,10 @@ to the external engine repository. Check for intervening changes before implemen
 
 ## 2. Engine: registry, ownership and heads
 
-- [ ] Define store capabilities for authenticated identity, conditional registration, paged
-  listing, ownership reservation, publication, pinned read and recovery. Implement memory
+- [x] Share authenticated discovery, conditional registration, paged listing and writer
+  acquisition through `Catalog`. Recheck preview membership and reference targets before
+  acquisition in memory, on disk and through the remote client.
+- [ ] Define store capabilities for ownership reservation, publication, pinned read and recovery. Implement memory
   and local stores. Keep provider-specific types and network protocols out of the engine.
 - [x] Implement explicit bootstrap, project creation, registration receipts and paged
   discovery in the engine's memory and local registries. Race bootstrap and registration,
@@ -220,10 +222,11 @@ to the external engine repository. Check for intervening changes before implemen
   mixed legacy roots, wrong store pins and copied roots opened together.
 - [x] Persist bootstrap, project and registration arguments in a private operation
   directory before sending them. Reopen exact requests and reject damaged records.
-- [ ] Publish revision zero and verify a
-  failed first lease leaves one registered empty stage. Repeat the races over the remote
+- [x] Publish revision zero and verify a failed first lease leaves one registered empty
+  stage in memory and on disk.
+- [ ] Repeat the races over the remote
   protocol. Verify historical receipts after rename and retirement.
-- [ ] Verify the bounded publication manifest and head against the shared object dictionary.
+- [x] Verify the bounded publication manifest and head against the shared object dictionary.
   Walk the inventory against the predecessor. Reject missing versions, substituted heads or
   deltas, different bytes under a known id, changed owner copies and mismatched acknowledgements.
   Pin availability independently from current producers. Reject unreachable page requests.
@@ -278,16 +281,17 @@ to the external engine repository. Check for intervening changes before implemen
   of the workspace with the candidate engine version and a local Cargo patch. Keep the patch,
   temporary manifests and lockfile out of commits. Test the actual engine, SQL, Worker and
   client together. Do not require a published engine for this rehearsal.
-- [ ] In `crates/gesta-state/src/{wire,front,names}.rs` define the new protocol boundary and
+- [x] In `crates/gesta-state` define the new protocol boundary and
   its validation. Keep the unauthenticated version probe free of store identity. Require
   authentication for identity and inventory. Refuse incompatible versions before mutation.
 - [ ] In `index.rs` replace lease-driven discovery **for the new protocol** with transactional
   registration, uniqueness constraints, binding generations, request receipts and conditional
   owner changes. In `stage.rs` implement generation checks, immutable pages, fenced decisions,
   pinned reads and stage-head compare-and-set. Keep the index and stage transactions separate.
-- [ ] Implement registry-first fencing, stage binding, activation, renewal, release and
-  recovery-only admission. Check every transition against generation, token, permits and
-  expiry. Supersede a stalled handshake, deliver old confirmations and race takeover with
+- [x] Implement registry-first fencing, stage binding, activation, renewal, release and
+  recovery-only admission. Check each transition against generation, token, permits and
+  expiry. Supersede a stalled handshake and deliver old confirmations.
+- [ ] Race takeover with
   both a stage-local swap and a registry decision. No successor dispatch before both barriers.
 - [ ] Exercise `wire` through the public router and `participants` through trusted dispatch.
   Refuse public participant acknowledgements, wrong-store grants, unrelated recovery work,
@@ -311,14 +315,14 @@ to the external engine repository. Check for intervening changes before implemen
   both after lookup, race registration, drop the winning reply and reopen before retrying.
   Give the other client the first lease. Apply the same typed declaration from both plans.
   Assert one physical creation, one logical id, one active claim and no unused reservation.
-- [ ] In the rusqlite harness schedule one real index or stage transaction at a time, not one
+- [x] In the rusqlite harness schedule one real index or stage transaction at a time, not one
   whole `Server::serve` under a shared mutex. Expose deterministic before/after barriers and
   an explicit queue for requests and replies. Hold, drop, duplicate and reorder messages.
   Restart coordinators without resetting either database. Use fixed clocks and seeded ids.
-  Exercise two recovery clients after the head install but before owner acknowledgement.
+- [ ] Exercise two recovery clients after the head install but before owner acknowledgement.
   Assert coherent historical reads or refusal while fenced, then convergence after faults
   stop. An indefinite refusal is not recovery for a known outcome.
-- [ ] Extend `crates/gesta-state-client/tests/url.rs` and `crates/gesta-state-cloudflare/tests/remote.rs`
+- [x] Extend the client and Cloudflare selector suites in each crate's `tests/registry.rs`
   for selector aliases, wrong store pins, pagination restart, authentication and redaction.
   Named and URL selection must hit the same backing service in the race test.
 - [x] Audit existing fqn consumers in `crates/gesta-iac-cloudflare/src/{dev,classes,worker,usage}.rs`
