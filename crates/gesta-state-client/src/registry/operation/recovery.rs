@@ -9,9 +9,6 @@ mod obligations;
 mod publication;
 pub use publication::*;
 
-pub(super) fn hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
-}
 fn valid_roots(roots: &[&Option<String>]) -> bool {
     roots.iter().all(|r| r.as_deref().is_none_or(hash))
 }

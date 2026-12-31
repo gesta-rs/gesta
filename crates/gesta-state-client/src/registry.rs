@@ -3,6 +3,7 @@
 
 mod mutation;
 pub mod operation;
+pub mod pins;
 mod writer;
 
 use crate::{HttpTransport, STATE_TOKEN, StateTransport, UrlStore, state::exchange};
@@ -41,6 +42,7 @@ pub enum Error {
     ResolutionConflict,
     WrongKind,
     NotReachable,
+    PinLimit,
     NotPrepared,
     NotFound,
     Completed,
@@ -71,6 +73,7 @@ impl fmt::Display for Error {
             Self::ResolutionConflict => "resolution_conflict",
             Self::WrongKind => "wrong_kind",
             Self::NotReachable => "not_reachable",
+            Self::PinLimit => "pin_limit",
             Self::NotPrepared => "not_prepared",
             Self::NotFound => "not_found",
             Self::Completed => "completed",
@@ -170,12 +173,17 @@ impl RegistryClient {
     }
 
     async fn request<T: DeserializeOwned>(&self, request: Request) -> Result<T, Error> {
+        let body = self.request_body(request).await?;
+        serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
+    }
+
+    async fn request_body(&self, request: Request) -> Result<Vec<u8>, Error> {
         let request = request
             .header(PROTOCOL_HEADER, "2")
             .header("authorization", self.authorization.clone());
         let reply = exchange(&*self.transport, &request).await.map_err(|_| Error::Unavailable)?;
         match reply.status {
-            200 => serde_json::from_slice(&reply.body).map_err(|_| Error::InvalidResponse),
+            200 => Ok(reply.body),
             401 | 403 => Err(Error::Credentials),
             400 | 404 | 409 | 413 | 507 => Err(refusal(&reply)),
             426 => Err(Error::Protocol),
@@ -353,6 +361,10 @@ impl gesta_iac::registry::catalog::Catalog for RegistryClient {
     }
 }
 
+fn hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
 fn check_metadata(metadata: &Metadata) -> Result<(), Error> {
     if !(1..=MAX_COUNTER).contains(&metadata.membership_generation) {
         return Err(Error::InvalidResponse);
@@ -415,6 +427,7 @@ fn refusal(reply: &Response) -> Error {
         (409, "resolution_conflict") => return Error::ResolutionConflict,
         (409, "wrong_kind") => return Error::WrongKind,
         (409, "not_reachable") => return Error::NotReachable,
+        (409, "pin_limit") => return Error::PinLimit,
         (409, "not_prepared") => return Error::NotPrepared,
         (404, "not_found") => return Error::NotFound,
         (409, "completed") => return Error::Completed,

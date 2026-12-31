@@ -2,6 +2,8 @@
 mod intents;
 #[path = "registry_operation/journal.rs"]
 mod journal;
+#[path = "registry_operation/pins.rs"]
+mod pins;
 #[path = "registry_operation/publication.rs"]
 mod publication;
 #[path = "registry_operation/race.rs"]

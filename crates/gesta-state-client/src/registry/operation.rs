@@ -8,7 +8,7 @@ pub use journal::*;
 pub use publish::*;
 pub use recovery::*;
 
-use super::{Error, RegistryClient};
+use super::{Error, RegistryClient, hash};
 use gesta_iac::capacity::{
     Bounds, Charge, FrozenPlan, OPENING_BYTES, Open, Phase, Release, Reservation, Summary,
 };
