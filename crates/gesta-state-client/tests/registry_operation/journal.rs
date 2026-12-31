@@ -38,7 +38,7 @@ fn frame(name: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_replayed_pending_receipt_never_permits_a_second_send() {
-    for lose in [false, true] {
+    for (lose, separate) in [(false, false), (true, false), (false, true), (true, true)] {
         let (conn, client, grant) = admitted().await;
         let open = open();
         let op = client.operation(grant.stage, &grant, &open).unwrap();
@@ -60,21 +60,35 @@ async fn a_replayed_pending_receipt_never_permits_a_second_send() {
         assert!(op.start_dispatch(&call, request(701)).await.is_err());
         let mark = op.mark_dirty(0, &members, root.as_deref(), id("first-mark")).await.unwrap();
         call.write.dirty_generation = Some(mark.generation);
-        conn.lose.set(lose);
-        let first = op.start_dispatch(&call, request(702)).await;
         let stale = Error::Registry(Refusal::Dispatch(Dispatch::StaleJournal));
+        if separate {
+            op.record_journal(&call, request(700)).await.unwrap();
+            call.write.dirty_generation = Some(0);
+            assert_eq!(
+                op.admit_dispatch(&call, request(705)).await,
+                Err(Error::Registry(Refusal::Dispatch(Dispatch::StaleDirty)))
+            );
+            call.write.dirty_generation = Some(mark.generation);
+        }
+        conn.lose.set(lose);
+        let first = if separate {
+            op.admit_dispatch(&call, request(702)).await
+        } else {
+            op.start_dispatch(&call, request(702)).await.map(|_| ())
+        };
         if lose {
             assert_eq!(first.unwrap_err(), stale)
         } else {
-            assert_eq!(first.unwrap().version, body("record-create-observed")["expected"])
+            first.unwrap()
         }
-        for n in [702, 703] {
+        assert_eq!(op.admit_dispatch(&call, request(706)).await.unwrap_err(), stale);
+        for n in [if separate { 707 } else { 702 }, 703] {
             assert_eq!(op.start_dispatch(&call, request(n)).await.unwrap_err(), stale);
         }
         let prior = op.record_journal(&call, request(704)).await.unwrap();
         assert_eq!(prior.version, body("record-create-observed")["expected"]);
         apply(&conn, &grant, "record-create-observed");
-        assert_eq!(op.start_dispatch(&call, request(702)).await.unwrap_err(), stale);
+        assert_eq!(op.start_dispatch(&call, request(708)).await.unwrap_err(), stale);
         assert_eq!(op.record_journal(&call, request(704)).await.unwrap(), prior);
     }
 }

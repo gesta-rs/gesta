@@ -1,6 +1,6 @@
 #![cfg(feature = "rusqlite")]
-//! Native SQL projection of v9 schedules. The transport does not run the engine,
-//! resolve named endpoints, contact providers or assert provider create counts.
+//! Native SQL schedules with a deterministic external copy ledger. The transport
+//! does not run the engine, resolve named endpoints or contact cloud accounts.
 //! Unsupported engine steps are enumerated at the boundary, never default successes.
 
 #[path = "v2_scenarios/discovery.rs"]
@@ -11,6 +11,8 @@ mod initial;
 mod lifecycle;
 #[path = "v2_scenarios/participants.rs"]
 mod participants;
+#[path = "v2_scenarios/provider.rs"]
+mod provider;
 #[path = "v2_scenarios/reductions.rs"]
 mod reductions;
 #[path = "v2_scenarios/schedules.rs"]
@@ -88,6 +90,7 @@ struct Schedule {
     retiring: Option<(Response, Json)>,
     duplicate: Option<(String, Response)>,
     offline: Option<String>,
+    cloud: provider::Cloud,
     boundaries: Vec<String>,
 }
 
@@ -213,7 +216,7 @@ impl Schedule {
                     assert_eq!(reply, Response::json(409, &json!({"error":step["expect"]})));
                 }
             }
-            "provider_complete" => self.boundaries.push("deferred provider completion".into()),
+            "provider_complete" => self.cloud.complete(step),
             _ => panic!("unknown fault {step}"),
         }
     }
@@ -286,47 +289,7 @@ impl Schedule {
             path if fixture["check"] == "admit_dispatch"
                 && path != "steps/reject-create-before-delete" =>
             {
-                let input = &fixture["input"];
-                if path == "steps/dispatch-before-confirm" {
-                    let mut wire = case("wire/record-create");
-                    let pending = &wire["input"]["request"]["body"];
-                    for key in ["operation", "dispatch", "dirty_generation"] {
-                        assert_eq!(pending[key], input[key]);
-                    }
-                    assert_eq!(wire["expect"]["ok"]["body"]["version"], input["version"]);
-                    let mut req = self.command(&mut wire, &Json::Null);
-                    req.path.push_str("/start");
-                    assert_eq!(self.store.serve(&req), Response::json(409, expected));
-                    return;
-                } else {
-                    let entry: String = self
-                        .store
-                        .stage
-                        .0
-                        .query_row(
-                            "SELECT entry FROM v2_journal WHERE operation=?1 AND dispatch=?2",
-                            rusqlite::params![
-                                input["operation"].as_str().unwrap(),
-                                input["dispatch"].as_str().unwrap()
-                            ],
-                            |r| r.get(0),
-                        )
-                        .unwrap();
-                    let entry: Json = serde_json::from_str(&entry).unwrap();
-                    assert_eq!(entry["version"], input["version"]);
-                    assert_eq!(entry["outcome"], "pending");
-                    if let Some(root) = input.get("resolution_root") {
-                        assert_eq!(
-                            stored(&self.store.stage, "SELECT header FROM v2_operations")["resolution_root"],
-                            *root
-                        );
-                    }
-                    assert_eq!(
-                        self.store.dirty()["generation"] == input["dirty_generation"],
-                        expected["ok"]["allowed"] == true
-                    );
-                }
-                self.boundaries.push(path.into()); // A journal entry is not a dispatch permit.
+                self.authorize(&fixture)
             }
             "steps/read-offline" | "steps/offline-abort" | "steps/owner-unavailable" => {
                 assert!(self.offline.is_some());
@@ -374,6 +337,7 @@ fn execute(name: &str, complete: bool) {
         retiring: None,
         duplicate: None,
         offline: None,
+        cloud: provider::Cloud::new(initial),
         boundaries: vec![],
     };
     for step in fixture["input"]["steps"].as_array().unwrap() {
@@ -392,7 +356,7 @@ fn execute(name: &str, complete: bool) {
             Some(path) if path.starts_with("wire/") => schedule.wire(path, step),
             Some(path) if path.starts_with("participants/") => schedule.participant(path, step),
             Some(path) => schedule.inspect(path),
-            None if step.get("provider").is_some() => schedule.provider_boundary(step),
+            None if step.get("provider").is_some() => schedule.provider(step),
             None => schedule.fault(step, initial),
         }
     }
@@ -404,6 +368,7 @@ fn execute(name: &str, complete: bool) {
             && schedule.retiring.is_none()
             && schedule.retry.is_none()
     );
+    schedule.cloud.check(&fixture["expect"]["ok"]);
     assert_eq!(schedule.boundaries.is_empty(), complete, "{name}: {:?}", schedule.boundaries);
     eprintln!("{name}: outside the native transport: {:?}", schedule.boundaries);
     let expected = &fixture["expect"]["ok"];

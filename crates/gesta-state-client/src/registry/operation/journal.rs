@@ -134,6 +134,38 @@ impl Operation<'_> {
         self.write_journal("journal/start", mutation, request).await
     }
 
+    /// Consume the send permit for a separately recorded pending version.
+    /// Recheck the current dirty generation even if the journal version did not
+    /// change. A lost reply requires observation, not another provider send.
+    pub async fn admit_dispatch(
+        &self,
+        pending: &JournalMutation<'_>,
+        request: OperationId,
+    ) -> Result<(), Error> {
+        let Some(generation) = pending.write.dirty_generation else {
+            return Err(Refusal::BadRequest.into());
+        };
+        if pending.outcome != Outcome::Pending
+            || pending.write.expected.is_some()
+            || pending.write.frame.is_empty()
+            || generation > MAX_COUNTER
+            || pending.resolution_root.is_some_and(|s| !hash(s))
+        {
+            return Err(Refusal::BadRequest.into());
+        }
+        let mut body = json!({"dispatch":pending.dispatch,"resource":pending.resource,"dirty_generation":generation,"version":digest(pending.write.frame)});
+        if let Some(root) = pending.resolution_root {
+            body.as_object_mut()
+                .ok_or(Refusal::BadRequest)?
+                .insert("resolution_root".into(), root.into());
+        }
+        let result: Value = self.post("journal/admit", request, body).await?;
+        if result != json!({"allowed":true}) {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(())
+    }
+
     async fn write_journal(
         &self,
         path: &str,

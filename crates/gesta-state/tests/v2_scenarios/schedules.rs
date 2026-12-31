@@ -10,7 +10,9 @@ mod full {
     use super::*;
     schedules!(true; clean_abort,opening_refusal,capacity_refusal,renewal_fences_stale,
         partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,
-        frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration);
+        frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration,
+        abort_definitive_refusal,conflicting_journal,ordinary_update,ordinary_cleanup,delete_last,
+        redeploy_after_abort);
 }
 // The entire discovery response is compared, including private ledger reads.
 // This is not a claim that an HTTP discovery endpoint exposes those ledgers.
@@ -22,11 +24,11 @@ mod ledger_discovery {
 }
 mod projected {
     use super::*;
-    schedules!(false; abort_definitive_refusal,
-        reduce_update,reduce_noop,protected_cleanup,redeploy_after_abort,
-        capacity_offline,refuse_abort_success,conflicting_journal,lost_provider_outcome,
-        late_provider_success,pinned_reader,cleanup_crash,ordinary_update,ordinary_cleanup,retained_copy,
-        bounds_fencing,delete_last,delete_first_crash,delete_first_before_call,replacement_create_crash,
+    schedules!(false;
+        reduce_update,reduce_noop,protected_cleanup,
+        capacity_offline,refuse_abort_success,lost_provider_outcome,
+        late_provider_success,pinned_reader,cleanup_crash,retained_copy,
+        bounds_fencing,delete_first_crash,delete_first_before_call,replacement_create_crash,
         replacement_before_create,partial_deployment,concurrent_journal,dirty_advanced,abort_wins,decision_wins,
         create_first_replacement,fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
 }
@@ -39,7 +41,7 @@ pub(super) fn exists(db: &Db, table: &str) -> bool {
     )
     .unwrap()
 }
-fn active(db: &Db) -> Json {
+pub(super) fn active(db: &Db) -> Json {
     let mut lease = stored(db, "SELECT lease FROM v2_writers");
     assert_eq!(lease["phase"], "Ready");
     let mut grant = lease["fence"].take();
@@ -353,27 +355,6 @@ impl Schedule {
         scalar(db, query)
     }
 
-    pub fn provider_boundary(&mut self, step: &Json) {
-        assert_eq!(self.holder, step["client"]);
-        assert_eq!(active(&self.store.stage), self.grant);
-        let dispatch = step.get("dispatch").unwrap_or(&step["dispatch_id"]);
-        let (instance,entry):(String,String)=self.store.stage.0.query_row("SELECT d.instance,j.entry FROM v2_effective_dispatches d JOIN v2_journal j USING(operation,dispatch,resource) JOIN v2_operations USING(operation) WHERE d.dispatch=?1",[dispatch.as_str().unwrap()],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
-        assert_eq!(instance, step["instance"]);
-        let entry: Json = serde_json::from_str(&entry).unwrap();
-        assert_eq!(entry["dispatch"], *dispatch);
-        assert_eq!(
-            entry["outcome"],
-            if step["provider"] == "observe"
-                && matches!(step["proof"].as_str(), Some("applied" | "absent"))
-            {
-                "unknown"
-            } else {
-                "pending"
-            }
-        );
-        self.boundaries.push(format!("external provider {}", step["provider"]));
-    }
-
     pub(super) fn check_owner(&self, owner: &Json) {
         let db = &self.store.index;
         if owner.is_null() {
@@ -595,12 +576,6 @@ impl Schedule {
                 0
             };
             assert_eq!(publications, *count);
-        }
-        if ok.get("creates") == Some(&json!(0)) && self.boundaries.is_empty() {
-            assert!(
-                !exists(stage, "v2_journal")
-                    || scalar::<i64>(stage, "SELECT count(*) FROM v2_journal") == 0
-            );
         }
         if let Some(outstanding) = ok.get("outstanding") {
             let entry: Json =

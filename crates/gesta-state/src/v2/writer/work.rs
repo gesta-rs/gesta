@@ -30,6 +30,7 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                     | "dirty"
                     | "journal"
                     | "journal/start"
+                    | "journal/admit"
                     | "resolve-dispatch"
                     | "resolve-release"
                     | "obligations"
@@ -152,8 +153,9 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     }
     let mut gate = Request::new(Method::Post, CHECK).json(&grant);
     match path {
-        "journal" | "journal/start" | "owners/reserve"
-            if body.get("outcome").and_then(Json::as_str) == Some("pending")
+        "journal" | "journal/start" | "journal/admit" | "owners/reserve"
+            if path == "journal/admit"
+                || body.get("outcome").and_then(Json::as_str) == Some("pending")
                 || (path == "owners/reserve" && body.get("expected").is_some()) =>
         {
             let id = body
@@ -243,6 +245,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         "dirty"
             | "journal"
             | "journal/start"
+            | "journal/admit"
             | "owners/reserve"
             | "obligations"
             | "checkpoint"
@@ -264,7 +267,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
             return Err(conflict("request_conflict"));
         }
         if let Value::Blob(body) = response
-            && !matches!(work.path.as_str(), "abort" | "journal/start")
+            && !matches!(work.path.as_str(), "abort" | "journal/start" | "journal/admit")
             && !(work.path == "owners/reserve" && work.body.get("expected").is_some())
         {
             return Ok(Response { status: 200, content_type: "application/json".into(), body });
@@ -285,6 +288,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         "prepare" => super::checkpoint::prepare(sql, &grant, &work.body)?,
         "verify" => super::verify::advance(sql, &grant, &work.body)?,
         "dirty" => super::dirty::mark(sql, &grant, &work.body, &work.owners)?,
+        "journal/admit" => super::journal::admit(sql, &grant, &work.body, &work.owners)?,
         "journal" | "journal/start" => super::journal::record(
             sql,
             &grant,

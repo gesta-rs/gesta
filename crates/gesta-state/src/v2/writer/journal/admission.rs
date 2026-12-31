@@ -142,35 +142,42 @@ impl Plan<'_> {
         Ok(())
     }
 
-    pub(super) fn admit(
+    pub(super) fn check(
         &self,
         sql: &impl Sql,
         grant: &Grant,
         header: &Json,
         body: &Json,
+        pending: bool,
+        owners: &claim::existing::Owners,
     ) -> Result<()> {
         self.dirty(sql, grant, header, body)?;
         self.prerequisite(sql)?;
         if grant.mode == Mode::RecoveryOnly
             && !sql
                 .query(
-                    "SELECT 1 FROM v2_journal WHERE operation=?1 AND unresolved_by<>?2 LIMIT 1",
-                    &[Value::text(self.op), Value::int(grant.fence.writer_generation)],
+                    "SELECT 1 FROM v2_journal WHERE operation=?1 AND unresolved_by<>?2 AND dispatch<>?3 LIMIT 1",
+                    &[Value::text(self.op), Value::int(grant.fence.writer_generation),Value::text(self.dispatch)],
                 )?
                 .is_empty()
         {
             return Err(conflict("outcome_unknown"));
         }
-        if !self.reduced
-            && !sql
+        if !self.reduced {
+            let resolved = !sql
                 .query(
                     "SELECT 1 FROM v2_resolutions WHERE operation=?1 AND dispatch=?2",
                     &[Value::text(self.op), Value::text(self.dispatch)],
                 )?
-                .is_empty()
-        {
-            return Err(conflict("resolution_conflict"));
+                .is_empty();
+            if resolved != pending {
+                return Err(conflict("resolution_conflict"));
+            }
         }
-        self.claim(sql)
+        self.claim(sql)?;
+        if self.action != "create" {
+            owners.check_copy(sql, header, self.resource, &self.instance, &self.action)?;
+        }
+        Ok(())
     }
 }

@@ -19,7 +19,7 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_journal (
         operation TEXT NOT NULL, resource TEXT NOT NULL, dispatch TEXT NOT NULL,
-        entry TEXT NOT NULL, unresolved_by INTEGER, PRIMARY KEY(operation,dispatch))",
+        entry TEXT NOT NULL, unresolved_by INTEGER, started INTEGER NOT NULL, PRIMARY KEY(operation,dispatch))",
         &[],
     )?;
     sql.exec(
@@ -126,6 +126,58 @@ fn check_version(
     Ok(())
 }
 
+pub(super) fn admit(
+    sql: &impl Sql,
+    grant: &Grant,
+    body: &Json,
+    owners: &claim::existing::Owners,
+) -> Result<Response> {
+    let fields = body.as_object().ok_or_else(bad_request)?;
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "grant"
+                | "operation"
+                | "dispatch"
+                | "resource"
+                | "version"
+                | "dirty_generation"
+                | "resolution_root"
+        )
+    }) {
+        return Err(refuse(400, "unknown_field"));
+    }
+    let text = |k: &str| body[k].as_str().ok_or_else(bad_request);
+    let op = text("operation")?;
+    let header = operation::load(sql, grant, op)?;
+    match header.get("phase").and_then(Json::as_str) {
+        Some("opening" | "ready" | "frozen") => return Err(conflict("bounds_pending")),
+        Some("applying" | "recovering" | "reserved") => (),
+        _ => return Err(conflict("invalid_phase")),
+    }
+    let dispatch = text("dispatch")?;
+    let resource = text("resource")?;
+    let plan = admission::plan(sql, op, dispatch, resource)?;
+    if (plan.reduced || body.get("resolution_root").is_some())
+        && body.get("resolution_root") != header.get("resolution_root")
+    {
+        return Err(conflict("resolution_conflict"));
+    }
+    plan.check(sql, grant, &header, body, true, owners)?;
+    let entry = slot(sql, op, dispatch)?.ok_or_else(|| conflict("stale_journal"))?;
+    if entry.get("outcome").and_then(Json::as_str) != Some("pending")
+        || entry.get("version").and_then(Json::as_str) != Some(text("version")?)
+        || entry.get("resource").and_then(Json::as_str) != Some(resource)
+    {
+        return Err(conflict("stale_journal"));
+    }
+    if sql.query("UPDATE v2_journal SET started=1,unresolved_by=?3 WHERE operation=?1 AND dispatch=?2 AND started=0 RETURNING 1",
+        &[Value::text(op),Value::text(dispatch),Value::int(grant.fence.writer_generation)])?.is_empty(){
+        return Err(conflict("stale_journal"));
+    }
+    Ok(Response::json(200, &json!({"allowed":true})))
+}
+
 pub(super) fn record(
     sql: &impl Sql,
     grant: &Grant,
@@ -218,18 +270,7 @@ pub(super) fn record(
     }
     validate_transition(current.as_ref(), expected, &plan.action, outcome)?;
     if outcome == "pending" {
-        plan.admit(sql, grant, &header, body)?;
-        if matches!(
-            plan.action.as_str(),
-            "update"
-                | "delete"
-                | "cleanup"
-                | "replace_create_first"
-                | "replace_delete_first"
-                | "create_replacement"
-        ) {
-            owners.check_copy(sql, &header, resource, &plan.instance, &plan.action)?;
-        }
+        plan.check(sql, grant, &header, body, false, owners)?;
     }
     check_version(sql, grant, op, &version, length)?;
     let predecessor = match &current {
@@ -247,11 +288,11 @@ pub(super) fn record(
         &[Value::text(op), Value::text(&version), Value::int(length)],
     )?;
     // Unknown keeps the writer of the original attempt, not the observer's.
-    sql.exec("INSERT INTO v2_journal(operation,resource,dispatch,entry,unresolved_by) VALUES (?1,?2,?3,?4,?5)
+    sql.exec("INSERT INTO v2_journal(operation,resource,dispatch,entry,unresolved_by,started) VALUES (?1,?2,?3,?4,?5,?7)
               ON CONFLICT(operation,dispatch) DO UPDATE SET entry=excluded.entry,
               unresolved_by=CASE WHEN ?6 THEN unresolved_by ELSE NULL END",
              &[Value::text(op), Value::text(resource), Value::text(dispatch), Value::Text(entry.to_string()),
-               Value::int(grant.fence.writer_generation), Value::int(u64::from(outcome == "unknown"))])?;
+               Value::int(grant.fence.writer_generation), Value::int(u64::from(outcome == "unknown")),Value::int(u64::from(start))])?;
     if outcome == "failed" || (outcome == "pending" && !plan.reduced) {
         let mode = if outcome == "failed" { "refused" } else { "approved" };
         let resolution =
