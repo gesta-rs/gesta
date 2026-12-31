@@ -23,6 +23,12 @@ If the reply is lost, repeat the same request with the original candidates. The 
 returns the original result. Use a new lookup for current membership. If membership
 changes between listing pages, start the listing again.
 
+Before sending a bootstrap, project or registration request, call
+`registry::intent::Intent::prepare` with a fresh operation directory under a
+trusted client directory outside the store. Use `Intent::reopen` after a
+lost reply. If the file is missing or damaged, look up the current binding
+and plan again. A missing file does not mean the store refused the request.
+
 `Registry::bind_references` reads the consumer and every output producer
 at one membership generation. Call it before replacing references with
 values. A preview can name an unregistered consumer. A missing producer
@@ -403,7 +409,23 @@ to decide which journaled files to keep.
 These are transaction rules for store implementations. They do not change how the
 legacy CLI deploys resources.
 
+## Reading a legacy snapshot
+
+`legacy::Proposal::read` maps a stable snapshot in `default` without writing to it.
+Supply the original locator and one proposed logical id per exact legacy name.
+`api/worker` is one root name, not a child. Each old copy keeps its own upstream
+edges. The mapper rejects missing edges and unsupported resource types.
+
+Resolved values cannot establish recorded references, external reads or output
+producers. The mapping reports those facts as unknown. It is not a deployment
+plan. Treat its rows and outputs as secrets, even when the source was sealed.
+
 ## Typed declaration reservations
+
+`Stack::declared` looks up the full typed path, including each parent. It returns
+`None` for an unfilled forward handle. A legacy store cannot distinguish typed
+siblings or children. `Stack::check_legacy_layout` refuses those paths even
+when only a recorded read names them.
 
 `DeclarationIndex::plan` matches each declaration under its parent in a pinned stage.
 Planning allocates no ids. A reservation assigns each new provider resource a logical id

@@ -286,6 +286,18 @@ mod tests {
     }
 
     #[test]
+    fn admin_requires_the_exact_worker_type_and_legacy_name() {
+        let stage = StageAddress::in_default("bank", "dev").unwrap();
+        let mut queue = row("api/worker", true);
+        queue.resource_type = gesta_iac_cloudflare::Queue::TYPE.into();
+        let rows = vec![queue, row("worker", true)];
+        assert!(worker(rows, Some("api/worker"), &stage).is_err());
+        let rows = vec![row("worker", true), row("api/worker", true)];
+        let (_, attrs) = worker(rows, Some("api/worker"), &stage).unwrap();
+        assert_eq!(attrs.name, "api/worker");
+    }
+
+    #[test]
     fn neither_a_downgrade_nor_an_interrupted_upgrade_is_a_deployed_application() {
         let stage = StageAddress::in_default("bank", "dev").unwrap();
         let mut downgraded = row("api", true);

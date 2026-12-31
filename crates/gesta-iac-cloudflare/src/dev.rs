@@ -108,10 +108,10 @@ fn referenced<'a, R: Resource>(
     input: &Input<String>,
 ) -> Result<Option<&'a Declared>, String> {
     let Some(reference) = input.reference() else { return Ok(None) };
-    let declared = stack
-        .resources()
-        .iter()
-        .find(|d| d.fqn == reference.fqn)
+    let declared = reference
+        .target
+        .as_deref()
+        .and_then(|path| stack.declared(path))
         .ok_or_else(|| format!("{reference} is not declared"))?;
     if declared.resource_type != R::TYPE {
         return Err(format!("{reference} is a {}, not a {}", declared.resource_type, R::TYPE));
@@ -203,9 +203,10 @@ pub fn render_with(
     let declared = match (worker, scripts.as_slice()) {
         (Some(fqn), _) => scripts
             .iter()
+            .copied()
             .find(|d| d.fqn == fqn)
             .ok_or_else(|| format!("the stack declares no Worker {fqn:?}"))?,
-        (None, [only]) => only,
+        (None, [only]) => *only,
         (None, []) => return Err("the stack declares no Worker".into()),
         (None, several) => {
             let names: Vec<&str> = several.iter().map(|d| d.fqn.as_str()).collect();
@@ -360,8 +361,8 @@ pub fn render_with(
         stack.resources().iter().filter(|d| d.resource_type == QueueConsumer::TYPE)
     {
         let consumer: QueueConsumer = props(declared_consumer)?;
-        let by_this_worker = consumer.script.reference().is_some_and(|r| r.fqn == declared.fqn);
-        if !by_this_worker {
+        let script = referenced::<WorkerScript>(stack, &consumer.script)?;
+        if !script.is_some_and(|target| std::ptr::eq(target, declared)) {
             continue;
         }
         let mut entry = json!({ "queue": queue_name(stack, &consumer.queue)? });
@@ -788,14 +789,15 @@ async fn dev(
     let (stage, secrets) = runner.stage(args.stage.as_deref()).await?;
     stage.require_default().map_err(|e| e.to_string())?;
     let secrets = Rc::new(secrets);
-    let store = &runner.state;
-    let choice =
-        store.resolve(args.store.as_deref(), |key| secrets.get(key)).map_err(|e| e.to_string())?;
     let mut stack = Stack::for_dev(stage.clone()).with_secrets(secrets.clone());
     program(&mut stack);
     if !stack.errors().is_empty() {
         return Err(format!("the stack has problems:\n  - {}", stack.errors().join("\n  - ")));
     }
+    stack.check_legacy_layout()?;
+    let store = &runner.state;
+    let choice =
+        store.resolve(args.store.as_deref(), |key| secrets.get(key)).map_err(|e| e.to_string())?;
     if stack.references_other_stages() {
         let keys =
             state_keys(&secrets, &stage, runner.keys.as_deref()).map_err(|e| e.to_string())?;
@@ -1034,6 +1036,34 @@ mod tests {
         let error = dev(&runner, args, &|_| {}, plain_worker).await.unwrap_err();
         assert_eq!(error, "the stack declares no Worker");
         assert!(runner.state.chosen().is_none());
+    }
+
+    #[tokio::test]
+    async fn dev_rejects_typed_siblings_before_opening_referenced_state() {
+        let args = parse(&["--stage", "dev", "--render-only"].map(str::to_owned)).unwrap();
+        let runner = Runner::new("app").without_env().key_wrappers(|_| panic!("opened state"));
+        let program = |stack: &mut Stack| {
+            let url = stack.reference("bank", "prod").output::<String>("url");
+            stack.output("bank", url);
+            stack.add("api", Queue::default());
+            stack.add("api", WorkerScript::new(Module::text("index.js", ""), "2026-11-01"));
+        };
+        let error = dev(&runner, args, &program, plain_worker).await.unwrap_err();
+        assert!(error.contains("requires typed state"), "{error}");
+        assert!(runner.state.chosen().is_none());
+    }
+
+    #[test]
+    fn a_consumer_cannot_name_a_queue_as_its_worker() {
+        let mut stack = Stack::for_dev(StageAddress::in_default("app", "dev").unwrap());
+        let queue = stack.add("jobs", Queue::default());
+        let script =
+            stack.add("api", WorkerScript::new(Module::text("index.js", ""), "2026-11-01"));
+        let mut consumer = QueueConsumer::new(&queue, &script);
+        consumer.script = queue.output("name");
+        stack.add("consumer", consumer);
+        let error = render(&stack, Some("api"), Path::new("/tmp/dev")).unwrap_err();
+        assert!(error.contains("not a Cloudflare.WorkerScript"), "{error}");
     }
 
     #[test]
