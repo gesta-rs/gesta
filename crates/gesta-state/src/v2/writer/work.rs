@@ -119,7 +119,11 @@ fn parts<'a>(path: &'a str, body: &'a Json) -> Result<(Grant, &'a str)> {
         .filter(|id| valid(id))
         .ok_or_else(bad_request)?;
     if grant.operation.as_deref().is_some_and(|id| id != op) {
-        return Err(conflict("recovery_only"));
+        return Err(conflict(if matches!(path, "resume" | "checkpoint") {
+            "wrong_operation"
+        } else {
+            "recovery_only"
+        }));
     }
     Ok((grant, op))
 }

@@ -13,6 +13,8 @@ mod evidence;
 mod gc;
 #[path = "v2_scenarios/initial.rs"]
 mod initial;
+#[path = "v2_scenarios/lease_vectors.rs"]
+mod lease_vectors;
 #[path = "v2_scenarios/lifecycle.rs"]
 mod lifecycle;
 #[path = "v2_scenarios/participants.rs"]
@@ -30,6 +32,8 @@ mod split;
 #[path = "v2_scenarios/store.rs"]
 mod store;
 mod support;
+#[path = "v2_scenarios/terminal_vectors.rs"]
+mod terminal_vectors;
 use gesta_state::http::{LEASE_HEADER, Method, PROTOCOL_HEADER, REQUEST_HEADER, Request, Response};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -354,9 +358,14 @@ impl Schedule {
     }
 }
 
-fn run(name: &str) {
+fn prefix(name: &str, until: &str) -> Schedule {
     let fixture = case(&format!("scenarios/{name}"));
-    let initial = &fixture["input"]["initial"];
+    let steps = fixture["input"]["steps"].as_array().unwrap();
+    let stop = steps.iter().position(|s| s["run"] == until || s["fault"] == until).unwrap();
+    replay(name, &fixture["input"]["initial"], &steps[..stop])
+}
+
+fn replay(name: &str, initial: &Json, steps: &[Json]) -> Schedule {
     let mut schedule = Schedule {
         store: Store::new(initial),
         grant: initial["active"].clone(),
@@ -376,7 +385,7 @@ fn run(name: &str) {
         collection: gc::Collection::default(),
         cleanup: None,
     };
-    for step in fixture["input"]["steps"].as_array().unwrap() {
+    for step in steps {
         eprintln!("{name}: {step}");
         match step["run"].as_str() {
             Some(path @ ("wire/binding-new" | "registry/bootstrap-fresh"))
@@ -399,6 +408,13 @@ fn run(name: &str) {
             None => schedule.fault(step, initial),
         }
     }
+    schedule
+}
+
+fn run(name: &str) {
+    let fixture = case(&format!("scenarios/{name}"));
+    let initial = &fixture["input"]["initial"];
+    let schedule = replay(name, initial, fixture["input"]["steps"].as_array().unwrap());
     assert!(
         schedule.next.is_none()
             && schedule.delayed.is_empty()
