@@ -118,7 +118,10 @@ to the external engine repository. Check for intervening changes before implemen
   and replay against a tree built from 10,000 resources.
 - [ ] Measure a full 10,000-resource deployment, including publication and
   retention costs outside the resource index.
-- [ ] Extend preparation to removals, reductions and partial results with outstanding work.
+- [x] Prepare and publish delete-only operations against the last physical
+  copy. Retire the logical id at final release. Refuse cleanup as deletion.
+- [ ] Extend preparation to mixed changes, cleanup, reductions and partial
+  results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
