@@ -297,6 +297,11 @@ id and returns at most 256 records or 4 MiB of sealed frames. A short page
 can still have a cursor. Stop when `next` is `None`. If the pin expires,
 start over with a new pin and no cursor.
 
+`ResourcePage::unavailable` lists the ids on that page marked by the
+published head or the in-flight dirty set when the reader took the pin.
+You can inspect their sealed records, but their outputs are historical.
+Recheck the current stage before using any output in a new plan.
+
 Two pins of the same revision can see different dirty producers.
 `Registry::pinned_dirty` returns up to 256 resource ids from the pin's dirty
 set. Resume after the last id. Clearing the live set does not change the page
