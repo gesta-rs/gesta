@@ -144,12 +144,16 @@ pub(super) fn save(sql: &impl Sql, lease: &Lease) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn initialize_work(sql: &impl Sql, stage: &str) -> Result<()> {
-    let head = json!({
+pub(super) fn empty_head(stage: &str) -> serde_json::Value {
+    json!({
         "deployment":0, "ownership_epoch":0, "revision":0,
         "roots":{"availability":null,"evidence":null,"ownership":null,"resources":null},
         "stage":stage
-    });
+    })
+}
+
+pub(super) fn initialize_work(sql: &impl Sql, stage: &str) -> Result<()> {
+    let head = empty_head(stage);
     let id = digest(&serde_json::to_vec(&head).map_err(|_| corrupt())?);
     sql.exec(
         "INSERT INTO v2_writer_work(stage, head) VALUES (?1, ?2)",

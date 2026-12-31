@@ -11,20 +11,28 @@ use std::borrow::Cow;
 
 pub(in crate::v2) const CHECK: &str = "/internal/check-writer";
 
+fn recovery(path: &str) -> Option<(&str, &str)> {
+    let (op, suffix) = path.strip_prefix("operations/")?.split_once("/recover/")?;
+    valid(op).then_some((op, suffix))
+}
+
 pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
     let (stage, path) = req.path.strip_prefix("/v2/stages/")?.split_once('/')?;
     (req.method == Method::Post
-        && matches!(
-            path,
-            "open"
-                | "staging"
-                | "capacity/begin"
-                | "capacity/reserve"
-                | "capacity/resume"
-                | "freeze-plan"
-                | "admit-bounds"
-                | "owners/reserve"
-        ))
+        && (recovery(path).is_some()
+            || matches!(
+                path,
+                "open"
+                    | "dirty"
+                    | "journal"
+                    | "staging"
+                    | "capacity/begin"
+                    | "capacity/reserve"
+                    | "capacity/resume"
+                    | "freeze-plan"
+                    | "admit-bounds"
+                    | "owners/reserve"
+            )))
     .then_some((stage, path))
 }
 
@@ -69,11 +77,17 @@ pub(super) fn valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
 }
 
-fn parts(body: &Json) -> Result<(Grant, &str)> {
+fn parts<'a>(path: &'a str, body: &'a Json) -> Result<(Grant, &'a str)> {
     let raw = body.get("grant").ok_or_else(bad_request)?;
     let grant = Grant::deserialize(raw).map_err(|_| bad_request())?;
     if &serde_json::json!(grant) != raw {
         return Err(bad_request());
+    }
+    if let Some((op, _)) = recovery(path) {
+        if grant.operation.as_deref().is_some_and(|id| id != op) {
+            return Err(conflict("wrong_operation"));
+        }
+        return Ok((grant, op));
     }
     let op = body
         .get("operation")
@@ -91,11 +105,14 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
         return Ok(Routed { request: Cow::Borrowed(req), work: None });
     };
     let request = unique(req, REQUEST_HEADER).filter(|id| valid(id)).ok_or_else(bad_request)?;
-    if !valid(stage) || !req.query.is_empty() {
+    if !valid(stage) || (!req.query.is_empty() && !matches!(recovery(path), Some((_, "journal")))) {
         return Err(bad_request());
     }
-    let limit =
-        if path == "staging" { (crate::MAX_VALUE_BYTES * 8).div_ceil(6) + 4096 } else { 65536 };
+    let limit = if matches!(path, "staging" | "journal") {
+        (crate::MAX_VALUE_BYTES * 8).div_ceil(6) + 4096
+    } else {
+        65536
+    };
     if req.body.len() > limit {
         return Err(refuse(413, "too_large"));
     }
@@ -103,7 +120,7 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     if serde_json::to_vec(&body).map_err(|_| bad_request())? != req.body {
         return Err(bad_request());
     }
-    let (grant, _) = parts(&body)?;
+    let (grant, _) = parts(path, &body)?;
     if grant.fence.stage != stage {
         return Err(conflict("grant_mismatch"));
     }
@@ -111,8 +128,15 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
         return Err(refuse(400, "lease_mismatch"));
     }
     let gate = Request::new(Method::Post, CHECK).json(&grant);
-    let work =
-        Work { path: path.into(), request: request.into(), fingerprint: digest(&req.body), body };
+    let mut path = path.to_owned();
+    if !req.query.is_empty() {
+        let target = req.target();
+        if target.len() > 1024 {
+            return Err(bad_request());
+        }
+        path.push_str(target.strip_prefix(&req.path).ok_or_else(bad_request)?);
+    }
+    let work = Work { path, request: request.into(), fingerprint: digest(&req.body), body };
     Ok(Routed { request: Cow::Owned(gate), work: Some(work) })
 }
 
@@ -130,10 +154,13 @@ pub(super) fn check(sql: &impl Sql, req: &Request, now: u64) -> Result<Response>
 }
 
 pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Result<Response> {
-    let (grant, operation) = parts(&work.body)?;
+    let (grant, operation) = parts(&work.path, &work.body)?;
     let stage = &grant.fence.stage;
     storage::stage(sql, locator, stage, &grant.fence.store)?;
     storage::required(sql, stage)?.check(&grant, now)?;
+    if let Some((op, suffix)) = recovery(&work.path) {
+        return super::recovery::read(sql, &grant, op, suffix, &work.body);
+    }
     sql.exec("CREATE TABLE IF NOT EXISTS v2_work_requests (request TEXT PRIMARY KEY NOT NULL, operation TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, response BLOB)",&[])?;
     let request = Value::text(&work.request);
     let prior = sql
@@ -158,6 +185,8 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     }
     let reply = match work.path.as_str() {
         "open" => operation::open(sql, &grant, &work.body)?,
+        "dirty" => super::dirty::mark(sql, &grant, &work.body)?,
+        "journal" => super::journal::record(sql, &grant, &work.body)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,
         "owners/reserve" => super::claim::reserve(sql, &grant, &work.body)?,
         path => capacity::handle(sql, &grant, path, &work.body)?,

@@ -190,6 +190,104 @@ fn a_lost_claim_acknowledgement_can_be_recovered_but_not_reassigned() {
     denied(server.serve(&changed), "recovery_only");
 }
 
+fn dirty() -> (Server, Json) {
+    let (server, grant) = frozen();
+    check(&server, "admit-plan", Some(&grant));
+    denied(server.serve(&request("first-mark", Some(&grant))), "stale_owner");
+    check(&server, "reserve-owner", Some(&grant));
+    let mark = request("first-mark", Some(&grant));
+    denied(
+        server.serve(&change(mark.clone(), 920, |body| body["root"] = json!("a".repeat(64)))),
+        "stale_dirty",
+    );
+    let receipt = check(&server, "first-mark", Some(&grant));
+    assert_eq!(server.serve(&change(mark.clone(), 921, |_| {})), Response::json(200, &receipt));
+    denied(
+        server.serve(&change(mark, 922, |body| body["expected_generation"] = json!(1))),
+        "stale_dirty",
+    );
+    (server, grant)
+}
+
+fn read_recovery(server: &Server, grant: &Json, suffix: &str, mut body: Json) -> Json {
+    let mut req = request("read-create", Some(grant));
+    req.path = format!("{}/recover/{suffix}", req.path.split_once("/recover/").unwrap().0);
+    body["grant"] = grant.clone();
+    let response = server.serve(&req.json(&body));
+    let result: Json = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response.status, 200, "{suffix}: {result:?}");
+    result
+}
+
+#[test]
+fn a_successor_recovers_the_pinned_intent_and_settles_the_exact_pending_version() {
+    let (server, grant) = dirty();
+    check(&server, "record-create", Some(&grant));
+    server.set_now(61000);
+    let takeover = server.serve(&request("takeover", None));
+    let body: Json = serde_json::from_slice(&takeover.body).unwrap();
+    let next = &body["grant"];
+    assert_eq!(next["mode"], "recovery_only");
+    let header = read_recovery(&server, next, "header", json!({}));
+    assert_eq!(header["dirty"], case("first-mark")["expect"]["ok"]["body"]);
+    let plan = read_recovery(
+        &server,
+        next,
+        "plan",
+        json!({"after":null,"limit":1,"root":header["plan_root"]}),
+    );
+    assert_eq!(plan["next"], Json::Null);
+    let dispatch = &case("record-create")["input"]["request"]["body"]["dispatch"];
+    assert_eq!(&plan["entries"][0]["key"], dispatch);
+    let intent = read_recovery(
+        &server,
+        next,
+        "intent",
+        json!({"dispatch":dispatch,"root":header["plan_root"]}),
+    );
+    assert_eq!(intent["entry"], plan["entries"][0]);
+    assert_eq!(
+        intent["record"],
+        case("put-first-deploy-race-approved-intent")["input"]["request"]["body"]["bytes"]
+    );
+    let pending = check(&server, "read-create", Some(next));
+    let page = read_recovery(&server, next, "journal", json!({"root":header["journal_root"]}));
+    assert_eq!(page, json!({"entries":[pending["entry"]],"next":null}));
+    let wrong = change(request("read-create", Some(next)), 925, |body| {
+        body["root"] = header["plan_root"].clone()
+    });
+    denied(server.serve(&wrong), "wrong_kind");
+    let observed = request("record-create-observed", Some(next));
+    denied(
+        server.serve(&change(observed, 926, |body| body["expected"] = Json::Null)),
+        "stale_journal",
+    );
+    check(&server, "record-create-observed", Some(next));
+    denied(server.serve(&request("read-create", Some(next))), "not_reachable");
+    let stale = change(request("record-create", Some(next)), 927, |_| {});
+    denied(server.serve(&stale), "stale_journal");
+}
+
+#[test]
+fn competing_outcomes_cannot_overwrite_a_completed_dispatch() {
+    let (server, grant) = dirty();
+    check(&server, "record-create", Some(&grant));
+    let observed = request("record-create-observed", Some(&grant));
+    let late = change(observed.clone(), 928, |b| {
+        b["outcome"] = json!("failed");
+        b["record"] = json!("YWJj")
+    });
+    let mut q = server.queue().unwrap();
+    assert!(q.send(1, late));
+    assert_eq!(q.step(1), Some(Barrier::After));
+    assert_eq!(q.step(1), Some(Barrier::Before));
+    let installed = check(&server, "record-create-observed", Some(&grant));
+    assert_eq!(q.step(1), Some(Barrier::After));
+    assert_eq!(q.step(1), Some(Barrier::Reply));
+    denied(q.receive(1).unwrap(), "stale_journal");
+    assert_eq!(server.serve(&change(observed, 929, |_| {})), Response::json(200, &installed));
+}
+
 #[test]
 fn a_delayed_stage_request_cannot_cross_a_takeover() {
     let (server, grant) = start();

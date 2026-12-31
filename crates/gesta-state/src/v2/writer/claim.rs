@@ -39,6 +39,16 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
         &[],
     )?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_retired(resource TEXT PRIMARY KEY NOT NULL, operation TEXT NOT NULL)",&[])?;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_replacements(operation TEXT NOT NULL,resource TEXT PRIMARY KEY NOT NULL,instance TEXT UNIQUE NOT NULL,confirmed INTEGER NOT NULL)",&[])?;
+    Ok(())
+}
+
+pub(super) fn replacement(sql: &impl Sql, op: &str, resource: &str, instance: &str) -> Result<()> {
+    schema(sql)?;
+    if sql.query("SELECT 1 FROM v2_replacements WHERE operation=?1 AND resource=?2 AND instance=?3 AND confirmed=1",
+        &[Value::text(op),Value::text(resource),Value::text(instance)])?.is_empty(){
+        return Err(conflict("stale_owner"));
+    }
     Ok(())
 }
 

@@ -3,7 +3,10 @@
 
 mod capacity;
 mod claim;
+mod dirty;
+mod journal;
 mod operation;
+mod recovery;
 mod work;
 pub use work::{Routed, routed};
 mod registry;

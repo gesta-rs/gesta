@@ -356,6 +356,11 @@ pub(super) fn participant(
 
 pub(super) use ledger::charge_upload;
 
+pub(super) fn journal_limit(sql: &impl Sql, grant: &Grant, op: &str) -> Result<u64> {
+    let debit = ledger::load(sql, grant, op)?.ok_or_else(|| conflict("missing_charge"))?;
+    Ok(debit.quote.bounds.provider_outcomes)
+}
+
 pub(super) fn require_admitted(sql: &impl Sql, grant: &Grant, op: &str) -> Result<()> {
     let debit = ledger::load(sql, grant, op)?.ok_or_else(|| conflict("missing_charge"))?;
     let summary = debit.summary.as_ref().ok_or_else(|| conflict("bounds_pending"))?;
