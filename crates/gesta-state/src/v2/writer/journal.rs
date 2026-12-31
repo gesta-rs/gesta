@@ -241,6 +241,7 @@ pub(super) fn record(
         "predecessor":predecessor,"outcome":outcome,"version":version,"length":length});
     // Only rollback errors may follow the immutable admission.
     Objects::open(sql, &grant.fence.stage)?.put("journal", &version, bytes)?;
+    super::reclaim::journal(sql, &grant.fence.stage, op, &version)?;
     sql.exec(
         "INSERT INTO v2_journal_versions(operation,version,length) VALUES (?1,?2,?3)",
         &[Value::text(op), Value::text(&version), Value::int(length)],

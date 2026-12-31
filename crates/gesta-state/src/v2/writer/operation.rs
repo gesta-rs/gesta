@@ -183,6 +183,7 @@ pub(super) fn open(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respons
     {
         return Err(corrupt().into());
     }
+    super::reclaim::open(sql, stage, operation, predecessor)?;
     Ok(Response::json(200, &header))
 }
 
@@ -262,6 +263,7 @@ pub(super) fn save(sql: &impl Sql, header: &Json) -> Result<()> {
 }
 
 pub(super) fn free(sql: &impl Sql, stage: &str, op: &str) -> Result<()> {
+    super::reclaim::finish(sql, stage, op)?;
     if sql.query("UPDATE v2_operations SET operation=NULL,opening=NULL,header=NULL,free=?3 WHERE stage=?1 AND operation=?2 AND free=0 RETURNING 1",
         &[Value::text(stage),Value::text(op),Value::int(OPENING_BYTES)])?.is_empty(){return Err(corrupt().into())}
     Ok(())
@@ -304,5 +306,6 @@ pub(super) fn staging(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Resp
         }
         Ok(())
     })?;
+    crate::v2::objects::retention::hold(sql, stage, "work", operation, kind, id, None)?;
     Ok(Response::json(200, &json!({"id":id, "kind":kind})))
 }

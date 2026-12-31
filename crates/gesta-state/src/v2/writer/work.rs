@@ -228,6 +228,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     if let Some((op, suffix)) = recovery(&work.path) {
         return super::recovery::read(sql, &grant, op, suffix, &work.body);
     }
+    super::reclaim::maintain(sql, stage, now, 8)?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_work_requests (request TEXT PRIMARY KEY NOT NULL, operation TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, response BLOB)",&[])?;
     let request = Value::text(&work.request);
     let prior = sql

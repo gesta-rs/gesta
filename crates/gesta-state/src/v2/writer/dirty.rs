@@ -8,7 +8,7 @@ fn corrupt() -> SqlError {
 }
 
 pub(super) fn schema(sql: &impl Sql) -> Result<()> {
-    sql.exec("CREATE TABLE IF NOT EXISTS v2_dirty_members(operation TEXT NOT NULL,resource TEXT NOT NULL,PRIMARY KEY(operation,resource))",&[])?;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_dirty_members(operation TEXT NOT NULL,resource TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(operation,resource))",&[])?;
     Ok(())
 }
 
@@ -115,8 +115,8 @@ pub(super) fn mark(
     if sql.query("UPDATE v2_dirty SET generation=?2,root=?3 WHERE stage=?1 AND generation=?4 RETURNING generation",&[Value::text(&grant.fence.stage),Value::int(next),value,Value::int(generation)])?.is_empty(){return Err(stale())}
     for id in inserts {
         sql.exec(
-            "INSERT INTO v2_dirty_members(operation,resource) VALUES (?1,?2)",
-            &[Value::text(operation), Value::text(id)],
+            "INSERT INTO v2_dirty_members(operation,resource,generation) VALUES (?1,?2,?3)",
+            &[Value::text(operation), Value::text(id), Value::int(next)],
         )?;
     }
     if !retained.is_empty() {

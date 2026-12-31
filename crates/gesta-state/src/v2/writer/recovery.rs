@@ -109,6 +109,16 @@ pub(super) fn read(
         fields(body, &["after", "limit", "root"])?;
         let pinned = match publication::result(sql, operation)? {
             Some(Receipt::Publication { manifest, .. }) => {
+                if let Some(audit) = reclaim::audit(sql, operation)? {
+                    if audit.get("stage").and_then(Json::as_str) != Some(stage.as_str())
+                        || audit.get("operation").and_then(Json::as_str) != Some(operation)
+                        || audit.get("manifest").and_then(Json::as_str) != Some(manifest.as_str())
+                    {
+                        return Err(corrupt().into());
+                    }
+                    root(&audit, body, "obligations_root")?;
+                    return page::obligations(sql, operation, body);
+                }
                 let (ck, prepared) = checkpoint::load(sql, operation)?;
                 if prepared.get("stage").and_then(Json::as_str) != Some(stage.as_str())
                     || prepared.get("operation").and_then(Json::as_str) != Some(operation)

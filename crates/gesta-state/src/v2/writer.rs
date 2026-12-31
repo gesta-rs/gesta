@@ -11,6 +11,7 @@ mod obligations;
 mod operation;
 mod publication;
 mod read_pin;
+pub mod reclaim;
 mod recovery;
 mod resolution;
 mod shadow;

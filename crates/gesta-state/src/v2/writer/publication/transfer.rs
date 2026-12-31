@@ -102,6 +102,7 @@ fn pin_retained(sql: &impl Sql, ck: &Json, disposition: &Json) -> Result<()> {
         &[Value::text(stage),Value::text(id),Value::text(version),Value::int(length),storage::encode(disposition)?])?.is_empty(){
         return Err(corrupt().into());
     }
+    super::super::reclaim::retain(sql, stage, id, version)?;
     Ok(())
 }
 

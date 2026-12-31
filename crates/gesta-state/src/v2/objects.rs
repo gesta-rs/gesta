@@ -3,6 +3,7 @@
 
 mod metadata;
 mod paths;
+pub(crate) mod retention;
 mod storage;
 
 use crate::MAX_VALUE_BYTES;
@@ -161,6 +162,7 @@ impl<'a, S: Sql> Objects<'a, S> {
             self.project(kind, id, node)?;
         }
         self.insert(kind, id, bytes, summary)?;
+        self.link(kind, id, projection).map_err(Error::Sql)?;
         Ok(())
     }
 

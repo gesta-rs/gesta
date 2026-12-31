@@ -193,6 +193,7 @@ fn pin(sql: &impl Sql, m: &Message, s: &Sample, filter: &str, now: u64) -> Resul
         "INSERT INTO v2_read_pins(stage,id,expires,sample,pin) VALUES(?1,?2,?3,?4,?5)",
         &[key, Value::text(&m.id), Value::int(expires), storage::encode(s)?, storage::encode(&p)?],
     )?;
+    reclaim::pin(sql, stage, &m.id, &id, expires)?;
     Ok(m.forward(None, Read::Check(s.clone())))
 }
 
@@ -232,6 +233,13 @@ pub(super) fn step(
         return Err(corrupt().into());
     };
     if matches!(m.read, Read::Release) {
+        let pin: Json = storage::decode(pin)?;
+        reclaim::unpin(
+            sql,
+            &m.stage,
+            &m.id,
+            pin.get("head").and_then(Json::as_str).ok_or_else(corrupt)?,
+        )?;
         sql.exec(
             "UPDATE v2_read_pins SET released=1 WHERE stage=?1 AND id=?2 AND released=0",
             &key,

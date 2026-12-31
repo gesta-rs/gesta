@@ -123,8 +123,7 @@ fn finish(sql: &impl Sql, grant: &Grant, op: &str, header: &Json) -> Result<Resp
         "INSERT INTO v2_results(operation,receipt) VALUES(?1,?2)",
         &[Value::text(op), bytes.clone()],
     )?;
-    sql.exec("UPDATE v2_writer_work SET receipt=?2 WHERE stage=?1", &[key.clone(), bytes])?;
-    sql.exec("DELETE FROM v2_uploads WHERE stage=?1 AND operation=?2", &[key, Value::text(op)])?;
+    sql.exec("UPDATE v2_writer_work SET receipt=?2 WHERE stage=?1", &[key, bytes])?;
     operation::free(sql, stage, op)?;
     if grant.mode == Mode::Active {
         storage::settle(sql, stage)?;
@@ -161,10 +160,15 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> 
         {
             return Err(conflict("stale_plan"));
         }
-        if let Some(id) = body.get("manifest")
-            && *id != checkpoint::id(&checkpoint::load(sql, op)?.1)?
-        {
-            return Err(conflict("manifest_mismatch"));
+        if let Some(id) = body.get("manifest") {
+            let hash = if let Some(audit) = reclaim::audit(sql, op)? {
+                audit.get("manifest").and_then(Json::as_str).ok_or_else(corrupt)?.to_owned()
+            } else {
+                checkpoint::id(&checkpoint::load(sql, op)?.1)?
+            };
+            if *id != hash {
+                return Err(conflict("manifest_mismatch"));
+            }
         }
         return completed(grant, r);
     }

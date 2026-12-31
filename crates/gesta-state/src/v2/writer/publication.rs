@@ -80,6 +80,21 @@ fn completed(grant: &Grant, receipt: Receipt, manifest: &Json) -> Result<Respons
     Ok(send(None, Action::Promote { grant: grant.clone(), receipt, local_head }))
 }
 
+fn replay(sql: &impl Sql, grant: &Grant, op: &str, receipt: Receipt) -> Result<Response> {
+    if let Some(audit) = reclaim::audit(sql, op)? {
+        if !receipt.matches(grant) {
+            return Err(conflict("wrong_operation"));
+        }
+        if !matches!(&receipt,Receipt::Publication{manifest,..} if audit.get("manifest").and_then(Json::as_str)==Some(manifest.as_str()))
+        {
+            return Err(corrupt().into());
+        }
+        let local_head = audit.get("local_head").ok_or_else(corrupt)?.as_str().map(str::to_owned);
+        return Ok(send(None, Action::Promote { grant: grant.clone(), receipt, local_head }));
+    }
+    completed(grant, receipt, &checkpoint::load(sql, op)?.1)
+}
+
 pub(super) fn handle(
     sql: &impl Sql,
     grant: &Grant,
@@ -99,7 +114,7 @@ pub(super) fn handle(
             return Err(conflict("manifest_mismatch"));
         }
         if grant.mode == Mode::RecoveryOnly && path == "resume" {
-            return completed(grant, r, &checkpoint::load(sql, op)?.1);
+            return replay(sql, grant, op, r);
         }
         return Ok(Response::json(200, &r));
     }

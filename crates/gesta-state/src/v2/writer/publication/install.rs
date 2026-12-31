@@ -16,6 +16,12 @@ fn swap(sql: &impl Sql, m: &Json, next_epoch: u64) -> Result<()> {
         Value::int(next_epoch),
     ];
     if sql.query("UPDATE v2_writer_work SET head=?5,ownership_epoch=?6 WHERE stage=?1 AND pending=?2 AND head=?3 AND ownership_epoch=?4 RETURNING 1",&args)?.is_empty(){return Err(conflict("stale_plan"))}
+    reclaim::swap(
+        sql,
+        args[0].as_str().ok_or_else(corrupt)?,
+        args[2].as_str().ok_or_else(corrupt)?,
+        args[4].as_str().ok_or_else(corrupt)?,
+    )?;
     Ok(())
 }
 
@@ -65,7 +71,7 @@ pub(super) fn local(
 pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Result<Response> {
     if let Some(r) = result(sql, op)? {
         if grant.mode == Mode::RecoveryOnly {
-            return completed(grant, r, &checkpoint::load(sql, op)?.1);
+            return replay(sql, grant, op, r);
         }
         return Ok(Response::json(200, &r));
     }
