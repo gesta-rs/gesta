@@ -524,6 +524,170 @@ fn a_lost_index_credit_and_delayed_promotion_confirmation_survive_another_takeov
     assert_eq!(server.serve(&release), Response::json(200, &json!({"released":true})));
 }
 
+fn partial(chain: bool) -> (Server, Json) {
+    let (server, grant) = start();
+    for name in [
+        "partial-open",
+        "reserve-capacity",
+        "put-partial-deployment-approved-intent",
+        "put-partial-deployment-approved-intent-2",
+        "put-partial-deployment-approved-intent-3",
+        "put-partial-deployment-approved-intent-4",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    let plan = request("put-partial-deployment-plan", Some(&grant));
+    let mut body: Json = serde_json::from_slice(&plan.body).unwrap();
+    if chain {
+        body["object"]["entries"][0]["value"]["requires"] =
+            body["object"]["entries"][3]["key"].clone();
+        body["id"] =
+            json!(gesta_state::v2::objects::digest(&serde_json::to_vec(&body["object"]).unwrap()));
+    }
+    assert_eq!(server.serve(&plan.json(&body)).status, 200);
+    for (id, name) in [(10000, "partial-freeze"), (10001, "admit-plan")] {
+        let req = change(request(name, Some(&grant)), id, |b| b["plan_root"] = body["id"].clone());
+        assert_eq!(server.serve(&req).status, 200, "{name}");
+    }
+    check(&server, "reserve-owner", Some(&grant));
+    for (index, name, instance) in
+        [(1, "peer", "cccccccccccccccc"), (2, "refused", "dddddddddddddddd")]
+    {
+        let start = case(&format!("record-multi-start-{index}"));
+        let reserve = change(request("reserve-owner", Some(&grant)), 10001 + index, |b| {
+            b["key"]["name"] = json!(name);
+            b["instance"] = json!(instance);
+            b["resource"] = start["input"]["request"]["body"]["resource"].clone();
+        });
+        assert_eq!(server.serve(&reserve).status, 200);
+    }
+    check(&server, "partial-mark", Some(&grant));
+    for step in ["start", "end"] {
+        for i in usize::from(chain)..3 {
+            check(&server, &format!("record-multi-{step}-{i}"), Some(&grant));
+        }
+    }
+    server.set_now(61000);
+    let mut takeover: Json =
+        serde_json::from_slice(&server.serve(&request("takeover", None)).body).unwrap();
+    (server, takeover["grant"].take())
+}
+
+#[test]
+fn partial_obligations_follow_the_live_journal_through_publication_and_release() {
+    let (server, grant) = partial(false);
+    let before = check(&server, "recover-pre-obligations", Some(&grant));
+    let proposal = request("recovery-obligations", Some(&grant));
+    for i in 0..3 {
+        let omitted = change(proposal.clone(), 10010 + i, |b| {
+            b["entries"].as_array_mut().unwrap().remove(i as usize);
+        });
+        denied(server.serve(&omitted), "incomplete");
+    }
+    let wrong = change(proposal.clone(), 10013, |b| {
+        b["entries"][0]["value"]["dispatch"] = b["entries"][1]["value"]["dispatch"].clone()
+    });
+    denied(server.serve(&wrong), "incomplete");
+    let invented = change(proposal, 10014, |b| {
+        b["entries"][0]["value"] = json!({"dispatch":null,"reason":"blocked"})
+    });
+    denied(server.serve(&invented), "incomplete");
+    assert_eq!(before, check(&server, "recover-pre-obligations", Some(&grant)));
+    let root = check(&server, "recovery-obligations", Some(&grant));
+    check(&server, "recovery-obligations", Some(&grant));
+    let mut header = before;
+    header["obligations_root"] = root["root"].clone();
+    header["resolution_root"] =
+        case("partial-checkpoint")["input"]["request"]["body"]["checkpoint"]["resolution_root"]
+            .clone();
+    assert_eq!(read_recovery(&server, &grant, "header", json!({})), header);
+    for name in [
+        "recover-obligations-0",
+        "recover-obligations-1",
+        "record-multi-resolved",
+        "stale-expected_root",
+        "stale-expected_journal",
+        "stale-phase",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    let settled = check(&server, "settle-obligations", Some(&grant));
+    denied(server.serve(&request("recover-obligations-0", Some(&grant))), "not_reachable");
+    let expected = case("settle-obligations")["input"]["request"]["body"]["entries"].clone();
+    let page = json!({"after":null,"limit":2,"root":settled["root"]});
+    assert_eq!(
+        read_recovery(&server, &grant, "obligations", page.clone()),
+        json!({"entries":expected,"next":null})
+    );
+    for name in [
+        "put-first-deploy-race-resource",
+        "put-partial-deployment-resource",
+        "put-partial-deployment-resources",
+        "put-partial-deployment-ownership",
+        "put-partial-deployment-availability",
+        "put-first-deploy-race-owner-delta",
+        "put-partial-deployment-owner-delta",
+        "put-partial-deployment-owner-delta-2",
+        "put-partial-deployment-inventory",
+        "put-first-deploy-race-evidence",
+        "put-partial-deployment-evidence",
+        "put-partial-deployment-evidence-index",
+        "put-partial-deployment-head",
+        "put-partial-deployment-affected",
+        "partial-checkpoint",
+        "partial-prepare",
+        "partial-verify-0",
+        "partial-verify-1",
+        "partial-verify-2",
+        "partial-decide",
+        "partial-resume",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    let active = active(&grant);
+    let closed = change(request("settle-obligations", Some(&active)), 10015, |b| {
+        b["phase"] = json!("completed");
+        b["expected_root"] = settled["root"].clone();
+    });
+    denied(server.serve(&closed), "invalid_phase");
+    check(&server, "partial-release", Some(&active));
+    check(&server, "partial-result", None);
+    denied(server.serve(&request("recover-obligations-0", Some(&active))), "not_reachable");
+    let bad_limit = change(request("recover-obligations-0", Some(&active)), 10016, |b| {
+        b["root"] = settled["root"].clone();
+        b["limit"] = json!(257);
+    });
+    assert_eq!(server.serve(&bad_limit), Response::json(400, &json!({"error":"invalid_limit"})));
+    assert_eq!(
+        read_recovery(&server, &active, "obligations", page),
+        json!({"entries":expected,"next":null})
+    );
+}
+
+#[test]
+fn obligations_include_every_transitively_blocked_dispatch_even_in_reverse_id_order() {
+    let (server, grant) = partial(true);
+    let header = read_recovery(&server, &grant, "header", json!({}));
+    let short = change(request("recovery-obligations", Some(&grant)), 10020, |b| {
+        b["expected_journal"] = header["journal_root"].clone()
+    });
+    denied(server.serve(&short), "incomplete");
+    let complete = change(short, 10021, |b| {
+        let key = case("record-multi-start-0")["input"]["request"]["body"]["resource"].clone();
+        b["entries"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"key":key,"value":{"dispatch":null,"reason":"blocked"}}));
+    });
+    let response = server.serve(&complete);
+    assert_eq!(response.status, 200);
+    let entries = serde_json::from_slice::<Json>(&complete.body).unwrap()["entries"].take();
+    let root = gesta_state::v2::objects::digest(
+        &serde_json::to_vec(&json!({"entries":entries,"kind":"leaf"})).unwrap(),
+    );
+    assert_eq!(response, Response::json(200, &json!({"root":root})));
+}
+
 #[test]
 fn a_delayed_stage_request_cannot_cross_a_takeover() {
     let (server, grant) = start();

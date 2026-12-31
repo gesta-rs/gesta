@@ -136,7 +136,16 @@ pub(super) fn journal(sql: &impl Sql, op: &str, resource: &str) -> Result<Json> 
     )
 }
 
-pub(super) fn resolutions(sql: &impl Sql, op: &str) -> Result<Json> {
+pub(in super::super) fn obligations_root(entries: &[Json]) -> Result<Json> {
+    let mut index = Index::default();
+    for entry in entries {
+        let key = entry["key"].as_str().ok_or_else(corrupt)?;
+        index.push(key, &entry["value"].to_string())?;
+    }
+    index.finish()
+}
+
+pub(in super::super) fn resolutions(sql: &impl Sql, op: &str) -> Result<Json> {
     scan(
         sql,
         "SELECT dispatch,entry FROM v2_resolutions WHERE operation=?1 AND dispatch>?2

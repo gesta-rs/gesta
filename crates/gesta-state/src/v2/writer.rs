@@ -6,6 +6,7 @@ mod checkpoint;
 mod claim;
 mod dirty;
 mod journal;
+mod obligations;
 mod operation;
 mod publication;
 mod recovery;

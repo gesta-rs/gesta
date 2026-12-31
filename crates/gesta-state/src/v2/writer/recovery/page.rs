@@ -107,6 +107,22 @@ pub(super) fn plan(sql: &impl Sql, stage: &str, operation: &str, body: &Json) ->
     page(rows, limit, plan_entry, |last| Ok(id(&last["key"])?.into()))
 }
 
+pub(super) fn obligations(sql: &impl Sql, operation: &str, body: &Json) -> Result<Response> {
+    let limit = limit(body["limit"].as_u64())?;
+    let after = if body["after"].is_null() { "" } else { id(&body["after"])? };
+    let rows = sql.query(
+        "SELECT entry FROM v2_obligations WHERE operation=?1 AND resource>?2
+         ORDER BY resource LIMIT ?3",
+        &[Value::text(operation), Value::text(after), Value::int(limit as u64 + 1)],
+    )?;
+    page(rows, limit, decode_entry, |last| Ok(id(&last["key"])?.into()))
+}
+
+fn decode_entry(row: &[Value]) -> Result<Json> {
+    let [Value::Text(entry)] = row else { return Err(corrupt().into()) };
+    Ok(serde_json::from_str(entry).map_err(|_| corrupt())?)
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor<'a> {
@@ -179,13 +195,7 @@ pub(super) fn journal(
             Value::int(limit as u64 + 1),
         ],
     )?;
-    page(
-        rows,
-        limit,
-        |row| {
-            let [Value::Text(entry)] = row else { return Err(corrupt().into()) };
-            Ok(serde_json::from_str(entry).map_err(|_| corrupt())?)
-        },
-        |last| Cursor { after: [id(&last["resource"])?, id(&last["dispatch"])?], root }.encode(),
-    )
+    page(rows, limit, decode_entry, |last| {
+        Cursor { after: [id(&last["resource"])?, id(&last["dispatch"])?], root }.encode()
+    })
 }

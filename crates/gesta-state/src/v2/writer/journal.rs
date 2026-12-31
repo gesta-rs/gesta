@@ -9,7 +9,7 @@ use crate::v2::objects::{Objects, digest};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value as Json;
 
-pub(super) use index::root;
+pub(super) use index::{obligations_root, resolutions, root};
 
 fn corrupt() -> SqlError {
     SqlError("invalid stage journal".into())
@@ -229,6 +229,9 @@ pub(super) fn record(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respo
             &[Value::text(op), Value::text(dispatch), Value::Text(resolution.to_string())],
         )?;
         *header.get_mut("resolution_root").ok_or_else(corrupt)? = index::resolutions(sql, op)?;
+    }
+    if matches!(outcome, "unknown" | "failed") {
+        *header.get_mut("phase").ok_or_else(corrupt)? = json!("recovering");
     }
     *header.get_mut("journal_root").ok_or_else(corrupt)? = index::journal(sql, op, resource)?;
     operation::save(sql, &header)?;

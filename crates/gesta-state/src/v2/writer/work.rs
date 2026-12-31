@@ -25,6 +25,7 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                 "open"
                     | "dirty"
                     | "journal"
+                    | "obligations"
                     | "checkpoint"
                     | "prepare"
                     | "verify"
@@ -220,6 +221,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         "verify" => super::verify::advance(sql, &grant, &work.body)?,
         "dirty" => super::dirty::mark(sql, &grant, &work.body)?,
         "journal" => super::journal::record(sql, &grant, &work.body)?,
+        "obligations" => super::obligations::replace(sql, &grant, &work.body)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,
         "owners/reserve" => super::claim::reserve(sql, &grant, &work.body)?,
         path => capacity::handle(sql, &grant, path, &work.body)?,

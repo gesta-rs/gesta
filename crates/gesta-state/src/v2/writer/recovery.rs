@@ -1,4 +1,5 @@
-//! Read only the pending operation's pinned roots and their stage-local projections.
+//! Read pinned operation roots and their stage-local projections. A published
+//! checkpoint keeps its remaining obligations reachable after capacity release.
 
 mod page;
 
@@ -103,8 +104,28 @@ pub(super) fn read(
     suffix: &str,
     body: &Json,
 ) -> Result<Response> {
-    let header = operation::load(sql, grant, operation)?;
     let stage = &grant.fence.stage;
+    if suffix == "obligations" {
+        fields(body, &["after", "limit", "root"])?;
+        let pinned = match publication::result(sql, operation)? {
+            Some(Receipt::Publication { manifest, .. }) => {
+                let (ck, prepared) = checkpoint::load(sql, operation)?;
+                if prepared.get("stage").and_then(Json::as_str) != Some(stage.as_str())
+                    || prepared.get("operation").and_then(Json::as_str) != Some(operation)
+                    || checkpoint::id(&prepared)? != manifest
+                    || prepared.get("checkpoint").and_then(Json::as_str)
+                        != Some(checkpoint::id(&ck)?.as_str())
+                {
+                    return Err(corrupt().into());
+                }
+                ck
+            }
+            _ => operation::load(sql, grant, operation)?,
+        };
+        root(&pinned, body, "obligations_root")?;
+        return page::obligations(sql, operation, body);
+    }
+    let header = operation::load(sql, grant, operation)?;
     match suffix {
         "header" => {
             fields(body, &[])?;
