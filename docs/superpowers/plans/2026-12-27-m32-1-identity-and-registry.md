@@ -138,6 +138,9 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Return unavailable resource ids on each pinned page. Combine published
   marks with the pinned dirty set. Check partial publication and a dirty
   reader that outlives a successful replacement.
+- [x] Recover terminal obligations by operation id without the original
+  frozen plan. Resume a page across capacity release and a new writer.
+  Refuse reads under another operation's recovery grant.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
