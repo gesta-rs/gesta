@@ -49,6 +49,10 @@ fn root<'a>(header: &Json, body: &'a Json, role: &str) -> Result<&'a str> {
     if header[role] == root {
         return Ok(root);
     }
+    Err(unreachable_root(header, root))
+}
+
+fn unreachable_root(header: &Json, root: &str) -> Failure {
     let other = [
         "plan_root",
         "journal_root",
@@ -60,9 +64,9 @@ fn root<'a>(header: &Json, body: &'a Json, role: &str) -> Result<&'a str> {
     if other.iter().any(|key| header[*key] == root)
         || header.pointer("/dirty/root").and_then(Json::as_str) == Some(root)
     {
-        return Err(conflict("wrong_kind"));
+        return conflict("wrong_kind");
     }
-    Err(conflict("not_reachable"))
+    conflict("not_reachable")
 }
 
 fn record(
@@ -229,9 +233,9 @@ pub(super) fn read(
             let prior = predecessor(sql, &header)?;
             if prior.pointer("/roots/evidence") != Some(root)
                 && (header.get("checkpoint").is_none_or(Json::is_null)
-                    || checkpoint::load(sql, operation)?.0.get("evidence_root") != Some(root))
+                    || checkpoint::read(sql, operation)?.0.get("evidence_root") != Some(root))
             {
-                return Err(conflict("not_reachable"));
+                return Err(unreachable_root(&header, root.as_str().ok_or_else(bad_request)?));
             }
             let entry =
                 checkpoint::lookup(&Objects::open(sql, stage)?, "evidence_index", root, evidence)?

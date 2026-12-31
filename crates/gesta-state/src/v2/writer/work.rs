@@ -157,6 +157,9 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
         return Err(refuse(400, "lease_mismatch"));
     }
     let mut gate = Request::new(Method::Post, CHECK).json(&grant);
+    if recovery(path).is_some() {
+        gate = gate.header("gesta-recovery", "1");
+    }
     match path {
         "journal" | "journal/start" | "journal/admit" | "owners/reserve"
             if path == "journal/admit"
@@ -226,6 +229,8 @@ pub(super) fn check(sql: &impl Sql, req: &Request, now: u64) -> Result<Response>
     let resume_only = lease.resuming(&grant);
     if resume_only {
         super::live(grant.fence.expires_ms, now)?;
+    } else if req.header_value("gesta-recovery").is_some() {
+        lease.check_deadline(&grant, now, "lease_expired")?;
     } else {
         lease.check(&grant, now)?;
     }
@@ -238,13 +243,14 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     let stage = &grant.fence.stage;
     storage::stage(sql, locator, stage, &grant.fence.store)?;
     let lease = storage::required(sql, stage)?;
+    if let Some((op, suffix)) = recovery(&work.path) {
+        lease.check_deadline(&grant, now, "lease_expired")?;
+        return super::recovery::read(sql, &grant, op, suffix, &work.body);
+    }
     if matches!(work.path.as_str(), "resume" | "abort" | "abort/finish") && lease.resuming(&grant) {
         super::live(grant.fence.expires_ms, now)?;
     } else {
         lease.check(&grant, now)?;
-    }
-    if let Some((op, suffix)) = recovery(&work.path) {
-        return super::recovery::read(sql, &grant, op, suffix, &work.body);
     }
     super::reclaim::maintain(sql, stage, now, 8)?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_work_requests (request TEXT PRIMARY KEY NOT NULL, operation TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, response BLOB)",&[])?;

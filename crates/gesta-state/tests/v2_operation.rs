@@ -378,6 +378,43 @@ fn competing_outcomes_cannot_overwrite_a_completed_dispatch() {
     assert_eq!(server.serve(&change(observed, 929, |_| {})), Response::json(200, &installed));
 }
 
+#[test]
+fn immutable_uploads_survive_conflicts_and_replay_in_dependency_order() {
+    let (server, grant) = start();
+    for name in ["first-open", "reserve-capacity", "missing-plan"] {
+        check(&server, name, Some(&grant));
+    }
+    for complete in [false, true] {
+        let (server, grant) = dirty();
+        let apply = |name: &str| check(&server, name, Some(&grant));
+        apply("record-create");
+        apply("record-create-observed");
+        let stage = |kind| {
+            for action in ["put", "conflict", "repeat"] {
+                apply(&format!("{action}-{kind}"));
+            }
+        };
+        for kind in ["payload", "leaf", "delta"] {
+            stage(kind);
+        }
+        for kind in ["ownership", "affected", "evidence", "evidence-index"] {
+            apply(&format!("put-first-deploy-race-{kind}"));
+        }
+        if complete {
+            stage("head");
+        }
+        stage("inventory");
+        apply("first-checkpoint");
+        if complete {
+            apply("first-prepare");
+            apply("first-verify-0");
+            apply("first-verify-1");
+        } else {
+            apply("missing-candidate");
+        }
+    }
+}
+
 fn checkpointed() -> (Server, Json) {
     let (server, grant) = dirty();
     check(&server, "record-create", Some(&grant));
@@ -432,6 +469,11 @@ fn verification_resumes_at_the_committed_page_not_the_clients_offset() {
         "recover-prepared",
         "recover-publication",
         "recover-evidence",
+        "recover-wrong-role",
+        "recover-unreachable",
+        "recover-other-operation",
+        "other-operation",
+        "different-plan",
         "stale-verification",
         "cursor-skip",
         "cursor-stale-visited",
@@ -443,6 +485,8 @@ fn verification_resumes_at_the_committed_page_not_the_clients_offset() {
     ] {
         check(&server, name, Some(next));
     }
+    server.set_now(next["expires_ms"].as_u64().unwrap());
+    check(&server, "recover-expired", Some(next));
 }
 
 #[test]
@@ -973,6 +1017,9 @@ fn reduced_replacements_recover_on_either_side_of_registry_retirement() {
         });
         denied(server.serve(&stale), "stale_journal");
         let resolved = check(&server, &resolve, Some(&old));
+        if name == "reduce-update" {
+            check(&server, "change-resolution", Some(&old));
+        }
         let conflicting = change(request(&resolve, Some(&old)), 19101, |b| {
             b["resolution"]["instance"] = resolved["release"]["instance"].clone()
         });
@@ -1192,6 +1239,22 @@ fn delete_first_replacement_recovers_each_pending_slot_without_reusing_the_prior
                         );
                     }
                     assert_eq!(entries.last().unwrap()["outcome"], "pending");
+                    if name.starts_with("replacement-") {
+                        // The standalone root has only the create slot. The actual
+                        // replacement retains its delete result under the same key.
+                        let standalone = request("read-replacement", Some(&grant));
+                        denied(server.serve(&standalone), "not_reachable");
+                        let both = change(standalone, 18109, |b| {
+                            b["root"] = header["journal_root"].clone()
+                        });
+                        assert_eq!(
+                            server.serve(&both),
+                            Response::json(
+                                200,
+                                &self::case("read-replacement")["expect"]["ok"]["body"]
+                            )
+                        );
+                    }
                 }
                 "record-replacement-create" | "record-delete-first" => {
                     let id = if case == "record-delete-first" { 18104 } else { 18107 };
@@ -1546,6 +1609,9 @@ fn ordinary_update_and_no_op_swap_only_the_stage_and_replay_the_terminal_answer(
         });
         denied(server.serve(&wrong_authority), "wrong_authority");
         let swapped = apply(&format!("{prefix}-swap"));
+        if prefix == "local" {
+            apply("local-abort");
+        }
         assert_eq!(apply(&format!("{prefix}-repeat-swap")), swapped);
         apply(&format!("{prefix}-release"));
         assert_eq!(check(&server, &format!("{prefix}-result"), None)["receipt"], swapped);

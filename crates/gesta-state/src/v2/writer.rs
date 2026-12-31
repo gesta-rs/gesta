@@ -172,6 +172,10 @@ impl Lease {
     }
 
     fn check(&self, grant: &Grant, now: u64) -> Result<()> {
+        self.check_deadline(grant, now, "lease_lost")
+    }
+
+    fn check_deadline(&self, grant: &Grant, now: u64, expired: &str) -> Result<()> {
         if self.fence.writer_generation != grant.fence.writer_generation {
             return Err(conflict("stale_writer"));
         }
@@ -184,7 +188,10 @@ impl Lease {
         if self.grant() != *grant {
             return Err(conflict("grant_mismatch"));
         }
-        live(self.fence.expires_ms, now)
+        if self.fence.expires_ms <= now {
+            return Err(conflict(expired));
+        }
+        Ok(())
     }
 }
 
