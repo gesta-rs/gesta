@@ -23,6 +23,17 @@ If the reply is lost, repeat the same request with the original candidates. The 
 returns the original result. Use a new lookup for current membership. If membership
 changes between listing pages, start the listing again.
 
+`Registry::bind_references` reads the consumer and every output producer
+at one membership generation. Call it before replacing references with
+values. A preview can name an unregistered consumer. A missing producer
+returns `MissingProject` or `UnknownStage` without creating either.
+
+Relative and qualified references to the same stage share one binding.
+The snapshot keeps both spellings and the output paths. After evaluating
+the program again, `Registry::check_references` rejects changed membership
+or a different set of references or bindings. It does not check whether
+the outputs are still current.
+
 A local registry and legacy state cannot share a root. Moving a directory preserves its
 store identity. A copy is a backup, not an independent store. `check_distinct` detects
 copies opened together, but cannot detect a disconnected copy.
