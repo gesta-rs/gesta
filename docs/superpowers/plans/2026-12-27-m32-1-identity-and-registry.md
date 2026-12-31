@@ -124,7 +124,10 @@ to the external engine repository. Check for intervening changes before implemen
   current resource, other copies, ownership generation and deployment.
 - [x] Prepare surviving resources and last-copy deletions together. Check
   interleaved ids, shared inventory pages and superseded evidence.
-- [ ] Extend preparation to reductions and partial results with outstanding work.
+- [x] Record create-first reductions to update or no-op before dispatch.
+  Recover the unused instance release before and after registry commit.
+- [ ] Execute reduced updates and publish reduced and satisfied results.
+  Extend preparation to partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
