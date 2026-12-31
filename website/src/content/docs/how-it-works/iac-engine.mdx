@@ -255,6 +255,19 @@ queues its outgoing edges in the same transaction. If the reply is lost,
 begin again to recover the ticket and replay the release. Call
 `Registry::acknowledge_reclamation` before taking the next ticket.
 
+## Local object files
+
+After final release, the local registry stores each published index page
+and sealed frame in a private file under `.registry/objects-{stage}/`.
+The file name is the content digest. The registry record keeps membership
+and references, so opening a pinned range does not read unrelated frames.
+Move or back up the entire root, not just the registry record.
+
+The writer journals the affected ids before creating files. It syncs new
+files before switching `current` and removes retired files only after the
+switch is durable. After an interruption, the next access uses `current`
+to decide which journaled files to keep.
+
 These are transaction rules for store implementations. They do not change how the
 legacy CLI deploys resources.
 
