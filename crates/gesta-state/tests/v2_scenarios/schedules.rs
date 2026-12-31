@@ -22,14 +22,14 @@ mod ledger_discovery {
     use super::*;
     schedules!(true; aborted_claim,abandoned_capacity,dirty_before_intent,replay_after_takeover,
         lost_charge_ack,partial_charge_takeover,release_interrupted,freeze_crash,admission_reply_lost,
-        confirmation_crash,confirmation_reply_lost,aggregate_admission_lost,abort_wins,decision_wins);
+        confirmation_crash,confirmation_reply_lost,aggregate_admission_lost,abort_wins,decision_wins,
+        dirty_advanced,ownership_batch_crash);
 }
 mod projected {
     use super::*;
     schedules!(false;
         capacity_offline,late_provider_success,pinned_reader,cleanup_crash,
-        bounds_fencing,dirty_advanced,
-        fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
+        bounds_fencing,fresh_client_recovery,capacity_exhausted);
 }
 
 pub(super) fn exists(db: &Db, table: &str) -> bool {
@@ -52,6 +52,15 @@ pub(super) fn active(db: &Db) -> Json {
 }
 
 impl Schedule {
+    pub(super) fn owner_request(&self, input: &Json) -> Json {
+        let mut read = case("wire/read-before");
+        let stage = self.grant["stage"].as_str().unwrap();
+        let id = input["resource"].as_str().unwrap();
+        read["input"]["request"]["path"] =
+            json!(format!("/v2/stages/{stage}/planning/declarations/{id}?pin={:032x}", 55));
+        read
+    }
+
     pub fn observe(&mut self, path: &str, fixture: &Json) {
         let ok = &fixture["expect"]["ok"];
         let stage = &self.store.stage;
@@ -131,6 +140,20 @@ impl Schedule {
                 assert_eq!(entry, *ok);
             }
             "steps/inspect-shadow" | "steps/block-claim" => {
+                let reply = if path == "steps/inspect-shadow" {
+                    let req = self.command(&mut self.owner_request(input), &Json::Null);
+                    self.store.serve(&req)
+                } else {
+                    assert_eq!(input["stage"], self.grant["stage"]);
+                    let instance: String = scalar(
+                        stage,
+                        "SELECT instance FROM v2_declarations WHERE status='reserved' ORDER BY resource LIMIT 1",
+                    );
+                    self.store.private(&json!({"locator":null,"action":{"Claim":{"grant":self.grant,"claim":{
+                        "resource":input["resource"],"operation":input["operation"],"instance":instance
+                    }}}}))
+                };
+                assert_eq!(reply, Response::json(409, &fixture["expect"]));
                 assert!(scalar::<bool>(index, "SELECT closed_by IS NOT NULL FROM v2_gates"));
                 assert_eq!(
                     scalar::<i64>(
@@ -139,14 +162,27 @@ impl Schedule {
                     ),
                     0
                 );
-                self.boundaries.push(path.into());
             }
             "steps/visible-no-shadow" => {
-                assert!(scalar::<bool>(index, "SELECT closed_by IS NULL FROM v2_gates"));
-                for owner in ok["owners"].as_object().unwrap().values() {
-                    self.check_owner(owner);
+                let open = scalar::<bool>(index, "SELECT closed_by IS NULL FROM v2_gates");
+                let shadow = scalar::<bool>(
+                    index,
+                    "SELECT EXISTS(SELECT 1 FROM v2_owner_transfers WHERE published=0)",
+                );
+                let reclaimable =
+                    scalar::<bool>(stage, "SELECT EXISTS(SELECT 1 FROM v2_retired_work)");
+                let mut owners = json!({});
+                let mut stmt=index.0.prepare("SELECT resource,claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)").unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    let resource: String = row.get(0).unwrap();
+                    owners[resource] =
+                        serde_json::from_slice(&row.get::<_, Vec<u8>>(1).unwrap()).unwrap();
                 }
-                self.boundaries.push(path.into());
+                assert_eq!(
+                    json!({"owners":owners,"shadow":shadow.then_some(true),"reclaimable":reclaimable,"gate":if open{"open"}else{"closed"}}),
+                    *ok
+                );
             }
             "steps/both-live" | "steps/after-cleanup" => {
                 self.check_state(ok);
@@ -229,8 +265,15 @@ impl Schedule {
                 assert_eq!(self.store.serve(&req), Response::json(200, ok));
             }
             "steps/old-clear" => {
-                assert_ne!(self.store.dirty()["generation"], input["expected_generation"]);
-                self.boundaries.push(path.into()); // No standalone clear.
+                let mut wire = case("wire/first-mark");
+                let payload = &mut wire["input"]["request"]["body"];
+                payload["operation"] = input["operation"].clone();
+                payload["members"] = json!([]);
+                payload["root"] = Json::Null;
+                payload["expected_generation"] = input["expected_generation"].clone();
+                let req = self
+                    .command(&mut wire, &json!({"request_id":"af000000000000000000000000000001"}));
+                assert_eq!(self.store.serve(&req), Response::json(409, &fixture["expect"]));
             }
             "steps/cleared-current" => assert_eq!(self.store.dirty(), *ok),
             "steps/read-initial-root" | "steps/read-other-root" | "steps/read-merged-root" => {

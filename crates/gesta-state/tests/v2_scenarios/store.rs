@@ -89,7 +89,10 @@ impl Store {
             Route::Respond(reply) => return reply,
             _ => panic!("not a v2 request"),
         }
-        let routed = writer::routed(req).unwrap();
+        let routed = match writer::routed(req) {
+            Ok(route) => route,
+            Err(reply) => return reply,
+        };
         let reply = transaction(&self.index, |db| v2::index(db, &routed.request, self.now));
         routed.forward(reply)
     }
@@ -136,8 +139,18 @@ impl Store {
     }
 
     pub fn serve(&self, req: &Request) -> Response {
+        self.route(req, None)
+    }
+
+    pub(super) fn route(&self, req: &Request, offline: Option<&str>) -> Response {
+        if offline == Some("registry") {
+            return v2::unavailable();
+        }
         let mut reply = self.begin(req);
         while reply.status == 202 {
+            if offline == Some("stage") && v2::continuation(&reply).unwrap().locator.is_some() {
+                return v2::unavailable();
+            }
             reply = self.send(&reply);
         }
         reply

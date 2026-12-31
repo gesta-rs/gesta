@@ -283,8 +283,31 @@ impl Schedule {
                 self.authorize(&fixture)
             }
             "steps/read-offline" | "steps/offline-abort" | "steps/owner-unavailable" => {
-                assert!(self.offline.is_some());
-                self.boundaries.push(path.into());
+                let input = &fixture["input"];
+                let mut wire = match path {
+                    "steps/offline-abort" => {
+                        let mut abort = case("wire/first-abort");
+                        abort["input"]["request"]["body"]["operation"] = input["operation"].clone();
+                        abort
+                    }
+                    "steps/owner-unavailable" => self.owner_request(input),
+                    _ => {
+                        let mut read = case("wire/read-before");
+                        let head: String =
+                            scalar(&self.store.index, "SELECT head FROM v2_writer_work");
+                        read["input"]["request"]["path"] = json!(format!(
+                            "/v2/stages/{}/pages/{head}?pin={:032x}",
+                            input["stage"].as_str().unwrap(),
+                            55
+                        ));
+                        read
+                    }
+                };
+                let req = self.command(&mut wire, &Json::Null);
+                assert_eq!(
+                    self.store.route(&req, Some(self.offline.as_deref().unwrap())),
+                    Response::json(503, expected)
+                );
             }
             "steps/plan-dirty" => {
                 let mut wire = case("wire/pin-before");
@@ -429,11 +452,11 @@ fn verification_crash() {
 }
 #[test]
 fn decision_crash() {
-    run("decision-crash");
+    execute("decision-crash", true);
 }
 #[test]
 fn head_crash() {
-    run("head-crash");
+    execute("head-crash", true);
 }
 #[test]
 fn flip_crash() {

@@ -201,6 +201,9 @@ pub(super) fn participant(
     }
     let binding = current(sql, &grant.fence)?.binding;
     capacity::require_admitted(sql, grant, &claim.operation)?;
+    if publication::decided(sql, stage, &claim.operation)? {
+        return Err(conflict("decided"));
+    }
     if shadow::current_owner(sql, stage, &claim.resource)?.is_some() {
         return Err(conflict("id_collision"));
     }

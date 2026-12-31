@@ -246,6 +246,16 @@ pub fn begin(sql: &impl Sql, req: &Request, now_ms: u64) -> Reply {
     registry::begin(sql, req, now_ms).or_else(Failure::into_response)
 }
 
+fn check_writer(sql: &impl Sql, grant: &Grant, locator: Option<&str>, now: u64) -> Result<()> {
+    match locator {
+        Some(name) => storage::stage(sql, name, &grant.fence.stage, &grant.fence.store)?,
+        None => {
+            current(sql, &grant.fence)?;
+        }
+    }
+    storage::required(sql, &grant.fence.stage)?.check(grant, now)
+}
+
 fn authorize_step(
     sql: &impl Sql,
     grant: &Grant,
@@ -253,13 +263,11 @@ fn authorize_step(
     operation: &str,
     now: u64,
 ) -> Result<()> {
-    match locator {
-        Some(name) => storage::stage(sql, name, &grant.fence.stage, &grant.fence.store)?,
-        None => {
-            current(sql, &grant.fence)?;
-        }
-    }
-    storage::required(sql, &grant.fence.stage)?.check(grant, now)?;
+    check_writer(sql, grant, locator, now)?;
+    check_operation(grant, operation)
+}
+
+fn check_operation(grant: &Grant, operation: &str) -> Result<()> {
     if grant.mode == Mode::RecoveryOnly && grant.operation.as_deref() != Some(operation) {
         return Err(conflict("recovery_only"));
     }
@@ -323,8 +331,13 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
                 .and_then(|()| claim::copy::participant(sql, grant, locator.is_some(), proposal))
         }
         (locator, Action::Claim { grant, claim }) => {
-            authorize_step(sql, grant, locator.as_deref(), &claim.operation, now_ms)
-                .and_then(|()| claim::participant(sql, grant, locator.as_deref(), claim))
+            check_writer(sql, grant, locator.as_deref(), now_ms).and_then(|()| {
+                if locator.is_none() {
+                    publication::open_gate(sql, &grant.fence.stage)?;
+                }
+                check_operation(grant, &claim.operation)?;
+                claim::participant(sql, grant, locator.as_deref(), claim)
+            })
         }
         (Some(locator), Action::Bind(fence)) => stage::bind(sql, locator, fence, now_ms),
         (None, Action::Admit { fence, token, snapshot }) => {
