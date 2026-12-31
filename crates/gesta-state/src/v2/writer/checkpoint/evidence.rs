@@ -139,6 +139,11 @@ pub(in super::super) fn validate_delta(
     }
     match action.as_str() {
         "delete" if !after.is_null() || copies.len() != 1 => return Err(invalid()),
+        "retain" if after.is_null() => {
+            if copies.len() != 1 {
+                return Err(invalid());
+            }
+        }
         "cleanup" | "retain" => {
             let remaining = after["instances"].as_array().ok_or_else(invalid)?;
             if copies.first() == Some(copy)

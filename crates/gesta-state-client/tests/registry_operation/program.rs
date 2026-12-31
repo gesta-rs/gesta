@@ -383,11 +383,15 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         (5, None, 1),
         (6, None, 1),
         (7, Some(8), 2),
+        (8, None, 2),
     ] {
         let sample = client.planning_sample(&binding, rev, &now).await.unwrap();
         let mut desired = Stack::new(binding.address().clone());
         if let Some(delay) = delay {
-            desired.add("mail", Queue { delay });
+            let handle = desired.add("mail", Queue { delay });
+            if rev == 7 {
+                desired.retain(&handle);
+            }
         }
         desired.add("retry", Queue { delay: 8 });
         let (preview, _) =
@@ -433,6 +437,26 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
             ));
         }
         let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
+        if rev == 8 {
+            let Header::Charged(h) = op.recover_header(request(2200)).await.unwrap() else {
+                panic!()
+            };
+            assert!(h.journal_root.is_none());
+            let page = op
+                .recover_plan(h.plan_root.as_deref().unwrap(), None, 1, request(2201))
+                .await
+                .unwrap();
+            assert_eq!(
+                page.entries[0].value.action,
+                gesta_state_client::registry::operation::PlanAction::Retain
+            );
+            let prior = sample.snapshot(&key).unwrap();
+            let managed = prior.owner(page.entries[0].value.resource).unwrap();
+            assert_ne!(managed.resource(), resource);
+            assert!(
+                account.0.borrow().contains_key(managed.instances()[0].id.to_string().as_bytes())
+            );
+        }
         let (ck, m) = op.stage_candidate(&candidate).await.unwrap();
         let result = op.finish_publication(&ck, &m).await.unwrap();
         assert_eq!(result.receipt.revision, rev + 1);
@@ -440,7 +464,10 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         let next = client.planning_sample(&binding, rev + 1, &now).await.unwrap();
         let snapshot = next.snapshot(&key).unwrap();
         assert_eq!(snapshot.owner(resource).is_some(), rev < 5);
-        if rev == 2 || rev == 3 {
+        if rev == 8 {
+            let (plan, _) = snapshot.plan(&desired, &providers, BTreeMap::new()).unwrap();
+            assert!(plan.steps().iter().all(|s| matches!(s.action, gesta_iac::Action::Noop)));
+        } else if rev == 2 || rev == 3 {
             assert_ne!(snapshot.owner(resource), sample.snapshot(&key).unwrap().owner(resource));
         }
     }

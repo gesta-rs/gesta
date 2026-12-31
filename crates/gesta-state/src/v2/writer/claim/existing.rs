@@ -87,8 +87,9 @@ impl Owners {
             || owner.pointer("/instances/0/id").and_then(Json::as_str) != Some(current)
             || (matches!(action, "update" | "delete" | "replace_delete_first")
                 && current != instance)
-            || (action == "delete" && owner["instances"].as_array().map(Vec::len) != Some(1))
-            || (matches!(action, "cleanup" | "retain") && current == instance)
+            || (action == "delete" && copies.len() != 1)
+            || (current == instance
+                && (action == "cleanup" || action == "retain" && copies.len() != 1))
             || copies.iter().any(|c| c["id"] == instance) == proposed
         {
             return Err(stale());

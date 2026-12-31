@@ -88,6 +88,7 @@ pub enum PlanAction {
     Update,
     Delete,
     Cleanup,
+    Retain,
     ReplaceCreateFirst,
     ReplaceDeleteFirst,
     CreateReplacement,
