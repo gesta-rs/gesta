@@ -85,6 +85,55 @@ impl ExistingProvider<Queue> for Account {
 #[tokio::test]
 async fn remote_program_replays_the_same_approvals_and_reservations() {
     let (conn, client, grant) = Connection::start().await;
+    run(client, grant, || 1000, || conn.lose.set(true)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh local v2-test-store Worker on GESTA_V2_TEST_PORT"]
+async fn registered_program_on_local_workerd() {
+    use gesta_iac::registry::{Lease, intent::Request as Mutation};
+    use gesta_state_client::{HttpTransport, STATE_TOKEN};
+    struct Local(HttpTransport, Rc<Cell<bool>>);
+    impl StateTransport for Local {
+        fn send<'a>(&'a self, req: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
+            Box::pin(async move {
+                let reply = self.0.send(req).await?;
+                if self.1.replace(false) {
+                    return Err("lost reply".into());
+                }
+                Ok(reply)
+            })
+        }
+        fn sleep(&self, d: Duration) -> LocalBoxFuture<'static, ()> {
+            self.0.sleep(d)
+        }
+    }
+    let port = std::env::var("GESTA_V2_TEST_PORT").unwrap().parse::<u16>().unwrap();
+    let token = std::env::var(STATE_TOKEN).unwrap();
+    let lose = Rc::new(Cell::new(false));
+    let local = Local(HttpTransport::new(&format!("http://127.0.0.1:{port}")), lose.clone());
+    let client = RegistryClient::connect(local, token, None).await.unwrap();
+    let dir = intents::Directory::new();
+    for (name, kind) in [
+        ("bootstrap", "initialize"),
+        ("create-project", "create_project"),
+        ("binding-new", "register"),
+    ] {
+        let mut input = body(name);
+        input["request"] = json!(id(name));
+        input["kind"] = json!(kind);
+        let mutation: Mutation = serde_json::from_value(input).unwrap();
+        client.send(dir.prepare(name, mutation)).await.unwrap();
+    }
+    let mut lease: Lease = serde_json::from_value(body("initial-lease")).unwrap();
+    lease.ttl_ms = 60_000;
+    let stage = serde_json::from_value(body("binding-new")["stage"].take()).unwrap();
+    let grant = client.acquire(stage, &lease, id("initial-lease")).await.unwrap();
+    let now = || u64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()).unwrap();
+    run(client, grant, now, || lose.set(true)).await;
+}
+
+async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: impl Fn()) {
     let (binding, generation) = client.resolve(grant.stage).await.unwrap();
     let mut stack = Stack::new(binding.address().clone());
     stack.add("mail", Queue { delay: 3 });
@@ -95,10 +144,10 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
     let secret = Key::generate().unwrap();
     let key = RecordKey::new(binding.stack(), grant.stage, "remote", &secret).unwrap();
     let pin = client
-        .pin_resources(&binding, 0, PinId::candidate().unwrap(), || 1000, request(2001))
+        .pin_resources(&binding, 0, PinId::candidate().unwrap(), &now, request(2001))
         .await
         .unwrap();
-    let head = serde_json::to_value(pin.head(1000).await.unwrap()).unwrap();
+    let head = serde_json::to_value(pin.head(now()).await.unwrap()).unwrap();
     let read = |_: &str| Err(gesta_iac::dispatch::Error::MissingObject);
     let load = || {
         Snapshot::from_pinned(&binding, generation, pin.snapshot(), &head, [], &key, read).unwrap()
@@ -132,7 +181,7 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
         .unwrap();
     let approvals = deployment.batch().approvals();
     let root = approvals.plan().root().unwrap();
-    conn.lose.set(true);
+    lose();
     client.admit_deployment(&grant, &deployment).await.unwrap();
     let op = client.admit_deployment(&grant, &deployment).await.unwrap();
     let Header::Charged(h) = op.recover_header(request(2003)).await.unwrap() else { panic!() };
@@ -220,7 +269,7 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
     assert_eq!(account.0.borrow().len(), 2);
     use gesta_state_client::registry::{operation::Verification, pins::ResourcePage};
     let candidate = op.recover_candidate(&deployment, &key, None, &read).await.unwrap();
-    conn.lose.set(true);
+    lose();
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
     let mut progress = op.prepare(&checkpoint, &manifest, request(2036)).await.unwrap();
     for n in 0..16 {
@@ -236,19 +285,19 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
     op.begin_capacity_release(request(2062)).await.unwrap();
     op.release_capacity(request(2063)).await.unwrap();
     let pin = client
-        .pin_resources(&binding, 1, PinId::candidate().unwrap(), || 1000, request(2064))
+        .pin_resources(&binding, 1, PinId::candidate().unwrap(), &now, request(2064))
         .await
         .unwrap();
-    let head = pin.head(1000).await.unwrap();
+    let head = pin.head(now()).await.unwrap();
     assert_eq!(head.deployment, 1);
     let ResourcePage::Leaf { entries } =
-        pin.page(&head.roots.resources.unwrap(), 1000).await.unwrap()
+        pin.page(&head.roots.resources.unwrap(), now()).await.unwrap()
     else {
         panic!()
     };
     assert_eq!(entries.len(), 2);
     for entry in entries {
-        let frame = pin.version(&entry.value, 1000).await.unwrap();
+        let frame = pin.version(&entry.value, now()).await.unwrap();
         let slot = gesta_iac::record::Slot::new("resource", entry.key, None).unwrap();
         let record = key.open(&frame, &slot).unwrap();
         let current = record.payload().unwrap()["current"].map().unwrap();
@@ -256,4 +305,5 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
         assert_eq!(account.0.borrow().get(current["lookup"].bytes().unwrap()), Some(&attrs));
     }
     pin.release(request(2065)).await.unwrap();
+    client.release(&grant, request(2066)).await.unwrap();
 }
