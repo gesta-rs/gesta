@@ -20,7 +20,7 @@ pub struct Checkpoint {
     pub ownership_epoch: u64,
     pub predecessor_head: String,
     pub capacity: Reservation,
-    pub dirty: DirtyMark,
+    pub dirty: Dirty,
     #[serde(deserialize_with = "Option::deserialize")]
     pub plan_root: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]

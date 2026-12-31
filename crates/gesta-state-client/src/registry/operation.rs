@@ -2,6 +2,7 @@
 //! and arguments. After takeover, bind the original operation to the new grant and use fresh ids.
 
 mod abort;
+mod deployment;
 mod journal;
 mod publish;
 mod recovery;
@@ -12,7 +13,7 @@ pub use recovery::*;
 
 use super::{Error, RegistryClient, hash};
 use gesta_iac::capacity::{
-    Bounds, Charge, FrozenPlan, OPENING_BYTES, Open, Phase, Release, Reservation, Summary,
+    Bounds, Charge, Dirty, FrozenPlan, OPENING_BYTES, Open, Phase, Release, Reservation, Summary,
 };
 use gesta_iac::identity::{CapacityId, OperationId, StageId, StoreId};
 use gesta_iac::record::{MAX_COUNTER, transport};

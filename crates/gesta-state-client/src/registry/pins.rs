@@ -1,46 +1,30 @@
 //! Historical resource reads. Every request keeps the original stage, revision and pin.
 //! On `Restart`, discard the traversal instead of joining pages from different pins.
 
-use super::{
-    Error, Refusal, RegistryClient, hash,
-    operation::{DirtyMark, Version},
-};
+use super::{Error, Refusal, RegistryClient, hash, operation::Version};
 use gesta_iac::{
+    capacity::Dirty,
     identity::{OperationId, PinId, ResourceId, StageBinding, StageId},
     record::{MAX_COUNTER, MAX_FRAME, transport},
+    registry::ReadPin,
 };
 use gesta_state::{
     http::{Method, REQUEST_HEADER, Request},
     v2::objects::digest,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const PIN_MS: u64 = 60_000;
 const PAGE_BYTES: usize = 65_536;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Snapshot {
-    pub id: PinId,
-    pub stage: StageId,
-    pub head: String,
-    pub revision: u64,
-    pub expires_ms: u64,
-    pub gate_sequence: u64,
-    pub ownership_epoch: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub availability: Option<String>,
-    pub dirty: DirtyMark,
-}
-
 #[derive(Debug)]
 pub struct ResourcePin<'a> {
     client: &'a RegistryClient,
-    snapshot: Snapshot,
+    snapshot: ReadPin,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Head {
     pub stage: StageId,
@@ -50,7 +34,7 @@ pub struct Head {
     pub roots: Roots,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Roots {
     #[serde(deserialize_with = "Option::deserialize")]
@@ -106,7 +90,7 @@ impl RegistryClient {
         #[derive(Deserialize)]
         #[serde(tag = "filter", rename_all = "snake_case")]
         enum Filter {
-            Resources(Snapshot),
+            Resources(ReadPin),
         }
         self.check_store(binding.store())?;
         if revision > MAX_COUNTER {
@@ -142,7 +126,7 @@ impl RegistryClient {
 }
 
 impl ResourcePin<'_> {
-    pub fn snapshot(&self) -> &Snapshot {
+    pub fn snapshot(&self) -> &ReadPin {
         &self.snapshot
     }
 
@@ -169,7 +153,7 @@ impl ResourcePin<'_> {
             revision: u64,
             #[serde(deserialize_with = "Option::deserialize")]
             availability: Option<String>,
-            dirty: DirtyMark,
+            dirty: Dirty,
             page: Value,
         }
         let bytes = self.client.request_body(self.read("pages", id, now_ms)?).await?;

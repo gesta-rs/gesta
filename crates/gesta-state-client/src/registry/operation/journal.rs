@@ -18,14 +18,6 @@ pub struct ReservedOwner {
     pub status: ClaimStatus,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct DirtyMark {
-    pub generation: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub root: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Version {
@@ -94,7 +86,7 @@ impl Operation<'_> {
         members: &[ResourceId],
         root: Option<&str>,
         request: OperationId,
-    ) -> Result<DirtyMark, Error> {
+    ) -> Result<Dirty, Error> {
         if expected_generation >= MAX_COUNTER {
             return Err(Refusal::CounterExhausted.into());
         }
@@ -105,7 +97,7 @@ impl Operation<'_> {
         {
             return Err(Refusal::BadRequest.into());
         }
-        let mark: DirtyMark = self
+        let mark: Dirty = self
             .post(
                 "dirty",
                 request,

@@ -59,7 +59,7 @@ pub struct ChargedHeader {
     pub ownership_epoch: u64,
     pub predecessor_head: String,
     pub capacity: Reservation,
-    pub dirty: DirtyMark,
+    pub dirty: Dirty,
     pub phase: WorkPhase,
     #[serde(deserialize_with = "Option::deserialize")]
     pub checkpoint: Option<String>,
