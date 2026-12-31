@@ -158,26 +158,33 @@ impl Operation<'_> {
             batch.declarations().iter().map(|row| (row.resource(), row)).collect();
         let mut unsettled = BTreeMap::new();
         let mut outstanding = BTreeMap::new();
+        let mut proofs = BTreeMap::new();
         let mut deferred = false;
         for &id in approvals.order() {
             let step = calls.step(id).map_err(Refusal::Dispatch)?;
-            if step.action == "retain"
-                || step.reduction.as_ref().is_some_and(|r| r.mode == "satisfied")
-            {
+            if step.reduction.as_ref().is_some_and(|r| r.mode == "satisfied") {
                 continue;
             }
-            if !unsettled.is_empty()
-                && step.requires.is_some()
-                && let Some((dep, reason)) = calls
-                    .dependencies(id)
-                    .map_err(Refusal::Dispatch)?
-                    .into_iter()
-                    .find_map(|dep| unsettled.get(&dep).map(|&reason| (dep, reason)))
-            {
-                deferred |= step.requires != Some(dep) || reason != Reason::Failed;
-                unsettled.insert(id, reason);
-                outstanding
-                    .insert(step.resource, Obligation { dispatch: None, reason: Reason::Blocked });
+            if !unsettled.is_empty() && step.requires.is_some() {
+                let dependencies = calls.dependencies(id).map_err(Refusal::Dispatch)?;
+                if let Some((dep, reason)) = dependencies
+                    .iter()
+                    .filter_map(|&dep| unsettled.get(&dep).map(|&reason| (dep, reason)))
+                    .min_by_key(|(_, reason)| *reason != Reason::Failed)
+                {
+                    deferred |= reason != Reason::Failed;
+                    if reason == Reason::Failed && Some(dep) != step.requires {
+                        proofs.insert(id, (dep, dependencies));
+                    }
+                    unsettled.insert(id, reason);
+                    outstanding.insert(
+                        step.resource,
+                        Obligation { dispatch: None, reason: Reason::Blocked },
+                    );
+                    continue;
+                }
+            }
+            if step.action == "retain" {
                 continue;
             }
             let target = if step.action == "create" {
@@ -235,7 +242,7 @@ impl Operation<'_> {
         let mut obligations = None;
         if !outstanding.is_empty() || h.obligations_root.is_some() {
             let mut update = obligations_update(&h, outstanding)?;
-            update.expected_root = self.record_obligations(&update, request()?).await?;
+            update.expected_root = self.record_with_proofs(&update, request()?, &proofs).await?;
             if unsettled.values().any(|r| *r == Reason::Unknown) {
                 return Err(Error::OutcomeUnknown);
             }

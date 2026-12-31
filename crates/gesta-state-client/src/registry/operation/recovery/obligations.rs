@@ -1,5 +1,6 @@
 use super::*;
 use gesta_iac::dispatch::{Obligation, ObligationEntry, ObligationReason, ObligationUpdate};
+use std::collections::BTreeMap;
 
 // A fixed-width v9 obligation always fits the 256-entry leaf limit before the
 // byte limit. A complete public POST fits in 64 KiB, hence at most one branch.
@@ -46,6 +47,15 @@ impl Operation<'_> {
         update: &ObligationUpdate,
         request: OperationId,
     ) -> Result<Option<String>, Error> {
+        self.record_with_proofs(update, request, &BTreeMap::new()).await
+    }
+
+    pub(in crate::registry::operation) async fn record_with_proofs(
+        &self,
+        update: &ObligationUpdate,
+        request: OperationId,
+        proofs: &BTreeMap<DispatchId, (DispatchId, Vec<DispatchId>)>,
+    ) -> Result<Option<String>, Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Reply {
@@ -60,7 +70,11 @@ impl Operation<'_> {
         {
             return Err(Refusal::BadRequest.into());
         }
-        let reply:Reply=self.post("obligations",request,json!({"phase":update.phase,"expected_journal":update.expected_journal,"expected_root":update.expected_root,"entries":update.entries})).await?;
+        let mut body = json!({"phase":update.phase,"expected_journal":update.expected_journal,"expected_root":update.expected_root,"entries":update.entries});
+        if !proofs.is_empty() {
+            body.as_object_mut().ok_or(Refusal::BadRequest)?.insert("proofs".into(), json!(proofs));
+        }
+        let reply: Reply = self.post("obligations", request, body).await?;
         if root(&update.entries)? != reply.root {
             return Err(Error::InvalidResponse);
         }

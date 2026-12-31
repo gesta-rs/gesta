@@ -4,6 +4,9 @@ use super::*;
 use crate::sql::Value;
 use serde_json::Value as Json;
 
+#[cfg(test)]
+mod tests;
+
 fn corrupt() -> SqlError {
     SqlError("invalid obligations index".into())
 }
@@ -19,21 +22,90 @@ fn schema(sql: &impl Sql) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS v2_prerequisites ON v2_dispatches(operation,requires_id)",
         &[],
     )?;
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS v2_blockers (
+         operation TEXT NOT NULL, dispatch TEXT NOT NULL, parent TEXT NOT NULL,
+         PRIMARY KEY(operation,dispatch))",
+        &[],
+    )?;
+    sql.exec(
+        "CREATE INDEX IF NOT EXISTS v2_blocked_children ON v2_blockers(operation,parent)",
+        &[],
+    )?;
     Ok(())
 }
 
-// Freeze already proved the prerequisite graph is acyclic and each dispatch
-// has at most one parent. Unknown effects are not proof of a blocked child.
+// Multi-parent dispatch ids commit to the full sorted list in the sealed
+// approval. The stage needs only the selected edge after checking its opening.
+// The enclosing transaction rolls this back if the complete CAS fails.
+fn prove_edges(sql: &impl Sql, op: &str, proofs: &Json) -> Result<()> {
+    let proofs = proofs.as_object().filter(|p| !p.is_empty()).ok_or_else(bad_request)?;
+    for (id, proof) in proofs {
+        let Some([Json::String(parent), Json::Array(deps)]) = proof.as_array().map(Vec::as_slice)
+        else {
+            return Err(bad_request());
+        };
+        if !work::valid(id)
+            || !(2..=256).contains(&deps.len())
+            || !deps.iter().all(|d| d.as_str().is_some_and(|s| s != id && work::valid(s)))
+            || !deps.is_sorted_by(|a, b| a.as_str() < b.as_str())
+            || !deps.iter().skip(1).any(|d| d == parent.as_str())
+        {
+            return Err(bad_request());
+        }
+        let rows = sql.query(
+            "SELECT d.resource,d.instance,d.action,d.requires_id FROM v2_dispatches d
+             WHERE d.operation=?1 AND d.dispatch=?2
+             AND NOT EXISTS (SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=?2)
+             AND NOT EXISTS (SELECT 1 FROM v2_resolutions r WHERE r.operation=?1 AND r.dispatch=?2
+                AND json_extract(r.entry,'$.mode')!='blocked')
+             AND NOT EXISTS (SELECT 1 FROM json_each(?3) p WHERE NOT EXISTS (
+                SELECT 1 FROM v2_dispatches t WHERE t.operation=?1 AND t.dispatch=p.value))",
+            &[Value::text(op), Value::text(id), Value::Text(proof[1].to_string())],
+        )?;
+        let Some(
+            [Value::Text(resource), Value::Text(instance), Value::Text(action), Value::Text(first)],
+        ) = rows.first().map(Vec::as_slice)
+        else {
+            return Err(conflict("incomplete"));
+        };
+        let bytes =
+            serde_json::to_vec(&("gesta-prerequisites-v1", op, resource, instance, action, deps))
+                .map_err(|_| bad_request())?;
+        if deps.first().and_then(Json::as_str) != Some(first.as_str())
+            || crate::v2::objects::digest(&bytes).get(..32) != Some(id.as_str())
+        {
+            return Err(conflict("incomplete"));
+        }
+        sql.exec(
+            "INSERT OR REPLACE INTO v2_blockers(operation,dispatch,parent) VALUES(?1,?2,?3)",
+            &[Value::text(op), Value::text(id), Value::text(parent)],
+        )?;
+    }
+    Ok(())
+}
+
+// Walk only from definitive failures. A missing slot, an unknown outcome or
+// a cycle cannot supply the first failure. Completed no-call work is not blocked.
 fn validate(sql: &impl Sql, op: &str, entries: &[Json]) -> Result<Vec<(String, String)>> {
     let rows = sql.query(
         "WITH RECURSIVE outstanding(dispatch,reason) AS (
            SELECT dispatch,json_extract(entry,'$.outcome') FROM v2_journal
            WHERE operation=?1 AND json_extract(entry,'$.outcome') IN ('pending','unknown','failed')
-           UNION ALL
+           UNION
            SELECT d.dispatch,'blocked' FROM outstanding p JOIN v2_dispatches d
              ON d.operation=?1 AND d.requires_id=p.dispatch
            WHERE p.reason IN ('failed','blocked') AND NOT EXISTS (
              SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=d.dispatch)
+             AND NOT EXISTS (SELECT 1 FROM v2_resolutions r WHERE r.operation=?1 AND r.dispatch=d.dispatch
+                AND (json_extract(r.entry,'$.mode')='satisfied' OR
+                     (json_extract(r.entry,'$.mode')='approved' AND json_extract(r.entry,'$.action')='retain')))
+             AND NOT EXISTS (SELECT 1 FROM v2_blockers b WHERE b.operation=?1 AND b.dispatch=d.dispatch)
+           UNION
+           SELECT b.dispatch,'blocked' FROM outstanding p JOIN v2_blockers b
+             ON b.operation=?1 AND b.parent=p.dispatch
+           WHERE p.reason IN ('failed','blocked') AND NOT EXISTS (
+             SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=b.dispatch)
          )
          SELECT d.resource,d.dispatch,coalesce(o.reason,'missing'),d.action,d.instance,d.intent,r.entry
          FROM v2_effective_dispatches d
@@ -42,7 +114,7 @@ fn validate(sql: &impl Sql, op: &str, entries: &[Json]) -> Result<Vec<(String, S
          WHERE d.operation=?1 AND (o.reason IS NOT NULL OR (
             NOT EXISTS (SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=d.dispatch)
             AND (r.entry IS NULL OR (json_extract(r.entry,'$.mode')!='satisfied'
-                AND json_extract(r.entry,'$.action')!='retain'))))
+                AND NOT (json_extract(r.entry,'$.mode')='approved' AND json_extract(r.entry,'$.action')='retain')))))
          ORDER BY d.resource,d.dispatch LIMIT ?2",
         &[Value::text(op), Value::int(entries.len() as u64 + 1)],
     )?;
@@ -96,6 +168,7 @@ pub(super) fn settled(sql: &impl Sql, op: &str, ck: &Json) -> Result<()> {
     if !refused {
         return Ok(());
     }
+    schema(sql)?;
     // The journal may have advanced since the last obligations CAS. Matching
     // the header alone cannot prove an old unknown was removed.
     let rows =
@@ -145,13 +218,17 @@ pub(super) fn replace(sql: &impl Sql, grant: &Grant, body: &Json, fresh: bool) -
         return Err(conflict("invalid_phase"));
     }
     let entries = body["entries"].as_array().ok_or_else(bad_request)?;
-    if body.as_object().map(|b| b.len()) != Some(6)
+    let proofs = body.get("proofs");
+    if body.as_object().map(|b| b.len()) != Some(6 + usize::from(proofs.is_some()))
         || !entries.is_sorted_by(|a, b| a["key"].as_str() < b["key"].as_str())
     {
         return Err(bad_request());
     }
     journal::schema(sql)?;
     schema(sql)?;
+    if let Some(proofs) = proofs {
+        prove_edges(sql, op, proofs)?;
+    }
     let blocked = validate(sql, op, entries)?;
     let root = journal::obligations_root(entries)?;
     let settled = !entries.is_empty()
