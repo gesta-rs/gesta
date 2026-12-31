@@ -7,6 +7,11 @@ fn corrupt() -> SqlError {
     SqlError("invalid dirty state".into())
 }
 
+pub(super) fn schema(sql: &impl Sql) -> Result<()> {
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_dirty_members(operation TEXT NOT NULL,resource TEXT NOT NULL,PRIMARY KEY(operation,resource))",&[])?;
+    Ok(())
+}
+
 pub(super) fn mark(
     sql: &impl Sql,
     grant: &Grant,
@@ -39,11 +44,11 @@ pub(super) fn mark(
     if generation != expected && !replay {
         return Err(stale());
     }
-    if !replay && grant.mode != Mode::Active {
+    if !replay && grant.mode != Mode::Active && add.is_empty() {
         return Err(conflict("recovery_only"));
     }
     claim::schema(sql)?;
-    sql.exec("CREATE TABLE IF NOT EXISTS v2_dirty_members(operation TEXT NOT NULL,resource TEXT NOT NULL,PRIMARY KEY(operation,resource))",&[])?;
+    schema(sql)?;
     let op = Value::text(operation);
     let prior = sql.query(
         "SELECT resource FROM v2_dirty_members WHERE operation=?1 ORDER BY resource",
@@ -63,13 +68,16 @@ pub(super) fn mark(
         if replay {
             return Err(stale());
         }
+        if grant.mode!=Mode::Active && sql.query("SELECT 1 FROM v2_effective_dispatches WHERE operation=?1 AND resource=?2 AND reduced=1 AND action='update'",
+            &[Value::text(operation),Value::text(id)])?.is_empty(){return Err(conflict("recovery_only"));}
         if sql.query("SELECT 1 FROM v2_declarations d JOIN v2_dispatches p ON p.resource=d.resource
             WHERE d.resource=?1 AND p.operation=?2 AND (d.status='published' OR (d.operation=?2 AND d.status='reserved' AND d.confirmed=1)) LIMIT 1",
             &[Value::text(id),Value::text(operation)])?.is_empty(){return Err(conflict("stale_owner"))}
-        for row in sql.query("SELECT dispatch,instance,intent,action FROM v2_dispatches WHERE operation=?1 AND resource=?2
-            AND action IN ('update','retain','delete','cleanup','replace_create_first','replace_delete_first','create_replacement')",
+        for row in sql.query("SELECT dispatch,instance,intent,action FROM v2_effective_dispatches WHERE operation=?1 AND resource=?2
+            AND action IN ('update','retain','delete','cleanup','replace_create_first','replace_delete_first','create_replacement','noop')",
             &[Value::text(operation), Value::text(id)])? {
             let [Value::Text(dispatch),Value::Text(instance),Value::Text(intent),Value::Text(action)]=<[Value;4]>::try_from(row).map_err(|_|corrupt())? else {return Err(corrupt().into())};
+            if action=="noop"{return Err(conflict("resolution_conflict"));}
             owners.check_copy(sql,&header,id,&instance,&action)?;
             if matches!(action.as_str(),"replace_create_first"|"create_replacement"){
                 claim::replacement(sql,operation,id,&instance)?;

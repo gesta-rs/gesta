@@ -176,6 +176,11 @@ pub(super) fn record(
         return Err(conflict("resolution_conflict"));
     }
     let plan = admission::plan(sql, op, dispatch, resource)?;
+    if plan.action == "noop"
+        || (plan.reduced && body.get("resolution_root") != header.get("resolution_root"))
+    {
+        return Err(conflict("resolution_conflict"));
+    }
     let current = load(sql, op, dispatch)?;
     // Only the transaction that inserts a new pending slot may authorize a
     // send. An exact replay of its receipt must go through observation instead.
@@ -246,7 +251,7 @@ pub(super) fn record(
               unresolved_by=CASE WHEN ?6 THEN unresolved_by ELSE NULL END",
              &[Value::text(op), Value::text(resource), Value::text(dispatch), Value::Text(entry.to_string()),
                Value::int(grant.fence.writer_generation), Value::int(u64::from(outcome == "unknown"))])?;
-    if matches!(outcome, "pending" | "failed") {
+    if outcome == "failed" || (outcome == "pending" && !plan.reduced) {
         let mode = if outcome == "failed" { "refused" } else { "approved" };
         let resolution =
             json!({"mode":mode,"action":plan.action,"instance":plan.instance,"intent":plan.intent});

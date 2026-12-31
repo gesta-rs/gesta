@@ -30,6 +30,8 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                     | "dirty"
                     | "journal"
                     | "journal/start"
+                    | "resolve-dispatch"
+                    | "resolve-release"
                     | "obligations"
                     | "checkpoint"
                     | "prepare"
@@ -235,6 +237,22 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         )?
         .pop();
     let fresh = prior.is_none();
+    if matches!(
+        work.path.as_str(),
+        "dirty"
+            | "journal"
+            | "journal/start"
+            | "owners/reserve"
+            | "obligations"
+            | "checkpoint"
+            | "abort"
+            | "prepare"
+            | "swap"
+            | "decide"
+            | "resume"
+    ) {
+        super::resolution::ready(sql, operation)?;
+    }
     if let Some(row) = prior {
         let [Value::Text(path), Value::Text(fingerprint), response] =
             <[Value; 3]>::try_from(row).map_err(|_| SqlError("invalid request receipt".into()))?
@@ -246,6 +264,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         }
         if let Value::Blob(body) = response
             && !matches!(work.path.as_str(), "abort" | "journal/start")
+            && !(work.path == "owners/reserve" && work.body.get("expected").is_some())
         {
             return Ok(Response { status: 200, content_type: "application/json".into(), body });
         }
@@ -259,6 +278,8 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         path @ ("capacity/begin-release" | "capacity/release" | "abort/release") => {
             capacity::release::begin(sql, &grant, path, &work.body)?
         }
+        "resolve-dispatch" => super::resolution::resolve(sql, &grant, &work.body)?,
+        "resolve-release" => super::resolution::release(sql, &grant, &work.body)?,
         "checkpoint" => super::checkpoint::freeze(sql, &grant, &work.body)?,
         "prepare" => super::checkpoint::prepare(sql, &grant, &work.body)?,
         "verify" => super::verify::advance(sql, &grant, &work.body)?,

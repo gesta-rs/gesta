@@ -12,6 +12,7 @@ mod operation;
 mod publication;
 mod read_pin;
 mod recovery;
+mod resolution;
 mod shadow;
 mod verify;
 mod work;
@@ -204,6 +205,7 @@ enum Action {
     ReleaseCapacity { grant: Grant, release: capacity::release::Release },
     Claim { grant: Grant, claim: claim::Claim },
     Replace { grant: Grant, proposal: claim::copy::Proposal },
+    ReleaseInstance { grant: Grant, receipt: resolution::Release },
     Retire { grant: Grant, claim: claim::unused::Unused },
     Retired { grant: Grant, claim: claim::unused::Unused },
     Capacity { grant: Grant, message: capacity::Message },
@@ -307,6 +309,13 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
         (Some(locator), Action::Retired { grant, claim }) => {
             authorize_step(sql, grant, Some(locator), &claim.operation, now_ms)
                 .and_then(|()| claim::unused::confirm(sql, grant, claim))
+        }
+        (locator, Action::ReleaseInstance { grant, receipt }) => {
+            // Authenticate the scoped writer before comparing the registry's
+            // operation with the stage's durable pending receipt.
+            let op = grant.operation.as_deref().unwrap_or(&receipt.operation);
+            authorize_step(sql, grant, locator.as_deref(), op, now_ms)
+                .and_then(|()| resolution::participant(sql, grant, locator.is_some(), receipt))
         }
         (locator, Action::Replace { grant, proposal }) => {
             authorize_step(sql, grant, locator.as_deref(), &proposal.operation, now_ms)

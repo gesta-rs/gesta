@@ -882,6 +882,98 @@ fn reserve_copy(grant: &Json) -> Request {
     })
 }
 
+#[test]
+fn reduced_replacements_recover_on_either_side_of_registry_retirement() {
+    for name in ["reduce-update", "reduce-noop"] {
+        let trace = scenario("scenarios", name);
+        let initial = &trace["input"]["initial"];
+        let (mut server, old) = prior_stage(initial, &initial["owner"]);
+        local_plan(&server, &old, "create-first");
+        let reserve = reserve_copy(&old);
+        let proposal = server.step(&server.begin(&reserve));
+        assert_eq!(server.step(&server.step(&proposal)).status, 200);
+        let resolve = format!("{name}-resolve");
+        let release = format!("{name}-confirm-release");
+        let stale = change(request(&resolve, Some(&old)), 19100, |b| {
+            b["expected_root"] = json!("0".repeat(64))
+        });
+        denied(server.serve(&stale), "stale_journal");
+        let resolved = check(&server, &resolve, Some(&old));
+        let conflicting = change(request(&resolve, Some(&old)), 19101, |b| {
+            b["resolution"]["instance"] = resolved["release"]["instance"].clone()
+        });
+        denied(server.serve(&conflicting), "resolution_conflict");
+        denied(server.serve(&request("create-first-mark", Some(&old))), "blocked");
+        let foreign =
+            change(request(&release, Some(&old)), 19102, |b| b["root"] = json!("0".repeat(64)));
+        denied(server.serve(&foreign), "ack_mismatch");
+        let delayed = if name == "reduce-noop" {
+            let attempt = change(request(&release, Some(&old)), 19103, |_| {});
+            let answer = server.step(&server.step(&server.begin(&attempt)));
+            denied(server.step(&proposal), "retired");
+            Some(answer)
+        } else {
+            None
+        };
+        server.now = 61000;
+        let grant = check(&server, "takeover", None)["grant"].take();
+        if let Some(answer) = delayed {
+            denied(server.step(&answer), "stale_writer");
+        }
+        denied(server.serve(&request(&release, Some(&old))), "stale_writer");
+        let run = |suffix: &str| check(&server, &format!("{name}-{suffix}"), Some(&grant));
+        run("read-header");
+        let mut page = run("read-resolution");
+        let stale_page =
+            change(request(&format!("{name}-read-resolution"), Some(&grant)), 19107, |b| {
+                b["root"] = Json::Null
+            });
+        denied(server.serve(&stale_page), "stale_cursor");
+        if name == "reduce-update" {
+            let answer = server.step(&server.step(&server.begin(&request(&release, Some(&grant)))));
+            let mut ack = serde_json::from_slice::<Json>(&answer.body).unwrap();
+            let foreign = scenario("participants", "reduce-update-foreign-release");
+            ack["action"]["ReleaseInstance"]["receipt"] =
+                foreign["input"]["message"]["receipt"].clone();
+            denied(server.step(&Response::json(202, &ack)), "ack_mismatch");
+            assert_eq!(run("read-resolution"), page);
+        }
+        run("confirm-release");
+        run("confirm-release");
+        let reserve_again = change(reserve_copy(&grant), 19108, |_| {});
+        denied(server.serve(&reserve_again), "retired");
+        let replay = change(request(&resolve, Some(&grant)), 19104, |_| {});
+        assert_eq!(server.serve(&replay), Response::json(200, &resolved));
+        page["releases"][0]["state"] = json!("confirmed");
+        let read = change(request(&format!("{name}-read-resolution"), Some(&grant)), 19105, |_| {});
+        assert_eq!(server.serve(&read), Response::json(200, &page));
+        if name == "reduce-update" {
+            check(&server, "create-first-mark", Some(&grant));
+            let missing = change(request("reduce-update-pending", Some(&grant)), 19106, |b| {
+                b.as_object_mut().unwrap().remove("resolution_root");
+            });
+            denied(server.serve(&missing), "resolution_conflict");
+            run("pending");
+            run("observed");
+        }
+        for object in
+            ["put-local-only-inventory", "put-reduce-update-head", "put-first-deploy-race-affected"]
+        {
+            check(&server, object, Some(&grant));
+        }
+        for suffix in ["checkpoint", "prepare", "verify-0", "swap"] {
+            run(suffix);
+        }
+        check(&server, &format!("{name}-release"), Some(&active(&grant)));
+        published_copy(&server, &trace["expect"]["ok"]);
+        let gate:i64=server.index.0.query_row("SELECT sequence FROM v2_gates WHERE closed_by IS NULL AND NOT EXISTS(SELECT 1 FROM v2_copy_claims)",[],|r|r.get(0)).unwrap();
+        assert_eq!(initial["gate_sequence"], gate);
+        let calls: i64 =
+            server.stage.0.query_row("SELECT count(*) FROM v2_journal", [], |r| r.get(0)).unwrap();
+        assert_eq!(trace["expect"]["ok"]["updates"], calls);
+    }
+}
+
 fn reserved_copy(name: &str, prefix: &str) -> (SqlStore, Json) {
     let initial = &scenario("scenarios", name)["input"]["initial"];
     let (server, grant) = prior_stage(initial, &initial["owner"]);

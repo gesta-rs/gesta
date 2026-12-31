@@ -100,7 +100,8 @@ fn settled(sql: &impl Sql, op: &str) -> Result<()> {
         .query(
             "SELECT 1 FROM v2_dispatches d LEFT JOIN v2_resolutions r USING(operation,dispatch)
          LEFT JOIN v2_journal j USING(operation,dispatch) WHERE d.operation=?1 AND
-         (r.dispatch IS NULL OR j.unresolved_by IS NOT NULL) LIMIT 1",
+         (r.dispatch IS NULL OR j.unresolved_by IS NOT NULL
+             OR (j.dispatch IS NULL AND json_extract(r.entry,'$.mode')='reduced')) LIMIT 1",
             &[Value::text(op)],
         )?
         .is_empty()
@@ -211,7 +212,7 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
     let op = ck["operation"].as_str().ok_or_else(corrupt)?;
     let disposal = !sql
         .query(
-            "SELECT 1 FROM v2_dispatches WHERE operation=?1
+            "SELECT 1 FROM v2_effective_dispatches WHERE operation=?1
         AND action IN ('delete','cleanup','retain','replace_create_first','replace_delete_first') LIMIT 1",
             &[Value::text(op)],
         )?

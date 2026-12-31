@@ -171,6 +171,13 @@ pub(super) fn read(
                     .ok_or_else(|| conflict("not_reachable"))?;
             record(sql, stage, "evidence", &entry, entry.get("value").ok_or_else(corrupt)?)
         }
+        "resolutions" => {
+            fields(body, &["after", "limit", "root"])?;
+            if header.get("resolution_root") != body.get("root") {
+                return Err(conflict("stale_cursor"));
+            }
+            page::resolutions(sql, operation, body)
+        }
         "plan" => {
             fields(body, &["after", "limit", "root"])?;
             root(&header, body, "plan_root")?;

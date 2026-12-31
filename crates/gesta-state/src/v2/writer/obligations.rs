@@ -36,7 +36,7 @@ fn validate(sql: &impl Sql, op: &str, entries: &[Json]) -> Result<Vec<(String, S
              SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=d.dispatch)
          )
          SELECT d.resource,d.dispatch,coalesce(o.reason,'missing'),d.action,d.instance,d.intent,r.entry
-         FROM v2_dispatches d
+         FROM v2_effective_dispatches d
          LEFT JOIN outstanding o ON o.dispatch=d.dispatch
          LEFT JOIN v2_resolutions r ON r.operation=?1 AND r.dispatch=d.dispatch
          WHERE d.operation=?1 AND (o.reason IS NOT NULL OR (

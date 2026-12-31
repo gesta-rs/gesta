@@ -107,6 +107,50 @@ pub(super) fn plan(sql: &impl Sql, stage: &str, operation: &str, body: &Json) ->
     page(rows, limit, plan_entry, |last| Ok(id(&last["key"])?.into()))
 }
 
+pub(super) fn resolutions(sql: &impl Sql, op: &str, body: &Json) -> Result<Response> {
+    let count = limit(body["limit"].as_u64())?;
+    let after = if body["after"].is_null() { "" } else { id(&body["after"])? };
+    if body["root"].is_null() {
+        return Ok(Response::json(200, &json!({"entries":[],"next":null,"releases":[]})));
+    }
+    let rows = sql.query(
+        "SELECT r.dispatch,r.entry,h.receipt FROM v2_resolutions r
+        LEFT JOIN v2_reductions h USING(operation,dispatch)
+        WHERE r.operation=?1 AND r.dispatch>?2 ORDER BY r.dispatch LIMIT ?3",
+        &[Value::text(op), Value::text(after), Value::int(count as u64 + 1)],
+    )?;
+    let mut entries = Vec::new();
+    let mut releases = Vec::new();
+    let mut size = 128;
+    for row in rows.iter().take(count) {
+        let [Value::Text(key), Value::Text(entry), receipt] = row.as_slice() else {
+            return Err(corrupt().into());
+        };
+        size += entry.len()
+            + key.len()
+            + 32
+            + match receipt {
+                Value::Blob(data) => data.len() + 1,
+                _ => 0,
+            };
+        if size > 65536 {
+            break;
+        }
+        entries.push(
+            json!({"key":key,"value":serde_json::from_str::<Json>(entry).map_err(|_|corrupt())?}),
+        );
+        if *receipt != Value::Null {
+            releases.push(storage::decode::<Json>(receipt)?);
+        }
+    }
+    let next = if entries.len() < rows.len() {
+        Some(id(&entries.last().ok_or_else(corrupt)?["key"])?)
+    } else {
+        None
+    };
+    Ok(Response::json(200, &json!({"entries":entries,"next":next,"releases":releases})))
+}
+
 pub(super) fn obligations(sql: &impl Sql, operation: &str, body: &Json) -> Result<Response> {
     let limit = limit(body["limit"].as_u64())?;
     let after = if body["after"].is_null() { "" } else { id(&body["after"])? };

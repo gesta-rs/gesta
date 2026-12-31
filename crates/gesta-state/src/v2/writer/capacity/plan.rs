@@ -47,6 +47,7 @@ pub(super) fn count(
         operation TEXT NOT NULL,dispatch TEXT NOT NULL,resource TEXT NOT NULL,instance TEXT NOT NULL,
         action TEXT NOT NULL,requires_id TEXT,intent TEXT NOT NULL,PRIMARY KEY(operation,dispatch))",&[])?;
     sql.exec("CREATE INDEX IF NOT EXISTS v2_dispatch_resource ON v2_dispatches(operation,resource,instance)",&[])?;
+    resolution::project(sql)?;
     let Some(root) = root else { return Ok(0) };
     let objects = Objects::open(sql, stage)?;
     let uploaded = |kind: &str, id: &str| -> Result<()> {

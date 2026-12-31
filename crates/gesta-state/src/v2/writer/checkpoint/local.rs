@@ -5,7 +5,7 @@ use super::*;
 pub(in super::super) fn only_updates(sql: &impl Sql, op: &str) -> Result<bool> {
     Ok(sql
         .query(
-            "SELECT 1 FROM v2_dispatches WHERE operation=?1 AND action!='update' LIMIT 1",
+            "SELECT 1 FROM v2_effective_dispatches WHERE operation=?1 AND action NOT IN ('update','noop') LIMIT 1",
             &[Value::text(op)],
         )?
         .is_empty())
@@ -33,12 +33,12 @@ pub(super) fn frozen(sql: &impl Sql, ck: &Json) -> Result<()> {
            FROM pages q JOIN v2_object_paths p ON p.stage=?1 AND p.kind=q.kind AND p.page=q.id
            WHERE p.child IS NULL
          ), updates AS (
-           SELECT d.resource,json_extract(j.entry,'$.outcome') AS outcome FROM v2_dispatches d
+           SELECT d.resource,d.action,json_extract(j.entry,'$.outcome') AS outcome FROM v2_effective_dispatches d
            LEFT JOIN v2_journal j USING(operation,dispatch) WHERE d.operation=?2
          ), expected AS (
-           SELECT resource FROM leaves WHERE role='old' EXCEPT SELECT resource FROM updates
+           SELECT resource FROM leaves WHERE role='old' EXCEPT SELECT resource FROM updates WHERE action='update'
          ), candidate AS (SELECT resource FROM leaves WHERE role='new')
-         SELECT resource FROM updates WHERE outcome IS NOT 'observed'
+         SELECT resource FROM updates WHERE action='update' AND outcome IS NOT 'observed'
          UNION ALL SELECT resource FROM updates WHERE resource NOT IN (SELECT resource FROM leaves WHERE role='affected')
          UNION ALL SELECT a.resource FROM leaves a LEFT JOIN leaves o ON o.role='owner' AND o.resource=a.resource
            WHERE a.role='affected' AND (a.generation IS NOT o.generation OR

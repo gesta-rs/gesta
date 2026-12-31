@@ -61,7 +61,7 @@ pub(super) fn candidate(
            FROM pages q JOIN v2_object_paths p ON p.stage=?1 AND p.kind=q.kind AND p.page=q.id
            WHERE p.child IS NULL
          ), effects AS (
-           SELECT d.resource AS id,d.action,d.instance FROM v2_dispatches d JOIN v2_journal j
+           SELECT d.resource AS id,d.action,d.instance FROM v2_effective_dispatches d JOIN v2_journal j
              USING(operation,dispatch) WHERE d.operation=?2
              AND json_extract(j.entry,'$.outcome') IN ('observed','deleted','deleted_prior')
            UNION ALL SELECT d.resource,d.action,d.instance FROM v2_dispatches d JOIN v2_resolutions r

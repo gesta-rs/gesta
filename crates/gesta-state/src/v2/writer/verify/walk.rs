@@ -283,12 +283,17 @@ impl Updates {
         if prior || opposite == *entry {
             return Ok(());
         }
-        if store.sql.query("SELECT 1 FROM v2_dispatches WHERE operation=?1 AND resource=?2 AND action='update' LIMIT 1",
-            &[Value::text(store.op), Value::text(resource)])?.is_empty() {
-            return Err(conflict("outside_scope"));
-        }
+        let rows=store.sql.query("SELECT min(reduced) FROM v2_effective_dispatches WHERE operation=?1 AND resource=?2 AND action='update'",
+            &[Value::text(store.op), Value::text(resource)])?;
+        let optional = rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(Value::as_u64)
+            .ok_or_else(|| conflict("outside_scope"))?;
         store.uploaded("resource", text(entry.get("value").ok_or_else(corrupt)?, "version")?)?;
-        self.remaining = self.remaining.checked_sub(1).ok_or_else(mismatch)?;
+        if optional == 0 {
+            self.remaining = self.remaining.checked_sub(1).ok_or_else(mismatch)?;
+        }
         Ok(())
     }
 }
@@ -340,16 +345,17 @@ pub(super) fn begin(
                 .ok_or_else(mismatch)
         };
         let rows = sql.query(
-            "SELECT count(DISTINCT resource) FROM v2_dispatches WHERE operation=?1",
+            "SELECT count(DISTINCT resource) FROM v2_effective_dispatches WHERE operation=?1 AND reduced=0",
             &[Value::text(op)],
         )?;
         let remaining =
             rows.first().and_then(|r| r.first()).and_then(Value::as_u64).ok_or_else(corrupt)?;
         let updates = Updates { prior: root(&old)?, candidate: root(&new)?, remaining };
-        if updates.prior == updates.candidate {
+        if updates.prior != updates.candidate {
+            walk.updates = Some(updates);
+        } else if remaining != 0 {
             return Err(conflict("incomplete"));
         }
-        walk.updates = Some(updates);
     }
     let mut versions = Versions::default();
     let inventory =

@@ -35,6 +35,12 @@ pub(in super::super) fn reserve(
     let header = ready(sql, grant, op)?;
     schema(sql)?;
     let args = [Value::text(op), Value::text(resource), Value::text(instance)];
+    if !sql
+        .query("SELECT 1 FROM v2_reductions WHERE operation=?1 AND resource=?2", &args[..2])?
+        .is_empty()
+    {
+        return Err(conflict("retired"));
+    }
     let rows=sql.query("SELECT d.action,old.instance FROM v2_dispatches d LEFT JOIN v2_dispatches old
         ON old.operation=d.operation AND old.dispatch=d.requires_id
         WHERE d.operation=?1 AND d.resource=?2 AND d.instance=?3 AND d.action IN ('replace_create_first','create_replacement')",&args)?;
@@ -81,6 +87,8 @@ pub(in super::super) fn reserve(
 }
 
 pub(super) fn registry(sql: &impl Sql) -> Result<()> {
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_released_instances(stage TEXT NOT NULL,operation TEXT NOT NULL,
+        resource TEXT NOT NULL,receipt BLOB NOT NULL,PRIMARY KEY(stage,operation,resource))",&[])?;
     sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_copy_claims(instance TEXT PRIMARY KEY,stage TEXT NOT NULL,
         resource TEXT NOT NULL,operation TEXT NOT NULL,prior TEXT NOT NULL,status TEXT NOT NULL,
@@ -125,6 +133,15 @@ pub(in super::super) fn participant(
     }
     let old = owner.pointer("/instances/0/id").and_then(Json::as_str).ok_or_else(stale)?;
     registry_schema(sql)?;
+    if !sql
+        .query(
+            "SELECT 1 FROM v2_released_instances WHERE stage=?1 AND operation=?2 AND resource=?3",
+            &[Value::text(stage), Value::text(op), Value::text(&p.resource)],
+        )?
+        .is_empty()
+    {
+        return Err(conflict("retired"));
+    }
     if sql
         .query(
             "SELECT 1 FROM v2_claims WHERE stage=?1 AND resource=?2 AND instance=?3

@@ -7,6 +7,7 @@ pub(super) struct Plan<'a> {
     pub(super) instance: String,
     pub(super) action: String,
     pub(super) intent: String,
+    pub(super) reduced: bool,
     requires: Option<String>,
 }
 
@@ -18,7 +19,7 @@ pub(super) fn plan<'a>(
 ) -> Result<Plan<'a>> {
     let Some(row) = sql
         .query(
-            "SELECT instance,action,intent,requires_id FROM v2_dispatches
+            "SELECT instance,action,intent,requires_id,reduced FROM v2_effective_dispatches
          WHERE operation=?1 AND dispatch=?2 AND resource=?3",
             &[Value::text(op), Value::text(dispatch), Value::text(resource)],
         )?
@@ -26,8 +27,8 @@ pub(super) fn plan<'a>(
     else {
         return Err(conflict("not_admitted"));
     };
-    let [Value::Text(instance), Value::Text(action), Value::Text(intent), requires] =
-        <[Value; 4]>::try_from(row).map_err(|_| corrupt())?
+    let [Value::Text(instance), Value::Text(action), Value::Text(intent), requires, reduced] =
+        <[Value; 5]>::try_from(row).map_err(|_| corrupt())?
     else {
         return Err(corrupt().into());
     };
@@ -36,7 +37,16 @@ pub(super) fn plan<'a>(
         Value::Text(id) => Some(id),
         _ => return Err(corrupt().into()),
     };
-    Ok(Plan { op, resource, dispatch, instance, action, intent, requires })
+    Ok(Plan {
+        op,
+        resource,
+        dispatch,
+        instance,
+        action,
+        intent,
+        requires,
+        reduced: reduced.as_u64() == Some(1),
+    })
 }
 
 impl Plan<'_> {
@@ -151,12 +161,13 @@ impl Plan<'_> {
         {
             return Err(conflict("outcome_unknown"));
         }
-        if !sql
-            .query(
-                "SELECT 1 FROM v2_resolutions WHERE operation=?1 AND dispatch=?2",
-                &[Value::text(self.op), Value::text(self.dispatch)],
-            )?
-            .is_empty()
+        if !self.reduced
+            && !sql
+                .query(
+                    "SELECT 1 FROM v2_resolutions WHERE operation=?1 AND dispatch=?2",
+                    &[Value::text(self.op), Value::text(self.dispatch)],
+                )?
+                .is_empty()
         {
             return Err(conflict("resolution_conflict"));
         }
