@@ -52,6 +52,11 @@ enum Target<'a> {
     Existing(&'a gesta_iac::registered::Batch<'a>),
 }
 
+enum Permit {
+    Insert,
+    Admit,
+}
+
 impl Operation<'_> {
     /// Read one journal root, authenticate every settled dispatch and re-observe
     /// current ownership. Keep the returned bytes until publication is prepared.
@@ -97,7 +102,7 @@ impl Operation<'_> {
                 for entry in page.entries {
                     let id = entry.dispatch;
                     let intent = approvals.intent(id).ok_or(Error::InvalidResponse)?;
-                    let stored = self.recover_journal(root, &entry, request()?).await?;
+                    let (stored, admitted) = self.read_attempt(root, &entry, request()?).await?;
                     if journals
                         .insert(
                             id,
@@ -105,8 +110,8 @@ impl Operation<'_> {
                                 entry,
                                 frame: stored.frame,
                                 intent: intent.into(),
-                                admitted: true,
-                                attempt: 1,
+                                admitted,
+                                attempt: u64::from(admitted),
                                 not_applied_final: false,
                             },
                         )
@@ -207,8 +212,8 @@ impl Operation<'_> {
         Ok((checkpoint, manifest))
     }
 
-    /// Send a new create only after preflight and a fresh pending insert. Pass
-    /// `None` after a lost answer to observe a verified stored slot instead.
+    /// An active writer inserts a fresh pending record. A successor can only
+    /// admit the exact pending version. Pass `None` to observe an admitted call.
     /// Never report an effect as settled until its conditional write succeeds.
     pub async fn dispatch_create(
         &self,
@@ -217,7 +222,14 @@ impl Operation<'_> {
         journal: &VerifiedJournal<'_>,
         pending: Option<(&[u8], u64)>,
     ) -> Result<Outcome, Error> {
-        Ok(self.drive(Target::Create(providers, row), journal, pending).await?.0)
+        Ok(self
+            .drive(
+                Target::Create(providers, row),
+                journal,
+                pending.map(|(frame, generation)| (frame, generation, self.permit())),
+            )
+            .await?
+            .0)
     }
 
     /// Verify the predecessor evidence and observe the exact copy before an
@@ -231,14 +243,28 @@ impl Operation<'_> {
         if batch.predecessor().head != self.open.predecessor {
             return Err(Error::InvalidObject);
         }
-        Ok(self.drive(Target::Existing(batch), journal, pending).await?.0)
+        Ok(self
+            .drive(
+                Target::Existing(batch),
+                journal,
+                pending.map(|(frame, generation)| (frame, generation, self.permit())),
+            )
+            .await?
+            .0)
+    }
+
+    fn permit(&self) -> Permit {
+        match self.grant.mode {
+            Mode::Active => Permit::Insert,
+            Mode::RecoveryOnly => Permit::Admit,
+        }
     }
 
     async fn drive(
         &self,
         target: Target<'_>,
         journal: &VerifiedJournal<'_>,
-        pending: Option<(&[u8], u64)>,
+        pending: Option<(&[u8], u64, Permit)>,
     ) -> Result<(Outcome, Option<Vec<u8>>), Error> {
         let resolution = if journal.reduced().map_err(Refusal::Dispatch)? {
             let Header::Charged(header) = self.recover_header(request()?).await? else {
@@ -252,7 +278,7 @@ impl Operation<'_> {
         if entry.stage != self.grant.stage || entry.operation != self.open.operation {
             return Err(Error::InvalidObject);
         }
-        let result = if let Some((frame, generation)) = pending {
+        let result = if let Some((frame, generation, admission)) = pending {
             if entry.version != digest(frame) || entry.length != frame.len() as u64 {
                 return Err(Error::InvalidObject);
             }
@@ -266,7 +292,10 @@ impl Operation<'_> {
             let id = request()?;
             let mut refusal = None;
             let permit = async {
-                refusal = self.start_dispatch(&mutation, id).await.err();
+                refusal = match admission {
+                    Permit::Insert => self.start_dispatch(&mutation, id).await.err(),
+                    Permit::Admit => self.admit_dispatch(&mutation, id).await.err(),
+                };
                 refusal.is_none()
             };
             let result = match target {
@@ -286,7 +315,9 @@ impl Operation<'_> {
                 return Err(Error::NotAdmitted);
             };
             let root = header.journal_root.ok_or(Error::NotAdmitted)?;
-            self.recover_journal(&root, entry, request()?).await?;
+            if !self.read_attempt(&root, entry, request()?).await?.1 {
+                return Err(Error::NotAdmitted);
+            }
             match target {
                 Target::Create(providers, row) => journal.recover_create(providers, row).await?,
                 Target::Existing(batch) => {

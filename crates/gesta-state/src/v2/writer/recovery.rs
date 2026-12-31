@@ -65,7 +65,14 @@ fn root<'a>(header: &Json, body: &'a Json, role: &str) -> Result<&'a str> {
     Err(conflict("not_reachable"))
 }
 
-fn record(sql: &impl Sql, stage: &str, kind: &str, entry: &Json, slot: &Json) -> Result<Response> {
+fn record(
+    sql: &impl Sql,
+    stage: &str,
+    kind: &str,
+    entry: &Json,
+    slot: &Json,
+    admitted: Option<bool>,
+) -> Result<Response> {
     let version = slot["version"].as_str().ok_or_else(corrupt)?;
     let bytes = Objects::open(sql, stage)?.get(kind, version)?;
     if slot["length"].as_u64() != Some(bytes.len() as u64) {
@@ -75,11 +82,19 @@ fn record(sql: &impl Sql, stage: &str, kind: &str, entry: &Json, slot: &Json) ->
     struct Record<'a> {
         entry: &'a Json,
         record: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admitted: Option<bool>,
     }
-    Ok(Response::json(200, &Record { entry, record: URL_SAFE_NO_PAD.encode(bytes) }))
+    Ok(Response::json(200, &Record { entry, record: URL_SAFE_NO_PAD.encode(bytes), admitted }))
 }
 
-fn trusted(sql: &impl Sql, header: &Json, resource: &str, dispatch: &str) -> Result<Response> {
+fn trusted(
+    sql: &impl Sql,
+    header: &Json,
+    resource: &str,
+    dispatch: &str,
+    include_admission: bool,
+) -> Result<Response> {
     if !valid(resource, 32) || !valid(dispatch, 32) {
         return Err(bad_request());
     }
@@ -94,7 +109,22 @@ fn trusted(sql: &impl Sql, header: &Json, resource: &str, dispatch: &str) -> Res
     {
         return Err(corrupt().into());
     }
-    record(sql, stage, "journal", &entry, &entry)
+    // Admission does not change the sealed frame or its index root. Read the
+    // permit in the same transaction, and only for clients requesting it.
+    let admitted = if include_admission {
+        let rows = sql.query(
+            "SELECT started FROM v2_journal WHERE operation=?1 AND dispatch=?2",
+            &[Value::text(operation), Value::text(dispatch)],
+        )?;
+        match rows.first().and_then(|r| r.first()).and_then(Value::as_u64) {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => return Err(corrupt().into()),
+        }
+    } else {
+        None
+    };
+    record(sql, stage, "journal", &entry, &entry, admitted)
 }
 
 pub(super) fn read(
@@ -206,7 +236,7 @@ pub(super) fn read(
             let entry =
                 checkpoint::lookup(&Objects::open(sql, stage)?, "evidence_index", root, evidence)?
                     .ok_or_else(|| conflict("not_reachable"))?;
-            record(sql, stage, "evidence", &entry, entry.get("value").ok_or_else(corrupt)?)
+            record(sql, stage, "evidence", &entry, entry.get("value").ok_or_else(corrupt)?, None)
         }
         "resolutions" => {
             fields(body, &["after", "limit", "root"])?;
@@ -230,6 +260,7 @@ pub(super) fn read(
                 "approved_intent",
                 &entry,
                 entry.pointer("/value/intent").ok_or_else(corrupt)?,
+                None,
             )
         }
         "journal" if body.get("resource").is_some() || body.get("dispatch").is_some() => {
@@ -240,16 +271,22 @@ pub(super) fn read(
                 &header,
                 body["resource"].as_str().ok_or_else(bad_request)?,
                 body["dispatch"].as_str().ok_or_else(bad_request)?,
+                false,
             )
         }
         _ if suffix.starts_with("journal/") => {
-            fields(body, &["root"])?;
+            let include_admission = body.get("include_admission") == Some(&Json::Bool(true));
+            if include_admission {
+                fields(body, &["root", "include_admission"])?;
+            } else {
+                fields(body, &["root"])?;
+            }
             root(&header, body, "journal_root")?;
             let (resource, dispatch) = suffix
                 .strip_prefix("journal/")
                 .and_then(|s| s.split_once('/'))
                 .ok_or_else(bad_request)?;
-            trusted(sql, &header, resource, dispatch)
+            trusted(sql, &header, resource, dispatch, include_admission)
         }
         _ if suffix == "journal" || suffix.starts_with("journal?") => {
             fields(body, &["root"])?;

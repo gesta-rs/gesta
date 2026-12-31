@@ -136,8 +136,8 @@ impl Operation<'_> {
         Ok(dirty)
     }
 
-    /// Execute an admitted batch. Re-entry observes pending or unknown attempts;
-    /// it never replays a provider send. On `OutcomeUnknown` keep this deployment
+    /// Execute an admitted batch. Re-entry observes admitted attempts and can
+    /// start an unadmitted pending call. On `OutcomeUnknown` keep this deployment
     /// for recovery. Stage the returned candidate once and keep its manifest.
     pub async fn apply_deployment<'a>(
         &'a self,
@@ -160,7 +160,20 @@ impl Operation<'_> {
         let mut outstanding = BTreeMap::new();
         let mut proofs = BTreeMap::new();
         let mut deferred = false;
-        for &id in approvals.order() {
+        // A previous writer may have sent independent calls out of plan order.
+        // Settle those before consuming any remaining permits on takeover.
+        let mut recovery_order;
+        let mut order = approvals.order();
+        if self.grant.mode == Mode::RecoveryOnly
+            && journals
+                .values()
+                .any(|s| s.admitted && matches!(s.entry.outcome.as_str(), "pending" | "unknown"))
+        {
+            recovery_order = order.to_vec();
+            recovery_order.sort_by_key(|id| !journals.get(id).is_some_and(|s| s.admitted));
+            order = &recovery_order;
+        }
+        for &id in order {
             let step = calls.step(id).map_err(Refusal::Dispatch)?;
             if step.reduction.as_ref().is_some_and(|r| r.mode == "satisfied") {
                 continue;
@@ -195,10 +208,18 @@ impl Operation<'_> {
             } else {
                 Target::Existing(batch)
             };
-            let start = !journals.contains_key(&id);
-            let stored = match journals.remove(&id) {
-                Some(saved) => saved,
-                None => pending(d, id, &step, calls.predecessor())?,
+            let (stored, permit) = match journals.remove(&id) {
+                Some(saved) if saved.admitted => (saved, None),
+                Some(saved) => (saved, Some(Permit::Admit)),
+                None => {
+                    if self.grant.mode == Mode::RecoveryOnly
+                        && step.action != "create_replacement"
+                        && step.reduction.is_none()
+                    {
+                        return Err(Error::NotAdmitted);
+                    }
+                    (pending(d, id, &step, calls.predecessor())?, Some(Permit::Insert))
+                }
             };
             let verified = calls
                 .open(&stored.entry, &stored.frame, |dep| {
@@ -206,8 +227,18 @@ impl Operation<'_> {
                 })
                 .map_err(Refusal::Dispatch)?;
             let stored = if matches!(stored.entry.outcome.as_str(), "pending" | "unknown") {
+                if self.grant.mode == Mode::RecoveryOnly
+                    && permit.is_some()
+                    && unsettled.values().any(|r| *r == Reason::Unknown)
+                {
+                    return Err(Error::OutcomeUnknown);
+                }
                 let (outcome, frame) = self
-                    .drive(target, &verified, start.then_some((&stored.frame, dirty.generation)))
+                    .drive(
+                        target,
+                        &verified,
+                        permit.map(|p| (stored.frame.as_slice(), dirty.generation, p)),
+                    )
                     .await?;
                 match frame {
                     Some(frame) => settled(stored, outcome, frame)?,
@@ -277,8 +308,8 @@ fn pending(
         entry,
         frame: frame.into(),
         intent: a.intent(id).ok_or(Error::InvalidObject)?.into(),
-        admitted: true,
-        attempt: 1,
+        admitted: false,
+        attempt: 0,
         not_applied_final: false,
     })
 }
@@ -292,6 +323,8 @@ fn settled(mut saved: Snapshot, outcome: Outcome, frame: Vec<u8>) -> Result<Snap
         Outcome::Pending => return Err(Error::JournalOutcome),
     }
     .into();
+    saved.admitted = true;
+    saved.attempt = 1;
     saved.entry.length = frame.len() as u64;
     saved.entry.version = digest(&frame);
     saved.frame = frame;

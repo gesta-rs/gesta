@@ -14,6 +14,9 @@ use gesta_iac::{
 use gesta_state_client::registry::operation::{Header, Outcome, WorkPhase};
 use std::{cell::RefCell, collections::BTreeMap};
 
+#[path = "program/pending.rs"]
+mod pending;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Queue {
     delay: u32,

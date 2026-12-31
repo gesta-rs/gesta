@@ -58,7 +58,7 @@ fn prove_edges(sql: &impl Sql, op: &str, proofs: &Json) -> Result<()> {
              WHERE d.operation=?1 AND d.dispatch=?2
              AND NOT EXISTS (SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=?2)
              AND NOT EXISTS (SELECT 1 FROM v2_resolutions r WHERE r.operation=?1 AND r.dispatch=?2
-                AND json_extract(r.entry,'$.mode')!='blocked')
+                AND json_extract(r.entry,'$.mode')!='blocked' AND d.action!='retain')
              AND NOT EXISTS (SELECT 1 FROM json_each(?3) p WHERE NOT EXISTS (
                 SELECT 1 FROM v2_dispatches t WHERE t.operation=?1 AND t.dispatch=p.value))",
             &[Value::text(op), Value::text(id), Value::Text(proof[1].to_string())],
@@ -98,8 +98,7 @@ fn validate(sql: &impl Sql, op: &str, entries: &[Json]) -> Result<Vec<(String, S
            WHERE p.reason IN ('failed','blocked') AND NOT EXISTS (
              SELECT 1 FROM v2_journal j WHERE j.operation=?1 AND j.dispatch=d.dispatch)
              AND NOT EXISTS (SELECT 1 FROM v2_resolutions r WHERE r.operation=?1 AND r.dispatch=d.dispatch
-                AND (json_extract(r.entry,'$.mode')='satisfied' OR
-                     (json_extract(r.entry,'$.mode')='approved' AND json_extract(r.entry,'$.action')='retain')))
+                AND json_extract(r.entry,'$.mode')='satisfied')
              AND NOT EXISTS (SELECT 1 FROM v2_blockers b WHERE b.operation=?1 AND b.dispatch=d.dispatch)
            UNION
            SELECT b.dispatch,'blocked' FROM outstanding p JOIN v2_blockers b
@@ -149,6 +148,15 @@ fn validate(sql: &impl Sql, op: &str, entries: &[Json]) -> Result<Vec<(String, S
             match resolution {
                 Value::Null => blocked.push((dispatch.clone(), value)),
                 Value::Text(prior) if *prior == value => (),
+                Value::Text(prior) if action == "retain" => {
+                    let approved: Json = serde_json::from_str(prior).map_err(|_| corrupt())?;
+                    if approved
+                        != json!({"mode":"approved","action":action,"instance":instance,"intent":intent})
+                    {
+                        return Err(conflict("resolution_conflict"));
+                    }
+                    blocked.push((dispatch.clone(), value));
+                }
                 _ => return Err(conflict("resolution_conflict")),
             }
         }
@@ -242,7 +250,7 @@ pub(super) fn replace(sql: &impl Sql, grant: &Grant, body: &Json, fresh: bool) -
     if !blocked.is_empty() {
         for (dispatch, entry) in blocked {
             sql.exec(
-                "INSERT INTO v2_resolutions(operation,dispatch,entry) VALUES(?1,?2,?3)",
+                "INSERT OR REPLACE INTO v2_resolutions(operation,dispatch,entry) VALUES(?1,?2,?3)",
                 &[operation.clone(), Value::Text(dispatch), Value::Text(entry)],
             )?;
         }

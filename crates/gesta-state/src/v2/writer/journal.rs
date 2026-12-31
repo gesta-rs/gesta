@@ -165,7 +165,10 @@ pub(super) fn admit(
     }
     plan.check(sql, grant, &header, body, true, owners)?;
     let entry = slot(sql, op, dispatch)?.ok_or_else(|| conflict("stale_journal"))?;
-    if entry.get("outcome").and_then(Json::as_str) != Some("pending")
+    if entry.get("stage").and_then(Json::as_str) != Some(&grant.fence.stage)
+        || entry.get("operation").and_then(Json::as_str) != Some(op)
+        || entry.get("dispatch").and_then(Json::as_str) != Some(dispatch)
+        || entry.get("outcome").and_then(Json::as_str) != Some("pending")
         || entry.get("version").and_then(Json::as_str) != Some(text("version")?)
         || entry.get("resource").and_then(Json::as_str) != Some(resource)
     {

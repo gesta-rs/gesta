@@ -412,6 +412,35 @@ impl Operation<'_> {
         }
         Ok(page)
     }
+    pub(super) async fn read_attempt(
+        &self,
+        root: &str,
+        expected: &JournalEntry,
+        request: OperationId,
+    ) -> Result<(Recovered<JournalEntry>, bool), Error> {
+        if expected.outcome != "pending" {
+            return Ok((self.recover_journal(root, expected, request).await?, true));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Pending {
+            entry: JournalEntry,
+            record: String,
+            admitted: bool,
+        }
+        let req = self.recovery(&format!("journal/{}/{}", expected.resource, expected.dispatch));
+        let reply: Pending =
+            self.send(req, request, json!({"root":root, "include_admission":true})).await?;
+        if expected.stage != self.grant.stage
+            || expected.operation != self.open.operation
+            || &reply.entry != expected
+        {
+            return Err(Error::InvalidResponse);
+        }
+        let record = Record { entry: reply.entry, record: reply.record };
+        Ok((record.decode(|e| (e.length, &e.version))?, reply.admitted))
+    }
+
     pub async fn recover_journal(
         &self,
         root: &str,
