@@ -176,6 +176,16 @@ using `next` as the exclusive cursor. When recovery confirms an effect,
 record the new list against the new journal root. The old list stays
 readable until that write succeeds.
 
+Once every unknown outcome is settled, pass the observed resources to
+`prepare_observed`. If failed or blocked work remains, the checkpoint must
+say `partial`. Publication advances the state revision, not the deployment
+counter. The head keeps the affected producers unavailable when the stage
+clears the in-flight dirty mark.
+
+Only observed creations get owners. After capacity release, use the original
+plan and obligations root with `Registry::obligations` to read what still
+needs replanning.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
