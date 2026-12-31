@@ -213,6 +213,58 @@ fn lease() -> Lease {
 }
 
 #[tokio::test]
+async fn the_remote_catalog_rechecks_output_targets_before_a_first_lease() {
+    use gesta_iac::{
+        Stack,
+        registry::{ReferenceBindings, catalog::Catalog},
+    };
+    let connection = Connection::new();
+    let client = connection.registered().await;
+    let mut stack = Stack::new("default/web/test".parse().unwrap());
+    let prod = stack.reference("web", "prod");
+    stack.output("url", prod.output::<String>("url"));
+    let missing = Stack::new("absent/web/test".parse().unwrap());
+    assert_eq!(
+        ReferenceBindings::preview(&client, &missing).await,
+        Err(Error::Registry(Refusal::MissingProject))
+    );
+    let old = ReferenceBindings::preview(&client, &stack).await.unwrap();
+    assert_eq!(old.producers[0].binding.stage(), id(4));
+    assert!(old.consumer.binding.is_none());
+    let dir = Directory::new();
+    let intent = dir.prepare(
+        "register",
+        Mutation::Register(Register {
+            request: id(35),
+            store: id(1),
+            expected_membership_generation: 2,
+            project: id(2),
+            stack: id(3),
+            stack_name: "web".into(),
+            stage: id(6),
+            stage_name: "test".into(),
+        }),
+    );
+    Catalog::send(&client, intent).await.unwrap();
+    let mut proposed = lease();
+    assert_eq!(
+        old.admit(&client, &stack, &proposed).await,
+        Err(Error::Registry(Refusal::StaleMembership))
+    );
+    proposed.membership_generation = 3;
+    let current = ReferenceBindings::preview(&client, &stack).await.unwrap();
+    let changed = Stack::new(stack.stage().clone());
+    assert_eq!(
+        current.admit(&client, &changed, &proposed).await,
+        Err(Error::Registry(Refusal::StaleBinding))
+    );
+    let grant = current.admit(&client, &stack, &proposed).await.unwrap();
+    assert_eq!(grant.stage, id(6));
+    assert_eq!(grant.writer_generation, 1);
+    Catalog::release(&client, &grant, id(55)).await.unwrap();
+}
+
+#[tokio::test]
 async fn writer_replays_preserve_deadlines_and_fence_stale_clients() {
     let connection = Connection::new();
     let first = connection.registered().await;

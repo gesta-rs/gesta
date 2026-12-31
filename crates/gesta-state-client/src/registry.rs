@@ -6,9 +6,14 @@ mod writer;
 
 use crate::{HttpTransport, STATE_TOKEN, StateTransport, UrlStore, state::exchange};
 use gesta_iac::StoreChoice;
+use gesta_iac::identity::OperationId;
 use gesta_iac::identity::{ProjectId, StackId, StageAddress, StageBinding, StageId, StoreId};
 use gesta_iac::record::MAX_COUNTER;
 use gesta_iac::registry::{Error as Refusal, Lookup, Metadata, Page};
+use gesta_iac::registry::{
+    Grant, Lease,
+    intent::{Intent, Reply},
+};
 use gesta_iac::secrets::Secrets;
 use gesta_state::http::{Method, PROTOCOL_HEADER, Request, Response};
 use gesta_state::wire::Version;
@@ -268,6 +273,42 @@ impl RegistryClient {
             self.discover().await?;
         }
         Ok(Page { items: page.items, next: page.next })
+    }
+}
+
+impl gesta_iac::registry::catalog::Catalog for RegistryClient {
+    type Failure = Error;
+
+    async fn discover(&self) -> Result<Metadata, Error> {
+        self.discover().await
+    }
+    async fn lookup(&self, address: &StageAddress) -> Result<Lookup, Error> {
+        self.lookup(address).await
+    }
+    async fn list(
+        &self,
+        project: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page, Error> {
+        self.list(project, limit, cursor).await
+    }
+    async fn send(&self, intent: Intent) -> Result<Reply, Error> {
+        self.send(intent).await
+    }
+    async fn acquire(&self, stage: StageId, lease: &Lease) -> Result<Grant, Error> {
+        self.acquire(stage, lease, lease.nonce).await
+    }
+    async fn renew(
+        &self,
+        grant: &Grant,
+        ttl_ms: u64,
+        request: OperationId,
+    ) -> Result<Grant, Error> {
+        self.renew(grant, ttl_ms, request).await
+    }
+    async fn release(&self, grant: &Grant, request: OperationId) -> Result<u64, Error> {
+        self.release(grant, request).await
     }
 }
 

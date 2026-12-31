@@ -44,6 +44,13 @@ the program again, `Registry::check_references` rejects changed membership
 or a different set of references or bindings. It does not check whether
 the outputs are still current.
 
+`ReferenceBindings::preview` accepts the same `Catalog` interface for memory,
+local files (`Registry::catalog`) and a remote `RegistryClient`. Remote lookups
+must agree on the store and membership generation. After registration, preview
+again. `ReferenceBindings::admit` checks that the program still names the same
+producers before asking for a grant. The store checks membership when fencing
+the writer. A recovery grant cannot start a new deployment.
+
 A local registry and legacy state cannot share a root. Moving a directory preserves its
 store identity. A copy is a backup, not an independent store. `check_distinct` detects
 copies opened together, but cannot detect a disconnected copy.
@@ -246,6 +253,13 @@ manifest's checkpoint and candidate head. Each active copy needs the same sealed
 evidence in both indexes and a matching physical id from the provider. After
 delete-first replacement the checkpoint can still hold evidence for the deleted
 copy. The candidate owner must omit it. This check does not open the gate.
+
+The store can verify an uploaded graph with `registry::verification::Admission`.
+It reads the two heads, checkpoint and typed pages from a stage-scoped dictionary.
+Each step commits its position with its scratch rows. `Verification::advance`
+then checks the submitted inventory against the reachable changes. Only the
+last committed receipt can resume the walk. A matching digest alone does not
+let a caller read a page under another role.
 
 Before preparation, `Registry::stage_inventory` accepts the inventory pages
 tail first. Each page lists new pages and resource versions in digest order.
