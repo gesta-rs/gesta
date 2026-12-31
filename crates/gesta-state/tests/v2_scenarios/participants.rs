@@ -81,6 +81,10 @@ impl Schedule {
         let kind = input["action"].as_str().unwrap();
         let msg = &input["message"];
         let expected = &fixture["expect"]["ok"];
+        if matches!(kind, "release_instance" | "confirm_instance_release") {
+            self.release_copy(step, &fixture);
+            return;
+        }
         if matches!(
             kind,
             "extend_eligibility"
@@ -94,8 +98,25 @@ impl Schedule {
             self.lifecycle(path, step, &fixture);
             return;
         }
-        if matches!(path, "participants/bounds-before-accept" | "participants/bounds-wrong-plan") {
-            // Neither private acknowledgement can be produced by the public API.
+        if path == "participants/bounds-wrong-plan" {
+            let original = self.next.as_ref().unwrap();
+            let mut wrong = body(original);
+            let mut ack = msg["ack"].clone();
+            assert_eq!(ack.as_object_mut().unwrap().remove("admitted"), Some(json!(true)));
+            wrong["action"]["Capacity"]["message"]["ConfirmBounds"] = ack;
+            let reply = self.store.private(&wrong);
+            assert_eq!(reply, Response::json(409, &fixture["expect"]));
+            assert_eq!(
+                stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
+                "frozen"
+            );
+            return;
+        }
+        if path == "participants/bounds-before-accept" {
+            // No positive registry acknowledgement exists yet. This engine
+            // check cannot be represented by a trusted ConfirmBounds message.
+            assert!(self.next.is_none());
+            assert!(scalar::<bool>(&self.store.index, "SELECT summary IS NULL FROM v2_capacity"));
             assert_eq!(
                 stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
                 "frozen"
@@ -107,24 +128,29 @@ impl Schedule {
             path,
             "participants/early-flip" | "participants/batch-conflict" | "participants/batch-replay"
         ) {
-            // Resume can only fetch the next missing batch, not submit arbitrary
-            // private batches or advance the flip while the delta is incomplete.
-            let cursor =
-                stored(&self.store.index, "SELECT reply FROM v2_owner_replies WHERE step='0'");
-            assert_eq!(cursor["complete"], false);
-            if path == "participants/batch-replay" {
+            // A retry uses the successor's authority, never the original grant.
+            let before = stored(&self.store.index, "SELECT state FROM v2_owner_transfers");
+            assert_eq!(msg["manifest"], before["manifest"]);
+            let private = if kind == "publish_owners" {
+                json!({"Flip":msg["expected_batches"]})
+            } else {
+                let mut batch = msg.clone();
+                batch["grant"] = self.grant.clone();
+                json!({"Batch":batch})
+            };
+            let reply =
+                self.store.publication_fixture(&self.grant, &msg["operation"], private, None);
+            assert_eq!(stored(&self.store.index, "SELECT state FROM v2_owner_transfers"), before);
+            if let Some(error) = fixture["expect"].get("error") {
+                assert_eq!(reply, Response::json(409, &json!({"error":error})));
+            } else {
+                let cursor =
+                    stored(&self.store.index, "SELECT reply FROM v2_owner_replies WHERE step='0'");
                 assert_eq!(&cursor, expected);
-                let install = self
-                    .start("install", &case("participants/partial-install")["input"]["message"]);
-                let begin = self.store.send(&install);
-                let fetch = self.store.send(&begin);
-                assert_eq!(
-                    action(&fetch)["Publication"]["step"]["Fetch"]["next_batch"],
-                    cursor["next_batch"]
-                );
-                self.next = Some(self.store.send(&fetch));
+                let fetch = &action(&reply)["Publication"]["step"]["Fetch"];
+                assert_eq!(fetch["next_batch"], cursor["next_batch"]);
+                self.next = Some(self.store.send(&reply));
             }
-            self.boundaries.push(path.into());
             return;
         }
         if path == "participants/early-promotion" {

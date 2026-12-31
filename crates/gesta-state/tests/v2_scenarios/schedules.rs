@@ -10,22 +10,28 @@ mod full {
     use super::*;
     schedules!(true; clean_abort,opening_refusal,capacity_refusal,renewal_fences_stale,
         partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,
-        frozen_plan_underquote,local_only);
+        frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration);
+}
+// The entire discovery response is compared, including private ledger reads.
+// This is not a claim that an HTTP discovery endpoint exposes those ledgers.
+mod ledger_discovery {
+    use super::*;
+    schedules!(true; aborted_claim,abandoned_capacity,dirty_before_intent,replay_after_takeover,
+        lost_charge_ack,partial_charge_takeover,release_interrupted,freeze_crash,admission_reply_lost,
+        confirmation_crash,confirmation_reply_lost,aggregate_admission_lost);
 }
 mod projected {
     use super::*;
-    schedules!(false; concurrent_bootstrap,lost_registration,abort_definitive_refusal,aborted_claim,
-        abandoned_capacity,redeploy_after_abort,dirty_before_intent,replay_after_takeover,
-        capacity_offline,lost_charge_ack,partial_charge_takeover,release_interrupted,
-        freeze_crash,admission_reply_lost,confirmation_crash,confirmation_reply_lost,
-        aggregate_admission_lost,refuse_abort_success,conflicting_journal,lost_provider_outcome,
+    schedules!(false; abort_definitive_refusal,
+        reduce_update,reduce_noop,protected_cleanup,redeploy_after_abort,
+        capacity_offline,refuse_abort_success,conflicting_journal,lost_provider_outcome,
         late_provider_success,pinned_reader,cleanup_crash,ordinary_update,ordinary_cleanup,retained_copy,
         bounds_fencing,delete_last,delete_first_crash,delete_first_before_call,replacement_create_crash,
         replacement_before_create,partial_deployment,concurrent_journal,dirty_advanced,abort_wins,decision_wins,
         create_first_replacement,fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
 }
 
-fn exists(db: &Db, table: &str) -> bool {
+pub(super) fn exists(db: &Db, table: &str) -> bool {
     db.0.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
         [table],
@@ -55,7 +61,13 @@ impl Schedule {
             | "registry/bootstrap-repeat"
             | "registry/bootstrap-competing" => {
                 let mut template = case("wire/bootstrap")["input"]["request"].take();
-                let mut payload = input["request"].clone();
+                let mut payload = if path == "registry/bootstrap-repeat" {
+                    let retry = self.retry.take().unwrap();
+                    assert_eq!(retry, input["request"]);
+                    retry
+                } else {
+                    input["request"].clone()
+                };
                 template["headers"][REQUEST_HEADER] =
                     payload.as_object_mut().unwrap().remove("request").unwrap();
                 template["body"] = payload;
@@ -67,9 +79,12 @@ impl Schedule {
                 }
             }
             "steps/retry-concurrent-bootstrap" | "steps/retry-lost-registration" => {
-                // The native transport has no client-side intent directory.
-                assert_eq!(self.retry.take().unwrap(), ok["request"]);
-                self.boundaries.push(path.into());
+                // Both contracts explicitly source this input from the caller.
+                // Compare it to the lost send, then replay the caller's copy.
+                assert_eq!(input["source"], "caller");
+                let caller = input["request"].clone();
+                assert_eq!(self.retry.replace(caller).unwrap(), ok["request"]);
+                assert_eq!(self.retry.as_ref(), Some(&ok["request"]));
             }
             "steps/fully-released" | "steps/fresh-only" => {
                 let mut used = json!({"stage_bytes":self.store_used(stage),"index_bytes":self.store_used(index),"opening_bytes":4096-scalar::<i64>(stage,"SELECT free FROM v2_operations")});
@@ -342,7 +357,7 @@ impl Schedule {
         assert_eq!(self.holder, step["client"]);
         assert_eq!(active(&self.store.stage), self.grant);
         let dispatch = step.get("dispatch").unwrap_or(&step["dispatch_id"]);
-        let (instance,entry):(String,String)=self.store.stage.0.query_row("SELECT d.instance,j.entry FROM v2_dispatches d JOIN v2_journal j USING(operation,dispatch,resource) JOIN v2_operations USING(operation) WHERE d.dispatch=?1",[dispatch.as_str().unwrap()],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let (instance,entry):(String,String)=self.store.stage.0.query_row("SELECT d.instance,j.entry FROM v2_effective_dispatches d JOIN v2_journal j USING(operation,dispatch,resource) JOIN v2_operations USING(operation) WHERE d.dispatch=?1",[dispatch.as_str().unwrap()],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
         assert_eq!(instance, step["instance"]);
         let entry: Json = serde_json::from_str(&entry).unwrap();
         assert_eq!(entry["dispatch"], *dispatch);
@@ -359,7 +374,7 @@ impl Schedule {
         self.boundaries.push(format!("external provider {}", step["provider"]));
     }
 
-    fn check_owner(&self, owner: &Json) {
+    pub(super) fn check_owner(&self, owner: &Json) {
         let db = &self.store.index;
         if owner.is_null() {
             if exists(db, "v2_owner_heads") {
@@ -444,6 +459,34 @@ impl Schedule {
             return;
         }
         self.check_state(ok);
+        if self.boundaries.iter().any(|path| path == "steps/protected-cleanup") {
+            let prior = stored(
+                index,
+                "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
+            );
+            let mut copies: Vec<_> = prior["instances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].as_str().unwrap())
+                .collect();
+            copies.sort_unstable();
+            let mut expected: Vec<_> =
+                ok["instances"].as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
+            expected.sort_unstable();
+            assert_eq!(copies, expected);
+        }
+        if exists(stage, "v2_reductions")
+            && scalar::<bool>(stage, "SELECT EXISTS(SELECT 1 FROM v2_reductions)")
+        {
+            assert_eq!(scalar::<i64>(stage, "SELECT count(*) FROM v2_journal"), ok["updates"]);
+            assert_eq!(scalar::<i64>(stage, "SELECT count(*) FROM v2_replacements"), 0);
+            assert_eq!(scalar::<i64>(index, "SELECT count(*) FROM v2_copy_claims"), 0);
+            assert_eq!(
+                scalar::<i64>(index, "SELECT sequence FROM v2_gates WHERE closed_by IS NULL"),
+                initial["gate_sequence"]
+            );
+        }
         if let Some(owners) = ok["owners"].as_object() {
             assert_eq!(
                 scalar::<i64>(

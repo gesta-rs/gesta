@@ -38,8 +38,13 @@ impl Store {
         for name in ["bootstrap", "create-project"] {
             store.wire(name);
         }
-        if let Some(binding) = initial.get("binding") {
-            assert_eq!(&store.wire("binding-new"), binding);
+        if initial.get("binding").is_some() || initial.get("source_delta").is_some() {
+            let registered = store.wire("binding-new");
+            if let Some(binding) = initial.get("binding") {
+                assert_eq!(&registered, binding);
+            } else {
+                assert_eq!(registered["stage"], initial["active"]["stage"]);
+            }
             // Create the authorities through a real lease, then load only the initial
             // fence counters and lease. No scenario result, cursor or claim is seeded.
             let lease = case("wire/initial-lease");
@@ -71,7 +76,9 @@ impl Store {
                     1
                 );
             }
-            store.seed(initial);
+            if initial.get("source_delta").is_none() {
+                store.seed(initial);
+            }
         }
         store
     }
@@ -85,6 +92,33 @@ impl Store {
         let routed = writer::routed(req).unwrap();
         let reply = transaction(&self.index, |db| v2::index(db, &routed.request, self.now));
         routed.forward(reply)
+    }
+
+    // Explicit private fixture inputs (including deliberately conflicting
+    // messages) still pass the real receiving authority's writer check.
+    pub fn publication_fixture(
+        &self,
+        grant: &Json,
+        operation: &Json,
+        step: Json,
+        locator: Option<String>,
+    ) -> Response {
+        let rpc = json!({"locator":locator,"action":{"Publication":{"grant":grant,"operation":operation,"step":step}}});
+        self.private(&rpc)
+    }
+
+    pub fn private(&self, rpc: &Json) -> Response {
+        let stage = rpc["locator"].is_string();
+        if stage {
+            assert_eq!(
+                rpc["locator"],
+                scalar::<String>(&self.index, "SELECT locator FROM v2_bindings")
+            );
+        }
+        let db = if stage { &self.stage } else { &self.index };
+        transaction(db, |db| {
+            v2::participant(db, &serde_json::to_vec(&rpc).unwrap(), stage, self.now)
+        })
     }
 
     // Only deliver continuations that actually left an authority. A coordinator

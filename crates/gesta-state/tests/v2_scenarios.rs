@@ -3,14 +3,20 @@
 //! resolve named endpoints, contact providers or assert provider create counts.
 //! Unsupported engine steps are enumerated at the boundary, never default successes.
 
+#[path = "v2_scenarios/discovery.rs"]
+mod discovery;
 #[path = "v2_scenarios/initial.rs"]
 mod initial;
 #[path = "v2_scenarios/lifecycle.rs"]
 mod lifecycle;
 #[path = "v2_scenarios/participants.rs"]
 mod participants;
+#[path = "v2_scenarios/reductions.rs"]
+mod reductions;
 #[path = "v2_scenarios/schedules.rs"]
 mod schedules;
+#[path = "v2_scenarios/split.rs"]
+mod split;
 #[path = "v2_scenarios/store.rs"]
 mod store;
 mod support;
@@ -21,7 +27,7 @@ use store::{Store, scalar, stored};
 
 fn case(path: &str) -> Json {
     static DATA: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
-        ["scenarios", "steps", "wire", "participants", "registry"]
+        ["scenarios", "steps", "wire", "participants", "registry", "approval"]
             .into_iter()
             .map(|file| {
                 let path = format!(
@@ -102,6 +108,12 @@ impl Schedule {
     }
     fn wire(&mut self, name: &str, step: &Json) {
         let mut fixture = case(name);
+        if name == "wire/binding-replay"
+            && let Some(retry) = self.retry.take()
+        {
+            assert_eq!(fixture["input"]["request"], retry);
+            fixture["input"]["request"] = retry;
+        }
         let req = self.command(&mut fixture, step);
         if let Some(hold) = step.get("hold") {
             let rpc = if hold == "decision" { self.choose(&req) } else { self.store.begin(&req) };
@@ -116,7 +128,9 @@ impl Schedule {
             self.retire_request(&req, fixture["expect"]["ok"].take());
             return;
         }
-        if name == "wire/abort-finish" && self.grant["mode"] == "recovery_only" {
+        if matches!(name, "wire/abort-finish" | "wire/reduce-noop-swap" | "wire/reduce-update-swap")
+            && self.grant["mode"] == "recovery_only"
+        {
             let rpc = self.work(&req);
             assert_eq!(body(&rpc)["action"]["Promote"]["receipt"], fixture["expect"]["ok"]["body"]);
             self.next = Some(rpc);
@@ -264,42 +278,26 @@ impl Schedule {
                 self.next = Some(self.choose(&req));
                 self.boundaries.push(path.into()); // No standalone engine proof response.
             }
-            path if path.starts_with("steps/discover-") => {
-                // Check persisted recovery coordinates, not the engine's assembled inventory.
-                let ok = &expected["ok"];
-                let h =
-                    stored(&self.store.stage, "SELECT coalesce(header,opening) FROM v2_operations");
-                assert_eq!(h["operation"], ok["operation"]);
-                assert_eq!(self.store.dirty(), ok["dirty"]);
-                if !ok["progress"]["installed"].is_null() {
-                    assert_eq!(
-                        stored(&self.store.stage, "SELECT ack FROM v2_installs"),
-                        ok["progress"]["installed"]
-                    );
-                }
-                if !ok["progress"]["flipped"].is_null() {
-                    assert_eq!(
-                        stored(&self.store.index, "SELECT state FROM v2_owner_transfers")["receipt"],
-                        ok["progress"]["flipped"]
-                    );
-                }
-                if !ok["progress"]["gate"].is_null() {
-                    assert_eq!(
-                        stored(&self.store.index, "SELECT opened FROM v2_decisions"),
-                        ok["progress"]["gate"]
-                    );
-                }
-                self.boundaries.push(path.into());
+            path if path.starts_with("steps/discover-") => self.discover(path, &fixture),
+            "approval/replace-update" | "approval/replace-noop" => self.approval(path, &fixture),
+            "registry/policy-protected-now" | "steps/protected-cleanup" => {
+                self.protection(path, &fixture)
             }
             path if fixture["check"] == "admit_dispatch"
                 && path != "steps/reject-create-before-delete" =>
             {
                 let input = &fixture["input"];
                 if path == "steps/dispatch-before-confirm" {
-                    assert_eq!(
-                        stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
-                        "frozen"
-                    );
+                    let mut wire = case("wire/record-create");
+                    let pending = &wire["input"]["request"]["body"];
+                    for key in ["operation", "dispatch", "dirty_generation"] {
+                        assert_eq!(pending[key], input[key]);
+                    }
+                    assert_eq!(wire["expect"]["ok"]["body"]["version"], input["version"]);
+                    let mut req = self.command(&mut wire, &Json::Null);
+                    req.path.push_str("/start");
+                    assert_eq!(self.store.serve(&req), Response::json(409, expected));
+                    return;
                 } else {
                     let entry: String = self
                         .store
@@ -317,6 +315,12 @@ impl Schedule {
                     let entry: Json = serde_json::from_str(&entry).unwrap();
                     assert_eq!(entry["version"], input["version"]);
                     assert_eq!(entry["outcome"], "pending");
+                    if let Some(root) = input.get("resolution_root") {
+                        assert_eq!(
+                            stored(&self.store.stage, "SELECT header FROM v2_operations")["resolution_root"],
+                            *root
+                        );
+                    }
                     assert_eq!(
                         self.store.dirty()["generation"] == input["dirty_generation"],
                         expected["ok"]["allowed"] == true
@@ -398,6 +402,7 @@ fn execute(name: &str, complete: bool) {
             && schedule.delivered.is_empty()
             && schedule.offline.is_none()
             && schedule.retiring.is_none()
+            && schedule.retry.is_none()
     );
     assert_eq!(schedule.boundaries.is_empty(), complete, "{name}: {:?}", schedule.boundaries);
     eprintln!("{name}: outside the native transport: {:?}", schedule.boundaries);
