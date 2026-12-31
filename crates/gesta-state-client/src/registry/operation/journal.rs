@@ -117,6 +117,29 @@ impl Operation<'_> {
         mutation: &JournalMutation<'_>,
         request: OperationId,
     ) -> Result<Version, Error> {
+        self.write_journal("journal", mutation, request).await
+    }
+
+    /// Authorize the first send only if this transaction inserts a new pending
+    /// slot. If the reply is lost, even an identical retry must recover rather
+    /// than send. Ordinary journal receipts remain replayable.
+    pub async fn start_dispatch(
+        &self,
+        mutation: &JournalMutation<'_>,
+        request: OperationId,
+    ) -> Result<Version, Error> {
+        if mutation.outcome != Outcome::Pending {
+            return Err(Refusal::BadRequest.into());
+        }
+        self.write_journal("journal/start", mutation, request).await
+    }
+
+    async fn write_journal(
+        &self,
+        path: &str,
+        mutation: &JournalMutation<'_>,
+        request: OperationId,
+    ) -> Result<Version, Error> {
         let write = &mutation.write;
         let pending = mutation.outcome == Outcome::Pending;
         if pending != write.dirty_generation.is_some()
@@ -140,7 +163,7 @@ impl Operation<'_> {
             "record".into(),
             Value::String(transport::encode(write.frame).map_err(|_| Error::InvalidObject)?),
         );
-        let reply: Version = self.post("journal", request, body).await?;
+        let reply: Version = self.post(path, request, body).await?;
         if reply.length != write.frame.len() as u64 || reply.version != digest(write.frame) {
             return Err(Error::InvalidResponse);
         }

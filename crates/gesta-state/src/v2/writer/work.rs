@@ -29,6 +29,7 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                     | "abort/finish"
                     | "dirty"
                     | "journal"
+                    | "journal/start"
                     | "obligations"
                     | "checkpoint"
                     | "prepare"
@@ -128,7 +129,7 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     if !valid(stage) || (!req.query.is_empty() && !matches!(recovery(path), Some((_, "journal")))) {
         return Err(bad_request());
     }
-    let limit = if matches!(path, "staging" | "journal") {
+    let limit = if matches!(path, "staging" | "journal" | "journal/start") {
         (crate::MAX_VALUE_BYTES * 8).div_ceil(6) + 4096
     } else {
         65536
@@ -149,7 +150,9 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     }
     let mut gate = Request::new(Method::Post, CHECK).json(&grant);
     match path {
-        "journal" if body.get("outcome").and_then(Json::as_str) == Some("pending") => {
+        "journal" | "journal/start"
+            if body.get("outcome").and_then(Json::as_str) == Some("pending") =>
+        {
             let id = body
                 .get("resource")
                 .and_then(Json::as_str)
@@ -241,7 +244,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
             return Err(conflict("request_conflict"));
         }
         if let Value::Blob(body) = response
-            && work.path != "abort"
+            && !matches!(work.path.as_str(), "abort" | "journal/start")
         {
             return Ok(Response { status: 200, content_type: "application/json".into(), body });
         }
@@ -259,7 +262,13 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         "prepare" => super::checkpoint::prepare(sql, &grant, &work.body)?,
         "verify" => super::verify::advance(sql, &grant, &work.body)?,
         "dirty" => super::dirty::mark(sql, &grant, &work.body, &work.owners)?,
-        "journal" => super::journal::record(sql, &grant, &work.body, &work.owners)?,
+        "journal" | "journal/start" => super::journal::record(
+            sql,
+            &grant,
+            &work.body,
+            &work.owners,
+            work.path == "journal/start",
+        )?,
         "obligations" => super::obligations::replace(sql, &grant, &work.body, fresh)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,
         "owners/reserve" => super::claim::reserve(sql, &grant, &work.body)?,

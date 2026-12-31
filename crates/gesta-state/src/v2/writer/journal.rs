@@ -131,6 +131,7 @@ pub(super) fn record(
     grant: &Grant,
     body: &Json,
     owners: &claim::existing::Owners,
+    start: bool,
 ) -> Result<Response> {
     let text = |key: &str| body[key].as_str().ok_or_else(bad_request);
     let op = text("operation")?;
@@ -176,6 +177,16 @@ pub(super) fn record(
     }
     let plan = admission::plan(sql, op, dispatch, resource)?;
     let current = load(sql, op, dispatch)?;
+    // Only the transaction that inserts a new pending slot may authorize a
+    // send. An exact replay of its receipt must go through observation instead.
+    if start {
+        if outcome != "pending" || !expected.is_null() {
+            return Err(bad_request());
+        }
+        if current.is_some() {
+            return Err(conflict("stale_journal"));
+        }
+    }
     let encoded = text("record")?;
     if encoded.len() > (crate::MAX_VALUE_BYTES * 8).div_ceil(6) {
         return Err(refuse(413, "object_too_large"));
@@ -203,7 +214,7 @@ pub(super) fn record(
     validate_transition(current.as_ref(), expected, &plan.action, outcome)?;
     if outcome == "pending" {
         plan.admit(sql, grant, &header, body)?;
-        if plan.action == "update" {
+        if matches!(plan.action.as_str(), "update" | "delete" | "cleanup") {
             owners.check_copy(sql, &header, resource, &plan.instance, &plan.action)?;
         }
     }

@@ -37,6 +37,49 @@ fn frame(name: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_replayed_pending_receipt_never_permits_a_second_send() {
+    for lose in [false, true] {
+        let (conn, client, grant) = admitted().await;
+        let open = open();
+        let op = client.operation(grant.stage, &grant, &open).unwrap();
+        let row: Row = serde_json::from_value(
+            case("reserve-owner")["expect"]["ok"]["body"]["declaration"].take(),
+        )
+        .unwrap();
+        op.reserve_owner(&row, id("reserve-owner")).await.unwrap();
+        let pending = frame("record-create");
+        let members = [row.resource()];
+        let root = dirty_root(members).unwrap();
+        let mut call = JournalMutation {
+            resource: row.resource(),
+            dispatch: serde_json::from_value(body("record-create")["dispatch"].take()).unwrap(),
+            outcome: Outcome::Pending,
+            write: JournalWrite { frame: &pending, expected: None, dirty_generation: Some(1) },
+            resolution_root: None,
+        };
+        assert!(op.start_dispatch(&call, request(701)).await.is_err());
+        let mark = op.mark_dirty(0, &members, root.as_deref(), id("first-mark")).await.unwrap();
+        call.write.dirty_generation = Some(mark.generation);
+        conn.lose.set(lose);
+        let first = op.start_dispatch(&call, request(702)).await;
+        let stale = Error::Registry(Refusal::Dispatch(Dispatch::StaleJournal));
+        if lose {
+            assert_eq!(first.unwrap_err(), stale)
+        } else {
+            assert_eq!(first.unwrap().version, body("record-create-observed")["expected"])
+        }
+        for n in [702, 703] {
+            assert_eq!(op.start_dispatch(&call, request(n)).await.unwrap_err(), stale);
+        }
+        let prior = op.record_journal(&call, request(704)).await.unwrap();
+        assert_eq!(prior.version, body("record-create-observed")["expected"]);
+        apply(&conn, &grant, "record-create-observed");
+        assert_eq!(op.start_dispatch(&call, request(702)).await.unwrap_err(), stale);
+        assert_eq!(op.record_journal(&call, request(704)).await.unwrap(), prior);
+    }
+}
+
+#[tokio::test]
 async fn claim_and_fence_before_pending_then_recover_the_exact_frame() {
     let (conn, client, grant) = admitted().await;
     let open = open();
