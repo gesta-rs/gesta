@@ -151,6 +151,27 @@ pub(super) fn read(
                 }),
             ))
         }
+        "prepared" => {
+            fields(body, &["checkpoint"])?;
+            let expected = body
+                .get("checkpoint")
+                .and_then(Json::as_str)
+                .filter(|id| valid(id, 64))
+                .ok_or_else(bad_request)?;
+            if header.get("checkpoint").and_then(Json::as_str) != Some(expected) {
+                return Err(conflict("not_reachable"));
+            }
+            let (ck, manifest) = checkpoint::read(sql, operation)?;
+            if checkpoint::id(&ck)? != expected
+                || manifest
+                    .as_ref()
+                    .is_some_and(|m| m.get("checkpoint") != header.get("checkpoint"))
+            {
+                return Err(corrupt().into());
+            }
+            let id = manifest.as_ref().map(checkpoint::id).transpose()?;
+            Ok(Response::json(200, &json!({"checkpoint":expected,"manifest":id})))
+        }
         "publication" => {
             fields(body, &["manifest"])?;
             let (ck, manifest) = checkpoint::load(sql, operation)?;

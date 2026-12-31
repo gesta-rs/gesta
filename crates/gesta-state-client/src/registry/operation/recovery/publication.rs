@@ -96,6 +96,28 @@ pub(in crate::registry::operation) fn commitment(value: &impl Serialize) -> Resu
 }
 
 impl Operation<'_> {
+    /// Discover the prepared candidate from the pending header's checkpoint.
+    /// `None` means the checkpoint froze but preparation has not committed.
+    pub async fn prepared_manifest(
+        &self,
+        checkpoint: &str,
+        request: OperationId,
+    ) -> Result<Option<String>, Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Prepared {
+            checkpoint: String,
+            #[serde(deserialize_with = "Option::deserialize")]
+            manifest: Option<String>,
+        }
+        let reply: Prepared =
+            self.send(self.recovery("prepared"), request, json!({"checkpoint":checkpoint})).await?;
+        if reply.checkpoint != checkpoint || !hash(checkpoint) || !valid_roots(&[&reply.manifest]) {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(reply.manifest)
+    }
+
     /// Read the pinned preparation, without advancing verification or installing a head.
     pub async fn recover_publication(
         &self,

@@ -9,6 +9,42 @@ mod obligations;
 mod publication;
 pub use publication::*;
 
+impl RegistryClient {
+    /// Recover the opening arguments after takeover without the caller's files.
+    /// This does not open another operation or authorize any provider call.
+    pub async fn pending_open(&self, grant: &Grant, request: OperationId) -> Result<Open, Error> {
+        self.check_store(grant.store)?;
+        let operation = grant
+            .operation
+            .filter(|_| grant.mode == Mode::RecoveryOnly)
+            .ok_or(Refusal::GrantMismatch)?;
+        let req = Request::new(
+            Method::Post,
+            format!("/v2/stages/{}/operations/{operation}/recover/header", grant.stage),
+        )
+        .header(LEASE_HEADER, grant.token.to_string())
+        .header(REQUEST_HEADER, request.to_string())
+        .json(&json!({"grant":grant}));
+        let header: Header = self.request(req).await?;
+        let (predecessor, requested_capacity) = match &header {
+            Header::Opening(h) => (&h.predecessor_head, h.requested_capacity),
+            Header::Charged(h) => (&h.predecessor_head, h.capacity.id),
+        };
+        if !hash(predecessor) {
+            return Err(Error::InvalidResponse);
+        }
+        let open = Open {
+            operation,
+            predecessor: predecessor.clone(),
+            requested_capacity,
+            opening_bytes: OPENING_BYTES,
+            required: vec!["core.3".into(), "operation.1".into()],
+        };
+        self.operation(grant.stage, grant, &open)?.check_header(&header)?;
+        Ok(open)
+    }
+}
+
 fn valid_roots(roots: &[&Option<String>]) -> bool {
     roots.iter().all(|r| r.as_deref().is_none_or(hash))
 }
@@ -180,7 +216,11 @@ impl Operation<'_> {
     }
     pub async fn recover_header(&self, request: OperationId) -> Result<Header, Error> {
         let header = self.send(self.recovery("header"), request, json!({})).await?;
-        match &header {
+        self.check_header(&header)?;
+        Ok(header)
+    }
+    fn check_header(&self, header: &Header) -> Result<(), Error> {
+        match header {
             Header::Opening(reply) => self.check_opening(reply)?,
             Header::Charged(h) => {
                 self.client.check_store(h.store)?;
@@ -217,7 +257,7 @@ impl Operation<'_> {
                 }
             }
         }
-        Ok(header)
+        Ok(())
     }
     pub async fn recover_roots(&self, request: OperationId) -> Result<PriorRoots, Error> {
         let roots: PriorRoots = self.send(self.recovery("roots"), request, json!({})).await?;

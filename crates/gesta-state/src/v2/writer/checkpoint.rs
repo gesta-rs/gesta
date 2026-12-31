@@ -26,7 +26,7 @@ pub(super) fn id(value: &Json) -> Result<String> {
     Ok(digest(&bytes))
 }
 
-fn read(sql: &impl Sql, op: &str) -> Result<(Json, Option<Json>)> {
+pub(super) fn read(sql: &impl Sql, op: &str) -> Result<(Json, Option<Json>)> {
     schema(sql)?;
     let rows = sql.query(
         "SELECT checkpoint,manifest FROM v2_checkpoints WHERE operation=?1",

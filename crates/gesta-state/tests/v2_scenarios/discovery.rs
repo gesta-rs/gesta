@@ -266,19 +266,24 @@ impl Schedule {
                 .flatten();
             bytes.map_or(Json::Null, |b| serde_json::from_slice(&b).unwrap())
         };
-        let candidate = read(stage, "v2_checkpoints", "manifest");
-        let mut manifest = Json::Null;
+        let manifest = if h["checkpoint"].is_null() {
+            Json::Null
+        } else {
+            let mut prepared = self.recover(&op, "prepared", json!({"checkpoint":h["checkpoint"]}));
+            assert_eq!(prepared["checkpoint"], h["checkpoint"]);
+            prepared["manifest"].take()
+        };
         let mut verification = Json::Null;
         let mut decision = Json::Null;
-        if !candidate.is_null() {
-            manifest = json!(digest(&serde_json::to_vec(&candidate).unwrap()));
+        if !manifest.is_null() {
             let proof = self.recover(&op, "publication", json!({"manifest":manifest}));
-            assert_eq!(proof["manifest"], candidate);
+            let candidate = &proof["manifest"];
+            assert_eq!(digest(&serde_json::to_vec(candidate).unwrap()), manifest);
             assert_eq!(digest(&serde_json::to_vec(&proof["checkpoint"]).unwrap()), h["checkpoint"]);
             verification = proof["cursor"].clone();
             let chosen = read(index, "v2_decisions", "manifest");
             if !chosen.is_null() {
-                assert_eq!(chosen, candidate);
+                assert_eq!(&chosen, candidate);
                 let sequence: i64 = index
                     .0
                     .query_row("SELECT sequence FROM v2_decisions WHERE operation=?1", [&op], |r| {

@@ -251,16 +251,35 @@ async fn recovery_verifies_prepared_commitments_and_evidence() {
     ] {
         apply(&conn, &grant, &format!("put-first-deploy-race-{kind}"));
     }
-    for name in ["first-checkpoint", "first-prepare", "first-verify-0"] {
+    apply(&conn, &grant, "first-checkpoint");
+    let Header::Charged(h) = op.recover_header(request(9200)).await.unwrap() else { panic!() };
+    let frozen = h.checkpoint.unwrap();
+    assert_eq!(op.prepared_manifest(&frozen, request(9201)).await.unwrap(), None);
+    for name in ["first-prepare", "first-verify-0"] {
         apply(&conn, &grant, name);
     }
-    let input = body("recover-publication");
-    let manifest = input["manifest"].as_str().unwrap();
-    let publication = op.recover_publication(manifest, id("recover-publication")).await.unwrap();
+    conn.server.set_now(grant.expires_ms);
+    let fresh = RegistryClient::connect(conn.clone(), "test", Some(grant.store)).await.unwrap();
+    let next = fresh
+        .acquire(grant.stage, &serde_json::from_value(body("takeover")).unwrap(), id("takeover"))
+        .await
+        .unwrap();
+    let recovered = fresh.pending_open(&next, request(9202)).await.unwrap();
+    assert_eq!(recovered, open);
+    let op = fresh.operation(next.stage, &next, &recovered).unwrap();
+    let Header::Charged(h) = op.recover_header(request(9203)).await.unwrap() else { panic!() };
+    assert_eq!(
+        op.prepared_manifest(&"a".repeat(64), request(9204)).await.unwrap_err(),
+        Error::NotReachable
+    );
+    let manifest =
+        op.prepared_manifest(&h.checkpoint.unwrap(), request(9205)).await.unwrap().unwrap();
+    assert_eq!(manifest, body("recover-publication")["manifest"]);
+    let publication = op.recover_publication(&manifest, id("recover-publication")).await.unwrap();
     assert!(matches!(publication.cursor, Verification::Walk(_)));
     conn.corrupt.set(Some(|reply| reply["checkpoint"]["ownership_epoch"] = json!(2)));
     assert_eq!(
-        op.recover_publication(manifest, id("recover-publication")).await.unwrap_err(),
+        op.recover_publication(&manifest, id("recover-publication")).await.unwrap_err(),
         Error::InvalidResponse
     );
     let key = serde_json::from_value(body("recover-evidence")["evidence"].take()).unwrap();
