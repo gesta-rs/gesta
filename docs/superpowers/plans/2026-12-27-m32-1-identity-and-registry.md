@@ -128,8 +128,9 @@ to the external engine repository. Check for intervening changes before implemen
   Recover the unused instance release before and after registry commit.
 - [x] Execute reduced updates against the prior copy. Recover a lost reply
   and publish by stage swap without changing ownership.
-- [ ] Publish satisfied results without a provider journal.
-  Extend preparation to partial results with outstanding work.
+- [x] Publish satisfied replacements without a provider journal. Verify the
+  unchanged resource and evidence, including after release takeover.
+- [ ] Extend preparation to partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
