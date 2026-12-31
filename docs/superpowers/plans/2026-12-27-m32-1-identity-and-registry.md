@@ -107,8 +107,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Seek after the last resource on the same pin. Bound each read to 256
   entries, 4 MiB of frames and 272 index pages. Check cross-leaf reads,
   expired pins, changed digests and separators.
-- [ ] Replace the local registry snapshot with per-object storage. Exercise
-  range reads and cleanup against the physical page store.
+- [x] Store published pages and sealed frames in private, stage-scoped files.
+  Journal changed ids before writing. Resolve interrupted writes and unlinks
+  from the committed catalog. Exercise range reads after a move and cleanup.
+- [ ] Move pending uploads out of the local metadata record. Measure physical
+  writes for changed and unchanged trees and interrupt each sync boundary.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
