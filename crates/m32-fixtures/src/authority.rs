@@ -216,6 +216,15 @@ impl Authority {
                         self.acquire(s, grant, body);
                         self.eligible = self.active.clone();
                     }
+                    "release" if path.ends_with("/lease/release") => {
+                        self.validate(s, case);
+                        self.generation += 1;
+                        assert_eq!(reply["writer_generation"], self.generation);
+                        assert_eq!(reply["mode"], "closed");
+                        self.writer = None;
+                        self.active = Value::Null;
+                        self.eligible = Value::Null;
+                    }
                     "renew" => {
                         self.validate(s, case);
                         let expiry = self.now + number(&body["ttl_ms"]);

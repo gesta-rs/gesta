@@ -210,6 +210,10 @@ impl Pool {
         self.confirmed = c.version == 7;
         self.admitted = self.confirmed;
     }
+    pub fn reservation(&self) -> &Value {
+        assert!(self.ready());
+        &self.reservation
+    }
     pub fn ready(&self) -> bool {
         self.ready && !self.aborted
     }

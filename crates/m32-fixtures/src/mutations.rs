@@ -18,6 +18,45 @@ fn reject(name: &str, target: &str, change: impl FnOnce(&mut Value)) {
     assert!(catch_unwind(|| run(&c)).is_err(), "accepted mutation to {target}");
 }
 #[test]
+fn replacement_readers_cannot_change_the_prior_or_release_evidence() {
+    reject("reduce-update", "approval/replace-update", |v| {
+        v["input"]["proposed"]["proposal"]["lookup"] = Value::Null;
+    });
+    reject("delete-first-crash", "steps/deleted-prior", |v| {
+        v["expect"]["ok"]["current"] = "zyxwvutsrqponmlk".into();
+    });
+    reject("retained-copy", "steps/retain-evidence", |v| {
+        v["expect"]["ok"]["reference"] = Value::Null;
+    });
+}
+
+#[test]
+fn readers_cannot_substitute_another_snapshot_or_journal() {
+    reject("pinned-reader", "wire/read-during", |v| {
+        v["expect"]["ok"]["body"]["dirty"]["generation"] = 0.into();
+    });
+    reject("cleanup-crash", "steps/gc-replay", |v| {
+        v["expect"]["ok"]["remaining"] = 1.into();
+    });
+    reject("concurrent-journal", "steps/read-merged-root", |v| {
+        v["expect"]["ok"] = Value::Null;
+    });
+    reject("partial-deployment", "steps/resume-header", |v| {
+        v["expect"]["ok"]["obligations_root"] = Value::Null;
+    });
+}
+
+#[test]
+fn reused_key_resolves_only_to_the_new_claim() {
+    reject("redeploy-after-abort", "steps/reuse-key", |v| {
+        v["expect"]["ok"]["id"] = "00000000000000000000000000000006".into();
+    });
+    reject("redeploy-after-abort", "wire/fresh-reserve", |v| {
+        v["expect"]["ok"]["body"]["declaration"]["key"]["type"] = "Cloudflare.Bucket".into();
+    });
+}
+
+#[test]
 fn ordinary_approval_survives_takeover() {
     reject("verification-crash", "steps/discover-verification-crash", |v| {
         v["expect"]["ok"]["resolution"] = Value::Null

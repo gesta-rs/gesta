@@ -117,6 +117,8 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
     let mut aborting = false;
     let mut retired = BTreeSet::new();
     let mut claims = BTreeSet::new();
+    let mut declarations = BTreeMap::new();
+    let mut edge_receipt = None;
     let mut opening_generation = 0;
     for original in case["input"]["steps"].as_array().unwrap() {
         stats.steps += 1;
@@ -391,6 +393,155 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
                 );
                 assert_eq!(r["reserved"], pending);
             }
+            "resolve" => {
+                assert_eq!(binding["address"], x["address"]);
+                assert_eq!(r["binding"], binding);
+                assert_eq!(r["membership_generation"], binding["registered_at"]);
+            }
+            "resolve_declaration" => {
+                let declaration: &Value = declarations[&crate::raw(&x["key"])];
+                assert_eq!(x["operation"], pending);
+                assert_eq!(declaration["operation"], pending);
+                assert_eq!(r["id"], declaration["resource"]);
+                assert_eq!(r["instance"], declaration["instance"]);
+                assert!(claims.contains(text(&r["id"])));
+            }
+            "inspect" => {
+                assert!(!reg.closed);
+                assert_eq!(r["head"], head);
+                assert_eq!(r["owner"], json!(reg.owners.values().next()));
+                assert_eq!(r["reservations"], u8::from(pool.charged()));
+                assert!(claims.is_empty());
+            }
+            "plan" => {
+                assert_eq!(r["head"], head);
+                assert_eq!(x["address"], binding["address"]);
+                assert!(!reg.closed && pending.is_null() && dirty["root"].is_null());
+                let wanted = &x["resource"];
+                assert_eq!(wanted["stage"], binding["stage"]);
+                let rows = index(c, &c.objects[text(&head)]["roots"]["resources"]);
+                let mut matches = rows.iter().filter(|(_, reference)| {
+                    let row = &c.opened[text(&reference["version"])];
+                    ["name", "type", "parent"].iter().all(|field| row[*field] == wanted[*field])
+                });
+                let (id, _) = matches.next().unwrap();
+                assert!(matches.next().is_none() && reg.owners.contains_key(id));
+                assert_eq!(r["changes"], json!([]));
+            }
+            "inspect_copies" => {
+                let resource = text(&x["resource"]);
+                let prior = &reg.owners[resource]["instances"][0]["id"];
+                let deleted = st.journal.values().any(|version| {
+                    let row = &c.opened[text(version)];
+                    row["resource"] == resource
+                        && row["outcome"] == "deleted_prior"
+                        && row["prior"]["instance"] == *prior
+                });
+                assert_eq!(r["proposed"], *unused.first().unwrap());
+                assert_eq!(provider.instances.contains(text(prior)), !deleted);
+                assert_eq!(r["current"], json!((!deleted).then_some(prior)));
+                assert_eq!(r["cleanup"], if deleted { json!([]) } else { json!([prior]) });
+            }
+            "pin_disposition" => {
+                assert_eq!(x["manifest"], st.manifest);
+                assert_eq!(x["operation"], st.operation);
+                assert_eq!(r["disposition"], x["evidence"]);
+                assert!(reg.dispositions.iter().any(|d| d["operation"] == st.operation
+                    && d["evidence"] == x["evidence"]
+                    && d["action"] == "retained"));
+                let evidence = index(c, &c.objects[text(&st.predecessor)]["roots"]["evidence"]);
+                assert_eq!(r["reference"], evidence[text(&x["evidence"])]);
+            }
+            "check_intent" => {
+                let proposed = &x["proposed"];
+                let dispatch = text(&proposed["dispatch"]);
+                let version = &st.intents[dispatch];
+                assert_eq!(x["approved"]["version"], *version);
+                assert_eq!(
+                    x["approved"]["length"],
+                    crate::decode(text(&c.versions[text(version)])).len()
+                );
+                let mut allowed = c.opened[text(version)].clone();
+                assert_eq!(allowed["action"], "replace_create_first");
+                assert_eq!(allowed["operation"], pending);
+                assert!(unused.contains(text(&allowed["instance"])));
+                allowed["order"] = Value::Null;
+                allowed["instance"] = allowed["prior_instance"].clone();
+                allowed["action"] = proposed["action"].clone();
+                match text(&allowed["action"]) {
+                    "noop" => allowed["proposal"] = Value::Null,
+                    "update" => {
+                        for field in ["instance", "lookup"] {
+                            allowed["proposal"][field] = allowed["prior"][field].clone();
+                        }
+                    }
+                    other => panic!("unapproved reduction {other}"),
+                }
+                assert_eq!(&allowed, proposed);
+                assert_eq!(*r, true);
+            }
+            "inspect_registry" => {
+                assert!(!reg.closed && !reg.flipped.is_null());
+                assert_eq!(r["gate"], "open");
+                assert_eq!(r["owners"], json!(reg.owners));
+                assert!(r["shadow"].is_null());
+                assert_eq!(r["reclaimable"], pending.is_null());
+            }
+            "inspect_published" => {
+                assert!(!reg.closed);
+                assert_eq!(head, r["head"]);
+                assert_eq!(reg.owners[text(&r["owner"]["resource"])], r["owner"]);
+                assert_eq!(strings(&r["instances"]), provider.instances);
+            }
+            "journal_root" => {
+                assert_eq!(x["operation"], pending);
+                assert_eq!(journal_entries(c, r), st.journal);
+            }
+            "read_operation" => {
+                assert_eq!(x["operation"], pending);
+                assert_eq!(r["operation"], pending);
+                assert_eq!(r["predecessor_head"], st.predecessor);
+                assert_eq!(r["plan_root"], st.plan);
+                assert_eq!(r["checkpoint"], st.checkpoint);
+                assert_eq!(r["dirty"], dirty);
+                assert_eq!(r["obligations_root"], st.obligations);
+                if c.version >= 9 {
+                    assert_eq!(r["resolution_root"], st.resolution);
+                }
+                assert_eq!(&r["capacity"], pool.reservation());
+                assert_eq!(journal_entries(c, &r["journal_root"]), st.journal);
+                assert_eq!(a.active["mode"], "recovery_only");
+                assert_eq!(r["phase"], "recovering");
+                for field in [
+                    "store",
+                    "stage",
+                    "binding_generation",
+                    "membership_generation",
+                    "graph_generation",
+                ] {
+                    assert_eq!(r[field], a.active[field]);
+                }
+            }
+            "read_verification" => {
+                assert_eq!(x["operation"], pending);
+                assert_eq!(*r, st.cursor);
+            }
+            "read_intent" => {
+                let version = &st.journal[text(&x["dispatch"])];
+                assert_eq!(r["version"], *version);
+                assert_eq!(r["length"], crate::decode(text(&c.versions[text(version)])).len());
+                let row = &c.opened[text(version)];
+                for field in ["operation", "resource", "outcome", "dispatch"] {
+                    assert_eq!(r[field], row[field]);
+                }
+            }
+            "availability" => {
+                assert_eq!(r["head"], head);
+                assert_eq!(
+                    r["available"],
+                    !index(c, &dirty["root"]).contains_key(text(&x["resource"]))
+                );
+            }
             "inspect_dirty" => assert_eq!(*r, dirty),
             "capacity_status" | "inspect_charges" => pool.inspect(r),
             "reserve_copy" => {
@@ -403,9 +554,33 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
             "release_unused" => {
                 assert!(claims.remove(text(&x["resource"])));
             }
+            "collect_one" | "start_collection" => {
+                let parent = &x["head"];
+                assert_ne!(*parent, head);
+                let pinned = pins
+                    .values()
+                    .any(|pin| pin["head"] == *parent && num(&pin["expires_ms"]) > a.now);
+                if check == "collect_one" {
+                    assert!(pinned);
+                    assert_eq!(*r, json!({"reason":"pinned","reclaimed":false}));
+                } else {
+                    assert!(!pinned);
+                    assert_eq!(r["parent"], *parent);
+                    assert!(closure(c, parent).contains(text(&r["edge"])));
+                    ticket = r.clone();
+                }
+            }
             "release_edge" => {
-                ticket = x.clone();
-                reclaimed.insert(text(&x["parent"]).to_string());
+                assert_eq!(*x, ticket);
+                if let Some(previous) = edge_receipt {
+                    assert_eq!(previous, r);
+                } else {
+                    assert!(!closure(c, &head).contains(text(&x["edge"])));
+                    assert_eq!(r["remaining"], 0);
+                    assert_eq!(r["enqueue"], x["edge"]);
+                    assert!(reclaimed.insert(text(&x["parent"]).to_string()));
+                    edge_receipt = Some(r);
+                }
             }
             "collect_batch" => reclaimed.extend(strings(&r["retired"])),
             "freeze_dispatch" => {
@@ -468,6 +643,7 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
                     reg.retired.insert(text(&r["retired"]).into());
                     retired.insert(text(&r["retired"]));
                     claims.remove(text(&r["retired"]));
+                    declarations.retain(|_, d: &mut &Value| d["resource"] != r["retired"]);
                 }
                 "arbitrate" => {
                     assert_eq!(x["to"], "registry");
@@ -563,7 +739,10 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
                         }
                     }
                     "pins" => {
-                        pins.insert(text(&reply["id"]), reply.clone());
+                        assert_eq!(reply["head"], head);
+                        assert_eq!(reply["revision"], c.objects[text(&head)]["revision"]);
+                        assert_eq!(reply["dirty"], dirty);
+                        assert!(pins.insert(text(&reply["id"]), reply.clone()).is_none());
                     }
                     "release" if path.ends_with("/pins/release") => {
                         pins.remove(text(&b["id"])).unwrap();
@@ -617,6 +796,17 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
                     }
                     "reserve" if path.ends_with("/owners/reserve") => {
                         assert!(pool.admitted);
+                        assert_eq!(b["operation"], pending);
+                        assert!(!reg.retired.contains(text(&b["resource"])));
+                        for field in ["resource", "operation", "instance"] {
+                            assert_eq!(reply[field], b[field]);
+                            assert_eq!(reply["declaration"][field], b[field]);
+                        }
+                        assert_eq!(reply["declaration"]["key"], b["key"]);
+                        let d = &reply["declaration"];
+                        if let Some(previous) = declarations.insert(crate::raw(&b["key"]), d) {
+                            assert_eq!(previous, d);
+                        }
                         claims.insert(text(&reply["resource"]));
                     }
                     "begin" | "reserve" if path.contains("/capacity/") => pool.reserve(
@@ -637,6 +827,11 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
                             assert_eq!(receipt["manifest"], st.manifest);
                         }
                         pool.release();
+                    }
+                    "resume" if path.ends_with("/capacity/resume") => {
+                        assert_eq!(b["operation"], pending);
+                        assert_eq!(b["id"], pool.id);
+                        assert_eq!(reply, pool.reservation());
                     }
                     "staging" => {
                         assert!(pool.ready());
@@ -716,13 +911,27 @@ pub(crate) fn run<'a>(c: &'a Corpus, case: &'a Value, stats: &mut Coverage) {
                     }
                     _ if reply["phase"] == "completed" => assert_eq!(reply["receipt"], receipt),
                     _ if path.contains("?pin=") && reply.get("revision").is_some() => {
-                        historical = pins[path.split_once("?pin=").unwrap().1]["revision"].clone();
+                        let (route, id) = path.split_once("?pin=").unwrap();
+                        let pin = &pins[id];
+                        assert!(a.now < num(&pin["expires_ms"]));
+                        historical = pin["revision"].clone();
                         assert_eq!(historical, reply["revision"]);
+                        let key = route.rsplit('/').next().unwrap();
+                        assert!(closure(c, &pin["head"]).contains(key));
+                        if route.contains("/pages/") {
+                            assert_eq!(reply["dirty"], pin["dirty"]);
+                            assert_eq!(reply["availability"], pin["availability"]);
+                            assert_eq!(reply["page"], c.objects[key]);
+                        } else {
+                            assert!(route.contains("/versions/"));
+                            assert_eq!(reply["bytes"], c.versions[key]);
+                        }
                     }
-                    _ => stats.deferred += 1,
+                    _ if reply["phase"] == "aborted" => assert_eq!(*reply, receipt),
+                    _ => panic!("unhandled HTTP step {key}"),
                 }
             }
-            _ => stats.deferred += 1,
+            _ => panic!("unhandled schedule step {key}"),
         }
     }
     assert!(held.is_empty() && provider.deferred.is_empty() && !must_discover);
