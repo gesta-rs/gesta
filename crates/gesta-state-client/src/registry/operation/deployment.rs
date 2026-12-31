@@ -1,8 +1,86 @@
 use super::*;
-use gesta_iac::{capacity::Costs, registered::Deployment};
+use gesta_iac::{
+    Providers,
+    capacity::Costs,
+    dispatch::{JournalWrite, VerifiedJournal},
+    registered::Deployment,
+    reservation::Row,
+};
 
 fn request() -> Result<OperationId, Error> {
     OperationId::candidate().map_err(|_| Refusal::Io.into())
+}
+
+impl Operation<'_> {
+    /// Send a new create only after preflight and a fresh pending insert. Pass
+    /// `None` after a lost answer to observe a verified stored slot instead.
+    /// Never report an effect as settled until its conditional write succeeds.
+    pub async fn dispatch_create(
+        &self,
+        providers: &Providers,
+        row: &Row,
+        journal: &VerifiedJournal<'_>,
+        pending: Option<(&[u8], u64)>,
+    ) -> Result<Outcome, Error> {
+        let entry = journal.entry();
+        if entry.stage != self.grant.stage || entry.operation != self.open.operation {
+            return Err(Error::InvalidObject);
+        }
+        let result = if let Some((frame, generation)) = pending {
+            if entry.version != digest(frame) || entry.length != frame.len() as u64 {
+                return Err(Error::InvalidObject);
+            }
+            let mutation = JournalMutation {
+                resource: entry.resource,
+                dispatch: entry.dispatch,
+                outcome: Outcome::Pending,
+                write: JournalWrite { frame, expected: None, dirty_generation: Some(generation) },
+                resolution_root: None,
+            };
+            let id = request()?;
+            let mut refusal = None;
+            let permit = async {
+                refusal = self.start_dispatch(&mutation, id).await.err();
+                refusal.is_none()
+            };
+            let result = journal.start_create(providers, row, permit).await;
+            if let Some(e) = refusal {
+                return Err(e);
+            }
+            result?
+        } else {
+            let Header::Charged(header) = self.recover_header(request()?).await? else {
+                return Err(Error::NotAdmitted);
+            };
+            let root = header.journal_root.ok_or(Error::NotAdmitted)?;
+            self.recover_journal(&root, entry, request()?).await?;
+            journal.recover_create(providers, row).await?
+        };
+        let outcome = match result.outcome.as_str() {
+            "observed" => Outcome::Observed,
+            "failed" => Outcome::Failed,
+            "unknown" => Outcome::Unknown,
+            _ => return Err(Error::JournalOutcome),
+        };
+        if let Some(frame) = result.frame {
+            self.record_journal(
+                &JournalMutation {
+                    resource: entry.resource,
+                    dispatch: entry.dispatch,
+                    outcome,
+                    write: JournalWrite {
+                        frame: &frame,
+                        expected: Some(&entry.version),
+                        dirty_generation: None,
+                    },
+                    resolution_root: None,
+                },
+                request()?,
+            )
+            .await?;
+        }
+        Ok(outcome)
+    }
 }
 
 impl RegistryClient {

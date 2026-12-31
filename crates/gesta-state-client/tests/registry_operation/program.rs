@@ -1,14 +1,17 @@
 use super::*;
 use gesta_iac::{
     Cx, Observed, Owner, Prior, Provider, ProviderError, Providers, Resource, Stack,
-    dispatch::{CreateProvider, ExistingProvider, RecoveryRequest},
+    dispatch::{
+        CreateProvider, ExistingProvider, JournalEntry, JournalReader, Recovery, RecoveryRequest,
+        dirty_root,
+    },
     identity::PinId,
     record::RecordKey,
     registered::{Budget, PinnedWriter, Quote, Snapshot},
     registry::ReferenceBindings,
     seal::Key,
 };
-use gesta_state_client::registry::operation::{Header, WorkPhase};
+use gesta_state_client::registry::operation::{Header, Outcome, WorkPhase};
 use std::{cell::RefCell, collections::BTreeMap};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -23,6 +26,9 @@ type Call<'a> = RecoveryRequest<'a, Queue, Value>;
 #[derive(Default, Clone)]
 struct Account(Rc<RefCell<BTreeMap<Vec<u8>, Value>>>);
 impl Provider<Queue> for Account {
+    async fn recover(&self, _: &Cx, r: Call<'_>) -> Result<Recovery<Value>, ProviderError> {
+        Ok(self.0.borrow().get(r.lookup).cloned().map_or(Recovery::Inconclusive, Recovery::Applied))
+    }
     async fn read(
         &self,
         _: &Cx,
@@ -54,6 +60,9 @@ impl CreateProvider<Queue> for Account {
         assert_eq!(cx.resource_id(), Some(r.resource));
         let attrs = json!({"delay":r.props.delay,"id":r.instance});
         assert!(self.0.borrow_mut().insert(r.lookup.to_vec(), attrs.clone()).is_none());
+        if r.props.delay == 8 {
+            return Err(ProviderError::new("lost create reply"));
+        }
         Ok(attrs)
     }
 }
@@ -141,4 +150,72 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
         );
     }
     assert!(account.0.borrow().is_empty());
+    let mut members =
+        deployment.batch().declarations().iter().map(|r| r.resource()).collect::<Vec<_>>();
+    members.sort();
+    let root = dirty_root(members.iter().copied()).unwrap();
+    let mark = op.mark_dirty(0, &members, root.as_deref(), request(2030)).await.unwrap();
+    let reader = JournalReader {
+        plan: approvals.plan(),
+        binding: &binding,
+        key: &key,
+        predecessor: 0,
+        reservation: deployment.reservation(),
+    };
+    let mut lost = None;
+    for e in &page.entries {
+        let frame = deployment.pending(e.key).unwrap();
+        let row = deployment
+            .batch()
+            .declarations()
+            .iter()
+            .find(|r| r.resource() == e.value.resource)
+            .unwrap();
+        let entry = JournalEntry {
+            stage: grant.stage,
+            operation: reader.plan.operation(),
+            resource: row.resource(),
+            dispatch: e.key,
+            predecessor: 0,
+            outcome: "pending".into(),
+            length: frame.len() as u64,
+            version: gesta_state::v2::objects::digest(frame),
+        };
+        let j = reader.open(&entry, approvals.intent(e.key).unwrap(), frame, &[]).unwrap();
+        let wrong = deployment
+            .batch()
+            .declarations()
+            .iter()
+            .find(|other| other.resource() != row.resource())
+            .unwrap();
+        assert_eq!(
+            op.dispatch_create(&providers, wrong, &j, Some((frame, mark.generation))).await,
+            Err(Error::Registry(Refusal::ReservationMismatch))
+        );
+        let outcome =
+            op.dispatch_create(&providers, row, &j, Some((frame, mark.generation))).await.unwrap();
+        if row.key().segment.name.as_str() == "retry" {
+            assert_eq!(outcome, Outcome::Unknown);
+            lost = Some((row, e.key))
+        } else {
+            assert_eq!(outcome, Outcome::Observed)
+        }
+    }
+    let (row, id) = lost.unwrap();
+    let Header::Charged(h) = op.recover_header(request(2031)).await.unwrap() else { panic!() };
+    let root = h.journal_root.unwrap();
+    let page = op.recover_journal_page(&root, 0, 10, None, request(2032)).await.unwrap();
+    let entry = page.entries.iter().find(|e| e.dispatch == id).unwrap();
+    let recovered = op.recover_journal(&root, entry, request(2033)).await.unwrap();
+    let j = reader.open(entry, approvals.intent(id).unwrap(), &recovered.frame, &[]).unwrap();
+    assert_eq!(op.dispatch_create(&providers, row, &j, None).await.unwrap(), Outcome::Observed);
+    assert!(op.dispatch_create(&providers, row, &j, None).await.is_err());
+    let Header::Charged(h) = op.recover_header(request(2034)).await.unwrap() else { panic!() };
+    let page = op
+        .recover_journal_page(h.journal_root.as_ref().unwrap(), 0, 10, None, request(2035))
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert!(page.entries.iter().all(|e| e.outcome == "observed"));
+    assert_eq!(account.0.borrow().len(), 2);
 }
