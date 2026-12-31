@@ -110,8 +110,12 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Store published pages and sealed frames in private, stage-scoped files.
   Journal changed ids before writing. Resolve interrupted writes and unlinks
   from the committed catalog. Exercise range reads after a move and cleanup.
-- [ ] Move pending uploads out of the local metadata record. Measure physical
-  writes for changed and unchanged trees and interrupt each sync boundary.
+- [x] Store inventory uploads, prepared proof pages and sealed frames in stage
+  files. Promote by digest. Interrupt staging and removal before and after
+  each sync. Count file writes for one submitted path in a 10,000-key tree
+  and its identical replay.
+- [ ] Measure a full 10,000-resource deployment through the copy-on-write
+  planner, including splits and merges, rather than just submitted paths.
 - [ ] Extend preparation to removals, reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
