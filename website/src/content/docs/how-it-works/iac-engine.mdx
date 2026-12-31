@@ -51,6 +51,12 @@ again. `ReferenceBindings::admit` checks that the program still names the same
 producers before asking for a grant. The store checks membership when fencing
 the writer. A recovery grant cannot start a new deployment.
 
+On an isolated protocol 2 store, `RegistryClient::pending_open` finds the
+interrupted operation from the grant. Use the pinned predecessor and the
+operation's sealed approvals, not a new evaluation of the program. A takeover
+can change the writer's membership generation. It does not change the
+generation that the store charged for the operation.
+
 A local registry and legacy state cannot share a root. Moving a directory preserves its
 store identity. A copy is a backup, not an independent store. `check_distinct` detects
 copies opened together, but cannot detect a disconnected copy.
@@ -123,6 +129,12 @@ provider re-diff. Only the first admission succeeds. If the reply is lost, the
 next writer reads the sealed approval and journal with `read_dispatch` and checks
 the provider before attempting recovery. Replaying the same journal write returns
 the stored version. A late result cannot replace a newer one.
+
+The SQL store distinguishes a recorded pending call from an admitted one.
+A successor can request the first permit for a recorded call. If the store
+already issued the permit, even a lost reply requires observation. A dependent
+call waits for all its prerequisites. A replacement reduced to a no-op counts
+as complete only after the registry confirms release of the unused instance.
 
 ## A create with no reply
 
@@ -252,6 +264,12 @@ until the stage verifies the observed copy.
 An `Owner` lists the current copy first, then any older copies awaiting cleanup.
 Cleanup checks both the policy captured for the copy and the policy in effect now.
 Protection in either refuses cleanup. Otherwise, retention in either keeps the copy.
+
+Changing just the removal policy publishes a new resource record without a
+provider call. It updates the current copy's safeguard, not those of older
+copies. For example, replacing a retained copy by creating its successor first
+can leave a new copy marked `destroy` and an old copy marked `retain`.
+Cleanup releases the old claim without deleting that copy.
 
 `VerifiedJournal::verify_checkpoint` checks one observed resource against the
 manifest's checkpoint and candidate head. Each active copy needs the same sealed
