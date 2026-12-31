@@ -135,6 +135,20 @@ A delete-first replacement keeps the successor approval even before it has
 a journal entry. Reading that approval does not authorize creation. The
 writer must still authenticate the deletion result first.
 
+## Releasing an unused replacement
+
+Before marking a create-first replacement dirty, `Registry::resolve_dispatch`
+checks the proposed reduction against the sealed approval and the provider's
+diff. An update targets the prior instance. A no-op needs no provider write.
+The stage records the resolution and the pending release together.
+
+Read `Registry::resolutions` at the resolution root from `dispatch_roots`.
+A new writer can use the same page after takeover. For a pending release,
+call `release_instance` and pass its receipt to `confirm_instance_release`.
+If the registry already recorded the release, repeating the request returns
+the same receipt. The stage checks the registry record before it accepts
+confirmation. The original replacement cannot run after a reduction.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
