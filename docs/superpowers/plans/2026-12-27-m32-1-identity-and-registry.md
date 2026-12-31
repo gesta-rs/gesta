@@ -31,11 +31,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Produce the [v9 fixtures](../fixtures/m32-1/v9/manifest.json) and their
   [byte contract](../specs/2026-12-27-m32-1-identity-and-registry-design.md#shared-fixture-contract-m321-core-v9).
   Earlier candidates are for comparison, not compatibility.
-- [ ] Walk every schedule from its declared seed. Reject an unproduced or mistyped digest,
+- [x] Walk every schedule from its declared seed. Reject an unproduced or mistyped digest,
   an uncharged dispatch, a changed approval, a stale journal overwrite or client cursor,
   a visible partial owner batch and a second effect after a lost reply. Check abort retirement,
   typed key reuse, local swap replay and grant renewal independently of successful publication.
-- [ ] Isolate each authority's input map. Replay the 64+1 split and both abort/decision
+- [x] Isolate each authority's input map. Replay the 64+1 split and both abort/decision
   orders. Recover from store, provider and keys alone. Verify outcome CAS, declaration and
   obligations CAS, partial charge and release receipts, promotion after abort and terminal
   reads. Reject an implementation that reads another authority's dictionary directly.
@@ -194,21 +194,21 @@ to the external engine repository. Check for intervening changes before implemen
   copy. Test partial charges, takeover, replay, contention and pre-claim release.
 - [x] Commit the provisional row before reserving its exact ids and instance in the registry.
   Require the admitted plan root and reject unrelated copies and recovery-only claims.
-- [ ] Persist publication and its paged frontier in each store. Verify the predecessor,
+- [x] Persist publication and its paged frontier in each store. Verify the predecessor,
   sealed evidence and inventory before deciding. Crash and reopen at every boundary.
-- [ ] Run the reservation protocol under remote grants. Enforce the publication fence and
+- [x] Run the reservation protocol under remote grants. Enforce the publication fence and
   registry retirement before publishing or releasing a stage key. Promote a recovery
   writer only after both authorities confirm completion.
-- [ ] Cover same-name queue and bucket, same child name under two typed parents, ambiguous
+- [x] Cover same-name queue and bucket, same child name under two typed parents, ambiguous
   shorthand, exact duplicate siblings, escaped slash, invalid escape, double encoding, invalid
   UTF-8, reserved token and each size limit at the boundary and one beyond.
-- [ ] Replace fqn-only lookup through declaration, forward and recorded handles, plan, apply,
+- [x] Replace fqn-only lookup through declaration, forward and recorded handles, plan, apply,
   row keys and graph edges in the new contract. Test that a reference resolves to the intended
   provider attribute and that a recorded edge adds no execution dependency.
 - [x] Drive read-only planning, first apply, retry, both replacement orders, cleanup, retention,
   ordinary deletion and recreation from a Rust program in memory and reopened files. Reject
   a stale preview before acquiring the session. Check logical and physical id lifetimes.
-- [ ] Exercise the same typed program over the remote store. Check stable derived names,
+- [x] Exercise the same typed program over the remote store. Check stable derived names,
   unchanged sibling state and refusal of a changed provider scope before mutation.
 - [x] Map legacy fixtures read-only, including nested fqns, old copies and sealed inputs. Test
   unresolved edges, unknown graph facts and unchanged source bytes. Do not run an upgrade.
@@ -218,7 +218,7 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Share authenticated discovery, conditional registration, paged listing and writer
   acquisition through `Catalog`. Recheck preview membership and reference targets before
   acquisition in memory, on disk and through the remote client.
-- [ ] Define store capabilities for ownership reservation, publication, pinned read and recovery. Implement memory
+- [x] Define store capabilities for ownership reservation, publication, pinned read and recovery. Implement memory
   and local stores. Keep provider-specific types and network protocols out of the engine.
 - [x] Implement explicit bootstrap, project creation, registration receipts and paged
   discovery in the engine's memory and local registries. Race bootstrap and registration,
@@ -228,7 +228,7 @@ to the external engine repository. Check for intervening changes before implemen
   directory before sending them. Reopen exact requests and reject damaged records.
 - [x] Publish revision zero and verify a failed first lease leaves one registered empty
   stage in memory and on disk.
-- [ ] Repeat the races over the remote
+- [x] Repeat the races over the remote
   protocol. Verify historical receipts after rename and retirement.
 - [x] Verify the bounded publication manifest and head against the shared object dictionary.
   Walk the inventory against the predecessor. Reject missing versions, substituted heads or
@@ -238,13 +238,13 @@ to the external engine repository. Check for intervening changes before implemen
   ceilings and ordered roots. In memory and local registries, mark initial creates dirty,
   journal pending work and admit one attempt. Recover the sealed evidence after takeover.
   Refuse stale versions and replaying a journal write as a second dispatch.
-- [ ] Bind concurrent dispatch indexes to the approved plan and checkpoint. Lose responses on
+- [x] Bind concurrent dispatch indexes to the approved plan and checkpoint. Lose responses on
   both replacement calls. Recover before and after decision. Assert failed, unknown, successful
   and unstarted steps separately. Require an explicit writer grant for recovery work.
-- [ ] Resume bounded verification from its durable cursor. Test page substitution after
+- [x] Resume bounded verification from its durable cursor. Test page substitution after
   verification, stage-local digest scope, dirty changes without a new head, shared child
   pages and shared payloads. Replay edge tickets without a second decrement.
-- [ ] Implement immutable payloads, copy-on-write indexes, read pins and journaled reclamation.
+- [x] Implement immutable payloads, copy-on-write indexes, read pins and journaled reclamation.
   With 10,000 synthetic resources change one, then deploy unchanged. Count payload writes:
   one then zero. Bound index writes by touched paths and splits. Read through long version
   histories, expire a pin mid-page and interrupt every cleanup batch.
@@ -270,32 +270,32 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Publish independent successes after a lost answer and a refused prerequisite.
   Keep the blocked consumer out of the journal. Replan without repeating observed creates.
   Keep unavailable marks across partial publications and preserve historical pins.
-- [ ] Connect registered sessions to the remote deployment driver.
+- [x] Connect registered sessions to the remote deployment driver.
   Test default project, missing remote project, unused registrations, stale
   cursors, candidate-id collision, duplicate request ids and copied local roots.
-- [ ] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
+- [x] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
   Exercise old and new instance records during replacement. A revision with unchanged ownership
   needs no registry publication write beyond admission and lease maintenance. Fail after
   several successful updates. Publish only accounted results with dirty output flags, never
   a successful deployment. Retry without repeating successful effects. Cover both replacement
   orders, old-copy cleanup, retain, delete and refused lookup changes.
-- [ ] Run the same scenario against memory and reopened files. Crash before and after intent,
+- [x] Run the same scenario against memory and reopened files. Crash before and after intent,
   reservation, provider effect, each page, decision, head swap, owner update, release and
   cleanup. Race two recovery attempts and expire a pinned reader during cleanup.
-- [ ] Run the focused engine suites in the inventory. Record the exact revision tested.
+- [x] Run the focused engine suites in the inventory. Record the exact revision tested.
   Develop the public SQL protocol in parallel after the core freeze. Rehearse against the
   actual remote client before requesting any engine release.
 
 ## 3. Workspace: state protocol and Worker
 
-- [ ] Use isolated M32 integration branches. For rehearsal only, assemble a disposable copy
+- [x] Use isolated M32 integration branches. For rehearsal only, assemble a disposable copy
   of the workspace with the candidate engine version and a local Cargo patch. Keep the patch,
   temporary manifests and lockfile out of commits. Test the actual engine, SQL, Worker and
   client together. Do not require a published engine for this rehearsal.
 - [x] In `crates/gesta-state` define the new protocol boundary and
   its validation. Keep the unauthenticated version probe free of store identity. Require
   authentication for identity and inventory. Refuse incompatible versions before mutation.
-- [ ] In `index.rs` replace lease-driven discovery **for the new protocol** with transactional
+- [x] In `index.rs` replace lease-driven discovery **for the new protocol** with transactional
   registration, uniqueness constraints, binding generations, request receipts and conditional
   owner changes. In `stage.rs` implement generation checks, immutable pages, fenced decisions,
   pinned reads and stage-head compare-and-set. Keep the index and stage transactions separate.
@@ -306,17 +306,17 @@ to the external engine repository. Check for intervening changes before implemen
   recover under a successor, promote only on the terminal receipt and release capacity.
 - [x] Compare outstanding work to the SQL journal. Retire failed and blocked claims,
   publish observed owners only and keep the previous deployment revision.
-- [ ] Race takeover with
+- [x] Race takeover with
   both a stage-local swap and a registry decision. No successor dispatch before both barriers.
-- [ ] Exercise `wire` through the public router and `participants` through trusted dispatch.
+- [x] Exercise `wire` through the public router and `participants` through trusted dispatch.
   Refuse public participant acknowledgements, wrong-store grants, unrelated recovery work,
   stale confirmation and early promotion. Verify immutable receipt replay after rename
   independently from current binding resolution.
-- [ ] Update `server.rs` and `crates/gesta-state-worker/src/lib.rs` together. Route by registered
+- [x] Update `server.rs` and `crates/gesta-state-worker/src/lib.rs` together. Route by registered
   locator and enforce the same checks over rusqlite and Durable Object SQLite. Never let the
   public API bypass a reservation by addressing an object directly. Keep the new protocol
   confined to isolated test stores until the production upgrade gate.
-- [ ] Test a late lease grant after a new generation, a broken lease, a delayed old owner update,
+- [x] Test a late lease grant after a new generation, a broken lease, a delayed old owner update,
   a lost commit response, duplicate final release, failed page validation and a reader held
   across publication. Verify an unknown lease request does not register a stage.
 
@@ -325,10 +325,10 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Drive remote capacity, admission, typed reservations, dirty marks, journal writes,
   checkpoint verification and publication through the authenticated Rust client.
   Verify takeover, obligations pagination, terminal receipts and lost answers.
-- [ ] Implement the engine capabilities in `crates/gesta-state-client/src/{lib,state}.rs`.
+- [x] Implement the engine capabilities in `crates/gesta-state-client/src/{lib,state}.rs`.
   Extend `crates/gesta-state-cloudflare/src/lib.rs` to resolve a named Worker and verify the
   same authenticated id as URL selection. Never key identity by a normalized URL or print it.
-- [ ] Extend `crates/gesta-state-client/tests/store.rs` with the shared backend scenarios.
+- [x] Extend `crates/gesta-state-client/tests/store.rs` with the shared backend scenarios.
   Drive two clients through independent connections, not a single serialized client. Pause
   both after lookup, race registration, drop the winning reply and reopen before retrying.
   Give the other client the first lease. Apply the same typed declaration from both plans.
@@ -349,10 +349,10 @@ to the external engine repository. Check for intervening changes before implemen
 
 ## 5. Verification and release gate
 
-- [ ] Run all 65 v9 `scenarios` using one durable setup per case. Compare individual replies
+- [x] Run all 65 v9 `scenarios` using one durable setup per case. Compare individual replies
   and final state, including provider effects and unreachable pages. Never reseed a store
   between steps. Keep these schedules alongside exhaustive crash injection, not in its place.
-- [ ] Run the focused workspace checks after integration:
+- [x] Run the focused workspace checks after integration:
 
 ```bash
 cargo test -p gesta-state --features rusqlite
@@ -361,11 +361,11 @@ cargo test -p gesta-state-cloudflare --test remote
 cargo clippy -p gesta-state -p gesta-state-worker --target wasm32-unknown-unknown --all-targets -- -D warnings
 ```
 
-- [ ] Exercise the same contract on an isolated `wrangler dev` state Worker with a fresh
+- [x] Exercise the same contract on an isolated `wrangler dev` state Worker with a fresh
   persistence directory built from the integration branch. Use the repository's ignored `store`
   and `remote` suites. Keep tokens and service addresses out of logs. Compare normalized
   outcomes with the in-process runs, not randomly allocated ids across independent stores.
-- [ ] Mutation-check each invariant below. Break one guard, record the named failing case,
+- [x] Mutation-check each invariant below. Break one guard, record the named failing case,
   restore the guard and rerun the affected check.
 
 | Guard removed | Failure the test must expose |
@@ -407,18 +407,56 @@ cargo clippy -p gesta-state -p gesta-state-worker --target wasm32-unknown-unknow
 ## Phase verification record (open)
 
 Fixture v9, manifest SHA-256 `31a3ac73575215f9f51b3d734c42977a015072e5f2d637ef935fa582c3aca248`.
-The independent validator classified 2,121 steps. SQL ran 65 schedules: 24 compared
-complete results. Of the other 41, 31 stop at a provider boundary, eight at an engine
-or authority boundary and two reconstruct a decision without the original manifest
-bytes. These do not prove end-to-end recovery.
+The independent validator classified all 2,121 v9 schedule steps. The native SQL suite
+runs all 65 scenarios from their own seeds. It compares replies, recovery reads and final
+state. The driver holds the keys and the external copy ledger. The SQL store has neither.
+Two scenarios start at gate 14, not the standalone pin vector's gate 8. Compare the gate
+from the scenario and check the standalone vector separately. SQL allocates its own
+release ticket. Compare its identity across restart rather than equating it to the fixture alias.
 
-The named and URL race (`274141e266`) observed one queue POST and a no-op replan.
-The test uses a queue adapter. It checks the refund, not the absence of every orphan
-reservation. `two_recovery_clients_race_between_head_install_and_owner_ack` (`f42a22f8e2`)
-delayed stale writes, lost the promotion reply and checked released capacity and resource
-bytes. At `2e381eaa77`, 128 SQL and 23 client checks passed. The same Rust program passed
-eleven revisions under local workerd, including both replacement orders, retention,
-reductions to update and no-op, and refusal of a stale preview.
+### Verified paths
+
+- Engine `4751dbac49`: 259 checks across 30 focused targets. The first deployment
+  recovered at 54 stops in memory and 54 on disk. The local object tests interrupted
+  18 staging and 16 removal syncs. The typed suites cover repeated names, forward and
+  recorded handles, replacement order, claim retirement and read-only legacy mapping.
+- Engine `05f52c4184`: 10,000 creates took 14.88 s in memory. One update took 260 ms.
+  Reading 40 pinned pages and reclaiming 293 edges took 26 ms. These are not Worker
+  timings. The local 10,000-row tree wrote one payload on change and none on replay.
+  At `3841b04943`, a 257-resource deployment, update and no-op wrote 257, 1 and 0
+  versions and 9, 2 and 0 resource pages respectively.
+- The named and URL clients raced through two connections. The queue adapter sent one
+  POST. The loser replanned without a change. At `dfe288db0e`, the SQL checks counted
+  one published declaration, one installed owner and no provisional copies, unpublished
+  transfers, reservations or outstanding charges. `two_recovery_clients_race_between_head_install_and_owner_ack`
+  interrupted publication after head installation and lost the promotion reply.
+- Engine `60198728f6` and workspace `57545aedbe`: 64 focused engine checks, 132 SQL
+  checks and 26 client checks passed. Native and wasm Clippy passed. The isolated Worker
+  ran 13 revisions with both replacement orders, lost provider replies, retention, reductions,
+  policy-only publication and unchanged replanning. At `81d82b864f` two HTTP clients raced
+  registration. The loser acquired the winning stage. The transport dropped keyed requests
+  before delivery and the first successful replayable answers. A lost one-shot permit requires
+  observation instead of replay. The admission suites exercise that case separately.
+- The focused workspace commands passed before the policy change: 166 state checks,
+  30 store, five URL and seven remote checks. A separate local protocol 1 Worker passed
+  the four ignored store cases and one remote case. The v2 test build does not upgrade it.
+- `cargo package` at engine `60198728f6` produced an archive with identical source and
+  v9 fixture bytes. The disposable workspace compiled the unpacked crate and passed
+  28 client and Cloudflare checks. This used a local Cargo override, not a published
+  prerelease. The guide check passed all 138 pages at `b1d0bda4b0`.
+
+### Protocol additions and limits
+
+`RegistryClient::pending_open` starts from the grant alone. `recover/evidence-index` pages
+predecessor evidence. `recover/prepared` discovers an interrupted publication. Journal
+recovery can request `include_admission` to distinguish a recorded call from an issued
+permit. For multiple prerequisites the dispatch id commits to the ordered list. The SQL
+store checks the extra proofs before admission. These additions leave the v9 bytes unchanged.
+
+Only isolated v2 stores and opted-in providers use these paths. The compiler refuses
+unresolved provider inputs before dispatch. The dirty tests check producer availability,
+not serialized output reads. Components and output evaluation belong to M32.2. No production
+upgrade, live account run, phase PR or publication has taken place.
 
 ### Mutation evidence
 
