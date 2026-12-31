@@ -50,6 +50,12 @@ copies opened together, but cannot detect a disconnected copy.
 
 ## Writer leases
 
+In the isolated protocol 2 Worker, the index fences the previous writer before
+the stage binds a token. The index then admits the writer and the stage activates
+it. The client receives a grant only after the index confirms activation.
+A pending operation restricts the new writer to recovery. Registration retries
+can still read their original receipts while the writer holds membership fixed.
+
 For memory and local registries, `Registry::acquire_session` takes a reference
 snapshot, the evaluated stack, a lease request and the store's clock. It checks
 the consumer and producer bindings in the same transaction that grants the
@@ -436,6 +442,12 @@ Planning allocates no ids. A reservation assigns each new provider resource a lo
 and an instance id. The stage records the parent id, type and local name with that pair
 and the operation id. Repeating the operation after a lost answer reuses the pair, even
 if the program declares siblings in a different order.
+
+`registered::plan` compares provider declarations with a single pinned revision.
+It orders desired resources by their current dependencies and removals by the
+old dependencies in reverse. A recorded read adds no ordering edge. At dispatch,
+`Plan::resolve` fills in unknown attributes and refuses a more destructive action
+than the preview allowed.
 
 The bound graph looks up attributes by logical id. Ordinary references use the current
 results. Recorded references use the previous revision and return `null` for a new target.

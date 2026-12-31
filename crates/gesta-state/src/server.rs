@@ -73,7 +73,14 @@ impl Server {
         match route(request, Some(&self.secret)) {
             Route::Respond(response) => response,
             Route::Index if self.registered => {
-                self.index.run(|sql| crate::v2::inventory(sql, request))
+                let mut reply = self.index.run(|sql| crate::v2::index(sql, request, self.now()));
+                while reply.status == 202 {
+                    let Ok(rpc) = crate::v2::continuation(&reply) else {
+                        return crate::v2::unavailable();
+                    };
+                    reply = self.participate(&rpc);
+                }
+                reply
             }
             Route::Index => self.index.run(|sql| index::handle(sql, request)),
             Route::Stage { stack, stage, register } => {
@@ -91,6 +98,24 @@ impl Server {
                     stages.entry(format!("{stack}/{stage}")).or_insert_with(Database::open);
                 database.run(|sql| stage::handle(sql, now, &self.config, request))
             }
+        }
+    }
+
+    /// Execute one trusted continuation in one transaction. Tests may delay or
+    /// duplicate this message independently of the public request.
+    pub fn participate(&self, rpc: &crate::v2::writer::Rpc) -> Response {
+        if !self.registered {
+            return crate::front::not_found();
+        }
+        let invoke = |sql: &Database| crate::v2::writer::participant(sql, rpc, self.now());
+        match &rpc.locator {
+            None => self.index.run(invoke),
+            Some(locator) => self
+                .stages
+                .borrow_mut()
+                .entry(locator.clone())
+                .or_insert_with(Database::open)
+                .run(invoke),
         }
     }
 

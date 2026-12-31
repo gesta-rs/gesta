@@ -108,6 +108,9 @@ pub fn route_v2(request: &Request, secret: Option<&str>) -> Route {
     if !unique("authorization") || !authorized(request, secret) {
         return answer(401, json!({"error":"unauthorized"}));
     }
+    if crate::v2::writer::matches(request) {
+        return Route::Index;
+    }
     match (request.method, path) {
         (Method::Get, "/v2/identity" | "/v2/stages" | "/v2/lookup")
         | (Method::Post, "/v2/initialize" | "/v2/projects" | "/v2/register") => Route::Index,

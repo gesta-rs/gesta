@@ -1,0 +1,266 @@
+//! Registry and stage messages are separate transactions. Only `begin` accepts HTTP input.
+//! A 202 is a private continuation, never a response to send to the public caller.
+
+mod registry;
+mod stage;
+mod storage;
+
+use super::inventory::{Failure, Resolved, resolve_current};
+use crate::http::{Method, Request, Response};
+use crate::sql::{Sql, SqlError};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub use storage::membership_available;
+
+const MAX: u64 = 9_007_199_254_740_991;
+type Result<T, E = Failure> = std::result::Result<T, E>;
+type Reply = std::result::Result<Response, SqlError>;
+
+fn refuse(status: u16, code: &str) -> Failure {
+    Failure::Refused(Response::json(status, &json!({"error":code})))
+}
+
+fn conflict(code: &str) -> Failure {
+    refuse(409, code)
+}
+
+fn bad_request() -> Failure {
+    refuse(400, "bad_request")
+}
+
+fn next(counter: u64) -> Result<u64> {
+    if counter >= MAX {
+        return Err(conflict("counter_exhausted"));
+    }
+    Ok(counter + 1)
+}
+
+fn live(expires_ms: u64, now: u64) -> Result<()> {
+    if expires_ms <= now {
+        return Err(conflict("lease_lost"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fence {
+    pub binding_generation: u64,
+    pub expires_ms: u64,
+    pub graph_generation: u64,
+    pub holder: String,
+    pub membership_generation: u64,
+    pub nonce: String,
+    pub stage: String,
+    pub store: String,
+    pub writer_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Active,
+    RecoveryOnly,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Grant {
+    #[serde(flatten)]
+    pub fence: Fence,
+    pub mode: Mode,
+    pub operation: Option<String>,
+    pub token: u64,
+}
+
+impl Grant {
+    fn promote(&self) -> Self {
+        Self { mode: Mode::Active, operation: None, ..self.clone() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Snapshot {
+    head: String,
+    ownership_epoch: u64,
+    pending: Option<String>,
+    receipt: Option<Receipt>,
+}
+
+/// Only terminal publication and abort records can settle a recovery grant.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Receipt {
+    Publication { manifest: String, operation: String, revision: u64, stage: String },
+    Abort { head: String, operation: String, phase: Aborted, stage: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Aborted {
+    Aborted,
+}
+
+impl Receipt {
+    fn matches(&self, grant: &Grant) -> bool {
+        match self {
+            Self::Publication { stage, operation, .. } | Self::Abort { stage, operation, .. } => {
+                stage == &grant.fence.stage && grant.operation.as_ref() == Some(operation)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Phase {
+    Fencing,
+    Bound,
+    Activating(Snapshot),
+    Renewing { previous_expiry: u64 },
+    Promoting(Receipt),
+    Ready,
+    Closing,
+    Closed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Lease {
+    fence: Fence,
+    token: u64,
+    operation: Option<String>,
+    phase: Phase,
+}
+
+impl Lease {
+    fn grant(&self) -> Grant {
+        Grant {
+            fence: self.fence.clone(),
+            mode: if self.operation.is_some() { Mode::RecoveryOnly } else { Mode::Active },
+            operation: self.operation.clone(),
+            token: self.token,
+        }
+    }
+
+    fn check(&self, grant: &Grant, now: u64) -> Result<()> {
+        if self.fence.writer_generation != grant.fence.writer_generation {
+            return Err(conflict("stale_writer"));
+        }
+        if matches!(self.phase, Phase::Renewing { .. }) {
+            return Err(conflict("renewal_incomplete"));
+        }
+        if self.phase != Phase::Ready {
+            return Err(conflict("incomplete"));
+        }
+        if self.grant() != *grant {
+            return Err(conflict("grant_mismatch"));
+        }
+        live(self.fence.expires_ms, now)
+    }
+}
+
+/// An authenticated object-to-object message. `None` routes to the registry.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Rpc {
+    pub locator: Option<String>,
+    action: Action,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Action {
+    Bind(Fence),
+    Admit { fence: Fence, token: u64, snapshot: Snapshot },
+    Activate { grant: Grant, receipt: Option<Receipt> },
+    ExtendLease { eligible: Grant, previous_expiry: u64 },
+    Confirm(Grant),
+    Close(Fence),
+    Closed(Fence),
+}
+
+fn send(locator: Option<&str>, action: Action) -> Response {
+    Response::json(202, &Rpc { locator: locator.map(str::to_owned), action })
+}
+
+fn route(req: &Request) -> Option<(&str, &str)> {
+    let (stage, action) = req.path.strip_prefix("/v2/stages/")?.split_once('/')?;
+    (req.method == Method::Post
+        && matches!(action, "lease" | "lease/renew" | "lease/release" | "lease/break"))
+    .then_some((stage, action))
+}
+
+pub fn matches(req: &Request) -> bool {
+    route(req).is_some()
+}
+
+/// Start or resume a public lease request inside the registry transaction.
+pub fn begin(sql: &impl Sql, req: &Request, now_ms: u64) -> Reply {
+    registry::begin(sql, req, now_ms).or_else(Failure::into_response)
+}
+
+/// Run one private acknowledgement in the receiving object's transaction.
+pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
+    match (&rpc.locator, &rpc.action) {
+        (Some(locator), Action::Bind(fence)) => stage::bind(sql, locator, fence, now_ms),
+        (None, Action::Admit { fence, token, snapshot }) => {
+            registry::admit(sql, fence, *token, snapshot, now_ms)
+        }
+        (Some(locator), Action::Activate { grant, receipt }) => {
+            stage::activate(sql, locator, grant, receipt.as_ref(), now_ms)
+        }
+        (Some(locator), Action::ExtendLease { eligible, previous_expiry }) => {
+            stage::extend(sql, locator, eligible, *previous_expiry, now_ms)
+        }
+        (None, Action::Confirm(grant)) => registry::confirm(sql, grant, now_ms),
+        (Some(locator), Action::Close(fence)) => stage::close(sql, locator, fence),
+        (None, Action::Closed(fence)) => registry::closed(sql, fence),
+        _ => Err(bad_request()),
+    }
+    .or_else(Failure::into_response)
+}
+
+/// Trusted registry entry point after the stage reports a terminal receipt.
+/// The returned activation still needs stage acceptance and registry confirmation.
+pub fn promote(sql: &impl Sql, grant: &Grant, receipt: &Receipt, now_ms: u64) -> Reply {
+    registry::promote(sql, grant, receipt, now_ms).or_else(Failure::into_response)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    Registry,
+    Stage,
+}
+
+/// Check in the same transaction as the protected mutation, at each authority.
+/// Pass `Some(id)` only for recovery of that operation, never for new work.
+pub fn authorize(
+    sql: &impl Sql,
+    authority: Authority,
+    grant: &Grant,
+    recovery: Option<&str>,
+    now_ms: u64,
+) -> Reply {
+    let check = || -> Result<Response> {
+        if authority == Authority::Registry {
+            current(sql, &grant.fence)?;
+        }
+        let lease = storage::required(sql, &grant.fence.stage)?;
+        lease.check(grant, now_ms)?;
+        if grant.mode == Mode::RecoveryOnly && recovery != grant.operation.as_deref() {
+            return Err(conflict("recovery_only"));
+        }
+        Ok(Response::empty())
+    };
+    check().or_else(Failure::into_response)
+}
+
+fn current(sql: &impl Sql, fence: &Fence) -> Result<Resolved> {
+    let resolved = resolve_current(sql, &fence.stage, Some(fence.membership_generation))?;
+    if resolved.binding.store != fence.store {
+        return Err(conflict("store_mismatch"));
+    }
+    if resolved.binding.binding_generation != fence.binding_generation {
+        return Err(conflict("stale_binding"));
+    }
+    if storage::graph(sql)? != fence.graph_generation {
+        return Err(conflict("stale_graph"));
+    }
+    Ok(resolved)
+}

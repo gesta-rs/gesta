@@ -76,7 +76,7 @@ fn parse<'a, T: Deserialize<'a> + Serialize>(req: &'a Request) -> Result<T, Fail
     Ok(args)
 }
 
-pub(super) fn run(sql: &impl Sql, req: &Request) -> Result<Response, Failure> {
+pub(super) fn run(sql: &impl Sql, req: &Request, now_ms: u64) -> Result<Response, Failure> {
     let mut ids = req.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(REQUEST_HEADER));
     let (_, id) = ids.next().ok_or_else(bad_request)?;
     if ids.next().is_some() || !valid_id(id) || req.body.len() > 1024 {
@@ -114,8 +114,8 @@ pub(super) fn run(sql: &impl Sql, req: &Request) -> Result<Response, Failure> {
         ("initialize", None) => initialize(sql, parse(req)?)?,
         ("initialize", Some(_)) => return Err(conflict("already_ready")),
         (_, None) => return Err(conflict("uninitialized")),
-        ("create_project", Some(meta)) => create_project(sql, &meta, parse(req)?)?,
-        (_, Some(meta)) => register(sql, &meta, parse(req)?)?,
+        ("create_project", Some(meta)) => create_project(sql, &meta, parse(req)?, now_ms)?,
+        (_, Some(meta)) => register(sql, &meta, parse(req)?, now_ms)?,
     };
     sql.exec(
         "INSERT INTO v2_receipts(request, kind, arguments, response) VALUES (?1, ?2, ?3, ?4)",
@@ -189,7 +189,19 @@ fn advance(sql: &impl Sql, generation: u64) -> Result<(), Failure> {
     Ok(())
 }
 
-fn create_project(sql: &impl Sql, meta: &Metadata, args: Project<'_>) -> Result<Response, Failure> {
+fn permit(sql: &impl Sql, now_ms: u64) -> Result<(), Failure> {
+    if !crate::v2::writer::membership_available(sql, now_ms)? {
+        return Err(conflict("lease_busy"));
+    }
+    Ok(())
+}
+
+fn create_project(
+    sql: &impl Sql,
+    meta: &Metadata,
+    args: Project<'_>,
+    now_ms: u64,
+) -> Result<Response, Failure> {
     let generation = next(meta, args.store, args.expected_membership_generation)?;
     if !valid_id(args.project) {
         return Err(bad_request());
@@ -213,6 +225,7 @@ fn create_project(sql: &impl Sql, meta: &Metadata, args: Project<'_>) -> Result<
         original.as_u64().ok_or_else(corrupt)?
     } else {
         check_unused(sql, args.project)?;
+        permit(sql, now_ms)?;
         sql.exec("INSERT INTO v2_ids(id) VALUES (?1)", &[Value::text(args.project)])?;
         sql.exec(
             "INSERT INTO v2_projects(project, name, membership_generation) VALUES (?1, ?2, ?3)",
@@ -229,7 +242,12 @@ fn create_project(sql: &impl Sql, meta: &Metadata, args: Project<'_>) -> Result<
     ))
 }
 
-fn register(sql: &impl Sql, meta: &Metadata, args: Register<'_>) -> Result<Response, Failure> {
+fn register(
+    sql: &impl Sql,
+    meta: &Metadata,
+    args: Register<'_>,
+    now_ms: u64,
+) -> Result<Response, Failure> {
     let generation = next(meta, args.store, args.expected_membership_generation)?;
     if ![args.project, args.stack, args.stage].into_iter().all(valid_id) {
         return Err(bad_request());
@@ -261,6 +279,7 @@ fn register(sql: &impl Sql, meta: &Metadata, args: Register<'_>) -> Result<Respo
         return Err(conflict("id_collision"));
     }
     check_unused(sql, args.stage)?;
+    permit(sql, now_ms)?;
     if stack.is_none() {
         sql.exec("INSERT INTO v2_ids(id) VALUES (?1)", &[Value::text(args.stack)])?;
         sql.exec(

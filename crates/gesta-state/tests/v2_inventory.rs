@@ -1,47 +1,10 @@
+mod support;
 use gesta_state::http::{Method, REQUEST_HEADER, Request, Response};
-use gesta_state::sql::{Row, Sql, SqlError, Value};
+use gesta_state::sql::{Sql, SqlError};
 use gesta_state::v2::inventory;
-use rusqlite::{Connection, params_from_iter, types::ValueRef};
+use rusqlite::Connection;
 use serde_json::{Value as Json, json};
-
-struct Db(Connection);
-
-fn sql_error(error: rusqlite::Error) -> SqlError {
-    SqlError(error.to_string())
-}
-
-impl Sql for Db {
-    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
-        let params = params_from_iter(params.iter().map(|value| -> &dyn rusqlite::ToSql {
-            match value {
-                Value::Null => &rusqlite::types::Null,
-                Value::Integer(i) => i,
-                Value::Real(f) => f,
-                Value::Text(s) => s,
-                Value::Blob(b) => b,
-            }
-        }));
-        let mut stmt = self.0.prepare(sql).map_err(sql_error)?;
-        let count = stmt.column_count();
-        stmt.query_map(params, |row| {
-            (0..count)
-                .map(|index| {
-                    Ok(match row.get_ref(index)? {
-                        ValueRef::Null => Value::Null,
-                        // Exercise the Durable Object numeric representation too.
-                        ValueRef::Integer(i) => Value::Real(i as f64),
-                        ValueRef::Real(f) => Value::Real(f),
-                        ValueRef::Text(s) => Value::text(std::str::from_utf8(s).unwrap()),
-                        ValueRef::Blob(b) => Value::Blob(b.to_vec()),
-                    })
-                })
-                .collect()
-        })
-        .map_err(sql_error)?
-        .collect::<Result<_, _>>()
-        .map_err(sql_error)
-    }
-}
+use support::Db;
 
 impl Db {
     fn new() -> Self {
@@ -50,7 +13,7 @@ impl Db {
 
     fn run(&self, req: &Request) -> Result<Response, SqlError> {
         let tx = self.0.unchecked_transaction().unwrap();
-        let response = inventory(self, req)?;
+        let response = inventory(self, req, 0)?;
         tx.commit().unwrap();
         Ok(response)
     }
@@ -157,6 +120,38 @@ fn the_front_checks_version_and_authentication_before_storage() {
     }
     assert!(!server.has_storage("stage:00000000000000000000000000000005"));
     assert_eq!(Server::new("test").serve(&auth).status, 426);
+}
+
+#[cfg(feature = "rusqlite")]
+#[test]
+fn the_first_writer_leaves_membership_fixed_until_release() {
+    let server = gesta_state::server::Server::new_v2("test");
+    server.set_now(1000);
+    let send = |req: Request| server.serve(&req.header("authorization", "Bearer test"));
+    for name in ["bootstrap", "create-project"] {
+        assert_eq!(send(request(&wire(name))).status, 200);
+    }
+    let acquire = request(&wire("initial-lease"));
+    assert_eq!(send(acquire.clone()).status, 409);
+    let locator = "stage:00000000000000000000000000000005";
+    assert!(!server.has_storage(locator));
+    let first = request(&wire("binding-new"));
+    assert_eq!(send(first.clone()).status, 200);
+    let lease = send(acquire.clone());
+    assert_eq!(lease.status, 200);
+    assert_eq!(
+        lease.body,
+        serde_json::to_vec(&wire("initial-lease")["expect"]["ok"]["body"]).unwrap()
+    );
+    assert!(server.has_storage(locator));
+    assert_eq!(send(first).status, 200);
+    let next = registration(510, 3, 4, 11, "other");
+    assert_eq!(send(next.clone()).body, br#"{"error":"lease_busy"}"#);
+    assert_eq!(send(acquire).body, lease.body);
+    let close = request(&wire("initial-release"));
+    assert_eq!(send(close.clone()).status, 200);
+    assert_eq!(send(close).status, 200);
+    assert_eq!(send(next).status, 200);
 }
 
 #[test]

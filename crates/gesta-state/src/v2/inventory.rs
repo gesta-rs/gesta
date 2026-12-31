@@ -207,7 +207,7 @@ fn lookup(sql: &impl Sql, req: &Request) -> Result<Response, Failure> {
     ))
 }
 
-pub(super) fn handle(sql: &impl Sql, req: &Request) -> Result<Response, Failure> {
+pub(super) fn handle(sql: &impl Sql, req: &Request, now_ms: u64) -> Result<Response, Failure> {
     let path = req.path.as_str();
     if req.method == Method::Get && !req.body.is_empty() {
         return Err(bad_request());
@@ -226,7 +226,7 @@ pub(super) fn handle(sql: &impl Sql, req: &Request) -> Result<Response, Failure>
     }
     match (req.method, path) {
         (Method::Post, "/v2/initialize" | "/v2/projects" | "/v2/register") => {
-            mutation::run(sql, req)
+            mutation::run(sql, req, now_ms)
         }
         (Method::Get, "/v2/identity") => Ok(Response::json(200, &metadata(sql)?)),
         (Method::Get, "/v2/lookup") => lookup(sql, req),
