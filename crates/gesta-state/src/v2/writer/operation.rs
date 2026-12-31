@@ -220,6 +220,24 @@ fn read(sql: &impl Sql, grant: &Grant, operation: &str, opening: bool) -> Result
     Ok(header)
 }
 
+/// Activation and transfer of a running dispatch share a stage transaction.
+/// Earlier capacity steps and frozen publication cursors resume where they stopped.
+pub(super) fn takeover(sql: &impl Sql, stage: &str, operation: &str) -> Result<()> {
+    schema(sql)?;
+    let rows = sql.query(
+        "SELECT header FROM v2_operations WHERE stage=?1 AND operation=?2 AND header IS NOT NULL",
+        &[Value::text(stage), Value::text(operation)],
+    )?;
+    if let Some(record) = rows.first().and_then(|row| row.first()) {
+        let mut header: Json = storage::decode(record)?;
+        if header.get("phase").and_then(Json::as_str) == Some("applying") {
+            *header.get_mut("phase").ok_or_else(corrupt)? = json!("recovering");
+            save(sql, &header)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn load(sql: &impl Sql, grant: &Grant, operation: &str) -> Result<Json> {
     schema(sql)?;
     read(sql, grant, operation, false)

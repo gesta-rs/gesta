@@ -68,6 +68,9 @@ pub(super) fn activate(
     match (&lease.phase, receipt) {
         (Phase::Ready, _) if lease.grant() == *grant && lease.promoted.as_ref() == receipt => {}
         (Phase::Bound, None) if lease.grant() == *grant => {
+            if let Some(op) = &grant.operation {
+                super::operation::takeover(sql, &grant.fence.stage, op)?;
+            }
             lease.phase = Phase::Ready;
             storage::save(sql, &lease)?;
         }

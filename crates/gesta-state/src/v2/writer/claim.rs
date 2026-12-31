@@ -59,6 +59,7 @@ fn ready(sql: &impl Sql, grant: &Grant, op: &str) -> Result<Json> {
     let header = operation::load(sql, grant, op)?;
     match header.get("phase").and_then(Json::as_str) {
         Some("reserved" | "applying") => Ok(header),
+        Some("recovering") if grant.mode == Mode::RecoveryOnly => Ok(header),
         Some("opening" | "ready" | "frozen") => Err(conflict("bounds_pending")),
         _ => Err(conflict("reserved")),
     }

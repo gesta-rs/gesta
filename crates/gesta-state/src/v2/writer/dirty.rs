@@ -27,6 +27,7 @@ pub(super) fn mark(
     let mut header = operation::load(sql, grant, operation)?;
     match header.get("phase").and_then(Json::as_str) {
         Some("reserved" | "applying") => (),
+        Some("recovering") if grant.mode == Mode::RecoveryOnly => (),
         Some("opening" | "ready" | "frozen") => return Err(conflict("bounds_pending")),
         _ => return Err(conflict("reserved")),
     }
@@ -98,7 +99,9 @@ pub(super) fn mark(
     let next = next(generation)?;
     let mark = json!({"generation":next,"root":computed});
     let fields = header.as_object_mut().ok_or_else(corrupt)?;
-    fields.insert("phase".into(), json!("applying"));
+    if grant.mode == Mode::Active {
+        fields.insert("phase".into(), json!("applying"));
+    }
     fields.insert("dirty".into(), mark.clone());
     let value = computed.as_str().map_or(Value::Null, Value::text);
     if sql.query("UPDATE v2_dirty SET generation=?2,root=?3 WHERE stage=?1 AND generation=?4 RETURNING generation",&[Value::text(&grant.fence.stage),Value::int(next),value,Value::int(generation)])?.is_empty(){return Err(stale())}
