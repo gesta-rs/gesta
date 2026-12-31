@@ -167,8 +167,9 @@ to the external engine repository. Check for intervening changes before implemen
   in the engine and Cloudflare integration worktrees. Carry a checked `StageBinding` on a
   bound lock. Legacy sessions have none. Refuse non-default projects before using two-name
   paths, routing or provider discovery. Keep physical names and v1 sealing inputs unchanged.
-- [ ] Bind sessions to the registry at acquisition. Verify current membership and generations
-  independently of a replayed registration. Exercise the released engine in downstream builds.
+- [x] Bind memory and local registry sessions at acquisition. Verify current membership
+  and generations independently of a replayed registration.
+- [ ] Exercise the released engine in downstream builds.
 - [x] Match typed provider declarations against a pinned tree with `Stack::match_declarations`.
   Test provisional parents and children, foreign handles, same-name siblings, repeated and
   reordered evaluation, and an abandoned program in `tests/declarations.rs`.
@@ -251,7 +252,9 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Select the project on the engine and both Cloudflare runners. Pass the
   full address to stage sources. Reject invalid names before loading sources
   and keep legacy state and local `dev` files restricted to `default`.
-- [ ] Use the reference snapshot in registered sessions.
+- [x] Recheck the reference snapshot in the writer acquisition transaction.
+  Exercise a recovery-only takeover through partial publication.
+- [ ] Connect registered sessions to the deployment driver and remote client.
   Test default project, missing remote project, unused registrations, stale
   cursors, candidate-id collision, duplicate request ids and copied local roots.
 - [ ] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
