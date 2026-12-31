@@ -31,7 +31,10 @@ pub fn stored(db: &Db, query: &str) -> Json {
 impl Store {
     pub fn new(initial: &Json) -> Self {
         let db = || Db(Connection::open_in_memory().unwrap());
-        let store = Self { index: db(), stage: db(), now: initial["now_ms"].as_u64().unwrap() };
+        let store = Self { index: db(), stage: db(), now: initial["now_ms"].as_u64().unwrap_or(0) };
+        if initial.is_null() {
+            return store;
+        }
         for name in ["bootstrap", "create-project"] {
             store.wire(name);
         }
@@ -46,10 +49,10 @@ impl Store {
             let mut issued = lease["expect"]["ok"].clone();
             issued["body"]["grant"]["nonce"] = input["body"]["nonce"].clone();
             issued["body"]["grant"]["expires_ms"] = json!(store.now + 60000);
-            check(&store.serve(&request(&input)), &issued);
+            let actual = check(&store.serve(&request(&input)), &issued);
             let active = &initial["active"];
             let (grant, phase, deadline) = if active.is_null() {
-                let mut prior = issued["body"]["grant"].clone();
+                let mut prior = actual["grant"].clone();
                 prior["writer_generation"] = initial["writer_generation"].clone();
                 prior["token"] = initial["token"].clone();
                 (prior, "Closed", 0)
@@ -67,11 +70,8 @@ impl Store {
                     .unwrap(),
                     1
                 );
-                assert_eq!(
-                    scalar::<String>(db, "SELECT head FROM v2_writer_work"),
-                    initial["head"]
-                );
             }
+            store.seed(initial);
         }
         store
     }

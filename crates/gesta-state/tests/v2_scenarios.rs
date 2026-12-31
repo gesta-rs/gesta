@@ -3,8 +3,14 @@
 //! resolve named endpoints, contact providers or assert provider create counts.
 //! Unsupported engine steps are enumerated at the boundary, never default successes.
 
+#[path = "v2_scenarios/initial.rs"]
+mod initial;
+#[path = "v2_scenarios/lifecycle.rs"]
+mod lifecycle;
 #[path = "v2_scenarios/participants.rs"]
 mod participants;
+#[path = "v2_scenarios/schedules.rs"]
+mod schedules;
 #[path = "v2_scenarios/store.rs"]
 mod store;
 mod support;
@@ -15,7 +21,7 @@ use store::{Store, scalar, stored};
 
 fn case(path: &str) -> Json {
     static DATA: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
-        ["scenarios", "steps", "wire", "participants"]
+        ["scenarios", "steps", "wire", "participants", "registry"]
             .into_iter()
             .map(|file| {
                 let path = format!(
@@ -65,7 +71,15 @@ struct Schedule {
     store: Store,
     grant: Json,
     next: Option<Response>,
-    delayed: Option<(String, Response)>,
+    delayed: BTreeMap<String, Response>,
+    delivered: BTreeMap<String, Response>,
+    held_wire: BTreeMap<String, Json>,
+    holder: String,
+    gate_sequence: Json,
+    renewal: Option<Response>,
+    retry: Option<Json>,
+    charge: Option<Response>,
+    retiring: Option<(Response, Json)>,
     duplicate: Option<(String, Response)>,
     offline: Option<String>,
     boundaries: Vec<String>,
@@ -77,7 +91,10 @@ impl Schedule {
         if let Some(id) = step.get("request_id") {
             input["headers"][REQUEST_HEADER] = id.clone();
         }
-        if input["body"].get("grant").is_some() {
+        if input["body"].get("grant").is_some() && step["authority"] != "original" {
+            if let Some(client) = step["client"].as_str() {
+                assert_eq!(client, self.holder);
+            }
             input["body"]["grant"] = self.grant.clone();
             input["headers"][LEASE_HEADER] = json!(self.grant["token"].to_string());
         }
@@ -87,30 +104,62 @@ impl Schedule {
         let mut fixture = case(name);
         let req = self.command(&mut fixture, step);
         if let Some(hold) = step.get("hold") {
-            assert_eq!(hold, "decision");
-            let rpc = self.choose(&req);
+            let rpc = if hold == "decision" { self.choose(&req) } else { self.store.begin(&req) };
+            if name == "wire/record-multi-end-0" {
+                self.held_wire
+                    .insert(hold.as_str().unwrap().into(), fixture["expect"]["ok"].take());
+            }
             self.hold(hold, rpc);
             return;
         }
+        if matches!(name, "wire/abort-unused" | "wire/abort-refused") {
+            self.retire_request(&req, fixture["expect"]["ok"].take());
+            return;
+        }
+        if name == "wire/abort-finish" && self.grant["mode"] == "recovery_only" {
+            let rpc = self.work(&req);
+            assert_eq!(body(&rpc)["action"]["Promote"]["receipt"], fixture["expect"]["ok"]["body"]);
+            self.next = Some(rpc);
+            return;
+        }
         let reply = self.store.serve(&req);
+        if name == "wire/settle-obligations" {
+            assert_eq!(self.store.send(&self.next.take().unwrap()), reply);
+        }
+        if matches!(name, "wire/pin-before" | "wire/pin-during") {
+            // The standalone vectors start at gate 8. Both schedules start at 14.
+            fixture["expect"]["ok"]["body"]["gate_sequence"] = self.gate_sequence.clone();
+            self.boundaries.push("scenario gate instead of standalone pin gate".into());
+        }
         let actual = check(&reply, &fixture["expect"]["ok"]);
         if step["drop_reply"] == true {
             return;
         }
         if let Some(grant) = actual.get("grant") {
+            self.holder = step["client"].as_str().unwrap().into();
             self.grant = grant.clone();
             self.duplicate = None;
         }
     }
     fn hold(&mut self, name: &Json, rpc: Response) {
-        assert!(self.delayed.replace((name.as_str().unwrap().into(), rpc)).is_none());
+        assert!(self.delayed.insert(name.as_str().unwrap().into(), rpc).is_none());
     }
     fn fault(&mut self, step: &Json, initial: &Json) {
         match step["fault"].as_str().unwrap() {
             "barrier" => {
                 assert_eq!(step["at"], "after_discovery");
                 for client in step["clients"].as_array().unwrap() {
-                    assert!(initial["clients"].get(client.as_str().unwrap()).is_some());
+                    if initial.is_null() {
+                        let empty = case("wire/empty");
+                        check(
+                            &self.store.serve(&request(&empty["input"]["request"])),
+                            &empty["expect"]["ok"],
+                        );
+                        continue;
+                    }
+                    if let Some(clients) = initial.get("clients") {
+                        assert!(clients.get(client.as_str().unwrap()).is_some());
+                    }
                     let identity = request(&case("wire/identity")["input"]["request"]);
                     check(
                         &self.store.serve(&identity),
@@ -119,6 +168,16 @@ impl Schedule {
                 }
             }
             "clock" => self.store.now = step["now_ms"].as_u64().unwrap(),
+            "exhaust_unreserved" => {
+                assert_eq!(self.store.balances(), json!({"free":0,"stage_free":0,"index_free":0}));
+            }
+            "fresh_client" => {
+                self.next = None;
+                self.grant = Json::Null;
+                self.holder.clear();
+                self.duplicate = None;
+                self.boundaries.push("fresh provider and keys".into());
+            }
             "restart" => {
                 self.next = None;
             }
@@ -127,13 +186,20 @@ impl Schedule {
             }
             "restore" => assert_eq!(self.offline.take().unwrap(), step["target"]),
             "deliver" => {
-                let (label, rpc) = self.delayed.take().unwrap();
-                assert_eq!(label, step["message"]);
-                assert_eq!(
-                    self.store.send(&rpc),
-                    Response::json(409, &json!({"error":step["expect"]}))
-                );
+                let label = step["message"].as_str().unwrap();
+                let rpc = self.delayed.remove(label).unwrap();
+                let reply = self.store.send(&rpc);
+                if step["expect"] == "original" {
+                    if let Some(expected) = self.held_wire.remove(label) {
+                        check(&reply, &expected);
+                    } else {
+                        assert_eq!(reply, self.delivered.remove(label).unwrap());
+                    }
+                } else {
+                    assert_eq!(reply, Response::json(409, &json!({"error":step["expect"]})));
+                }
             }
+            "provider_complete" => self.boundaries.push("deferred provider completion".into()),
             _ => panic!("unknown fault {step}"),
         }
     }
@@ -171,6 +237,28 @@ impl Schedule {
                 assert_eq!(actual["cursor"], expected["ok"]);
             }
             "steps/published-clean" => assert_eq!(self.store.dirty(), expected["ok"]),
+            "steps/retain-freeze-decision" | "steps/freeze-no-effect" => {
+                let abort = path == "steps/freeze-no-effect";
+                let req = self.command(
+                    &mut case(if abort { "wire/retain-abort" } else { "wire/retain-decide" }),
+                    &Json::Null,
+                );
+                let rpc = if abort { self.work(&req) } else { self.choose(&req) };
+                let key = if abort {
+                    "participants/retain-arbitrate-abort"
+                } else {
+                    "participants/retain-arbitrate"
+                };
+                let action = participants::action(&rpc);
+                if abort {
+                    assert_eq!(action["Abort"]["proof"]["applied"], false);
+                    assert_eq!(action["Abort"]["operation"], expected["ok"]["operation"]);
+                } else {
+                    assert_eq!(action["Publication"]["step"]["Choose"]["resume"], false);
+                }
+                self.hold(&json!(key), rpc);
+                self.boundaries.push(path.into());
+            }
             "steps/first-freeze-decision" => {
                 let req = self.command(&mut case("wire/first-decide"), &Json::Null);
                 self.next = Some(self.choose(&req));
@@ -179,7 +267,8 @@ impl Schedule {
             path if path.starts_with("steps/discover-") => {
                 // Check persisted recovery coordinates, not the engine's assembled inventory.
                 let ok = &expected["ok"];
-                let h = stored(&self.store.stage, "SELECT header FROM v2_operations");
+                let h =
+                    stored(&self.store.stage, "SELECT coalesce(header,opening) FROM v2_operations");
                 assert_eq!(h["operation"], ok["operation"]);
                 assert_eq!(self.store.dirty(), ok["dirty"]);
                 if !ok["progress"]["installed"].is_null() {
@@ -202,15 +291,37 @@ impl Schedule {
                 }
                 self.boundaries.push(path.into());
             }
-            "steps/dispatch-create" => {
-                let entry: Json = serde_json::from_str(&scalar::<String>(
-                    &self.store.stage,
-                    "SELECT entry FROM v2_journal",
-                ))
-                .unwrap();
-                assert_eq!(entry["version"], fixture["input"]["version"]);
-                assert_eq!(entry["outcome"], "pending");
-                assert_eq!(self.store.dirty()["generation"], fixture["input"]["dirty_generation"]);
+            path if fixture["check"] == "admit_dispatch"
+                && path != "steps/reject-create-before-delete" =>
+            {
+                let input = &fixture["input"];
+                if path == "steps/dispatch-before-confirm" {
+                    assert_eq!(
+                        stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
+                        "frozen"
+                    );
+                } else {
+                    let entry: String = self
+                        .store
+                        .stage
+                        .0
+                        .query_row(
+                            "SELECT entry FROM v2_journal WHERE operation=?1 AND dispatch=?2",
+                            rusqlite::params![
+                                input["operation"].as_str().unwrap(),
+                                input["dispatch"].as_str().unwrap()
+                            ],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let entry: Json = serde_json::from_str(&entry).unwrap();
+                    assert_eq!(entry["version"], input["version"]);
+                    assert_eq!(entry["outcome"], "pending");
+                    assert_eq!(
+                        self.store.dirty()["generation"] == input["dirty_generation"],
+                        expected["ok"]["allowed"] == true
+                    );
+                }
                 self.boundaries.push(path.into()); // A journal entry is not a dispatch permit.
             }
             "steps/read-offline" | "steps/offline-abort" | "steps/owner-unavailable" => {
@@ -221,19 +332,42 @@ impl Schedule {
             | "steps/replan"
             | "steps/plan-dirty"
             | "steps/publish-during-bind" => self.boundaries.push(path.into()),
-            _ => panic!("unsupported step {path}"),
+            "steps/plan-recovery"
+            | "steps/deploy-recovery"
+            | "steps/retry-not-proven"
+            | "steps/fail-not-proven"
+            | "steps/gc-pinned"
+            | "steps/gc-begin"
+            | "steps/gc-edge"
+            | "steps/recover-ticket"
+            | "steps/gc-replay"
+            | "steps/gc-drain"
+            | "steps/retention-gc"
+            | "registry/policy-was-retained" => self.boundaries.push(path.into()),
+            _ => self.observe(path, &fixture),
         }
     }
 }
 
 fn run(name: &str) {
+    execute(name, false)
+}
+fn execute(name: &str, complete: bool) {
     let fixture = case(&format!("scenarios/{name}"));
     let initial = &fixture["input"]["initial"];
     let mut schedule = Schedule {
         store: Store::new(initial),
         grant: initial["active"].clone(),
         next: None,
-        delayed: None,
+        delayed: BTreeMap::new(),
+        delivered: BTreeMap::new(),
+        held_wire: BTreeMap::new(),
+        holder: "A".into(),
+        gate_sequence: initial["gate_sequence"].clone(),
+        charge: None,
+        renewal: None,
+        retry: None,
+        retiring: None,
         duplicate: None,
         offline: None,
         boundaries: vec![],
@@ -241,24 +375,31 @@ fn run(name: &str) {
     for step in fixture["input"]["steps"].as_array().unwrap() {
         eprintln!("{name}: {step}");
         match step["run"].as_str() {
+            Some(path @ ("wire/binding-new" | "registry/bootstrap-fresh"))
+                if step["drop_reply"] == true =>
+            {
+                schedule.retry = Some(case(path)["input"]["request"].take());
+                if path.starts_with("wire/") {
+                    schedule.wire(path, step);
+                } else {
+                    schedule.inspect(path);
+                }
+            }
             Some(path) if path.starts_with("wire/") => schedule.wire(path, step),
             Some(path) if path.starts_with("participants/") => schedule.participant(path, step),
             Some(path) => schedule.inspect(path),
-            None if step["provider"] == "create" => {
-                let row =
-                    stored(&schedule.store.stage, "SELECT CAST(entry AS BLOB) FROM v2_journal");
-                assert_eq!(row["dispatch"], step["dispatch"]);
-                let instance = scalar::<String>(
-                    &schedule.store.stage,
-                    "SELECT d.instance FROM v2_dispatches d JOIN v2_journal USING(operation,dispatch,resource) WHERE d.action='create'",
-                );
-                assert_eq!(instance, step["instance"]);
-                schedule.boundaries.push("external provider create".into());
-            }
+            None if step.get("provider").is_some() => schedule.provider_boundary(step),
             None => schedule.fault(step, initial),
         }
     }
-    assert!(schedule.next.is_none() && schedule.delayed.is_none() && schedule.offline.is_none());
+    assert!(
+        schedule.next.is_none()
+            && schedule.delayed.is_empty()
+            && schedule.delivered.is_empty()
+            && schedule.offline.is_none()
+            && schedule.retiring.is_none()
+    );
+    assert_eq!(schedule.boundaries.is_empty(), complete, "{name}: {:?}", schedule.boundaries);
     eprintln!("{name}: outside the native transport: {:?}", schedule.boundaries);
     let expected = &fixture["expect"]["ok"];
     match name {
@@ -286,7 +427,8 @@ fn run(name: &str) {
                 expected["decision"]
             );
         }
-        _ => schedule.store.published(expected),
+        _ if expected.get("publications").is_some() => schedule.store.published(expected),
+        _ => schedule.finish(expected, initial),
     }
 }
 

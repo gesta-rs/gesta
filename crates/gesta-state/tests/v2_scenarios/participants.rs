@@ -2,13 +2,13 @@
 //! continuation and compare its acknowledgement before delivering the next hop.
 use super::*;
 
-fn action(rpc: &Response) -> Json {
+pub(super) fn action(rpc: &Response) -> Json {
     assert_eq!(rpc.status, 202, "{:?}", body(rpc));
     body(rpc)["action"].take()
 }
 
 impl Schedule {
-    fn work(&self, req: &Request) -> Response {
+    pub(super) fn work(&self, req: &Request) -> Response {
         let rpc = self.store.begin(req);
         assert_eq!(action(&rpc)["Work"]["body"]["grant"], self.grant);
         self.store.send(&rpc)
@@ -17,22 +17,46 @@ impl Schedule {
         let rpc = self.work(req);
         let choose = &action(&rpc)["Publication"];
         assert_eq!(choose["grant"], self.grant);
+        let requested: Json = serde_json::from_slice(&req.body).unwrap();
+        let manifest = &choose["step"]["Choose"]["manifest"];
         assert_eq!(
-            choose["step"]["Choose"]["manifest"],
-            case("wire/first-prepare")["input"]["request"]["body"]["manifest"]
+            gesta_state::v2::objects::digest(&serde_json::to_vec(manifest).unwrap()),
+            requested["manifest"]
         );
         rpc
     }
     fn start(&self, kind: &str, message: &Json) -> Response {
         match kind {
-            "admit_bounds" => self.work(&self.command(&mut case("wire/admit-plan"), &Json::Null)),
+            "admit_bounds" | "confirm_bounds" => {
+                let mut admit = case("wire/admit-plan");
+                let summary =
+                    if kind == "confirm_bounds" { &message["ack"] } else { &message["summary"] };
+                for key in ["operation", "capacity", "plan_root"] {
+                    admit["input"]["request"]["body"][key] = summary[key].clone();
+                }
+                let token = self.grant["token"].as_u64().unwrap();
+                let mut rpc=self.work(&self.command(&mut admit,&json!({"request_id":format!("fa{token:014x}{}",&summary["operation"].as_str().unwrap()[16..])})));
+                if kind == "confirm_bounds" && rpc.status == 202 {
+                    rpc = self.store.send(&rpc);
+                    assert_eq!(
+                        action(&rpc)["Capacity"]["message"]["ConfirmBounds"]["plan_root"],
+                        summary["plan_root"]
+                    );
+                }
+                rpc
+            }
             "install" => {
                 // Resume is the public bridge to the private install, not a scheduled
                 // wire retry. A successor presents a different grant and request id.
                 let generation = self.grant["writer_generation"].as_u64().unwrap();
+                let mut resume = case("wire/first-resume");
+                for key in ["operation", "manifest"] {
+                    resume["input"]["request"]["body"][key] = message["decision"][key].clone();
+                }
+                let operation = message["decision"]["operation"].as_str().unwrap();
                 let req = self.command(
-                    &mut case("wire/first-resume"),
-                    &json!({"request_id":format!("ff{generation:030x}")}),
+                    &mut resume,
+                    &json!({"request_id":format!("ff{generation:014x}{}",&operation[16..])}),
                 );
                 let choose = self.choose(&req);
                 self.store.send(&choose)
@@ -57,6 +81,52 @@ impl Schedule {
         let kind = input["action"].as_str().unwrap();
         let msg = &input["message"];
         let expected = &fixture["expect"]["ok"];
+        if matches!(
+            kind,
+            "extend_eligibility"
+                | "extend_lease"
+                | "retire_reservation"
+                | "charge_capacity"
+                | "confirm_capacity"
+                | "release_capacity"
+                | "finish_capacity_release"
+        ) {
+            self.lifecycle(path, step, &fixture);
+            return;
+        }
+        if matches!(path, "participants/bounds-before-accept" | "participants/bounds-wrong-plan") {
+            // Neither private acknowledgement can be produced by the public API.
+            assert_eq!(
+                stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
+                "frozen"
+            );
+            self.boundaries.push(path.into());
+            return;
+        }
+        if matches!(
+            path,
+            "participants/early-flip" | "participants/batch-conflict" | "participants/batch-replay"
+        ) {
+            // Resume can only fetch the next missing batch, not submit arbitrary
+            // private batches or advance the flip while the delta is incomplete.
+            let cursor =
+                stored(&self.store.index, "SELECT reply FROM v2_owner_replies WHERE step='0'");
+            assert_eq!(cursor["complete"], false);
+            if path == "participants/batch-replay" {
+                assert_eq!(&cursor, expected);
+                let install = self
+                    .start("install", &case("participants/partial-install")["input"]["message"]);
+                let begin = self.store.send(&install);
+                let fetch = self.store.send(&begin);
+                assert_eq!(
+                    action(&fetch)["Publication"]["step"]["Fetch"]["next_batch"],
+                    cursor["next_batch"]
+                );
+                self.next = Some(self.store.send(&fetch));
+            }
+            self.boundaries.push(path.into());
+            return;
+        }
         if path == "participants/early-promotion" {
             // Production has no promotion RPC without a terminal receipt.
             self.boundaries.push(path.into());
@@ -64,12 +134,23 @@ impl Schedule {
         }
         let rpc = if let Some(rpc) = self.next.take() {
             rpc
+        } else if let Some(rpc) = self.delayed.remove(path) {
+            if let Some(label) = step.get("hold") {
+                self.hold(label, rpc);
+                return;
+            }
+            rpc
         } else if let Some((prior, rpc)) = self.duplicate.take() {
             assert_eq!(prior, path);
             rpc
         } else {
             self.start(kind, msg)
         };
+        if kind == "confirm_bounds" && rpc.status == 200 {
+            // A committed confirmation resumes directly from the stage receipt.
+            assert_eq!(&body(&rpc), expected);
+            return;
+        }
         assert_eq!(body(&rpc)["locator"].is_string(), input["to"] == "stage");
         let incoming = action(&rpc);
         let publication = &incoming["Publication"];
@@ -77,7 +158,18 @@ impl Schedule {
         if !publication.is_null() {
             assert_eq!(publication["grant"], self.grant);
         }
+        if kind == "stage_owners"
+            && let Some(label) = step.get("hold")
+        {
+            self.hold(label, rpc.clone());
+            self.next = Some(rpc);
+            return;
+        }
         let reply = self.store.send(&rpc);
+        if let Some(error) = fixture["expect"].get("error") {
+            assert_eq!(reply, Response::json(409, &json!({"error":error})));
+            return;
+        }
         let next = if reply.status == 202 { action(&reply) } else { Json::Null };
         let out = &next["Publication"]["step"];
         let actual = match kind {
@@ -111,6 +203,16 @@ impl Schedule {
                 assert_eq!(reply.status, 200);
                 body(&reply)
             }
+            "arbitrate" if msg["choice"] == "abort" => {
+                assert_eq!(incoming["Abort"], next["Abort"]);
+                assert_eq!(incoming["Abort"]["grant"], self.grant);
+                json!({"operation":next["Abort"]["operation"],"phase":"aborting"})
+            }
+            "record_abort" => {
+                assert_eq!(incoming["Abort"]["operation"], msg["receipt"]["operation"]);
+                assert_eq!(reply.status, 200);
+                body(&reply)
+            }
             "arbitrate" => {
                 assert_eq!(arg["Choose"]["resume"], false);
                 assert_eq!(reply.status, 200);
@@ -133,9 +235,25 @@ impl Schedule {
                 let mut batch = msg.clone();
                 batch["grant"] = self.grant.clone();
                 assert_eq!(arg["Batch"], batch);
-                let saved =
-                    stored(&self.store.index, "SELECT reply FROM v2_owner_replies WHERE step='0'");
-                assert_eq!(out["Flip"], saved["next_batch"]);
+                let bytes: Vec<u8> = self
+                    .store
+                    .index
+                    .0
+                    .query_row(
+                        "SELECT reply FROM v2_owner_replies WHERE operation=?1 AND step=?2",
+                        rusqlite::params![
+                            msg["operation"].as_str().unwrap(),
+                            msg["index"].to_string()
+                        ],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let saved: Json = serde_json::from_slice(&bytes).unwrap();
+                if saved["complete"] == true {
+                    assert_eq!(out["Flip"], saved["next_batch"]);
+                } else {
+                    assert_eq!(out["Fetch"]["next_batch"], saved["next_batch"]);
+                }
                 saved
             }
             "publish_owners" => {
@@ -174,12 +292,23 @@ impl Schedule {
         } else if step["drop_reply"] == true {
             // Retain only the original network request, never its lost acknowledgement.
             self.duplicate = Some((path.into(), rpc));
-        } else if path == "participants/first-promote-stage" {
+        } else if path.ends_with("-promote-stage") {
             let confirmed = self.store.send(&reply);
-            check(&confirmed, &case("wire/first-resume")["expect"]["ok"]);
+            let receipt = &incoming["Activate"]["receipt"];
+            check(&confirmed, &json!({"status":200,"body":receipt}));
             self.grant = actual;
-        } else if kind == "begin_ownership" {
-            self.next = Some(self.store.send(&reply)); // Stage fetches the committed leaf.
+        } else if out.get("Fetch").is_some() {
+            let mut page = self.store.send(&reply);
+            if let Some(root) = action(&page)["Publication"]["step"].get("Expand") {
+                assert_eq!(root, &msg["root_page"]);
+                let fetch = self.store.send(&page);
+                assert_eq!(
+                    action(&fetch)["Publication"]["step"]["Fetch"]["page"],
+                    root["children"][0]["page"]
+                );
+                page = self.store.send(&fetch);
+            }
+            self.next = Some(page);
         } else if reply.status == 202 && path != "participants/idle-bind" {
             self.next = Some(reply);
         }
