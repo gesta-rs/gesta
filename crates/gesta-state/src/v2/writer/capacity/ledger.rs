@@ -17,6 +17,11 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     )?;
     sql.exec("INSERT OR IGNORE INTO v2_capacity_pool VALUES (1, 0)", &[])?;
     sql.exec(
+        "CREATE TABLE IF NOT EXISTS v2_capacity_void(stage TEXT NOT NULL,operation TEXT NOT NULL,
+        reservation TEXT NOT NULL,PRIMARY KEY(stage,operation))",
+        &[],
+    )?;
+    sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_capacity (
         store TEXT NOT NULL, stage TEXT NOT NULL, operation TEXT NOT NULL,
         reservation TEXT NOT NULL, quote BLOB NOT NULL, summary BLOB,

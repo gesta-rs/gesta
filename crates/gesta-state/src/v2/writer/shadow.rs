@@ -194,6 +194,7 @@ pub(super) fn cursor(sql: &impl Sql, stage: &str, operation: &str) -> Result<Opt
     let mut reply = state.progress();
     let fields = reply.as_object_mut().ok_or_else(corrupt)?;
     fields.insert("page".into(), json!(page));
+    fields.insert("ownership_epoch".into(), json!(number(&state.installation, "ownership_epoch")?));
     fields.insert(
         "receipt".into(),
         match state.receipt {

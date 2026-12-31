@@ -5,7 +5,8 @@ mod install;
 mod transfer;
 use super::*;
 use crate::sql::Value;
-pub(super) use gate::{open_epoch, open_gate};
+pub(super) use gate::{choose_abort, decided, open_epoch, open_gate};
+pub(super) use install::clear;
 use serde_json::Value as Json;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,8 +38,15 @@ fn receipt(m: &Json) -> Result<Receipt> {
         manifest: checkpoint::id(m)?,
     })
 }
-fn stage_ack(m: &Json, sequence: u64, participant: bool) -> Result<Json> {
-    let mut ack = json!({"stage":m["stage"],"operation":m["operation"],"manifest":checkpoint::id(m)?,"revision":m["revision"],"installed":m["candidate_head"],"gate_sequence":sequence,"ownership_epoch":next(m["ownership_epoch"].as_u64().ok_or_else(corrupt)?)?});
+fn epoch(value: &Json) -> Result<u64> {
+    Ok(value["ownership_epoch"].as_u64().ok_or_else(corrupt)?)
+}
+fn stage_ack(m: &Json, sequence: u64, installed_epoch: u64, participant: bool) -> Result<Json> {
+    let prior = epoch(m)?;
+    if installed_epoch != prior && installed_epoch != next(prior)? {
+        return Err(conflict("ack_mismatch"));
+    }
+    let mut ack = json!({"stage":m["stage"],"operation":m["operation"],"manifest":checkpoint::id(m)?,"revision":m["revision"],"installed":m["candidate_head"],"gate_sequence":sequence,"ownership_epoch":installed_epoch});
     if participant {
         ack.as_object_mut().ok_or_else(corrupt)?.insert("participant".into(), json!("stage"));
     }
@@ -84,6 +92,9 @@ pub(super) fn handle(
         return Err(bad_request());
     }
     if let Some(r) = result(sql, op)? {
+        if matches!(r, Receipt::Abort { .. }) {
+            return Err(conflict("aborting"));
+        }
         if !matches!(&r,Receipt::Publication{manifest,..} if body["manifest"]==*manifest) {
             return Err(conflict("manifest_mismatch"));
         }
@@ -93,6 +104,12 @@ pub(super) fn handle(
         return Ok(Response::json(200, &r));
     }
     let header = operation::load(sql, grant, op)?;
+    if matches!(
+        header.get("phase").and_then(Json::as_str),
+        Some("aborting" | "releasing" | "released")
+    ) {
+        return Err(conflict("aborting"));
+    }
     let (ck, manifest) = checkpoint::load(sql, op)?;
     let hash = checkpoint::id(&manifest)?;
     if body["manifest"] != hash {
@@ -162,11 +179,12 @@ pub(super) fn report(
 ) -> Result<Response> {
     storage::stage(sql, locator, stage, store)?;
     if let Some(receipt) = result(sql, op)? {
-        let phase = match receipt {
-            Receipt::Publication { .. } => "completed",
-            Receipt::Abort { .. } => "aborted",
-        };
-        return Ok(Response::json(200, &json!({"phase":phase,"receipt":receipt})));
+        return Ok(match receipt {
+            Receipt::Publication { .. } => {
+                Response::json(200, &json!({"phase":"completed","receipt":receipt}))
+            }
+            Receipt::Abort { .. } => Response::json(200, &receipt),
+        });
     }
     Err(refuse(404, "not_found"))
 }

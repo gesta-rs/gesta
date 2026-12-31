@@ -24,6 +24,9 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
             || matches!(
                 path,
                 "open"
+                    | "abort"
+                    | "abort/release"
+                    | "abort/finish"
                     | "dirty"
                     | "journal"
                     | "obligations"
@@ -74,7 +77,7 @@ impl Routed<'_> {
         else {
             return crate::v2::unavailable();
         };
-        if resume_only && work.path != "resume" {
+        if resume_only && !matches!(work.path.as_str(), "resume" | "abort" | "abort/finish") {
             return Response::json(409, &serde_json::json!({"error":"grant_mismatch"}));
         }
         work.owners = owners;
@@ -211,7 +214,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     let stage = &grant.fence.stage;
     storage::stage(sql, locator, stage, &grant.fence.store)?;
     let lease = storage::required(sql, stage)?;
-    if work.path == "resume" && lease.resuming(&grant) {
+    if matches!(work.path.as_str(), "resume" | "abort" | "abort/finish") && lease.resuming(&grant) {
         super::live(grant.fence.expires_ms, now)?;
     } else {
         lease.check(&grant, now)?;
@@ -237,16 +240,19 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         if path != work.path || fingerprint != work.fingerprint {
             return Err(conflict("request_conflict"));
         }
-        if let Value::Blob(body) = response {
+        if let Value::Blob(body) = response
+            && work.path != "abort"
+        {
             return Ok(Response { status: 200, content_type: "application/json".into(), body });
         }
     }
     let reply = match work.path.as_str() {
         "open" => operation::open(sql, &grant, &work.body)?,
+        path @ ("abort" | "abort/finish") => super::abort::handle(sql, &grant, path, &work.body)?,
         path @ ("resume" | "decide" | "swap") => {
             super::publication::handle(sql, &grant, path, &work.body, &work.owners)?
         }
-        path @ ("capacity/begin-release" | "capacity/release") => {
+        path @ ("capacity/begin-release" | "capacity/release" | "abort/release") => {
             capacity::release::begin(sql, &grant, path, &work.body)?
         }
         "checkpoint" => super::checkpoint::freeze(sql, &grant, &work.body)?,

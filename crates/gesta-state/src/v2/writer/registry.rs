@@ -89,10 +89,14 @@ fn result(grant: &Grant) -> Response {
 fn resume(lease: &Lease, locator: &str) -> Result<Response> {
     let action = match &lease.phase {
         Phase::Fencing => Action::Bind(lease.fence.clone()),
-        Phase::Activating(_) => Action::Activate { grant: lease.grant(), receipt: None },
-        Phase::Promoting(receipt) => {
-            Action::Activate { grant: lease.grant().promote(), receipt: Some(receipt.clone()) }
+        Phase::Activating(_) => {
+            Action::Activate { grant: lease.grant(), receipt: None, terminal: false }
         }
+        Phase::Promoting(receipt) => Action::Activate {
+            grant: lease.grant().promote(),
+            receipt: Some(receipt.clone()),
+            terminal: false,
+        },
         Phase::Renewing { previous_expiry } => {
             Action::ExtendLease { eligible: lease.grant(), previous_expiry: *previous_expiry }
         }
@@ -326,10 +330,11 @@ pub(super) fn admit(
     resume(&lease, &resolved.binding.locator)
 }
 
-fn promoted(grant: &Grant, receipt: &Receipt) -> Response {
-    match receipt {
-        Receipt::Publication { .. } => Response::json(200, receipt),
-        Receipt::Abort { .. } => result(grant),
+fn promoted(grant: &Grant, receipt: &Receipt, terminal: bool) -> Response {
+    if terminal || matches!(receipt, Receipt::Publication { .. }) {
+        Response::json(200, receipt)
+    } else {
+        result(grant)
     }
 }
 
@@ -348,7 +353,7 @@ pub(super) fn promote(
     }
     live(grant.fence.expires_ms, now)?;
     if lease.resuming(grant) && lease.promoted.as_ref() == Some(receipt) {
-        return Ok(promoted(&lease.grant(), receipt));
+        return Ok(promoted(&lease.grant(), receipt, local_head.is_some()));
     }
     if lease.grant() != *grant {
         return Err(conflict("stale_writer"));
@@ -357,7 +362,31 @@ pub(super) fn promote(
         Phase::Ready => {
             // A stage-only swap has no registry gate. Only the authenticated
             // stage may attest to its installed head and terminal receipt.
-            if let Some(head) = local_head
+            if let (Some(head), Receipt::Abort { stage, operation, head: prior, .. }) =
+                (local_head, receipt)
+            {
+                // The authenticated terminal stage transaction already freed
+                // its opening. A late index credit must not promote another op.
+                if head != prior
+                    || !receipt.matches(grant)
+                    || sql
+                        .query(
+                            "UPDATE v2_writer_work SET pending=?2,head=?3,receipt=?4
+                     WHERE stage=?1 AND decision_head IS NULL AND reservations=0
+                     AND (pending IS NULL OR (pending=?2 AND (receipt IS NULL OR receipt=?4)))
+                     RETURNING 1",
+                            &[
+                                Value::text(stage),
+                                Value::text(operation),
+                                Value::text(head),
+                                storage::encode(receipt)?,
+                            ],
+                        )?
+                        .is_empty()
+                {
+                    return Err(conflict("incomplete"));
+                }
+            } else if let Some(head) = local_head
                 && storage::snapshot(sql, &grant.fence.stage)?.receipt.as_ref() != Some(receipt)
             {
                 let Receipt::Publication { operation, stage, .. } = receipt else {
@@ -393,7 +422,14 @@ pub(super) fn promote(
         Phase::Promoting(saved) if saved == receipt => {}
         _ => return Err(conflict("incomplete")),
     }
-    resume(&lease, &resolved.binding.locator)
+    Ok(send(
+        Some(&resolved.binding.locator),
+        Action::Activate {
+            grant: lease.grant().promote(),
+            receipt: Some(receipt.clone()),
+            terminal: local_head.is_some(),
+        },
+    ))
 }
 
 fn finish(sql: &impl Sql, lease: &Lease, response: Response) -> Result<Response> {
@@ -414,6 +450,7 @@ pub(super) fn confirm(
     sql: &impl Sql,
     grant: &Grant,
     receipt: Option<&Receipt>,
+    terminal: bool,
     now: u64,
 ) -> Result<Response> {
     let mut lease = storage::required(sql, &grant.fence.stage)?;
@@ -433,7 +470,7 @@ pub(super) fn confirm(
             }
             _ => return Err(conflict("ack_mismatch")),
         }
-        return Ok(promoted(grant, receipt));
+        return Ok(promoted(grant, receipt, terminal));
     }
     match &lease.phase {
         Phase::Ready if lease.grant() == *grant => return Ok(result(grant)),

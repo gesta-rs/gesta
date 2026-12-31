@@ -4,6 +4,7 @@ use super::*;
 
 fn schema(sql: &impl Sql) -> Result<()> {
     sql.exec("CREATE TABLE IF NOT EXISTS v2_gates(stage TEXT PRIMARY KEY NOT NULL,sequence INTEGER NOT NULL,closed_by TEXT)",&[])?;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_abort_choices(stage TEXT NOT NULL,operation TEXT NOT NULL,proof BLOB NOT NULL,PRIMARY KEY(stage,operation))",&[])?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_decisions(stage TEXT NOT NULL, operation TEXT NOT NULL, manifest BLOB NOT NULL,sequence INTEGER NOT NULL,opened BLOB, PRIMARY KEY(stage,operation))",&[])?;
     Ok(())
 }
@@ -59,6 +60,27 @@ fn read(sql: &impl Sql, stage: &str, op: &str) -> Result<Option<Decided>> {
     }))
 }
 
+pub(in super::super) fn decided(sql: &impl Sql, stage: &str, op: &str) -> Result<bool> {
+    Ok(read(sql, stage, op)?.is_some())
+}
+
+// Both choices inspect the other's durable receipt in the same registry
+// transaction. Only a decision advances the gate sequence.
+pub(in super::super) fn choose_abort(
+    sql: &impl Sql,
+    stage: &str,
+    op: &str,
+    proof: &abort::Proof,
+) -> Result<()> {
+    open_gate(sql, stage)?;
+    if sql.query("INSERT INTO v2_abort_choices(stage,operation,proof) VALUES(?1,?2,?3)
+        ON CONFLICT(stage,operation) DO UPDATE SET proof=excluded.proof WHERE proof=excluded.proof RETURNING 1",
+        &[Value::text(stage),Value::text(op),storage::encode(proof)?])?.is_empty() {
+        return Err(conflict("ack_mismatch"));
+    }
+    Ok(())
+}
+
 pub(super) fn choose(
     sql: &impl Sql,
     grant: &Grant,
@@ -77,6 +99,15 @@ pub(super) fn choose(
         }
         record.sequence
     } else {
+        if !sql
+            .query(
+                "SELECT 1 FROM v2_abort_choices WHERE stage=?1 AND operation=?2",
+                &[Value::text(stage), Value::text(op)],
+            )?
+            .is_empty()
+        {
+            return Err(conflict("aborting"));
+        }
         capacity::require_admitted(sql, grant, op)?;
         let snapshot = storage::snapshot(sql, stage)?;
         if m["stage"] != *stage
@@ -136,15 +167,15 @@ pub(super) fn open(sql: &impl Sql, grant: &Grant, op: &str, ack: &Json) -> Resul
     let stage = &grant.fence.stage;
     let locator = current(sql, &grant.fence)?.binding.locator;
     let record = read(sql, stage, op)?.ok_or_else(|| conflict("not_decided"))?;
-    let expected = stage_ack(&record.manifest, record.sequence, false)?;
-    if *ack != expected {
-        return Err(conflict("ack_mismatch"));
-    }
     if let Some(gate) = record.opened {
+        if *ack != stage_ack(&record.manifest, record.sequence, epoch(&gate)?, false)? {
+            return Err(conflict("ack_mismatch"));
+        }
         return Ok(forward(grant, op, Some(&locator), Step::Finish(gate)));
     }
     let cursor = shadow::cursor(sql, stage, op)?.ok_or_else(|| conflict("incomplete"))?;
-    if cursor.get("receipt") != Some(&owner_ack(&record.manifest)?) {
+    let expected = stage_ack(&record.manifest, record.sequence, epoch(&cursor)?, false)?;
+    if *ack != expected || cursor.get("receipt") != Some(&owner_ack(&record.manifest)?) {
         return Err(conflict("ack_mismatch"));
     }
     let seq = next(record.sequence)?;

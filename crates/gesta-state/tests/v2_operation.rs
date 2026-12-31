@@ -701,18 +701,31 @@ fn authorities() -> (SqlStore, Json) {
     (server, grant)
 }
 
-// Seed only the declared predecessor closure. In these two scenarios all
-// three indexes are leaves, and both version edges point to sealed records.
-fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use gesta_state::v2::objects::Objects;
-    use rusqlite::params;
+fn leased(initial: &Json) -> (SqlStore, Json) {
     let (mut server, _) = authorities();
     server.now = initial["now_ms"].as_u64().unwrap();
     let grant = &initial["active"];
     let stage = grant["stage"].as_str().unwrap();
     let writer: writer::Grant = serde_json::from_value(grant.clone()).unwrap();
     let lease=serde_json::to_vec(&json!({"fence":writer.fence,"operation":writer.operation,"token":writer.token,"phase":"Ready","promoted":null})).unwrap();
+    for db in [&server.index.0, &server.stage.0] {
+        db.execute(
+            "UPDATE v2_writers SET lease=?2,deadline=?3 WHERE stage=?1",
+            rusqlite::params![stage, lease, grant["expires_ms"].as_i64().unwrap()],
+        )
+        .unwrap();
+    }
+    (server, grant.clone())
+}
+
+// Seed only the declared predecessor closure. These scenarios have leaf
+// indexes and sealed versions for resources and active or outstanding copies.
+fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use gesta_state::v2::objects::Objects;
+    use rusqlite::params;
+    let (server, grant) = leased(initial);
+    let stage = grant["stage"].as_str().unwrap();
     let data = |file: &str| -> Json {
         serde_json::from_reader(
             std::fs::File::open(format!(
@@ -755,11 +768,6 @@ fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
     let epoch = head["ownership_epoch"].as_i64().unwrap();
     for db in [&server.index.0, &server.stage.0] {
         db.execute(
-            "UPDATE v2_writers SET lease=?2,deadline=?3 WHERE stage=?1",
-            params![stage, lease, grant["expires_ms"].as_i64().unwrap()],
-        )
-        .unwrap();
-        db.execute(
             "UPDATE v2_writer_work SET head=?2,ownership_epoch=?3 WHERE stage=?1",
             params![stage, id, epoch],
         )
@@ -791,7 +799,7 @@ fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
             params![
                 resource,
                 operation,
-                initial["instances"][0].as_str().unwrap(),
+                owner["instances"][0]["id"].as_str().unwrap(),
                 owner["type"].as_str().unwrap()
             ],
         )
@@ -806,15 +814,16 @@ fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
             ],
         )
         .unwrap();
-    (server, grant.clone())
+    (server, grant)
 }
 
 fn local_plan(server: &SqlStore, grant: &Json, prefix: &str) {
     check(server, &format!("{prefix}-open"), Some(grant));
     check(server, "reserve-capacity", Some(grant));
-    if prefix == "update" {
-        check(server, "put-ordinary-update-approved-intent", Some(grant));
-        check(server, "put-ordinary-update-plan", Some(grant));
+    if prefix != "local" {
+        let name = if prefix == "retain" { "retained-copy" } else { "ordinary-update" };
+        check(server, &format!("put-{name}-approved-intent"), Some(grant));
+        check(server, &format!("put-{name}-plan"), Some(grant));
     }
     let frozen = check(server, &format!("{prefix}-freeze"), Some(grant));
     let admit = change(request("admit-plan", Some(grant)), 12100, |b| {
@@ -936,6 +945,291 @@ fn ordinary_update_and_no_op_swap_only_the_stage_and_replay_the_terminal_answer(
                 [],|r|r.get(0)).unwrap();
             assert_eq!(used, 0);
         }
+    }
+}
+
+fn abortable() -> (SqlStore, Json) {
+    let trace = scenario("scenarios", "clean-abort");
+    let (server, grant) = leased(&trace["input"]["initial"]);
+    for name in [
+        "first-open",
+        "reserve-capacity",
+        "put-first-deploy-race-approved-intent",
+        "put-first-deploy-race-plan",
+        "first-freeze",
+        "admit-plan",
+        "reserve-owner",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    (server, grant)
+}
+
+fn aborted(server: &SqlStore, grant: &Json, name: &str) {
+    let trace = scenario("scenarios", name);
+    let expected = &trace["expect"]["ok"];
+    let receipt = check(server, "abort-receipt", None);
+    assert_eq!(receipt, expected["receipt"]);
+    for db in [&server.index.0, &server.stage.0] {
+        let (head,used,claims):(String,i64,i64)=db.query_row(
+            "SELECT head,used,reservations FROM v2_writer_work,v2_capacity_pool WHERE pending IS NULL AND decision_head IS NULL",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(expected["head"], head);
+        assert_eq!(used, 0);
+        assert_eq!(expected["reservations"], claims);
+    }
+    let retired: String = server
+        .stage
+        .0
+        .query_row(
+            "SELECT resource FROM v2_retired WHERE NOT EXISTS(SELECT 1 FROM v2_declarations)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(expected["retired"], json!([retired]));
+    let retired_registry: String = server
+        .index
+        .0
+        .query_row(
+            "SELECT resource FROM v2_unused_claims WHERE NOT EXISTS(SELECT 1 FROM v2_claims)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retired, retired_registry);
+    let generation: i64 = server
+        .stage
+        .0
+        .query_row("SELECT generation FROM v2_dirty WHERE root IS NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(generation, if name == "abort-definitive-refusal" { 2 } else { 0 });
+    let stale = request("read-create", Some(grant));
+    denied(server.serve(&stale), "wrong_operation");
+}
+
+#[test]
+fn clean_abort_and_definitive_refusal_retire_only_the_old_claim() {
+    for name in ["clean-abort", "abort-definitive-refusal"] {
+        let (server, grant) = abortable();
+        let apply = |case: &str| check(&server, case, Some(&grant));
+        let abort = if name == "clean-abort" {
+            "abort-unused"
+        } else {
+            apply("first-mark");
+            apply("record-create");
+            apply("abort-unknown");
+            apply("record-refused");
+            "abort-refused"
+        };
+        let arbitration = server.step(&server.begin(&request(abort, Some(&grant))));
+        let chosen = server.step(&arbitration);
+        denied(server.serve(&request("abort-release", Some(&grant))), "incomplete");
+        let retired = server.step(&chosen);
+        let delayed = server.step(&retired);
+        denied(server.serve(&request("abort-release", Some(&grant))), "incomplete");
+        apply(abort);
+        denied(server.serve(&request("abort-finish", Some(&grant))), "incomplete");
+        let release = request("abort-release", Some(&grant));
+        let index = server.step(&server.begin(&release));
+        let credit = server.step(&index);
+        assert_eq!(credit.status, 202);
+        apply("abort-release");
+        assert_eq!(server.step(&credit), server.serve(&release));
+        assert_eq!(apply("abort-finish"), apply("abort-repeat"));
+        aborted(&server, &grant, name);
+        if name == "clean-abort" {
+            for step in [
+                "fresh-open",
+                "fresh-capacity",
+                "put-redeploy-after-abort-approved-intent",
+                "put-redeploy-after-abort-plan",
+                "fresh-freeze",
+            ] {
+                apply(step);
+            }
+            let admission = change(request("admit-plan", Some(&grant)), 14200, |b| {
+                let frozen = &case("fresh-freeze")["input"]["request"]["body"];
+                for k in ["operation", "capacity", "plan_root"] {
+                    b[k] = frozen[k].clone();
+                }
+            });
+            assert_eq!(server.serve(&admission).status, 200);
+            apply("recycle-aborted");
+            apply("fresh-reserve");
+            denied(server.step(&delayed), "wrong_operation");
+            apply("redeploy-mark");
+        }
+    }
+}
+
+#[test]
+fn abort_replays_lost_retirement_and_promotes_only_after_both_refunds() {
+    for stop in 1..=4 {
+        let (mut server, grant) = abortable();
+        let arbitration = server.step(&server.begin(&request("abort-unused", Some(&grant))));
+        let chosen = server.step(&arbitration);
+        let release = server.step(&chosen);
+        let lost = server.step(&release);
+        server.now = 61000;
+        let next = check(&server, "takeover", None)["grant"].take();
+        denied(server.step(&lost), "stale_writer");
+        let header = read_recovery(&server, &next, "header", json!({}));
+        assert_eq!(header["phase"], "aborting");
+        let current = active(&next);
+        let fresh = request("fresh-open", Some(&current));
+        denied(server.serve(&fresh), "grant_mismatch");
+        let retry = change(request("abort-unused", Some(&next)), 14201, |_| {});
+        assert_eq!(
+            server.serve(&retry),
+            Response::json(200, &case("abort-unused")["expect"]["ok"]["body"])
+        );
+        check(&server, "abort-release", Some(&next));
+        denied(server.serve(&fresh), "grant_mismatch");
+        let finish = request("abort-finish", Some(&next));
+        let mut result = server.begin(&finish);
+        for _ in 0..stop {
+            result = server.step(&result);
+        }
+        check(&server, "abort-receipt", None);
+        if stop < 4 {
+            assert_ne!(server.serve(&fresh).status, 200);
+        }
+        check(&server, "abort-finish", Some(&next));
+        aborted(&server, &current, "aborted-claim");
+        check(&server, "fresh-open", Some(&current));
+        check(&server, "abort-repeat", Some(&next));
+    }
+}
+
+#[test]
+fn uncharged_abort_and_late_index_charge_cannot_reopen_a_slot() {
+    for charged in [false, true] {
+        let (server, grant) = authorities();
+        check(&server, "first-open", Some(&grant));
+        let abort = request("abort-unused", Some(&grant));
+        if charged {
+            let delayed = server.step(&server.begin(&request("reserve-capacity", Some(&grant))));
+            check(&server, "abort-unused", Some(&grant));
+            check(&server, "abort-release", Some(&grant));
+            denied(server.step(&delayed), "released");
+            check(&server, "abort-finish", Some(&grant));
+        } else {
+            let receipt = server.serve(&abort);
+            assert_eq!(receipt.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Json>(&receipt.body).unwrap(),
+                case("abort-finish")["expect"]["ok"]["body"]
+            );
+        }
+        check(&server, "abort-repeat", Some(&grant));
+        denied(server.serve(&request("first-open", Some(&grant))), "id_collision");
+    }
+}
+
+#[test]
+fn abort_refuses_pending_unknown_applied_and_decided_without_discarding_work() {
+    let (server, grant) = dirty();
+    check(&server, "record-create", Some(&grant));
+    check(&server, "abort-unknown", Some(&grant));
+    check(&server, "record-create-unknown", Some(&grant));
+    check(&server, "abort-unknown", Some(&grant));
+    let (server, grant) = prepared();
+    check(&server, "first-verify-0", Some(&grant));
+    check(&server, "first-verify-1", Some(&grant));
+    check(&server, "abort-applied", Some(&grant));
+    check(&server, "first-decide", Some(&grant));
+    check(&server, "first-abort", Some(&grant));
+    check(&server, "first-resume", Some(&grant));
+    check(&server, "first-release", Some(&grant));
+    check(&server, "first-result", None);
+}
+
+#[test]
+fn abort_and_decision_arbitrate_once_even_when_the_winner_loses_the_reply() {
+    for name in ["abort-wins", "decision-wins"] {
+        let trace = scenario("scenarios", name);
+        let initial = &trace["input"]["initial"];
+        let (server, grant) = prior_stage(initial, &initial["owner"]);
+        local_plan(&server, &grant, "retain");
+        let apply = |case: &str| check(&server, case, Some(&grant));
+        for case in [
+            "retain-mark",
+            "put-first-deploy-race-resource",
+            "put-first-deploy-race-resources",
+            "put-retained-copy-owner-delta",
+            "put-retained-copy-inventory",
+            "put-first-deploy-race-evidence",
+            "put-delete-first-crash-evidence-index-2",
+            "put-retained-copy-head",
+            "put-delete-first-crash-evidence",
+            "put-delete-first-crash-evidence-index",
+            "put-first-deploy-race-affected",
+            "retain-checkpoint",
+            "retain-prepare",
+            "retain-verify-0",
+        ] {
+            apply(case);
+        }
+        let freeze = |case: &str| server.step(&server.begin(&request(case, Some(&grant))));
+        let decide = freeze("retain-decide");
+        let abort = freeze("retain-abort");
+        if name == "abort-wins" {
+            let lost = server.step(&abort);
+            assert_eq!(lost.status, 202);
+            denied(server.step(&decide), "aborting");
+            apply("retain-abort");
+            apply("abort-release");
+            let terminal = apply("retain-finish");
+            assert_eq!(trace["expect"]["ok"]["receipt"], terminal);
+        } else {
+            let lost = server.step(&decide);
+            assert_eq!(lost.status, 200);
+            denied(server.step(&abort), "decided");
+            apply("retain-decide");
+            apply("retain-resume");
+            apply("retain-release");
+            check(&server, "retain-result", None);
+        }
+        let head: String = server
+            .stage
+            .0
+            .query_row(
+                "SELECT head FROM v2_writer_work WHERE pending IS NULL AND reservations=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trace["expect"]["ok"]["head"], head);
+        let claim: Vec<u8> = server
+            .index
+            .0
+            .query_row(
+                "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trace["expect"]["ok"]["owner"], serde_json::from_slice::<Json>(&claim).unwrap());
+        let disposition:Vec<u8>=server.index.0.query_row(
+            "SELECT disposition FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
+            [],|r|r.get(0)).unwrap();
+        let actual: Option<Json> = serde_json::from_slice(&disposition).unwrap();
+        assert_eq!(
+            trace["expect"]["ok"]["dispositions"],
+            json!(actual.into_iter().collect::<Vec<_>>())
+        );
+        let gate: i64 = server
+            .index
+            .0
+            .query_row(
+                "SELECT sequence FROM v2_gates JOIN v2_writer_work USING(stage)
+            WHERE closed_by IS NULL AND ownership_epoch=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gate, if name == "abort-wins" { 14 } else { 16 });
     }
 }
 

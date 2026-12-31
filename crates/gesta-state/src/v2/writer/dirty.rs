@@ -53,6 +53,7 @@ pub(super) fn mark(
         members.insert(row.first().and_then(Value::as_str).ok_or_else(corrupt)?);
     }
     let mut inserts = Vec::with_capacity(add.len());
+    let mut retained = Vec::new();
     for value in add {
         let id = value.as_str().filter(|id| work::valid(id)).ok_or_else(bad_request)?;
         if !members.insert(id) {
@@ -64,9 +65,15 @@ pub(super) fn mark(
         if sql.query("SELECT 1 FROM v2_declarations d JOIN v2_dispatches p ON p.resource=d.resource
             WHERE d.resource=?1 AND p.operation=?2 AND (d.status='published' OR (d.operation=?2 AND d.status='reserved' AND d.confirmed=1)) LIMIT 1",
             &[Value::text(id),Value::text(operation)])?.is_empty(){return Err(conflict("stale_owner"))}
-        for row in sql.query("SELECT DISTINCT instance FROM v2_dispatches WHERE operation=?1 AND resource=?2 AND action='update'",
+        for row in sql.query("SELECT dispatch,instance,intent,action FROM v2_dispatches WHERE operation=?1 AND resource=?2 AND action IN ('update','retain')",
             &[Value::text(operation), Value::text(id)])? {
-            owners.update(sql,&header,id,row.first().and_then(Value::as_str).ok_or_else(corrupt)?)?;
+            let [Value::Text(dispatch),Value::Text(instance),Value::Text(intent),Value::Text(action)]=<[Value;4]>::try_from(row).map_err(|_|corrupt())? else {return Err(corrupt().into())};
+            owners.check_copy(sql,&header,id,&instance,&action)?;
+            // Retention is an approved no-call disposition. Resolve it as
+            // part of the dirty mark, without inventing a provider journal.
+            if action=="retain" {
+                retained.push((dispatch,json!({"action":action,"instance":instance,"intent":intent,"mode":"approved"})));
+            }
         }
         inserts.push(id);
     }
@@ -96,6 +103,16 @@ pub(super) fn mark(
             "INSERT INTO v2_dirty_members(operation,resource) VALUES (?1,?2)",
             &[Value::text(operation), Value::text(id)],
         )?;
+    }
+    if !retained.is_empty() {
+        journal::schema(sql)?;
+        for (dispatch, entry) in retained {
+            sql.exec(
+                "INSERT INTO v2_resolutions(operation,dispatch,entry) VALUES(?1,?2,?3)",
+                &[Value::text(operation), Value::Text(dispatch), Value::Text(entry.to_string())],
+            )?;
+        }
+        fields.insert("resolution_root".into(), journal::resolutions(sql, operation)?);
     }
     operation::save(sql, &header)?;
     Ok(Response::json(200, &mark))

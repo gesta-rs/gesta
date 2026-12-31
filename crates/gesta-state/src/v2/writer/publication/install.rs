@@ -5,9 +5,8 @@ fn mark(sql: &impl Sql, header: &mut Json, phase: &str) -> Result<()> {
     operation::save(sql, header)
 }
 
-fn swap(sql: &impl Sql, m: &Json) -> Result<()> {
-    let epoch = m["ownership_epoch"].as_u64().ok_or_else(corrupt)?;
-    let next_epoch = if m["delta_root"].is_null() { epoch } else { next(epoch)? };
+fn swap(sql: &impl Sql, m: &Json, next_epoch: u64) -> Result<()> {
+    let epoch = epoch(m)?;
     let args = [
         Value::text(m["stage"].as_str().ok_or_else(corrupt)?),
         Value::text(m["operation"].as_str().ok_or_else(corrupt)?),
@@ -20,7 +19,7 @@ fn swap(sql: &impl Sql, m: &Json) -> Result<()> {
     Ok(())
 }
 
-fn clear(sql: &impl Sql, ck: &Json) -> Result<()> {
+pub(in super::super) fn clear(sql: &impl Sql, ck: &Json) -> Result<()> {
     if ck["dirty"].get("root").is_none_or(Json::is_null) {
         return Ok(());
     }
@@ -58,7 +57,7 @@ pub(super) fn local(
     m: &Json,
     mut header: Json,
 ) -> Result<Response> {
-    swap(sql, m)?;
+    swap(sql, m, epoch(m)?)?;
     clear(sql, ck)?;
     complete(sql, grant, m, &mut header)
 }
@@ -86,11 +85,15 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Re
             {
                 return Err(conflict("ack_mismatch"));
             }
-            let ack = stage_ack(m, sequence, true)?;
+            let objects = crate::v2::objects::Objects::open(sql, &grant.fence.stage)?;
+            let bytes = objects.get("head", m["candidate_head"].as_str().ok_or_else(corrupt)?)?;
+            let head: Json = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+            let installed_epoch = epoch(&head)?;
+            let ack = stage_ack(m, sequence, installed_epoch, true)?;
             match phase {
                 "preparing" => {
                     verify::proven(sql, op, &hash)?;
-                    swap(sql, m)?;
+                    swap(sql, m, installed_epoch)?;
                     sql.exec(
                         "INSERT INTO v2_installs(operation,sequence,ack) VALUES(?1,?2,?3)",
                         &[Value::text(op), Value::int(sequence), storage::encode(&ack)?],
@@ -108,15 +111,24 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Re
             Ok(forward(grant, op, None, Step::Begin(ack)))
         }
         Step::Publish { sequence, ack } => {
-            let (installed, _) = installed(sql, op)?;
+            let (installed, installation) = installed(sql, op)?;
             if installed != *sequence || *ack != owner_ack(m)? {
                 return Err(conflict("ack_mismatch"));
             }
-            let reply = stage_ack(m, *sequence, false)?;
+            let reply = stage_ack(m, *sequence, epoch(&installation)?, false)?;
             if phase == "installing" {
                 clear(sql, &ck)?;
                 claim::schema(sql)?;
                 sql.exec("UPDATE v2_declarations SET status='published' WHERE operation=?1 AND status='reserved' AND confirmed=1 AND EXISTS (SELECT 1 FROM v2_published_members p WHERE p.operation=?1 AND p.resource=v2_declarations.resource)",&[Value::text(op)])?;
+                // A retained copy leaves the current declaration in place.
+                // Its next owner check must use the newly published claim.
+                sql.exec(
+                    "UPDATE v2_declarations SET operation=?1 WHERE status='published'
+                      AND resource IN (SELECT p.resource FROM v2_published_members p
+                         JOIN v2_dispatches d USING(operation,resource)
+                         WHERE p.operation=?1 AND d.action='retain')",
+                    &[Value::text(op)],
+                )?;
                 mark(sql, &mut header, "published")?;
             } else if phase != "published" {
                 return Err(conflict("invalid_phase"));
@@ -124,8 +136,8 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Re
             Ok(forward(grant, op, None, Step::Reopen(reply)))
         }
         Step::Finish(gate) => {
-            let (sequence, _) = installed(sql, op)?;
-            let mut expected = stage_ack(m, sequence, false)?;
+            let (sequence, installation) = installed(sql, op)?;
+            let mut expected = stage_ack(m, sequence, epoch(&installation)?, false)?;
             let fields = expected.as_object_mut().ok_or_else(corrupt)?;
             fields.insert("gate".into(), json!("open"));
             fields.insert("gate_sequence".into(), json!(next(sequence)?));

@@ -6,8 +6,15 @@ use super::*;
 pub(in super::super) struct Unused {
     pub(in super::super) operation: String,
     resource: String,
-    dispatch: String,
     instance: String,
+    // Only a partial publication needs the dispatch and obligations proof.
+    #[serde(flatten)]
+    obligation: Option<Obligation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Obligation {
+    dispatch: String,
     root: String,
 }
 
@@ -51,10 +58,31 @@ fn next_unused(sql: &impl Sql, op: &str, root: &str) -> Result<Option<Unused>> {
     Ok(Some(Unused {
         operation: op.into(),
         resource: resource.clone(),
-        dispatch: dispatch.clone(),
         instance: instance.clone(),
-        root: root.into(),
+        obligation: Some(Obligation { dispatch: dispatch.clone(), root: root.into() }),
     }))
+}
+
+fn provisional(sql: &impl Sql, op: &str) -> Result<Option<Unused>> {
+    let rows=sql.query("SELECT resource,instance FROM v2_declarations WHERE operation=?1 AND status='reserved' ORDER BY depth DESC,resource LIMIT 1",&[Value::text(op)])?;
+    let Some(row) = rows.first() else { return Ok(None) };
+    let [Value::Text(resource), Value::Text(instance)] = row.as_slice() else {
+        return Err(corrupt().into());
+    };
+    Ok(Some(Unused {
+        operation: op.into(),
+        resource: resource.clone(),
+        instance: instance.clone(),
+        obligation: None,
+    }))
+}
+
+pub(in super::super) fn abort(sql: &impl Sql, grant: &Grant, op: &str) -> Result<Response> {
+    schema(sql)?;
+    if let Some(claim) = provisional(sql, op)? {
+        return Ok(send(None, Action::Retire { grant: grant.clone(), claim }));
+    }
+    Ok(Response::json(200, &json!({"operation":op,"phase":"aborting"})))
 }
 
 pub(in super::super) fn resume(
@@ -83,7 +111,12 @@ pub(in super::super) fn retire(sql: &impl Sql, grant: &Grant, claim: &Unused) ->
         std::slice::from_ref(&key),
     )?;
     if let Some(row) = rows.first() {
-        if storage::decode::<Unused>(row.first().ok_or_else(corrupt)?)? != *claim {
+        let prior: Unused = storage::decode(row.first().ok_or_else(corrupt)?)?;
+        if prior.operation != claim.operation
+            || prior.instance != claim.instance
+            || prior.resource != claim.resource
+            || (claim.obligation.is_some() && prior.obligation != claim.obligation)
+        {
             return Err(conflict("reservation_mismatch"));
         }
     } else {
@@ -125,14 +158,23 @@ pub(in super::super) fn retire(sql: &impl Sql, grant: &Grant, claim: &Unused) ->
 pub(in super::super) fn confirm(sql: &impl Sql, grant: &Grant, claim: &Unused) -> Result<Response> {
     let op = &claim.operation;
     let header = operation::load(sql, grant, op)?;
-    if header.get("obligations_root").and_then(Json::as_str) != Some(&claim.root)
-        || header.get("phase").and_then(Json::as_str) != Some("recovering")
-    {
-        return Err(conflict("stale_obligations"));
-    }
+    let phase = header.get("phase").and_then(Json::as_str);
+    let expected = if let Some(Obligation { root, .. }) = &claim.obligation {
+        if header.get("obligations_root").and_then(Json::as_str) != Some(root)
+            || phase != Some("recovering")
+        {
+            return Err(conflict("stale_obligations"));
+        }
+        next_unused(sql, op, root)?
+    } else {
+        if phase != Some("aborting") {
+            return Err(conflict("invalid_phase"));
+        }
+        provisional(sql, op)?
+    };
     let key = [Value::text(&claim.resource), Value::text(op)];
     if sql.query("SELECT 1 FROM v2_retired WHERE resource=?1 AND operation=?2", &key)?.is_empty() {
-        if next_unused(sql, op, &claim.root)?.as_ref() != Some(claim) {
+        if expected.as_ref() != Some(claim) {
             return Err(conflict("ack_mismatch"));
         }
         sql.exec("INSERT INTO v2_retired(resource,operation) VALUES(?1,?2)", &key)?;
@@ -141,5 +183,8 @@ pub(in super::super) fn confirm(sql: &impl Sql, grant: &Grant, claim: &Unused) -
             &[resource,operation,Value::text(&claim.instance)])?;
         debit(sql, &grant.fence.stage)?;
     }
-    resume(sql, grant, op, &claim.root)
+    match &claim.obligation {
+        Some(Obligation { root, .. }) => resume(sql, grant, op, root),
+        None => abort(sql, grant, op),
+    }
 }

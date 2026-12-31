@@ -52,12 +52,13 @@ impl Owners {
         Ok(())
     }
 
-    pub(in super::super) fn update(
+    pub(in super::super) fn check_copy(
         &self,
         sql: &impl Sql,
         header: &Json,
         resource: &str,
         instance: &str,
+        action: &str,
     ) -> Result<()> {
         let stale = || conflict("stale_owner");
         let stage = header["stage"].as_str().ok_or_else(stale)?;
@@ -65,11 +66,13 @@ impl Owners {
         let live = self.claims.get(resource).ok_or_else(stale)?;
         self.check_epoch(header)?;
         let rows = sql.query(
-            "SELECT p.delta,d.token FROM v2_declarations d JOIN v2_published_members p USING(operation,resource)
-             WHERE d.resource=?1 AND d.instance=?2 AND d.status='published' AND d.confirmed=1",
-            &[Value::text(resource),Value::text(instance)],
+            "SELECT p.delta,d.token,d.instance FROM v2_declarations d JOIN v2_published_members p USING(operation,resource)
+             WHERE d.resource=?1 AND d.status='published' AND d.confirmed=1",
+            &[Value::text(resource)],
         )?;
-        let Some([delta, Value::Text(token)]) = rows.first().map(Vec::as_slice) else {
+        let Some([delta, Value::Text(token), Value::Text(current)]) =
+            rows.first().map(Vec::as_slice)
+        else {
             return Err(stale());
         };
         let delta: Json = storage::decode(delta)?;
@@ -79,7 +82,11 @@ impl Owners {
             || owner["resource"] != resource
             || owner["kind"] != "provider"
             || owner["type"] != *token
-            || owner.pointer("/instances/0/id").and_then(Json::as_str) != Some(instance)
+            || owner.pointer("/instances/0/id").and_then(Json::as_str) != Some(current)
+            || (action == "update" && current != instance)
+            || !owner["instances"]
+                .as_array()
+                .is_some_and(|copies| copies.iter().any(|c| c["id"] == instance))
         {
             return Err(stale());
         }

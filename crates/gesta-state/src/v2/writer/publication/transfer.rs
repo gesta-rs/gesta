@@ -9,7 +9,7 @@ pub(super) fn transfer(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> 
     let hash = checkpoint::id(m)?;
     match step {
         Step::Begin(ack) => {
-            if *ack != stage_ack(m, record.sequence, true)? {
+            if *ack != stage_ack(m, record.sequence, epoch(ack)?, true)? {
                 return Err(conflict("ack_mismatch"));
             }
             let body = json!({"grant":grant,"ack":ack,"manifest":m,"root_page":null});

@@ -2,7 +2,7 @@
 //! change an unrelated producer, its ownership generation, or its evidence.
 use super::*;
 
-pub(super) fn only_updates(sql: &impl Sql, op: &str) -> Result<bool> {
+pub(in super::super) fn only_updates(sql: &impl Sql, op: &str) -> Result<bool> {
     Ok(sql
         .query(
             "SELECT 1 FROM v2_dispatches WHERE operation=?1 AND action!='update' LIMIT 1",

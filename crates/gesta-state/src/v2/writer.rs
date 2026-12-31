@@ -1,6 +1,7 @@
 //! Registry and stage messages are separate transactions. Only `begin` accepts HTTP input.
 //! A 202 is a private continuation, never a response to send to the public caller.
 
+mod abort;
 mod capacity;
 mod checkpoint;
 mod claim;
@@ -199,6 +200,7 @@ enum Action {
     Work(work::Work),
     Result { stage: String, store: String, operation: String },
     Publication { grant: Grant, operation: String, step: publication::Step },
+    Abort { grant: Grant, operation: String, proof: abort::Proof },
     ReleaseCapacity { grant: Grant, release: capacity::release::Release },
     Claim { grant: Grant, claim: claim::Claim },
     Retire { grant: Grant, claim: claim::unused::Unused },
@@ -206,10 +208,10 @@ enum Action {
     Capacity { grant: Grant, message: capacity::Message },
     Bind(Fence),
     Admit { fence: Fence, token: u64, snapshot: Snapshot },
-    Activate { grant: Grant, receipt: Option<Receipt> },
+    Activate { grant: Grant, receipt: Option<Receipt>, terminal: bool },
     ExtendLease { eligible: Grant, previous_expiry: u64 },
     Promote { grant: Grant, receipt: Receipt, local_head: Option<String> },
-    Confirm { grant: Grant, receipt: Option<Receipt> },
+    Confirm { grant: Grant, receipt: Option<Receipt>, terminal: bool },
     Close(Fence),
     Closed(Fence),
 }
@@ -285,6 +287,10 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
                 publication::participant(sql, grant, operation, locator.is_some(), step)
             })
         }
+        (locator, Action::Abort { grant, operation, proof }) => {
+            authorize_step(sql, grant, locator.as_deref(), operation, now_ms)
+                .and_then(|()| abort::participant(sql, grant, operation, proof, locator.is_some()))
+        }
         (locator, Action::ReleaseCapacity { grant, release }) => {
             authorize_step(sql, grant, locator.as_deref(), &release.operation, now_ms)
                 .and_then(|()| capacity::release::apply(sql, grant, release, locator.is_some()))
@@ -309,8 +315,8 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
         (None, Action::Admit { fence, token, snapshot }) => {
             registry::admit(sql, fence, *token, snapshot, now_ms)
         }
-        (Some(locator), Action::Activate { grant, receipt }) => {
-            stage::activate(sql, locator, grant, receipt.as_ref(), now_ms)
+        (Some(locator), Action::Activate { grant, receipt, terminal }) => {
+            stage::activate(sql, locator, grant, receipt.as_ref(), *terminal, now_ms)
         }
         (Some(locator), Action::ExtendLease { eligible, previous_expiry }) => {
             stage::extend(sql, locator, eligible, *previous_expiry, now_ms)
@@ -318,8 +324,8 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
         (None, Action::Promote { grant, receipt, local_head }) => {
             registry::promote(sql, grant, receipt, local_head.as_deref(), now_ms)
         }
-        (None, Action::Confirm { grant, receipt }) => {
-            registry::confirm(sql, grant, receipt.as_ref(), now_ms)
+        (None, Action::Confirm { grant, receipt, terminal }) => {
+            registry::confirm(sql, grant, receipt.as_ref(), *terminal, now_ms)
         }
         (Some(locator), Action::Close(fence)) => stage::close(sql, locator, fence),
         (None, Action::Closed(fence)) => registry::closed(sql, fence),

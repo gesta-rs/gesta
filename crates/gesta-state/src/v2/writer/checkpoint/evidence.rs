@@ -79,6 +79,47 @@ pub(in super::super) fn validate_delta(
             return Err(invalid());
         }
     }
+    if !before.is_null() {
+        let retained = sql.query(
+            "SELECT d.instance,p.delta FROM v2_dispatches d
+            JOIN v2_declarations c ON c.resource=d.resource AND c.status='published'
+            JOIN v2_published_members p ON p.operation=c.operation AND p.resource=c.resource
+            WHERE d.operation=?1 AND d.resource=?2 AND d.action='retain'",
+            &[Value::text(op), Value::text(key)],
+        )?;
+        if let Some(row) = retained.first() {
+            let [Value::Text(instance), delta] = row.as_slice() else {
+                return Err(corrupt().into());
+            };
+            let original: Json = storage::decode(delta)?;
+            let disposition = &value["disposition"];
+            let copies = before["instances"].as_array().ok_or_else(invalid)?;
+            let copy = copies.iter().find(|c| c["id"] == *instance).ok_or_else(invalid)?;
+            let remaining = after["instances"].as_array().ok_or_else(invalid)?;
+            if original.get("after") != Some(before)
+                || disposition["action"] != "retained"
+                || disposition["instance"] != *instance
+                || disposition["evidence"] != copy["evidence"]
+                || disposition["stage"] != stage
+                || disposition["operation"] != op
+                || disposition["resource"] != key
+                || disposition.pointer("/safeguard/removal").and_then(Json::as_str)
+                    != Some("retain")
+                || !remaining.iter().eq(copies.iter().filter(|c| c["id"] != *instance))
+                || lookup(
+                    &objects,
+                    "evidence_index",
+                    &roots["evidence"],
+                    copy["evidence"].as_str().ok_or_else(invalid)?,
+                )?
+                .is_some()
+            {
+                return Err(invalid());
+            }
+        } else if value.pointer("/disposition/action").and_then(Json::as_str) == Some("retained") {
+            return Err(invalid());
+        }
+    }
     if let Some(dispatch) = value.pointer("/disposition/dispatch").and_then(Json::as_str) {
         let slot = journal::load(sql, op, dispatch)?.ok_or_else(invalid)?;
         if slot.get("resource").and_then(Json::as_str) != Some(key)

@@ -7,6 +7,7 @@ use super::*;
 use crate::sql::Value;
 use crate::v2::objects::{Objects, digest};
 pub(super) use evidence::{lookup, validate_delta};
+pub(super) use local::only_updates;
 use serde_json::Value as Json;
 
 fn corrupt() -> SqlError {
@@ -185,12 +186,17 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
     let epoch = before("ownership_epoch")?;
     let deployment = before("deployment")?;
     let changes = !m["delta_root"].is_null();
+    // Disposing an outstanding copy changes the registry but preserves the
+    // public ownership-generation index and therefore its epoch.
+    let advances_epoch = candidate.pointer("/roots/ownership") != prior.pointer("/roots/ownership");
     let advance = |counter, yes| if yes { next(counter) } else { Ok(counter) };
     if m["predecessor"] != revision
         || m["revision"] != next(revision)?
         || candidate.get("revision") != m.get("revision")
         || m["ownership_epoch"] != epoch
-        || candidate.get("ownership_epoch").and_then(Json::as_u64) != Some(advance(epoch, changes)?)
+        || (advances_epoch && !changes)
+        || candidate.get("ownership_epoch").and_then(Json::as_u64)
+            != Some(advance(epoch, advances_epoch)?)
         || candidate.get("deployment").and_then(Json::as_u64)
             != Some(advance(deployment, ck["result"] == "success")?)
         || candidate.pointer("/roots/availability") != ck.get("availability")
@@ -225,6 +231,12 @@ pub(super) fn prepare(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Resp
     let manifest = &body["manifest"];
     let op = manifest["operation"].as_str().ok_or_else(bad_request)?;
     let mut header = operation::load(sql, grant, op)?;
+    if matches!(
+        header.get("phase").and_then(Json::as_str),
+        Some("aborting" | "releasing" | "released")
+    ) {
+        return Err(conflict("aborting"));
+    }
     let (ck, prior) = read(sql, op)?;
     if body.as_object().map(|m| m.len()) != Some(3)
         || body["checkpoint"] != ck

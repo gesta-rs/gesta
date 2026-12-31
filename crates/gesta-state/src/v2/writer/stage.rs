@@ -56,6 +56,7 @@ pub(super) fn activate(
     locator: &str,
     grant: &Grant,
     receipt: Option<&Receipt>,
+    terminal: bool,
     now: u64,
 ) -> Result<Response> {
     let mut lease =
@@ -76,7 +77,7 @@ pub(super) fn activate(
         }
         _ => return Err(conflict("grant_mismatch")),
     }
-    Ok(send(None, Action::Confirm { grant: grant.clone(), receipt: receipt.cloned() }))
+    Ok(send(None, Action::Confirm { grant: grant.clone(), receipt: receipt.cloned(), terminal }))
 }
 
 pub(super) fn extend(
@@ -100,7 +101,7 @@ pub(super) fn extend(
     } else {
         lease.check(eligible, now)?;
     }
-    Ok(send(None, Action::Confirm { grant: eligible.clone(), receipt: None }))
+    Ok(send(None, Action::Confirm { grant: eligible.clone(), receipt: None, terminal: false }))
 }
 
 pub(super) fn close(sql: &impl Sql, locator: &str, fence: &Fence) -> Result<Response> {

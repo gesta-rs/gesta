@@ -123,6 +123,13 @@ pub(super) fn open(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respons
     let work = storage::snapshot(sql, stage)?;
     schema(sql)?;
     if work.pending.is_some() {
+        let current = read(sql, grant, operation, false)?;
+        if matches!(
+            current.get("phase").and_then(Json::as_str),
+            Some("aborting" | "releasing" | "released")
+        ) {
+            return Err(conflict("aborting"));
+        }
         let receipt = read(sql, grant, operation, true)?;
         if receipt.get("requested_capacity").and_then(Json::as_str) != Some(requested) {
             return Err(conflict("reservation_mismatch"));

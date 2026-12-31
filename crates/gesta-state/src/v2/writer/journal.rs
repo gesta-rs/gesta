@@ -204,7 +204,7 @@ pub(super) fn record(
     if outcome == "pending" {
         plan.admit(sql, grant, &header, body)?;
         if plan.action == "update" {
-            owners.update(sql, &header, resource, &plan.instance)?;
+            owners.check_copy(sql, &header, resource, &plan.instance, &plan.action)?;
         }
     }
     check_version(sql, grant, op, &version, length)?;
