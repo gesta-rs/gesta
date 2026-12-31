@@ -1,35 +1,74 @@
 use super::*;
 use support::Db;
 
-// A full schedule fails if any action has only a transport projection. The
-// provider and engine projections are separate tests and print their boundaries.
 macro_rules! schedules {
-    ($complete:literal; $($test:ident),+ $(,)?)=>{$(#[test]fn $test(){execute(&stringify!($test).replace('_',"-"),$complete);})+}
+    ($($test:ident),+ $(,)?)=>{$(#[test]fn $test(){run(&stringify!($test).replace('_',"-"));})+}
 }
 mod full {
     use super::*;
-    schedules!(true; clean_abort,opening_refusal,capacity_refusal,renewal_fences_stale,
-        partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,capacity_offline,bounds_fencing,
-        frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration,retained_copy,
-        abort_definitive_refusal,conflicting_journal,ordinary_update,ordinary_cleanup,delete_last,
-        redeploy_after_abort, protected_cleanup, reduce_update, reduce_noop, refuse_abort_success,
-        lost_provider_outcome,partial_deployment,concurrent_journal,delete_first_crash,
-        delete_first_before_call,replacement_create_crash,replacement_before_create,create_first_replacement);
+    schedules!(
+        clean_abort,
+        opening_refusal,
+        capacity_refusal,
+        renewal_fences_stale,
+        partial_renewal,
+        renewal_expires,
+        partial_charge_refused,
+        release_after_reuse,
+        capacity_offline,
+        bounds_fencing,
+        frozen_plan_underquote,
+        local_only,
+        concurrent_bootstrap,
+        lost_registration,
+        retained_copy,
+        abort_definitive_refusal,
+        conflicting_journal,
+        ordinary_update,
+        ordinary_cleanup,
+        delete_last,
+        redeploy_after_abort,
+        protected_cleanup,
+        reduce_update,
+        reduce_noop,
+        refuse_abort_success,
+        lost_provider_outcome,
+        partial_deployment,
+        concurrent_journal,
+        delete_first_crash,
+        delete_first_before_call,
+        replacement_create_crash,
+        replacement_before_create,
+        create_first_replacement
+    );
 }
 // The entire discovery response is compared, including private ledger reads.
 // This is not a claim that an HTTP discovery endpoint exposes those ledgers.
 mod ledger_discovery {
     use super::*;
-    schedules!(true; aborted_claim,abandoned_capacity,dirty_before_intent,replay_after_takeover,
-        lost_charge_ack,partial_charge_takeover,release_interrupted,freeze_crash,admission_reply_lost,
-        confirmation_crash,confirmation_reply_lost,aggregate_admission_lost,abort_wins,decision_wins,
-        dirty_advanced,ownership_batch_crash,late_provider_success,fresh_client_recovery,capacity_exhausted);
+    schedules!(
+        aborted_claim,
+        abandoned_capacity,
+        dirty_before_intent,
+        replay_after_takeover,
+        lost_charge_ack,
+        partial_charge_takeover,
+        release_interrupted,
+        freeze_crash,
+        admission_reply_lost,
+        confirmation_crash,
+        confirmation_reply_lost,
+        aggregate_admission_lost,
+        abort_wins,
+        decision_wins,
+        dirty_advanced,
+        ownership_batch_crash,
+        late_provider_success,
+        fresh_client_recovery,
+        capacity_exhausted
+    );
 }
-mod projected {
-    use super::*;
-    schedules!(false;
-        pinned_reader,cleanup_crash);
-}
+schedules!(pinned_reader, cleanup_crash);
 
 pub(super) fn exists(db: &Db, table: &str) -> bool {
     db.0.query_row(

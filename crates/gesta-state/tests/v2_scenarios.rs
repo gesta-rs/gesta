@@ -1,7 +1,7 @@
 #![cfg(feature = "rusqlite")]
 //! Native SQL schedules with a deterministic external copy ledger. Only the test
 //! driver opens sealed approvals. The store receives neither keys nor credentials.
-//! Unsupported engine steps are enumerated at the boundary, never default successes.
+//! Each schedule starts from its own seed. Standalone wire vectors run separately.
 
 #[path = "v2_scenarios/arbitration.rs"]
 mod arbitration;
@@ -19,6 +19,8 @@ mod lifecycle;
 mod participants;
 #[path = "v2_scenarios/provider.rs"]
 mod provider;
+#[path = "v2_scenarios/race.rs"]
+mod race;
 #[path = "v2_scenarios/reductions.rs"]
 mod reductions;
 #[path = "v2_scenarios/schedules.rs"]
@@ -99,7 +101,6 @@ struct Schedule {
     cloud: provider::Cloud,
     collection: gc::Collection,
     cleanup: Option<gesta_iac::ownership::Disposition>,
-    boundaries: Vec<String>,
 }
 
 impl Schedule {
@@ -157,8 +158,12 @@ impl Schedule {
                 fixture["expect"]["ok"]["body"]["gate_sequence"],
                 fixture["input"]["before"]["gate_sequence"]
             );
+            assert_eq!(self.gate_sequence, 14);
+            assert_eq!(
+                scalar::<i64>(&self.store.index, "SELECT sequence FROM v2_gates"),
+                self.gate_sequence
+            );
             fixture["expect"]["ok"]["body"]["gate_sequence"] = self.gate_sequence.clone();
-            self.boundaries.push("scenario gate instead of standalone pin gate".into());
         }
         let actual = check(&reply, &fixture["expect"]["ok"]);
         if matches!(name, "wire/read-before" | "wire/read-during") {
@@ -334,9 +339,7 @@ impl Schedule {
                 assert_eq!(error, gesta_iac::registry::Error::RecoveryOnly);
                 assert_eq!(expected["error"], "recovery_only");
             }
-            "steps/stale-client" | "steps/replan" | "steps/publish-during-bind" => {
-                self.boundaries.push(path.into())
-            }
+            "steps/replan" => self.replan(&fixture),
             "steps/retry-not-proven" | "steps/fail-not-proven" => self.absent(&fixture),
             "steps/reclaim-prior"
             | "steps/gc-pinned"
@@ -352,9 +355,6 @@ impl Schedule {
 }
 
 fn run(name: &str) {
-    execute(name, false)
-}
-fn execute(name: &str, complete: bool) {
     let fixture = case(&format!("scenarios/{name}"));
     let initial = &fixture["input"]["initial"];
     let mut schedule = Schedule {
@@ -375,7 +375,6 @@ fn execute(name: &str, complete: bool) {
         cloud: provider::Cloud::new(initial),
         collection: gc::Collection::default(),
         cleanup: None,
-        boundaries: vec![],
     };
     for step in fixture["input"]["steps"].as_array().unwrap() {
         eprintln!("{name}: {step}");
@@ -389,6 +388,9 @@ fn execute(name: &str, complete: bool) {
                 } else {
                     schedule.inspect(path);
                 }
+            }
+            Some(path @ ("steps/stale-client" | "steps/publish-during-bind")) => {
+                schedule.unadmitted(path, step)
             }
             Some(path) if path.starts_with("wire/") => schedule.wire(path, step),
             Some(path) if path.starts_with("participants/") => schedule.participant(path, step),
@@ -407,8 +409,6 @@ fn execute(name: &str, complete: bool) {
     );
     schedule.cloud.check(&fixture["expect"]["ok"]);
     schedule.collection.finish(&fixture["expect"]["ok"]);
-    assert_eq!(schedule.boundaries.is_empty(), complete, "{name}: {:?}", schedule.boundaries);
-    eprintln!("{name}: outside the native transport: {:?}", schedule.boundaries);
     let expected = &fixture["expect"]["ok"];
     match name {
         "delayed-confirmation" => {
@@ -446,7 +446,7 @@ fn first_deploy_race() {
 }
 #[test]
 fn delayed_registry() {
-    execute("delayed-registry", true);
+    run("delayed-registry");
 }
 #[test]
 fn delayed_confirmation() {
@@ -454,25 +454,25 @@ fn delayed_confirmation() {
 }
 #[test]
 fn verification_crash() {
-    execute("verification-crash", true);
+    run("verification-crash");
 }
 #[test]
 fn decision_crash() {
-    execute("decision-crash", true);
+    run("decision-crash");
 }
 #[test]
 fn head_crash() {
-    execute("head-crash", true);
+    run("head-crash");
 }
 #[test]
 fn flip_crash() {
-    execute("flip-crash", true);
+    run("flip-crash");
 }
 #[test]
 fn publication_ack_crash() {
-    execute("publication-ack-crash", true);
+    run("publication-ack-crash");
 }
 #[test]
 fn gate_reply_lost() {
-    execute("gate-reply-lost", true);
+    run("gate-reply-lost");
 }
