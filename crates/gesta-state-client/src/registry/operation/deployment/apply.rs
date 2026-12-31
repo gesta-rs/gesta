@@ -72,6 +72,15 @@ impl Operation<'_> {
                 }
                 continue;
             }
+            // The first journal write follows all claims and reductions. A lost
+            // provider reply puts even the original writer into recovery, where
+            // opening a replacement reservation is no longer permitted.
+            if h.journal_root.is_some() {
+                if step.reduction.is_some() {
+                    return Err(Error::ResolutionConflict);
+                }
+                continue;
+            }
             self.reserve_replacement(
                 step.owner.ok_or(Error::InvalidObject)?,
                 step.instance,

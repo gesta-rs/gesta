@@ -5,7 +5,7 @@ use gesta_iac::{
         CreateProvider, ExistingProvider, JournalEntry, JournalReader, Recovery, RecoveryRequest,
         dirty_root,
     },
-    identity::PinId,
+    identity::{DispatchId, InstanceId, PinId},
     record::RecordKey,
     registered::{Budget, PinnedWriter, Quote, Snapshot},
     registry::ReferenceBindings,
@@ -24,10 +24,15 @@ impl Resource for Queue {
 }
 type Call<'a> = RecoveryRequest<'a, Queue, Value>;
 #[derive(Default, Clone)]
-struct Account(Rc<RefCell<BTreeMap<Vec<u8>, Value>>>, Rc<Cell<Option<gesta_iac::Diff>>>);
+struct Account {
+    copies: Rc<RefCell<BTreeMap<Vec<u8>, Value>>>,
+    diff: Rc<Cell<Option<gesta_iac::Diff>>>,
+    scope: &'static [u8],
+    deleted: Rc<Cell<Option<(DispatchId, InstanceId)>>>,
+}
 impl Provider<Queue> for Account {
     fn diff(&self, new: &Queue, old: &Queue, _: Option<&Value>) -> gesta_iac::Diff {
-        if let Some(diff) = self.1.get() {
+        if let Some(diff) = self.diff.get() {
             diff
         } else if new.delay == old.delay {
             gesta_iac::Diff::Noop
@@ -37,8 +42,17 @@ impl Provider<Queue> for Account {
             gesta_iac::Diff::Update
         }
     }
-    async fn recover(&self, _: &Cx, r: Call<'_>) -> Result<Recovery<Value>, ProviderError> {
-        Ok(self.0.borrow().get(r.lookup).cloned().map_or(Recovery::Inconclusive, Recovery::Applied))
+    async fn recover(&self, cx: &Cx, r: Call<'_>) -> Result<Recovery<Value>, ProviderError> {
+        if r.action == "replace_delete_first" {
+            assert_eq!(self.deleted.take(), Some((r.dispatch, r.instance)));
+            return Ok(Recovery::Deleted);
+        }
+        let copies = self.copies.borrow();
+        let Some(attrs) = copies.get(r.lookup) else {
+            return Ok(Recovery::Inconclusive);
+        };
+        assert_eq!(attrs["name"], cx.physical_name(63));
+        Ok(Recovery::Applied(attrs.clone()))
     }
     async fn read(
         &self,
@@ -62,33 +76,38 @@ impl Provider<Queue> for Account {
 }
 impl CreateProvider<Queue> for Account {
     fn scope(&self) -> &[u8] {
-        b"native-queue"
+        self.scope
     }
     async fn absent(&self, _: &Cx, r: &Call<'_>) -> Result<bool, ProviderError> {
-        Ok(!self.0.borrow().contains_key(r.lookup))
+        Ok(!self.copies.borrow().contains_key(r.lookup))
     }
     async fn create(&self, cx: &Cx, r: &Call<'_>) -> Result<Value, ProviderError> {
         assert_eq!(cx.resource_id(), Some(r.resource));
-        let attrs = json!({"delay":r.props.delay,"id":r.instance});
-        assert!(self.0.borrow_mut().insert(r.lookup.to_vec(), attrs.clone()).is_none());
-        if r.props.delay == 8 {
+        let attrs = json!({"delay":r.props.delay,"id":r.instance,"name":cx.physical_name(63)});
+        assert!(self.copies.borrow_mut().insert(r.lookup.to_vec(), attrs.clone()).is_none());
+        if r.props.delay == 8 || r.action == "create_replacement" {
             return Err(ProviderError::new("lost create reply"));
         }
         Ok(attrs)
     }
 }
 impl ExistingProvider<Queue> for Account {
-    async fn observe_copy(&self, _: &Cx, r: &Call<'_>) -> Result<(Owner, String), ProviderError> {
-        assert!(self.0.borrow().contains_key(r.lookup));
+    async fn observe_copy(&self, cx: &Cx, r: &Call<'_>) -> Result<(Owner, String), ProviderError> {
+        assert_eq!(self.copies.borrow()[r.lookup]["name"], cx.physical_name(63));
         Ok((Owner::Ours, r.instance.to_string()))
     }
     async fn update_copy(&self, _: &Cx, r: &Call<'_>) -> Result<Value, ProviderError> {
-        let attrs = json!({"delay":r.props.delay,"id":r.instance});
-        *self.0.borrow_mut().get_mut(r.lookup).unwrap() = attrs.clone();
-        Ok(attrs)
+        let mut copies = self.copies.borrow_mut();
+        let attrs = copies.get_mut(r.lookup).unwrap();
+        attrs["delay"] = json!(r.props.delay);
+        Ok(attrs.clone())
     }
     async fn delete_copy(&self, _: &Cx, r: &Call<'_>) -> Result<(), ProviderError> {
-        self.0.borrow_mut().remove(r.lookup);
+        assert!(self.copies.borrow_mut().remove(r.lookup).is_some());
+        if r.action == "replace_delete_first" {
+            self.deleted.set(Some((r.dispatch, r.instance)));
+            return Err(ProviderError::new("lost delete reply"));
+        }
         Ok(())
     }
 }
@@ -149,7 +168,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let mut stack = Stack::new(binding.address().clone());
     stack.add("mail", Queue { delay: 3 });
     stack.add("retry", Queue { delay: 8 });
-    let account = Account::default();
+    let account = Account { scope: b"native-queue", ..Account::default() };
     let providers = Providers::new().with_registered::<Queue>(account.clone());
     let bindings = ReferenceBindings::preview(&client, &stack).await.unwrap();
     let secret = Key::generate().unwrap();
@@ -209,7 +228,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
                 && r.instance() == Some(entry.value.instance))
         );
     }
-    assert!(account.0.borrow().is_empty());
+    assert!(account.copies.borrow().is_empty());
     let mut members =
         deployment.batch().declarations().iter().map(|r| r.resource()).collect::<Vec<_>>();
     members.sort();
@@ -222,7 +241,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         predecessor: 0,
         reservation: deployment.reservation(),
     };
-    let mut lost = None;
+    let mut sibling = None;
     for e in &page.entries {
         let frame = deployment.pending(e.key).unwrap();
         let row = deployment
@@ -256,12 +275,12 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
             op.dispatch_create(&providers, row, &j, Some((frame, mark.generation))).await.unwrap();
         if row.key().segment.name.as_str() == "retry" {
             assert_eq!(outcome, Outcome::Unknown);
-            lost = Some((row, e.key))
+            sibling = Some(row.resource());
         } else {
             assert_eq!(outcome, Outcome::Observed)
         }
     }
-    assert!(lost.is_some());
+    let sibling = sibling.unwrap();
     let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
     let Header::Charged(h) = op.recover_header(request(2034)).await.unwrap() else { panic!() };
     let page = op
@@ -270,7 +289,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         .unwrap();
     assert_eq!(page.entries.len(), 2);
     assert!(page.entries.iter().all(|e| e.outcome == "observed"));
-    assert_eq!(account.0.borrow().len(), 2);
+    assert_eq!(account.copies.borrow().len(), 2);
     use gesta_state_client::registry::{operation::Verification, pins::ResourcePage};
     lose();
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
@@ -299,7 +318,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         let record = key.open(&frame, &slot).unwrap();
         let current = record.payload().unwrap()["current"].map().unwrap();
         let attrs: Value = serde_json::from_slice(current["attrs"].bytes().unwrap()).unwrap();
-        assert_eq!(account.0.borrow().get(current["lookup"].bytes().unwrap()), Some(&attrs));
+        assert_eq!(account.copies.borrow().get(current["lookup"].bytes().unwrap()), Some(&attrs));
     }
     pin.release(request(2065)).await.unwrap();
     let sampled = client.planning_sample(&binding, 1, &now).await.unwrap();
@@ -326,6 +345,26 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let mut update = Stack::new(binding.address().clone());
     update.add("mail", Queue { delay: 4 });
     update.add("retry", Queue { delay: 8 });
+    let quote = |d: gesta_iac::registered::Destination<'_>| {
+        Ok(Quote { lookup: d.pinned.unwrap().to_vec(), outcome_bytes: 8192, locator_bytes: 256 })
+    };
+    let moved = Providers::new()
+        .with_registered::<Queue>(Account { scope: b"other-queue", ..account.clone() });
+    {
+        // Any provider mutation would need an exclusive borrow of these copies.
+        let _read_only = account.copies.borrow();
+        let (stale, _) =
+            sampled.snapshot(&key).unwrap().plan(&update, &moved, BTreeMap::new()).unwrap();
+        assert!(matches!(
+            stale.compile_pinned(
+                &source,
+                sampled.snapshot(&key).unwrap(),
+                OperationId::candidate().unwrap(),
+                quote,
+            ),
+            Err(gesta_iac::registered::Error::Stale)
+        ));
+    }
     let (next, _) =
         sampled.snapshot(&key).unwrap().plan(&update, &providers, BTreeMap::new()).unwrap();
     let batch = next
@@ -333,13 +372,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
             &source,
             sampled.snapshot(&key).unwrap(),
             OperationId::candidate().unwrap(),
-            |d| {
-                Ok(Quote {
-                    lookup: d.pinned.unwrap().to_vec(),
-                    outcome_bytes: 8192,
-                    locator_bytes: 256,
-                })
-            },
+            quote,
         )
         .unwrap();
     assert_eq!(batch.approvals().order().len(), 1);
@@ -368,14 +401,25 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let old = sampled.snapshot(&key).unwrap();
     let current = after.snapshot(&key).unwrap();
     assert_eq!(current.owner(resource), old.owner(resource));
-    let delay = |snapshot: &Snapshot| {
-        let copy =
-            snapshot.resource(resource).unwrap().payload().unwrap()["current"].map().unwrap();
-        serde_json::from_slice::<Value>(copy["attrs"].bytes().unwrap()).unwrap()["delay"]
-            .as_u64()
-            .unwrap()
+    let attrs = |snapshot: &Snapshot, id| {
+        let copy = snapshot.resource(id).unwrap().payload().unwrap()["current"].map().unwrap();
+        serde_json::from_slice::<Value>(copy["attrs"].bytes().unwrap()).unwrap()
     };
-    assert_eq!((delay(&old), delay(&current)), (3, 4));
+    let mail = attrs(&old, resource);
+    assert_eq!(mail["delay"], 3);
+    let updated = attrs(&current, resource);
+    assert_eq!(updated["delay"], 4);
+    assert_eq!(updated["name"], mail["name"]);
+    assert_ne!(updated["name"], attrs(&old, sibling)["name"]);
+    let check_sibling = |snapshot: &Snapshot| {
+        assert_eq!(snapshot.owner(sibling), old.owner(sibling));
+        assert!(
+            snapshot.resource(sibling).unwrap().payload().unwrap()
+                == old.resource(sibling).unwrap().payload().unwrap(),
+            "unmodified retry queue changed"
+        );
+    };
+    check_sibling(&current);
     let (noop, _) = current.plan(&update, &providers, BTreeMap::new()).unwrap();
     assert!(noop.steps().iter().all(|s| matches!(s.action, gesta_iac::Action::Noop)));
     for (rev, delay, expected) in [
@@ -432,11 +476,24 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
             )
             .unwrap();
         let op = client.admit_deployment(&grant, &deployment).await.unwrap();
-        if rev == 7 {
+        if rev == 2 {
             assert!(matches!(
                 op.apply_deployment(&deployment, &key, &read).await,
                 Err(Error::OutcomeUnknown)
             ));
+            assert!(account.deleted.get().is_some());
+            assert_eq!(account.copies.borrow().len(), 1);
+        }
+        if rev == 2 || rev == 7 {
+            assert_eq!(
+                op.apply_deployment(&deployment, &key, &read).await.err(),
+                Some(Error::OutcomeUnknown),
+                "lost create reply at revision {rev}"
+            );
+        }
+        if rev == 2 {
+            assert!(account.deleted.get().is_none());
+            assert_eq!(account.copies.borrow().len(), 2);
         }
         let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
         if rev == 8 {
@@ -455,22 +512,24 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
             let prior = sample.snapshot(&key).unwrap();
             let managed = prior.owner(page.entries[0].value.resource).unwrap();
             assert_ne!(managed.resource(), resource);
-            assert!(
-                account.0.borrow().contains_key(managed.instances()[0].id.to_string().as_bytes())
-            );
+            let retained = managed.instances()[0].id.to_string();
+            assert!(account.copies.borrow().contains_key(retained.as_bytes()));
         }
         let (ck, m) = op.stage_candidate(&candidate).await.unwrap();
         let result = op.finish_publication(&ck, &m).await.unwrap();
         assert_eq!(result.receipt.revision, rev + 1);
-        assert_eq!(account.0.borrow().len(), expected);
+        assert_eq!(account.copies.borrow().len(), expected);
         let next = client.planning_sample(&binding, rev + 1, &now).await.unwrap();
         let snapshot = next.snapshot(&key).unwrap();
         assert_eq!(snapshot.owner(resource).is_some(), rev < 5);
+        check_sibling(&snapshot);
         if rev == 8 {
             let (plan, _) = snapshot.plan(&desired, &providers, BTreeMap::new()).unwrap();
             assert!(plan.steps().iter().all(|s| matches!(s.action, gesta_iac::Action::Noop)));
         } else if rev == 2 || rev == 3 {
-            assert_ne!(snapshot.owner(resource), sample.snapshot(&key).unwrap().owner(resource));
+            let prior = sample.snapshot(&key).unwrap();
+            assert_ne!(snapshot.owner(resource), prior.owner(resource));
+            assert_ne!(attrs(&snapshot, resource)["name"], attrs(&prior, resource)["name"]);
         }
     }
     client.release(&grant, request(2066)).await.unwrap();
@@ -482,7 +541,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let mut lease: gesta_iac::registry::Lease =
         serde_json::from_value(body("initial-lease")).unwrap();
     lease.ttl_ms = 60_000;
-    let prior = account.0.borrow().clone();
+    let prior = account.copies.borrow().clone();
     for (rev, diff) in [(9, gesta_iac::Diff::Noop), (10, gesta_iac::Diff::Update)] {
         let mut desired = Stack::new(binding.address().clone());
         desired.add("retry", Queue { delay: 12 });
@@ -492,7 +551,7 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         lease.nonce = OperationId::candidate().unwrap();
         let session = preview.acquire(&lease, &now).await.unwrap();
         let mut quote = |d: gesta_iac::registered::Destination<'_>| {
-            account.1.set(Some(diff));
+            account.diff.set(Some(diff));
             Ok(Quote {
                 lookup: d.instance.to_string().into_bytes(),
                 outcome_bytes: 8192,
@@ -516,8 +575,8 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         assert!(m.delta_root.is_none());
         op.finish_publication(&ck, &m).await.unwrap();
         session.release(OperationId::candidate().unwrap()).await.unwrap();
-        account.1.set(None);
-        let copies = account.0.borrow();
+        account.diff.set(None);
+        let copies = account.copies.borrow();
         assert!(prior.keys().eq(copies.keys()));
         if rev == 9 {
             assert_eq!(*copies, prior)
