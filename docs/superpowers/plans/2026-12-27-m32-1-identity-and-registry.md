@@ -122,8 +122,9 @@ to the external engine repository. Check for intervening changes before implemen
   copy. Retire the logical id at final release. Refuse cleanup as deletion.
 - [x] Publish confirmed old-copy cleanup as maintenance. Preserve the
   current resource, other copies, ownership generation and deployment.
-- [ ] Extend preparation to mixed changes, reductions and partial results
-  with outstanding work.
+- [x] Prepare surviving resources and last-copy deletions together. Check
+  interleaved ids, shared inventory pages and superseded evidence.
+- [ ] Extend preparation to reductions and partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
