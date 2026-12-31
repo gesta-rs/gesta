@@ -267,6 +267,18 @@ subtrees keep their digests. `ResourceIndexPlan` separates predecessor
 proofs from new pages and frames. Planning alone does not publish a head
 or remove a resource from state.
 
+## Deleting the last copy
+
+`Registry::prepare_deleted` accepts an operation made up of successful
+deletes. Each resource must have exactly one copy. The stage checks the
+journal against that copy and verifies that the candidate indexes drop
+only the deleted resources and their evidence. Deleting an old copy during
+cleanup does not qualify.
+
+The registry publishes the ownership change with the new head. Final
+release frees the declaration key and retires the resource id. A new
+declaration can reuse the key but needs a new id.
+
 ## Local object files
 
 The local registry stores inventory pages, prepared index pages and sealed
