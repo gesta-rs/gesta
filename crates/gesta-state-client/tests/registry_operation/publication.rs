@@ -36,22 +36,21 @@ async fn plan(op: &Operation<'_>, grant: &Grant, open: &Open, name: &str, freeze
     op.admit_bounds(&plan, id("admit-plan")).await.unwrap();
 }
 
-async fn first_deployment(
-    conn: &Connection,
+pub(super) async fn pending_create(
     client: &RegistryClient,
     grant: &Grant,
     open: &Open,
-) -> Manifest {
+    row: &Row,
+) -> String {
     let op = client.operation(grant.stage, grant, open).unwrap();
     let opening = op.open(id("first-open")).await.unwrap();
     let (bounds, reservation) = quote();
     op.reserve_capacity(bounds, reservation, id("reserve-capacity")).await.unwrap();
     stage(&op, "put-first-deploy-race-approved-intent").await;
     plan(&op, grant, open, "put-first-deploy-race-plan", "first-freeze").await;
-    let row: Row =
-        serde_json::from_value(case("reserve-owner")["expect"]["ok"]["body"]["declaration"].take())
-            .unwrap();
-    op.reserve_owner(&row, id("reserve-owner")).await.unwrap();
+    let claim = op.reserve_owner(row, id("reserve-owner")).await.unwrap();
+    assert_eq!(claim.declaration, *row);
+    assert_eq!(claim.owner_generation, 1);
     let mark = op
         .mark_dirty(
             opening.dirty.generation,
@@ -61,25 +60,34 @@ async fn first_deployment(
         )
         .await
         .unwrap();
-    let mut expected = None;
-    for (name, outcome) in
-        [("record-create", Outcome::Pending), ("record-create-observed", Outcome::Observed)]
-    {
-        let mut input = body(name);
-        let frame = transport::decode(input["record"].as_str().unwrap()).unwrap();
-        let mutation = JournalMutation {
-            resource: row.resource(),
-            dispatch: serde_json::from_value(input["dispatch"].take()).unwrap(),
-            outcome,
-            write: JournalWrite {
-                frame: &frame,
-                expected: expected.as_deref(),
-                dirty_generation: (outcome == Outcome::Pending).then_some(mark.generation),
-            },
-            resolution_root: None,
-        };
-        expected = Some(op.record_journal(&mutation, id(name)).await.unwrap().version);
-    }
+    journal(&op, "record-create", Outcome::Pending, None, Some(mark.generation)).await
+}
+
+async fn journal(
+    op: &Operation<'_>,
+    name: &str,
+    outcome: Outcome,
+    expected: Option<&str>,
+    dirty_generation: Option<u64>,
+) -> String {
+    let mut input = body(name);
+    let frame = transport::decode(input["record"].as_str().unwrap()).unwrap();
+    let mutation = JournalMutation {
+        resource: serde_json::from_value(input["resource"].take()).unwrap(),
+        dispatch: serde_json::from_value(input["dispatch"].take()).unwrap(),
+        outcome,
+        write: JournalWrite { frame: &frame, expected, dirty_generation },
+        resolution_root: None,
+    };
+    op.record_journal(&mutation, id(name)).await.unwrap().version
+}
+
+pub(super) async fn publish_observation(
+    conn: &Connection,
+    op: &Operation<'_>,
+    pending: &str,
+) -> Manifest {
+    journal(op, "record-create-observed", Outcome::Observed, Some(pending), None).await;
     for kind in [
         "resource",
         "resources",
@@ -91,7 +99,7 @@ async fn first_deployment(
         "evidence-index",
         "head",
     ] {
-        stage(&op, &format!("put-first-deploy-race-{kind}")).await;
+        stage(op, &format!("put-first-deploy-race-{kind}")).await;
     }
     let checkpoint: Checkpoint =
         serde_json::from_value(body("first-checkpoint")["checkpoint"].take()).unwrap();
@@ -140,8 +148,13 @@ async fn terminal_resume_preserves_the_fence_and_only_then_allows_release() {
     for takeover in [false, true] {
         let (conn, client, grant) = Connection::start().await;
         let open = open();
-        let manifest = first_deployment(&conn, &client, &grant, &open).await;
+        let row: Row = serde_json::from_value(
+            case("reserve-owner")["expect"]["ok"]["body"]["declaration"].take(),
+        )
+        .unwrap();
+        let pending = pending_create(&client, &grant, &open, &row).await;
         let original = client.operation(grant.stage, &grant, &open).unwrap();
+        let manifest = publish_observation(&conn, &original, &pending).await;
         let writer = if takeover {
             original.resume(&manifest, id("first-completed")).await.unwrap();
             conn.server.set_now(grant.expires_ms);

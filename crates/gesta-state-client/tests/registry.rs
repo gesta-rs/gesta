@@ -1,6 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::fs;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -23,26 +21,9 @@ fn id<T: std::str::FromStr>(n: u32) -> T {
     format!("{n:032x}").parse().ok().unwrap()
 }
 
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        let unique = OperationId::candidate().unwrap();
-        let path = std::env::temp_dir().join(format!("registry-{unique}"));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn prepare(&self, name: &str, request: Mutation) -> Intent {
-        Intent::prepare(self.0.join(name), request).unwrap()
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "registry_operation/intents.rs"]
+mod intents;
+use intents::Directory;
 
 fn init() -> Mutation {
     Mutation::Initialize(Initialize { request: id(20), store: id(1), default_project: id(2) })

@@ -1,7 +1,11 @@
+#[path = "registry_operation/intents.rs"]
+mod intents;
 #[path = "registry_operation/journal.rs"]
 mod journal;
 #[path = "registry_operation/publication.rs"]
 mod publication;
+#[path = "registry_operation/race.rs"]
+mod race;
 use futures_util::future::LocalBoxFuture;
 use gesta_iac::{
     capacity::{Bounds, Error as Capacity, FrozenPlan, Open, Reservation},
@@ -63,10 +67,14 @@ struct Connection {
     corrupt: Rc<Cell<Option<Corrupt>>>,
 }
 impl Connection {
-    async fn start() -> (Self, RegistryClient, Grant) {
+    fn new(server: Rc<Server>) -> Self {
+        Self { server, lose: Rc::default(), corrupt: Rc::default() }
+    }
+
+    fn bootstrap(cases: &[&str]) -> Self {
         let server = Server::new_v2("test");
         server.set_now(1000);
-        for name in ["bootstrap", "create-project", "binding-new"] {
+        for name in cases {
             let request = &case(name)["input"]["request"];
             let req = Request::new(Method::Post, request["path"].as_str().unwrap())
                 .header("authorization", "Bearer test")
@@ -75,7 +83,11 @@ impl Connection {
                 .json(&request["body"]);
             assert_eq!(server.serve(&req).status, 200);
         }
-        let conn = Self { server: Rc::new(server), lose: Rc::default(), corrupt: Rc::default() };
+        Self::new(Rc::new(server))
+    }
+
+    async fn start() -> (Self, RegistryClient, Grant) {
+        let conn = Self::bootstrap(&["bootstrap", "create-project", "binding-new"]);
         let lease: gesta_iac::registry::Lease =
             serde_json::from_value(body("initial-lease")).unwrap();
         let stage: StageId = serde_json::from_value(body("binding-new")["stage"].take()).unwrap();
