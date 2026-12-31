@@ -1,3 +1,5 @@
+#[path = "registry_operation/abort.rs"]
+mod abort;
 #[path = "registry_operation/intents.rs"]
 mod intents;
 #[path = "registry_operation/journal.rs"]
@@ -40,6 +42,9 @@ fn case(name: &str) -> Value {
     let prefix = format!("{{\"case\":\"{name}\",");
     serde_json::from_str(WIRE.lines().find(|line| line.starts_with(&prefix)).unwrap()).unwrap()
 }
+fn request(n: u32) -> OperationId {
+    format!("{n:032x}").parse().unwrap()
+}
 fn id(name: &str) -> OperationId {
     serde_json::from_value(case(name)["input"]["request"]["headers"][REQUEST_HEADER].take())
         .unwrap()
@@ -48,12 +53,18 @@ fn body(name: &str) -> Value {
     case(name)["input"]["request"]["body"].take()
 }
 fn open() -> Open {
-    let mut value = body("first-open");
+    opening("first-open")
+}
+fn opening(name: &str) -> Open {
+    let mut value = body(name);
     value.as_object_mut().unwrap().remove("grant");
     serde_json::from_value(value).unwrap()
 }
 fn quote() -> (Bounds, Reservation) {
-    let mut value = body("reserve-capacity");
+    capacity("reserve-capacity")
+}
+fn capacity(name: &str) -> (Bounds, Reservation) {
+    let mut value = body(name);
     (
         serde_json::from_value(value["bounds"].take()).unwrap(),
         serde_json::from_value(value["reservation"].take()).unwrap(),

@@ -1,9 +1,11 @@
 //! Stage operations under one writer grant. Replay a lost answer with the same request id
 //! and arguments. After takeover, bind the original operation to the new grant and use fresh ids.
 
+mod abort;
 mod journal;
 mod publish;
 mod recovery;
+pub use abort::*;
 pub use journal::*;
 pub use publish::*;
 pub use recovery::*;

@@ -49,10 +49,10 @@ enum DecisionReply {
     Completed(PublicationReceipt),
 }
 
-/// After a successful resume, use this grant for release and subsequent operations.
+/// Only a validated terminal transition confirms promotion, not a receipt lookup.
 #[derive(Debug)]
-pub struct Resumed<'a> {
-    pub receipt: PublicationReceipt,
+pub struct Resumed<'a, R = PublicationReceipt> {
+    pub receipt: R,
     pub grant: Cow<'a, Grant>,
 }
 
@@ -98,7 +98,7 @@ impl<'a> Operation<'a> {
         Ok(reply)
     }
 
-    fn manifest_id(&self, manifest: &Manifest) -> Result<String, Error> {
+    pub(super) fn manifest_id(&self, manifest: &Manifest) -> Result<String, Error> {
         self.check_manifest(manifest)
             .and_then(|()| commitment(manifest))
             .map_err(|_| Refusal::BadRequest.into())
@@ -208,13 +208,22 @@ impl<'a> Operation<'a> {
         request: OperationId,
     ) -> Result<Resumed<'a>, Error> {
         let receipt = self.install("resume", manifest, request).await?;
+        Ok(self.resumed(receipt))
+    }
+
+    pub(super) fn resumed<R>(&self, receipt: R) -> Resumed<'a, R> {
         let mut grant = Cow::Borrowed(self.grant);
         if self.grant.mode == Mode::RecoveryOnly {
             let active = grant.to_mut();
             active.mode = Mode::Active;
             active.operation = None;
         }
-        Ok(Resumed { receipt, grant })
+        Resumed { receipt, grant }
+    }
+
+    pub(super) async fn terminal<T: DeserializeOwned>(&self) -> Result<T, Error> {
+        let path = format!("/v2/stages/{}/operations/{}", self.grant.stage, self.open.operation);
+        self.client.request(Request::new(Method::Get, path)).await
     }
 
     /// Read the terminal receipt without a writer lease. This never confirms promotion.
@@ -225,9 +234,7 @@ impl<'a> Operation<'a> {
             Completed { receipt: PublicationReceipt },
         }
         let id = self.manifest_id(manifest)?;
-        let path = format!("/v2/stages/{}/operations/{}", manifest.stage, manifest.operation);
-        let Status::Completed { receipt } =
-            self.client.request(Request::new(Method::Get, path)).await?;
+        let Status::Completed { receipt } = self.terminal().await?;
         receipt.check(manifest, &id)?;
         Ok(receipt)
     }

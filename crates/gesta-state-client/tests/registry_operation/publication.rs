@@ -8,7 +8,7 @@ use gesta_state_client::registry::operation::{
     Checkpoint, Decision, JournalMutation, Manifest, Operation, Outcome, Verification,
 };
 
-async fn stage(op: &Operation<'_>, name: &str) {
+pub(super) async fn stage(op: &Operation<'_>, name: &str) {
     let mut input = body(name);
     let kind = input["kind"].take();
     let actual = if let Some(encoded) = input["bytes"].as_str() {
@@ -23,7 +23,7 @@ async fn stage(op: &Operation<'_>, name: &str) {
     assert_eq!(actual, input["id"]);
 }
 
-async fn plan(op: &Operation<'_>, grant: &Grant, open: &Open, name: &str, freeze: &str) {
+pub(super) async fn plan(op: &Operation<'_>, grant: &Grant, open: &Open, name: &str, freeze: &str) {
     let mut input = body(name);
     let page = transport::canonical(&input["object"].take()).unwrap();
     let root = input["id"].as_str().unwrap();
@@ -33,7 +33,24 @@ async fn plan(op: &Operation<'_>, grant: &Grant, open: &Open, name: &str, freeze
     .unwrap();
     stage(op, name).await;
     op.freeze_plan(&plan, id(freeze)).await.unwrap();
-    op.admit_bounds(&plan, id("admit-plan")).await.unwrap();
+    op.admit_bounds(&plan, open.operation).await.unwrap();
+}
+
+pub(super) async fn reserve_create(
+    op: &Operation<'_>,
+    grant: &Grant,
+    open: &Open,
+    row: &Row,
+) -> u64 {
+    let opening = op.open(id("first-open")).await.unwrap();
+    let (bounds, reservation) = quote();
+    op.reserve_capacity(bounds, reservation, id("reserve-capacity")).await.unwrap();
+    stage(op, "put-first-deploy-race-approved-intent").await;
+    plan(op, grant, open, "put-first-deploy-race-plan", "first-freeze").await;
+    let claim = op.reserve_owner(row, id("reserve-owner")).await.unwrap();
+    assert_eq!(claim.declaration, *row);
+    assert_eq!(claim.owner_generation, 1);
+    opening.dirty.generation
 }
 
 pub(super) async fn pending_create(
@@ -43,17 +60,10 @@ pub(super) async fn pending_create(
     row: &Row,
 ) -> String {
     let op = client.operation(grant.stage, grant, open).unwrap();
-    let opening = op.open(id("first-open")).await.unwrap();
-    let (bounds, reservation) = quote();
-    op.reserve_capacity(bounds, reservation, id("reserve-capacity")).await.unwrap();
-    stage(&op, "put-first-deploy-race-approved-intent").await;
-    plan(&op, grant, open, "put-first-deploy-race-plan", "first-freeze").await;
-    let claim = op.reserve_owner(row, id("reserve-owner")).await.unwrap();
-    assert_eq!(claim.declaration, *row);
-    assert_eq!(claim.owner_generation, 1);
+    let generation = reserve_create(&op, grant, open, row).await;
     let mark = op
         .mark_dirty(
-            opening.dirty.generation,
+            generation,
             &[row.resource()],
             body("first-mark")["root"].as_str(),
             id("first-mark"),
@@ -63,7 +73,7 @@ pub(super) async fn pending_create(
     journal(&op, "record-create", Outcome::Pending, None, Some(mark.generation)).await
 }
 
-async fn journal(
+pub(super) async fn journal(
     op: &Operation<'_>,
     name: &str,
     outcome: Outcome,
@@ -155,6 +165,10 @@ async fn terminal_resume_preserves_the_fence_and_only_then_allows_release() {
         let pending = pending_create(&client, &grant, &open, &row).await;
         let original = client.operation(grant.stage, &grant, &open).unwrap();
         let manifest = publish_observation(&conn, &original, &pending).await;
+        assert_eq!(
+            original.abort_prepared(&manifest, id("first-abort")).await.unwrap_err(),
+            Error::Decided
+        );
         let writer = if takeover {
             original.resume(&manifest, id("first-completed")).await.unwrap();
             conn.server.set_now(grant.expires_ms);

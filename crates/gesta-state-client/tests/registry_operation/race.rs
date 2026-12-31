@@ -69,9 +69,6 @@ fn intent(dir: &Directory, name: &str, preview: &ReferenceBindings) -> Intent {
     register.project = preview.consumer.project.unwrap();
     dir.prepare(name, Mutation::Register(register))
 }
-fn request(n: u32) -> OperationId {
-    format!("{n:032x}").parse().unwrap()
-}
 
 #[tokio::test]
 async fn first_deploy_race_drops_registration_then_recovers_the_other_clients_pending_create() {

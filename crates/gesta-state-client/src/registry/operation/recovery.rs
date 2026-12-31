@@ -42,7 +42,9 @@ pub enum WorkPhase {
     Installing,
     Published,
     Completed,
+    Aborting,
     Releasing,
+    Released,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,15 +201,16 @@ impl Operation<'_> {
                         &h.resolution_root,
                     ])
                     || (h.phase == WorkPhase::Ready && h.plan_root.is_some())
-                    || matches!(
-                        h.phase,
+                    || match h.phase {
                         WorkPhase::Checkpointed
-                            | WorkPhase::Preparing
-                            | WorkPhase::Installing
-                            | WorkPhase::Published
-                            | WorkPhase::Completed
-                            | WorkPhase::Releasing
-                    ) != h.checkpoint.is_some()
+                        | WorkPhase::Preparing
+                        | WorkPhase::Installing
+                        | WorkPhase::Published
+                        | WorkPhase::Completed => h.checkpoint.is_none(),
+                        // Abort can retire a reservation before or after a checkpoint.
+                        WorkPhase::Aborting | WorkPhase::Releasing | WorkPhase::Released => false,
+                        _ => h.checkpoint.is_some(),
+                    }
                 {
                     return Err(Error::InvalidResponse);
                 }

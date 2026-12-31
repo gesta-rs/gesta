@@ -52,6 +52,10 @@ pub enum Error {
     WrongAuthority,
     StaleDecision,
     NotDecided,
+    Decided,
+    Aborting,
+    Retired,
+    AuthorityUnavailable,
     NotInstalled,
     Registry(Refusal),
 }
@@ -83,6 +87,10 @@ impl fmt::Display for Error {
             Self::WrongAuthority => "wrong_authority",
             Self::StaleDecision => "stale_decision",
             Self::NotDecided => "not_decided",
+            Self::Decided => "decided",
+            Self::Aborting => "aborting",
+            Self::Retired => "retired",
+            Self::AuthorityUnavailable => "authority_unavailable",
             Self::NotInstalled => "not_installed",
             Self::Registry(error) => return error.fmt(f),
         })
@@ -185,7 +193,7 @@ impl RegistryClient {
         match reply.status {
             200 => Ok(reply.body),
             401 | 403 => Err(Error::Credentials),
-            400 | 404 | 409 | 413 | 507 => Err(refusal(&reply)),
+            400 | 404 | 409 | 413 | 507 => Err(refusal(&reply, &request.path)),
             426 => Err(Error::Protocol),
             429 | 500.. => Err(Error::Unavailable),
             _ => Err(Error::InvalidResponse),
@@ -372,7 +380,7 @@ fn check_metadata(metadata: &Metadata) -> Result<(), Error> {
     Ok(())
 }
 
-fn refusal(reply: &Response) -> Error {
+fn refusal(reply: &Response, path: &str) -> Error {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Body<'a> {
@@ -382,12 +390,12 @@ fn refusal(reply: &Response) -> Error {
         return Error::InvalidResponse;
     };
     Error::Registry(match (reply.status, error) {
-        (400, "bad_request") => Refusal::BadRequest,
+        (400, "bad_request" | "unknown_field") => Refusal::BadRequest,
         (400, "invalid_limit") => Refusal::InvalidLimit,
         (400, "invalid_name") => Refusal::InvalidName,
         (400, "lease_mismatch") => Refusal::LeaseMismatch,
         (409, "lease_busy") => Refusal::LeaseBusy,
-        (409, "lease_lost") => Refusal::LeaseLost,
+        (409, "lease_lost" | "lease_expired") => Refusal::LeaseLost,
         (409, "stale_writer") => Refusal::StaleWriter,
         (409, "stale_graph" | "stale_permit") => Refusal::StalePermit,
         (409, "grant_mismatch") => Refusal::GrantMismatch,
@@ -406,6 +414,7 @@ fn refusal(reply: &Response) -> Error {
         (409, "missing_project") => Refusal::MissingProject,
         (409, "stale_parent") => Refusal::StaleParent,
         (409, "unknown_stage") => Refusal::UnknownStage,
+        (409, "retired") if path.ends_with("/owners/reserve") => return Error::Retired,
         (409, "stale_binding" | "retired") => Refusal::StaleBinding,
         (409, "restart") => Refusal::Restart,
         (400, "invalid_object") => return Error::InvalidObject,
@@ -437,6 +446,10 @@ fn refusal(reply: &Response) -> Error {
         (409, "wrong_authority") => return Error::WrongAuthority,
         (409, "stale_decision") => return Error::StaleDecision,
         (409, "not_decided") => return Error::NotDecided,
+        (409, "decided") => return Error::Decided,
+        (409, "aborting") => return Error::Aborting,
+        (409, "authority_unavailable") => return Error::AuthorityUnavailable,
+        (409, "decision_mismatch") => Refusal::DecisionMismatch,
         (409, "not_installed") => return Error::NotInstalled,
         (409, "fenced") => Refusal::Fenced,
         (409, "stale_cursor") => Refusal::Dispatch(Dispatch::StaleCursor),
