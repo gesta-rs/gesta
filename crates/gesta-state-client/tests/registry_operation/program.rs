@@ -118,7 +118,7 @@ impl ExistingProvider<Queue> for Account {
 #[tokio::test]
 async fn remote_program_replays_the_same_approvals_and_reservations() {
     let (conn, client, grant) = Connection::start().await;
-    run(client, grant, || 1000, || conn.lose.set(true)).await;
+    run(client, grant, || 1000, Some(&conn.lose)).await;
 }
 
 #[tokio::test]
@@ -126,47 +126,92 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
 async fn registered_program_on_local_workerd() {
     use gesta_iac::registry::{Lease, intent::Request as Mutation};
     use gesta_state_client::{HttpTransport, STATE_TOKEN};
-    struct Local(HttpTransport, Rc<Cell<bool>>);
+    struct Local(HttpTransport, Cell<u8>);
     impl StateTransport for Local {
         fn send<'a>(&'a self, req: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
             Box::pin(async move {
+                if req.header_value(REQUEST_HEADER).is_none() {
+                    return self.0.send(req).await;
+                }
+                if self.1.get() == 0 {
+                    self.1.set(1);
+                    return Err("lost request".into());
+                }
                 let reply = self.0.send(req).await?;
-                if self.1.replace(false) {
+                // One-shot permits cannot be replayed. Their lost answers require
+                // provider observation, covered by the separate admission tests.
+                if self.1.get() == 1
+                    && reply.status == 200
+                    && !req.path.ends_with("/journal/start")
+                    && !req.path.ends_with("/journal/admit")
+                {
+                    self.1.set(2);
                     return Err("lost reply".into());
                 }
+                self.1.set(0);
                 Ok(reply)
             })
         }
-        fn sleep(&self, d: Duration) -> LocalBoxFuture<'static, ()> {
-            self.0.sleep(d)
+        fn sleep(&self, _: Duration) -> LocalBoxFuture<'static, ()> {
+            Box::pin(tokio::task::yield_now())
         }
     }
     let port = std::env::var("GESTA_V2_TEST_PORT").unwrap().parse::<u16>().unwrap();
     let token = std::env::var(STATE_TOKEN).unwrap();
-    let lose = Rc::new(Cell::new(false));
-    let local = Local(HttpTransport::new(&format!("http://127.0.0.1:{port}")), lose.clone());
-    let client = RegistryClient::connect(local, token, None).await.unwrap();
+    let connect = || {
+        RegistryClient::connect(
+            Local(HttpTransport::new(&format!("http://127.0.0.1:{port}")), Cell::new(0)),
+            token.clone(),
+            None,
+        )
+    };
+    let client = connect().await.unwrap();
     let dir = intents::Directory::new();
-    for (name, kind) in [
-        ("bootstrap", "initialize"),
-        ("create-project", "create_project"),
-        ("binding-new", "register"),
-    ] {
+    for (name, kind) in [("bootstrap", "initialize"), ("create-project", "create_project")] {
         let mut input = body(name);
         input["request"] = json!(id(name));
         input["kind"] = json!(kind);
         let mutation: Mutation = serde_json::from_value(input).unwrap();
         client.send(dir.prepare(name, mutation)).await.unwrap();
     }
+    let peer = connect().await.unwrap();
+    let address = "bank/backend/prod".parse().unwrap();
+    let before = client.lookup(&address).await.unwrap();
+    assert_eq!(peer.lookup(&address).await.unwrap(), before);
+    assert!(before.binding.is_none());
+    let register = |name, n| {
+        let mut input = body("binding-new");
+        input["kind"] = json!("register");
+        input["request"] = json!(request(n));
+        input["stack"] = json!(format!("{:032x}", n + 1));
+        input["stage"] = json!(format!("{:032x}", n + 2));
+        dir.prepare(name, serde_json::from_value(input).unwrap())
+    };
+    let (first, second) =
+        tokio::join!(client.send(register("first", 100)), peer.send(register("second", 110)));
+    let (client, winner) = match (first, second) {
+        (Ok(reply), Err(Error::Registry(Refusal::StaleMembership))) => (peer, reply),
+        (Err(Error::Registry(Refusal::StaleMembership)), Ok(reply)) => (client, reply),
+        results => panic!("unexpected registration results: {results:?}"),
+    };
+    let current = client.lookup(&address).await.unwrap();
+    let binding = current.binding.unwrap();
+    assert_eq!(current.metadata.membership_generation, before.metadata.membership_generation + 1);
+    assert_eq!(winner, gesta_iac::registry::intent::Reply::Registered(binding.clone()));
     let mut lease: Lease = serde_json::from_value(body("initial-lease")).unwrap();
     lease.ttl_ms = 60_000;
-    let stage = serde_json::from_value(body("binding-new")["stage"].take()).unwrap();
+    let stage = binding.stage();
     let grant = client.acquire(stage, &lease, id("initial-lease")).await.unwrap();
     let now = || u64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()).unwrap();
-    run(client, grant, now, || lose.set(true)).await;
+    run(client, grant, now, None).await;
 }
 
-async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: impl Fn()) {
+async fn run(
+    client: RegistryClient,
+    grant: Grant,
+    now: impl Fn() -> u64,
+    lose: Option<&Cell<bool>>,
+) {
     let (binding, generation) = client.resolve(grant.stage).await.unwrap();
     let mut stack = Stack::new(binding.address().clone());
     stack.add("mail", Queue { delay: 3 });
@@ -214,7 +259,9 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         .unwrap();
     let approvals = deployment.batch().approvals();
     let root = approvals.plan().root().unwrap();
-    lose();
+    if let Some(next) = lose {
+        next.set(true);
+    }
     client.admit_deployment(&grant, &deployment).await.unwrap();
     let op = client.admit_deployment(&grant, &deployment).await.unwrap();
     let Header::Charged(h) = op.recover_header(request(2003)).await.unwrap() else { panic!() };
@@ -294,7 +341,9 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     assert!(page.entries.iter().all(|e| e.outcome == "observed"));
     assert_eq!(account.copies.borrow().len(), 2);
     use gesta_state_client::registry::{operation::Verification, pins::ResourcePage};
-    lose();
+    if let Some(next) = lose {
+        next.set(true);
+    }
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
     let progress = op.prepare(&checkpoint, &manifest, request(2036)).await.unwrap();
     assert!(!matches!(progress, Verification::Verified { .. }));
