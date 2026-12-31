@@ -267,6 +267,17 @@ subtrees keep their digests. `ResourceIndexPlan` separates predecessor
 proofs from new pages and frames. Planning alone does not publish a head
 or remove a resource from state.
 
+## Cleaning up old copies
+
+After a replacement, `Registry::prepare_observed` can publish a batch of
+confirmed old-copy deletions. Supply the predecessor head and sealed resource
+frame in `CheckpointProof::cleanup_prior`. Set it to `None` for other actions.
+
+The stage compares both resource frames. Only the approved old copy and
+its evidence may disappear. Cleanup keeps the current copy, declaration
+and ownership generation. It advances the state revision but not the
+deployment counter.
+
 ## Deleting the last copy
 
 `Registry::prepare_deleted` accepts an operation made up of successful
