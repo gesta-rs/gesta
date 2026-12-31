@@ -416,7 +416,7 @@ fn delayed_confirmation() {
 }
 #[test]
 fn verification_crash() {
-    run("verification-crash");
+    execute("verification-crash", true);
 }
 #[test]
 fn decision_crash() {
