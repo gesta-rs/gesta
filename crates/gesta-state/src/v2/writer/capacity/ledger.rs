@@ -20,7 +20,7 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS v2_capacity (
         store TEXT NOT NULL, stage TEXT NOT NULL, operation TEXT NOT NULL,
         reservation TEXT NOT NULL, quote BLOB NOT NULL, summary BLOB,
-        remaining INTEGER NOT NULL, PRIMARY KEY(store, stage, operation),
+        remaining INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(store, stage, operation),
         UNIQUE(store, reservation)
     )",
         &[],

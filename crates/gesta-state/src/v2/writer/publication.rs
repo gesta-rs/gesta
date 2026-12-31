@@ -1,0 +1,146 @@
+//! A stage only installs what the registry has decided. The terminal receipt
+//! follows the registry's gate receipt, not the installation or the owner flip.
+mod gate;
+mod install;
+mod transfer;
+use super::*;
+use crate::sql::Value;
+use serde_json::Value as Json;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Step {
+    Choose { manifest: Json, resume: bool },
+    Install(Json),
+    Begin(Json),
+    Fetch(Json),
+    Expand(Json),
+    Batch(Json),
+    Flip(u64),
+    Publish { sequence: u64, ack: Json },
+    Reopen(Json),
+    Finish(Json),
+}
+
+fn corrupt() -> SqlError {
+    SqlError("invalid publication record".into())
+}
+fn forward(grant: &Grant, op: &str, locator: Option<&str>, step: Step) -> Response {
+    send(locator, Action::Publication { grant: grant.clone(), operation: op.into(), step })
+}
+
+fn receipt(m: &Json) -> Result<Receipt> {
+    Ok(Receipt::Publication {
+        stage: m["stage"].as_str().ok_or_else(corrupt)?.into(),
+        operation: m["operation"].as_str().ok_or_else(corrupt)?.into(),
+        revision: m["revision"].as_u64().ok_or_else(corrupt)?,
+        manifest: checkpoint::id(m)?,
+    })
+}
+fn stage_ack(m: &Json, sequence: u64, participant: bool) -> Result<Json> {
+    let mut ack = json!({"stage":m["stage"],"operation":m["operation"],"manifest":checkpoint::id(m)?,"revision":m["revision"],"installed":m["candidate_head"],"gate_sequence":sequence,"ownership_epoch":next(m["ownership_epoch"].as_u64().ok_or_else(corrupt)?)?});
+    if participant {
+        ack.as_object_mut().ok_or_else(corrupt)?.insert("participant".into(), json!("stage"));
+    }
+    Ok(ack)
+}
+fn owner_ack(m: &Json) -> Result<Json> {
+    Ok(
+        json!({"stage":m["stage"],"operation":m["operation"],"manifest":checkpoint::id(m)?,"revision":m["revision"],"installed":m["delta_root"],"participant":"registry"}),
+    )
+}
+
+pub(super) fn result(sql: &impl Sql, operation: &str) -> Result<Option<Receipt>> {
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_results(operation TEXT PRIMARY KEY NOT NULL,receipt BLOB NOT NULL)",&[])?;
+    let rows =
+        sql.query("SELECT receipt FROM v2_results WHERE operation=?1", &[Value::text(operation)])?;
+    rows.first().and_then(|row| row.first()).map(storage::decode).transpose()
+}
+
+pub(super) fn handle(sql: &impl Sql, grant: &Grant, path: &str, body: &Json) -> Result<Response> {
+    let op = body["operation"].as_str().ok_or_else(bad_request)?;
+    if body.as_object().map(|m| m.len()) != Some(3) {
+        return Err(bad_request());
+    }
+    if let Some(r) = result(sql, op)? {
+        if !matches!(&r,Receipt::Publication{manifest,..} if body["manifest"]==*manifest) {
+            return Err(conflict("manifest_mismatch"));
+        }
+        return Ok(Response::json(200, &r));
+    }
+    let header = operation::load(sql, grant, op)?;
+    let (ck, manifest) = checkpoint::load(sql, op)?;
+    let hash = checkpoint::id(&manifest)?;
+    if body["manifest"] != hash {
+        return Err(conflict("manifest_mismatch"));
+    }
+    verify::proven(sql, op, &hash)?;
+    let local = manifest.get("delta_root").is_some_and(Json::is_null);
+    if (local && path == "decide") || (!local && path == "swap") {
+        return Err(conflict("wrong_authority"));
+    }
+    if local {
+        return install::local(sql, &ck, &manifest, header);
+    }
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_installs(operation TEXT PRIMARY KEY NOT NULL,sequence INTEGER NOT NULL,ack BLOB NOT NULL)",&[])?;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_published_members(operation TEXT NOT NULL,resource TEXT NOT NULL,delta BLOB NOT NULL,PRIMARY KEY(operation,resource))",&[])?;
+    Ok(forward(grant, op, None, Step::Choose { manifest, resume: path == "resume" }))
+}
+
+pub(super) fn participant(
+    sql: &impl Sql,
+    grant: &Grant,
+    op: &str,
+    stage: bool,
+    step: &Step,
+) -> Result<Response> {
+    match (stage, step) {
+        (false, Step::Choose { manifest, resume }) => {
+            gate::choose(sql, grant, op, manifest, *resume)
+        }
+        (true, Step::Install(_) | Step::Publish { .. } | Step::Finish(_)) => {
+            install::handle(sql, grant, op, step)
+        }
+        (false, Step::Begin(_) | Step::Expand(_) | Step::Batch(_) | Step::Flip(_)) => {
+            transfer::transfer(sql, grant, op, step)
+        }
+        (true, Step::Fetch(cursor)) => transfer::fetch(sql, grant, op, cursor),
+        (false, Step::Reopen(ack)) => gate::open(sql, grant, op, ack),
+        _ => Err(bad_request()),
+    }
+}
+
+pub(super) fn route(req: &Request) -> Option<(&str, &str)> {
+    let (stage, op) = req.path.strip_prefix("/v2/stages/")?.split_once("/operations/")?;
+    (req.method == crate::http::Method::Get
+        && work::valid(stage)
+        && work::valid(op)
+        && req.query.is_empty()
+        && req.body.is_empty())
+    .then_some((stage, op))
+}
+
+pub(super) fn status(sql: &impl Sql, stage: &str, op: &str) -> Result<Response> {
+    let binding = resolve_current(sql, stage, None)?.binding;
+    Ok(send(
+        Some(&binding.locator),
+        Action::Result { stage: stage.into(), store: binding.store, operation: op.into() },
+    ))
+}
+
+pub(super) fn report(
+    sql: &impl Sql,
+    locator: &str,
+    stage: &str,
+    store: &str,
+    op: &str,
+) -> Result<Response> {
+    storage::stage(sql, locator, stage, store)?;
+    if let Some(receipt) = result(sql, op)? {
+        let phase = match receipt {
+            Receipt::Publication { .. } => "completed",
+            Receipt::Abort { .. } => "aborted",
+        };
+        return Ok(Response::json(200, &json!({"phase":phase,"receipt":receipt})));
+    }
+    Err(refuse(404, "not_found"))
+}

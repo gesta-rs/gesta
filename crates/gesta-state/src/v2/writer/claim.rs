@@ -159,6 +159,9 @@ pub(super) fn participant(
     }
     let binding = current(sql, &grant.fence)?.binding;
     capacity::require_admitted(sql, grant, &claim.operation)?;
+    if shadow::current_owner(sql, stage, &claim.resource)?.is_some() {
+        return Err(conflict("id_collision"));
+    }
     sql.exec("CREATE TABLE IF NOT EXISTS v2_claims(resource TEXT PRIMARY KEY NOT NULL,operation TEXT NOT NULL,instance TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,owner_generation INTEGER NOT NULL)",&[])?;
     let mut values = Vec::from(args);
     values.push(Value::text(stage));

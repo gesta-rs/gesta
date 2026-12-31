@@ -2,6 +2,7 @@
 //! index pool. A 202 continues the protocol only after the local transaction commits.
 mod ledger;
 mod plan;
+pub(super) mod release;
 
 use super::*;
 use serde_json::Value as Json;
@@ -289,6 +290,9 @@ pub(super) fn participant(
 ) -> Result<Response> {
     let operation = message.operation();
     ledger::schema(sql)?;
+    if release::released(sql, grant, operation)? {
+        return Err(conflict("released"));
+    }
     let debit = ledger::load(sql, grant, operation)?;
     match (locator, message) {
         (None, Message::Charge { quote, .. }) => {
@@ -362,6 +366,9 @@ pub(super) fn journal_limit(sql: &impl Sql, grant: &Grant, op: &str) -> Result<u
 }
 
 pub(super) fn require_admitted(sql: &impl Sql, grant: &Grant, op: &str) -> Result<()> {
+    if release::released(sql, grant, op)? {
+        return Err(conflict("released"));
+    }
     let debit = ledger::load(sql, grant, op)?.ok_or_else(|| conflict("missing_charge"))?;
     let summary = debit.summary.as_ref().ok_or_else(|| conflict("bounds_pending"))?;
     debit.check_summary(grant, summary)

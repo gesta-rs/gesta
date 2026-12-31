@@ -1,0 +1,139 @@
+use super::*;
+
+fn mark(sql: &impl Sql, header: &mut Json, phase: &str) -> Result<()> {
+    *header.get_mut("phase").ok_or_else(corrupt)? = json!(phase);
+    operation::save(sql, header)
+}
+
+fn swap(sql: &impl Sql, m: &Json) -> Result<()> {
+    let epoch = m["ownership_epoch"].as_u64().ok_or_else(corrupt)?;
+    let next_epoch = if m["delta_root"].is_null() { epoch } else { next(epoch)? };
+    let args = [
+        Value::text(m["stage"].as_str().ok_or_else(corrupt)?),
+        Value::text(m["operation"].as_str().ok_or_else(corrupt)?),
+        Value::text(m["predecessor_head"].as_str().ok_or_else(corrupt)?),
+        Value::int(epoch),
+        Value::text(m["candidate_head"].as_str().ok_or_else(corrupt)?),
+        Value::int(next_epoch),
+    ];
+    if sql.query("UPDATE v2_writer_work SET head=?5,ownership_epoch=?6 WHERE stage=?1 AND pending=?2 AND head=?3 AND ownership_epoch=?4 RETURNING 1",&args)?.is_empty(){return Err(conflict("stale_plan"))}
+    Ok(())
+}
+
+fn clear(sql: &impl Sql, ck: &Json) -> Result<()> {
+    if ck["dirty"].get("root").is_none_or(Json::is_null) {
+        return Ok(());
+    }
+    let generation = ck.pointer("/dirty/generation").and_then(Json::as_u64).ok_or_else(corrupt)?;
+    let args = [
+        Value::text(ck["stage"].as_str().ok_or_else(corrupt)?),
+        Value::int(generation),
+        Value::text(ck.pointer("/dirty/root").and_then(Json::as_str).ok_or_else(corrupt)?),
+        Value::int(generation.checked_add(1).filter(|n| *n <= MAX).ok_or_else(corrupt)?),
+    ];
+    if sql.query("UPDATE v2_dirty SET generation=?4,root=NULL WHERE stage=?1 AND generation=?2 AND root=?3 RETURNING 1",&args)?.is_empty(){return Err(corrupt().into())}
+    Ok(())
+}
+
+fn complete(sql: &impl Sql, m: &Json, header: &mut Json) -> Result<Response> {
+    let r = receipt(m)?;
+    let stage = m["stage"].as_str().ok_or_else(corrupt)?;
+    let op = m["operation"].as_str().ok_or_else(corrupt)?;
+    sql.exec(
+        "INSERT INTO v2_results(operation,receipt) VALUES(?1,?2)",
+        &[Value::text(op), storage::encode(&r)?],
+    )?;
+    sql.exec(
+        "UPDATE v2_writer_work SET receipt=?2 WHERE stage=?1",
+        &[Value::text(stage), storage::encode(&r)?],
+    )?;
+    mark(sql, header, "completed")?;
+    Ok(Response::json(200, &r))
+}
+
+pub(super) fn local(sql: &impl Sql, ck: &Json, m: &Json, mut header: Json) -> Result<Response> {
+    swap(sql, m)?;
+    clear(sql, ck)?;
+    complete(sql, m, &mut header)
+}
+
+pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Result<Response> {
+    if let Some(r) = result(sql, op)? {
+        return Ok(Response::json(200, &r));
+    }
+    let mut header = operation::load(sql, grant, op)?;
+    let (ck, manifest) = checkpoint::load(sql, op)?;
+    let m = &manifest;
+    let phase = header.get("phase").and_then(Json::as_str).ok_or_else(corrupt)?;
+    let hash = checkpoint::id(m)?;
+    match step {
+        Step::Install(decision) => {
+            let sequence = decision["gate_sequence"].as_u64().ok_or_else(corrupt)?;
+            if decision["manifest"] != hash
+                || decision["stage"] != m["stage"]
+                || decision["revision"] != m["revision"]
+                || decision["operation"] != op
+                || decision["phase"] != "decided"
+            {
+                return Err(conflict("ack_mismatch"));
+            }
+            let ack = stage_ack(m, sequence, true)?;
+            match phase {
+                "preparing" => {
+                    verify::proven(sql, op, &hash)?;
+                    swap(sql, m)?;
+                    sql.exec(
+                        "INSERT INTO v2_installs(operation,sequence,ack) VALUES(?1,?2,?3)",
+                        &[Value::text(op), Value::int(sequence), storage::encode(&ack)?],
+                    )?;
+                    mark(sql, &mut header, "installing")?;
+                }
+                "installing" | "published" => {
+                    let (_, prior) = installed(sql, op)?;
+                    if prior != ack {
+                        return Err(conflict("ack_mismatch"));
+                    }
+                }
+                _ => return Err(conflict("invalid_phase")),
+            }
+            Ok(forward(grant, op, None, Step::Begin(ack)))
+        }
+        Step::Publish { sequence, ack } => {
+            let (installed, _) = installed(sql, op)?;
+            if installed != *sequence || *ack != owner_ack(m)? {
+                return Err(conflict("ack_mismatch"));
+            }
+            let reply = stage_ack(m, *sequence, false)?;
+            if phase == "installing" {
+                clear(sql, &ck)?;
+                claim::schema(sql)?;
+                sql.exec("UPDATE v2_declarations SET status='published' WHERE operation=?1 AND status='reserved' AND confirmed=1 AND EXISTS (SELECT 1 FROM v2_published_members p WHERE p.operation=?1 AND p.resource=v2_declarations.resource)",&[Value::text(op)])?;
+                mark(sql, &mut header, "published")?;
+            } else if phase != "published" {
+                return Err(conflict("invalid_phase"));
+            }
+            Ok(forward(grant, op, None, Step::Reopen(reply)))
+        }
+        Step::Finish(gate) => {
+            let (sequence, _) = installed(sql, op)?;
+            let mut expected = stage_ack(m, sequence, false)?;
+            let fields = expected.as_object_mut().ok_or_else(corrupt)?;
+            fields.insert("gate".into(), json!("open"));
+            fields.insert("gate_sequence".into(), json!(next(sequence)?));
+            if phase != "published" || *gate != expected {
+                return Err(conflict("ack_mismatch"));
+            }
+            complete(sql, m, &mut header)
+        }
+        _ => Err(bad_request()),
+    }
+}
+
+fn installed(sql: &impl Sql, op: &str) -> Result<(u64, Json)> {
+    let rows =
+        sql.query("SELECT sequence,ack FROM v2_installs WHERE operation=?1", &[Value::text(op)])?;
+    let Some([seq, ack]) = rows.first().map(Vec::as_slice) else {
+        return Err(conflict("not_installed"));
+    };
+    Ok((seq.as_u64().ok_or_else(corrupt)?, storage::decode(ack)?))
+}

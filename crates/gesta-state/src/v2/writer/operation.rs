@@ -135,6 +135,9 @@ pub(super) fn open(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respons
     if grant.mode != Mode::Active {
         return Err(conflict("recovery_only"));
     }
+    if super::publication::result(sql, operation)?.is_some() {
+        return Err(conflict("id_collision"));
+    }
     if work.head != predecessor {
         return Err(conflict("stale_plan"));
     }
@@ -230,6 +233,12 @@ pub(super) fn save(sql: &impl Sql, header: &Json) -> Result<()> {
     {
         return Err(corrupt().into());
     }
+    Ok(())
+}
+
+pub(super) fn free(sql: &impl Sql, stage: &str, op: &str) -> Result<()> {
+    if sql.query("UPDATE v2_operations SET operation=NULL,opening=NULL,header=NULL,free=?3 WHERE stage=?1 AND operation=?2 AND free=0 RETURNING 1",
+        &[Value::text(stage),Value::text(op),Value::int(OPENING_BYTES)])?.is_empty(){return Err(corrupt().into())}
     Ok(())
 }
 

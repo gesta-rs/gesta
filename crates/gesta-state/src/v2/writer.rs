@@ -7,7 +7,9 @@ mod claim;
 mod dirty;
 mod journal;
 mod operation;
+mod publication;
 mod recovery;
+mod shadow;
 mod verify;
 mod work;
 pub use work::{Routed, routed};
@@ -178,6 +180,9 @@ pub struct Rpc {
 enum Action {
     Checked,
     Work(work::Work),
+    Result { stage: String, store: String, operation: String },
+    Publication { grant: Grant, operation: String, step: publication::Step },
+    ReleaseCapacity { grant: Grant, release: capacity::release::Release },
     Claim { grant: Grant, claim: claim::Claim },
     Capacity { grant: Grant, message: capacity::Message },
     Bind(Fence),
@@ -201,11 +206,14 @@ fn route(req: &Request) -> Option<(&str, &str)> {
 }
 
 pub fn matches(req: &Request) -> bool {
-    route(req).is_some()
+    route(req).is_some() || publication::route(req).is_some()
 }
 
 /// Start or resume a public lease request inside the registry transaction.
 pub fn begin(sql: &impl Sql, req: &Request, now_ms: u64) -> Reply {
+    if let Some((stage, op)) = publication::route(req) {
+        return publication::status(sql, stage, op).or_else(Failure::into_response);
+    }
     registry::begin(sql, req, now_ms).or_else(Failure::into_response)
 }
 
@@ -243,6 +251,18 @@ pub(super) use work::CHECK;
 pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
     match (&rpc.locator, &rpc.action) {
         (Some(locator), Action::Work(work)) => work::stage(sql, locator, work, now_ms),
+        (Some(locator), Action::Result { stage, store, operation }) => {
+            publication::report(sql, locator, stage, store, operation)
+        }
+        (locator, Action::Publication { grant, operation, step }) => {
+            authorize_step(sql, grant, locator.as_deref(), operation, now_ms).and_then(|()| {
+                publication::participant(sql, grant, operation, locator.is_some(), step)
+            })
+        }
+        (locator, Action::ReleaseCapacity { grant, release }) => {
+            authorize_step(sql, grant, locator.as_deref(), &release.operation, now_ms)
+                .and_then(|()| capacity::release::apply(sql, grant, release, locator.is_some()))
+        }
         (locator, Action::Capacity { grant, message }) => {
             authorize_step(sql, grant, locator.as_deref(), message.operation(), now_ms)
                 .and_then(|()| capacity::participant(sql, grant, locator.as_deref(), message))

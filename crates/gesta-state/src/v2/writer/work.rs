@@ -28,6 +28,11 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                     | "checkpoint"
                     | "prepare"
                     | "verify"
+                    | "resume"
+                    | "decide"
+                    | "swap"
+                    | "capacity/begin-release"
+                    | "capacity/release"
                     | "staging"
                     | "capacity/begin"
                     | "capacity/reserve"
@@ -190,6 +195,12 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     }
     let reply = match work.path.as_str() {
         "open" => operation::open(sql, &grant, &work.body)?,
+        path @ ("resume" | "decide" | "swap") => {
+            super::publication::handle(sql, &grant, path, &work.body)?
+        }
+        path @ ("capacity/begin-release" | "capacity/release") => {
+            capacity::release::begin(sql, &grant, path, &work.body)?
+        }
         "checkpoint" => super::checkpoint::freeze(sql, &grant, &work.body)?,
         "prepare" => super::checkpoint::prepare(sql, &grant, &work.body)?,
         "verify" => super::verify::advance(sql, &grant, &work.body)?,

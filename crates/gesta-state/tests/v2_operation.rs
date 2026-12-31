@@ -34,6 +34,10 @@ fn request(name: &str, grant: Option<&Json>) -> Request {
         req = req.header(LEASE_HEADER, grant["token"].to_string());
         body["grant"] = grant.clone();
     }
+    if input["method"] == "GET" {
+        req.method = Method::Get;
+        return req;
+    }
     req.json(&body)
 }
 
@@ -369,6 +373,67 @@ fn proof_binds_the_exact_inventory_and_checkpoint() {
         recovered["checkpoint"],
         case("first-checkpoint")["input"]["request"]["body"]["checkpoint"]
     );
+}
+
+fn decided() -> (Server, Json) {
+    let (server, grant) = prepared();
+    check(&server, "first-verify-0", Some(&grant));
+    check(&server, "first-verify-1", Some(&grant));
+    check(&server, "first-decide", Some(&grant));
+    check(&server, "first-decide", Some(&grant));
+    (server, grant)
+}
+
+#[test]
+fn only_a_terminal_gate_receipt_releases_the_slot_for_a_new_deployment() {
+    let (server, grant) = decided();
+    denied(server.serve(&request("first-release", Some(&grant))), "incomplete");
+    let wrong = change(request("first-resume", Some(&grant)), 951, |body| {
+        body["manifest"] = json!("f".repeat(64))
+    });
+    denied(server.serve(&wrong), "manifest_mismatch");
+    let receipt = check(&server, "first-resume", Some(&grant));
+    assert_eq!(receipt, check(&server, "first-completed", Some(&grant)));
+    check(&server, "first-release", Some(&grant));
+    check(&server, "first-release", Some(&grant));
+    check(&server, "first-result", None);
+    let reused = change(request("first-open", Some(&grant)), 952, |_| {});
+    denied(server.serve(&reused), "id_collision");
+    let fresh = change(request("first-open", Some(&grant)), 953, |body| {
+        body["operation"] = json!(format!("{:032x}", 954));
+        body["requested_capacity"] = json!(format!("{:032x}", 955));
+        body["predecessor"] =
+            case("first-prepare")["input"]["request"]["body"]["manifest"]["candidate_head"].clone();
+    });
+    let next = server.serve(&fresh);
+    assert_eq!(next.status, 200);
+    let header: Json = serde_json::from_slice(&next.body).unwrap();
+    assert_eq!(header["dirty"], json!({"generation":2,"root":null}));
+    assert_eq!(header["ownership_epoch"], 1);
+    check(&server, "first-result", None);
+}
+
+#[test]
+fn takeover_recovers_every_lost_publication_acknowledgement() {
+    for step in 0..=24 {
+        let (server, grant) = decided();
+        let mut q = server.queue().unwrap();
+        assert!(q.send(1, change(request("first-resume", Some(&grant)), 960, |_| {})));
+        for _ in 0..step {
+            if q.step(1) == Some(Barrier::Reply) {
+                break;
+            }
+        }
+        drop(q);
+        server.set_now(61000);
+        let next: Json =
+            serde_json::from_slice(&server.serve(&request("takeover", None)).body).unwrap();
+        let successor = &next["grant"];
+        assert_eq!(successor["mode"], "recovery_only", "step {step}");
+        check(&server, "first-resume", Some(successor));
+        check(&server, "first-result", None);
+        check(&server, "first-release", Some(successor));
+    }
 }
 
 #[test]
