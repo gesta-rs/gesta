@@ -165,6 +165,16 @@ proofs and returns the starting cursor for inventory verification. If the reply
 is lost, the next writer can submit the same manifest to recover the cursor.
 Preparation does not publish the candidate head.
 
+If the same deployment deletes some resources and keeps others, use
+`Registry::prepare_mixed`. Sort `MixedProof::observed` and the prior owners
+in `MixedProof::deleted` separately by resource id. Together they must cover
+every dirty resource exactly once. Both proofs name the same checkpoint and
+head. Include the predecessor evidence paths so the stage can check that the
+checkpoint keeps the deleted copies' evidence but the head drops it.
+
+The stage checks shared pages against all changes together. One inventory
+and one ownership decision cover the deployment.
+
 `Registry::verify_inventory` takes the manifest digest, operation, expected
 cursor version and a limit. Each step compares at most four page ids and 256
 version references. A stale cursor cannot advance the walk. Once the last
