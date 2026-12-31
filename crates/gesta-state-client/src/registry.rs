@@ -1,7 +1,8 @@
-//! Authenticated protocol 2 inventory. A client pins the first authenticated identity it
+//! Protocol 2 inventory and writer leases. A client pins the first authenticated identity it
 //! sees. An uninitialized endpoint permits discovery and explicit bootstrap only.
 
 mod mutation;
+mod writer;
 
 use crate::{HttpTransport, STATE_TOKEN, StateTransport, UrlStore, state::exchange};
 use gesta_iac::StoreChoice;
@@ -290,6 +291,15 @@ fn refusal(reply: &Response) -> Error {
         (400, "bad_request") => Refusal::BadRequest,
         (400, "invalid_limit") => Refusal::InvalidLimit,
         (400, "invalid_name") => Refusal::InvalidName,
+        (400, "lease_mismatch") => Refusal::LeaseMismatch,
+        (409, "lease_busy") => Refusal::LeaseBusy,
+        (409, "lease_lost") => Refusal::LeaseLost,
+        (409, "stale_writer") => Refusal::StaleWriter,
+        (409, "stale_graph") => Refusal::StalePermit,
+        (409, "grant_mismatch") => Refusal::GrantMismatch,
+        (409, "ack_mismatch") => Refusal::AckMismatch,
+        (409, "incomplete" | "renewal_incomplete") => Refusal::Incomplete,
+        (409, "recovery_only") => Refusal::RecoveryOnly,
         (409, "uninitialized") => Refusal::Uninitialized,
         (409, "upgrade_required") => Refusal::UpgradeRequired,
         (409, "already_ready") => Refusal::AlreadyReady,

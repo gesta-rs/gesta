@@ -8,7 +8,7 @@ use futures_util::future::LocalBoxFuture;
 use gesta_iac::StoreChoice;
 use gesta_iac::identity::{OperationId, StageAddress};
 use gesta_iac::registry::intent::{Intent, Reply, Request as Mutation};
-use gesta_iac::registry::{CreateProject, Error as Refusal, Initialize, Register};
+use gesta_iac::registry::{CreateProject, Error as Refusal, Initialize, Lease, Mode, Register};
 use gesta_iac::secrets::{Env, Secrets};
 use gesta_state::http::{Method, PROTOCOL_HEADER, Request, Response};
 use gesta_state::server::Server;
@@ -53,13 +53,32 @@ struct Connection {
     server: Rc<Server>,
     writes: Rc<RefCell<Vec<Request>>>,
     lose: Rc<Cell<bool>>,
+    corrupt: Option<fn(&mut serde_json::Value)>,
 }
 
 impl Connection {
     fn new() -> Self {
         let server = Server::new_v2(TOKEN);
         server.set_now(1000);
-        Self { server: Rc::new(server), writes: Rc::default(), lose: Rc::default() }
+        Self { server: Rc::new(server), writes: Rc::default(), lose: Rc::default(), corrupt: None }
+    }
+
+    async fn registered(&self) -> RegistryClient {
+        let client = RegistryClient::connect(self.clone(), TOKEN, None).await.unwrap();
+        let dir = Directory::new();
+        client.send(dir.prepare("init", init())).await.unwrap();
+        let registration = Mutation::Register(Register {
+            request: id(21),
+            store: id(1),
+            expected_membership_generation: 1,
+            project: id(2),
+            stack: id(3),
+            stack_name: "web".into(),
+            stage: id(4),
+            stage_name: "prod".into(),
+        });
+        client.send(dir.prepare("prod", registration)).await.unwrap();
+        client
     }
 }
 
@@ -78,6 +97,13 @@ impl StateTransport for Connection {
                 self.writes.borrow_mut().push(request.clone());
                 if self.lose.get() {
                     return Err(format!("{TOKEN} {URL}"));
+                }
+                if let Some(corrupt) = self.corrupt
+                    && response.status == 200
+                {
+                    let mut body = serde_json::from_slice(&response.body).unwrap();
+                    corrupt(&mut body);
+                    return Ok(Response::json(200, &body));
                 }
             }
             Ok(response)
@@ -172,6 +198,101 @@ async fn membership_changes_force_a_full_listing_restart() {
     let snapshot = reader.lookup(&address).await.unwrap();
     assert_eq!(snapshot.metadata.membership_generation, 5);
     assert_eq!(reader.resolve(id(5)).await.unwrap(), (snapshot.binding.unwrap(), 5));
+}
+
+fn lease() -> Lease {
+    Lease {
+        store: id(1),
+        nonce: id(30),
+        holder: "first".into(),
+        ttl_ms: 60_000,
+        binding_generation: 1,
+        membership_generation: 2,
+        graph_generation: 1,
+    }
+}
+
+#[tokio::test]
+async fn writer_replays_preserve_deadlines_and_fence_stale_clients() {
+    let connection = Connection::new();
+    let first = connection.registered().await;
+    let second = RegistryClient::connect(connection.clone(), TOKEN, Some(id(1))).await.unwrap();
+    let stage = id(4);
+    let lease = lease();
+    connection.lose.set(true);
+    assert_eq!(first.acquire(stage, &lease, id(40)).await, Err(Error::Unavailable));
+    connection.lose.set(false);
+    connection.server.set_now(2000);
+    let grant = first.acquire(stage, &lease, id(40)).await.unwrap();
+    assert_eq!((grant.mode, grant.operation, grant.expires_ms), (Mode::Active, None, 61_000));
+    assert_eq!(second.acquire(stage, &lease, id(41)).await.unwrap(), grant);
+    let mut contender = Lease { holder: "second".into(), ..lease.clone() };
+    assert_eq!(
+        second.acquire(stage, &contender, id(42)).await,
+        Err(Error::Registry(Refusal::RequestConflict))
+    );
+    contender.nonce = id(31);
+    assert_eq!(
+        second.acquire(stage, &contender, id(43)).await,
+        Err(Error::Registry(Refusal::LeaseBusy))
+    );
+
+    connection.lose.set(true);
+    assert_eq!(first.renew(&grant, 60_000, id(44)).await, Err(Error::Unavailable));
+    connection.lose.set(false);
+    connection.server.set_now(3000);
+    let renewed = first.renew(&grant, 60_000, id(44)).await.unwrap();
+    assert_eq!(renewed.expires_ms, 62_000);
+    assert_eq!(first.release(&grant, id(45)).await, Err(Error::Registry(Refusal::GrantMismatch)));
+    let closed = first.release(&renewed, id(46)).await.unwrap();
+    assert_eq!(closed, renewed.writer_generation + 1);
+    let successor = second.acquire(stage, &contender, id(47)).await.unwrap();
+    assert_eq!(successor.writer_generation, closed + 1);
+    assert!(successor.token > grant.token);
+    assert_eq!(first.release(&renewed, id(46)).await, Ok(closed));
+    assert_eq!(
+        first.renew(&renewed, 60_000, id(48)).await,
+        Err(Error::Registry(Refusal::StaleWriter))
+    );
+    assert_eq!(
+        first.break_writer(lease.store, stage, grant.writer_generation, id(49)).await,
+        Err(Error::Registry(Refusal::StaleWriter))
+    );
+    let generation = successor.writer_generation;
+    assert_eq!(
+        first.break_writer(lease.store, stage, generation, id(50)).await,
+        Ok(generation + 1)
+    );
+    assert_eq!(
+        second.release(&successor, id(51)).await,
+        Err(Error::Registry(Refusal::StaleWriter))
+    );
+}
+
+#[tokio::test]
+async fn writer_rejects_corrupted_authority_and_close_receipts() {
+    let mut connection = Connection::new();
+    let client = connection.registered().await;
+    let stage = id(4);
+    let lease = lease();
+    let grant = client.acquire(stage, &lease, id(40)).await.unwrap();
+    connection.corrupt = Some(|body| body["grant"]["holder"] = json!(TOKEN));
+    let corrupted = RegistryClient::connect(connection.clone(), TOKEN, Some(id(1))).await.unwrap();
+    let error = corrupted.acquire(stage, &lease, id(40)).await.unwrap_err();
+    assert_eq!(error, Error::InvalidResponse);
+    assert!(!format!("{error:?} {error}").contains(TOKEN));
+
+    connection.server.set_now(2000);
+    connection.corrupt = Some(|body| {
+        body["grant"]["mode"] = json!("recovery_only");
+        body["grant"]["operation"] = json!(id::<OperationId>(80));
+    });
+    let corrupted = RegistryClient::connect(connection.clone(), TOKEN, Some(id(1))).await.unwrap();
+    assert_eq!(corrupted.renew(&grant, 60_000, id(41)).await, Err(Error::InvalidResponse));
+    let renewed = client.renew(&grant, 60_000, id(41)).await.unwrap();
+    connection.corrupt = Some(|body| body["writer_generation"] = json!(1));
+    let corrupted = RegistryClient::connect(connection, TOKEN, Some(id(1))).await.unwrap();
+    assert_eq!(corrupted.release(&renewed, id(42)).await, Err(Error::InvalidResponse));
 }
 
 #[tokio::test]
