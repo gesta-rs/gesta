@@ -126,7 +126,9 @@ to the external engine repository. Check for intervening changes before implemen
   interleaved ids, shared inventory pages and superseded evidence.
 - [x] Record create-first reductions to update or no-op before dispatch.
   Recover the unused instance release before and after registry commit.
-- [ ] Execute reduced updates and publish reduced and satisfied results.
+- [x] Execute reduced updates against the prior copy. Recover a lost reply
+  and publish by stage swap without changing ownership.
+- [ ] Publish satisfied results without a provider journal.
   Extend preparation to partial results with outstanding work.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
