@@ -2,10 +2,12 @@
 //! sees. An uninitialized endpoint permits discovery and explicit bootstrap only.
 
 mod mutation;
+pub mod operation;
 mod writer;
 
 use crate::{HttpTransport, STATE_TOKEN, StateTransport, UrlStore, state::exchange};
 use gesta_iac::StoreChoice;
+use gesta_iac::capacity::Error as Capacity;
 use gesta_iac::identity::OperationId;
 use gesta_iac::identity::{ProjectId, StackId, StageAddress, StageBinding, StageId, StoreId};
 use gesta_iac::record::MAX_COUNTER;
@@ -29,6 +31,8 @@ pub enum Error {
     Protocol,
     Unavailable,
     InvalidResponse,
+    InvalidObject,
+    ImmutableConflict,
     Registry(Refusal),
 }
 
@@ -40,6 +44,8 @@ impl fmt::Display for Error {
             Self::Protocol => "state service does not support protocol 2",
             Self::Unavailable => "registry unavailable; mutation outcome unknown",
             Self::InvalidResponse => "invalid registry response",
+            Self::InvalidObject => "invalid_object",
+            Self::ImmutableConflict => "immutable_conflict",
             Self::Registry(error) => return error.fmt(f),
         })
     }
@@ -136,9 +142,9 @@ impl RegistryClient {
         match reply.status {
             200 => serde_json::from_slice(&reply.body).map_err(|_| Error::InvalidResponse),
             401 | 403 => Err(Error::Credentials),
+            400 | 409 | 413 | 507 => Err(refusal(&reply)),
             426 => Err(Error::Protocol),
             429 | 500.. => Err(Error::Unavailable),
-            400 | 409 => Err(refusal(&reply)),
             _ => Err(Error::InvalidResponse),
         }
     }
@@ -336,7 +342,7 @@ fn refusal(reply: &Response) -> Error {
         (409, "lease_busy") => Refusal::LeaseBusy,
         (409, "lease_lost") => Refusal::LeaseLost,
         (409, "stale_writer") => Refusal::StaleWriter,
-        (409, "stale_graph") => Refusal::StalePermit,
+        (409, "stale_graph" | "stale_permit") => Refusal::StalePermit,
         (409, "grant_mismatch") => Refusal::GrantMismatch,
         (409, "ack_mismatch") => Refusal::AckMismatch,
         (409, "incomplete" | "renewal_incomplete") => Refusal::Incomplete,
@@ -355,6 +361,25 @@ fn refusal(reply: &Response) -> Error {
         (409, "unknown_stage") => Refusal::UnknownStage,
         (409, "stale_binding" | "retired") => Refusal::StaleBinding,
         (409, "restart") => Refusal::Restart,
+        (400, "invalid_object") => return Error::InvalidObject,
+        (409, "immutable_conflict") => return Error::ImmutableConflict,
+        (409, "wrong_stage") => Refusal::WrongStage,
+        (409, "wrong_operation") => Refusal::WrongOperation,
+        (409, "recovery_required") => Refusal::Recovery,
+        (409, "reservation_mismatch") => Refusal::ReservationMismatch,
+        (409, "reservation_conflict") => Capacity::ReservationConflict.into(),
+        (409, "invalid_quote") => Capacity::InvalidQuote.into(),
+        (409, "underquoted") => Capacity::Underquoted.into(),
+        (409, "overflow") => Capacity::Overflow.into(),
+        (409, "missing_charge") => Capacity::MissingCharge.into(),
+        (409, "released") => Capacity::Released.into(),
+        (409, "invalid_phase") => Capacity::InvalidPhase.into(),
+        (409, "missing_object") => Capacity::MissingObject.into(),
+        (409, "invalid_plan") => Capacity::InvalidPlan.into(),
+        (409, "stale_plan") => Capacity::StalePlan.into(),
+        (409, "bounds_pending") => Capacity::BoundsPending.into(),
+        (413, "object_too_large" | "too_large") => Capacity::TooLarge.into(),
+        (507, "capacity") => Capacity::Capacity.into(),
         _ => return Error::InvalidResponse,
     })
 }
