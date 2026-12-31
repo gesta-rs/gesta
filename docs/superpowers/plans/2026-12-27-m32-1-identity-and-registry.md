@@ -242,8 +242,11 @@ to the external engine repository. Check for intervening changes before implemen
   capacity, dirtiness and the pending journal at dispatch. Inject a provider exceeding its
   declared outcome, interrupted terminal release and cleanup exhaustion.
   Assert zero calls on refusal and durable recovery evidence after an ambiguous success.
-- [ ] Add project selection and relative or qualified references. Test default project,
-  missing remote project, identical names across projects, unused registrations, stale
+- [x] Resolve relative and project-qualified output references for plans, output
+  reads and development. Test identical names across projects, missing producers,
+  duplicate spellings and refusal by a two-name store.
+- [ ] Add runner project selection and bind references to registered producer ids.
+  Test default project, missing remote project, unused registrations, stale
   cursors, candidate-id collision, duplicate request ids and copied local roots.
 - [ ] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
   Exercise old and new instance records during replacement. A revision with unchanged ownership
