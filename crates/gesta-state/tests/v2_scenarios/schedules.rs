@@ -12,7 +12,9 @@ mod full {
         partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,
         frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration,
         abort_definitive_refusal,conflicting_journal,ordinary_update,ordinary_cleanup,delete_last,
-        redeploy_after_abort);
+        redeploy_after_abort, protected_cleanup, reduce_update, reduce_noop, refuse_abort_success,
+        lost_provider_outcome,partial_deployment,concurrent_journal,delete_first_crash,
+        delete_first_before_call,replacement_create_crash,replacement_before_create,create_first_replacement);
 }
 // The entire discovery response is compared, including private ledger reads.
 // This is not a claim that an HTTP discovery endpoint exposes those ledgers.
@@ -25,12 +27,9 @@ mod ledger_discovery {
 mod projected {
     use super::*;
     schedules!(false;
-        reduce_update,reduce_noop,protected_cleanup,
-        capacity_offline,refuse_abort_success,lost_provider_outcome,
-        late_provider_success,pinned_reader,cleanup_crash,retained_copy,
-        bounds_fencing,delete_first_crash,delete_first_before_call,replacement_create_crash,
-        replacement_before_create,partial_deployment,concurrent_journal,dirty_advanced,abort_wins,decision_wins,
-        create_first_replacement,fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
+        capacity_offline,late_provider_success,pinned_reader,cleanup_crash,retained_copy,
+        bounds_fencing,dirty_advanced,abort_wins,decision_wins,
+        fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
 }
 
 pub(super) fn exists(db: &Db, table: &str) -> bool {
@@ -216,19 +215,15 @@ impl Schedule {
                     stage,
                     "SELECT instance FROM v2_declarations WHERE status='published'",
                 );
-                assert_eq!(proposed, ok["proposed"]);
-                if path == "steps/deleted-prior" {
-                    let entry: Json = serde_json::from_str(&scalar::<String>(
-                        stage,
-                        "SELECT entry FROM v2_journal JOIN v2_operations USING(operation)",
-                    ))
-                    .unwrap();
-                    assert_eq!(entry["outcome"], "deleted_prior");
-                } else {
-                    assert_eq!(current, ok["current"]);
-                    assert_eq!(json!([current]), ok["cleanup"]);
-                }
-                self.boundaries.push(path.into()); // Engine obligation view.
+                let deleted = exists(stage,"v2_journal") && stage.0.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM v2_journal j
+                     JOIN v2_effective_dispatches d USING(operation,dispatch,resource)
+                     JOIN v2_operations USING(operation) WHERE d.resource=?1 AND d.instance=?2
+                     AND d.action='replace_delete_first' AND json_extract(j.entry,'$.outcome')='deleted_prior')",
+                    rusqlite::params![input["resource"].as_str().unwrap(),&current],|r|r.get::<_,bool>(0)).unwrap();
+                let live = (!deleted).then_some(current);
+                let cleanup: Vec<_> = live.iter().collect();
+                assert_eq!(json!({"proposed":proposed,"current":live,"cleanup":cleanup}), *ok);
             }
             "steps/initial-dirty" | "steps/later-dirty" => {
                 // Use the wire request carrying the intended cumulative root, but
@@ -281,7 +276,7 @@ impl Schedule {
                         .unwrap(),
                     ok["released"]
                 );
-                self.boundaries.push(path.into());
+                assert!(ok["released"].as_bool().unwrap());
             }
             "steps/pause-renew" => {
                 let req = self.command(&mut case("wire/first-open"), &Json::Null);
@@ -440,7 +435,7 @@ impl Schedule {
             return;
         }
         self.check_state(ok);
-        if self.boundaries.iter().any(|path| path == "steps/protected-cleanup") {
+        if self.cleanup == Some(gesta_iac::ownership::Disposition::Refuse) {
             let prior = stored(
                 index,
                 "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",

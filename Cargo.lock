@@ -1335,6 +1335,7 @@ name = "gesta-state"
 version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
+ "gesta-iac",
  "rusqlite",
  "serde",
  "serde_json",

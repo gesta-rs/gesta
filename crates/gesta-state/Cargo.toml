@@ -24,3 +24,6 @@ rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gesta-iac = { workspace = true }

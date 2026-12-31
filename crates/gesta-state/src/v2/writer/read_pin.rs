@@ -185,6 +185,9 @@ fn pin(sql: &impl Sql, m: &Message, s: &Sample, filter: &str, now: u64) -> Resul
         Some([n, r]) => (n.as_u64().ok_or_else(corrupt)?, r.as_str()),
         _ => return Err(corrupt().into()),
     };
+    if filter == "planning" && root.is_some() {
+        return Err(conflict("recovery_required"));
+    }
     let expires = now
         .checked_add(60000)
         .filter(|n| *n <= MAX)

@@ -1,9 +1,27 @@
 use super::{participants::action, *};
+use gesta_iac::{
+    dispatch::{ResolutionMode, check_intent},
+    ownership::{CleanupPolicy, Disposition},
+    record::{RecordKey, Slot, Value, transport},
+    seal::Key,
+};
+
+fn field(value: &Json) -> Value {
+    match value {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Number(n) => Value::Uint(n.as_u64().unwrap()),
+        Json::String(s) => Value::Text(s.clone()),
+        Json::Array(items) => Value::Array(items.iter().map(field).collect()),
+        Json::Object(map) if map.len() == 1 && map.contains_key("$bytes") => {
+            Value::Bytes(transport::decode(map["$bytes"].as_str().unwrap()).unwrap())
+        }
+        Json::Object(map) => Value::Map(map.iter().map(|(k, v)| (k.clone(), field(v))).collect()),
+    }
+}
 
 impl Schedule {
     pub(super) fn approval(&mut self, path: &str, fixture: &Json) {
-        // Approved-intent decryption and provider re-diff belong to the engine.
-        // Bind the proposal's public coordinates to the actual admitted plan.
         let input = &fixture["input"];
         let p = &input["proposed"];
         let op = p["operation"].as_str().unwrap();
@@ -20,6 +38,40 @@ impl Schedule {
             "SELECT instance FROM v2_declarations WHERE status='published'",
         );
         assert_eq!(p["instance"], prior);
+        let intent = self.recover(
+            op,
+            "intent",
+            json!({"root":header["plan_root"],"dispatch":p["dispatch"]}),
+        );
+        assert_eq!(intent["entry"], *entry);
+        let frame = transport::decode(intent["record"].as_str().unwrap()).unwrap();
+        let stack: String = scalar(&self.store.index, "SELECT stack FROM v2_bindings");
+        let key = Key::parse("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8").unwrap();
+        let bound = RecordKey::new(
+            stack.parse().unwrap(),
+            serde_json::from_value(header["stage"].clone()).unwrap(),
+            "test-1",
+            &key,
+        )
+        .unwrap();
+        let slot = Slot::new(
+            "approved_intent",
+            serde_json::from_value(p["resource"].clone()).unwrap(),
+            None,
+        )
+        .unwrap();
+        let approved = bound.open(&frame, &slot).unwrap();
+        let proposed = field(p);
+        let mode = check_intent(&approved, proposed.map().unwrap()).unwrap();
+        assert_eq!(
+            mode,
+            if path == "approval/replace-update" {
+                ResolutionMode::Reduced
+            } else {
+                ResolutionMode::Satisfied
+            }
+        );
+        assert_eq!(fixture["expect"]["ok"], true);
         let wire = if path == "approval/replace-update" {
             "wire/reduce-update-resolve"
         } else {
@@ -29,7 +81,6 @@ impl Schedule {
         assert_eq!(resolve["plan_root"], header["plan_root"]);
         assert_eq!(resolve["resolution"]["action"], p["action"]);
         assert_eq!(resolve["resolution"]["instance"], prior);
-        self.boundaries.push(path.into());
     }
     pub(super) fn release_copy(&mut self, step: &Json, fixture: &Json) {
         let input = &fixture["input"];
@@ -77,16 +128,22 @@ impl Schedule {
         }
     }
     pub(super) fn protection(&mut self, path: &str, fixture: &Json) {
-        // No provider or engine is linked into gesta-state. Check the two
-        // visible copies and the absence of a SQL operation, not a policy reply.
         let owner = stored(
             &self.store.index,
             "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
         );
         let input = &fixture["input"];
-        if path == "registry/policy-protected-now" {
+        if path.starts_with("registry/") {
             assert_eq!(owner["instances"][1]["id"], input["instance"]);
+            let captured: CleanupPolicy =
+                serde_json::from_value(input["captured"].clone()).unwrap();
+            let disposition =
+                captured.disposition(serde_json::from_value(input["effective"].clone()).unwrap());
+            assert_eq!(json!(disposition), fixture["expect"]["ok"]);
+            self.cleanup = Some(disposition);
         } else {
+            assert_eq!(self.cleanup, Some(Disposition::Refuse));
+            assert_eq!(fixture["expect"]["error"], "protected");
             assert_eq!(owner["resource"], input["resource"]);
             assert_eq!(owner["stage"], input["stage"]);
             assert_eq!(self.grant["stage"], input["stage"]);
@@ -104,6 +161,5 @@ impl Schedule {
                 ));
             }
         }
-        self.boundaries.push(path.into());
     }
 }

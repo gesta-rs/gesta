@@ -1,6 +1,6 @@
 #![cfg(feature = "rusqlite")]
-//! Native SQL schedules with a deterministic external copy ledger. The transport
-//! does not run the engine, resolve named endpoints or contact cloud accounts.
+//! Native SQL schedules with a deterministic external copy ledger. Only the test
+//! driver opens sealed approvals. The store receives neither keys nor credentials.
 //! Unsupported engine steps are enumerated at the boundary, never default successes.
 
 #[path = "v2_scenarios/discovery.rs"]
@@ -91,6 +91,7 @@ struct Schedule {
     duplicate: Option<(String, Response)>,
     offline: Option<String>,
     cloud: provider::Cloud,
+    cleanup: Option<gesta_iac::ownership::Disposition>,
     boundaries: Vec<String>,
 }
 
@@ -283,9 +284,9 @@ impl Schedule {
             }
             path if path.starts_with("steps/discover-") => self.discover(path, &fixture),
             "approval/replace-update" | "approval/replace-noop" => self.approval(path, &fixture),
-            "registry/policy-protected-now" | "steps/protected-cleanup" => {
-                self.protection(path, &fixture)
-            }
+            "registry/policy-protected-now"
+            | "registry/policy-was-retained"
+            | "steps/protected-cleanup" => self.protection(path, &fixture),
             path if fixture["check"] == "admit_dispatch"
                 && path != "steps/reject-create-before-delete" =>
             {
@@ -295,13 +296,29 @@ impl Schedule {
                 assert!(self.offline.is_some());
                 self.boundaries.push(path.into());
             }
-            "steps/stale-client"
-            | "steps/replan"
-            | "steps/plan-dirty"
-            | "steps/publish-during-bind" => self.boundaries.push(path.into()),
-            "steps/plan-recovery"
-            | "steps/deploy-recovery"
-            | "steps/retry-not-proven"
+            "steps/plan-dirty" => {
+                let mut wire = case("wire/pin-before");
+                let pin = &mut wire["input"]["request"]["body"];
+                pin["revision"] = Json::Null;
+                pin["filter"] = json!("planning");
+                assert_eq!(self.grant["stage"], fixture["input"]["stage"]);
+                let req = self.command(&mut wire, &Json::Null);
+                assert_eq!(self.store.serve(&req), Response::json(409, expected));
+            }
+            "steps/deploy-recovery" => {
+                let grant: gesta_iac::registry::Grant =
+                    serde_json::from_value(self.grant.clone()).unwrap();
+                let id = serde_json::from_value(fixture["input"]["operation"].clone()).unwrap();
+                let error = grant
+                    .authorize(gesta_iac::registry::Action::Deploy, id, None, None)
+                    .unwrap_err();
+                assert_eq!(error, gesta_iac::registry::Error::RecoveryOnly);
+                assert_eq!(expected["error"], "recovery_only");
+            }
+            "steps/stale-client" | "steps/replan" | "steps/publish-during-bind" => {
+                self.boundaries.push(path.into())
+            }
+            "steps/retry-not-proven"
             | "steps/fail-not-proven"
             | "steps/gc-pinned"
             | "steps/gc-begin"
@@ -309,8 +326,7 @@ impl Schedule {
             | "steps/recover-ticket"
             | "steps/gc-replay"
             | "steps/gc-drain"
-            | "steps/retention-gc"
-            | "registry/policy-was-retained" => self.boundaries.push(path.into()),
+            | "steps/retention-gc" => self.boundaries.push(path.into()),
             _ => self.observe(path, &fixture),
         }
     }
@@ -338,6 +354,7 @@ fn execute(name: &str, complete: bool) {
         duplicate: None,
         offline: None,
         cloud: provider::Cloud::new(initial),
+        cleanup: None,
         boundaries: vec![],
     };
     for step in fixture["input"]["steps"].as_array().unwrap() {
@@ -408,7 +425,7 @@ fn first_deploy_race() {
 }
 #[test]
 fn delayed_registry() {
-    run("delayed-registry");
+    execute("delayed-registry", true);
 }
 #[test]
 fn delayed_confirmation() {
@@ -432,9 +449,9 @@ fn flip_crash() {
 }
 #[test]
 fn publication_ack_crash() {
-    run("publication-ack-crash");
+    execute("publication-ack-crash", true);
 }
 #[test]
 fn gate_reply_lost() {
-    run("gate-reply-lost");
+    execute("gate-reply-lost", true);
 }
