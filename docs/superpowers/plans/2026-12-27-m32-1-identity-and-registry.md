@@ -135,6 +135,9 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Prepare and publish partial checkpoints with the settled obligations
   and availability indexes. Preserve the deployment counter. Recover between
   ownership batches and retain failed and blocked work after capacity release.
+- [x] Return unavailable resource ids on each pinned page. Combine published
+  marks with the pinned dirty set. Check partial publication and a dirty
+  reader that outlives a successful replacement.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
