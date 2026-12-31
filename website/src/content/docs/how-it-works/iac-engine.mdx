@@ -162,6 +162,20 @@ confirmed resolution and the previous head. If every replacement was
 satisfied and nothing else changed, the swap advances the state and
 deployment revisions but keeps all roots and the dirty generation.
 
+## Outstanding work
+
+`Registry::record_obligations` takes the complete list in resource order.
+An `unknown` or `failed` entry names the dispatch. A `blocked` entry has no
+dispatch: the frozen plan must show a prerequisite that failed. A missing
+journal entry alone does not prove that the resource was blocked.
+
+The stage compares the phase, journal root and previous obligations root
+before replacing the list. After a lost reply or `stale_obligations`, read
+`dispatch_roots` again. Page `Registry::obligations` at `obligations_root`
+using `next` as the exclusive cursor. When recovery confirms an effect,
+record the new list against the new journal root. The old list stays
+readable until that write succeeds.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
