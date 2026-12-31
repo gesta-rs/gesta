@@ -59,6 +59,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let request = from_worker(req).await?;
     let token = env.secret(TOKEN_VAR).map(|s| s.to_string()).ok();
     let token = token.or_else(|| env.var(TOKEN_VAR).map(|v| v.to_string()).ok());
+    let route = if cfg!(feature = "v2-test-store") { gesta_state::front::route_v2 } else { route };
     let response = match route(&request, token.as_deref()) {
         Route::Respond(response) => response,
         Route::Index => forward(&stub(&env, INDEX_BINDING, INDEX_NAME)?, &request).await?,
@@ -277,7 +278,13 @@ impl DurableObject for StateIndex {
             fresh: &self.fresh,
             on: row_log(&self.env),
         };
-        transact(&self.state, faults, log, move |db| index::handle(db, &request))
+        transact(&self.state, faults, log, move |db| {
+            if cfg!(feature = "v2-test-store") {
+                gesta_state::v2::inventory(db, &request)
+            } else {
+                index::handle(db, &request)
+            }
+        })
     }
 }
 

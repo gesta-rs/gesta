@@ -17,6 +17,7 @@ use crate::{index, stage};
 /// An in-memory store. `Send`, so tests can share it across threads behind a mutex.
 pub struct Server {
     secret: String,
+    registered: bool,
     stages: RefCell<BTreeMap<String, Database>>,
     index: Database,
     /// A fixed clock, or the system's.
@@ -29,11 +30,17 @@ impl Server {
     pub fn new(secret: impl Into<String>) -> Self {
         Self {
             secret: secret.into(),
+            registered: false,
             stages: RefCell::new(BTreeMap::new()),
             index: Database::open(),
             now: Cell::new(None),
             config: stage::Config::default(),
         }
+    }
+
+    /// An isolated protocol 2 store. This server never accepts legacy requests.
+    pub fn new_v2(secret: impl Into<String>) -> Self {
+        Self { registered: true, ..Self::new(secret) }
     }
 
     /// Keep the version log as `config` says.
@@ -62,8 +69,12 @@ impl Server {
 
     /// Serve one request as the Worker would.
     pub fn serve(&self, request: &Request) -> Response {
+        let route = if self.registered { crate::front::route_v2 } else { route };
         match route(request, Some(&self.secret)) {
             Route::Respond(response) => response,
+            Route::Index if self.registered => {
+                self.index.run(|sql| crate::v2::inventory(sql, request))
+            }
             Route::Index => self.index.run(|sql| index::handle(sql, request)),
             Route::Stage { stack, stage, register } => {
                 if register {

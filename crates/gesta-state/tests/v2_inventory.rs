@@ -120,6 +120,45 @@ fn refused(db: &Db, req: &Request, code: &str) {
     assert_eq!(response.body, json!({"error": code}).to_string().as_bytes());
 }
 
+#[cfg(feature = "rusqlite")]
+#[test]
+fn the_front_checks_version_and_authentication_before_storage() {
+    use gesta_state::server::Server;
+    let server = Server::new_v2("test");
+    let send = |name: &str| {
+        let case = wire(name);
+        let mut req = request(&case);
+        if case["input"]["authenticated"] == true {
+            req = req.header("authorization", "Bearer test");
+        }
+        let response = server.serve(&req);
+        let expected = &case["expect"]["ok"];
+        assert_eq!(response.status, expected["status"].as_u64().unwrap() as u16, "{name}");
+        assert_eq!(response.body, serde_json::to_vec(&expected["body"]).unwrap(), "{name}");
+    };
+    for name in ["probe", "wrong-version", "anonymous", "empty"] {
+        send(name);
+    }
+    let init = request(&wire("bootstrap"));
+    assert_eq!(server.serve(&init).status, 401);
+    let auth = init.header("authorization", "Bearer test");
+    assert_eq!(server.serve(&auth.clone().header("Authorization", "Bearer test")).status, 401);
+    assert_eq!(server.serve(&auth.clone().header("gesta-state-protocol", "2")).status, 426);
+    for path in ["/v1/s/a/b/lease", "/v2/participants/bind", "/v2/stages/a/activate"] {
+        let mut forged = auth.clone();
+        forged.path = path.into();
+        assert_eq!(server.serve(&forged).status, 404);
+    }
+    send("empty");
+    for name in
+        ["bootstrap", "identity", "create-project", "binding-new", "binding-replay", "probe"]
+    {
+        send(name);
+    }
+    assert!(!server.has_storage("stage:00000000000000000000000000000005"));
+    assert_eq!(Server::new("test").serve(&auth).status, 426);
+}
+
 #[test]
 fn pristine_discovery_and_legacy_refusal_do_not_write() {
     let db = Db::new();

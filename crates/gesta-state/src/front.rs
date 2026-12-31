@@ -90,6 +90,36 @@ pub fn route(request: &Request, secret: Option<&str>) -> Route {
     }
 }
 
+/// Route only the isolated protocol 2 test store. Never fall back to lease-driven
+/// registration. The index resolves stage ids before any private stage call.
+pub fn route_v2(request: &Request, secret: Option<&str>) -> Route {
+    use serde_json::json;
+    let answer = |status, body| Route::Respond(Response::json(status, &body));
+    let path = request.path.as_str();
+    if request.method == Method::Get && path == "/v2/version" && request.query.is_empty() {
+        return answer(200, json!({"protocol":2}));
+    }
+    let unique = |key: &str| {
+        request.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key)).count() == 1
+    };
+    if !unique(PROTOCOL_HEADER) || request.header_value(PROTOCOL_HEADER) != Some("2") {
+        return answer(426, json!({"error":"protocol","protocol":2}));
+    }
+    if !unique("authorization") || !authorized(request, secret) {
+        return answer(401, json!({"error":"unauthorized"}));
+    }
+    match (request.method, path) {
+        (Method::Get, "/v2/identity" | "/v2/stages" | "/v2/lookup")
+        | (Method::Post, "/v2/initialize" | "/v2/projects" | "/v2/register") => Route::Index,
+        (Method::Get, path)
+            if path.strip_prefix("/v2/stages/").is_some_and(|id| !id.contains('/')) =>
+        {
+            Route::Index
+        }
+        _ => answer(404, json!({"error":"not_found"})),
+    }
+}
+
 /// Compare digests, so the time taken says nothing about the token's length or contents.
 fn authorized(request: &Request, secret: Option<&str>) -> bool {
     let (Some(secret), Some(given)) = (
