@@ -5,6 +5,8 @@
 
 #[path = "v2_scenarios/arbitration.rs"]
 mod arbitration;
+#[path = "v2_scenarios/decision_vectors.rs"]
+mod decision_vectors;
 #[path = "v2_scenarios/discovery.rs"]
 mod discovery;
 #[path = "v2_scenarios/evidence.rs"]

@@ -19,6 +19,15 @@ pub(super) struct Proof {
     candidate: Option<Candidate>,
     journal_root: Option<String>,
     applied: bool,
+    admission: Admission,
+    unresolved: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Admission {
+    Open,
+    Closed,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +66,8 @@ fn proof(sql: &impl Sql, header: &Json, manifest: Option<&Json>, applied: bool) 
         candidate,
         journal_root: header["journal_root"].as_str().map(str::to_owned),
         applied,
+        admission: Admission::Closed,
+        unresolved: 0,
     })
 }
 
@@ -68,7 +79,7 @@ pub(super) fn waiting(sql: &impl Sql, op: &str) -> Result<Option<Proof>> {
 }
 
 fn arbitrate(grant: &Grant, op: &str, proof: Proof) -> Response {
-    send(None, Action::Abort { grant: grant.clone(), operation: op.into(), proof })
+    send(None, Action::Abort { grant: grant.clone(), operation: op.into(), proof: Some(proof) })
 }
 
 // Every failed slot must have a matching definitive refusal resolution. An
@@ -235,9 +246,16 @@ pub(super) fn participant(
     sql: &impl Sql,
     grant: &Grant,
     op: &str,
-    p: &Proof,
+    proof_input: Option<&Proof>,
     stage: bool,
 ) -> Result<Response> {
+    let p = proof_input.ok_or_else(|| conflict("missing_proof"))?;
+    if p.admission != Admission::Closed {
+        return Err(conflict("not_frozen"));
+    }
+    if p.unresolved != 0 {
+        return Err(conflict("outcome_unknown"));
+    }
     if !stage {
         let locator = current(sql, &grant.fence)?.binding.locator;
         let snapshot = storage::snapshot(sql, &grant.fence.stage)?;
@@ -261,7 +279,7 @@ pub(super) fn participant(
         claim::copy::abort(sql, &p.stage, op, false)?;
         return Ok(send(
             Some(&locator),
-            Action::Abort { grant: grant.clone(), operation: op.into(), proof: p.clone() },
+            Action::Abort { grant: grant.clone(), operation: op.into(), proof: Some(p.clone()) },
         ));
     }
     let header = operation::load(sql, grant, op)?;

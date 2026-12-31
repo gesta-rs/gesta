@@ -202,7 +202,7 @@ enum Action {
     Work(work::Work),
     Result { stage: String, store: String, operation: String },
     Publication { grant: Grant, operation: String, step: publication::Step },
-    Abort { grant: Grant, operation: String, proof: abort::Proof },
+    Abort { grant: Grant, operation: String, proof: Option<abort::Proof> },
     ReleaseCapacity { grant: Grant, release: capacity::release::Release },
     Claim { grant: Grant, claim: claim::Claim },
     Replace { grant: Grant, proposal: claim::copy::Proposal },
@@ -300,8 +300,9 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
             })
         }
         (locator, Action::Abort { grant, operation, proof }) => {
-            authorize_step(sql, grant, locator.as_deref(), operation, now_ms)
-                .and_then(|()| abort::participant(sql, grant, operation, proof, locator.is_some()))
+            authorize_step(sql, grant, locator.as_deref(), operation, now_ms).and_then(|()| {
+                abort::participant(sql, grant, operation, proof.as_ref(), locator.is_some())
+            })
         }
         (locator, Action::ReleaseCapacity { grant, release }) => {
             authorize_step(sql, grant, locator.as_deref(), &release.operation, now_ms)

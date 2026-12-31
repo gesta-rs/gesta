@@ -2,9 +2,7 @@ use super::{participants::action, *};
 use gesta_state::v2::objects::digest;
 
 impl Schedule {
-    // Check both admission barriers against the frozen operation. A stale
-    // checkpoint request must not get the cached reply for the original one.
-    fn check_frozen(&mut self, checkpoint: &Json) {
+    pub(super) fn check_dispatch_frozen(&mut self, checkpoint: &Json) {
         let dispatch: String = scalar(
             &self.store.stage,
             "SELECT dispatch FROM v2_dispatches JOIN v2_operations USING(operation)",
@@ -17,7 +15,10 @@ impl Schedule {
             },
             "expect":{"error":"invalid_phase"}
         }));
+    }
 
+    fn check_frozen(&mut self, checkpoint: &Json) {
+        self.check_dispatch_frozen(checkpoint);
         let mut changed = case("wire/first-checkpoint");
         let body = &mut changed["input"]["request"]["body"];
         body["operation"] = checkpoint["operation"].clone();
@@ -76,6 +77,8 @@ impl Schedule {
         if abort {
             let absence = &message["proof"];
             assert_eq!(absence["applied"], false);
+            assert_eq!(absence["admission"], proof["admission"]);
+            assert_eq!(absence["unresolved"], 0);
             assert_eq!(absence["operation"], op);
             for field in coordinates {
                 assert_eq!(absence[field], proof[field]);
