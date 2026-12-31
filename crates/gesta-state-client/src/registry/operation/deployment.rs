@@ -11,6 +11,11 @@ fn request() -> Result<OperationId, Error> {
     OperationId::candidate().map_err(|_| Refusal::Io.into())
 }
 
+enum Target<'a> {
+    Create(&'a Providers, &'a Row),
+    Existing(&'a gesta_iac::registered::Batch<'a>),
+}
+
 impl Operation<'_> {
     /// Read one journal root, authenticate every settled dispatch and re-observe
     /// current ownership. Keep the returned bytes until publication is prepared.
@@ -146,6 +151,29 @@ impl Operation<'_> {
         journal: &VerifiedJournal<'_>,
         pending: Option<(&[u8], u64)>,
     ) -> Result<Outcome, Error> {
+        self.drive(Target::Create(providers, row), journal, pending).await
+    }
+
+    /// Verify the predecessor evidence and observe the exact copy before an
+    /// update, cleanup, deletion or replacement. `None` only observes an attempt.
+    pub async fn dispatch_existing(
+        &self,
+        batch: &gesta_iac::registered::Batch<'_>,
+        journal: &VerifiedJournal<'_>,
+        pending: Option<(&[u8], u64)>,
+    ) -> Result<Outcome, Error> {
+        if batch.predecessor().head != self.open.predecessor {
+            return Err(Error::InvalidObject);
+        }
+        self.drive(Target::Existing(batch), journal, pending).await
+    }
+
+    async fn drive(
+        &self,
+        target: Target<'_>,
+        journal: &VerifiedJournal<'_>,
+        pending: Option<(&[u8], u64)>,
+    ) -> Result<Outcome, Error> {
         let entry = journal.entry();
         if entry.stage != self.grant.stage || entry.operation != self.open.operation {
             return Err(Error::InvalidObject);
@@ -167,7 +195,14 @@ impl Operation<'_> {
                 refusal = self.start_dispatch(&mutation, id).await.err();
                 refusal.is_none()
             };
-            let result = journal.start_create(providers, row, permit).await;
+            let result = match target {
+                Target::Create(providers, row) => {
+                    journal.start_create(providers, row, permit).await
+                }
+                Target::Existing(batch) => {
+                    journal.dispatch_existing(batch, self.grant, Some(Box::pin(permit))).await
+                }
+            };
             if let Some(e) = refusal {
                 return Err(e);
             }
@@ -178,10 +213,17 @@ impl Operation<'_> {
             };
             let root = header.journal_root.ok_or(Error::NotAdmitted)?;
             self.recover_journal(&root, entry, request()?).await?;
-            journal.recover_create(providers, row).await?
+            match target {
+                Target::Create(providers, row) => journal.recover_create(providers, row).await?,
+                Target::Existing(batch) => {
+                    journal.dispatch_existing(batch, self.grant, None).await?
+                }
+            }
         };
         let outcome = match result.outcome.as_str() {
             "observed" => Outcome::Observed,
+            "deleted" => Outcome::Deleted,
+            "deleted_prior" => Outcome::DeletedPrior,
             "failed" => Outcome::Failed,
             "unknown" => Outcome::Unknown,
             _ => return Err(Error::JournalOutcome),
