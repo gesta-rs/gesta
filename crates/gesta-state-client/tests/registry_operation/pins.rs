@@ -37,6 +37,19 @@ async fn historical_pin_reaches_only_its_published_resources_until_release() {
     let head = current.head(1000).await.unwrap();
     assert_eq!((head.revision, head.ownership_epoch), (1, 1));
     let root = head.roots.resources.unwrap();
+    for path in [
+        format!("planning/declarations/{}", row.resource()),
+        format!("planning/ownership/{}", head.roots.ownership.unwrap()),
+        format!("planning/evidence_index/{}", head.roots.evidence.unwrap()),
+    ] {
+        let req = Request::new(Method::Get, format!("/v2/stages/{}/{path}", grant.stage))
+            .query("pin", current.snapshot().id)
+            .header("authorization", "Bearer test")
+            .header(PROTOCOL_HEADER, "2");
+        let response = conn.server.serve(&req);
+        assert_eq!(response.status, 409);
+        assert!(String::from_utf8_lossy(&response.body).contains("not_reachable"));
+    }
     let ResourcePage::Leaf { entries } = current.page(&root, 1000).await.unwrap() else { panic!() };
     let [entry] = entries.as_slice() else { panic!() };
     assert_eq!(entry.key, row.resource());

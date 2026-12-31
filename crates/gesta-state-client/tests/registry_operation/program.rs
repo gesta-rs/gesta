@@ -305,5 +305,47 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         assert_eq!(account.0.borrow().get(current["lookup"].bytes().unwrap()), Some(&attrs));
     }
     pin.release(request(2065)).await.unwrap();
+    let sampled = client.planning_sample(&binding, 1, &now).await.unwrap();
+    let (next, _) =
+        sampled.snapshot(&key).unwrap().plan(&stack, &providers, BTreeMap::new()).unwrap();
+    let read = |id: &str| sampled.read(id);
+    let source = PinnedWriter {
+        grant: &grant,
+        key: &key,
+        bindings: &bindings,
+        pin: sampled.pin(),
+        head: sampled.head(),
+        read: &read,
+    };
+    let unchanged = next
+        .compile_pinned(
+            &source,
+            sampled.snapshot(&key).unwrap(),
+            OperationId::candidate().unwrap(),
+            |_| panic!("no new copy"),
+        )
+        .unwrap();
+    assert!(unchanged.approvals().order().is_empty());
+    let mut update = Stack::new(binding.address().clone());
+    update.add("mail", Queue { delay: 4 });
+    update.add("retry", Queue { delay: 8 });
+    let (next, _) =
+        sampled.snapshot(&key).unwrap().plan(&update, &providers, BTreeMap::new()).unwrap();
+    let batch = next
+        .compile_pinned(
+            &source,
+            sampled.snapshot(&key).unwrap(),
+            OperationId::candidate().unwrap(),
+            |d| {
+                Ok(Quote {
+                    lookup: d.pinned.unwrap().to_vec(),
+                    outcome_bytes: 8192,
+                    locator_bytes: 256,
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(batch.approvals().order().len(), 1);
+    assert!(batch.declarations().is_empty());
     client.release(&grant, request(2066)).await.unwrap();
 }

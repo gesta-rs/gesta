@@ -15,6 +15,9 @@ use gesta_state::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+mod planning;
+pub use planning::PlanningSample;
+
 const PIN_MS: u64 = 60_000;
 const PAGE_BYTES: usize = 65_536;
 
@@ -87,10 +90,23 @@ impl RegistryClient {
         clock_ms: impl FnOnce() -> u64,
         request: OperationId,
     ) -> Result<ResourcePin<'_>, Error> {
+        self.pin(binding, revision, id, clock_ms, request, "resources").await
+    }
+
+    async fn pin(
+        &self,
+        binding: &StageBinding,
+        revision: u64,
+        id: PinId,
+        clock_ms: impl FnOnce() -> u64,
+        request: OperationId,
+        filter: &str,
+    ) -> Result<ResourcePin<'_>, Error> {
         #[derive(Deserialize)]
         #[serde(tag = "filter", rename_all = "snake_case")]
         enum Filter {
             Resources(ReadPin),
+            Planning(ReadPin),
         }
         self.check_store(binding.store())?;
         if revision > MAX_COUNTER {
@@ -100,9 +116,12 @@ impl RegistryClient {
             binding.stage(),
             "",
             request,
-            json!({"id":id,"filter":"resources","revision":revision}),
+            json!({"id":id,"filter":filter,"revision":revision}),
         );
-        let Filter::Resources(snapshot) = self.request(req).await?;
+        let snapshot = match (filter, self.request(req).await?) {
+            ("resources", Filter::Resources(pin)) | ("planning", Filter::Planning(pin)) => pin,
+            _ => return Err(Error::InvalidResponse),
+        };
         let now_ms = clock_ms();
         if snapshot.stage != binding.stage()
             || snapshot.id != id
@@ -143,6 +162,7 @@ impl ResourcePin<'_> {
 
     async fn object<T: DeserializeOwned>(
         &self,
+        kind: &str,
         id: &str,
         limit: usize,
         now_ms: u64,
@@ -156,7 +176,7 @@ impl ResourcePin<'_> {
             dirty: Dirty,
             page: Value,
         }
-        let bytes = self.client.request_body(self.read("pages", id, now_ms)?).await?;
+        let bytes = self.client.request_body(self.read(kind, id, now_ms)?).await?;
         if bytes.len() > limit + 512 {
             return Err(Error::InvalidResponse);
         }
@@ -177,7 +197,7 @@ impl ResourcePin<'_> {
     }
 
     pub async fn head(&self, now_ms: u64) -> Result<Head, Error> {
-        let head: Head = self.object(&self.snapshot.head, 4096, now_ms).await?;
+        let head: Head = self.object("pages", &self.snapshot.head, 4096, now_ms).await?;
         if head.stage != self.snapshot.stage
             || head.revision != self.snapshot.revision
             || head.ownership_epoch != self.snapshot.ownership_epoch
@@ -193,7 +213,7 @@ impl ResourcePin<'_> {
     }
 
     pub async fn page(&self, id: &str, now_ms: u64) -> Result<ResourcePage, Error> {
-        let page = self.object(id, PAGE_BYTES, now_ms).await?;
+        let page = self.object("pages", id, PAGE_BYTES, now_ms).await?;
         let valid = match &page {
             ResourcePage::Leaf { entries } => {
                 (1..=256).contains(&entries.len())
@@ -215,6 +235,9 @@ impl ResourcePin<'_> {
     /// Retrieve the exact stored frame for a resource slot. Authentication of sealed
     /// record contents still belongs to the engine.
     pub async fn version(&self, slot: &Version, now_ms: u64) -> Result<Vec<u8>, Error> {
+        self.payload("versions", slot, now_ms).await
+    }
+    async fn payload(&self, kind: &str, slot: &Version, now_ms: u64) -> Result<Vec<u8>, Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Payload<'a> {
@@ -224,7 +247,7 @@ impl ResourcePin<'_> {
         if !valid_slot(slot) {
             return Err(Refusal::BadRequest.into());
         }
-        let body = self.client.request_body(self.read("versions", &slot.version, now_ms)?).await?;
+        let body = self.client.request_body(self.read(kind, &slot.version, now_ms)?).await?;
         let payload: Payload<'_> =
             serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
         if payload.revision != self.snapshot.revision

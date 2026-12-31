@@ -26,11 +26,12 @@ struct Release {
 }
 #[derive(Debug, Serialize, Deserialize)]
 enum Read {
-    Pin(Sample),
+    Pin(Sample, String),
+    Declaration { sample: Sample, resource: String, owner: Option<Json> },
     Check(Sample),
     Activate(Sample),
     Release,
-    Object { version: bool, digest: String },
+    Object { kind: String, digest: String },
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Message {
@@ -51,7 +52,11 @@ pub(super) fn route(req: &Request) -> Option<(&str, &str)> {
     let (stage, path) = req.path.strip_prefix("/v2/stages/")?.split_once('/')?;
     match req.method {
         Method::Post if matches!(path, "pins" | "pins/release") => Some((stage, path)),
-        Method::Get if path.starts_with("pages/") || path.starts_with("versions/") => {
+        Method::Get
+            if path.starts_with("pages/")
+                || path.starts_with("versions/")
+                || path.starts_with("planning/") =>
+        {
             Some((stage, path))
         }
         _ => None,
@@ -81,20 +86,38 @@ pub(super) fn begin(sql: &impl Sql, stage: &str, path: &str, req: &Request) -> R
         }
         if path == "pins" {
             let c: Create = registry::parse(req)?;
-            if c.filter != "resources" || c.revision > MAX {
+            if !matches!(c.filter.as_str(), "resources" | "planning") || c.revision > MAX {
                 return Err(bad_request());
             }
-            (c.id, c.revision, Read::Pin(sample(sql, &resolved)?))
+            (c.id, c.revision, Read::Pin(sample(sql, &resolved)?, c.filter))
         } else {
             (registry::parse::<Release>(req)?.id, 0, Read::Release)
         }
     } else {
         let [(key, id)] = req.query.as_slice() else { return Err(bad_request()) };
-        let (kind, digest) = path.split_once('/').ok_or_else(bad_request)?;
-        if key != "pin" || !req.body.is_empty() || !recovery::valid(digest, 64) {
+        let (kind, digest) = path.rsplit_once('/').ok_or_else(bad_request)?;
+        if key != "pin" || !req.body.is_empty() {
             return Err(bad_request());
         }
-        (id.clone(), 0, Read::Object { version: kind == "versions", digest: digest.into() })
+        let read = match kind {
+            "planning/declarations" if work::valid(digest) => Read::Declaration {
+                sample: sample(sql, &resolved)?,
+                resource: digest.into(),
+                owner: shadow::current_owner(sql, stage, digest)?,
+            },
+            "pages"
+            | "versions"
+            | "planning/ownership"
+            | "planning/availability"
+            | "planning/evidence_index"
+            | "planning/evidence"
+                if recovery::valid(digest, 64) =>
+            {
+                Read::Object { kind: kind.into(), digest: digest.into() }
+            }
+            _ => return Err(bad_request()),
+        };
+        (id.clone(), 0, read)
     };
     if !work::valid(&id) {
         return Err(bad_request());
@@ -127,7 +150,7 @@ impl Message {
 fn head(sql: &impl Sql, stage: &str, id: &Json) -> Result<Json> {
     recovery::predecessor(sql, &json!({"stage":stage,"predecessor_head":id}))
 }
-fn pin(sql: &impl Sql, m: &Message, s: &Sample, now: u64) -> Result<Response> {
+fn pin(sql: &impl Sql, m: &Message, s: &Sample, filter: &str, now: u64) -> Result<Response> {
     let stage = &m.stage;
     let key = Value::text(stage);
     let count = sql.query(
@@ -161,7 +184,7 @@ fn pin(sql: &impl Sql, m: &Message, s: &Sample, now: u64) -> Result<Response> {
         .filter(|n| *n <= MAX)
         .ok_or_else(|| conflict("counter_exhausted"))?;
     let p = json!({
-        "filter":"resources","stage":stage,"id":m.id,"revision":m.revision,
+        "filter":filter,"stage":stage,"id":m.id,"revision":m.revision,
         "head":id,"availability":h.pointer("/roots/availability").ok_or_else(corrupt)?,
         "ownership_epoch":s.epoch,"gate_sequence":s.sequence,
         "dirty":{"generation":generation,"root":root},"expires_ms":expires
@@ -201,7 +224,7 @@ pub(super) fn step(
         .pop()
     else {
         return match &m.read {
-            Read::Pin(s) => pin(sql, m, s, now),
+            Read::Pin(s, filter) => pin(sql, m, s, filter, now),
             _ => Err(restart()),
         };
     };
@@ -221,54 +244,104 @@ pub(super) fn step(
     let p: Json = storage::decode(pin)?;
     let live = active.as_u64() == Some(1);
     match &m.read {
-        Read::Pin(s) | Read::Activate(s)
+        Read::Pin(_, filter) if p.get("filter").and_then(Json::as_str) != Some(filter) => {
+            Err(restart())
+        }
+        Read::Pin(s, _) | Read::Activate(s)
             if p.get("revision").and_then(Json::as_u64) == Some(m.revision) =>
         {
             if !live {
                 if storage::decode::<Sample>(sample)? != *s {
                     return Err(restart());
                 }
-                if matches!(m.read, Read::Pin(_)) {
+                if matches!(m.read, Read::Pin(..)) {
                     return Ok(m.forward(None, Read::Check(s.clone())));
                 }
                 sql.exec("UPDATE v2_read_pins SET active=1 WHERE stage=?1 AND id=?2", &key)?;
             }
             Ok(Response::json(200, &p))
         }
-        Read::Object { version, digest } if live => object(sql, &m.stage, &p, digest, *version),
+        Read::Object { kind, digest } if live => object(sql, &m.stage, &p, digest, kind),
+        Read::Declaration { sample: current, resource, owner } if live => {
+            if p.get("filter").and_then(Json::as_str) != Some("planning") {
+                return Err(conflict("not_reachable"));
+            }
+            // Owner and declaration are current projections. Never combine
+            // either with a pin from before an intervening publication.
+            let pinned = p.get("head").ok_or_else(corrupt)?;
+            if storage::decode::<Sample>(sample)? != *current
+                || pinned != &storage::snapshot(sql, &m.stage)?.head
+            {
+                return Err(restart());
+            }
+            let owner = owner.as_ref().ok_or_else(|| conflict("not_reachable"))?;
+            let h = head(sql, &m.stage, pinned)?;
+            let root = h.pointer("/roots/ownership").and_then(Json::as_str).ok_or_else(restart)?;
+            let entry = Objects::open(sql, &m.stage)?
+                .entry("ownership", root, resource)?
+                .ok_or_else(restart)?;
+            if entry.get("value").ok_or_else(corrupt)?
+                != owner.get("owner_generation").ok_or_else(corrupt)?
+            {
+                return Err(restart());
+            }
+            let row=sql.query("SELECT operation,instance,parent,token,name FROM v2_declarations WHERE resource=?1 AND status='published'",&[Value::text(resource)])?.pop().ok_or_else(restart)?;
+            let [
+                Value::Text(op),
+                Value::Text(instance),
+                Value::Text(parent),
+                Value::Text(token),
+                Value::Text(name),
+            ] = row.as_slice()
+            else {
+                return Err(corrupt().into());
+            };
+            let declaration = json!({"instance":instance,"operation":op,"resource":resource,"status":"published","key":{"stage":m.stage,"type":token,"name":name,"parent":(!parent.is_empty()).then_some(parent)}});
+            Ok(Response::json(200, &json!({"head":pinned,"declaration":declaration,"owner":owner})))
+        }
         _ => Err(restart()),
     }
 }
 
-fn object(sql: &impl Sql, stage: &str, p: &Json, digest: &str, version: bool) -> Result<Response> {
+fn object(sql: &impl Sql, stage: &str, p: &Json, digest: &str, kind: &str) -> Result<Response> {
+    if kind.starts_with("planning/") && p.get("filter").and_then(Json::as_str) != Some("planning") {
+        return Err(conflict("not_reachable"));
+    }
+    let (path, index, version) = match kind {
+        "pages" => ("/roots/resources", "resources", None),
+        "versions" => ("/roots/resources", "resources", Some("resource")),
+        "planning/evidence_index" => ("/roots/evidence", "evidence_index", None),
+        "planning/evidence" => ("/roots/evidence", "evidence_index", Some("evidence")),
+        "planning/ownership" => ("/roots/ownership", "ownership", None),
+        "planning/availability" => ("/roots/availability", "availability", None),
+        _ => return Err(bad_request()),
+    };
     let id = p.get("head").ok_or_else(corrupt)?;
     let revision = p.get("revision").ok_or_else(corrupt)?;
     let h = head(sql, stage, id)?;
-    let body = if !version && id == digest {
+    let body = if kind == "pages" && id == digest {
         h
     } else {
-        let root = h
-            .pointer("/roots/resources")
-            .and_then(Json::as_str)
-            .ok_or_else(|| conflict("not_reachable"))?;
+        let root =
+            h.pointer(path).and_then(Json::as_str).ok_or_else(|| conflict("not_reachable"))?;
         let objects = Objects::open(sql, stage)?;
-        // Reverse edges are indexed. Walk only resource pages, never across
+        // Reverse edges are indexed. Walk only the selected index, never across
         // another role that happened to admit the same bytes.
         let reachable=sql.query("WITH RECURSIVE path(id) AS (
-            SELECT ?2 WHERE ?3=0 UNION SELECT page FROM v2_object_paths WHERE ?3=1 AND stage=?1 AND kind='resources' AND child IS NULL AND json_extract(CAST(entry AS TEXT),'$.value.version')=?2
-            UNION SELECT e.page FROM path p JOIN v2_object_paths e ON e.stage=?1 AND e.kind='resources' AND e.child=p.id
-        ) SELECT 1 FROM path WHERE id=?4 LIMIT 1",&[Value::text(stage),Value::text(digest),Value::int(u64::from(version)),Value::text(root)])?;
+            SELECT ?2 WHERE ?3=0 UNION SELECT page FROM v2_object_paths WHERE ?3=1 AND stage=?1 AND kind=?5 AND child IS NULL AND json_extract(CAST(entry AS TEXT),'$.value.version')=?2
+            UNION SELECT e.page FROM path p JOIN v2_object_paths e ON e.stage=?1 AND e.kind=?5 AND e.child=p.id
+        ) SELECT 1 FROM path WHERE id=?4 LIMIT 1",&[Value::text(stage),Value::text(digest),Value::int(u64::from(version.is_some())),Value::text(root),Value::text(index)])?;
         if reachable.is_empty() {
             return Err(conflict("not_reachable"));
         }
-        if version {
-            let bytes = objects.get("resource", digest)?;
+        if let Some(role) = version {
+            let bytes = objects.get(role, digest)?;
             return Ok(Response::json(
                 200,
                 &json!({"revision":revision,"bytes":URL_SAFE_NO_PAD.encode(bytes)}),
             ));
         }
-        serde_json::from_slice(&objects.get("resources", digest)?).map_err(|_| corrupt())?
+        serde_json::from_slice(&objects.get(index, digest)?).map_err(|_| corrupt())?
     };
     Ok(Response::json(
         200,
