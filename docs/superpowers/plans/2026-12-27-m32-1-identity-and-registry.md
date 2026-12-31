@@ -337,7 +337,7 @@ to the external engine repository. Check for intervening changes before implemen
   whole `Server::serve` under a shared mutex. Expose deterministic before/after barriers and
   an explicit queue for requests and replies. Hold, drop, duplicate and reorder messages.
   Restart coordinators without resetting either database. Use fixed clocks and seeded ids.
-- [ ] Exercise two recovery clients after the head install but before owner acknowledgement.
+- [x] Exercise two recovery clients after the head install but before owner acknowledgement.
   Assert coherent historical reads or refusal while fenced, then convergence after faults
   stop. An indefinite refusal is not recovery for a known outcome.
 - [x] Extend the client and Cloudflare selector suites in each crate's `tests/registry.rs`
@@ -403,3 +403,45 @@ cargo clippy -p gesta-state -p gesta-state-worker --target wasm32-unknown-unknow
 - [ ] Update rustdoc and generated references for any exposed contract. Record release versions,
   fixture revisions, enabled paths, refusal cases, crash counts, mutations and outstanding limits
   in the phase verification record. Review the phase PR independently. Keep M32 open.
+
+## Phase verification record (open)
+
+Fixture v9, manifest SHA-256 `31a3ac73575215f9f51b3d734c42977a015072e5f2d637ef935fa582c3aca248`.
+The independent validator classified 2,121 steps. SQL ran 65 schedules: 24 compared
+complete results. Of the other 41, 31 stop at a provider boundary, eight at an engine
+or authority boundary and two reconstruct a decision without the original manifest
+bytes. These do not prove end-to-end recovery.
+
+The named and URL race (`274141e266`) observed one queue POST and a no-op replan.
+The test uses a queue adapter. It checks the refund, not the absence of every orphan
+reservation. `two_recovery_clients_race_between_head_install_and_owner_ack` (`f42a22f8e2`)
+delayed stale writes, lost the promotion reply and checked released capacity and resource
+bytes. At `2e381eaa77`, 128 SQL and 23 client checks passed. The same Rust program passed
+eleven revisions under local workerd, including both replacement orders, retention,
+reductions to update and no-op, and refusal of a stale preview.
+
+### Mutation evidence
+
+Each row names a test that failed with the guard removed and passed after restoration.
+A refusal test proves the boundary it reached, not a downstream provider effect.
+
+| Guard | Test | Observation without the guard |
+|---|---|---|
+| Parent matching | `a_reordered_evaluation_matches_the_pinned_tree_not_slots_or_root_names` | Root 3 matched instead of child 2. |
+| Bootstrap uniqueness | `concurrent_initializers_publish_one_identity_and_its_receipt` | Two identities won. |
+| Receipt replay | `v9_registration_replays_before_preconditions_and_reuses_the_stack` | Retry failed with `StaleMembership`. |
+| Capacity | `replacement::delete_first_must_cover_both_outcomes_before_reserving` | Admission succeeded without funding both calls. The test stops before dispatch. |
+| Dirty producer | `program::partial_deployments_keep_proven_effects_and_refusals_separate` | The failed producer was absent from the unavailable set. The test does not read an output. |
+| Reclamation pin | `replacement::delete_first_requires_deleted_prior_even_after_takeover` | Cleanup issued a release ticket while the pin was live. |
+| Binding generation | `admission_requires_an_existing_stage_and_current_permits` | A stale binding acquired a grant. |
+| Decision fence | `recovery_cannot_abort_a_committed_retention_decision` | Removing both decision and gate checks admitted abort. Either fence alone blocked it. |
+| Read pin | `a_reader_is_not_live_until_the_registry_rechecks_its_sample` | A revision 0 pin read revision 1. |
+| Lease fencing | `a_delayed_local_swap_cannot_publish_after_takeover` | The delayed swap succeeded. |
+| Manifest binding | `a_delayed_local_swap_cannot_publish_after_takeover` | Swap accepted a digest for a substituted head. It did not install substituted bytes. |
+| Recovery mode | `abort_replays_lost_retirement_and_promotes_only_after_both_refunds` | A new opening succeeded before promotion confirmation. |
+| Pin reachability | `a_reader_is_not_live_until_the_registry_rechecks_its_sample` | A revision 0 pin fetched revision 1 resources. |
+| Immutable receipt | `registration_replay_ignores_a_renamed_or_retired_live_binding` | Replay used the live binding. The earlier round-trip tests missed this mutation. |
+| Dispatch identity | `deleting_the_prior_does_not_authorize_an_unjournaled_creation` | Creation reused the delete result. |
+| Prepared checkpoint | `recovery_cannot_checkpoint_a_pending_dispatch` | Freeze accepted a pending call. |
+| Dirty generation | `pins_on_the_same_head_keep_their_own_dirty_generation` | An older pin reported generation 1 rather than 0. |
+| Edge-release ticket | `cleanup_crash_preserves_the_shared_branch_and_its_payload` | Replaying an edge removed a shared object. |
