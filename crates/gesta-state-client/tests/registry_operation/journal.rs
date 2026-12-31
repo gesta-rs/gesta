@@ -259,15 +259,31 @@ async fn recovery_verifies_prepared_commitments_and_evidence() {
         apply(&conn, &grant, name);
     }
     conn.server.set_now(grant.expires_ms);
+    let mut project = body("create-project");
+    project["expected_membership_generation"] = json!(3);
+    project["project"] = json!(format!("{:032x}", 9312));
+    project["name"] = json!("other");
+    let path = &case("create-project")["input"]["request"]["path"];
+    let registration = Request::new(Method::Post, path.as_str().unwrap())
+        .header("authorization", "Bearer test")
+        .header(PROTOCOL_HEADER, "2")
+        .header(REQUEST_HEADER, request(9313).to_string())
+        .json(&project);
+    assert_eq!(conn.server.serve(&registration).status, 200);
     let fresh = RegistryClient::connect(conn.clone(), "test", Some(grant.store)).await.unwrap();
+    let mut takeover = body("takeover");
+    takeover["membership_generation"] = json!(4);
     let next = fresh
-        .acquire(grant.stage, &serde_json::from_value(body("takeover")).unwrap(), id("takeover"))
+        .acquire(grant.stage, &serde_json::from_value(takeover).unwrap(), id("takeover"))
         .await
         .unwrap();
     let recovered = fresh.pending_open(&next, request(9202)).await.unwrap();
     assert_eq!(recovered, open);
     let op = fresh.operation(next.stage, &next, &recovered).unwrap();
     let Header::Charged(h) = op.recover_header(request(9203)).await.unwrap() else { panic!() };
+    assert_eq!((h.membership_generation, next.membership_generation), (3, 4));
+    conn.corrupt.set(Some(|r| r["membership_generation"] = json!(4)));
+    assert_eq!(op.recover_header(request(9314)).await.unwrap_err(), Error::InvalidResponse);
     assert_eq!(
         op.prepared_manifest(&"a".repeat(64), request(9204)).await.unwrap_err(),
         Error::NotReachable

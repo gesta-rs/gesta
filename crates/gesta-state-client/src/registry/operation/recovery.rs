@@ -228,7 +228,7 @@ impl Operation<'_> {
                     || h.operation != self.open.operation
                     || h.binding_generation != self.grant.binding_generation
                     || h.graph_generation != self.grant.graph_generation
-                    || h.membership_generation != self.grant.membership_generation
+                    || !self.valid_membership(h.membership_generation)
                     || h.ownership_epoch > MAX_COUNTER
                     || h.dirty.generation > MAX_COUNTER
                     || h.predecessor_head != self.open.predecessor
@@ -256,6 +256,13 @@ impl Operation<'_> {
                     return Err(Error::InvalidResponse);
                 }
             }
+        }
+        let generation = match header {
+            Header::Opening(h) => h.membership_generation,
+            Header::Charged(h) => h.membership_generation,
+        };
+        if *self.opening_membership.get_or_init(|| generation) != generation {
+            return Err(Error::InvalidResponse);
         }
         Ok(())
     }

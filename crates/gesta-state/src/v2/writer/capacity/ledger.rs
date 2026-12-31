@@ -24,7 +24,7 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_capacity (
         store TEXT NOT NULL, stage TEXT NOT NULL, operation TEXT NOT NULL,
-        reservation TEXT NOT NULL, quote BLOB NOT NULL, summary BLOB,
+        reservation TEXT NOT NULL, quote BLOB NOT NULL, summary BLOB, membership_generation INTEGER NOT NULL,
         remaining INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(store, stage, operation),
         UNIQUE(store, reservation)
     )",
@@ -36,6 +36,7 @@ pub(super) fn schema(sql: &impl Sql) -> Result<()> {
 pub(super) struct Debit {
     pub quote: Quote,
     pub summary: Option<Summary>,
+    pub membership_generation: u64,
 }
 
 impl Debit {
@@ -60,14 +61,15 @@ impl Debit {
 
 pub(super) fn load(sql: &impl Sql, grant: &Grant, operation: &str) -> Result<Option<Debit>> {
     let rows = sql.query(
-        "SELECT quote, summary FROM v2_capacity
+        "SELECT quote, summary, membership_generation FROM v2_capacity
         WHERE store=?1 AND stage=?2 AND operation=?3",
         &[Value::text(&grant.fence.store), Value::text(&grant.fence.stage), Value::text(operation)],
     )?;
     let Some(row) = rows.first() else { return Ok(None) };
-    let [quote, summary] = row.as_slice() else { return Err(corrupt().into()) };
+    let [quote, summary, generation] = row.as_slice() else { return Err(corrupt().into()) };
     Ok(Some(Debit {
         quote: decode(quote)?,
+        membership_generation: generation.as_u64().ok_or_else(corrupt)?,
         summary: if *summary == Value::Null { None } else { Some(decode(summary)?) },
     }))
 }
@@ -109,10 +111,11 @@ pub(super) fn debit(
         id,
         encode(quote)?,
         Value::int(remaining),
+        Value::int(grant.fence.membership_generation),
     ];
     sql.exec(
-        "INSERT INTO v2_capacity(store, stage, operation, reservation, quote, remaining)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO v2_capacity(store, stage, operation, reservation, quote, remaining, membership_generation)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         &args,
     )?;
     if sql

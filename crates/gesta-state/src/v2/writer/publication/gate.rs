@@ -108,11 +108,11 @@ pub(super) fn choose(
         {
             return Err(conflict("aborting"));
         }
-        capacity::require_admitted(sql, grant, op)?;
+        let membership = capacity::require_admitted(sql, grant, op)?;
         let snapshot = storage::snapshot(sql, stage)?;
         if m["stage"] != *stage
             || m["operation"] != op
-            || m["membership_generation"] != grant.fence.membership_generation
+            || m["membership_generation"] != membership
             || m["ownership_epoch"] != snapshot.ownership_epoch
             || snapshot.pending.as_deref().is_some_and(|pending| pending != op)
             || m["delta_root"].is_null()

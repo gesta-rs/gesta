@@ -29,6 +29,7 @@ pub struct Operation<'a> {
     client: &'a RegistryClient,
     grant: &'a Grant,
     open: &'a Open,
+    opening_membership: std::sync::OnceLock<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,7 +134,7 @@ impl RegistryClient {
         if grant.operation.is_some_and(|op| op != open.operation) {
             return Err(Refusal::RecoveryOnly.into());
         }
-        Ok(Operation { client: self, grant, open })
+        Ok(Operation { client: self, grant, open, opening_membership: Default::default() })
     }
 }
 
@@ -179,12 +180,21 @@ impl Operation<'_> {
         Ok(reply)
     }
 
+    fn valid_membership(&self, generation: u64) -> bool {
+        if let Some(pinned) = self.opening_membership.get() {
+            return generation == *pinned;
+        }
+        generation == self.grant.membership_generation
+            || (self.grant.operation == Some(self.open.operation)
+                && (1..self.grant.membership_generation).contains(&generation))
+    }
+
     fn check_opening(&self, reply: &Opening) -> Result<(), Error> {
         self.client.check_store(reply.store)?;
         if reply.stage != self.grant.stage
             || reply.operation != self.open.operation
             || reply.binding_generation != self.grant.binding_generation
-            || reply.membership_generation != self.grant.membership_generation
+            || !self.valid_membership(reply.membership_generation)
             || reply.graph_generation != self.grant.graph_generation
             || reply.ownership_epoch > MAX_COUNTER
             || reply.dirty.generation > MAX_COUNTER

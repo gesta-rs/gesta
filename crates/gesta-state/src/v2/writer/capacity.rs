@@ -380,11 +380,23 @@ pub(super) fn journal_limit(sql: &impl Sql, grant: &Grant, op: &str) -> Result<u
     Ok(debit.quote.bounds.provider_outcomes)
 }
 
-pub(super) fn require_admitted(sql: &impl Sql, grant: &Grant, op: &str) -> Result<()> {
+/// Return the membership pinned before plan freeze, not the successor's
+/// current membership. A recovery-only writer can finish a partial charge
+/// but cannot freeze a plan, so that charge cannot authorize a decision.
+pub(super) fn require_admitted(sql: &impl Sql, grant: &Grant, op: &str) -> Result<u64> {
     if release::released(sql, grant, op)? {
         return Err(conflict("released"));
     }
     let debit = ledger::load(sql, grant, op)?.ok_or_else(|| conflict("missing_charge"))?;
     let summary = debit.summary.as_ref().ok_or_else(|| conflict("bounds_pending"))?;
-    debit.check_summary(grant, summary)
+    debit.check_summary(grant, summary)?;
+    let membership = debit.membership_generation;
+    if membership == 0
+        || membership > grant.fence.membership_generation
+        || (membership != grant.fence.membership_generation
+            && (grant.mode != Mode::RecoveryOnly || grant.operation.as_deref() != Some(op)))
+    {
+        return Err(conflict("stale_membership"));
+    }
+    Ok(membership)
 }

@@ -249,13 +249,14 @@ pub(super) fn participant(
         }
         if p.operation != op
             || p.stage != grant.fence.stage
-            || p.membership_generation != grant.fence.membership_generation
             || p.ownership_epoch != snapshot.ownership_epoch
             || snapshot.pending.as_deref().is_some_and(|prior| prior != op)
         {
             return Err(conflict("stale_owner"));
         }
-        capacity::require_admitted(sql, grant, op)?;
+        if p.membership_generation != capacity::require_admitted(sql, grant, op)? {
+            return Err(conflict("stale_owner"));
+        }
         publication::choose_abort(sql, &p.stage, op, p)?;
         claim::copy::abort(sql, &p.stage, op, false)?;
         return Ok(send(

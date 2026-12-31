@@ -147,6 +147,79 @@ fn change(mut req: Request, id: u64, edit: impl FnOnce(&mut Json)) -> Request {
     req.json(&body)
 }
 
+fn advance_membership(server: &Server) -> Json {
+    let project = change(request("create-project", None), 17001, |body| {
+        body["expected_membership_generation"] = json!(3);
+        body["project"] = json!(format!("{:032x}", 17002));
+        body["name"] = json!("other");
+    });
+    let register = change(request("binding-new", None), 17003, |body| {
+        body["expected_membership_generation"] = json!(4);
+        body["stage"] = json!(format!("{:032x}", 17004));
+        body["stage_name"] = json!("test");
+    });
+    denied(server.serve(&project), "lease_busy");
+    server.set_now(61000);
+    assert_eq!(ok(server, &project)["membership_generation"], 4);
+    assert_eq!(ok(server, &register)["registered_at"], 5);
+    denied(server.serve(&request("takeover", None)), "stale_membership");
+    let takeover = change(request("takeover", None), 17005, |body| {
+        body["membership_generation"] = json!(5);
+    });
+    let grant = ok(server, &takeover)["grant"].take();
+    assert_eq!(grant["membership_generation"], 5);
+    grant
+}
+
+#[test]
+fn registration_after_expiry_preserves_idle_and_stage_only_takeovers() {
+    let (server, _) = start();
+    assert_eq!(advance_membership(&server)["mode"], "active");
+
+    let (server, grant) = start();
+    let opening = check(&server, "first-open", Some(&grant));
+    let next = advance_membership(&server);
+    assert_eq!(next["mode"], "recovery_only");
+    assert_eq!(read_recovery(&server, &next, "header", json!({})), opening);
+    denied(server.serve(&request("fresh-open", Some(&next))), "recovery_only");
+    assert_eq!(
+        ok(&server, &request("abort-unused", Some(&next))),
+        case("abort-finish")["expect"]["ok"]["body"]
+    );
+    assert_eq!(
+        ok(&server, &request("fresh-open", Some(&active(&next))))["membership_generation"],
+        5
+    );
+}
+
+#[test]
+fn a_successor_can_abort_admitted_work_after_unrelated_registration() {
+    let (server, grant) = frozen();
+    check(&server, "admit-plan", Some(&grant));
+    check(&server, "reserve-owner", Some(&grant));
+    let next = advance_membership(&server);
+    for name in ["abort-unused", "abort-release", "abort-finish"] {
+        check(&server, name, Some(&next));
+    }
+    assert_eq!(
+        ok(&server, &request("fresh-open", Some(&active(&next))))["membership_generation"],
+        5
+    );
+}
+
+#[test]
+fn a_successor_can_publish_the_original_checkpoint_after_unrelated_registration() {
+    let (server, grant) = prepared();
+    check(&server, "first-verify-0", Some(&grant));
+    check(&server, "first-verify-1", Some(&grant));
+    let next = advance_membership(&server);
+    assert_eq!(next["mode"], "recovery_only");
+    assert_eq!(read_recovery(&server, &next, "header", json!({}))["membership_generation"], 3);
+    check(&server, "first-decide", Some(&next));
+    check(&server, "first-resume", Some(&next));
+    check(&server, "first-release", Some(&active(&next)));
+}
+
 #[test]
 fn the_stage_reservation_survives_every_lost_claim_reply() {
     for stop in 0..=8 {

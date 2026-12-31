@@ -212,8 +212,25 @@ fn read(sql: &impl Sql, grant: &Grant, operation: &str, opening: bool) -> Result
     if number("binding_generation") != Some(fence.binding_generation) {
         return Err(conflict("stale_binding"));
     }
-    if number("membership_generation") != Some(fence.membership_generation) {
-        return Err(conflict("stale_membership"));
+    // New projects and stages can advance membership after expiry. Keep the
+    // opening generation in the header and any immutable checkpoint. Only the
+    // successor bound to this slot may inherit it, including the final capacity
+    // release after publication has promoted that successor.
+    let membership = number("membership_generation").ok_or_else(corrupt)?;
+    if membership != fence.membership_generation {
+        if membership == 0 || membership > fence.membership_generation {
+            return Err(conflict("stale_membership"));
+        }
+        let inherited = match grant.mode {
+            Mode::RecoveryOnly => grant.operation.as_deref() == Some(operation),
+            Mode::Active => matches!(
+                storage::required(sql, &fence.stage)?.promoted,
+                Some(super::Receipt::Publication { operation: id, .. }) if id == operation
+            ),
+        };
+        if !inherited {
+            return Err(conflict("stale_membership"));
+        }
     }
     if number("graph_generation") != Some(fence.graph_generation) {
         return Err(conflict("stale_permit"));

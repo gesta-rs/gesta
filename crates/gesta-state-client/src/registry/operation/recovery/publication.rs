@@ -143,7 +143,7 @@ impl Operation<'_> {
             || ck.operation != self.open.operation
             || ck.binding_generation != self.grant.binding_generation
             || ck.graph_generation != self.grant.graph_generation
-            || ck.membership_generation != self.grant.membership_generation
+            || !self.valid_membership(ck.membership_generation)
             || ck.predecessor_head != self.open.predecessor
             || !valid_capacity(&ck.capacity, self.open.requested_capacity)
             || !valid_roots(&[
@@ -170,7 +170,10 @@ impl Operation<'_> {
         m: &Manifest,
     ) -> Result<(), Error> {
         self.check_checkpoint(ck)?;
-        if commitment(ck)? != m.checkpoint || m.ownership_epoch != ck.ownership_epoch {
+        if commitment(ck)? != m.checkpoint
+            || m.ownership_epoch != ck.ownership_epoch
+            || m.membership_generation != ck.membership_generation
+        {
             return Err(Error::InvalidResponse);
         }
         self.check_manifest(m)
@@ -182,7 +185,7 @@ impl Operation<'_> {
         if m.operation != self.open.operation
             || m.stage != self.grant.stage
             || m.predecessor_head != self.open.predecessor
-            || m.membership_generation != self.grant.membership_generation
+            || !self.valid_membership(m.membership_generation)
             || !valid_roots(&[&m.delta_root])
             || !hash(&m.checkpoint)
             || m.predecessor >= MAX_COUNTER
