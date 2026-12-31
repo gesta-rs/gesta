@@ -288,6 +288,89 @@ fn competing_outcomes_cannot_overwrite_a_completed_dispatch() {
     assert_eq!(server.serve(&change(observed, 929, |_| {})), Response::json(200, &installed));
 }
 
+fn checkpointed() -> (Server, Json) {
+    let (server, grant) = dirty();
+    check(&server, "record-create", Some(&grant));
+    let early = change(request("first-checkpoint", Some(&grant)), 940, |body| {
+        let header = read_recovery(&server, &grant, "header", json!({}));
+        body["expected_journal"] = header["journal_root"].clone();
+        body["checkpoint"]["journal_root"] = header["journal_root"].clone();
+        body["checkpoint"]["resolution_root"] = header["resolution_root"].clone();
+    });
+    denied(server.serve(&early), "incomplete");
+    check(&server, "record-create-observed", Some(&grant));
+    for kind in ["resource", "resources", "ownership", "owner-delta", "inventory", "affected"] {
+        check(&server, &format!("put-first-deploy-race-{kind}"), Some(&grant));
+    }
+    check(&server, "missing-evidence", Some(&grant));
+    for kind in ["evidence", "evidence-index", "head"] {
+        check(&server, &format!("put-first-deploy-race-{kind}"), Some(&grant));
+    }
+    let substituted = change(request("first-checkpoint", Some(&grant)), 941, |body| {
+        body["checkpoint"]["resolution_root"] = Json::Null
+    });
+    denied(server.serve(&substituted), "resolution_conflict");
+    check(&server, "first-checkpoint", Some(&grant));
+    (server, grant)
+}
+
+fn prepared() -> (Server, Json) {
+    let (server, grant) = checkpointed();
+    let forged = change(request("first-prepare", Some(&grant)), 942, |body| {
+        body["manifest"]["revision"] = json!(2)
+    });
+    denied(server.serve(&forged), "manifest_mismatch");
+    check(&server, "first-prepare", Some(&grant));
+    (server, grant)
+}
+
+#[test]
+fn verification_resumes_at_the_committed_page_not_the_clients_offset() {
+    let (server, grant) = prepared();
+    let mut q = server.queue().unwrap();
+    assert!(q.send(1, request("first-verify-0", Some(&grant))));
+    for barrier in [Barrier::After, Barrier::Before, Barrier::After] {
+        assert_eq!(q.step(1), Some(barrier));
+    }
+    drop(q);
+    server.set_now(61000);
+    let body: Json =
+        serde_json::from_slice(&server.serve(&request("takeover", None)).body).unwrap();
+    let next = &body["grant"];
+    assert_eq!(next["mode"], "recovery_only");
+    for name in [
+        "recover-prepared",
+        "recover-publication",
+        "recover-evidence",
+        "stale-verification",
+        "cursor-skip",
+        "cursor-stale-visited",
+        "cursor-skip-offset",
+        "cursor-override-phase",
+        "cursor-erase-frontier",
+        "first-verify-1",
+        "cursor-after-completion",
+    ] {
+        check(&server, name, Some(next));
+    }
+}
+
+#[test]
+fn proof_binds_the_exact_inventory_and_checkpoint() {
+    let (server, grant) = prepared();
+    let first = check(&server, "first-verify-0", Some(&grant));
+    let replay = change(request("first-prepare", Some(&grant)), 943, |_| {});
+    assert_eq!(server.serve(&replay), Response::json(200, &first));
+    let proof = check(&server, "first-verify-1", Some(&grant));
+    let recovered =
+        read_recovery(&server, &grant, "publication", json!({"manifest":proof["manifest"]}));
+    assert_eq!(recovered["cursor"], proof);
+    assert_eq!(
+        recovered["checkpoint"],
+        case("first-checkpoint")["input"]["request"]["body"]["checkpoint"]
+    );
+}
+
 #[test]
 fn a_delayed_stage_request_cannot_cross_a_takeover() {
     let (server, grant) = start();

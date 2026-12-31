@@ -2,11 +2,13 @@
 //! A 202 is a private continuation, never a response to send to the public caller.
 
 mod capacity;
+mod checkpoint;
 mod claim;
 mod dirty;
 mod journal;
 mod operation;
 mod recovery;
+mod verify;
 mod work;
 pub use work::{Routed, routed};
 mod registry;

@@ -25,6 +25,9 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                 "open"
                     | "dirty"
                     | "journal"
+                    | "checkpoint"
+                    | "prepare"
+                    | "verify"
                     | "staging"
                     | "capacity/begin"
                     | "capacity/reserve"
@@ -89,7 +92,9 @@ fn parts<'a>(path: &'a str, body: &'a Json) -> Result<(Grant, &'a str)> {
         }
         return Ok((grant, op));
     }
-    let op = body
+    let source =
+        if path == "prepare" { body.get("manifest").ok_or_else(bad_request)? } else { body };
+    let op = source
         .get("operation")
         .and_then(Json::as_str)
         .filter(|id| valid(id))
@@ -185,6 +190,9 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     }
     let reply = match work.path.as_str() {
         "open" => operation::open(sql, &grant, &work.body)?,
+        "checkpoint" => super::checkpoint::freeze(sql, &grant, &work.body)?,
+        "prepare" => super::checkpoint::prepare(sql, &grant, &work.body)?,
+        "verify" => super::verify::advance(sql, &grant, &work.body)?,
         "dirty" => super::dirty::mark(sql, &grant, &work.body)?,
         "journal" => super::journal::record(sql, &grant, &work.body)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,

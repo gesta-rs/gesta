@@ -6,6 +6,12 @@ const CHUNK: usize = 1024 * 1024;
 
 pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     sql.exec(
+        "CREATE TABLE IF NOT EXISTS v2_object_paths(
+        stage TEXT NOT NULL,kind TEXT NOT NULL,page TEXT NOT NULL,minimum TEXT NOT NULL,
+        child TEXT,entry BLOB,PRIMARY KEY(stage,kind,page,minimum))",
+        &[],
+    )?;
+    sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_objects (
             stage TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL,
             size INTEGER NOT NULL, depth INTEGER NOT NULL,

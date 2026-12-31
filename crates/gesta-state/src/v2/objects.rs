@@ -2,6 +2,7 @@
 //! authority and reachability. Knowing an id is never permission to read or publish it.
 
 mod metadata;
+mod paths;
 mod storage;
 
 use crate::MAX_VALUE_BYTES;
@@ -141,10 +142,10 @@ impl<'a, S: Sql> Objects<'a, S> {
             }
             return debit(existing.length);
         }
-        let summary = if version(kind) {
-            storage::Summary::default()
+        let decoded;
+        let (summary, projection) = if version(kind) {
+            (storage::Summary::default(), None)
         } else {
-            let decoded;
             let object = match object {
                 Some(object) => object,
                 None => {
@@ -153,9 +154,12 @@ impl<'a, S: Sql> Objects<'a, S> {
                     &decoded
                 }
             };
-            self.validate(kind, object)?
+            (self.validate(kind, object)?, Some(object))
         };
         debit(bytes.len())?;
+        if let Some(node) = projection {
+            self.project(kind, id, node)?;
+        }
         self.insert(kind, id, bytes, summary)?;
         Ok(())
     }

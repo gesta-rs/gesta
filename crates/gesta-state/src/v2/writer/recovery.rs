@@ -120,6 +120,36 @@ pub(super) fn read(
                 }),
             ))
         }
+        "publication" => {
+            fields(body, &["manifest"])?;
+            let (ck, manifest) = checkpoint::load(sql, operation)?;
+            if body["manifest"] != checkpoint::id(&manifest)?
+                || header.get("checkpoint") != manifest.get("checkpoint")
+            {
+                return Err(conflict("not_reachable"));
+            }
+            let cursor = verify::progress(sql, operation)?;
+            Ok(Response::json(200, &json!({"checkpoint":ck,"manifest":manifest,"cursor":cursor})))
+        }
+        "evidence" => {
+            fields(body, &["root", "evidence"])?;
+            let evidence = id(&body["evidence"])?;
+            let root = &body["root"];
+            if !root.as_str().is_some_and(|s| valid(s, 64)) {
+                return Err(bad_request());
+            }
+            let prior = predecessor(sql, &header)?;
+            if prior.pointer("/roots/evidence") != Some(root)
+                && (header.get("checkpoint").is_none_or(Json::is_null)
+                    || checkpoint::load(sql, operation)?.0.get("evidence_root") != Some(root))
+            {
+                return Err(conflict("not_reachable"));
+            }
+            let entry =
+                checkpoint::lookup(&Objects::open(sql, stage)?, "evidence_index", root, evidence)?
+                    .ok_or_else(|| conflict("not_reachable"))?;
+            record(sql, stage, "evidence", &entry, entry.get("value").ok_or_else(corrupt)?)
+        }
         "plan" => {
             fields(body, &["after", "limit", "root"])?;
             root(&header, body, "plan_root")?;
