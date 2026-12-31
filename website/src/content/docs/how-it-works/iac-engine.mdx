@@ -155,6 +155,13 @@ provider sees the new props at the prior instance and lookup. Recovery
 uses that same target and the original approval digest. The stage swaps
 the verified head without changing ownership or scheduling cleanup.
 
+For a `satisfied` resolution, skip the dirty mark and provider journal.
+Pass the unchanged owner, sealed resource and evidence to `prepare_observed`
+with their predecessor index paths. The stage checks them against the
+confirmed resolution and the previous head. If every replacement was
+satisfied and nothing else changed, the swap advances the state and
+deployment revisions but keeps all roots and the dirty generation.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
