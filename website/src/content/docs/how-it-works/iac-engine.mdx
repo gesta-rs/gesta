@@ -89,6 +89,11 @@ A reservation alone never authorizes a provider call.
 
 ## Capacity before ownership
 
+The isolated protocol 2 SQL store reserves 4,096 bytes for opening a stage
+operation. Its work pool is 16 MiB per stage. The registry shares 64 MiB across
+stages. A lost reply can leave only one pool charged. Resume the same request
+rather than starting another operation.
+
 `Registry::configure_capacity` sets logical quotas for a memory or local store.
 Each stage has an opening allowance and a work pool. All stages share the registry
 pool. `open_operation` charges 4,096 bytes for the header separately from the work.
@@ -456,6 +461,11 @@ Planning allocates no ids. A reservation assigns each new provider resource a lo
 and an instance id. The stage records the parent id, type and local name with that pair
 and the operation id. Repeating the operation after a lost answer reuses the pair, even
 if the program declares siblings in a different order.
+
+`Registry::deployment_snapshot` reads a clean memory or local stage without
+writing a pin or taking a lease. It opens each sealed provider record under its
+logical id and checks the declaration index. Finish pending work before taking
+a new deployment snapshot. `Snapshot::plan` runs after releasing the read lock.
 
 `registered::plan` compares provider declarations with a single pinned revision.
 It orders desired resources by their current dependencies and removals by the

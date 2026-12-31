@@ -79,6 +79,17 @@ impl<'a, S: Sql> Objects<'a, S> {
     /// Admit the content of a staging request after the caller has checked its live grant
     /// and operation. Journal records are written only by the journal CAS, never staging.
     pub fn stage(&self, body: &Json) -> Result<()> {
+        self.stage_with(body, |_| Ok(()))
+    }
+
+    /// Pass the verified length to the operation's debit check, including for existing
+    /// content. The caller deduplicates charges by operation receipt. Refusal writes no
+    /// object. Roll back the debit with this transaction on any later SQL error.
+    pub fn stage_with<E: From<Error>>(
+        &self,
+        body: &Json,
+        debit: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         use metadata::{field, fields, text};
         let kind = text(body, "kind")?;
         let id = hex(text(body, "id")?, 64)?;
@@ -90,14 +101,14 @@ impl<'a, S: Sql> Objects<'a, S> {
         if version(kind) {
             let encoded = text(body, content)?;
             if encoded.len() > (max * 8).div_ceil(6) {
-                return Err(Error::TooLarge);
+                return Err(Error::TooLarge.into());
             }
             let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| Error::Invalid)?;
-            self.put(kind, id, bytes)
+            self.admit(kind, id, bytes, None, debit)
         } else {
             let object = field(body, content)?;
             let bytes = metadata::canonical(object, max)?;
-            self.admit(kind, id, bytes, Some(object))
+            self.admit(kind, id, bytes, Some(object), debit)
         }
     }
 
@@ -109,19 +120,26 @@ impl<'a, S: Sql> Objects<'a, S> {
         if bytes.len() > max {
             return Err(Error::TooLarge);
         }
-        require(!bytes.is_empty())?;
-        self.admit(kind, id, bytes, None)
+        self.admit(kind, id, bytes, None, |_| Ok(()))
     }
 
-    fn admit(&self, kind: &str, id: &str, bytes: Vec<u8>, object: Option<&Json>) -> Result<()> {
+    fn admit<E: From<Error>>(
+        &self,
+        kind: &str,
+        id: &str,
+        bytes: Vec<u8>,
+        object: Option<&Json>,
+        debit: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        require(!bytes.is_empty())?;
         if digest(&bytes) != id {
-            return Err(Error::Conflict);
+            return Err(Error::Conflict.into());
         }
         if let Some(existing) = self.lookup(kind, id)? {
             if existing.length != bytes.len() || self.read(kind, id, existing.length)? != bytes {
-                return Err(Error::Conflict);
+                return Err(Error::Conflict.into());
             }
-            return Ok(());
+            return debit(existing.length);
         }
         let summary = if version(kind) {
             storage::Summary::default()
@@ -137,7 +155,9 @@ impl<'a, S: Sql> Objects<'a, S> {
             };
             self.validate(kind, object)?
         };
-        self.insert(kind, id, bytes, summary)
+        debit(bytes.len())?;
+        self.insert(kind, id, bytes, summary)?;
+        Ok(())
     }
 
     /// Return the verified admission length without fetching the payload.

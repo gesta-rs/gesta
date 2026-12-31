@@ -82,7 +82,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
 async fn registered(env: &Env, request: &StateRequest) -> Result<StateResponse> {
     let index = stub(env, INDEX_BINDING, INDEX_NAME)?;
-    let mut reply = forward(&index, request).await?;
+    let routed = match v2::writer::routed(request) {
+        Ok(routed) => routed,
+        Err(reply) => return Ok(reply),
+    };
+    let reply = forward(&index, &routed.request).await?;
+    let mut reply = routed.forward(reply);
     while reply.status == 202 {
         let Ok(rpc) = v2::continuation(&reply) else { return Ok(v2::unavailable()) };
         let message = StateRequest::new(Method::Post, v2::PARTICIPANT).body(reply.body);

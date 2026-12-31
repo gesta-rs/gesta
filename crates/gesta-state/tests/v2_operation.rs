@@ -1,0 +1,132 @@
+#![cfg(feature = "rusqlite")]
+
+use gesta_state::{
+    http::{LEASE_HEADER, Method, REQUEST_HEADER, Request, Response},
+    server::{Barrier, Server},
+    v2::writer,
+};
+use serde_json::{Value as Json, json};
+use std::sync::LazyLock;
+
+fn case(name: &str) -> Json {
+    static WIRE: LazyLock<String> = LazyLock::new(|| {
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/superpowers/fixtures/m32-1/v9/wire.jsonl"
+        ))
+        .unwrap()
+    });
+    let prefix = format!("{{\"case\":\"{name}\",");
+    serde_json::from_str(WIRE.lines().find(|line| line.starts_with(&prefix)).unwrap()).unwrap()
+}
+
+fn request(name: &str, grant: Option<&Json>) -> Request {
+    let input = &case(name)["input"]["request"];
+    let mut req = Request::new(Method::Post, input["path"].as_str().unwrap())
+        .header("authorization", "Bearer test");
+    let mut body = input["body"].clone();
+    for (key, value) in input["headers"].as_object().unwrap() {
+        if key != LEASE_HEADER {
+            req = req.header(key, value.as_str().unwrap());
+        }
+    }
+    if let Some(grant) = grant {
+        req = req.header(LEASE_HEADER, grant["token"].to_string());
+        body["grant"] = grant.clone();
+    }
+    req.json(&body)
+}
+
+fn check(server: &Server, name: &str, grant: Option<&Json>) -> Json {
+    let expected = &case(name)["expect"]["ok"];
+    let actual = server.serve(&request(name, grant));
+    let body: Json = serde_json::from_slice(&actual.body).unwrap();
+    assert_eq!(body, expected["body"], "{name}");
+    assert_eq!(actual.status, expected["status"].as_u64().unwrap() as u16, "{name}");
+    body
+}
+
+fn start() -> (Server, Json) {
+    let server = Server::new_v2("test");
+    server.set_now(1000);
+    for name in ["bootstrap", "create-project", "binding-new"] {
+        check(&server, name, None);
+    }
+    let mut lease = check(&server, "initial-lease", None);
+    (server, lease["grant"].take())
+}
+
+fn denied(reply: Response, error: &str) {
+    assert_eq!(reply, Response::json(409, &json!({"error":error})));
+}
+
+#[test]
+fn stage_arguments_never_reach_the_index_and_opening_is_conditional() {
+    let (server, grant) = start();
+    let req = request("first-open", Some(&grant));
+    let gate = writer::routed(&req).unwrap();
+    assert_eq!(serde_json::from_slice::<Json>(&gate.request.body).unwrap(), grant);
+    let mut forged = gate.request.into_owned();
+    forged.headers = req.headers.clone();
+    assert_eq!(server.serve(&forged).status, 404);
+    check(&server, "unsupported-feature", Some(&grant));
+    let mut changed = req.clone();
+    let mut body: Json = serde_json::from_slice(&req.body).unwrap();
+    body["predecessor"] = json!("0".repeat(64));
+    changed.body = serde_json::to_vec(&body).unwrap();
+    assert_eq!(server.serve(&changed).status, 409);
+    check(&server, "first-open", Some(&grant));
+    denied(server.serve(&changed), "request_conflict");
+    check(&server, "first-open", Some(&grant));
+    let duplicate = req.header(REQUEST_HEADER, "00000000000000000000000000000001");
+    assert_eq!(server.serve(&duplicate).status, 400);
+}
+
+#[test]
+fn capacity_and_plan_freeze_survive_lost_registry_and_stage_replies() {
+    for stop in 0..=8 {
+        let (server, grant) = start();
+        check(&server, "first-open", Some(&grant));
+        let mut q = server.queue().unwrap();
+        assert!(q.send(1, request("reserve-capacity", Some(&grant))));
+        for _ in 0..stop {
+            if q.step(1) == Some(Barrier::Reply) {
+                break;
+            }
+        }
+        drop(q);
+        for name in [
+            "reserve-capacity",
+            "put-first-deploy-race-approved-intent",
+            "put-first-deploy-race-plan",
+            "first-freeze",
+            "admit-plan",
+        ] {
+            check(&server, name, Some(&grant));
+            check(&server, name, Some(&grant));
+        }
+    }
+}
+
+#[test]
+fn a_delayed_stage_request_cannot_cross_a_takeover() {
+    let (server, grant) = start();
+    check(&server, "first-open", Some(&grant));
+    let mut queue = server.queue().unwrap();
+    assert!(queue.send(1, request("reserve-capacity", Some(&grant))));
+    assert_eq!(queue.step(1), Some(Barrier::After));
+    assert_eq!(queue.step(1), Some(Barrier::Before));
+    server.set_now(61000);
+    let response = server.serve(&request("takeover", None));
+    assert_eq!(response.status, 200);
+    let body: Json = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["grant"]["mode"], "recovery_only");
+    assert_eq!(
+        body["grant"]["operation"],
+        case("first-open")["input"]["request"]["body"]["operation"]
+    );
+    assert_eq!(queue.step(1), Some(Barrier::After));
+    assert_eq!(queue.step(1), Some(Barrier::Reply));
+    denied(queue.receive(1).unwrap(), "stale_writer");
+    denied(server.serve(&request("first-open", Some(&grant))), "stale_writer");
+}

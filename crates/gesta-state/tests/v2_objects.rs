@@ -77,6 +77,27 @@ fn first_deploy_admits_only_uploaded_objects_and_replays_exact_bytes() {
 }
 
 #[test]
+fn capacity_refusal_prevents_insertion_but_preserves_prior_admissions() {
+    let db = Db(Connection::open_in_memory().unwrap());
+    let objects = Objects::open(&db, STAGE).unwrap();
+    let body = wire("put-payload");
+    let id = body["id"].as_str().unwrap();
+    let length = URL_SAFE_NO_PAD.decode(body["bytes"].as_str().unwrap()).unwrap().len();
+    let mut available = length - 1;
+    let charge = |pool: &mut usize, size| -> Result<(), Error> {
+        *pool = pool.checked_sub(size).ok_or(Error::TooLarge)?;
+        Ok(())
+    };
+    assert_eq!(objects.stage_with(&body, |n| charge(&mut available, n)), Err(Error::TooLarge));
+    assert_eq!(objects.get("resource", id), Err(Error::Missing));
+    available += 1;
+    objects.stage_with(&body, |n| charge(&mut available, n)).unwrap();
+    assert_eq!(available, 0);
+    assert_eq!(objects.stage_with(&body, |n| charge(&mut available, n)), Err(Error::TooLarge));
+    assert_eq!(objects.get("resource", id).unwrap().len(), length);
+}
+
+#[test]
 fn slot_requires_the_right_stage_role_length_and_digest() {
     let db = Db(Connection::open_in_memory().unwrap());
     let objects = Objects::open(&db, STAGE).unwrap();

@@ -1,0 +1,168 @@
+use super::{
+    Action, Grant, Result, Rpc, bad_request, capacity, conflict, current, operation, refuse, send,
+    storage,
+};
+use crate::http::{LEASE_HEADER, Method, REQUEST_HEADER, Request, Response};
+use crate::sql::{Sql, SqlError, Value};
+use crate::v2::objects::digest;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::borrow::Cow;
+
+pub(in crate::v2) const CHECK: &str = "/internal/check-writer";
+
+pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
+    let (stage, path) = req.path.strip_prefix("/v2/stages/")?.split_once('/')?;
+    (req.method == Method::Post
+        && matches!(
+            path,
+            "open"
+                | "staging"
+                | "capacity/begin"
+                | "capacity/reserve"
+                | "capacity/resume"
+                | "freeze-plan"
+                | "admit-bounds"
+        ))
+    .then_some((stage, path))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Work {
+    path: String,
+    request: String,
+    fingerprint: String,
+    body: Json,
+}
+
+/// Keep the original arguments in the front. The registry sees only the grant,
+/// never a stage's typed paths, plan, or uploaded private records.
+pub struct Routed<'a> {
+    pub request: Cow<'a, Request>,
+    work: Option<Work>,
+}
+
+impl Routed<'_> {
+    /// Attach the original arguments only after the registry selects the locator.
+    pub fn forward(self, reply: Response) -> Response {
+        let Some(work) = self.work else { return reply };
+        if reply.status != 202 {
+            return reply;
+        }
+        let Ok(Rpc { locator: Some(locator), action: Action::Checked }) =
+            crate::v2::continuation(&reply)
+        else {
+            return crate::v2::unavailable();
+        };
+        send(Some(&locator), Action::Work(work))
+    }
+}
+
+fn unique<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
+    let mut headers = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
+    let value = &headers.next()?.1;
+    headers.next().is_none().then_some(value)
+}
+
+fn valid(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
+fn parts(body: &Json) -> Result<(Grant, &str)> {
+    let raw = body.get("grant").ok_or_else(bad_request)?;
+    let grant = Grant::deserialize(raw).map_err(|_| bad_request())?;
+    if &serde_json::json!(grant) != raw {
+        return Err(bad_request());
+    }
+    let op = body
+        .get("operation")
+        .and_then(Json::as_str)
+        .filter(|id| valid(id))
+        .ok_or_else(bad_request)?;
+    if grant.operation.as_deref().is_some_and(|id| id != op) {
+        return Err(conflict("recovery_only"));
+    }
+    Ok((grant, op))
+}
+
+fn prepare(req: &Request) -> Result<Routed<'_>> {
+    let Some((stage, path)) = route(req) else {
+        return Ok(Routed { request: Cow::Borrowed(req), work: None });
+    };
+    let request = unique(req, REQUEST_HEADER).filter(|id| valid(id)).ok_or_else(bad_request)?;
+    if !valid(stage) || !req.query.is_empty() {
+        return Err(bad_request());
+    }
+    let limit =
+        if path == "staging" { (crate::MAX_VALUE_BYTES * 8).div_ceil(6) + 4096 } else { 65536 };
+    if req.body.len() > limit {
+        return Err(refuse(413, "too_large"));
+    }
+    let body: Json = serde_json::from_slice(&req.body).map_err(|_| bad_request())?;
+    if serde_json::to_vec(&body).map_err(|_| bad_request())? != req.body {
+        return Err(bad_request());
+    }
+    let (grant, _) = parts(&body)?;
+    if grant.fence.stage != stage {
+        return Err(conflict("grant_mismatch"));
+    }
+    if unique(req, LEASE_HEADER) != Some(grant.token.to_string().as_str()) {
+        return Err(refuse(400, "lease_mismatch"));
+    }
+    let gate = Request::new(Method::Post, CHECK).json(&grant);
+    let work =
+        Work { path: path.into(), request: request.into(), fingerprint: digest(&req.body), body };
+    Ok(Routed { request: Cow::Owned(gate), work: Some(work) })
+}
+
+/// Call after authentication, before sending a request to the registry.
+pub fn routed(req: &Request) -> Result<Routed<'_>, Response> {
+    prepare(req).map_err(|error| error.into_response().unwrap_or_else(|_| crate::v2::unavailable()))
+}
+
+pub(super) fn check(sql: &impl Sql, req: &Request, now: u64) -> Result<Response> {
+    let grant: Grant = serde_json::from_slice(&req.body).map_err(|_| bad_request())?;
+    storage::registry(sql)?;
+    let resolved = current(sql, &grant.fence)?;
+    storage::required(sql, &grant.fence.stage)?.check(&grant, now)?;
+    Ok(send(Some(&resolved.binding.locator), Action::Checked))
+}
+
+pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Result<Response> {
+    let (grant, operation) = parts(&work.body)?;
+    let stage = &grant.fence.stage;
+    storage::stage(sql, locator, stage, &grant.fence.store)?;
+    storage::required(sql, stage)?.check(&grant, now)?;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_work_requests (request TEXT PRIMARY KEY NOT NULL, operation TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, response BLOB)",&[])?;
+    let request = Value::text(&work.request);
+    let prior = sql
+        .query(
+            "SELECT path,fingerprint,response FROM v2_work_requests WHERE request=?1",
+            std::slice::from_ref(&request),
+        )?
+        .pop();
+    let fresh = prior.is_none();
+    if let Some(row) = prior {
+        let [Value::Text(path), Value::Text(fingerprint), response] =
+            <[Value; 3]>::try_from(row).map_err(|_| SqlError("invalid request receipt".into()))?
+        else {
+            return Err(SqlError("invalid request receipt".into()).into());
+        };
+        if path != work.path || fingerprint != work.fingerprint {
+            return Err(conflict("request_conflict"));
+        }
+        if let Value::Blob(body) = response {
+            return Ok(Response { status: 200, content_type: "application/json".into(), body });
+        }
+    }
+    let reply = match work.path.as_str() {
+        "open" => operation::open(sql, &grant, &work.body)?,
+        "staging" => operation::staging(sql, &grant, &work.body)?,
+        path => capacity::handle(sql, &grant, path, &work.body)?,
+    };
+    if fresh && matches!(reply.status, 200 | 202) {
+        let saved = if reply.status == 200 { Value::Blob(reply.body.clone()) } else { Value::Null };
+        sql.exec("INSERT INTO v2_work_requests(request,operation,path,fingerprint,response) VALUES (?1,?2,?3,?4,?5)",&[request,Value::text(operation),Value::text(&work.path),Value::text(&work.fingerprint),saved])?;
+    }
+    Ok(reply)
+}

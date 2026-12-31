@@ -15,7 +15,13 @@ pub fn inventory(sql: &impl Sql, req: &Request, now_ms: u64) -> Result<Response,
 
 /// Start a request the front authenticated. A 202 is a private continuation.
 pub fn index(sql: &impl Sql, req: &Request, now_ms: u64) -> Result<Response, SqlError> {
-    if writer::matches(req) { writer::begin(sql, req, now_ms) } else { inventory(sql, req, now_ms) }
+    if req.path == writer::CHECK {
+        writer::check_route(sql, req, now_ms)
+    } else if writer::matches(req) {
+        writer::begin(sql, req, now_ms)
+    } else {
+        inventory(sql, req, now_ms)
+    }
 }
 
 /// Private stub target. Never exposed by the front.

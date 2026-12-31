@@ -89,7 +89,13 @@ impl Server {
         match route(request, Some(&self.secret)) {
             Route::Respond(response) => response,
             Route::Index if self.registered => {
-                self.index.run(|sql| crate::v2::index(sql, request, self.now()))
+                let routed = match crate::v2::writer::routed(request) {
+                    Ok(routed) => routed,
+                    Err(reply) => return reply,
+                };
+                let reply =
+                    self.index.run(|sql| crate::v2::index(sql, &routed.request, self.now()));
+                routed.forward(reply)
             }
             Route::Index => self.index.run(|sql| index::handle(sql, request)),
             Route::Stage { stack, stage, register } => {

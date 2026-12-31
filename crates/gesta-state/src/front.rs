@@ -108,7 +108,7 @@ pub fn route_v2(request: &Request, secret: Option<&str>) -> Route {
     if !unique("authorization") || !authorized(request, secret) {
         return answer(401, json!({"error":"unauthorized"}));
     }
-    if crate::v2::writer::matches(request) {
+    if crate::v2::writer::matches(request) || crate::v2::writer::stage_route(request) {
         return Route::Index;
     }
     match (request.method, path) {
