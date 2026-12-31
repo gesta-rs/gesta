@@ -12,6 +12,8 @@ mod program;
 mod publication;
 #[path = "registry_operation/race.rs"]
 mod race;
+#[path = "registry_operation/takeover.rs"]
+mod takeover;
 use futures_util::future::LocalBoxFuture;
 use gesta_iac::{
     capacity::{Bounds, Error as Capacity, FrozenPlan, Open, Reservation},
