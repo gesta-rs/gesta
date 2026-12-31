@@ -1,7 +1,7 @@
-#[path = "../../gesta-iac-cloudflare/tests/support/mod.rs"]
-mod support;
 #[path = "registry/race.rs"]
 mod race;
+#[path = "../../gesta-iac-cloudflare/tests/support/mod.rs"]
+mod support;
 
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -16,6 +16,7 @@ use gesta_iac::registry::{Error as Refusal, Initialize, Register};
 use gesta_iac::secrets::{Env, Secrets};
 use gesta_state::http::{LEASE_HEADER, Request, Response};
 use gesta_state::server::{Barrier, Server};
+use gesta_state::sql::Value::Integer;
 use gesta_state_client::registry::Error;
 use gesta_state_client::{STATE_TOKEN, StateTransport, UrlStore};
 use gesta_state_cloudflare::Opener;
@@ -178,4 +179,24 @@ async fn named_and_url_clients_race_then_reopen_the_winners_private_intent() {
         UrlStore.open_registry_with(&url, &secrets, Some(id(1)), connect)
     })
     .await;
+    let stage = Some(binding.locator());
+    for target in [None, stage] {
+        assert_eq!(
+            server
+                .inspect(
+                    target,
+                    "SELECT reservations, pending IS NOT NULL, decision_head IS NOT NULL,
+            (SELECT used FROM v2_capacity_pool), (SELECT count(*) FROM v2_capacity WHERE released=0)
+            FROM v2_writer_work"
+                )
+                .unwrap(),
+            [vec![Integer(0); 5]]
+        );
+    }
+    assert_eq!(server.inspect(None,"SELECT count(*),sum(status='installed'),
+        (SELECT count(*) FROM v2_copy_claims), (SELECT count(*) FROM v2_owner_transfers WHERE published=0)
+        FROM v2_claims").unwrap(),[vec![Integer(1),Integer(1),Integer(0),Integer(0)]]);
+    assert_eq!(server.inspect(stage,"SELECT count(*),sum(status='published'),
+        (SELECT count(*) FROM v2_replacements), (SELECT count(*) FROM v2_operations WHERE operation IS NOT NULL)
+        FROM v2_declarations").unwrap(),[vec![Integer(1),Integer(1),Integer(0),Integer(0)]]);
 }

@@ -143,6 +143,20 @@ impl Server {
         })
     }
 
+    /// Inspect committed test state without creating a missing object. `None` selects
+    /// the index. For a registered stage use its immutable locator.
+    pub fn inspect(&self, locator: Option<&str>, sql: &str) -> Result<Vec<Row>, SqlError> {
+        let stages = self.stages.borrow();
+        let database = match locator {
+            Some(name) => stages.get(name).ok_or_else(|| SqlError("missing stage".into()))?,
+            None => &self.index,
+        };
+        if !database.conn()?.prepare_cached(sql).map_err(err)?.readonly() {
+            return Err(SqlError("inspection requires a read-only statement".into()));
+        }
+        database.query(sql, &[])
+    }
+
     /// Run `sql` directly on the stage object `name`, behind the protocol's back.
     pub fn raw(&self, name: &str, sql: &str) -> Result<(), SqlError> {
         let mut stages = self.stages.borrow_mut();
