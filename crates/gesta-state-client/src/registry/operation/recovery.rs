@@ -168,7 +168,7 @@ fn cursor(token: &str, root: &str) -> Option<Position> {
 }
 
 impl Operation<'_> {
-    fn recovery(&self, suffix: &str) -> Request {
+    pub(super) fn recovery(&self, suffix: &str) -> Request {
         Request::new(
             Method::Post,
             format!(

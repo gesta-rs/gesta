@@ -6,10 +6,12 @@ mod deployment;
 mod journal;
 mod publish;
 mod recovery;
+mod resolution;
 pub use abort::*;
 pub use journal::*;
 pub use publish::*;
 pub use recovery::*;
+pub use resolution::*;
 
 use super::{Error, RegistryClient, hash};
 use gesta_iac::capacity::{
