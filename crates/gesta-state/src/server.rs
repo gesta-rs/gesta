@@ -151,7 +151,7 @@ impl Server {
 }
 
 /// One object's database.
-struct Database {
+pub(crate) struct Database {
     conn: Option<Connection>,
 }
 
@@ -160,7 +160,7 @@ fn err(error: rusqlite::Error) -> SqlError {
 }
 
 impl Database {
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         Self { conn: Connection::open_in_memory().ok() }
     }
 

@@ -3,6 +3,8 @@
 //! neither copies unchanged owners nor rewrites the staged rows. A null claim is a
 //! tombstone, not permission to reuse a logical id.
 mod pages;
+#[cfg(test)]
+mod tests;
 
 use super::*;
 use crate::sql::Value;
