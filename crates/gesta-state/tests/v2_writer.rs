@@ -120,6 +120,51 @@ fn refused(response: Response, error: &str) {
     assert_eq!(response.body, json!({"error":error}).to_string().as_bytes());
 }
 
+#[cfg(feature = "rusqlite")]
+#[test]
+fn queued_takeover_rejects_delayed_activation_and_recovers_after_every_barrier() {
+    use gesta_state::server::{Barrier::*, Server};
+    let request = |case| wire(case).header("authorization", "Bearer test");
+    for stop in 0..=10 {
+        let server = Server::new_v2("test");
+        server.set_now(1000);
+        for name in ["bootstrap", "create-project", "binding-new"] {
+            assert_eq!(server.serve(&request(name)).status, 200);
+        }
+        let mut q = server.queue().unwrap();
+        assert!(q.send(1, request("initial-lease")));
+        for expected in [After, Before, After, Before, After, Before] {
+            assert_eq!(q.step(1), Some(expected));
+        }
+        assert!(q.duplicate(1, 2));
+        assert_eq!(q.step(2), Some(After));
+        assert!(q.discard(2));
+        server.set_now(61000);
+        assert!(q.send(3, request("takeover")));
+        for expected in [After, Before, After] {
+            assert_eq!(q.step(3), Some(expected));
+        }
+        assert_eq!(q.step(1), Some(After));
+        assert_eq!(q.step(1), Some(Reply));
+        refused(q.receive(1).unwrap(), "stale_writer");
+        drop(q);
+        let mut retry = server.queue().unwrap();
+        assert!(retry.send(4, request("takeover")));
+        for _ in 0..stop {
+            if retry.step(4) == Some(Reply) {
+                break;
+            }
+        }
+        drop(retry);
+        let result = server.serve(&request("takeover"));
+        assert_eq!(result.status, 200);
+        let body: Json = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(body["grant"]["token"], 2);
+        assert_eq!(body["grant"]["writer_generation"], 2);
+        assert_eq!(server.serve(&request("takeover")), result);
+    }
+}
+
 #[test]
 fn winning_nonce_replays_without_rotating_token_or_changing_expiry() {
     let store = Store::new();

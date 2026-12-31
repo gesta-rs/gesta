@@ -1,5 +1,10 @@
 //! The store in process, on rusqlite: the front, the index and one in-memory database per stage
-//! object, each request in one transaction, as the Worker runs them. For tests.
+//! object. Each message runs in a separate transaction. Drop a [`Queue`] to restart
+//! the coordinator without resetting either authority.
+
+mod queue;
+
+pub use queue::{Barrier, Queue};
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -69,18 +74,22 @@ impl Server {
 
     /// Serve one request as the Worker would.
     pub fn serve(&self, request: &Request) -> Response {
+        let mut reply = self.begin(request);
+        while self.registered && reply.status == 202 {
+            let Ok(rpc) = crate::v2::continuation(&reply) else {
+                return crate::v2::unavailable();
+            };
+            reply = self.participate(&rpc);
+        }
+        reply
+    }
+
+    fn begin(&self, request: &Request) -> Response {
         let route = if self.registered { crate::front::route_v2 } else { route };
         match route(request, Some(&self.secret)) {
             Route::Respond(response) => response,
             Route::Index if self.registered => {
-                let mut reply = self.index.run(|sql| crate::v2::index(sql, request, self.now()));
-                while reply.status == 202 {
-                    let Ok(rpc) = crate::v2::continuation(&reply) else {
-                        return crate::v2::unavailable();
-                    };
-                    reply = self.participate(&rpc);
-                }
-                reply
+                self.index.run(|sql| crate::v2::index(sql, request, self.now()))
             }
             Route::Index => self.index.run(|sql| index::handle(sql, request)),
             Route::Stage { stack, stage, register } => {
