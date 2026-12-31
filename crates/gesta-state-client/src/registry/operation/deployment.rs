@@ -3,7 +3,7 @@ use gesta_iac::{
     Providers,
     capacity::Costs,
     dispatch::{JournalWrite, VerifiedJournal},
-    registered::Deployment,
+    registered::{Deployment, RemoteCheckpoint, Upload},
     reservation::Row,
 };
 
@@ -12,6 +12,130 @@ fn request() -> Result<OperationId, Error> {
 }
 
 impl Operation<'_> {
+    /// Read one journal root, authenticate every settled dispatch and re-observe
+    /// current ownership. Keep the returned bytes until publication is prepared.
+    pub async fn recover_candidate<'a>(
+        &'a self,
+        deployment: &'a Deployment<'_>,
+        key: &'a gesta_iac::record::RecordKey<'a>,
+        obligations: Option<gesta_iac::dispatch::ObligationUpdate>,
+        read: &'a dyn Fn(&str) -> Result<Vec<u8>, gesta_iac::dispatch::Error>,
+    ) -> Result<gesta_iac::registered::Checkpoint<'a>, Error> {
+        use gesta_iac::dispatch::{Roots, Snapshot};
+        let Header::Charged(header) = self.recover_header(request()?).await? else {
+            return Err(Error::NotAdmitted);
+        };
+        let approvals = deployment.batch().approvals();
+        if deployment.opening() != self.open
+            || header.capacity != deployment.reservation()
+            || header.plan_root.as_deref() != approvals.plan().root()
+        {
+            return Err(Error::InvalidObject);
+        }
+        let base = transport::parse(deployment.batch().basis().head())
+            .map_err(|_| Error::InvalidObject)?;
+        let revision = base.get("revision").and_then(Value::as_u64).ok_or(Error::InvalidObject)?;
+        let mut journals = std::collections::BTreeMap::new();
+        if let Some(root) = &header.journal_root {
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .recover_journal_page(root, revision, 256, cursor.as_deref(), request()?)
+                    .await?;
+                for entry in page.entries {
+                    let id = entry.dispatch;
+                    let intent = approvals.intent(id).ok_or(Error::InvalidResponse)?;
+                    let stored = self.recover_journal(root, &entry, request()?).await?;
+                    if journals
+                        .insert(
+                            id,
+                            Snapshot {
+                                entry,
+                                frame: stored.frame,
+                                intent: intent.into(),
+                                admitted: true,
+                                attempt: 1,
+                                not_applied_final: false,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(Error::InvalidResponse);
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        deployment
+            .checkpoint_remote(RemoteCheckpoint {
+                grant: self.grant,
+                key,
+                roots: Roots {
+                    dirty: header.dirty,
+                    journal_root: header.journal_root,
+                    obligations_root: header.obligations_root,
+                    resolution_root: header.resolution_root,
+                },
+                obligations,
+                journals,
+                read,
+            })
+            .await
+            .map_err(|e| match e {
+                gesta_iac::registered::Error::Registry(r) => r.into(),
+                gesta_iac::registered::Error::Dispatch(d) => Refusal::Dispatch(d).into(),
+                _ => Error::InvalidObject,
+            })
+    }
+
+    /// Stage immutable content before freezing the exact checkpoint it supports.
+    /// Replay with the same candidate on reply loss. After prepare, use recovery.
+    pub async fn stage_candidate(
+        &self,
+        candidate: &gesta_iac::registered::Checkpoint<'_>,
+    ) -> Result<(Checkpoint, Manifest), Error> {
+        use gesta_iac::registry::verification::Role;
+        let checkpoint =
+            serde_json::from_slice(candidate.header()).map_err(|_| Error::InvalidObject)?;
+        let manifest =
+            serde_json::from_slice(candidate.manifest()).map_err(|_| Error::InvalidObject)?;
+        self.check_preparation(&checkpoint, &manifest).map_err(|_| Error::InvalidObject)?;
+        for upload in candidate.uploads().map_err(|_| Error::InvalidObject)? {
+            match upload {
+                Upload::Resource(frame) => {
+                    self.stage_version(VersionKind::Resource, frame, request()?).await?;
+                }
+                Upload::Evidence(frame) => {
+                    self.stage_version(VersionKind::Evidence, frame, request()?).await?;
+                }
+                Upload::Object(role, bytes) => {
+                    let kind = match role {
+                        Role::Resources => ObjectKind::Resources,
+                        Role::Ownership => ObjectKind::Ownership,
+                        Role::Availability => ObjectKind::Availability,
+                        Role::Evidence => ObjectKind::EvidenceIndex,
+                        Role::Delta => ObjectKind::OwnerDelta,
+                        Role::Affected => ObjectKind::Affected,
+                        Role::Inventory => ObjectKind::Inventory,
+                        Role::Head => ObjectKind::Head,
+                        Role::Checkpoint => return Err(Error::InvalidObject),
+                    };
+                    self.stage_object(
+                        kind,
+                        transport::parse(bytes).map_err(|_| Error::InvalidObject)?,
+                        request()?,
+                    )
+                    .await?;
+                }
+            }
+        }
+        self.checkpoint(&checkpoint, request()?).await?;
+        Ok((checkpoint, manifest))
+    }
+
     /// Send a new create only after preflight and a fresh pending insert. Pass
     /// `None` after a lost answer to observe a verified stored slot instead.
     /// Never report an effect as settled until its conditional write succeeds.

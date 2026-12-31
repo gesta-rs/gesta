@@ -218,4 +218,42 @@ async fn remote_program_replays_the_same_approvals_and_reservations() {
     assert_eq!(page.entries.len(), 2);
     assert!(page.entries.iter().all(|e| e.outcome == "observed"));
     assert_eq!(account.0.borrow().len(), 2);
+    use gesta_state_client::registry::{operation::Verification, pins::ResourcePage};
+    let candidate = op.recover_candidate(&deployment, &key, None, &read).await.unwrap();
+    conn.lose.set(true);
+    let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
+    let mut progress = op.prepare(&checkpoint, &manifest, request(2036)).await.unwrap();
+    for n in 0..16 {
+        if matches!(progress, Verification::Verified { .. }) {
+            break;
+        }
+        progress = op.verify(&manifest, &progress, 4, request(2040 + n)).await.unwrap();
+    }
+    assert!(matches!(progress, Verification::Verified { .. }));
+    op.decide(&manifest, request(2060)).await.unwrap();
+    let published = op.resume(&manifest, request(2061)).await.unwrap();
+    assert_eq!(published.receipt.revision, 1);
+    op.begin_capacity_release(request(2062)).await.unwrap();
+    op.release_capacity(request(2063)).await.unwrap();
+    let pin = client
+        .pin_resources(&binding, 1, PinId::candidate().unwrap(), || 1000, request(2064))
+        .await
+        .unwrap();
+    let head = pin.head(1000).await.unwrap();
+    assert_eq!(head.deployment, 1);
+    let ResourcePage::Leaf { entries } =
+        pin.page(&head.roots.resources.unwrap(), 1000).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let frame = pin.version(&entry.value, 1000).await.unwrap();
+        let slot = gesta_iac::record::Slot::new("resource", entry.key, None).unwrap();
+        let record = key.open(&frame, &slot).unwrap();
+        let current = record.payload().unwrap()["current"].map().unwrap();
+        let attrs: Value = serde_json::from_slice(current["attrs"].bytes().unwrap()).unwrap();
+        assert_eq!(account.0.borrow().get(current["lookup"].bytes().unwrap()), Some(&attrs));
+    }
+    pin.release(request(2065)).await.unwrap();
 }
