@@ -1,6 +1,11 @@
 //! Stage operations under one writer grant. Replay a lost answer with the same request id
 //! and arguments. After takeover, bind the original operation to the new grant and use fresh ids.
 
+mod journal;
+mod recovery;
+pub use journal::*;
+pub use recovery::*;
+
 use super::{Error, RegistryClient};
 use gesta_iac::capacity::{
     Bounds, Charge, FrozenPlan, OPENING_BYTES, Open, Phase, Release, Reservation, Summary,
@@ -132,17 +137,28 @@ impl Operation<'_> {
         request: OperationId,
         mut body: Value,
     ) -> Result<T, Error> {
-        let fields = body.as_object_mut().ok_or(Refusal::BadRequest)?;
-        fields.insert("grant".into(), json!(self.grant));
-        fields.insert("operation".into(), json!(self.open.operation));
+        body.as_object_mut()
+            .ok_or(Refusal::BadRequest)?
+            .insert("operation".into(), json!(self.open.operation));
+        let req = Request::new(Method::Post, format!("/v2/stages/{}/{path}", self.grant.stage));
+        self.send(req, request, body).await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        req: Request,
+        request: OperationId,
+        mut body: Value,
+    ) -> Result<T, Error> {
+        body.as_object_mut().ok_or(Refusal::BadRequest)?.insert("grant".into(), json!(self.grant));
         // A full-size frame already fills the record codec's entire base64 allowance.
         // Encode the surrounding envelope separately from that limit.
-        let bytes = if body.get("bytes").is_some() {
+        let bytes = if body.get("bytes").is_some() || body.get("record").is_some() {
             serde_json::to_vec(&body).map_err(|_| Refusal::BadRequest)?
         } else {
             transport::canonical(&body).map_err(|_| Refusal::BadRequest)?
         };
-        let req = Request::new(Method::Post, format!("/v2/stages/{}/{path}", self.grant.stage))
+        let req = req
             .header(LEASE_HEADER, self.grant.token.to_string())
             .header(REQUEST_HEADER, request.to_string())
             .header("content-type", "application/json")
@@ -152,6 +168,11 @@ impl Operation<'_> {
 
     pub async fn open(&self, request: OperationId) -> Result<Opening, Error> {
         let reply: Opening = self.post("open", request, json!(self.open)).await?;
+        self.check_opening(&reply)?;
+        Ok(reply)
+    }
+
+    fn check_opening(&self, reply: &Opening) -> Result<(), Error> {
         self.client.check_store(reply.store)?;
         if reply.stage != self.grant.stage
             || reply.operation != self.open.operation
@@ -168,7 +189,7 @@ impl Operation<'_> {
         {
             return Err(Error::InvalidResponse);
         }
-        Ok(reply)
+        Ok(())
     }
 
     fn check_id(&self, id: CapacityId) -> Result<(), Error> {

@@ -1,3 +1,5 @@
+#[path = "registry_operation/journal.rs"]
+mod journal;
 use futures_util::future::LocalBoxFuture;
 use gesta_iac::{
     capacity::{Bounds, Error as Capacity, FrozenPlan, Open, Reservation},

@@ -8,6 +8,7 @@ mod writer;
 use crate::{HttpTransport, STATE_TOKEN, StateTransport, UrlStore, state::exchange};
 use gesta_iac::StoreChoice;
 use gesta_iac::capacity::Error as Capacity;
+use gesta_iac::dispatch::Error as Dispatch;
 use gesta_iac::identity::OperationId;
 use gesta_iac::identity::{ProjectId, StackId, StageAddress, StageBinding, StageId, StoreId};
 use gesta_iac::record::MAX_COUNTER;
@@ -33,6 +34,14 @@ pub enum Error {
     InvalidResponse,
     InvalidObject,
     ImmutableConflict,
+    NotAdmitted,
+    NotDirty,
+    JournalOutcome,
+    OutcomeUnknown,
+    ResolutionConflict,
+    WrongKind,
+    NotReachable,
+    NotPrepared,
     Registry(Refusal),
 }
 
@@ -46,6 +55,14 @@ impl fmt::Display for Error {
             Self::InvalidResponse => "invalid registry response",
             Self::InvalidObject => "invalid_object",
             Self::ImmutableConflict => "immutable_conflict",
+            Self::NotAdmitted => "not_admitted",
+            Self::NotDirty => "not_dirty",
+            Self::JournalOutcome => "journal_outcome",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::ResolutionConflict => "resolution_conflict",
+            Self::WrongKind => "wrong_kind",
+            Self::NotReachable => "not_reachable",
+            Self::NotPrepared => "not_prepared",
             Self::Registry(error) => return error.fmt(f),
         })
     }
@@ -365,6 +382,22 @@ fn refusal(reply: &Response) -> Error {
         (409, "immutable_conflict") => return Error::ImmutableConflict,
         (409, "wrong_stage") => Refusal::WrongStage,
         (409, "wrong_operation") => Refusal::WrongOperation,
+        (409, "outside_scope") => Refusal::OutsideScope,
+        (409, "reserved") => Refusal::Reserved,
+        (409, "key_reserved") => Refusal::KeyReserved,
+        (409, "invalid_parent") => Refusal::InvalidParent,
+        (409, "stale_owner") => Refusal::Dispatch(Dispatch::StaleOwner),
+        (409, "stale_dirty") => Refusal::Dispatch(Dispatch::StaleDirty),
+        (409, "stale_journal") => Refusal::Dispatch(Dispatch::StaleJournal),
+        (409, "blocked") => Refusal::Dispatch(Dispatch::Blocked),
+        (409, "not_admitted") => return Error::NotAdmitted,
+        (409, "not_dirty") => return Error::NotDirty,
+        (409, "journal_outcome") => return Error::JournalOutcome,
+        (409, "outcome_unknown") => return Error::OutcomeUnknown,
+        (409, "resolution_conflict") => return Error::ResolutionConflict,
+        (409, "wrong_kind") => return Error::WrongKind,
+        (409, "not_reachable") => return Error::NotReachable,
+        (409, "not_prepared") => return Error::NotPrepared,
         (409, "recovery_required") => Refusal::Recovery,
         (409, "reservation_mismatch") => Refusal::ReservationMismatch,
         (409, "reservation_conflict") => Capacity::ReservationConflict.into(),
