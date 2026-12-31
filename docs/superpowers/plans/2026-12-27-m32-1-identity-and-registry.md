@@ -248,7 +248,10 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Bind the declared output references to registered producer ids in one
   registry read. Preserve relative and qualified spellings. Recheck a preview
   against the current membership and producer bindings.
-- [ ] Add runner project selection and use the reference snapshot in registered sessions.
+- [x] Select the project on the engine and both Cloudflare runners. Pass the
+  full address to stage sources. Reject invalid names before loading sources
+  and keep legacy state and local `dev` files restricted to `default`.
+- [ ] Use the reference snapshot in registered sessions.
   Test default project, missing remote project, unused registrations, stale
   cursors, candidate-id collision, duplicate request ids and copied local roots.
 - [ ] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
