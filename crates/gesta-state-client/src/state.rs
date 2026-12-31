@@ -114,7 +114,10 @@ impl StateTransport for HttpTransport {
 
 /// Send `request`, retrying a lost answer, a 429 or a 5xx. Returns the last answer, or the last
 /// failure to get one.
-async fn exchange(transport: &dyn StateTransport, request: &Request) -> Result<Response, String> {
+pub(crate) async fn exchange(
+    transport: &dyn StateTransport,
+    request: &Request,
+) -> Result<Response, String> {
     let mut wait = Duration::from_millis(100);
     let mut last = Err("no attempt was made".to_owned());
     for attempt in 0..ATTEMPTS {

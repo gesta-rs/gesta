@@ -18,6 +18,10 @@ Only `initialize` creates the store and its `default` project. `lookup` reads th
 stack, stage binding and membership generation together. A preview of a missing stage
 leaves the inventory unchanged.
 
+Registration publishes revision zero. Its resource, ownership, availability and
+evidence indexes are empty. `Registry::current_base` returns that head even if
+the first lease request fails. A reader can pin it after capacity is configured.
+
 Each project creation or stage registration advances the membership generation once.
 If the reply is lost, repeat the same request with the original candidates. The receipt
 returns the original result. Use a new lookup for current membership. If membership

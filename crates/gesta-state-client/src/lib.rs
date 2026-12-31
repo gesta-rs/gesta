@@ -14,6 +14,7 @@ use gesta_iac::{
 use gesta_state::PROTOCOL;
 use gesta_state::wire::Summary;
 
+pub mod registry;
 mod state;
 pub use state::{Connect, DEFAULT_TTL, DurableStateStore, HttpTransport, StateTransport};
 

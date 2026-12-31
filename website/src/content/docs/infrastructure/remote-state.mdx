@@ -57,6 +57,13 @@ Wrote a new GESTA_STATE_TOKEN to .env. Keep a copy.
 Deployed gesta-state: it answers, and takes the token. Runs choose it with GESTA_STATE=cloudflare.
 ```
 
+The M32.1 test Worker uses a separate `v2-test-store` build on a fresh store.
+It accepts no protocol 1 requests. Only `GET /v2/version` is public.
+`UrlStore::open_registry` and `Opener::open_registry` authenticate before
+reading the store id. Both reject a different pinned id. A lost registration
+reply needs the same private [operation directory](/how-it-works/iac-engine/#store-registration).
+Do not use this build with `state init` or an existing store.
+
 `state init` asks Cargo for `gesta-state-worker` at the exact version of
 `gesta-state-cloudflare`. It builds a temporary copy with worker-build 0.9.x on stable Rust
 and uploads it as `gesta-state` to the account `CLOUDFLARE_ACCOUNT_ID` names. You need the
