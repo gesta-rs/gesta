@@ -140,8 +140,9 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     if req.body.len() > limit {
         return Err(refuse(413, "too_large"));
     }
-    let body: Json = serde_json::from_slice(&req.body).map_err(|_| bad_request())?;
-    if serde_json::to_vec(&body).map_err(|_| bad_request())? != req.body {
+    let mut body: Json = serde_json::from_slice(&req.body).map_err(|_| bad_request())?;
+    let mut canonical = serde_json::to_vec(&body).map_err(|_| bad_request())?;
+    if canonical != req.body {
         return Err(bad_request());
     }
     let (grant, _) = parts(path, &body)?;
@@ -187,10 +188,21 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
         }
         path.push_str(target.strip_prefix(&req.path).ok_or_else(bad_request)?);
     }
+    // Authenticate the grant on both authorities, but identify a retry by its
+    // arguments. Renewal changes the expiry, not the work being requested.
+    let fingerprint = if recovery(&path).is_some() {
+        String::new()
+    } else {
+        let credential = body.get_mut("grant").ok_or_else(bad_request)?.take();
+        canonical.clear();
+        serde_json::to_writer(&mut canonical, &body).map_err(|_| bad_request())?;
+        *body.get_mut("grant").ok_or_else(bad_request)? = credential;
+        digest(&canonical)
+    };
     let work = Work {
         path,
         request: request.into(),
-        fingerprint: digest(&req.body),
+        fingerprint,
         body,
         owners: existing::Owners::default(),
     };

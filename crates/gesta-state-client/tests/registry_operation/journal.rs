@@ -37,6 +37,29 @@ fn frame(name: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn renewed_authority_replays_the_opening_but_cannot_change_its_arguments() {
+    let (conn, client, grant) = admitted().await;
+    let mut input = open();
+    let request_id = id("first-open");
+    conn.server.advance(1000);
+    let renewed = client.renew(&grant, 60000, request(9281)).await.unwrap();
+    let original = client.operation(grant.stage, &grant, &input).unwrap();
+    assert_eq!(
+        original.open(request_id).await.unwrap_err(),
+        Error::Registry(Refusal::GrantMismatch)
+    );
+    let current = client.operation(grant.stage, &renewed, &input).unwrap();
+    let receipt = current.open(request_id).await.unwrap();
+    assert_eq!(receipt.predecessor_head, input.predecessor);
+    input.requested_capacity = serde_json::from_value(json!(format!("{:032x}", 9282))).unwrap();
+    let other = client.operation(grant.stage, &renewed, &input).unwrap();
+    assert_eq!(
+        other.open(request_id).await.unwrap_err(),
+        Error::Registry(Refusal::RequestConflict)
+    );
+}
+
+#[tokio::test]
 async fn a_replayed_pending_receipt_never_permits_a_second_send() {
     for (lose, separate) in [(false, false), (true, false), (false, true), (true, true)] {
         let (conn, client, grant) = admitted().await;
