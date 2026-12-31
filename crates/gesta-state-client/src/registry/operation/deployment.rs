@@ -11,6 +11,40 @@ fn request() -> Result<OperationId, Error> {
     OperationId::candidate().map_err(|_| Refusal::Io.into())
 }
 
+impl<'a> Operation<'a> {
+    /// Finish the staged checkpoint, including any interrupted verification,
+    /// ownership transfer and capacity refund. Keep both arguments until success.
+    /// A lost promotion reply is retried through resume, never inferred from a GET.
+    pub async fn finish_publication(
+        &self,
+        checkpoint: &Checkpoint,
+        manifest: &Manifest,
+    ) -> Result<Resumed<'a>, Error> {
+        self.check_preparation(checkpoint, manifest).map_err(|_| Refusal::BadRequest)?;
+        let finished = match self.result(manifest).await {
+            Ok(receipt) if self.grant.mode == Mode::Active => self.resumed(receipt),
+            Ok(_) => self.resume(manifest, request()?).await?,
+            Err(Error::NotFound) => {
+                let mut cursor = self.prepare(checkpoint, manifest, request()?).await?;
+                while !matches!(cursor, Verification::Verified { .. }) {
+                    cursor = self.verify(manifest, &cursor, 4, request()?).await?;
+                }
+                if manifest.delta_root.is_none() && self.grant.mode == Mode::Active {
+                    self.resumed(self.swap(manifest, request()?).await?)
+                } else {
+                    self.resume(manifest, request()?).await?
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let active = self.client.operation(self.grant.stage, &finished.grant, self.open)?;
+        if let ReleaseStatus::Releasing(_) = active.begin_capacity_release(request()?).await? {
+            active.release_capacity(request()?).await?;
+        }
+        Ok(finished)
+    }
+}
+
 enum Target<'a> {
     Create(&'a Providers, &'a Row),
     Existing(&'a gesta_iac::registered::Batch<'a>),

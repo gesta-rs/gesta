@@ -271,19 +271,13 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let candidate = op.recover_candidate(&deployment, &key, None, &read).await.unwrap();
     lose();
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
-    let mut progress = op.prepare(&checkpoint, &manifest, request(2036)).await.unwrap();
-    for n in 0..16 {
-        if matches!(progress, Verification::Verified { .. }) {
-            break;
-        }
-        progress = op.verify(&manifest, &progress, 4, request(2040 + n)).await.unwrap();
-    }
-    assert!(matches!(progress, Verification::Verified { .. }));
-    op.decide(&manifest, request(2060)).await.unwrap();
-    let published = op.resume(&manifest, request(2061)).await.unwrap();
+    let progress = op.prepare(&checkpoint, &manifest, request(2036)).await.unwrap();
+    assert!(!matches!(progress, Verification::Verified { .. }));
+    op.verify(&manifest, &progress, 1, request(2040)).await.unwrap();
+    let published = op.finish_publication(&checkpoint, &manifest).await.unwrap();
     assert_eq!(published.receipt.revision, 1);
-    op.begin_capacity_release(request(2062)).await.unwrap();
-    op.release_capacity(request(2063)).await.unwrap();
+    let retry = op.finish_publication(&checkpoint, &manifest).await.unwrap();
+    assert_eq!(retry.receipt, published.receipt);
     let pin = client
         .pin_resources(&binding, 1, PinId::candidate().unwrap(), &now, request(2064))
         .await
@@ -392,16 +386,8 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let candidate = op.recover_candidate(&deployment, &key, None, &read).await.unwrap();
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
     assert!(manifest.delta_root.is_none());
-    let mut cursor = op.prepare(&checkpoint, &manifest, request(2102)).await.unwrap();
-    for i in 0..16 {
-        if matches!(cursor, Verification::Verified { .. }) {
-            break;
-        }
-        cursor = op.verify(&manifest, &cursor, 4, request(2110 + i)).await.unwrap();
-    }
-    assert_eq!(op.swap(&manifest, request(2130)).await.unwrap().revision, 2);
-    op.begin_capacity_release(request(2131)).await.unwrap();
-    op.release_capacity(request(2132)).await.unwrap();
+    let published = op.finish_publication(&checkpoint, &manifest).await.unwrap();
+    assert_eq!(published.receipt.revision, 2);
     let after = client.planning_sample(&binding, 2, &now).await.unwrap();
     assert_eq!(after.head()["roots"]["ownership"], sampled.head()["roots"]["ownership"]);
     assert_eq!(after.head()["roots"]["evidence"], sampled.head()["roots"]["evidence"]);
