@@ -10,7 +10,7 @@ mod full {
     use super::*;
     schedules!(true; clean_abort,opening_refusal,capacity_refusal,renewal_fences_stale,
         partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,
-        frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration,
+        frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration,retained_copy,
         abort_definitive_refusal,conflicting_journal,ordinary_update,ordinary_cleanup,delete_last,
         redeploy_after_abort, protected_cleanup, reduce_update, reduce_noop, refuse_abort_success,
         lost_provider_outcome,partial_deployment,concurrent_journal,delete_first_crash,
@@ -27,7 +27,7 @@ mod ledger_discovery {
 mod projected {
     use super::*;
     schedules!(false;
-        capacity_offline,late_provider_success,pinned_reader,cleanup_crash,retained_copy,
+        capacity_offline,late_provider_success,pinned_reader,cleanup_crash,
         bounds_fencing,dirty_advanced,abort_wins,decision_wins,
         fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
 }
@@ -169,17 +169,6 @@ impl Schedule {
                     json!({"disposition":id,"reference":{"version":version,"length":length}}),
                     *ok
                 );
-            }
-            "steps/reclaim-prior" => {
-                self.check_state(ok);
-                assert_eq!(
-                    scalar::<String>(
-                        stage,
-                        "SELECT id FROM v2_objects WHERE kind='evidence_index'"
-                    ),
-                    ok["evidence"]
-                );
-                self.boundaries.push(path.into());
             }
             "steps/reserve-0"
             | "steps/reserve-1"

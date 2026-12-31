@@ -5,6 +5,8 @@
 
 #[path = "v2_scenarios/discovery.rs"]
 mod discovery;
+#[path = "v2_scenarios/gc.rs"]
+mod gc;
 #[path = "v2_scenarios/initial.rs"]
 mod initial;
 #[path = "v2_scenarios/lifecycle.rs"]
@@ -91,6 +93,7 @@ struct Schedule {
     duplicate: Option<(String, Response)>,
     offline: Option<String>,
     cloud: provider::Cloud,
+    collection: gc::Collection,
     cleanup: Option<gesta_iac::ownership::Disposition>,
     boundaries: Vec<String>,
 }
@@ -146,10 +149,17 @@ impl Schedule {
         }
         if matches!(name, "wire/pin-before" | "wire/pin-during") {
             // The standalone vectors start at gate 8. Both schedules start at 14.
+            assert_eq!(
+                fixture["expect"]["ok"]["body"]["gate_sequence"],
+                fixture["input"]["before"]["gate_sequence"]
+            );
             fixture["expect"]["ok"]["body"]["gate_sequence"] = self.gate_sequence.clone();
             self.boundaries.push("scenario gate instead of standalone pin gate".into());
         }
         let actual = check(&reply, &fixture["expect"]["ok"]);
+        if matches!(name, "wire/read-before" | "wire/read-during") {
+            self.historical_pin(name, &fixture["input"]["request"]);
+        }
         if step["drop_reply"] == true {
             return;
         }
@@ -197,6 +207,7 @@ impl Schedule {
                 self.boundaries.push("fresh provider and keys".into());
             }
             "restart" => {
+                self.collection.restart();
                 self.next = None;
             }
             "unavailable" => {
@@ -318,15 +329,15 @@ impl Schedule {
             "steps/stale-client" | "steps/replan" | "steps/publish-during-bind" => {
                 self.boundaries.push(path.into())
             }
-            "steps/retry-not-proven"
-            | "steps/fail-not-proven"
+            "steps/retry-not-proven" | "steps/fail-not-proven" => self.boundaries.push(path.into()),
+            "steps/reclaim-prior"
             | "steps/gc-pinned"
             | "steps/gc-begin"
             | "steps/gc-edge"
             | "steps/recover-ticket"
             | "steps/gc-replay"
             | "steps/gc-drain"
-            | "steps/retention-gc" => self.boundaries.push(path.into()),
+            | "steps/retention-gc" => self.gc(path, &fixture),
             _ => self.observe(path, &fixture),
         }
     }
@@ -354,6 +365,7 @@ fn execute(name: &str, complete: bool) {
         duplicate: None,
         offline: None,
         cloud: provider::Cloud::new(initial),
+        collection: gc::Collection::default(),
         cleanup: None,
         boundaries: vec![],
     };
@@ -386,6 +398,7 @@ fn execute(name: &str, complete: bool) {
             && schedule.retry.is_none()
     );
     schedule.cloud.check(&fixture["expect"]["ok"]);
+    schedule.collection.finish(&fixture["expect"]["ok"]);
     assert_eq!(schedule.boundaries.is_empty(), complete, "{name}: {:?}", schedule.boundaries);
     eprintln!("{name}: outside the native transport: {:?}", schedule.boundaries);
     let expected = &fixture["expect"]["ok"];
