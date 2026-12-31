@@ -187,17 +187,16 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
     let epoch = before("ownership_epoch")?;
     let deployment = before("deployment")?;
     let changes = !m["delta_root"].is_null();
-    // Disposing an outstanding copy changes the registry but preserves the
-    // public ownership-generation index and therefore its epoch.
-    let advances_epoch = candidate.pointer("/roots/ownership") != prior.pointer("/roots/ownership");
+    // The bounded delta walk distinguishes adds from removals. A new owner
+    // initializes the epoch; only losing a logical owner advances it again.
+    let changed = candidate.pointer("/roots/ownership") != prior.pointer("/roots/ownership");
     let advance = |counter, yes| if yes { next(counter) } else { Ok(counter) };
     if m["predecessor"] != revision
         || m["revision"] != next(revision)?
         || candidate.get("revision") != m.get("revision")
         || m["ownership_epoch"] != epoch
-        || (advances_epoch && !changes)
-        || candidate.get("ownership_epoch").and_then(Json::as_u64)
-            != Some(advance(epoch, advances_epoch)?)
+        || (changed && !changes)
+        || (!changed && candidate.get("ownership_epoch").and_then(Json::as_u64) != Some(epoch))
         || candidate.get("deployment").and_then(Json::as_u64)
             != Some(advance(deployment, ck["result"] == "success")?)
         || candidate.pointer("/roots/availability") != ck.get("availability")

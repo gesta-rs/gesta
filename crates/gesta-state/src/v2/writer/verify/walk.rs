@@ -12,6 +12,9 @@ pub(super) struct Walk {
     unmatched_versions: u64,
     pending: u64,
     updates: Option<Updates>,
+    candidate_epoch: u64,
+    created: bool,
+    deleted: bool,
 }
 
 fn schema(sql: &impl Sql) -> Result<()> {
@@ -333,7 +336,10 @@ pub(super) fn begin(
     let store = Store::open(sql, stage, op)?;
     let old = recovery::predecessor(sql, checkpoint)?;
     let new = store.read("head", text(manifest, "candidate_head")?, false)?;
-    let mut walk = Walk::default();
+    let mut walk = Walk {
+        candidate_epoch: new.get("ownership_epoch").and_then(Json::as_u64).ok_or_else(mismatch)?,
+        ..Walk::default()
+    };
     if checkpoint["result"] == "success"
         && manifest["delta_root"].is_null()
         && !checkpoint["plan_root"].is_null()
@@ -497,6 +503,8 @@ impl Walk {
             } else if edge.kind == "owner_delta" {
                 for entry in array(&page, "entries")? {
                     checkpoint::validate_delta(sql, checkpoint, manifest, entry)?;
+                    self.created |= entry.pointer("/value/before").is_some_and(Json::is_null);
+                    self.deleted |= entry.pointer("/value/after").is_some_and(Json::is_null);
                 }
             }
             self.reached += u64::from(!edge.prior);
@@ -504,6 +512,20 @@ impl Walk {
         }
         self.pending = self.pending.checked_sub(consumed).ok_or_else(corrupt)?;
         let done = self.pending == 0 && branch.is_none();
+        if done {
+            let epoch =
+                checkpoint.get("ownership_epoch").and_then(Json::as_u64).ok_or_else(corrupt)?;
+            let expected = if self.deleted {
+                next(epoch)?
+            } else if self.created {
+                epoch.max(1)
+            } else {
+                epoch
+            };
+            if self.candidate_epoch != expected {
+                return Err(conflict("manifest_mismatch"));
+            }
+        }
         if done && self.updates.as_ref().is_some_and(|u| u.remaining != 0) {
             return Err(conflict("incomplete"));
         }
