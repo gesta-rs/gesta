@@ -86,7 +86,7 @@ pub struct Publication {
     pub cursor: Verification,
 }
 
-fn commitment(value: &impl Serialize) -> Result<String, Error> {
+pub(in crate::registry::operation) fn commitment(value: &impl Serialize) -> Result<String, Error> {
     let value = serde_json::to_value(value).map_err(|_| Error::InvalidResponse)?;
     let bytes = transport::canonical(&value).map_err(|_| Error::InvalidResponse)?;
     if bytes.len() > 4096 {
@@ -104,12 +104,20 @@ impl Operation<'_> {
     ) -> Result<Publication, Error> {
         let reply: Publication =
             self.send(self.recovery("publication"), request, json!({"manifest":manifest})).await?;
-        let ck = &reply.checkpoint;
-        let m = &reply.manifest;
+        self.check_preparation(&reply.checkpoint, &reply.manifest)?;
+        if commitment(&reply.manifest)? != manifest {
+            return Err(Error::InvalidResponse);
+        }
+        reply.cursor.check(&reply.manifest, manifest)?;
+        Ok(reply)
+    }
+
+    pub(in crate::registry::operation) fn check_checkpoint(
+        &self,
+        ck: &Checkpoint,
+    ) -> Result<(), Error> {
         self.client.check_store(ck.store)?;
-        if commitment(m)? != manifest
-            || commitment(ck)? != m.checkpoint
-            || ck.stage != self.grant.stage
+        if ck.stage != self.grant.stage
             || ck.operation != self.open.operation
             || ck.binding_generation != self.grant.binding_generation
             || ck.graph_generation != self.grant.graph_generation
@@ -125,20 +133,36 @@ impl Operation<'_> {
                 &ck.affected,
                 &ck.availability,
                 &ck.evidence_root,
-                &m.delta_root,
             ])
             || (ck.result == CheckpointResult::Partial) != ck.obligations_root.is_some()
             || (ck.result == CheckpointResult::Partial && ck.availability.is_none())
         {
             return Err(Error::InvalidResponse);
         }
+        Ok(())
+    }
+
+    pub(in crate::registry::operation) fn check_preparation(
+        &self,
+        ck: &Checkpoint,
+        m: &Manifest,
+    ) -> Result<(), Error> {
+        self.check_checkpoint(ck)?;
+        if commitment(ck)? != m.checkpoint || m.ownership_epoch != ck.ownership_epoch {
+            return Err(Error::InvalidResponse);
+        }
+        self.check_manifest(m)
+    }
+
+    pub(in crate::registry::operation) fn check_manifest(&self, m: &Manifest) -> Result<(), Error> {
         let acks: &[&str] =
             if m.delta_root.is_some() { &["stage", "registry"] } else { &["stage"] };
-        if m.operation != ck.operation
-            || m.stage != ck.stage
-            || m.predecessor_head != ck.predecessor_head
-            || m.membership_generation != ck.membership_generation
-            || m.ownership_epoch != ck.ownership_epoch
+        if m.operation != self.open.operation
+            || m.stage != self.grant.stage
+            || m.predecessor_head != self.open.predecessor
+            || m.membership_generation != self.grant.membership_generation
+            || !valid_roots(&[&m.delta_root])
+            || !hash(&m.checkpoint)
             || m.predecessor >= MAX_COUNTER
             || m.revision != m.predecessor + 1
             || !hash(&m.inventory)
@@ -147,13 +171,26 @@ impl Operation<'_> {
         {
             return Err(Error::InvalidResponse);
         }
-        let valid = match &reply.cursor {
+        Ok(())
+    }
+}
+
+impl Verification {
+    pub(in crate::registry::operation) fn check(
+        &self,
+        m: &Manifest,
+        manifest: &str,
+    ) -> Result<(), Error> {
+        let valid = match self {
             Verification::Inventory(p) | Verification::Walk(p) => {
                 p.operation == m.operation
                     && p.manifest == manifest
                     && p.inventory == m.inventory
                     && p.offset <= MAX_COUNTER
                     && p.version <= MAX_COUNTER
+                    && (p.offset == 0) == p.visited.is_none()
+                    && (!matches!(self, Self::Inventory(_))
+                        || (p.offset == 0 && p.frontier.is_some()))
                     && valid_roots(&[&p.frontier, &p.visited])
             }
             Verification::Verified { operation, manifest: id, inventory, checkpoint } => {
@@ -166,6 +203,6 @@ impl Operation<'_> {
         if !valid {
             return Err(Error::InvalidResponse);
         }
-        Ok(reply)
+        Ok(())
     }
 }

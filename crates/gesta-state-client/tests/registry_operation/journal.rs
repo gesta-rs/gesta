@@ -5,7 +5,7 @@ use gesta_iac::{
 };
 use gesta_state_client::registry::operation::{Header, JournalMutation, Outcome, Verification};
 
-fn apply(conn: &Connection, grant: &Grant, name: &str) {
+pub(super) fn apply(conn: &Connection, grant: &Grant, name: &str) {
     let input = &case(name)["input"]["request"];
     let mut body = input["body"].clone();
     body["grant"] = json!(grant);

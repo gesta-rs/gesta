@@ -2,8 +2,10 @@
 //! and arguments. After takeover, bind the original operation to the new grant and use fresh ids.
 
 mod journal;
+mod publish;
 mod recovery;
 pub use journal::*;
+pub use publish::*;
 pub use recovery::*;
 
 use super::{Error, RegistryClient};

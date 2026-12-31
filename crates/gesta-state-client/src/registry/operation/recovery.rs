@@ -5,6 +5,7 @@ use gesta_iac::{
     record::MAX_FRAME,
 };
 
+mod obligations;
 mod publication;
 pub use publication::*;
 
