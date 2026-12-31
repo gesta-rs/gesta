@@ -1,5 +1,6 @@
 //! Commit the private typed key before requesting the global resource id. A lost
 //! reply leaves an inactive reservation, never a second candidate or active owner.
+pub(super) mod unused;
 use super::*;
 use crate::sql::Value;
 use serde_json::Value as Json;
@@ -134,6 +135,12 @@ pub(super) fn reserve(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Resp
     Ok(send(None, Action::Claim { grant: grant.clone(), claim }))
 }
 
+fn registry_schema(sql: &impl Sql) -> Result<()> {
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_claims(resource TEXT PRIMARY KEY NOT NULL,operation TEXT NOT NULL,instance TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,owner_generation INTEGER NOT NULL)",&[])?;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_unused_claims(resource TEXT PRIMARY KEY,receipt BLOB NOT NULL)",&[])?;
+    Ok(())
+}
+
 pub(super) fn participant(
     sql: &impl Sql,
     grant: &Grant,
@@ -162,7 +169,10 @@ pub(super) fn participant(
     if shadow::current_owner(sql, stage, &claim.resource)?.is_some() {
         return Err(conflict("id_collision"));
     }
-    sql.exec("CREATE TABLE IF NOT EXISTS v2_claims(resource TEXT PRIMARY KEY NOT NULL,operation TEXT NOT NULL,instance TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,owner_generation INTEGER NOT NULL)",&[])?;
+    registry_schema(sql)?;
+    if !sql.query("SELECT 1 FROM v2_unused_claims WHERE resource=?1", &args[..1])?.is_empty() {
+        return Err(conflict("retired"));
+    }
     let mut values = Vec::from(args);
     values.push(Value::text(stage));
     if sql.query("SELECT 1 FROM v2_claims WHERE resource=?1 AND operation=?2 AND instance=?3 AND stage=?4 AND status='reserved'",&values)?.is_empty(){

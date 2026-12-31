@@ -84,9 +84,57 @@ fn validate(sql: &impl Sql, op: &str, entries: &[Json]) -> Result<Vec<(String, S
     Ok(blocked)
 }
 
-pub(super) fn replace(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Response> {
+pub(super) fn settled(sql: &impl Sql, op: &str, ck: &Json) -> Result<()> {
+    let key = [Value::text(op)];
+    let refused = !sql.query(
+        "SELECT 1 FROM v2_resolutions WHERE operation=?1 AND json_extract(entry,'$.mode') IN ('refused','blocked') LIMIT 1",
+        &key,
+    )?.is_empty();
+    if refused != (ck["result"] == "partial") {
+        return Err(conflict("incomplete"));
+    }
+    if !refused {
+        return Ok(());
+    }
+    // The journal may have advanced since the last obligations CAS. Matching
+    // the header alone cannot prove an old unknown was removed.
+    let rows =
+        sql.query("SELECT entry FROM v2_obligations WHERE operation=?1 ORDER BY resource", &key)?;
+    let entries = rows
+        .iter()
+        .map(|row| {
+            let text = row.first().and_then(Value::as_str).ok_or_else(corrupt)?;
+            serde_json::from_str(text).map_err(|_| corrupt())
+        })
+        .collect::<std::result::Result<Vec<Json>, _>>()?;
+    if journal::obligations_root(&entries)? != ck["obligations_root"]
+        || !validate(sql, op, &entries)?.is_empty()
+        || !sql
+            .query(
+                "SELECT 1 FROM v2_obligations o JOIN v2_declarations d USING(operation,resource)
+             WHERE o.operation=?1 AND d.status='reserved' LIMIT 1",
+                &key,
+            )?
+            .is_empty()
+    {
+        return Err(conflict("incomplete"));
+    }
+    Ok(())
+}
+
+pub(super) fn replace(sql: &impl Sql, grant: &Grant, body: &Json, fresh: bool) -> Result<Response> {
     let op = body["operation"].as_str().ok_or_else(bad_request)?;
     let mut header = operation::load(sql, grant, op)?;
+    // A pending request receipt pins the exact CAS arguments. The stage
+    // already committed the root, but a retirement answer may have been lost.
+    if !fresh {
+        return claim::unused::resume(
+            sql,
+            grant,
+            op,
+            header.get("obligations_root").and_then(Json::as_str).ok_or_else(corrupt)?,
+        );
+    }
     if body.get("phase") != header.get("phase")
         || body.get("expected_journal") != header.get("journal_root")
         || body.get("expected_root") != header.get("obligations_root")
@@ -106,6 +154,13 @@ pub(super) fn replace(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Resp
     schema(sql)?;
     let blocked = validate(sql, op, entries)?;
     let root = journal::obligations_root(entries)?;
+    let settled = !entries.is_empty()
+        && entries
+            .iter()
+            .all(|e| e.pointer("/value/reason").and_then(Json::as_str) != Some("unknown"));
+    if settled {
+        claim::schema(sql)?;
+    }
     let operation = Value::text(op);
     if !blocked.is_empty() {
         for (dispatch, entry) in blocked {
@@ -129,5 +184,13 @@ pub(super) fn replace(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Resp
     }
     *header.get_mut("obligations_root").ok_or_else(corrupt)? = root;
     operation::save(sql, &header)?;
+    if settled {
+        return claim::unused::resume(
+            sql,
+            grant,
+            op,
+            header.get("obligations_root").and_then(Json::as_str).ok_or_else(corrupt)?,
+        );
+    }
     Ok(Response::json(200, &json!({"root":header.get("obligations_root")})))
 }

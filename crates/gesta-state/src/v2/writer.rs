@@ -199,6 +199,8 @@ enum Action {
     Publication { grant: Grant, operation: String, step: publication::Step },
     ReleaseCapacity { grant: Grant, release: capacity::release::Release },
     Claim { grant: Grant, claim: claim::Claim },
+    Retire { grant: Grant, claim: claim::unused::Unused },
+    Retired { grant: Grant, claim: claim::unused::Unused },
     Capacity { grant: Grant, message: capacity::Message },
     Bind(Fence),
     Admit { fence: Fence, token: u64, snapshot: Snapshot },
@@ -282,6 +284,14 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
         (locator, Action::Capacity { grant, message }) => {
             authorize_step(sql, grant, locator.as_deref(), message.operation(), now_ms)
                 .and_then(|()| capacity::participant(sql, grant, locator.as_deref(), message))
+        }
+        (None, Action::Retire { grant, claim }) => {
+            authorize_step(sql, grant, None, &claim.operation, now_ms)
+                .and_then(|()| claim::unused::retire(sql, grant, claim))
+        }
+        (Some(locator), Action::Retired { grant, claim }) => {
+            authorize_step(sql, grant, Some(locator), &claim.operation, now_ms)
+                .and_then(|()| claim::unused::confirm(sql, grant, claim))
         }
         (locator, Action::Claim { grant, claim }) => {
             authorize_step(sql, grant, locator.as_deref(), &claim.operation, now_ms)

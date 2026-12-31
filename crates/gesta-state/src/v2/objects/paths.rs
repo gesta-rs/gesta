@@ -12,7 +12,13 @@ impl<S: Sql> Objects<'_, S> {
     pub(super) fn project(&self, kind: &str, id: &str, node: &Json) -> Result<()> {
         if !matches!(
             kind,
-            "resources" | "ownership" | "evidence_index" | "affected" | "head" | "availability"
+            "resources"
+                | "ownership"
+                | "owner_delta"
+                | "evidence_index"
+                | "affected"
+                | "head"
+                | "availability"
         ) {
             return Ok(());
         }

@@ -268,7 +268,17 @@ impl Transfer {
         let encoded = bytes(&reply)?;
         charge(&mut self.budget.receipts, (encoded.len() + request.len()) as u64)?;
         // Refusals commit. No business checks are allowed below this point.
-        for change in changes {
+        for (change, entry) in changes.into_iter().zip(entries) {
+            if entry.pointer("/value/before").is_some_and(Json::is_null) {
+                // Consume the provisional row in this bounded batch. Visibility
+                // still comes exclusively from the owner generation flip.
+                let [stage, resource, ..] = &change;
+                sql.exec(
+                    "UPDATE v2_claims SET status='installed' WHERE stage=?1 AND resource=?2
+                          AND operation=?3 AND status='reserved'",
+                    &[stage.clone(), resource.clone(), Value::text(&self.operation)],
+                )?;
+            }
             sql.exec(
                 "INSERT INTO v2_owner_changes(stage,resource,generation,claim,disposition)
                  VALUES(?1,?2,?3,?4,?5)",

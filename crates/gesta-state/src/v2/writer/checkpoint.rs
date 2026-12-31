@@ -1,6 +1,7 @@
 //! Bind the proposed revision to the current operation, not the writer that happened
 //! to finish it. A takeover can continue the same preparation, never replace it.
 mod evidence;
+mod partial;
 use super::*;
 use crate::sql::Value;
 use crate::v2::objects::{Objects, digest};
@@ -134,6 +135,7 @@ pub(super) fn freeze(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respo
         return Err(conflict("invalid_phase"));
     }
     settled(sql, op)?;
+    obligations::settled(sql, op, ck)?;
     let objects = Objects::open(sql, &grant.fence.stage)?;
     for (field, kind) in [
         ("affected", "affected"),
@@ -143,6 +145,9 @@ pub(super) fn freeze(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Respo
         if !ck[field].is_null() {
             objects.length(kind, ck[field].as_str().ok_or_else(bad_request)?)?;
         }
+    }
+    if ck["result"] == "partial" {
+        partial::frozen(sql, ck)?;
     }
     schema(sql)?;
     *header.get_mut("checkpoint").ok_or_else(corrupt)? = json!(hash);
@@ -194,6 +199,9 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
         objects.length("owner_delta", m["delta_root"].as_str().ok_or_else(mismatch)?)?;
     }
     objects.length("inventory", m["inventory"].as_str().ok_or_else(mismatch)?)?;
+    if ck["result"] == "partial" {
+        partial::candidate(sql, ck, m, &prior, &candidate)?;
+    }
     Ok(())
 }
 
