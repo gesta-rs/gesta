@@ -149,6 +149,12 @@ If the registry already recorded the release, repeating the request returns
 the same receipt. The stage checks the registry record before it accepts
 confirmation. The original replacement cannot run after a reduction.
 
+For a reduced update, mark the resource dirty and pass the pending update
+to `record_existing`. `execute_existing` takes the reduced proposal. The
+provider sees the new props at the prior instance and lookup. Recovery
+uses that same target and the original approval digest. The stage swaps
+the verified head without changing ownership or scheduling cleanup.
+
 ## Ownership and publication
 
 The engine's `ownership` module separates a provisional claim from an active owner.
