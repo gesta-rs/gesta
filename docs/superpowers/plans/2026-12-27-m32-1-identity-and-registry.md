@@ -130,7 +130,10 @@ to the external engine repository. Check for intervening changes before implemen
   and publish by stage swap without changing ownership.
 - [x] Publish satisfied replacements without a provider journal. Verify the
   unchanged resource and evidence, including after release takeover.
-- [ ] Extend preparation to partial results with outstanding work.
+- [x] Compare the phase, journal and prior obligations roots. Record refused
+  and blocked resolutions and page outstanding work across takeover.
+- [ ] Prepare and publish partial checkpoints with the settled obligations
+  and availability indexes. Preserve the last successful deployment.
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
