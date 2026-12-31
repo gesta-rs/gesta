@@ -230,6 +230,12 @@ head without waiting for the writer to release capacity. A stage allows
 record. A later deploy cannot change that read. Call `Registry::unpin_resources`
 when done. After release or expiry the reader must start again.
 
+To list resources, call `Registry::pinned_resources` with no cursor, then
+pass `next` back with the same pin. Each page starts after the last resource
+id and returns at most 256 records or 4 MiB of sealed frames. A short page
+can still have a cursor. Stop when `next` is `None`. If the pin expires,
+start over with a new pin and no cursor.
+
 Two pins of the same revision can see different dirty producers.
 `Registry::pinned_dirty` returns up to 256 resource ids from the pin's dirty
 set. Resume after the last id. Clearing the live set does not change the page
