@@ -442,6 +442,7 @@ fn a_reader_is_not_live_until_the_registry_rechecks_its_sample() {
     let before = ok(&server, &pinned(&old, "pages", &old["head"]));
     assert_eq!(before["dirty"], old["dirty"]);
     assert_eq!(before["revision"], 0);
+    assert_eq!(before["page"]["revision"], old["revision"]);
     let head = ok(&server, &pinned(&now, "pages", &now["head"]));
     let resources = &head["page"]["roots"]["resources"];
     let page = ok(&server, &pinned(&now, "pages", resources));
@@ -2095,6 +2096,109 @@ fn obligations_include_every_transitively_blocked_dispatch_even_in_reverse_id_or
             stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(rows, [peer]);
     }
+}
+
+#[test]
+fn recovery_cannot_abort_a_committed_retention_decision() {
+    let trace = scenario("scenarios", "decision-wins");
+    let initial = &trace["input"]["initial"];
+    let (mut server, grant) = prior_stage(initial, &initial["owner"]);
+    local_plan(&server, &grant, "retain");
+    let commands = trace["input"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step["run"].as_str()?.strip_prefix("wire/"))
+        .skip_while(|name| *name != "retain-mark");
+    for name in commands {
+        check(&server, name, Some(&grant));
+        if name == "retain-verify-0" {
+            break;
+        }
+    }
+    check(&server, "retain-decide", Some(&grant));
+    server.now = grant["expires_ms"].as_u64().unwrap();
+    let next = &check(&server, "takeover", None)["grant"];
+    denied(server.serve(&request("retain-abort", Some(next))), "decided");
+    check(&server, "retain-resume", Some(next));
+}
+
+#[test]
+fn pins_on_the_same_head_keep_their_own_dirty_generation() {
+    let (server, grant) = frozen();
+    check(&server, "admit-plan", Some(&grant));
+    check(&server, "reserve-owner", Some(&grant));
+    let before = ok(&server, &reader(1, 0));
+    let mark = check(&server, "first-mark", Some(&grant));
+    let after = ok(&server, &reader(2, 0));
+    assert_eq!(before["head"], after["head"]);
+    for (pin, dirty) in [(&before, json!({"generation":0,"root":null})), (&after, mark)] {
+        assert_eq!(pin["dirty"], dirty);
+        assert_eq!(ok(&server, &pinned(pin, "pages", &pin["head"]))["dirty"], dirty);
+    }
+}
+
+#[test]
+fn recovery_cannot_checkpoint_a_pending_dispatch() {
+    let (server, grant) = dirty();
+    check(&server, "record-create", Some(&grant));
+    for kind in ["evidence", "evidence-index", "affected"] {
+        check(&server, &format!("put-first-deploy-race-{kind}"), Some(&grant));
+    }
+    server.set_now(61000);
+    let next = &ok(&server, &request("takeover", None))["grant"];
+    let header = read_recovery(&server, next, "header", json!({}));
+    let early = change(request("first-checkpoint", Some(next)), 19201, |body| {
+        body["expected_journal"] = header["journal_root"].clone();
+        for key in ["journal_root", "resolution_root"] {
+            body["checkpoint"][key] = header[key].clone();
+        }
+    });
+    denied(server.serve(&early), "incomplete");
+}
+
+#[test]
+fn deleting_the_prior_does_not_authorize_an_unjournaled_creation() {
+    let (server, grant) = reserved_copy("delete-first-crash", "replacement");
+    check(&server, "record-delete-first", Some(&grant));
+    let deleted = check(&server, "record-delete-first-gap", Some(&grant));
+    let forged = change(request("record-replacement-observed", Some(&grant)), 19202, |body| {
+        body["expected"] = deleted["version"].clone();
+    });
+    denied(server.serve(&forged), "stale_journal");
+    check(&server, "record-replacement-create", Some(&grant));
+    check(&server, "record-replacement-observed", Some(&grant));
+}
+
+#[test]
+fn a_delayed_local_swap_cannot_publish_after_takeover() {
+    let initial = &scenario("scenarios", "local-only")["input"]["initial"];
+    let (mut server, grant) = prior_stage(initial, &initial["owner"]);
+    local_plan(&server, &grant, "local");
+    for name in [
+        "local-mark",
+        "put-local-only-inventory",
+        "put-local-only-head",
+        "put-first-deploy-race-evidence",
+        "put-first-deploy-race-evidence-index",
+        "put-first-deploy-race-affected",
+        "local-checkpoint",
+        "local-prepare",
+        "local-verify-0",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    let mut substituted = case("local-prepare")["input"]["request"]["body"]["manifest"].take();
+    substituted["candidate_head"] = initial["head"].clone();
+    let forged = change(request("local-swap", Some(&grant)), 19203, |body| {
+        body["manifest"] =
+            json!(gesta_state::v2::objects::digest(&serde_json::to_vec(&substituted).unwrap()));
+    });
+    denied(server.serve(&forged), "manifest_mismatch");
+    let delayed = server.begin(&request("local-swap", Some(&grant)));
+    server.now = grant["expires_ms"].as_u64().unwrap();
+    check(&server, "takeover", None);
+    denied(server.step(&delayed), "stale_writer");
 }
 
 #[test]
