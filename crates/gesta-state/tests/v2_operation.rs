@@ -784,6 +784,19 @@ fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
         )
         .unwrap();
     index.execute("INSERT INTO v2_owner_heads VALUES(?1,?2)", params![stage, epoch]).unwrap();
+    index.execute_batch("CREATE TABLE v2_claims(resource TEXT PRIMARY KEY,operation TEXT,instance TEXT UNIQUE,stage TEXT,status TEXT,owner_generation INTEGER)").unwrap();
+    index
+        .execute(
+            "INSERT INTO v2_claims VALUES(?1,?2,?3,?4,'installed',?5)",
+            params![
+                resource,
+                operation,
+                registry_owner["instances"][0]["id"].as_str().unwrap(),
+                stage,
+                registry_owner["owner_generation"].as_i64().unwrap()
+            ],
+        )
+        .unwrap();
     index
         .execute(
             "INSERT INTO v2_owner_changes VALUES(?1,?2,?3,?4,?5)",
@@ -821,7 +834,13 @@ fn local_plan(server: &SqlStore, grant: &Json, prefix: &str) {
     check(server, &format!("{prefix}-open"), Some(grant));
     check(server, "reserve-capacity", Some(grant));
     if prefix != "local" {
-        let name = if prefix == "retain" { "retained-copy" } else { "ordinary-update" };
+        let name = match prefix {
+            "retain" => "retained-copy",
+            "delete" => "delete-last",
+            "cleanup" => "ordinary-cleanup",
+            "update" => "ordinary-update",
+            _ => panic!("unknown plan: {prefix}"),
+        };
         check(server, &format!("put-{name}-approved-intent"), Some(grant));
         check(server, &format!("put-{name}-plan"), Some(grant));
     }
@@ -833,6 +852,184 @@ fn local_plan(server: &SqlStore, grant: &Json, prefix: &str) {
     let reply = server.serve(&admit);
     assert_eq!(reply.status, 200);
     assert_eq!(serde_json::from_slice::<Json>(&reply.body).unwrap(), bounds["expect"]["ok"]);
+}
+
+#[test]
+fn deletion_cleanup_and_retention_publish_only_the_approved_disposition() {
+    for (prefix, name) in
+        [("delete", "delete-last"), ("cleanup", "ordinary-cleanup"), ("retain", "retained-copy")]
+    {
+        let trace = scenario("scenarios", name);
+        let initial = &trace["input"]["initial"];
+        let expected = &trace["expect"]["ok"];
+        let (server, grant) = prior_stage(initial, &initial["owner"]);
+        local_plan(&server, &grant, prefix);
+        let apply = |case: &str| check(&server, case, Some(&grant));
+        let mut started = false;
+        for item in trace["input"]["steps"].as_array().unwrap() {
+            let Some(case) = item["run"].as_str().and_then(|s| s.strip_prefix("wire/")) else {
+                continue;
+            };
+            if case.ends_with("-mark") {
+                started = true;
+            }
+            if !started {
+                continue;
+            }
+            if case.ends_with("-release") {
+                let resume = format!("{prefix}-resume");
+                let mut step = server.begin(&request(&resume, Some(&grant)));
+                while step.status == 202 {
+                    step = server.step(&step);
+                    let published:bool=server.stage.0.query_row("SELECT json_extract(CAST(header AS TEXT),'$.phase')='published' FROM v2_operations",[],|r|r.get(0)).unwrap();
+                    if published {
+                        let closed: bool = server
+                            .index
+                            .0
+                            .query_row("SELECT closed_by IS NOT NULL FROM v2_gates", [], |r| {
+                                r.get(0)
+                            })
+                            .unwrap();
+                        assert!(closed);
+                        let status: String = server
+                            .index
+                            .0
+                            .query_row("SELECT status FROM v2_claims", [], |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(status, "installed");
+                        break;
+                    }
+                }
+                assert_eq!(step.status, 202);
+                // Lose the stage release acknowledgment; resume must not apply
+                // the disposition twice or issue another provider call.
+                apply(&resume);
+            }
+            if case.ends_with("-result") {
+                check(&server, case, None);
+            } else {
+                apply(case);
+            }
+        }
+        let head: String = server
+            .stage
+            .0
+            .query_row(
+                "SELECT head FROM v2_writer_work WHERE reservations=0 AND pending IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expected["head"], head);
+        let deletes:i64=server.stage.0.query_row("SELECT count(*) FROM v2_journal WHERE json_extract(CAST(entry AS TEXT),'$.outcome')='deleted'",[],|r|r.get(0)).unwrap();
+        assert_eq!(expected["deletes"], deletes);
+        let claim: Vec<u8> = server
+            .index
+            .0
+            .query_row(
+                "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expected["owner"], serde_json::from_slice::<Json>(&claim).unwrap());
+        if prefix == "delete" {
+            for (db, query) in [
+                (
+                    &server.stage.0,
+                    "SELECT resource FROM v2_retired WHERE NOT EXISTS(SELECT 1 FROM v2_declarations)",
+                ),
+                (&server.index.0, "SELECT resource FROM v2_claims WHERE status='retired'"),
+            ] {
+                let retired: String = db.query_row(query, [], |r| r.get(0)).unwrap();
+                assert_eq!(expected["retired"], json!([retired]));
+            }
+        } else {
+            let delta:Vec<u8>=server.stage.0.query_row("SELECT delta FROM v2_declarations JOIN v2_published_members USING(operation,resource) WHERE status='published'",[],|r|r.get(0)).unwrap();
+            let published: Json = serde_json::from_slice(&delta).unwrap();
+            assert_eq!(published.get("after"), expected.get("owner"));
+        }
+        if prefix == "retain" {
+            use gesta_state::v2::objects::Objects;
+            let db = &server.stage.0;
+            let (id, version, length, disposition): (String, String, i64, Vec<u8>) = db
+                .query_row(
+                    "SELECT evidence,version,length,disposition FROM v2_disposition_pins",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                expected["dispositions"],
+                json!([serde_json::from_slice::<Json>(&disposition).unwrap()])
+            );
+            let gc = scenario("steps", "retention-gc");
+            assert_eq!(
+                gc["expect"]["ok"]["retained"],
+                json!({id:{"version":version,"length":length}})
+            );
+            db.execute_batch("DELETE FROM v2_checkpoints; DELETE FROM v2_uploads;").unwrap();
+            db.execute("DELETE FROM v2_object_chunks WHERE id=?1", [&version]).unwrap();
+            db.execute("DELETE FROM v2_objects WHERE id=?1", [&version]).unwrap();
+            let objects =
+                Objects::open(&server.stage, initial["active"]["stage"].as_str().unwrap()).unwrap();
+            assert_eq!(objects.get("evidence", &version).unwrap().len() as i64, length);
+        }
+    }
+}
+
+#[test]
+fn retention_cannot_publish_a_deletion_for_the_same_candidate_head() {
+    let initial = &scenario("scenarios", "retained-copy")["input"]["initial"];
+    let (server, grant) = prior_stage(initial, &initial["owner"]);
+    local_plan(&server, &grant, "retain");
+    for name in [
+        "retain-mark",
+        "put-first-deploy-race-resource",
+        "put-first-deploy-race-resources",
+        "put-pinned-reader-owner-delta",
+        "put-ordinary-cleanup-inventory",
+        "put-first-deploy-race-evidence",
+        "put-delete-first-crash-evidence-index-2",
+        "put-retained-copy-head",
+        "put-delete-first-crash-evidence",
+        "put-delete-first-crash-evidence-index",
+        "put-first-deploy-race-affected",
+        "retain-checkpoint",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    let deleted = &case("cleanup-prepare")["input"]["request"]["body"]["manifest"];
+    let prepare = change(request("retain-prepare", Some(&grant)), 17211, |b| {
+        for k in ["inventory", "delta_root"] {
+            b["manifest"][k] = deleted[k].clone();
+        }
+    });
+    let response = server.serve(&prepare);
+    assert_eq!(response.status, 200);
+    let state: Json = serde_json::from_slice(&response.body).unwrap();
+    let verify = change(request("retain-verify-0", Some(&grant)), 17212, |b| {
+        b["manifest"] = state.get("manifest").unwrap().clone();
+    });
+    denied(server.serve(&verify), "stale_owner");
+    let head: String =
+        server.stage.0.query_row("SELECT head FROM v2_writer_work", [], |r| r.get(0)).unwrap();
+    assert_eq!(initial["head"], head);
+}
+
+#[test]
+fn cleanup_rejects_a_changed_predecessor_or_the_wrong_copy_before_dispatch() {
+    let protected = &scenario("scenarios", "protected-cleanup")["input"]["initial"];
+    let (server, grant) = prior_stage(protected, &protected["owner"]);
+    denied(server.serve(&request("cleanup-open", Some(&grant))), "stale_plan");
+    denied(server.serve(&request("record-cleanup", Some(&grant))), "wrong_operation");
+    let initial = &scenario("scenarios", "ordinary-cleanup")["input"]["initial"];
+    let mut other = initial["owner"].clone();
+    other["instances"][1]["id"] = json!("xxxxxxxxxxxxxxxx");
+    let (server, grant) = prior_stage(initial, &other);
+    local_plan(&server, &grant, "cleanup");
+    denied(server.serve(&request("cleanup-mark", Some(&grant))), "stale_owner");
+    assert_eq!(read_recovery(&server, &grant, "header", json!({}))["dirty"], initial["dirty"]);
 }
 
 #[test]

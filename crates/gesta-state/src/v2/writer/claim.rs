@@ -142,6 +142,18 @@ fn registry_schema(sql: &impl Sql) -> Result<()> {
     Ok(())
 }
 
+// Apply tombstones only when the installed generation is released. A staged
+// batch does not change the globally reserved logical id or its disposition.
+pub(super) fn retire_installed(sql: &impl Sql, stage: &str, operation: &str) -> Result<()> {
+    registry_schema(sql)?;
+    sql.exec("CREATE INDEX IF NOT EXISTS v2_removed_owners ON v2_owner_changes(stage,generation,resource)
+              WHERE CAST(claim AS TEXT)='null'",&[])?;
+    sql.exec("UPDATE v2_claims SET status='retired',operation=?2 WHERE stage=?1 AND status='installed'
+              AND resource IN (SELECT c.resource FROM v2_owner_changes c JOIN v2_owner_heads h USING(stage,generation)
+              WHERE c.stage=?1 AND CAST(c.claim AS TEXT)='null')",&[Value::text(stage),Value::text(operation)])?;
+    Ok(())
+}
+
 pub(super) fn participant(
     sql: &impl Sql,
     grant: &Grant,
@@ -171,7 +183,14 @@ pub(super) fn participant(
         return Err(conflict("id_collision"));
     }
     registry_schema(sql)?;
-    if !sql.query("SELECT 1 FROM v2_unused_claims WHERE resource=?1", &args[..1])?.is_empty() {
+    if !sql
+        .query(
+            "SELECT 1 FROM v2_unused_claims WHERE resource=?1
+        UNION ALL SELECT 1 FROM v2_claims WHERE resource=?1 AND status='retired'",
+            &args[..1],
+        )?
+        .is_empty()
+    {
         return Err(conflict("retired"));
     }
     let mut values = Vec::from(args);

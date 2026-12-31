@@ -208,10 +208,18 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
         objects.length("owner_delta", m["delta_root"].as_str().ok_or_else(mismatch)?)?;
     }
     objects.length("inventory", m["inventory"].as_str().ok_or_else(mismatch)?)?;
-    if ck["result"] == "partial" {
+    let op = ck["operation"].as_str().ok_or_else(corrupt)?;
+    let disposal = !sql
+        .query(
+            "SELECT 1 FROM v2_dispatches WHERE operation=?1
+        AND action IN ('delete','cleanup','retain') LIMIT 1",
+            &[Value::text(op)],
+        )?
+        .is_empty();
+    if ck["result"] == "partial" || disposal {
         partial::candidate(sql, ck, m, &prior, &candidate)?;
-    } else if ck["result"] == "success" {
-        let op = ck["operation"].as_str().ok_or_else(corrupt)?;
+    }
+    if ck["result"] == "success" {
         let local = local::only_updates(sql, op)?;
         if local == changes {
             return Err(conflict("wrong_authority"));

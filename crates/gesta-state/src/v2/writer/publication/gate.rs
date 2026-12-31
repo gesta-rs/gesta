@@ -184,6 +184,7 @@ pub(super) fn open(sql: &impl Sql, grant: &Grant, op: &str, ack: &Json) -> Resul
     fields.insert("gate".into(), json!("open"));
     fields.insert("gate_sequence".into(), json!(seq));
     if sql.query("UPDATE v2_gates SET sequence=?4,closed_by=NULL WHERE stage=?1 AND closed_by=?2 AND sequence=?3 RETURNING 1",&[Value::text(stage),Value::text(op),Value::int(record.sequence),Value::int(seq)])?.is_empty(){return Err(conflict("stale_decision"))}
+    claim::retire_installed(sql, stage, op)?;
     sql.exec(
         "UPDATE v2_decisions SET opened=?3 WHERE stage=?1 AND operation=?2",
         &[Value::text(stage), Value::text(op), storage::encode(&gate)?],

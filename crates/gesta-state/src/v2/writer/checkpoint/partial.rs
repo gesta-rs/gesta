@@ -64,6 +64,9 @@ pub(super) fn candidate(
            SELECT d.resource AS id,d.action,d.instance FROM v2_dispatches d JOIN v2_journal j
              USING(operation,dispatch) WHERE d.operation=?2
              AND json_extract(j.entry,'$.outcome') IN ('observed','deleted','deleted_prior')
+           UNION ALL SELECT d.resource,d.action,d.instance FROM v2_dispatches d JOIN v2_resolutions r
+             USING(operation,dispatch) WHERE d.operation=?2 AND d.action='retain'
+             AND json_extract(r.entry,'$.mode')='approved'
          ), delta AS (
            SELECT id,json_extract(entry,'$.value.before') AS old_owner,
                      json_extract(entry,'$.value.after') AS new_owner
@@ -86,6 +89,8 @@ pub(super) fn candidate(
                   OR json_extract(d.new_owner,'$.kind')!='provider'
                   OR json_extract(d.new_owner,'$.instances[0].id') IS NOT e.instance))
               OR (e.action='delete' AND d.new_owner IS NOT NULL)
+              OR (e.action IN ('cleanup','retain','delete') AND d.old_owner IS NULL)
+              OR (e.action IN ('cleanup','retain') AND d.new_owner IS NULL)
               OR (e.action='update' AND NOT EXISTS (
                   SELECT 1 FROM leaves l WHERE l.side=1 AND l.kind='resources' AND l.id=e.id))
          LIMIT 1",

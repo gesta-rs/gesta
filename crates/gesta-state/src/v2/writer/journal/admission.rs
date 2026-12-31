@@ -120,7 +120,7 @@ impl Plan<'_> {
                         self.instance == prior && new != prior
                     }
                     // A cleanup targets the frozen superseded copy, not the current instance.
-                    "cleanup" => true,
+                    "cleanup" => self.instance != prior,
                     _ => self.instance == prior,
                 }
             }

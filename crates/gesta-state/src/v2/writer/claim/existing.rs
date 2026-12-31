@@ -83,7 +83,9 @@ impl Owners {
             || owner["kind"] != "provider"
             || owner["type"] != *token
             || owner.pointer("/instances/0/id").and_then(Json::as_str) != Some(current)
-            || (action == "update" && current != instance)
+            || (matches!(action, "update" | "delete") && current != instance)
+            || (action == "delete" && owner["instances"].as_array().map(Vec::len) != Some(1))
+            || (matches!(action, "cleanup" | "retain") && current == instance)
             || !owner["instances"]
                 .as_array()
                 .is_some_and(|copies| copies.iter().any(|c| c["id"] == instance))

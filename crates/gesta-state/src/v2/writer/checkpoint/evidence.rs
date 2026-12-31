@@ -63,13 +63,14 @@ pub(in super::super) fn validate_delta(
             }
         }
     }
+    let disposition = &value["disposition"];
     if before.is_null() {
         let rows=sql.query("SELECT instance,token FROM v2_declarations WHERE resource=?1 AND operation=?2 AND confirmed=1 AND status='reserved'",&[Value::text(key),Value::text(op)])?;
         let Some([Value::Text(instance), Value::Text(token)]) = rows.first().map(Vec::as_slice)
         else {
             return Err(invalid());
         };
-        if after["type"] != *token || after["owner_generation"] != 1 {
+        if !disposition.is_null() || after["type"] != *token || after["owner_generation"] != 1 {
             return Err(invalid());
         }
         if after["kind"] == "provider"
@@ -78,55 +79,64 @@ pub(in super::super) fn validate_delta(
         {
             return Err(invalid());
         }
+        return Ok(());
     }
-    if !before.is_null() {
-        let retained = sql.query(
-            "SELECT d.instance,p.delta FROM v2_dispatches d
-            JOIN v2_declarations c ON c.resource=d.resource AND c.status='published'
-            JOIN v2_published_members p ON p.operation=c.operation AND p.resource=c.resource
-            WHERE d.operation=?1 AND d.resource=?2 AND d.action='retain'",
-            &[Value::text(op), Value::text(key)],
-        )?;
-        if let Some(row) = retained.first() {
-            let [Value::Text(instance), delta] = row.as_slice() else {
-                return Err(corrupt().into());
-            };
-            let original: Json = storage::decode(delta)?;
-            let disposition = &value["disposition"];
-            let copies = before["instances"].as_array().ok_or_else(invalid)?;
-            let copy = copies.iter().find(|c| c["id"] == *instance).ok_or_else(invalid)?;
+    // A sealed resource rewrite is not proof of deletion. Require the exact
+    // frozen copy, its activated claim, and the dispatch that disposed of it.
+    let rows=sql.query("SELECT d.action,d.instance,d.dispatch,p.delta FROM v2_dispatches d
+        JOIN v2_declarations c ON c.resource=d.resource AND c.status='published' AND c.confirmed=1
+        JOIN v2_published_members p ON p.operation=c.operation AND p.resource=c.resource
+        WHERE d.operation=?1 AND d.resource=?2 AND d.action IN ('delete','cleanup','retain','replace_delete_first')",
+        &[Value::text(op),Value::text(key)])?;
+    let Some([Value::Text(action), Value::Text(instance), Value::Text(dispatch), delta]) =
+        rows.first().map(Vec::as_slice)
+    else {
+        if !disposition.is_null() || after.is_null() {
+            return Err(invalid());
+        }
+        return Ok(());
+    };
+    let original: Json = storage::decode(delta)?;
+    let copies = before["instances"].as_array().ok_or_else(invalid)?;
+    let copy = copies.iter().find(|c| c["id"] == *instance).ok_or_else(invalid)?;
+    let evidence = copy["evidence"].as_str().ok_or_else(invalid)?;
+    if original.get("after") != Some(before)
+        || disposition["instance"] != *instance
+        || lookup(&objects, "evidence_index", &roots["evidence"], evidence)?.is_some()
+    {
+        return Err(invalid());
+    }
+    match action.as_str() {
+        "delete" if !after.is_null() || copies.len() != 1 => return Err(invalid()),
+        "cleanup" | "retain" => {
             let remaining = after["instances"].as_array().ok_or_else(invalid)?;
-            if original.get("after") != Some(before)
-                || disposition["action"] != "retained"
-                || disposition["instance"] != *instance
-                || disposition["evidence"] != copy["evidence"]
-                || disposition["stage"] != stage
-                || disposition["operation"] != op
-                || disposition["resource"] != key
-                || disposition.pointer("/safeguard/removal").and_then(Json::as_str)
-                    != Some("retain")
+            if copies.first() == Some(copy)
                 || !remaining.iter().eq(copies.iter().filter(|c| c["id"] != *instance))
-                || lookup(
-                    &objects,
-                    "evidence_index",
-                    &roots["evidence"],
-                    copy["evidence"].as_str().ok_or_else(invalid)?,
-                )?
-                .is_some()
+                || ["owner_generation", "kind", "type", "stage", "resource"]
+                    .iter()
+                    .any(|k| before[*k] != after[*k])
             {
                 return Err(invalid());
             }
-        } else if value.pointer("/disposition/action").and_then(Json::as_str) == Some("retained") {
+        }
+        _ => {}
+    }
+    if action == "retain" {
+        if disposition["action"] != "retained"
+            || disposition["evidence"] != evidence
+            || disposition["stage"] != stage
+            || disposition["operation"] != op
+            || disposition["resource"] != key
+        {
             return Err(invalid());
         }
-    }
-    if let Some(dispatch) = value.pointer("/disposition/dispatch").and_then(Json::as_str) {
+    } else {
         let slot = journal::load(sql, op, dispatch)?.ok_or_else(invalid)?;
-        if slot.get("resource").and_then(Json::as_str) != Some(key)
-            || !matches!(
-                slot.get("outcome").and_then(Json::as_str),
-                Some("deleted" | "deleted_prior")
-            )
+        let expected = if action == "replace_delete_first" { "deleted_prior" } else { "deleted" };
+        if disposition["dispatch"] != *dispatch
+            || disposition["action"] != "deleted"
+            || slot.get("resource").and_then(Json::as_str) != Some(key)
+            || slot.get("outcome").and_then(Json::as_str) != Some(expected)
         {
             return Err(invalid());
         }

@@ -120,13 +120,24 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Re
                 clear(sql, &ck)?;
                 claim::schema(sql)?;
                 sql.exec("UPDATE v2_declarations SET status='published' WHERE operation=?1 AND status='reserved' AND confirmed=1 AND EXISTS (SELECT 1 FROM v2_published_members p WHERE p.operation=?1 AND p.resource=v2_declarations.resource)",&[Value::text(op)])?;
-                // A retained copy leaves the current declaration in place.
-                // Its next owner check must use the newly published claim.
+                // Release the typed key only after the registry has made the
+                // exact deletion visible. The logical id is never allocatable again.
+                sql.exec("INSERT INTO v2_retired(resource,operation)
+                    SELECT c.resource,p.operation FROM v2_published_members p JOIN v2_declarations c USING(resource)
+                    WHERE p.operation=?1 AND c.status='published' AND json_type(CAST(p.delta AS TEXT),'$.after')='null'",
+                    &[Value::text(op)])?;
+                sql.exec(
+                    "DELETE FROM v2_declarations WHERE status='published'
+                    AND resource IN (SELECT resource FROM v2_retired WHERE operation=?1)",
+                    &[Value::text(op)],
+                )?;
+                // Cleanup and retention preserve the typed key and generation
+                // but the next dispatch must match the reduced owner.
                 sql.exec(
                     "UPDATE v2_declarations SET operation=?1 WHERE status='published'
                       AND resource IN (SELECT p.resource FROM v2_published_members p
                          JOIN v2_dispatches d USING(operation,resource)
-                         WHERE p.operation=?1 AND d.action='retain')",
+                         WHERE p.operation=?1 AND d.action IN ('retain','cleanup'))",
                     &[Value::text(op)],
                 )?;
                 mark(sql, &mut header, "published")?;
