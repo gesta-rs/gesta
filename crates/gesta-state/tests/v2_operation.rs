@@ -803,6 +803,21 @@ fn prior_stage(initial: &Json, registry_owner: &Json) -> (SqlStore, Json) {
             params![stage, resource, epoch, serde_json::to_vec(registry_owner).unwrap(), b"null"],
         )
         .unwrap();
+    server
+        .stage
+        .0
+        .execute_batch(
+            "CREATE TABLE v2_dirty(stage TEXT PRIMARY KEY,generation INTEGER NOT NULL,root TEXT)",
+        )
+        .unwrap();
+    server
+        .stage
+        .0
+        .execute(
+            "INSERT INTO v2_dirty VALUES(?1,?2,NULL)",
+            params![stage, initial["dirty"]["generation"].as_i64().unwrap()],
+        )
+        .unwrap();
     let local = &server.stage.0;
     local.execute_batch("CREATE TABLE v2_declarations(resource TEXT PRIMARY KEY,operation TEXT,instance TEXT UNIQUE,parent TEXT,token TEXT,name TEXT,status TEXT,confirmed INTEGER,depth INTEGER,UNIQUE(parent,token,name));
         CREATE TABLE v2_published_members(operation TEXT,resource TEXT,delta BLOB,PRIMARY KEY(operation,resource));").unwrap();
@@ -836,12 +851,17 @@ fn local_plan(server: &SqlStore, grant: &Json, prefix: &str) {
     if prefix != "local" {
         let name = match prefix {
             "retain" => "retained-copy",
+            "create-first" => "create-first-replacement",
+            "replacement" => "delete-first-crash",
             "delete" => "delete-last",
             "cleanup" => "ordinary-cleanup",
             "update" => "ordinary-update",
             _ => panic!("unknown plan: {prefix}"),
         };
         check(server, &format!("put-{name}-approved-intent"), Some(grant));
+        if prefix == "replacement" {
+            check(server, "put-delete-first-crash-approved-intent-2", Some(grant));
+        }
         check(server, &format!("put-{name}-plan"), Some(grant));
     }
     let frozen = check(server, &format!("{prefix}-freeze"), Some(grant));
@@ -852,6 +872,262 @@ fn local_plan(server: &SqlStore, grant: &Json, prefix: &str) {
     let reply = server.serve(&admit);
     assert_eq!(reply.status, 200);
     assert_eq!(serde_json::from_slice::<Json>(&reply.body).unwrap(), bounds["expect"]["ok"]);
+}
+
+fn reserve_copy(grant: &Json) -> Request {
+    let step = scenario("steps", "reserve-replacement");
+    change(request("reserve-owner", Some(grant)), 18100, |b| {
+        *b = step.get("input").unwrap().clone();
+        b["grant"] = grant.clone();
+    })
+}
+
+fn reserved_copy(name: &str, prefix: &str) -> (SqlStore, Json) {
+    let initial = &scenario("scenarios", name)["input"]["initial"];
+    let (server, grant) = prior_stage(initial, &initial["owner"]);
+    local_plan(&server, &grant, prefix);
+    let reserve = reserve_copy(&grant);
+    let stale = change(reserve_copy(&grant), 18101, |b| {
+        b["expected"]["instances"][0]["evidence"] = json!(format!("{:032x}", 34))
+    });
+    denied(server.serve(&stale), "stale_owner");
+    let other = change(reserve_copy(&grant), 18102, |b| b["instance"] = json!("xxxxxxxxxxxxxxxx"));
+    denied(server.serve(&other), "outside_scope");
+    let sent = server.step(&server.begin(&reserve));
+    let delayed = server.step(&sent);
+    let mark = format!("{prefix}-mark");
+    denied(server.serve(&request(&mark, Some(&grant))), "stale_owner");
+    let expected = Response::json(200, &scenario("steps", "reserve-replacement")["expect"]["ok"]);
+    assert_eq!(server.serve(&reserve), expected);
+    assert_eq!(server.step(&delayed), expected);
+    check(&server, &mark, Some(&grant));
+    (server, grant)
+}
+
+fn published_copy(server: &SqlStore, expected: &Json) {
+    let claim: Vec<u8> = server
+        .index
+        .0
+        .query_row(
+            "SELECT claim FROM v2_owner_changes JOIN v2_owner_heads USING(stage,generation)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(expected["owner"], serde_json::from_slice::<Json>(&claim).unwrap());
+    for (db, query) in [
+        (&server.index.0, "SELECT instance FROM v2_claims WHERE status='installed'"),
+        (
+            &server.stage.0,
+            "SELECT instance FROM v2_declarations WHERE status='published' AND NOT EXISTS(SELECT 1 FROM v2_replacements)",
+        ),
+    ] {
+        let current: String = db.query_row(query, [], |r| r.get(0)).unwrap();
+        assert_eq!(expected["owner"]["instances"][0]["id"], current);
+        let head: String = db
+            .query_row(
+                "SELECT head FROM v2_writer_work WHERE pending IS NULL AND reservations=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expected["head"], head);
+    }
+}
+
+fn start_copy(name: &str, grant: &Json, id: u64) -> Request {
+    let mut req = change(request(name, Some(grant)), id, |_| {});
+    req.path.push_str("/start");
+    req
+}
+
+#[test]
+fn aborting_a_lost_copy_reservation_preserves_the_live_declaration() {
+    let initial = &scenario("scenarios", "create-first-replacement")["input"]["initial"];
+    for charged in [false, true] {
+        let (server, grant) = prior_stage(initial, &initial["owner"]);
+        local_plan(&server, &grant, "create-first");
+        let sent = server.step(&server.begin(&reserve_copy(&grant)));
+        let late = if charged { server.step(&sent) } else { sent };
+        let abort = change(request("abort-unused", Some(&grant)), 18130, |b| {
+            b["predecessor"] = initial["head"].clone()
+        });
+        assert_eq!(
+            server.serve(&abort),
+            Response::json(200, &case("abort-unused")["expect"]["ok"]["body"])
+        );
+        denied(server.step(&late), if charged { "reserved" } else { "aborting" });
+        check(&server, "abort-release", Some(&grant));
+        let result = server.serve(&request("abort-finish", Some(&grant)));
+        let mut expected = case("abort-finish")["expect"]["ok"]["body"].take();
+        expected["head"] = initial["head"].clone();
+        assert_eq!(result, Response::json(200, &expected));
+        published_copy(&server, initial);
+        let free: bool = server
+            .index
+            .0
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM v2_copy_claims)", [], |r| r.get(0))
+            .unwrap();
+        assert!(free);
+    }
+}
+
+#[test]
+fn delete_first_replacement_recovers_each_pending_slot_without_reusing_the_prior() {
+    for name in [
+        "delete-first-crash",
+        "delete-first-before-call",
+        "replacement-create-crash",
+        "replacement-before-create",
+    ] {
+        let (mut server, mut grant) = reserved_copy(name, "replacement");
+        let trace = scenario("scenarios", name);
+        denied(server.serve(&request("record-replacement-create", Some(&grant))), "blocked");
+        denied(server.serve(&start_copy("record-replacement-create", &grant, 18103)), "blocked");
+        let mut marked = false;
+        for item in trace["input"]["steps"].as_array().unwrap() {
+            let Some(case) = item["run"].as_str().and_then(|s| s.strip_prefix("wire/")) else {
+                continue;
+            };
+            if case == "replacement-mark" {
+                marked = true;
+                continue;
+            }
+            if !marked {
+                continue;
+            }
+            match case {
+                "takeover" => {
+                    server.now = 61000;
+                    let old = grant;
+                    grant = check(&server, "takeover", None)["grant"].take();
+                    denied(
+                        server.serve(&request("record-delete-first", Some(&old))),
+                        "stale_writer",
+                    );
+                    let header = read_recovery(&server, &grant, "header", json!({}));
+                    let journal = read_recovery(
+                        &server,
+                        &grant,
+                        "journal",
+                        json!({"root":header["journal_root"]}),
+                    );
+                    let discover = &scenario("steps", &format!("discover-{name}"))["expect"]["ok"];
+                    assert_eq!(header["dirty"], discover["dirty"]);
+                    assert_eq!(header["resolution_root"], discover["resolution"]);
+                    let entries = journal["entries"].as_array().unwrap();
+                    assert_eq!(entries.len(), discover["journal"].as_object().unwrap().len());
+                    for entry in entries {
+                        let dispatch = entry["dispatch"].as_str().unwrap();
+                        assert_eq!(entry["version"], discover["journal"][dispatch]);
+                        assert_eq!(
+                            entry["resource"],
+                            trace["input"]["initial"]["owner"]["resource"]
+                        );
+                    }
+                    assert_eq!(entries.last().unwrap()["outcome"], "pending");
+                }
+                "record-replacement-create" | "record-delete-first" => {
+                    let id = if case == "record-delete-first" { 18104 } else { 18107 };
+                    let start = start_copy(case, &grant, id);
+                    if name.ends_with("before-call") || name == "replacement-before-create" {
+                        let installed = server.serve(&start);
+                        assert_eq!(installed.status, 200);
+                        assert_eq!(
+                            serde_json::from_slice::<Json>(&installed.body).unwrap(),
+                            self::case(case)["expect"]["ok"]["body"]
+                        );
+                    }
+                    check(&server, case, Some(&grant));
+                    denied(server.serve(&start), "stale_journal");
+                }
+                "replacement-release" => {
+                    let receipt = check(&server, "replacement-resume", Some(&grant));
+                    assert_eq!(check(&server, "replacement-resume", Some(&grant)), receipt);
+                    grant = active(&grant);
+                    assert_eq!(
+                        grant,
+                        scenario("participants", "replacement-promote")["expect"]["ok"]
+                    );
+                    check(&server, "replacement-completed", Some(&grant));
+                    check(&server, case, Some(&grant));
+                }
+                "replacement-result" => {
+                    check(&server, case, None);
+                }
+                _ => {
+                    check(&server, case, Some(&grant));
+                }
+            }
+        }
+        published_copy(&server, &trace["expect"]["ok"]);
+    }
+}
+
+#[test]
+fn create_first_replacement_keeps_the_prior_until_a_separate_cleanup() {
+    let (server, grant) = reserved_copy("create-first-replacement", "create-first");
+    let trace = scenario("scenarios", "create-first-replacement");
+    let mut marked = false;
+    let mut delayed = None;
+    for item in trace["input"]["steps"].as_array().unwrap() {
+        let Some(case) = item["run"].as_str().and_then(|s| s.strip_prefix("wire/")) else {
+            continue;
+        };
+        if case == "create-first-mark" {
+            marked = true;
+            continue;
+        }
+        if !marked {
+            continue;
+        }
+        if case == "follow-freeze" {
+            check(&server, case, Some(&grant));
+            let admit = change(request("admit-plan", Some(&grant)), 18109, |b| {
+                let follow = &self::case("follow-freeze")["input"]["request"]["body"];
+                for k in ["capacity", "operation", "plan_root"] {
+                    b[k] = follow[k].clone();
+                }
+            });
+            let admitted = server.serve(&admit);
+            assert_eq!(admitted.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<Json>(&admitted.body).unwrap(),
+                scenario("participants", "bounds-follow-confirm")["expect"]["ok"]
+            );
+            continue;
+        }
+        if let Some(prefix) = case.strip_suffix("-release") {
+            let receipt = &scenario("participants", &format!("{prefix}-terminal"))["expect"]["ok"];
+            let resume = change(
+                request("first-resume", Some(&grant)),
+                if prefix == "follow" { 18106 } else { 18105 },
+                |b| {
+                    b["operation"] = receipt["operation"].clone();
+                    b["manifest"] = receipt["manifest"].clone();
+                },
+            );
+            if prefix == "create-first" {
+                let mut batch = server.begin(&resume);
+                for _ in 0..5 {
+                    batch = server.step(&batch);
+                }
+                assert_eq!(server.step(&batch).status, 202);
+                delayed = Some(batch);
+            }
+            assert_eq!(server.serve(&resume), Response::json(200, receipt));
+        }
+        if let Some(prefix) = case.strip_suffix("-result") {
+            check(&server, case, None);
+            let expected = if prefix == "follow" { "after-cleanup" } else { "both-live" };
+            published_copy(&server, &scenario("steps", expected)["expect"]["ok"]);
+            let held:bool=server.index.0.query_row("SELECT EXISTS(SELECT 1 FROM v2_copy_claims WHERE instance='zyxwvutsrqponmlk' AND status='outstanding')",[],|r|r.get(0)).unwrap();
+            assert_eq!(held, prefix != "follow");
+        } else {
+            check(&server, case, Some(&grant));
+        }
+    }
+    denied(server.step(&delayed.unwrap()), "superseded_operation");
 }
 
 #[test]

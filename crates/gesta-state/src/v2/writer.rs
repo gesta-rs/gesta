@@ -203,6 +203,7 @@ enum Action {
     Abort { grant: Grant, operation: String, proof: abort::Proof },
     ReleaseCapacity { grant: Grant, release: capacity::release::Release },
     Claim { grant: Grant, claim: claim::Claim },
+    Replace { grant: Grant, proposal: claim::copy::Proposal },
     Retire { grant: Grant, claim: claim::unused::Unused },
     Retired { grant: Grant, claim: claim::unused::Unused },
     Capacity { grant: Grant, message: capacity::Message },
@@ -306,6 +307,10 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
         (Some(locator), Action::Retired { grant, claim }) => {
             authorize_step(sql, grant, Some(locator), &claim.operation, now_ms)
                 .and_then(|()| claim::unused::confirm(sql, grant, claim))
+        }
+        (locator, Action::Replace { grant, proposal }) => {
+            authorize_step(sql, grant, locator.as_deref(), &proposal.operation, now_ms)
+                .and_then(|()| claim::copy::participant(sql, grant, locator.is_some(), proposal))
         }
         (locator, Action::Claim { grant, claim }) => {
             authorize_step(sql, grant, locator.as_deref(), &claim.operation, now_ms)

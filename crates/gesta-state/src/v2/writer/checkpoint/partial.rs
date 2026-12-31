@@ -91,6 +91,8 @@ pub(super) fn candidate(
               OR (e.action='delete' AND d.new_owner IS NOT NULL)
               OR (e.action IN ('cleanup','retain','delete') AND d.old_owner IS NULL)
               OR (e.action IN ('cleanup','retain') AND d.new_owner IS NULL)
+              OR (e.action IN ('create_replacement','replace_create_first') AND
+                   (d.old_owner IS NULL OR json_extract(d.new_owner,'$.instances[0].id') IS NOT e.instance))
               OR (e.action='update' AND NOT EXISTS (
                   SELECT 1 FROM leaves l WHERE l.side=1 AND l.kind='resources' AND l.id=e.id))
          LIMIT 1",

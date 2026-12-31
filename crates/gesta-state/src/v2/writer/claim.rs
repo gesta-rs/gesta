@@ -1,5 +1,6 @@
 //! Commit the private typed key before requesting the global resource id. A lost
 //! reply leaves an inactive reservation, never a second candidate or active owner.
+pub(super) mod copy;
 pub(super) mod existing;
 pub(super) mod unused;
 use super::*;
@@ -54,10 +55,10 @@ pub(super) fn replacement(sql: &impl Sql, op: &str, resource: &str, instance: &s
     Ok(())
 }
 
-fn ready(sql: &impl Sql, grant: &Grant, op: &str) -> Result<()> {
+fn ready(sql: &impl Sql, grant: &Grant, op: &str) -> Result<Json> {
     let header = operation::load(sql, grant, op)?;
     match header.get("phase").and_then(Json::as_str) {
-        Some("reserved" | "applying") => Ok(()),
+        Some("reserved" | "applying") => Ok(header),
         Some("opening" | "ready" | "frozen") => Err(conflict("bounds_pending")),
         _ => Err(conflict("reserved")),
     }
@@ -137,6 +138,7 @@ pub(super) fn reserve(sql: &impl Sql, grant: &Grant, body: &Json) -> Result<Resp
 }
 
 fn registry_schema(sql: &impl Sql) -> Result<()> {
+    copy::registry(sql)?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_claims(resource TEXT PRIMARY KEY NOT NULL,operation TEXT NOT NULL,instance TEXT UNIQUE NOT NULL,stage TEXT NOT NULL,status TEXT NOT NULL,owner_generation INTEGER NOT NULL)",&[])?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_unused_claims(resource TEXT PRIMARY KEY,receipt BLOB NOT NULL)",&[])?;
     Ok(())
@@ -146,6 +148,7 @@ fn registry_schema(sql: &impl Sql) -> Result<()> {
 // batch does not change the globally reserved logical id or its disposition.
 pub(super) fn retire_installed(sql: &impl Sql, stage: &str, operation: &str) -> Result<()> {
     registry_schema(sql)?;
+    copy::install(sql, stage, operation)?;
     sql.exec("CREATE INDEX IF NOT EXISTS v2_removed_owners ON v2_owner_changes(stage,generation,resource)
               WHERE CAST(claim AS TEXT)='null'",&[])?;
     sql.exec("UPDATE v2_claims SET status='retired',operation=?2 WHERE stage=?1 AND status='installed'
@@ -192,6 +195,12 @@ pub(super) fn participant(
         .is_empty()
     {
         return Err(conflict("retired"));
+    }
+    if !sql
+        .query("SELECT 1 FROM v2_copy_claims WHERE instance=?1", &[Value::text(&claim.instance)])?
+        .is_empty()
+    {
+        return Err(conflict("id_collision"));
     }
     let mut values = Vec::from(args);
     values.push(Value::text(stage));

@@ -253,6 +253,7 @@ pub(super) fn participant(
         }
         capacity::require_admitted(sql, grant, op)?;
         publication::choose_abort(sql, &p.stage, op, p)?;
+        claim::copy::abort(sql, &p.stage, op, false)?;
         return Ok(send(
             Some(&locator),
             Action::Abort { grant: grant.clone(), operation: op.into(), proof: p.clone() },
@@ -271,5 +272,6 @@ pub(super) fn participant(
         }
         sql.exec("DELETE FROM v2_abort_pending WHERE operation=?1", &[Value::text(op)])?;
     }
+    claim::copy::abort(sql, &p.stage, op, true)?;
     claim::unused::abort(sql, grant, op)
 }

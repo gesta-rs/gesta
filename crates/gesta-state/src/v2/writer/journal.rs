@@ -214,7 +214,15 @@ pub(super) fn record(
     validate_transition(current.as_ref(), expected, &plan.action, outcome)?;
     if outcome == "pending" {
         plan.admit(sql, grant, &header, body)?;
-        if matches!(plan.action.as_str(), "update" | "delete" | "cleanup") {
+        if matches!(
+            plan.action.as_str(),
+            "update"
+                | "delete"
+                | "cleanup"
+                | "replace_create_first"
+                | "replace_delete_first"
+                | "create_replacement"
+        ) {
             owners.check_copy(sql, &header, resource, &plan.instance, &plan.action)?;
         }
     }

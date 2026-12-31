@@ -151,6 +151,16 @@ pub(super) fn choose(
 pub(super) fn pending(sql: &impl Sql, stage: &str, op: &str) -> Result<Decided> {
     let record = read(sql, stage, op)?.ok_or_else(|| conflict("not_decided"))?;
     if record.opened.is_some()
+        && !sql
+            .query(
+                "SELECT 1 FROM v2_gates WHERE stage=?1 AND sequence>?2",
+                &[Value::text(stage), Value::int(next(record.sequence)?)],
+            )?
+            .is_empty()
+    {
+        return Err(conflict("superseded_operation"));
+    }
+    if record.opened.is_some()
         || sql
             .query(
                 "SELECT 1 FROM v2_gates WHERE stage=?1 AND closed_by=?2 AND sequence=?3",

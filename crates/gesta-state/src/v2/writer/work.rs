@@ -150,8 +150,9 @@ fn prepare(req: &Request) -> Result<Routed<'_>> {
     }
     let mut gate = Request::new(Method::Post, CHECK).json(&grant);
     match path {
-        "journal" | "journal/start"
-            if body.get("outcome").and_then(Json::as_str) == Some("pending") =>
+        "journal" | "journal/start" | "owners/reserve"
+            if body.get("outcome").and_then(Json::as_str) == Some("pending")
+                || (path == "owners/reserve" && body.get("expected").is_some()) =>
         {
             let id = body
                 .get("resource")
@@ -271,6 +272,9 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
         )?,
         "obligations" => super::obligations::replace(sql, &grant, &work.body, fresh)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,
+        "owners/reserve" if work.body.get("expected").is_some() => {
+            super::claim::copy::reserve(sql, &grant, &work.body, &work.owners)?
+        }
         "owners/reserve" => super::claim::reserve(sql, &grant, &work.body)?,
         path => capacity::handle(sql, &grant, path, &work.body)?,
     };

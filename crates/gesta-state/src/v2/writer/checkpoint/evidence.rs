@@ -86,7 +86,7 @@ pub(in super::super) fn validate_delta(
     let rows=sql.query("SELECT d.action,d.instance,d.dispatch,p.delta FROM v2_dispatches d
         JOIN v2_declarations c ON c.resource=d.resource AND c.status='published' AND c.confirmed=1
         JOIN v2_published_members p ON p.operation=c.operation AND p.resource=c.resource
-        WHERE d.operation=?1 AND d.resource=?2 AND d.action IN ('delete','cleanup','retain','replace_delete_first')",
+        WHERE d.operation=?1 AND d.resource=?2 AND d.action IN ('delete','cleanup','retain','replace_delete_first','replace_create_first')",
         &[Value::text(op),Value::text(key)])?;
     let Some([Value::Text(action), Value::Text(instance), Value::Text(dispatch), delta]) =
         rows.first().map(Vec::as_slice)
@@ -98,10 +98,41 @@ pub(in super::super) fn validate_delta(
     };
     let original: Json = storage::decode(delta)?;
     let copies = before["instances"].as_array().ok_or_else(invalid)?;
+    if original.get("after") != Some(before)
+        || rows.len() != 1
+        || !after.is_null()
+            && ["owner_generation", "kind", "type", "stage", "resource"]
+                .iter()
+                .any(|k| before[*k] != after[*k])
+    {
+        return Err(invalid());
+    }
+    if matches!(action.as_str(), "replace_create_first" | "replace_delete_first") {
+        let keep = action == "replace_create_first";
+        let next = after["instances"].as_array().ok_or_else(invalid)?;
+        let (current, old) = next.split_first().ok_or_else(invalid)?;
+        let new = current["id"].as_str().ok_or_else(invalid)?;
+        let creation = if keep { "replace_create_first" } else { "create_replacement" };
+        if old!=copies.get(usize::from(!keep)..).ok_or_else(invalid)?
+            || copies.iter().any(|c|c["id"]==new || c["evidence"]==current["evidence"])
+            || sql.query("SELECT 1 FROM v2_replacements r JOIN v2_dispatches d USING(operation,resource,instance)
+                JOIN v2_journal j ON j.operation=d.operation AND j.dispatch=d.dispatch
+                WHERE r.operation=?1 AND r.resource=?2 AND r.instance=?3 AND r.confirmed=1 AND d.action=?4
+                AND json_extract(CAST(j.entry AS TEXT),'$.outcome')='observed'",
+                &[Value::text(op),Value::text(key),Value::text(new),Value::text(creation)])?.is_empty(){
+            return Err(invalid());
+        }
+        if keep {
+            return if disposition.is_null() { Ok(()) } else { Err(invalid()) };
+        }
+        if before.pointer("/instances/0/id").and_then(Json::as_str) != Some(instance) {
+            return Err(invalid());
+        }
+    }
     let copy = copies.iter().find(|c| c["id"] == *instance).ok_or_else(invalid)?;
     let evidence = copy["evidence"].as_str().ok_or_else(invalid)?;
-    if original.get("after") != Some(before)
-        || disposition["instance"] != *instance
+    let journal_only = action == "cleanup" && disposition.is_null();
+    if (!journal_only && disposition["instance"] != *instance)
         || lookup(&objects, "evidence_index", &roots["evidence"], evidence)?.is_some()
     {
         return Err(invalid());
@@ -112,9 +143,6 @@ pub(in super::super) fn validate_delta(
             let remaining = after["instances"].as_array().ok_or_else(invalid)?;
             if copies.first() == Some(copy)
                 || !remaining.iter().eq(copies.iter().filter(|c| c["id"] != *instance))
-                || ["owner_generation", "kind", "type", "stage", "resource"]
-                    .iter()
-                    .any(|k| before[*k] != after[*k])
             {
                 return Err(invalid());
             }
@@ -133,8 +161,8 @@ pub(in super::super) fn validate_delta(
     } else {
         let slot = journal::load(sql, op, dispatch)?.ok_or_else(invalid)?;
         let expected = if action == "replace_delete_first" { "deleted_prior" } else { "deleted" };
-        if disposition["dispatch"] != *dispatch
-            || disposition["action"] != "deleted"
+        if (!journal_only
+            && (disposition["dispatch"] != *dispatch || disposition["action"] != "deleted"))
             || slot.get("resource").and_then(Json::as_str) != Some(key)
             || slot.get("outcome").and_then(Json::as_str) != Some(expected)
         {

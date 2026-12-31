@@ -65,10 +65,14 @@ pub(super) fn mark(
         if sql.query("SELECT 1 FROM v2_declarations d JOIN v2_dispatches p ON p.resource=d.resource
             WHERE d.resource=?1 AND p.operation=?2 AND (d.status='published' OR (d.operation=?2 AND d.status='reserved' AND d.confirmed=1)) LIMIT 1",
             &[Value::text(id),Value::text(operation)])?.is_empty(){return Err(conflict("stale_owner"))}
-        for row in sql.query("SELECT dispatch,instance,intent,action FROM v2_dispatches WHERE operation=?1 AND resource=?2 AND action IN ('update','retain','delete','cleanup')",
+        for row in sql.query("SELECT dispatch,instance,intent,action FROM v2_dispatches WHERE operation=?1 AND resource=?2
+            AND action IN ('update','retain','delete','cleanup','replace_create_first','replace_delete_first','create_replacement')",
             &[Value::text(operation), Value::text(id)])? {
             let [Value::Text(dispatch),Value::Text(instance),Value::Text(intent),Value::Text(action)]=<[Value;4]>::try_from(row).map_err(|_|corrupt())? else {return Err(corrupt().into())};
             owners.check_copy(sql,&header,id,&instance,&action)?;
+            if matches!(action.as_str(),"replace_create_first"|"create_replacement"){
+                claim::replacement(sql,operation,id,&instance)?;
+            }
             // Retention is an approved no-call disposition. Resolve it as
             // part of the dirty mark, without inventing a provider journal.
             if action=="retain" {

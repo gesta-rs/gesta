@@ -131,6 +131,11 @@ pub(super) fn handle(sql: &impl Sql, grant: &Grant, op: &str, step: &Step) -> Re
                     AND resource IN (SELECT resource FROM v2_retired WHERE operation=?1)",
                     &[Value::text(op)],
                 )?;
+                sql.exec("UPDATE v2_declarations AS c SET operation=?1,instance=r.instance
+                    FROM v2_replacements r JOIN v2_published_members p USING(operation,resource)
+                    WHERE r.operation=?1 AND r.confirmed=1 AND c.resource=r.resource AND c.status='published'
+                    AND json_extract(CAST(p.delta AS TEXT),'$.after.instances[0].id')=r.instance",&[Value::text(op)])?;
+                sql.exec("DELETE FROM v2_replacements WHERE operation=?1", &[Value::text(op)])?;
                 // Cleanup and retention preserve the typed key and generation
                 // but the next dispatch must match the reduced owner.
                 sql.exec(

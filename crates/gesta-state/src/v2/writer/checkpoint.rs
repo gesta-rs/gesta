@@ -212,7 +212,7 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
     let disposal = !sql
         .query(
             "SELECT 1 FROM v2_dispatches WHERE operation=?1
-        AND action IN ('delete','cleanup','retain') LIMIT 1",
+        AND action IN ('delete','cleanup','retain','replace_create_first','replace_delete_first') LIMIT 1",
             &[Value::text(op)],
         )?
         .is_empty();

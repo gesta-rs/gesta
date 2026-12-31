@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(in super::super) struct Owners {
     epoch: Option<u64>,
-    claims: BTreeMap<String, String>,
+    pub(super) claims: BTreeMap<String, String>,
 }
 
-fn hash(owner: &Json) -> Result<String> {
+pub(super) fn hash(owner: &Json) -> Result<String> {
     Ok(digest(&serde_json::to_vec(owner).map_err(|_| SqlError("invalid owner".into()))?))
 }
 
@@ -77,18 +77,19 @@ impl Owners {
         };
         let delta: Json = storage::decode(delta)?;
         let owner = delta.get("after").ok_or_else(stale)?;
+        let proposed = matches!(action, "replace_create_first" | "create_replacement");
+        let copies = owner["instances"].as_array().ok_or_else(stale)?;
         if *live != hash(owner)?
             || owner["stage"] != stage
             || owner["resource"] != resource
             || owner["kind"] != "provider"
             || owner["type"] != *token
             || owner.pointer("/instances/0/id").and_then(Json::as_str) != Some(current)
-            || (matches!(action, "update" | "delete") && current != instance)
+            || (matches!(action, "update" | "delete" | "replace_delete_first")
+                && current != instance)
             || (action == "delete" && owner["instances"].as_array().map(Vec::len) != Some(1))
             || (matches!(action, "cleanup" | "retain") && current == instance)
-            || !owner["instances"]
-                .as_array()
-                .is_some_and(|copies| copies.iter().any(|c| c["id"] == instance))
+            || copies.iter().any(|c| c["id"] == instance) == proposed
         {
             return Err(stale());
         }
@@ -112,7 +113,7 @@ impl Owners {
         {
             return Err(stale());
         }
-        for copy in owner["instances"].as_array().ok_or_else(stale)? {
+        for copy in copies {
             let id = copy["evidence"].as_str().ok_or_else(stale)?;
             if checkpoint::lookup(
                 &objects,
