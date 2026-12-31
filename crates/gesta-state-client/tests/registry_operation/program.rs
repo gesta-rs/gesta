@@ -26,6 +26,15 @@ type Call<'a> = RecoveryRequest<'a, Queue, Value>;
 #[derive(Default, Clone)]
 struct Account(Rc<RefCell<BTreeMap<Vec<u8>, Value>>>);
 impl Provider<Queue> for Account {
+    fn diff(&self, new: &Queue, old: &Queue, _: Option<&Value>) -> gesta_iac::Diff {
+        if new.delay == old.delay {
+            gesta_iac::Diff::Noop
+        } else if new.delay >= 10 {
+            gesta_iac::Diff::Replace { delete_first: new.delay == 10 }
+        } else {
+            gesta_iac::Diff::Update
+        }
+    }
     async fn recover(&self, _: &Cx, r: Call<'_>) -> Result<Recovery<Value>, ProviderError> {
         Ok(self.0.borrow().get(r.lookup).cloned().map_or(Recovery::Inconclusive, Recovery::Applied))
     }
@@ -250,15 +259,8 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
             assert_eq!(outcome, Outcome::Observed)
         }
     }
-    let (row, id) = lost.unwrap();
-    let Header::Charged(h) = op.recover_header(request(2031)).await.unwrap() else { panic!() };
-    let root = h.journal_root.unwrap();
-    let page = op.recover_journal_page(&root, 0, 10, None, request(2032)).await.unwrap();
-    let entry = page.entries.iter().find(|e| e.dispatch == id).unwrap();
-    let recovered = op.recover_journal(&root, entry, request(2033)).await.unwrap();
-    let j = reader.open(entry, approvals.intent(id).unwrap(), &recovered.frame, &[]).unwrap();
-    assert_eq!(op.dispatch_create(&providers, row, &j, None).await.unwrap(), Outcome::Observed);
-    assert!(op.dispatch_create(&providers, row, &j, None).await.is_err());
+    assert!(lost.is_some());
+    let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
     let Header::Charged(h) = op.recover_header(request(2034)).await.unwrap() else { panic!() };
     let page = op
         .recover_journal_page(h.journal_root.as_ref().unwrap(), 0, 10, None, request(2035))
@@ -268,7 +270,6 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     assert!(page.entries.iter().all(|e| e.outcome == "observed"));
     assert_eq!(account.0.borrow().len(), 2);
     use gesta_state_client::registry::{operation::Verification, pins::ResourcePage};
-    let candidate = op.recover_candidate(&deployment, &key, None, &read).await.unwrap();
     lose();
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
     let progress = op.prepare(&checkpoint, &manifest, request(2036)).await.unwrap();
@@ -352,38 +353,9 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     let op = client.admit_deployment(&grant, &deployment).await.unwrap();
     let approvals = deployment.batch().approvals();
     let plan = approvals.plan();
-    let [id] = approvals.order() else { panic!() };
     let p = op.recover_plan(plan.root().unwrap(), None, 1, request(2100)).await.unwrap();
     let resource = p.entries[0].value.resource;
-    let root = dirty_root([resource]).unwrap();
-    let mark = op
-        .mark_dirty(sampled.pin().dirty.generation, &[resource], root.as_deref(), request(2101))
-        .await
-        .unwrap();
-    let frame = deployment.pending(*id).unwrap();
-    let entry = JournalEntry {
-        stage: grant.stage,
-        operation: plan.operation(),
-        resource,
-        dispatch: *id,
-        predecessor: 1,
-        outcome: "pending".into(),
-        length: frame.len() as u64,
-        version: gesta_state::v2::objects::digest(frame),
-    };
-    let reader = JournalReader {
-        plan,
-        binding: &binding,
-        key: &key,
-        predecessor: 1,
-        reservation: deployment.reservation(),
-    };
-    let j = reader.open(&entry, approvals.intent(*id).unwrap(), frame, &[]).unwrap();
-    assert_eq!(
-        op.dispatch_existing(deployment.batch(), &j, Some((frame, mark.generation))).await.unwrap(),
-        Outcome::Observed
-    );
-    let candidate = op.recover_candidate(&deployment, &key, None, &read).await.unwrap();
+    let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
     let (checkpoint, manifest) = op.stage_candidate(&candidate).await.unwrap();
     assert!(manifest.delta_root.is_none());
     let published = op.finish_publication(&checkpoint, &manifest).await.unwrap();
@@ -404,5 +376,73 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     assert_eq!((delay(&old), delay(&current)), (3, 4));
     let (noop, _) = current.plan(&update, &providers, BTreeMap::new()).unwrap();
     assert!(noop.steps().iter().all(|s| matches!(s.action, gesta_iac::Action::Noop)));
+    for (rev, delay, expected) in [
+        (2, Some(10), 2),
+        (3, Some(11), 3),
+        (4, Some(11), 2),
+        (5, None, 1),
+        (6, None, 1),
+        (7, Some(8), 2),
+    ] {
+        let sample = client.planning_sample(&binding, rev, &now).await.unwrap();
+        let mut desired = Stack::new(binding.address().clone());
+        if let Some(delay) = delay {
+            desired.add("mail", Queue { delay });
+        }
+        desired.add("retry", Queue { delay: 8 });
+        let (preview, _) =
+            sample.snapshot(&key).unwrap().plan(&desired, &providers, BTreeMap::new()).unwrap();
+        let read = |id: &str| sample.read(id);
+        let pinned = PinnedWriter {
+            grant: &grant,
+            key: &key,
+            bindings: &bindings,
+            pin: sample.pin(),
+            head: sample.head(),
+            read: &read,
+        };
+        let batch = preview
+            .compile_pinned(
+                &pinned,
+                sample.snapshot(&key).unwrap(),
+                OperationId::candidate().unwrap(),
+                |d| {
+                    Ok(Quote {
+                        lookup: d
+                            .pinned
+                            .map_or_else(|| d.instance.to_string().into_bytes(), <[u8]>::to_vec),
+                        outcome_bytes: 8192,
+                        locator_bytes: 256,
+                    })
+                },
+            )
+            .unwrap();
+        let deployment = batch
+            .prepare_remote(
+                &grant,
+                &key,
+                Budget { publication_bytes: 131072, emergency_bytes: 8192 },
+                RegistryClient::COSTS,
+            )
+            .unwrap();
+        let op = client.admit_deployment(&grant, &deployment).await.unwrap();
+        if rev == 7 {
+            assert!(matches!(
+                op.apply_deployment(&deployment, &key, &read).await,
+                Err(Error::OutcomeUnknown)
+            ));
+        }
+        let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
+        let (ck, m) = op.stage_candidate(&candidate).await.unwrap();
+        let result = op.finish_publication(&ck, &m).await.unwrap();
+        assert_eq!(result.receipt.revision, rev + 1);
+        assert_eq!(account.0.borrow().len(), expected);
+        let next = client.planning_sample(&binding, rev + 1, &now).await.unwrap();
+        let snapshot = next.snapshot(&key).unwrap();
+        assert_eq!(snapshot.owner(resource).is_some(), rev < 5);
+        if rev == 2 || rev == 3 {
+            assert_ne!(snapshot.owner(resource), sample.snapshot(&key).unwrap().owner(resource));
+        }
+    }
     client.release(&grant, request(2066)).await.unwrap();
 }

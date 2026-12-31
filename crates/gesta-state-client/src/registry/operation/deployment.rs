@@ -1,4 +1,6 @@
 use super::*;
+mod apply;
+
 use gesta_iac::{
     Providers,
     capacity::Costs,
@@ -60,7 +62,6 @@ impl Operation<'_> {
         obligations: Option<gesta_iac::dispatch::ObligationUpdate>,
         read: &'a dyn Fn(&str) -> Result<Vec<u8>, gesta_iac::dispatch::Error>,
     ) -> Result<gesta_iac::registered::Checkpoint<'a>, Error> {
-        use gesta_iac::dispatch::{Roots, Snapshot};
         let Header::Charged(header) = self.recover_header(request()?).await? else {
             return Err(Error::NotAdmitted);
         };
@@ -74,6 +75,18 @@ impl Operation<'_> {
         let base = transport::parse(deployment.batch().basis().head())
             .map_err(|_| Error::InvalidObject)?;
         let revision = base.get("revision").and_then(Value::as_u64).ok_or(Error::InvalidObject)?;
+        let journals = self.load_journals(deployment, &header, revision).await?;
+        self.candidate(deployment, key, header, journals, obligations, read).await
+    }
+
+    async fn load_journals(
+        &self,
+        deployment: &Deployment<'_>,
+        header: &ChargedHeader,
+        revision: u64,
+    ) -> Result<apply::Journals, Error> {
+        use gesta_iac::dispatch::Snapshot;
+        let approvals = deployment.batch().approvals();
         let mut journals = std::collections::BTreeMap::new();
         if let Some(root) = &header.journal_root {
             let mut cursor = None;
@@ -108,6 +121,25 @@ impl Operation<'_> {
                 }
             }
         }
+        if gesta_iac::dispatch::journal_root(journals.values().map(|s| &s.entry))
+            .map_err(Refusal::Dispatch)?
+            != header.journal_root
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(journals)
+    }
+
+    async fn candidate<'a>(
+        &'a self,
+        deployment: &'a Deployment<'_>,
+        key: &'a gesta_iac::record::RecordKey<'a>,
+        header: ChargedHeader,
+        journals: apply::Journals,
+        obligations: Option<gesta_iac::dispatch::ObligationUpdate>,
+        read: &'a dyn Fn(&str) -> Result<Vec<u8>, gesta_iac::dispatch::Error>,
+    ) -> Result<gesta_iac::registered::Checkpoint<'a>, Error> {
+        use gesta_iac::dispatch::Roots;
         deployment
             .checkpoint_remote(RemoteCheckpoint {
                 grant: self.grant,
@@ -185,7 +217,7 @@ impl Operation<'_> {
         journal: &VerifiedJournal<'_>,
         pending: Option<(&[u8], u64)>,
     ) -> Result<Outcome, Error> {
-        self.drive(Target::Create(providers, row), journal, pending).await
+        Ok(self.drive(Target::Create(providers, row), journal, pending).await?.0)
     }
 
     /// Verify the predecessor evidence and observe the exact copy before an
@@ -199,7 +231,7 @@ impl Operation<'_> {
         if batch.predecessor().head != self.open.predecessor {
             return Err(Error::InvalidObject);
         }
-        self.drive(Target::Existing(batch), journal, pending).await
+        Ok(self.drive(Target::Existing(batch), journal, pending).await?.0)
     }
 
     async fn drive(
@@ -207,7 +239,15 @@ impl Operation<'_> {
         target: Target<'_>,
         journal: &VerifiedJournal<'_>,
         pending: Option<(&[u8], u64)>,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<(Outcome, Option<Vec<u8>>), Error> {
+        let resolution = if journal.reduced().map_err(Refusal::Dispatch)? {
+            let Header::Charged(header) = self.recover_header(request()?).await? else {
+                return Err(Error::NotAdmitted);
+            };
+            Some(header.resolution_root.ok_or(Error::InvalidObject)?)
+        } else {
+            None
+        };
         let entry = journal.entry();
         if entry.stage != self.grant.stage || entry.operation != self.open.operation {
             return Err(Error::InvalidObject);
@@ -221,7 +261,7 @@ impl Operation<'_> {
                 dispatch: entry.dispatch,
                 outcome: Outcome::Pending,
                 write: JournalWrite { frame, expected: None, dirty_generation: Some(generation) },
-                resolution_root: None,
+                resolution_root: resolution.as_deref(),
             };
             let id = request()?;
             let mut refusal = None;
@@ -262,24 +302,24 @@ impl Operation<'_> {
             "unknown" => Outcome::Unknown,
             _ => return Err(Error::JournalOutcome),
         };
-        if let Some(frame) = result.frame {
+        if let Some(frame) = &result.frame {
             self.record_journal(
                 &JournalMutation {
                     resource: entry.resource,
                     dispatch: entry.dispatch,
                     outcome,
                     write: JournalWrite {
-                        frame: &frame,
+                        frame,
                         expected: Some(&entry.version),
                         dirty_generation: None,
                     },
-                    resolution_root: None,
+                    resolution_root: resolution.as_deref(),
                 },
                 request()?,
             )
             .await?;
         }
-        Ok(outcome)
+        Ok((outcome, result.frame))
     }
 }
 
