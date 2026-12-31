@@ -40,6 +40,17 @@ copies opened together, but cannot detect a disconnected copy.
 
 ## Writer leases
 
+For memory and local registries, `Registry::acquire_session` takes a reference
+snapshot, the evaluated stack, a lease request and the store's clock. It checks
+the consumer and producer bindings in the same transaction that grants the
+lease. If the consumer was missing at preview time, register it and take a
+fresh snapshot. A replayed registration receipt cannot replace that snapshot.
+
+`RegisteredSession` exposes the address, binding, producers and current grant.
+Use `renew` to update the grant and `release` to close it. Dropping the session
+leaves the lease in force until expiry. If the grant is recovery-only, resume
+the pending operation before starting another deployment.
+
 `Registry::acquire` takes a registered stage id, a `Lease` and the store's clock.
 A lease lasts 1,000 to 600,000 ms. Retry acquisition with the original nonce. After
 renewal, use the returned grant. The old expiry no longer matches.
