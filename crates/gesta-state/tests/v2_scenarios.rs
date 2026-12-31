@@ -3,6 +3,8 @@
 //! driver opens sealed approvals. The store receives neither keys nor credentials.
 //! Unsupported engine steps are enumerated at the boundary, never default successes.
 
+#[path = "v2_scenarios/arbitration.rs"]
+mod arbitration;
 #[path = "v2_scenarios/discovery.rs"]
 mod discovery;
 #[path = "v2_scenarios/gc.rs"]
@@ -211,6 +213,7 @@ impl Schedule {
                 self.next = None;
             }
             "unavailable" => {
+                self.before_outage(step);
                 assert!(self.offline.replace(step["target"].as_str().unwrap().into()).is_none());
             }
             "restore" => assert_eq!(self.offline.take().unwrap(), step["target"]),
@@ -266,33 +269,9 @@ impl Schedule {
                 assert_eq!(actual["cursor"], expected["ok"]);
             }
             "steps/published-clean" => assert_eq!(self.store.dirty(), expected["ok"]),
-            "steps/retain-freeze-decision" | "steps/freeze-no-effect" => {
-                let abort = path == "steps/freeze-no-effect";
-                let req = self.command(
-                    &mut case(if abort { "wire/retain-abort" } else { "wire/retain-decide" }),
-                    &Json::Null,
-                );
-                let rpc = if abort { self.work(&req) } else { self.choose(&req) };
-                let key = if abort {
-                    "participants/retain-arbitrate-abort"
-                } else {
-                    "participants/retain-arbitrate"
-                };
-                let action = participants::action(&rpc);
-                if abort {
-                    assert_eq!(action["Abort"]["proof"]["applied"], false);
-                    assert_eq!(action["Abort"]["operation"], expected["ok"]["operation"]);
-                } else {
-                    assert_eq!(action["Publication"]["step"]["Choose"]["resume"], false);
-                }
-                self.hold(&json!(key), rpc);
-                self.boundaries.push(path.into());
-            }
-            "steps/first-freeze-decision" => {
-                let req = self.command(&mut case("wire/first-decide"), &Json::Null);
-                self.next = Some(self.choose(&req));
-                self.boundaries.push(path.into()); // No standalone engine proof response.
-            }
+            "steps/retain-freeze-decision"
+            | "steps/freeze-no-effect"
+            | "steps/first-freeze-decision" => self.freeze_choice(path, &fixture),
             path if path.starts_with("steps/discover-") => self.discover(path, &fixture),
             "approval/replace-update" | "approval/replace-noop" => self.approval(path, &fixture),
             "registry/policy-protected-now"
@@ -458,7 +437,7 @@ fn head_crash() {
 }
 #[test]
 fn flip_crash() {
-    run("flip-crash");
+    execute("flip-crash", true);
 }
 #[test]
 fn publication_ack_crash() {

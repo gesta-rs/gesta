@@ -113,9 +113,19 @@ impl Schedule {
             return;
         }
         if path == "participants/bounds-before-accept" {
-            // No positive registry acknowledgement exists yet. This engine
-            // check cannot be represented by a trusted ConfirmBounds message.
+            // The only stage continuation at this point is an admission
+            // request. Do not forge a trusted registry acknowledgement.
             assert!(self.next.is_none());
+            assert_eq!(msg["grant"], self.grant);
+            let mut summary = msg["ack"].clone();
+            assert_eq!(summary.as_object_mut().unwrap().remove("admitted"), Some(json!(true)));
+            let admit = self.start("admit_bounds", &json!({"summary":summary}));
+            assert_eq!(action(&admit)["Capacity"]["message"], json!({"Admit":summary}));
+            let req = self.command(&mut case("wire/reserve-owner"), step);
+            assert_eq!(
+                self.store.serve(&req),
+                Response::json(409, &json!({"error":"bounds_pending"}))
+            );
             assert!(scalar::<bool>(&self.store.index, "SELECT summary IS NULL FROM v2_capacity"));
             assert_eq!(
                 stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
@@ -154,8 +164,7 @@ impl Schedule {
             return;
         }
         if path == "participants/early-promotion" {
-            // Production has no promotion RPC without a terminal receipt.
-            self.boundaries.push(path.into());
+            self.early_promotion(&fixture);
             return;
         }
         let rpc = if let Some(rpc) = self.next.take() {
@@ -179,6 +188,13 @@ impl Schedule {
         }
         assert_eq!(body(&rpc)["locator"].is_string(), input["to"] == "stage");
         let incoming = action(&rpc);
+        if kind == "confirm_bounds" {
+            assert_eq!(incoming["Capacity"]["grant"], self.grant);
+            let mut ack = incoming["Capacity"]["message"]["ConfirmBounds"].clone();
+            assert!(ack.is_object());
+            ack["admitted"] = json!(true);
+            assert_eq!(ack, msg["ack"]);
+        }
         let publication = &incoming["Publication"];
         let arg = &publication["step"];
         if !publication.is_null() {
@@ -232,16 +248,36 @@ impl Schedule {
             "arbitrate" if msg["choice"] == "abort" => {
                 assert_eq!(incoming["Abort"], next["Abort"]);
                 assert_eq!(incoming["Abort"]["grant"], self.grant);
-                json!({"operation":next["Abort"]["operation"],"phase":"aborting"})
+                let committed = stored(&self.store.index, "SELECT proof FROM v2_abort_choices");
+                assert_eq!(committed, next["Abort"]["proof"]);
+                assert!(scalar::<bool>(
+                    &self.store.index,
+                    "SELECT NOT EXISTS(SELECT 1 FROM v2_decisions)"
+                ));
+                json!({"operation":committed["operation"],"phase":"aborting"})
             }
             "record_abort" => {
                 assert_eq!(incoming["Abort"]["operation"], msg["receipt"]["operation"]);
+                assert_eq!(incoming["Abort"]["grant"], msg["grant"]);
                 assert_eq!(reply.status, 200);
-                body(&reply)
+                let recorded = body(&reply);
+                assert_eq!(recorded, msg["receipt"]);
+                let header = stored(&self.store.stage, "SELECT header FROM v2_operations");
+                assert_eq!(header["operation"], recorded["operation"]);
+                assert_eq!(header["phase"], recorded["phase"]);
+                recorded
             }
             "arbitrate" => {
                 assert_eq!(arg["Choose"]["resume"], false);
                 assert_eq!(reply.status, 200);
+                assert_eq!(
+                    stored(&self.store.index, "SELECT manifest FROM v2_decisions"),
+                    arg["Choose"]["manifest"]
+                );
+                assert!(scalar::<bool>(
+                    &self.store.index,
+                    "SELECT NOT EXISTS(SELECT 1 FROM v2_abort_choices)"
+                ));
                 body(&reply)
             }
             "install" => {

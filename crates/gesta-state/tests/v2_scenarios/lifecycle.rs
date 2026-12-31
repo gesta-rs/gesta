@@ -1,6 +1,27 @@
 use super::{participants::action, *};
 
 impl Schedule {
+    pub(super) fn before_outage(&mut self, step: &Json) {
+        // Queue the authenticated requests while the registry is reachable.
+        // Deliver only the stage half when the registry goes offline.
+        if step["target"] == "registry"
+            && scalar::<bool>(
+                &self.store.stage,
+                "SELECT EXISTS(SELECT 1 FROM v2_capacity JOIN v2_operations USING(operation)
+                 WHERE released=0 AND header IS NULL)",
+            )
+        {
+            for (label, wire) in [
+                ("participants/index-offline", "wire/inherit-capacity"),
+                ("participants/stage-confirm-early", "wire/first-freeze"),
+            ] {
+                let req = self.command(&mut case(wire), &Json::Null);
+                let rpc = self.store.begin(&req);
+                assert_eq!(action(&rpc)["Work"]["body"]["grant"], self.grant);
+                self.hold(&json!(label), rpc);
+            }
+        }
+    }
     pub fn retire_request(&mut self, req: &Request, expected: Json) {
         let mut rpc = self.work(req);
         if action(&rpc).get("Abort").is_some() {
@@ -86,6 +107,8 @@ impl Schedule {
             "charge_capacity" => {
                 let rpc = if path == "participants/late-charge" {
                     self.charge.take().unwrap()
+                } else if path == "participants/index-offline" {
+                    self.store.send(&self.delayed.remove(path).unwrap())
                 } else {
                     let req = self.command(&mut case("wire/inherit-capacity"), step);
                     self.work(&req)
@@ -117,8 +140,19 @@ impl Schedule {
             }
             "confirm_capacity" => {
                 if path == "participants/stage-confirm-early" {
-                    // Production cannot send an unearned private confirmation.
+                    // Confirm requires a registry quote, not a nullable ack.
+                    // Exercise the real missing-charge barrier on plan freeze.
+                    assert_eq!(self.offline.as_deref(), Some("registry"));
                     assert!(self.next.is_none());
+                    assert_eq!(msg["grant"], self.grant);
+                    assert_eq!(msg.get("ack"), Some(&Json::Null));
+                    let freeze = self.delayed.remove(path).unwrap();
+                    let args = &action(&freeze)["Work"]["body"];
+                    let charge = &fixture["input"]["before"]["charge"];
+                    assert_eq!(args["operation"], charge["operation"]);
+                    assert_eq!(args["capacity"], charge["id"]);
+                    assert_eq!(self.store.send(&freeze), Response::json(409, expected));
+                    assert!(scalar::<bool>(stage, "SELECT header IS NULL FROM v2_operations"));
                     assert!(
                         stored(stage, "SELECT opening FROM v2_operations")["capacity"].is_null()
                     );
@@ -126,6 +160,13 @@ impl Schedule {
                     return;
                 }
                 let rpc = self.next.take().unwrap();
+                let confirm = &action(&rpc)["Capacity"];
+                assert_eq!(confirm["grant"], self.grant);
+                assert_eq!(confirm["message"]["Confirm"]["operation"], msg["ack"]["operation"]);
+                assert_eq!(
+                    confirm["message"]["Confirm"]["quote"],
+                    stored(stage, "SELECT quote FROM v2_capacity WHERE released=0")
+                );
                 self.store.charge(&msg["ack"], false);
                 check(&self.store.send(&rpc), &case("wire/inherit-capacity")["expect"]["ok"]);
                 self.store.charge(&expected["ok"], true);

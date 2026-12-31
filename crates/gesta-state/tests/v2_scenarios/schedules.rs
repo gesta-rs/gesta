@@ -22,13 +22,13 @@ mod ledger_discovery {
     use super::*;
     schedules!(true; aborted_claim,abandoned_capacity,dirty_before_intent,replay_after_takeover,
         lost_charge_ack,partial_charge_takeover,release_interrupted,freeze_crash,admission_reply_lost,
-        confirmation_crash,confirmation_reply_lost,aggregate_admission_lost);
+        confirmation_crash,confirmation_reply_lost,aggregate_admission_lost,abort_wins,decision_wins);
 }
 mod projected {
     use super::*;
     schedules!(false;
         capacity_offline,late_provider_success,pinned_reader,cleanup_crash,
-        bounds_fencing,dirty_advanced,abort_wins,decision_wins,
+        bounds_fencing,dirty_advanced,
         fresh_client_recovery,capacity_exhausted,ownership_batch_crash);
 }
 
