@@ -118,6 +118,10 @@ pub(super) struct Summary {
 }
 
 impl Summary {
+    fn receipt(&self) -> Result<String> {
+        Ok(crate::v2::objects::digest(&serde_json::to_vec(self).map_err(|_| ledger::corrupt())?))
+    }
+
     fn reserved(&self) -> Response {
         #[derive(Serialize)]
         struct Receipt<'a> {
@@ -129,20 +133,21 @@ impl Summary {
     }
 }
 
-// The variants themselves distinguish committed acknowledgements from requests.
+// The private sender supplies the registry receipt separately from the proposed
+// summary. The digest binds the two; only the trusted transport authenticates it.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Message {
     Charge { operation: String, quote: Quote },
-    Confirm { operation: String, quote: Quote },
+    Confirm { operation: String, quote: Option<Quote> },
     Admit(Summary),
-    ConfirmBounds(Summary),
+    ConfirmBounds { summary: Summary, receipt: Option<String> },
 }
 
 impl Message {
     pub(super) fn operation(&self) -> &str {
         match self {
             Self::Charge { operation, .. } | Self::Confirm { operation, .. } => operation,
-            Self::Admit(s) | Self::ConfirmBounds(s) => &s.operation,
+            Self::Admit(s) | Self::ConfirmBounds { summary: s, .. } => &s.operation,
         }
     }
 }
@@ -307,10 +312,11 @@ pub(super) fn participant(
             Ok(forward(
                 grant,
                 Some(&binding.locator),
-                Message::Confirm { operation: operation.into(), quote },
+                Message::Confirm { operation: operation.into(), quote: Some(quote) },
             ))
         }
         (Some(_), Message::Confirm { quote, .. }) => {
+            let quote = quote.as_ref().ok_or_else(|| conflict("missing_charge"))?;
             let mut header = live_header(sql, grant, operation)?;
             debit.ok_or_else(|| conflict("missing_charge"))?.matches(quote)?;
             if header.get("phase").and_then(Json::as_str) == Some("opening") {
@@ -339,9 +345,18 @@ pub(super) fn participant(
                 ledger::pin(sql, grant, summary)?;
                 summary.clone()
             };
-            Ok(forward(grant, Some(&binding.locator), Message::ConfirmBounds(summary)))
+            let receipt = summary.receipt()?;
+            Ok(forward(
+                grant,
+                Some(&binding.locator),
+                Message::ConfirmBounds { summary, receipt: Some(receipt) },
+            ))
         }
-        (Some(_), Message::ConfirmBounds(summary)) => {
+        (Some(_), Message::ConfirmBounds { summary, receipt }) => {
+            let receipt = receipt.as_ref().ok_or_else(|| conflict("incomplete"))?;
+            if &summary.receipt()? != receipt {
+                return Err(conflict("ack_mismatch"));
+            }
             let mut header = live_header(sql, grant, operation)?;
             let debit = debit.ok_or_else(|| conflict("missing_charge"))?;
             debit.check_summary(grant, summary)?;

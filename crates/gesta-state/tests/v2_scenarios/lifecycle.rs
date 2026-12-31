@@ -140,23 +140,22 @@ impl Schedule {
             }
             "confirm_capacity" => {
                 if path == "participants/stage-confirm-early" {
-                    // Confirm requires a registry quote, not a nullable ack.
-                    // Exercise the real missing-charge barrier on plan freeze.
                     assert_eq!(self.offline.as_deref(), Some("registry"));
                     assert!(self.next.is_none());
                     assert_eq!(msg["grant"], self.grant);
                     assert_eq!(msg.get("ack"), Some(&Json::Null));
                     let freeze = self.delayed.remove(path).unwrap();
                     let args = &action(&freeze)["Work"]["body"];
-                    let charge = &fixture["input"]["before"]["charge"];
+                    let charge = stored(stage, "SELECT opening FROM v2_operations");
                     assert_eq!(args["operation"], charge["operation"]);
-                    assert_eq!(args["capacity"], charge["id"]);
+                    assert_eq!(args["capacity"], charge["requested_capacity"]);
+                    let confirmation = json!({"locator":body(&freeze)["locator"],"action":{"Capacity":{"grant":self.grant,"message":{"Confirm":{"operation":charge["operation"],"quote":msg["ack"]}}}}});
+                    assert_eq!(self.store.private(&confirmation), Response::json(409, expected));
                     assert_eq!(self.store.send(&freeze), Response::json(409, expected));
                     assert!(scalar::<bool>(stage, "SELECT header IS NULL FROM v2_operations"));
                     assert!(
                         stored(stage, "SELECT opening FROM v2_operations")["capacity"].is_null()
                     );
-                    self.boundaries.push(path.into());
                     return;
                 }
                 let rpc = self.next.take().unwrap();

@@ -39,7 +39,7 @@ impl Schedule {
                 if kind == "confirm_bounds" && rpc.status == 202 {
                     rpc = self.store.send(&rpc);
                     assert_eq!(
-                        action(&rpc)["Capacity"]["message"]["ConfirmBounds"]["plan_root"],
+                        action(&rpc)["Capacity"]["message"]["ConfirmBounds"]["summary"]["plan_root"],
                         summary["plan_root"]
                     );
                 }
@@ -103,7 +103,7 @@ impl Schedule {
             let mut wrong = body(original);
             let mut ack = msg["ack"].clone();
             assert_eq!(ack.as_object_mut().unwrap().remove("admitted"), Some(json!(true)));
-            wrong["action"]["Capacity"]["message"]["ConfirmBounds"] = ack;
+            wrong["action"]["Capacity"]["message"]["ConfirmBounds"]["summary"] = ack;
             let reply = self.store.private(&wrong);
             assert_eq!(reply, Response::json(409, &fixture["expect"]));
             assert_eq!(
@@ -113,14 +113,18 @@ impl Schedule {
             return;
         }
         if path == "participants/bounds-before-accept" {
-            // The only stage continuation at this point is an admission
-            // request. Do not forge a trusted registry acknowledgement.
             assert!(self.next.is_none());
             assert_eq!(msg["grant"], self.grant);
             let mut summary = msg["ack"].clone();
             assert_eq!(summary.as_object_mut().unwrap().remove("admitted"), Some(json!(true)));
             let admit = self.start("admit_bounds", &json!({"summary":summary}));
             assert_eq!(action(&admit)["Capacity"]["message"], json!({"Admit":summary}));
+            let receipt =
+                scalar::<Option<Vec<u8>>>(&self.store.index, "SELECT summary FROM v2_capacity")
+                    .map(|bytes| gesta_state::v2::objects::digest(&bytes));
+            let locator: String = scalar(&self.store.index, "SELECT locator FROM v2_bindings");
+            let confirmation = json!({"locator":locator,"action":{"Capacity":{"grant":self.grant,"message":{"ConfirmBounds":{"summary":summary,"receipt":receipt}}}}});
+            assert_eq!(self.store.private(&confirmation), Response::json(409, &fixture["expect"]));
             let req = self.command(&mut case("wire/reserve-owner"), step);
             assert_eq!(
                 self.store.serve(&req),
@@ -131,7 +135,6 @@ impl Schedule {
                 stored(&self.store.stage, "SELECT header FROM v2_operations")["phase"],
                 "frozen"
             );
-            self.boundaries.push(path.into());
             return;
         }
         if matches!(
@@ -190,7 +193,7 @@ impl Schedule {
         let incoming = action(&rpc);
         if kind == "confirm_bounds" {
             assert_eq!(incoming["Capacity"]["grant"], self.grant);
-            let mut ack = incoming["Capacity"]["message"]["ConfirmBounds"].clone();
+            let mut ack = incoming["Capacity"]["message"]["ConfirmBounds"]["summary"].clone();
             assert!(ack.is_object());
             ack["admitted"] = json!(true);
             assert_eq!(ack, msg["ack"]);
@@ -236,9 +239,12 @@ impl Schedule {
             }
             "admit_bounds" => {
                 assert_eq!(incoming["Capacity"]["message"]["Admit"], msg["summary"]);
-                let mut ack = next["Capacity"]["message"]["ConfirmBounds"].clone();
-                // The ConfirmBounds variant encodes the positive admission bit.
-                ack["admitted"] = json!(next["Capacity"]["message"].get("ConfirmBounds").is_some());
+                let confirmation = &next["Capacity"]["message"]["ConfirmBounds"];
+                let stored: Vec<u8> =
+                    scalar(&self.store.index, "SELECT summary FROM v2_capacity WHERE released=0");
+                assert_eq!(confirmation["receipt"], gesta_state::v2::objects::digest(&stored));
+                let mut ack = confirmation["summary"].clone();
+                ack["admitted"] = json!(true);
                 ack
             }
             "confirm_bounds" => {

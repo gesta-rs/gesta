@@ -9,7 +9,7 @@ macro_rules! schedules {
 mod full {
     use super::*;
     schedules!(true; clean_abort,opening_refusal,capacity_refusal,renewal_fences_stale,
-        partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,
+        partial_renewal,renewal_expires,partial_charge_refused,release_after_reuse,capacity_offline,bounds_fencing,
         frozen_plan_underquote,local_only,concurrent_bootstrap,lost_registration,retained_copy,
         abort_definitive_refusal,conflicting_journal,ordinary_update,ordinary_cleanup,delete_last,
         redeploy_after_abort, protected_cleanup, reduce_update, reduce_noop, refuse_abort_success,
@@ -28,7 +28,7 @@ mod ledger_discovery {
 mod projected {
     use super::*;
     schedules!(false;
-        capacity_offline,pinned_reader,cleanup_crash,bounds_fencing);
+        pinned_reader,cleanup_crash);
 }
 
 pub(super) fn exists(db: &Db, table: &str) -> bool {
