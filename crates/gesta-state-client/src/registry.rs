@@ -4,6 +4,8 @@
 mod mutation;
 pub mod operation;
 pub mod pins;
+mod session;
+pub use session::{Preview, Session};
 mod writer;
 
 use crate::{HttpTransport, STATE_TOKEN, StateTransport, UrlStore, state::exchange};

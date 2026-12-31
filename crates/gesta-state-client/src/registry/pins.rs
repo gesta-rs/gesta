@@ -90,13 +90,13 @@ impl RegistryClient {
         clock_ms: impl FnOnce() -> u64,
         request: OperationId,
     ) -> Result<ResourcePin<'_>, Error> {
-        self.pin(binding, revision, id, clock_ms, request, "resources").await
+        self.pin(binding, Some(revision), id, clock_ms, request, "resources").await
     }
 
     async fn pin(
         &self,
         binding: &StageBinding,
-        revision: u64,
+        revision: Option<u64>,
         id: PinId,
         clock_ms: impl FnOnce() -> u64,
         request: OperationId,
@@ -109,7 +109,7 @@ impl RegistryClient {
             Planning(ReadPin),
         }
         self.check_store(binding.store())?;
-        if revision > MAX_COUNTER {
+        if revision.is_some_and(|n| n > MAX_COUNTER) {
             return Err(Refusal::BadRequest.into());
         }
         let req = command(
@@ -125,7 +125,8 @@ impl RegistryClient {
         let now_ms = clock_ms();
         if snapshot.stage != binding.stage()
             || snapshot.id != id
-            || snapshot.revision != revision
+            || snapshot.revision > MAX_COUNTER
+            || revision.is_some_and(|r| snapshot.revision != r)
             || !hash(&snapshot.head)
             || snapshot.gate_sequence > MAX_COUNTER
             || snapshot.ownership_epoch > MAX_COUNTER

@@ -24,10 +24,12 @@ impl Resource for Queue {
 }
 type Call<'a> = RecoveryRequest<'a, Queue, Value>;
 #[derive(Default, Clone)]
-struct Account(Rc<RefCell<BTreeMap<Vec<u8>, Value>>>);
+struct Account(Rc<RefCell<BTreeMap<Vec<u8>, Value>>>, Rc<Cell<Option<gesta_iac::Diff>>>);
 impl Provider<Queue> for Account {
     fn diff(&self, new: &Queue, old: &Queue, _: Option<&Value>) -> gesta_iac::Diff {
-        if new.delay == old.delay {
+        if let Some(diff) = self.1.get() {
+            diff
+        } else if new.delay == old.delay {
             gesta_iac::Diff::Noop
         } else if new.delay >= 10 {
             gesta_iac::Diff::Replace { delete_first: new.delay == 10 }
@@ -472,4 +474,57 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
         }
     }
     client.release(&grant, request(2066)).await.unwrap();
+    let mut stale = Stack::new(binding.address().clone());
+    stale.add("retry", Queue { delay: 8 });
+    let old = client.preview(&stale, &providers, &key, BTreeMap::new(), &now).await.unwrap();
+    assert_eq!(old.revision(), 9);
+    assert!(old.plan().steps().iter().all(|s| matches!(s.action, gesta_iac::Action::Noop)));
+    let mut lease: gesta_iac::registry::Lease =
+        serde_json::from_value(body("initial-lease")).unwrap();
+    lease.ttl_ms = 60_000;
+    let prior = account.0.borrow().clone();
+    for (rev, diff) in [(9, gesta_iac::Diff::Noop), (10, gesta_iac::Diff::Update)] {
+        let mut desired = Stack::new(binding.address().clone());
+        desired.add("retry", Queue { delay: 12 });
+        let preview =
+            client.preview(&desired, &providers, &key, BTreeMap::new(), &now).await.unwrap();
+        assert_eq!(preview.revision(), rev);
+        lease.nonce = OperationId::candidate().unwrap();
+        let session = preview.acquire(&lease, &now).await.unwrap();
+        let mut quote = |d: gesta_iac::registered::Destination<'_>| {
+            account.1.set(Some(diff));
+            Ok(Quote {
+                lookup: d.instance.to_string().into_bytes(),
+                outcome_bytes: 8192,
+                locator_bytes: 256,
+            })
+        };
+        let (deployment, sample) = session
+            .prepare(
+                &key,
+                OperationId::candidate().unwrap(),
+                Budget { publication_bytes: 131072, emergency_bytes: 8192 },
+                &mut quote,
+                &now,
+            )
+            .await
+            .unwrap();
+        let op = client.admit_deployment(session.grant(), &deployment).await.unwrap();
+        let read = |id: &str| sample.read(id);
+        let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
+        let (ck, m) = op.stage_candidate(&candidate).await.unwrap();
+        assert!(m.delta_root.is_none());
+        op.finish_publication(&ck, &m).await.unwrap();
+        session.release(OperationId::candidate().unwrap()).await.unwrap();
+        account.1.set(None);
+        let copies = account.0.borrow();
+        assert!(prior.keys().eq(copies.keys()));
+        if rev == 9 {
+            assert_eq!(*copies, prior)
+        } else {
+            assert!(copies.values().any(|attrs| attrs["delay"] == 12))
+        }
+    }
+    lease.nonce = OperationId::candidate().unwrap();
+    assert!(matches!(old.acquire(&lease, &now).await, Err(Error::Registry(Refusal::Restart))));
 }

@@ -247,7 +247,7 @@ pub(super) fn participant(
             &[Value::text(stage),Value::text(&r.operation),Value::text(&r.resource),Value::text(&r.instance)])?.is_empty(){return Err(mismatch());}
         let [stage_id, op, resource] = args;
         sql.exec("INSERT INTO v2_released_instances(stage,operation,resource,receipt) VALUES(?1,?2,?3,?4)",&[stage_id,op,resource,storage::encode(&receipt)?])?;
-        debit(sql, stage)?;
+        claim::retire_reservation(sql, stage, &r.operation)?;
     }
     Ok(send(Some(&locator), Action::ReleaseInstance { grant: grant.clone(), receipt }))
 }

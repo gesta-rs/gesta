@@ -18,7 +18,8 @@ struct Sample {
 struct Create {
     filter: String,
     id: String,
-    revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    revision: Option<u64>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 struct Release {
@@ -38,7 +39,8 @@ pub(super) struct Message {
     stage: String,
     store: String,
     id: String,
-    revision: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    revision: Option<u64>,
     read: Read,
 }
 
@@ -86,12 +88,15 @@ pub(super) fn begin(sql: &impl Sql, stage: &str, path: &str, req: &Request) -> R
         }
         if path == "pins" {
             let c: Create = registry::parse(req)?;
-            if !matches!(c.filter.as_str(), "resources" | "planning") || c.revision > MAX {
+            if !matches!(c.filter.as_str(), "resources" | "planning")
+                || c.revision.is_some_and(|n| n > MAX)
+                || c.revision.is_none() && c.filter != "planning"
+            {
                 return Err(bad_request());
             }
             (c.id, c.revision, Read::Pin(sample(sql, &resolved)?, c.filter))
         } else {
-            (registry::parse::<Release>(req)?.id, 0, Read::Release)
+            (registry::parse::<Release>(req)?.id, None, Read::Release)
         }
     } else {
         let [(key, id)] = req.query.as_slice() else { return Err(bad_request()) };
@@ -117,7 +122,7 @@ pub(super) fn begin(sql: &impl Sql, stage: &str, path: &str, req: &Request) -> R
             }
             _ => return Err(bad_request()),
         };
-        (id.clone(), 0, read)
+        (id.clone(), None, read)
     };
     if !work::valid(&id) {
         return Err(bad_request());
@@ -166,7 +171,8 @@ fn pin(sql: &impl Sql, m: &Message, s: &Sample, filter: &str, now: u64) -> Resul
         checkpoint::id(&storage::empty_head(stage))?
     };
     let h = head(sql, stage, &json!(id))?;
-    if h.get("revision").and_then(Json::as_u64) != Some(m.revision)
+    let revision = h.get("revision").and_then(Json::as_u64).ok_or_else(corrupt)?;
+    if m.revision.is_some_and(|r| r != revision)
         || h.get("ownership_epoch").and_then(Json::as_u64) != Some(s.epoch)
     {
         return Err(restart());
@@ -184,7 +190,7 @@ fn pin(sql: &impl Sql, m: &Message, s: &Sample, filter: &str, now: u64) -> Resul
         .filter(|n| *n <= MAX)
         .ok_or_else(|| conflict("counter_exhausted"))?;
     let p = json!({
-        "filter":filter,"stage":stage,"id":m.id,"revision":m.revision,
+        "filter":filter,"stage":stage,"id":m.id,"revision":revision,
         "head":id,"availability":h.pointer("/roots/availability").ok_or_else(corrupt)?,
         "ownership_epoch":s.epoch,"gate_sequence":s.sequence,
         "dirty":{"generation":generation,"root":root},"expires_ms":expires
@@ -256,7 +262,7 @@ pub(super) fn step(
             Err(restart())
         }
         Read::Pin(s, _) | Read::Activate(s)
-            if p.get("revision").and_then(Json::as_u64) == Some(m.revision) =>
+            if m.revision.is_none_or(|r| p.get("revision").and_then(Json::as_u64) == Some(r)) =>
         {
             if !live {
                 if storage::decode::<Sample>(sample)? != *s {

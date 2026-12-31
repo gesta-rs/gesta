@@ -145,7 +145,7 @@ pub(in super::super) fn retire(sql: &impl Sql, grant: &Grant, claim: &Unused) ->
             )?
             .is_empty()
         {
-            debit(sql, stage)?;
+            super::retire_reservation(sql, stage, &claim.operation)?;
         }
         sql.exec(
             "INSERT INTO v2_unused_claims VALUES(?1,?2)",

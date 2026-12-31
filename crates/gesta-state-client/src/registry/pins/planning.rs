@@ -15,6 +15,9 @@ pub struct PlanningSample {
     rows: Vec<(Row, Owner)>,
 }
 impl PlanningSample {
+    pub(in crate::registry) fn into_pin(self) -> ReadPin {
+        self.pin
+    }
     pub fn pin(&self) -> &ReadPin {
         &self.pin
     }
@@ -46,6 +49,25 @@ impl RegistryClient {
         &self,
         binding: &StageBinding,
         revision: u64,
+        now: impl Fn() -> u64,
+    ) -> Result<PlanningSample, Error> {
+        self.sample_at(binding, Some(revision), now).await
+    }
+
+    /// Discover the current revision in the pin transaction. All later reads
+    /// name that revision, even when a writer publishes before collection ends.
+    pub async fn current_sample(
+        &self,
+        binding: &StageBinding,
+        now: impl Fn() -> u64,
+    ) -> Result<PlanningSample, Error> {
+        self.sample_at(binding, None, now).await
+    }
+
+    async fn sample_at(
+        &self,
+        binding: &StageBinding,
+        revision: Option<u64>,
         now: impl Fn() -> u64,
     ) -> Result<PlanningSample, Error> {
         let (resolved, membership) = self.resolve(binding.stage()).await?;

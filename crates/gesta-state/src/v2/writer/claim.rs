@@ -145,6 +145,24 @@ fn registry_schema(sql: &impl Sql) -> Result<()> {
     Ok(())
 }
 
+// The capacity debit is the last reservation. When every provisional owner
+// has retired, a stage-only swap need not obtain a registry decision receipt.
+// The stage keeps its opening until it has confirmed the refund.
+pub(super) fn retire_reservation(sql: &impl Sql, stage: &str, operation: &str) -> Result<()> {
+    if sql
+        .query(
+            "UPDATE v2_writer_work SET reservations=reservations-1,
+        pending=CASE WHEN reservations=2 THEN NULL ELSE pending END
+        WHERE stage=?1 AND pending=?2 AND reservations>1 AND decision_head IS NULL RETURNING 1",
+            &[Value::text(stage), Value::text(operation)],
+        )?
+        .is_empty()
+    {
+        return Err(SqlError("invalid registry reservation".into()).into());
+    }
+    Ok(())
+}
+
 // Apply tombstones only when the installed generation is released. A staged
 // batch does not change the globally reserved logical id or its disposition.
 pub(super) fn retire_installed(sql: &impl Sql, stage: &str, operation: &str) -> Result<()> {
