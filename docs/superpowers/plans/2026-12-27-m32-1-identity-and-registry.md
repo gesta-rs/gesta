@@ -116,8 +116,10 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Plan resource index changes against a pinned root. Test splits,
   merges and separator changes. Count reads and local writes for a change
   and replay against a tree built from 10,000 resources.
-- [ ] Measure a full 10,000-resource deployment, including publication and
-  retention costs outside the resource index.
+- [x] Measure a full 10,000-resource deployment, including publication and
+  retention costs outside the resource index. Run the engine's memory case with
+  `cargo test --release --test admission program::deployment_scale -- --ignored --nocapture`.
+  It also updates one resource and reads and releases the pinned first revision.
 - [x] Prepare and publish delete-only operations against the last physical
   copy. Retire the logical id at final release. Refuse cleanup as deletion.
 - [x] Publish confirmed old-copy cleanup as maintenance. Preserve the
@@ -203,9 +205,11 @@ to the external engine repository. Check for intervening changes before implemen
 - [ ] Replace fqn-only lookup through declaration, forward and recorded handles, plan, apply,
   row keys and graph edges in the new contract. Test that a reference resolves to the intended
   provider attribute and that a recorded edge adds no execution dependency.
-- [ ] Demonstrate a read-only plan, first apply, retry, replacement and ordinary delete followed
-  by recreation. Assert logical and instance id lifetimes, stable derived names on retry and
-  unchanged sibling state. Reject a stale plan and a provider scope change before mutation.
+- [x] Drive read-only planning, first apply, retry, both replacement orders, cleanup, retention,
+  ordinary deletion and recreation from a Rust program in memory and reopened files. Reject
+  a stale preview before acquiring the session. Check logical and physical id lifetimes.
+- [ ] Exercise the same typed program over the remote store. Check stable derived names,
+  unchanged sibling state and refusal of a changed provider scope before mutation.
 - [x] Map legacy fixtures read-only, including nested fqns, old copies and sealed inputs. Test
   unresolved edges, unknown graph facts and unchanged source bytes. Do not run an upgrade.
 
@@ -259,7 +263,14 @@ to the external engine repository. Check for intervening changes before implemen
   and keep legacy state and local `dev` files restricted to `default`.
 - [x] Recheck the reference snapshot in the writer acquisition transaction.
   Exercise a recovery-only takeover through partial publication.
-- [ ] Connect registered sessions to the deployment driver and remote client.
+- [x] Acquire the registered local session against the plan's head and ownership epoch.
+  Use its grant and stage key to compile and execute the frozen batch.
+- [x] Drive smaller create-first replacements through release confirmation. Reuse the
+  prior instance for an update and send no call for a satisfied replacement.
+- [x] Publish independent successes after a lost answer and a refused prerequisite.
+  Keep the blocked consumer out of the journal. Replan without repeating observed creates.
+  Keep unavailable marks across partial publications and preserve historical pins.
+- [ ] Connect registered sessions to the remote deployment driver.
   Test default project, missing remote project, unused registrations, stale
   cursors, candidate-id collision, duplicate request ids and copied local roots.
 - [ ] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
@@ -291,6 +302,10 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Implement registry-first fencing, stage binding, activation, renewal, release and
   recovery-only admission. Check each transition against generation, token, permits and
   expiry. Supersede a stalled handshake and deliver old confirmations.
+- [x] Publish the first SQL deployment through the registry gate. Interrupt acknowledgements,
+  recover under a successor, promote only on the terminal receipt and release capacity.
+- [x] Compare outstanding work to the SQL journal. Retire failed and blocked claims,
+  publish observed owners only and keep the previous deployment revision.
 - [ ] Race takeover with
   both a stage-local swap and a registry decision. No successor dispatch before both barriers.
 - [ ] Exercise `wire` through the public router and `participants` through trusted dispatch.
@@ -307,6 +322,9 @@ to the external engine repository. Check for intervening changes before implemen
 
 ## 4. Workspace: clients and integration
 
+- [x] Drive remote capacity, admission, typed reservations, dirty marks, journal writes,
+  checkpoint verification and publication through the authenticated Rust client.
+  Verify takeover, obligations pagination, terminal receipts and lost answers.
 - [ ] Implement the engine capabilities in `crates/gesta-state-client/src/{lib,state}.rs`.
   Extend `crates/gesta-state-cloudflare/src/lib.rs` to resolve a named Worker and verify the
   same authenticated id as URL selection. Never key identity by a normalized URL or print it.
