@@ -91,6 +91,20 @@ pub(super) fn debit(
     if !sql.query("SELECT 1 FROM v2_capacity WHERE store=?1 AND reservation=?2", &key)?.is_empty() {
         return Err(conflict("id_collision"));
     }
+    // A stage has one opening slot. The next quote must fit alongside all
+    // previously retained data, even after the work pool was refunded.
+    if authority == Authority::Stage {
+        crate::v2::objects::retention::schema(sql)?;
+        if sql
+            .query(
+                "SELECT 1 FROM v2_retained_usage WHERE singleton=1 AND used<=?1-?2",
+                &[Value::int(4 * STAGE_LIMIT), Value::int(bytes)],
+            )?
+            .is_empty()
+        {
+            return Err(refuse(507, "capacity"));
+        }
+    }
     if sql
         .query(
             "UPDATE v2_capacity_pool SET used=used+?1

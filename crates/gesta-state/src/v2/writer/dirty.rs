@@ -9,6 +9,7 @@ fn corrupt() -> SqlError {
 
 pub(super) fn schema(sql: &impl Sql) -> Result<()> {
     sql.exec("CREATE TABLE IF NOT EXISTS v2_dirty_members(operation TEXT NOT NULL,resource TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(operation,resource))",&[])?;
+    crate::v2::objects::retention::meter(sql, "v2_dirty_members")?;
     Ok(())
 }
 

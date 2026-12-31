@@ -10,10 +10,35 @@ fn corrupt() -> SqlError {
     SqlError("invalid immutable reference".into())
 }
 
+// Each stage has its own database. Count the bytes once per admission, not
+// per reference. The fixed charge covers keys, framing and queue indexes.
+// Only immutable columns affect cost, so moving an edge to the queue is free
+// and only deleting it (not deleting its parent) refunds its charge.
+pub(crate) fn meter(sql: &impl Sql, table: &str) -> Result<()> {
+    for (action, row, sign) in [("INSERT", "NEW", "+"), ("DELETE", "OLD", "-")] {
+        let bytes = match (table, row) {
+            ("v2_objects", "NEW") => "512+NEW.size",
+            ("v2_objects", _) => "512+OLD.size",
+            ("v2_object_paths", "NEW") => "512+coalesce(length(NEW.entry),0)",
+            ("v2_object_paths", _) => "512+coalesce(length(OLD.entry),0)",
+            _ => "512",
+        };
+        sql.exec(
+            &format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_meter_{action} AFTER {action} ON {table}
+                 BEGIN UPDATE v2_retained_usage SET used=used{sign}({bytes}) WHERE singleton=1; END"
+            ),
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn schema(sql: &impl Sql) -> Result<()> {
-    if !sql.query("SELECT 1 FROM sqlite_master WHERE name='v2_edge_ticket'", &[])?.is_empty() {
+    if !sql.query("SELECT 1 FROM sqlite_master WHERE name='v2_retained_usage'", &[])?.is_empty() {
         return Ok(());
     }
+    super::storage::schema(sql)?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_incoming(stage TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,
         refs INTEGER NOT NULL DEFAULT 0 CHECK(refs BETWEEN 0 AND 9007199254740991),PRIMARY KEY(stage,kind,id))",&[])?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_edges(seq INTEGER PRIMARY KEY AUTOINCREMENT,stage TEXT NOT NULL,
@@ -30,7 +55,27 @@ pub(crate) fn schema(sql: &impl Sql) -> Result<()> {
         kind TEXT NOT NULL,id TEXT NOT NULL,expires INTEGER,PRIMARY KEY(stage,source,owner,kind,id))",&[])?;
     sql.exec("CREATE INDEX IF NOT EXISTS v2_root_expiry ON v2_roots(stage,expires) WHERE expires IS NOT NULL",&[])?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_edge_ticket(stage TEXT PRIMARY KEY,seq INTEGER NOT NULL,
-        ticket TEXT NOT NULL,parent TEXT NOT NULL,role TEXT NOT NULL,child TEXT NOT NULL,remaining INTEGER)",&[])
+        ticket TEXT NOT NULL,parent TEXT NOT NULL,role TEXT NOT NULL,child TEXT NOT NULL,remaining INTEGER)",&[])?;
+    sql.exec(
+        "CREATE TABLE v2_retained_usage(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+         used INTEGER NOT NULL CHECK(used BETWEEN 0 AND 9007199254740991))",
+        &[],
+    )?;
+    // Never initialize an unmetered, populated store at zero. A missing
+    // counter blocks new debits without preventing recovery or deletions.
+    sql.exec(
+        "INSERT INTO v2_retained_usage SELECT 1,0
+         WHERE NOT EXISTS(SELECT 1 FROM v2_objects)
+           AND NOT EXISTS(SELECT 1 FROM v2_edges)
+           AND NOT EXISTS(SELECT 1 FROM v2_roots)
+           AND NOT EXISTS(SELECT 1 FROM v2_edge_ticket)
+           AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='v2_retired_work')",
+        &[],
+    )?;
+    for table in ["v2_objects", "v2_object_paths", "v2_edges", "v2_roots", "v2_edge_ticket"] {
+        meter(sql, table)?;
+    }
+    Ok(())
 }
 
 fn add(sql: &impl Sql, key: &[Value]) -> Result<()> {
@@ -48,7 +93,6 @@ fn add(sql: &impl Sql, key: &[Value]) -> Result<()> {
 
 impl<S: Sql> Objects<'_, S> {
     pub(super) fn link(&self, kind: &str, id: &str, object: Option<&Json>) -> Result<()> {
-        schema(self.sql)?;
         let key = [Value::text(self.stage), Value::text(kind), Value::text(id)];
         self.sql.exec("INSERT INTO v2_incoming(stage,kind,id) VALUES(?1,?2,?3)", &key)?;
         let Some(page) = object else { return Ok(()) };

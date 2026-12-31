@@ -74,7 +74,7 @@ impl<'a, S: Sql> Objects<'a, S> {
     /// Open the object tables without seeding any admissions.
     pub fn open(sql: &'a S, stage: &'a str) -> Result<Self> {
         hex(stage, 32)?;
-        storage::schema(sql)?;
+        retention::schema(sql)?;
         Ok(Self { sql, stage })
     }
 

@@ -188,16 +188,22 @@ fn cleanup_crash_replays_one_durable_decrement_and_keeps_the_shared_branch() {
     let mut wrong = ticket.clone();
     wrong.edge = ticket.parent.clone();
     assert!(release_edge(db, &wrong).is_err());
+    let used = || scalar::<i64>(db, "SELECT used FROM v2_retained_usage");
+    let before = used();
     let tx = db.0.unchecked_transaction().unwrap();
     release_edge(db, &ticket).unwrap();
     tx.rollback().unwrap();
+    assert_eq!(used(), before);
     assert_eq!(refs(db, "resources", &ticket.edge), 1);
     let effect = transaction(db, || release_edge(db, &ticket).unwrap());
+    let after = used();
+    assert!(after < before);
     assert_eq!(json!(effect), case("steps/gc-edge")["expect"]["ok"]);
     let recovered = begin();
     assert_eq!(recovered, ticket);
     let replay = transaction(db, || release_edge(db, &recovered).unwrap());
     assert_eq!(json!(replay), case("steps/gc-replay")["expect"]["ok"]);
+    assert_eq!(used(), after);
     transaction(db, || acknowledge_reclamation(db, &ticket).unwrap());
     drain(db, 1000);
     let gc = case("steps/gc-drain");
@@ -250,6 +256,76 @@ fn one_version_survives_a_retired_leaf_and_duplicate_uploads() {
     drain(db, 61000);
     assert_eq!(objects.get("head", initial["head"].as_str().unwrap()), Err(Error::Missing));
     assert_eq!(scalar::<i64>(db, "SELECT count(*) FROM v2_dirty_members"), 0);
+}
+
+#[test]
+fn pinned_history_blocks_a_new_debit_until_reclaimed_but_not_reads_or_retries() {
+    let (store, initial) = publish("cleanup-crash", false, false);
+    let db = &store.stage;
+    drain(db, 1000);
+    let operation = json!("a".repeat(32));
+    let capacity = json!("b".repeat(32));
+    let next = |name: &str, id: &str| {
+        let mut req = case(name)["input"]["request"].take();
+        req["headers"][REQUEST_HEADER] = json!(id.repeat(32));
+        req["body"]["operation"] = operation.clone();
+        req["body"]["grant"] = initial["active"].clone();
+        req
+    };
+    let mut open = next("wire/shared-open", "c");
+    open["body"]["predecessor"] = json!(scalar::<String>(db, "SELECT head FROM v2_writer_work"));
+    open["body"]["requested_capacity"] = capacity.clone();
+    let reply = store.serve(&request(&open));
+    assert_eq!(reply.status, 200, "{}", body(&reply));
+
+    let mut reserve = next("wire/reserve-capacity", "d");
+    reserve["body"]["reservation"]["id"] = capacity;
+    let quote = &reserve["body"]["reservation"];
+    let room = 64 * 1024 * 1024 - quote["stage_bytes"].as_i64().unwrap();
+    let used = || scalar::<i64>(db, "SELECT used FROM v2_retained_usage");
+    let pool = |db: &Db| scalar::<i64>(db, "SELECT used FROM v2_capacity_pool");
+    let before = (pool(db), pool(&store.index));
+
+    // Seed the bulk of the prior usage instead of allocating 64 MiB. An
+    // unreachable version costs its payload and framing, even with no root.
+    db.0.execute("UPDATE v2_retained_usage SET used=?1", [room - 512]).unwrap();
+    let objects = Objects::open(db, STAGE).unwrap();
+    let put = |bytes: Vec<u8>| objects.put("resource", &digest(&bytes), bytes).unwrap();
+    put(vec![1]);
+    put(vec![1]);
+    assert_eq!(used(), room + 1);
+    let req = request(&reserve);
+    check(&store.serve(&req), &json!({"status":507,"body":{"error":"capacity"}}));
+    assert_eq!((pool(db), pool(&store.index)), before);
+    wire(&store, "wire/read-before", &initial);
+
+    let mut admit = next("wire/record-cleanup", "e");
+    admit["path"] = json!(format!("/v2/stages/{STAGE}/journal/admit"));
+    admit["body"] = case("steps/dispatch-cleanup")["input"].take();
+    admit["body"]["operation"] = operation.clone();
+    admit["body"]["grant"] = initial["active"].clone();
+    admit["body"]["resource"] = initial["owner"]["resource"].clone();
+    check(&store.serve(&request(&admit)), &json!({"status":409,"body":{"error":"bounds_pending"}}));
+    assert_eq!(
+        scalar::<i64>(
+            db,
+            "SELECT count(*) FROM v2_journal JOIN v2_operations USING(operation) WHERE started=1"
+        ),
+        0
+    );
+
+    unpin(&store, &initial);
+    drain(db, 1000);
+    let expected = json!({"status":200,"body":quote});
+    check(&store.serve(&req), &expected);
+    let charged = (pool(db), pool(&store.index));
+    assert_eq!(charged.0 - before.0, quote["stage_bytes"]);
+    assert_eq!(charged.1 - before.1, quote["index_bytes"]);
+
+    put(vec![2; (room - used() + 1).try_into().unwrap()]);
+    assert!(used() > room);
+    check(&store.serve(&req), &expected);
+    assert_eq!((pool(db), pool(&store.index)), charged);
 }
 
 #[test]

@@ -4,7 +4,7 @@ use crate::sql::{Sql, SqlError, Value};
 // Keep rows below Durable Object SQLite's 2 MiB row limit, including keys and headers.
 const CHUNK: usize = 1024 * 1024;
 
-pub(super) fn schema(sql: &impl Sql) -> Result<()> {
+pub(super) fn schema(sql: &impl Sql) -> Result<(), SqlError> {
     sql.exec(
         "CREATE TABLE IF NOT EXISTS v2_object_paths(
         stage TEXT NOT NULL,kind TEXT NOT NULL,page TEXT NOT NULL,minimum TEXT NOT NULL,

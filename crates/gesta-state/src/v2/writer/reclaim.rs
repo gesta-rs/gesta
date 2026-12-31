@@ -35,7 +35,9 @@ fn schema(sql: &impl Sql) -> Result<()> {
         &[],
     )?;
     sql.exec("CREATE TABLE IF NOT EXISTS v2_retired_work(stage TEXT NOT NULL,operation TEXT NOT NULL,task INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(stage,operation))",&[])
+        PRIMARY KEY(stage,operation))",&[])?;
+    retention::meter(sql, "v2_dirty_holds")?;
+    retention::meter(sql, "v2_retired_work")
 }
 
 // Empty stages have a canonical synthetic head, not an admitted object.
