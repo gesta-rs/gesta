@@ -52,8 +52,8 @@ pub(super) fn candidate(
     let after = &head["roots"];
     let rows = sql.query(
         "WITH RECURSIVE pages(side,kind,id) AS (
-           VALUES(0,'resources',?3),(0,'ownership',?4),(0,'evidence_index',?5),
-                 (1,'resources',?6),(1,'ownership',?7),(1,'evidence_index',?8),(1,'owner_delta',?9)
+           SELECT 0,key,value FROM json_each(json_object('resources',?3,'ownership',?4,'evidence_index',?5))
+           UNION ALL SELECT 1,key,value FROM json_each(json_object('resources',?6,'ownership',?7,'evidence_index',?8,'owner_delta',?9))
            UNION ALL SELECT q.side,p.kind,p.child FROM pages q JOIN v2_object_paths p
              ON p.stage=?1 AND p.kind=q.kind AND p.page=q.id WHERE p.child IS NOT NULL
          ), leaves AS (
