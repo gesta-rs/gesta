@@ -589,4 +589,42 @@ async fn run(client: RegistryClient, grant: Grant, now: impl Fn() -> u64, lose: 
     }
     lease.nonce = OperationId::candidate().unwrap();
     assert!(matches!(old.acquire(&lease, &now).await, Err(Error::Registry(Refusal::Restart))));
+    let mut protected = Stack::new(binding.address().clone());
+    let retry = protected.add("retry", Queue { delay: 12 });
+    protected.protect(&retry);
+    for rev in [11, 12] {
+        let preview =
+            client.preview(&protected, &providers, &key, BTreeMap::new(), &now).await.unwrap();
+        assert_eq!(preview.revision(), rev);
+        lease.nonce = OperationId::candidate().unwrap();
+        let session = preview.acquire(&lease, &now).await.unwrap();
+        let (deployment, sample) = session
+            .prepare(
+                &key,
+                OperationId::candidate().unwrap(),
+                Budget { publication_bytes: 131072, emergency_bytes: 8192 },
+                |_| panic!("policy-only changes have no provider quote"),
+                &now,
+            )
+            .await
+            .unwrap();
+        let op = client.admit_deployment(session.grant(), &deployment).await.unwrap();
+        let read = |id: &str| sample.read(id);
+        let candidate = op.apply_deployment(&deployment, &key, &read).await.unwrap();
+        let (ck, m) = op.stage_candidate(&candidate).await.unwrap();
+        assert!(ck.plan_root.is_none() && ck.journal_root.is_none() && m.delta_root.is_none());
+        assert_eq!(ck.affected.is_some(), rev == 11);
+        op.finish_publication(&ck, &m).await.unwrap();
+        session.release(OperationId::candidate().unwrap()).await.unwrap();
+        let next = client.planning_sample(&binding, rev + 1, &now).await.unwrap();
+        let roots = &sample.head()["roots"];
+        let updated = &next.head()["roots"];
+        assert_eq!(roots["resources"] != updated["resources"], rev == 11);
+        assert_eq!(roots["ownership"], updated["ownership"]);
+        assert_eq!(roots["evidence"], updated["evidence"]);
+        let snapshot = next.snapshot(&key).unwrap();
+        let row = snapshot.resource(sibling).unwrap().payload().unwrap();
+        assert!(row["policy"].map().unwrap()["protect"] == gesta_iac::record::Value::Bool(true));
+        assert!(row["current"].map().unwrap()["safeguard"] == row["policy"]);
+    }
 }

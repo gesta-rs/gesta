@@ -226,8 +226,7 @@ fn validate(sql: &impl Sql, ck: &Json, m: &Json) -> Result<()> {
         }
         if local
             && (candidate.pointer("/roots/ownership") != prior.pointer("/roots/ownership")
-                || candidate.pointer("/roots/evidence") != prior.pointer("/roots/evidence")
-                || (ck["plan_root"].is_null() && candidate.get("roots") != prior.get("roots")))
+                || candidate.pointer("/roots/evidence") != prior.pointer("/roots/evidence"))
         {
             return Err(conflict("stale_owner"));
         }

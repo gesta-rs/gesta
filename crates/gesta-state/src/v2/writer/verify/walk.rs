@@ -49,12 +49,13 @@ struct Store<'a, S> {
     sql: &'a S,
     stage: &'a str,
     op: &'a str,
+    affected: &'a Json,
     objects: Objects<'a, S>,
 }
 
 impl<'a, S: Sql> Store<'a, S> {
-    fn open(sql: &'a S, stage: &'a str, op: &'a str) -> Result<Self> {
-        Ok(Self { sql, stage, op, objects: Objects::open(sql, stage)? })
+    fn open(sql: &'a S, stage: &'a str, op: &'a str, affected: &'a Json) -> Result<Self> {
+        Ok(Self { sql, stage, op, affected, objects: Objects::open(sql, stage)? })
     }
 
     fn uploaded(&self, kind: &str, id: &str) -> Result<()> {
@@ -286,17 +287,23 @@ impl Updates {
         if prior || opposite == *entry {
             return Ok(());
         }
-        let rows=store.sql.query("SELECT min(reduced) FROM v2_effective_dispatches WHERE operation=?1 AND resource=?2 AND action='update'",
-            &[Value::text(store.op), Value::text(resource)])?;
-        let optional = rows
-            .first()
-            .and_then(|r| r.first())
-            .and_then(Value::as_u64)
-            .ok_or_else(|| conflict("outside_scope"))?;
-        store.uploaded("resource", text(entry.get("value").ok_or_else(corrupt)?, "version")?)?;
-        if optional == 0 {
-            self.remaining = self.remaining.checked_sub(1).ok_or_else(mismatch)?;
+        let rows = store.sql.query(
+            "SELECT action,reduced FROM v2_effective_dispatches WHERE operation=?1 AND resource=?2",
+            &[Value::text(store.op), Value::text(resource)],
+        )?;
+        match rows.first().map(Vec::as_slice) {
+            Some([Value::Text(action), reduced]) if action == "update" => {
+                if reduced.as_u64() == Some(0) {
+                    self.remaining = self.remaining.checked_sub(1).ok_or_else(mismatch)?;
+                }
+            }
+            // The checkpoint already checked this generation against the
+            // prior ownership tree. Both directions must still have a slot.
+            None if checkpoint::lookup(&store.objects, "affected", store.affected, resource)?
+                .is_some() => {}
+            _ => return Err(conflict("outside_scope")),
         }
+        store.uploaded("resource", text(entry.get("value").ok_or_else(corrupt)?, "version")?)?;
         Ok(())
     }
 }
@@ -333,7 +340,7 @@ pub(super) fn begin(
     checkpoint: &Json,
 ) -> Result<Walk> {
     schema(sql)?;
-    let store = Store::open(sql, stage, op)?;
+    let store = Store::open(sql, stage, op, &checkpoint["affected"])?;
     let old = recovery::predecessor(sql, checkpoint)?;
     let new = store.read("head", text(manifest, "candidate_head")?, false)?;
     let mut walk = Walk {
@@ -342,7 +349,8 @@ pub(super) fn begin(
     };
     if checkpoint["result"] == "success"
         && manifest["delta_root"].is_null()
-        && !checkpoint["plan_root"].is_null()
+        && (!checkpoint["plan_root"].is_null()
+            || old.pointer("/roots/resources") != new.pointer("/roots/resources"))
     {
         let root = |head: &Json| {
             head.pointer("/roots/resources")
@@ -465,7 +473,7 @@ impl Walk {
         manifest: &Json,
         limit: u64,
     ) -> Result<bool> {
-        let store = Store::open(sql, stage, op)?;
+        let store = Store::open(sql, stage, op, &checkpoint["affected"])?;
         let mut versions = Versions::default();
         if let Some(next) = self.next.take() {
             let link = Inventory::read(&store, self, &mut versions, &next)?;

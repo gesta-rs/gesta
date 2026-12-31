@@ -24,6 +24,9 @@ pub(super) fn frozen(sql: &impl Sql, ck: &Json) -> Result<()> {
          ), expected(kind,resource,generation) AS (
            SELECT 'affected',d.resource,coalesce(o.generation,1) FROM v2_dispatches d
            LEFT JOIN leaves o ON o.kind='ownership' AND o.resource=d.resource WHERE d.operation=?2
+           UNION SELECT 'affected',a.resource,o.generation FROM leaves a
+             JOIN leaves o ON o.kind='ownership' AND o.resource=a.resource
+             WHERE a.kind='affected'
            UNION SELECT 'availability',resource,1 FROM v2_dirty_members WHERE operation=?2
          ), supplied AS (SELECT * FROM leaves WHERE kind!='ownership')
          SELECT * FROM (SELECT * FROM expected EXCEPT SELECT * FROM supplied)
@@ -54,6 +57,7 @@ pub(super) fn candidate(
         "WITH RECURSIVE pages(side,kind,id) AS (
            SELECT 0,key,value FROM json_each(json_object('resources',?3,'ownership',?4,'evidence_index',?5))
            UNION ALL SELECT 1,key,value FROM json_each(json_object('resources',?6,'ownership',?7,'evidence_index',?8,'owner_delta',?9))
+           UNION ALL SELECT 1,'affected',?10
            UNION ALL SELECT q.side,p.kind,p.child FROM pages q JOIN v2_object_paths p
              ON p.stage=?1 AND p.kind=q.kind AND p.page=q.id WHERE p.child IS NOT NULL
          ), leaves AS (
@@ -74,9 +78,15 @@ pub(super) fn candidate(
          ), copies(side,id) AS (
            SELECT 0,json_extract(c.value,'$.evidence') FROM delta d,json_each(d.old_owner,'$.instances') c
            UNION ALL SELECT 1,json_extract(c.value,'$.evidence') FROM delta d,json_each(d.new_owner,'$.instances') c
+         ), metadata AS (
+           SELECT a.id FROM leaves a JOIN leaves o ON o.id=a.id AND o.kind='ownership' AND o.side=0
+           WHERE a.kind='affected' AND json_extract(a.entry,'$.value')=json_extract(o.entry,'$.value')
+             AND NOT EXISTS (SELECT 1 FROM v2_dispatches d WHERE d.operation=?2 AND d.resource=a.id)
+             AND (SELECT count(*) FROM leaves r WHERE r.kind='resources' AND r.id=a.id)=2
          ), unchanged AS (
            SELECT side,kind,id,entry FROM leaves l WHERE
-             (kind='resources' AND NOT EXISTS (SELECT 1 FROM effects e WHERE e.id=l.id)) OR
+             (kind='resources' AND NOT EXISTS (SELECT 1 FROM effects e WHERE e.id=l.id)
+               AND NOT EXISTS (SELECT 1 FROM metadata m WHERE m.id=l.id)) OR
              (kind='ownership' AND NOT EXISTS (SELECT 1 FROM delta d WHERE d.id=l.id)) OR
              (kind='evidence_index' AND NOT EXISTS (SELECT 1 FROM copies c WHERE c.side=l.side AND c.id=l.id))
          )
@@ -98,7 +108,7 @@ pub(super) fn candidate(
          LIMIT 1",
         &[Value::text(stage),Value::text(op),edge(&before["resources"]),edge(&before["ownership"]),
           edge(&before["evidence"]),edge(&after["resources"]),edge(&after["ownership"]),
-          edge(&after["evidence"]),edge(&m["delta_root"])],
+          edge(&after["evidence"]),edge(&m["delta_root"]),edge(&ck["affected"])],
     )?;
     if !rows.is_empty() {
         return Err(conflict("incomplete"));

@@ -20,8 +20,8 @@ pub(super) fn frozen(sql: &impl Sql, ck: &Json) -> Result<()> {
         return Err(conflict("missing_evidence"));
     }
     let edge = |value: &Json| value.as_str().map_or(Value::Null, Value::text);
-    // No-op plans can still name existing dependencies in affected. All
-    // other plans must cover exactly the producers whose calls succeeded.
+    // A policy-only slot has no dispatch. It must name a predecessor owner
+    // at the same generation and cannot clear that owner's availability mark.
     let mismatch=sql.query(
         "WITH RECURSIVE pages(role,kind,id) AS (
            VALUES('affected','affected',?3),('owner','ownership',?4),
@@ -41,11 +41,10 @@ pub(super) fn frozen(sql: &impl Sql, ck: &Json) -> Result<()> {
          SELECT resource FROM updates WHERE action='update' AND outcome IS NOT 'observed'
          UNION ALL SELECT resource FROM updates WHERE resource NOT IN (SELECT resource FROM leaves WHERE role='affected')
          UNION ALL SELECT a.resource FROM leaves a LEFT JOIN leaves o ON o.role='owner' AND o.resource=a.resource
-           WHERE a.role='affected' AND (a.generation IS NOT o.generation OR
-             (?7 AND a.resource NOT IN (SELECT resource FROM updates)))
+           WHERE a.role='affected' AND a.generation IS NOT o.generation
          UNION ALL SELECT * FROM (SELECT * FROM expected EXCEPT SELECT * FROM candidate)
          UNION ALL SELECT * FROM (SELECT * FROM candidate EXCEPT SELECT * FROM expected) LIMIT 1",
-        &[Value::text(stage),Value::text(op),edge(&ck["affected"]),edge(&roots["ownership"]),edge(&roots["availability"]),edge(&ck["availability"]),Value::int(u64::from(!ck["plan_root"].is_null()))])?;
+        &[Value::text(stage),Value::text(op),edge(&ck["affected"]),edge(&roots["ownership"]),edge(&roots["availability"]),edge(&ck["availability"])])?;
     if !mismatch.is_empty() {
         return Err(conflict("incomplete"));
     }
