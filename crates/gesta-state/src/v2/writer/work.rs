@@ -23,6 +23,7 @@ pub(crate) fn route(req: &Request) -> Option<(&str, &str)> {
                 | "capacity/resume"
                 | "freeze-plan"
                 | "admit-bounds"
+                | "owners/reserve"
         ))
     .then_some((stage, path))
 }
@@ -64,7 +65,7 @@ fn unique<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
     headers.next().is_none().then_some(value)
 }
 
-fn valid(id: &str) -> bool {
+pub(super) fn valid(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
 }
 
@@ -158,6 +159,7 @@ pub(super) fn stage(sql: &impl Sql, locator: &str, work: &Work, now: u64) -> Res
     let reply = match work.path.as_str() {
         "open" => operation::open(sql, &grant, &work.body)?,
         "staging" => operation::staging(sql, &grant, &work.body)?,
+        "owners/reserve" => super::claim::reserve(sql, &grant, &work.body)?,
         path => capacity::handle(sql, &grant, path, &work.body)?,
     };
     if fresh && matches!(reply.status, 200 | 202) {

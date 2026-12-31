@@ -2,6 +2,7 @@
 //! A 202 is a private continuation, never a response to send to the public caller.
 
 mod capacity;
+mod claim;
 mod operation;
 mod work;
 pub use work::{Routed, routed};
@@ -172,6 +173,7 @@ pub struct Rpc {
 enum Action {
     Checked,
     Work(work::Work),
+    Claim { grant: Grant, claim: claim::Claim },
     Capacity { grant: Grant, message: capacity::Message },
     Bind(Fence),
     Admit { fence: Fence, token: u64, snapshot: Snapshot },
@@ -202,13 +204,13 @@ pub fn begin(sql: &impl Sql, req: &Request, now_ms: u64) -> Reply {
     registry::begin(sql, req, now_ms).or_else(Failure::into_response)
 }
 
-fn capacity_step(
+fn authorize_step(
     sql: &impl Sql,
     grant: &Grant,
     locator: Option<&str>,
-    message: &capacity::Message,
+    operation: &str,
     now: u64,
-) -> Result<Response> {
+) -> Result<()> {
     match locator {
         Some(name) => storage::stage(sql, name, &grant.fence.stage, &grant.fence.store)?,
         None => {
@@ -216,10 +218,10 @@ fn capacity_step(
         }
     }
     storage::required(sql, &grant.fence.stage)?.check(grant, now)?;
-    if grant.mode == Mode::RecoveryOnly && grant.operation.as_deref() != Some(message.operation()) {
+    if grant.mode == Mode::RecoveryOnly && grant.operation.as_deref() != Some(operation) {
         return Err(conflict("recovery_only"));
     }
-    capacity::participant(sql, grant, locator, message)
+    Ok(())
 }
 
 pub(crate) fn stage_route(req: &Request) -> bool {
@@ -237,7 +239,12 @@ pub fn participant(sql: &impl Sql, rpc: &Rpc, now_ms: u64) -> Reply {
     match (&rpc.locator, &rpc.action) {
         (Some(locator), Action::Work(work)) => work::stage(sql, locator, work, now_ms),
         (locator, Action::Capacity { grant, message }) => {
-            capacity_step(sql, grant, locator.as_deref(), message, now_ms)
+            authorize_step(sql, grant, locator.as_deref(), message.operation(), now_ms)
+                .and_then(|()| capacity::participant(sql, grant, locator.as_deref(), message))
+        }
+        (locator, Action::Claim { grant, claim }) => {
+            authorize_step(sql, grant, locator.as_deref(), &claim.operation, now_ms)
+                .and_then(|()| claim::participant(sql, grant, locator.as_deref(), claim))
         }
         (Some(locator), Action::Bind(fence)) => stage::bind(sql, locator, fence, now_ms),
         (None, Action::Admit { fence, token, snapshot }) => {

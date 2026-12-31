@@ -355,3 +355,9 @@ pub(super) fn participant(
 }
 
 pub(super) use ledger::charge_upload;
+
+pub(super) fn require_admitted(sql: &impl Sql, grant: &Grant, op: &str) -> Result<()> {
+    let debit = ledger::load(sql, grant, op)?.ok_or_else(|| conflict("missing_charge"))?;
+    let summary = debit.summary.as_ref().ok_or_else(|| conflict("bounds_pending"))?;
+    debit.check_summary(grant, summary)
+}

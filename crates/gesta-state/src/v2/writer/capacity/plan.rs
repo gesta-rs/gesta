@@ -42,6 +42,11 @@ pub(super) fn count(
     operation: &str,
     root: Option<&str>,
 ) -> Result<u64> {
+    use crate::sql::Value;
+    sql.exec("CREATE TABLE IF NOT EXISTS v2_dispatches(
+        operation TEXT NOT NULL,dispatch TEXT NOT NULL,resource TEXT NOT NULL,instance TEXT NOT NULL,
+        action TEXT NOT NULL,requires_id TEXT,intent TEXT NOT NULL,PRIMARY KEY(operation,dispatch))",&[])?;
+    sql.exec("CREATE INDEX IF NOT EXISTS v2_dispatch_resource ON v2_dispatches(operation,resource,instance)",&[])?;
     let Some(root) = root else { return Ok(0) };
     let objects = Objects::open(sql, stage)?;
     let uploaded = |kind: &str, id: &str| -> Result<()> {
@@ -72,7 +77,15 @@ pub(super) fn count(
             }
         }
     }
-    check(&dispatches)
+    let count = check(&dispatches)?;
+    for (dispatch, entry) in dispatches {
+        sql.exec("INSERT INTO v2_dispatches(operation,dispatch,resource,instance,action,requires_id,intent)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)",&[
+                Value::text(operation),Value::Text(dispatch),Value::Text(entry.resource),Value::Text(entry.instance),
+                Value::Text(entry.action),entry.requires.map_or(Value::Null,Value::Text),Value::Text(entry.intent.version)
+            ])?;
+    }
+    Ok(count)
 }
 
 fn check(dispatches: &BTreeMap<String, Dispatch>) -> Result<u64> {

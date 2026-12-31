@@ -108,6 +108,88 @@ fn capacity_and_plan_freeze_survive_lost_registry_and_stage_replies() {
     }
 }
 
+fn frozen() -> (Server, Json) {
+    let (server, grant) = start();
+    for name in [
+        "first-open",
+        "reserve-capacity",
+        "put-first-deploy-race-approved-intent",
+        "put-first-deploy-race-plan",
+        "first-freeze",
+    ] {
+        check(&server, name, Some(&grant));
+    }
+    (server, grant)
+}
+
+fn change(mut req: Request, id: u64, edit: impl FnOnce(&mut Json)) -> Request {
+    let mut body: Json = serde_json::from_slice(&req.body).unwrap();
+    edit(&mut body);
+    req.headers.iter_mut().find(|(name, _)| name == REQUEST_HEADER).unwrap().1 =
+        format!("{id:032x}");
+    req.json(&body)
+}
+
+#[test]
+fn the_stage_reservation_survives_every_lost_claim_reply() {
+    for stop in 0..=8 {
+        let (server, grant) = frozen();
+        let reserve = request("reserve-owner", Some(&grant));
+        denied(server.serve(&reserve), "bounds_pending");
+        check(&server, "admit-plan", Some(&grant));
+        let other =
+            change(reserve.clone(), 900, |body| body["instance"] = json!("aaaaaaaaaaaaaaaa"));
+        denied(server.serve(&other), "outside_scope");
+        let mut q = server.queue().unwrap();
+        assert!(q.send(1, reserve.clone()));
+        for _ in 0..stop {
+            if q.step(1) == Some(Barrier::Reply) {
+                break;
+            }
+        }
+        drop(q);
+        check(&server, "reserve-owner", Some(&grant));
+        check(&server, "reserve-owner", Some(&grant));
+        let changed = change(reserve, 901, |body| body["key"]["name"] = json!("different"));
+        denied(server.serve(&changed), "key_reserved");
+    }
+}
+
+#[test]
+fn a_lost_claim_acknowledgement_can_be_recovered_but_not_reassigned() {
+    let (server, grant) = frozen();
+    check(&server, "admit-plan", Some(&grant));
+    let mut queue = server.queue().unwrap();
+    assert!(queue.send(1, request("reserve-owner", Some(&grant))));
+    for expected in [
+        Barrier::After,
+        Barrier::Before,
+        Barrier::After,
+        Barrier::Before,
+        Barrier::After,
+        Barrier::Before,
+    ] {
+        assert_eq!(queue.step(1), Some(expected));
+    }
+    server.set_now(61000);
+    let response = server.serve(&request("takeover", None));
+    assert_eq!(response.status, 200);
+    let body: Json = serde_json::from_slice(&response.body).unwrap();
+    let next = &body["grant"];
+    assert_eq!(next["mode"], "recovery_only");
+    assert_eq!(queue.step(1), Some(Barrier::After));
+    assert_eq!(queue.step(1), Some(Barrier::Reply));
+    denied(queue.receive(1).unwrap(), "stale_writer");
+    let reserve = request("reserve-owner", Some(next));
+    let replay = change(reserve.clone(), 902, |_| {});
+    assert_eq!(
+        server.serve(&replay),
+        Response::json(200, &case("reserve-owner")["expect"]["ok"]["body"])
+    );
+    let changed = change(reserve, 903, |body| body["key"]["name"] = json!("different"));
+    denied(server.serve(&changed), "recovery_only");
+}
+
 #[test]
 fn a_delayed_stage_request_cannot_cross_a_takeover() {
     let (server, grant) = start();
