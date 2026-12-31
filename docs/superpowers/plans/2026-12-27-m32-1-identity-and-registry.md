@@ -245,7 +245,10 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Resolve relative and project-qualified output references for plans, output
   reads and development. Test identical names across projects, missing producers,
   duplicate spellings and refusal by a two-name store.
-- [ ] Add runner project selection and bind references to registered producer ids.
+- [x] Bind the declared output references to registered producer ids in one
+  registry read. Preserve relative and qualified spellings. Recheck a preview
+  against the current membership and producer bindings.
+- [ ] Add runner project selection and use the reference snapshot in registered sessions.
   Test default project, missing remote project, unused registrations, stale
   cursors, candidate-id collision, duplicate request ids and copied local roots.
 - [ ] Implement the [publication protocol](../specs/2026-12-27-m32-1-identity-and-registry-design.md#ownership-and-publication).
