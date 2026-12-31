@@ -1,8 +1,8 @@
 use super::{Failure, Grant, Lease, Phase, Receipt, Result, Snapshot, conflict};
 use crate::sql::{Sql, SqlError, Value};
+use crate::v2::objects::digest;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 fn corrupt() -> SqlError {
     SqlError("invalid writer record".into())
@@ -150,12 +150,7 @@ pub(super) fn initialize_work(sql: &impl Sql, stage: &str) -> Result<()> {
         "roots":{"availability":null,"evidence":null,"ownership":null,"resources":null},
         "stage":stage
     });
-    let digest = Sha256::digest(serde_json::to_vec(&head).map_err(|_| corrupt())?);
-    use std::fmt::Write;
-    let mut id = String::with_capacity(64);
-    for byte in digest {
-        write!(id, "{byte:02x}").map_err(|_| corrupt())?;
-    }
+    let id = digest(&serde_json::to_vec(&head).map_err(|_| corrupt())?);
     sql.exec(
         "INSERT INTO v2_writer_work(stage, head) VALUES (?1, ?2)",
         &[Value::text(stage), Value::Text(id)],

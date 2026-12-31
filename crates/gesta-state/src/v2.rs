@@ -1,6 +1,7 @@
 //! Protocol 2 uses an explicitly initialized registry, independent of lease discovery.
 
 pub(crate) mod inventory;
+pub mod objects;
 pub mod writer;
 
 use crate::http::{Request, Response};
