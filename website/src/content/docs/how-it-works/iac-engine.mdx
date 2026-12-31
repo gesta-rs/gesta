@@ -182,9 +182,15 @@ say `partial`. Publication advances the state revision, not the deployment
 counter. The head keeps the affected producers unavailable when the stage
 clears the in-flight dirty mark.
 
-Only observed creations get owners. After capacity release, use the original
-plan and obligations root with `Registry::obligations` to read what still
-needs replanning.
+Only observed creations get owners. To resume after a restart, pass the
+operation id and a current writer grant to `Registry::completed_obligations_root`.
+It returns `Incomplete` until the operation has a terminal receipt and `None`
+if the operation finished with no outstanding work.
+
+Pass the operation id and returned root to `Registry::obligations`. You can
+resume from `next` across capacity release without keeping the frozen plan.
+An active writer can read earlier operations. A recovery grant can read only
+its own operation.
 
 ## Ownership and publication
 
