@@ -1,5 +1,7 @@
 #[path = "../../gesta-iac-cloudflare/tests/support/mod.rs"]
 mod support;
+#[path = "registry/race.rs"]
+mod race;
 
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -12,8 +14,8 @@ use gesta_iac::identity::StageAddress;
 use gesta_iac::registry::intent::{Intent, Reply, Request as Mutation};
 use gesta_iac::registry::{Error as Refusal, Initialize, Register};
 use gesta_iac::secrets::{Env, Secrets};
-use gesta_state::http::{Request, Response};
-use gesta_state::server::Server;
+use gesta_state::http::{LEASE_HEADER, Request, Response};
+use gesta_state::server::{Barrier, Server};
 use gesta_state_client::registry::Error;
 use gesta_state_client::{STATE_TOKEN, StateTransport, UrlStore};
 use gesta_state_cloudflare::Opener;
@@ -34,10 +36,11 @@ async fn secrets() -> Secrets {
 
 struct Connection {
     server: Rc<Server>,
-    hold_reply: bool,
+    hold_reply: Option<&'static str>,
+    preview_only: bool,
 }
 
-// Let the test stop an independent transport before and after its registration transaction.
+// Poll each connection to the next scheduled delivery.
 async fn barrier() {
     let mut paused = false;
     poll_fn(move |cx| {
@@ -55,15 +58,19 @@ async fn barrier() {
 impl StateTransport for Connection {
     fn send<'a>(&'a self, request: &'a Request) -> LocalBoxFuture<'a, Result<Response, String>> {
         Box::pin(async move {
-            let registering = request.path == "/v2/register";
-            if registering {
+            if self.preview_only && request.header_value(LEASE_HEADER).is_some() {
+                assert!(request.path.ends_with("/lease/release"), "losing preview sent work");
+            }
+            let mut queue = self.server.queue().unwrap();
+            assert!(queue.send(1, request.clone()));
+            if request.path == "/v2/register" || request.path.ends_with("/lease") {
                 barrier().await;
             }
-            let response = self.server.serve(request);
-            if registering && self.hold_reply {
+            while queue.step(1).unwrap() != Barrier::Reply {}
+            if self.hold_reply.is_some_and(|suffix| request.path.ends_with(suffix)) {
                 barrier().await;
             }
-            Ok(response)
+            Ok(queue.receive(1).unwrap())
         })
     }
 
@@ -102,11 +109,11 @@ async fn named_and_url_clients_race_then_reopen_the_winners_private_intent() {
     server.set_now(1000);
     let connect = |endpoint: &str| {
         assert_eq!(endpoint, ENDPOINT);
-        Connection { server: server.clone(), hold_reply: false }
+        Connection { server: server.clone(), hold_reply: None, preview_only: false }
     };
     let named = opener
         .open_registry_with(&name, &secrets, None, |endpoint| Connection {
-            hold_reply: true,
+            hold_reply: Some("/v2/register"),
             ..connect(endpoint)
         })
         .await
@@ -115,7 +122,13 @@ async fn named_and_url_clients_race_then_reopen_the_winners_private_intent() {
     let init =
         Mutation::Initialize(Initialize { request: id(20), store: id(1), default_project: id(2) });
     named.send(Intent::prepare(root.path().join("init"), init).unwrap()).await.unwrap();
-    let by_url = UrlStore.open_registry_with(&url, &secrets, Some(id(1)), connect).await.unwrap();
+    let by_url = UrlStore
+        .open_registry_with(&url, &secrets, Some(id(1)), |endpoint| Connection {
+            hold_reply: Some("/lease"),
+            ..connect(endpoint)
+        })
+        .await
+        .unwrap();
     let wrong = opener.open_registry_with(&name, &secrets, Some(id(9)), connect).await.unwrap_err();
     assert_eq!(wrong, Error::Registry(Refusal::PinMismatch));
     let address: StageAddress = "default/web/prod".parse().unwrap();
@@ -150,9 +163,19 @@ async fn named_and_url_clients_race_then_reopen_the_winners_private_intent() {
     assert_eq!(current.metadata.membership_generation, 2);
     let binding = current.binding.unwrap();
     assert_eq!(binding.stage(), id(4));
-    let reopened = opener.open_registry_with(&name, &secrets, Some(id(1)), connect).await.unwrap();
+    let reopened = opener
+        .open_registry_with(&name, &secrets, Some(id(1)), |endpoint| Connection {
+            preview_only: true,
+            ..connect(endpoint)
+        })
+        .await
+        .unwrap();
     let retry = Intent::reopen(root.path().join("named")).unwrap();
     assert_eq!(reopened.send(retry).await.unwrap(), Reply::Registered(binding.clone()));
     assert_eq!(reopened.discover().await.unwrap(), current.metadata);
-    assert_eq!(reopened.list(None, 10, None).await.unwrap().items, [binding]);
+    assert_eq!(reopened.list(None, 10, None).await.unwrap().items, std::slice::from_ref(&binding));
+    race::deploy(&world, &binding, reopened, by_url, || {
+        UrlStore.open_registry_with(&url, &secrets, Some(id(1)), connect)
+    })
+    .await;
 }
