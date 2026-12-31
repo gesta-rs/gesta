@@ -206,7 +206,7 @@ to the external engine repository. Check for intervening changes before implemen
 - [ ] Demonstrate a read-only plan, first apply, retry, replacement and ordinary delete followed
   by recreation. Assert logical and instance id lifetimes, stable derived names on retry and
   unchanged sibling state. Reject a stale plan and a provider scope change before mutation.
-- [ ] Map legacy fixtures read-only, including nested fqns, old copies and sealed inputs. Test
+- [x] Map legacy fixtures read-only, including nested fqns, old copies and sealed inputs. Test
   unresolved edges, unknown graph facts and unchanged source bytes. Do not run an upgrade.
 
 ## 2. Engine: registry, ownership and heads
@@ -218,7 +218,9 @@ to the external engine repository. Check for intervening changes before implemen
   discovery in the engine's memory and local registries. Race bootstrap and registration,
   replay lost replies across reopen, and refuse conflicting arguments, stale cursors,
   mixed legacy roots, wrong store pins and copied roots opened together.
-- [ ] Persist initiating requests before sending them. Publish revision zero and verify a
+- [x] Persist bootstrap, project and registration arguments in a private operation
+  directory before sending them. Reopen exact requests and reject damaged records.
+- [ ] Publish revision zero and verify a
   failed first lease leaves one registered empty stage. Repeat the races over the remote
   protocol. Verify historical receipts after rename and retirement.
 - [ ] Verify the bounded publication manifest and head against the shared object dictionary.
@@ -319,7 +321,7 @@ to the external engine repository. Check for intervening changes before implemen
 - [ ] Extend `crates/gesta-state-client/tests/url.rs` and `crates/gesta-state-cloudflare/tests/remote.rs`
   for selector aliases, wrong store pins, pagination restart, authentication and redaction.
   Named and URL selection must hit the same backing service in the race test.
-- [ ] Audit existing fqn consumers in `crates/gesta-iac-cloudflare/src/{dev,classes,worker,usage}.rs`
+- [x] Audit existing fqn consumers in `crates/gesta-iac-cloudflare/src/{dev,classes,worker,usage}.rs`
   and the deployment runners. Route enabled paths through typed lookup. Refuse unsupported
   paths rather than picking a same-name sibling. Do not enable component or transfer commands.
 
