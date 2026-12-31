@@ -25,6 +25,13 @@ impl Runner {
         Self { cloudflare: Cloudflare::new(stack), admin_key: None }
     }
 
+    /// Select the project for deployment, administration and local development.
+    /// See [`gesta_iac_cloudflare::Runner::project`] for legacy store limits.
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.cloudflare = self.cloudflare.project(project);
+        self
+    }
+
     /// The default Worker for `dev` and administration. `--worker` overrides it.
     pub fn worker(mut self, fqn: impl Into<String>) -> Self {
         self.cloudflare = self.cloudflare.worker(fqn);
@@ -175,6 +182,16 @@ mod tests {
 
     use super::*;
     use crate::DomainWorker;
+
+    #[test]
+    fn administration_resolves_the_selected_project_before_loading_secrets() {
+        let runner = Runner::new("backend").project("bank").without_env().secrets(|stage| {
+            assert_eq!(stage.project(), "bank");
+            Vec::new()
+        });
+        let (stage, _) = pollster::block_on(runner.cloudflare.stage(Some("prod"))).unwrap();
+        assert_eq!(stage.to_string(), "bank/backend/prod");
+    }
 
     fn sealing_worker(root: Option<&str>, signer: Option<&str>) -> Stack {
         let mut stack = Stack::for_dev(StageAddress::in_default("app", "dev").unwrap());

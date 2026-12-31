@@ -25,6 +25,13 @@ It adds signing and vault checks to the same Worker provider, plus model admin c
 Plain Workers in that stack still use `WorkerScript`. The bank's
 [infra program](/tutorial/run-locally/) uses this arrangement.
 
+`Runner::new("backend").project("bank")` selects `bank/backend` on either
+Cloudflare runner. Omit `project` to use `default`. Secret sources receive
+the full stage address, such as `bank/backend/prod`. Selecting a project
+does not register it. Legacy deployment sessions, v1 state stores and local
+`dev` directories still require `default`. They refuse other projects
+rather than opening the same stack name in `default`.
+
 ## Declaring resources
 
 ```rust snippet="website/snippets/tests/infrastructure.rs#program"

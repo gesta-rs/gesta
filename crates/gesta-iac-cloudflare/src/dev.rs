@@ -592,6 +592,7 @@ pub async fn run(stack: &str, program: impl Fn(&mut Stack)) -> ExitCode {
 /// ```
 pub struct Runner {
     stack: String,
+    project: String,
     sources: Option<Box<SourcesFn>>,
     keys: Option<Box<KeysFn>>,
     env_source: bool,
@@ -603,12 +604,20 @@ impl Runner {
     pub fn new(stack: impl Into<String>) -> Self {
         Self {
             stack: stack.into(),
+            project: StageAddress::DEFAULT_PROJECT.into(),
             sources: None,
             keys: None,
             env_source: true,
             state: SelectedStore::new(STATE_DIR),
             worker: None,
         }
+    }
+
+    /// Select the stack's project for all stage commands and secret sources.
+    /// Legacy stores and `dev` directories support only `default`.
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.project = project.into();
+        self
     }
 
     /// The Worker `dev` runs when `--worker` does not name one.
@@ -668,7 +677,8 @@ impl Runner {
             .or_else(|| std::env::var("GESTA_STAGE").ok())
             .or_else(|| std::env::var("USER").ok())
             .ok_or("no stage: pass --stage, or set GESTA_STAGE")?;
-        let stage = StageAddress::in_default(&self.stack, stage).map_err(|e| e.to_string())?;
+        let stage = StageAddress::in_project(&self.project, &self.stack, &stage)
+            .map_err(|e| e.to_string())?;
         let env = self.env_source.then(Env::process);
         let secrets = Secrets::for_stage(&stage, env, self.sources.as_deref())
             .await
@@ -685,6 +695,9 @@ impl Runner {
         flag: Option<&str>,
     ) -> Result<Vec<ResourceState>, String> {
         stage.require_default().map_err(|e| e.to_string())?;
+        if stage.project() != self.project {
+            return Err(format!("{stage} is outside the selected project"));
+        }
         select_store(&self.state, flag, secrets).await?;
         let keys = state_keys(secrets, stage, self.keys.as_deref()).map_err(|e| e.to_string())?;
         let keys: Vec<&dyn KeyWrapper> = keys.iter().map(AsRef::as_ref).collect();
@@ -723,8 +736,9 @@ impl Runner {
             return crate::usage::run(&self, args).await;
         }
         if args.first().map(String::as_str) != Some("dev") {
-            let mut runner =
-                gesta_iac::Runner::new(self.stack, providers(&api())).selector(self.state);
+            let mut runner = gesta_iac::Runner::new(self.stack, providers(&api()))
+                .project(self.project)
+                .selector(self.state);
             if let Some(sources) = self.sources {
                 runner = runner.secrets(sources);
             }
@@ -772,6 +786,7 @@ async fn dev(
     bindings: DevBindings,
 ) -> Result<ExitCode, String> {
     let (stage, secrets) = runner.stage(args.stage.as_deref()).await?;
+    stage.require_default().map_err(|e| e.to_string())?;
     let secrets = Rc::new(secrets);
     let store = &runner.state;
     let choice =
@@ -1234,6 +1249,22 @@ mod tests {
         }
         assert!(render(&stack, None, dir).unwrap_err().contains("several Workers (a, b)"));
         assert_eq!(render(&stack, Some("b"), dir).unwrap().config["name"], "app-dev-b");
+    }
+
+    #[tokio::test]
+    async fn selected_project_cannot_fall_back_to_legacy_dev_or_state() {
+        let runner = Runner::new("app").project("bank").without_env().secrets(|stage| {
+            assert_eq!(stage.to_string(), "bank/app/dev");
+            Vec::new()
+        });
+        let (stage, secrets) = runner.stage(Some("dev")).await.unwrap();
+        let args = parse(&["--stage", "dev", "--render-only"].map(str::to_owned)).unwrap();
+        let error = dev(&runner, args, &|_| panic!("evaluated program"), plain_worker).await;
+        assert_eq!(error.unwrap_err(), stage.require_default().unwrap_err().to_string());
+        let default = StageAddress::in_default("app", "dev").unwrap();
+        let error = runner.read_state(&default, &secrets, &Api::from_env(), Some("local")).await;
+        assert_eq!(error.unwrap_err(), "default/app/dev is outside the selected project");
+        assert!(runner.state.chosen().is_none());
     }
 
     #[tokio::test]
