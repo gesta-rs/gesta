@@ -271,6 +271,41 @@ impl Operation<'_> {
         }
         reply.decode(|e| (e.value.intent.length, &e.value.intent.version))
     }
+    /// Enumerate the pinned predecessor's evidence slots even when planning is dirty.
+    pub async fn recover_evidence_index(
+        &self,
+        root: &str,
+        after: Option<EvidenceId>,
+        limit: usize,
+        request: OperationId,
+    ) -> Result<RecoveryPage<EvidenceEntry, EvidenceId>, Error> {
+        if !(1..=256).contains(&limit) {
+            return Err(Refusal::InvalidLimit.into());
+        }
+        let page: RecoveryPage<EvidenceEntry, EvidenceId> = self
+            .send(
+                self.recovery("evidence-index"),
+                request,
+                json!({"root":root,"after":after,"limit":limit}),
+            )
+            .await?;
+        if page.entries.len() > limit {
+            return Err(Error::InvalidResponse);
+        }
+        let mut prior = after;
+        for entry in &page.entries {
+            if prior.is_some_and(|key| key >= entry.key)
+                || !valid_version(entry.value.length, &entry.value.version)
+            {
+                return Err(Error::InvalidResponse);
+            }
+            prior = Some(entry.key);
+        }
+        if page.next.is_some() && (page.entries.is_empty() || page.next != prior) {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(page)
+    }
     pub async fn recover_evidence(
         &self,
         root: &str,

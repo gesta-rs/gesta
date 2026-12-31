@@ -25,19 +25,52 @@ fn debit(db: &Db, op: &str) -> Option<(Json, Json, bool)> {
     .unwrap()
 }
 
+fn recovery_request(grant: &Json, op: &str, suffix: &str, mut fields: Json) -> Request {
+    fields["grant"] = grant.clone();
+    let stage = grant["stage"].as_str().unwrap();
+    let path = format!("/v2/stages/{stage}/operations/{op}/recover/{suffix}");
+    let id = digest(&serde_json::to_vec(&(&path, &fields)).unwrap());
+    Request::from_target(Method::Post, &path)
+        .header("authorization", "Bearer test")
+        .header(PROTOCOL_HEADER, "2")
+        .header(LEASE_HEADER, grant["token"].to_string())
+        .header(REQUEST_HEADER, &id[..32])
+        .json(&fields)
+}
+
+#[test]
+fn predecessor_evidence_resumes_after_the_last_returned_key() {
+    let initial = &case("scenarios/abort-wins")["input"]["initial"];
+    let store = Store::new(initial);
+    let open = case("wire/retain-open");
+    let header = check(&store.serve(&request(&open["input"]["request"])), &open["expect"]["ok"]);
+    let read = |suffix, fields| {
+        let op = header["operation"].as_str().unwrap();
+        store.serve(&recovery_request(&initial["active"], op, suffix, fields))
+    };
+    let root = body(&read("roots", json!({})))["evidence_root"].take();
+    let page =
+        |after, limit| read("evidence-index", json!({"root":root,"after":after,"limit":limit}));
+    let first = page(Json::Null, 1);
+    assert_eq!(first.status, 200);
+    let first = body(&first);
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(first["next"], first["entries"][0]["key"]);
+    let second = page(first["next"].clone(), 1);
+    assert_eq!(second.status, 200);
+    let second = body(&second);
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+    assert!(second["entries"][0]["key"].as_str() > first["next"].as_str());
+    assert_eq!(second["next"], Json::Null);
+    assert_eq!(page(json!("bad"), 1).status, 400);
+    for limit in [0, 257] {
+        assert_eq!(page(Json::Null, limit).status, 400);
+    }
+}
+
 impl Schedule {
-    pub(super) fn recover(&self, op: &str, suffix: &str, mut fields: Json) -> Json {
-        fields["grant"] = self.grant.clone();
-        let stage = self.grant["stage"].as_str().unwrap();
-        let path = format!("/v2/stages/{stage}/operations/{op}/recover/{suffix}");
-        let id = digest(&serde_json::to_vec(&(&path, &fields)).unwrap());
-        let req = Request::from_target(Method::Post, &path)
-            .header("authorization", "Bearer test")
-            .header(PROTOCOL_HEADER, "2")
-            .header(LEASE_HEADER, self.grant["token"].to_string())
-            .header(REQUEST_HEADER, &id[..32])
-            .json(&fields);
-        let reply = self.store.serve(&req);
+    pub(super) fn recover(&self, op: &str, suffix: &str, fields: Json) -> Json {
+        let reply = self.store.serve(&recovery_request(&self.grant, op, suffix, fields));
         assert_eq!(reply.status, 200, "{suffix}: {}", body(&reply));
         body(&reply)
     }
@@ -111,14 +144,16 @@ impl Schedule {
             ("plan", &h["plan_root"]),
             ("resolutions", &h["resolution_root"]),
             ("obligations", &h["obligations_root"]),
+            ("evidence", &roots["evidence_root"]),
         ] {
             if root.is_null() {
                 continue;
             }
+            let suffix = if kind == "evidence" { "evidence-index" } else { kind };
             let mut after = Json::Null;
             loop {
                 let page =
-                    self.recover(&op, kind, json!({"root":root,"after":after,"limit":limit}));
+                    self.recover(&op, suffix, json!({"root":root,"after":after,"limit":limit}));
                 let mut keys = Vec::new();
                 for entry in page["entries"].as_array().unwrap() {
                     let key = entry["key"].as_str().unwrap();
@@ -133,6 +168,15 @@ impl Schedule {
                         let version = digest(&bytes);
                         assert_eq!(entry["value"]["intent"]["version"], version);
                         intents[key] = json!(version);
+                    } else if kind == "evidence" {
+                        let record =
+                            self.recover(&op, "evidence", json!({"root":root,"evidence":key}));
+                        assert_eq!(record["entry"], *entry);
+                        let bytes =
+                            URL_SAFE_NO_PAD.decode(record["record"].as_str().unwrap()).unwrap();
+                        assert_eq!(entry["value"]["length"], bytes.len());
+                        evidence[key] = json!(digest(&bytes));
+                        assert_eq!(entry["value"]["version"], evidence[key]);
                     }
                 }
                 if kind == "resolutions" {
@@ -151,25 +195,6 @@ impl Schedule {
                 assert!(page["next"].as_str() > after.as_str());
                 after = page["next"].clone();
             }
-        }
-        if let Some(root) = roots["evidence_root"].as_str() {
-            let objects =
-                gesta_state::v2::objects::Objects::open(stage, h["stage"].as_str().unwrap())
-                    .unwrap();
-            let leaf: Json =
-                serde_json::from_slice(&objects.get("evidence_index", root).unwrap()).unwrap();
-            let mut keys = Vec::new();
-            for entry in leaf["entries"].as_array().unwrap() {
-                let key = entry["key"].as_str().unwrap();
-                keys.push(key);
-                let record = self.recover(&op, "evidence", json!({"root":root,"evidence":key}));
-                assert_eq!(record["entry"], *entry);
-                let bytes = URL_SAFE_NO_PAD.decode(record["record"].as_str().unwrap()).unwrap();
-                evidence[key] = json!(digest(&bytes));
-                assert_eq!(entry["value"]["version"], evidence[key]);
-            }
-            assert!(keys.len() as u64 <= limit);
-            pages["evidence"] = json!([{"after":null,"keys":keys,"next":null}]);
         }
         let (quote, summary, stage_released) = debit(stage, &op).unwrap();
         assert!(!stage_released);

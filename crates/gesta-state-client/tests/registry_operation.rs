@@ -1,5 +1,7 @@
 #[path = "registry_operation/abort.rs"]
 mod abort;
+#[path = "registry_operation/evidence.rs"]
+mod evidence;
 #[path = "registry_operation/intents.rs"]
 mod intents;
 #[path = "registry_operation/journal.rs"]

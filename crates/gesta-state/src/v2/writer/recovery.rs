@@ -162,6 +162,12 @@ pub(super) fn read(
             let cursor = verify::progress(sql, operation)?;
             Ok(Response::json(200, &json!({"checkpoint":ck,"manifest":manifest,"cursor":cursor})))
         }
+        "evidence-index" => {
+            fields(body, &["after", "limit", "root"])?;
+            let prior = predecessor(sql, &header)?;
+            let root = root(prior.get("roots").ok_or_else(corrupt)?, body, "evidence")?;
+            page::evidence_index(sql, stage, root, body)
+        }
         "evidence" => {
             fields(body, &["root", "evidence"])?;
             let evidence = id(&body["evidence"])?;

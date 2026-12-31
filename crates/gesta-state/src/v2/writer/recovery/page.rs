@@ -107,6 +107,77 @@ pub(super) fn plan(sql: &impl Sql, stage: &str, operation: &str, body: &Json) ->
     page(rows, limit, plan_entry, |last| Ok(id(&last["key"])?.into()))
 }
 
+// Seek to the child containing `after`, then visit only enough right siblings
+// to fill the page and one lookahead. Admission bounds depth and forbids empty
+// children, so each sibling contributes at least one entry.
+fn evidence_rows(
+    sql: &impl Sql,
+    stage: &str,
+    node: &str,
+    mut after: Option<&str>,
+    count: usize,
+    rows: &mut Vec<Row>,
+) -> Result<()> {
+    let entries = sql.query(
+        "SELECT minimum,child,entry FROM v2_object_paths
+         WHERE stage=?1 AND kind='evidence_index' AND page=?2
+           AND minimum>=COALESCE((
+             SELECT minimum FROM v2_object_paths
+             WHERE stage=?1 AND kind='evidence_index' AND page=?2 AND minimum<=?3
+             ORDER BY minimum DESC LIMIT 1
+           ),'')
+         ORDER BY minimum LIMIT ?4",
+        &[
+            Value::text(stage),
+            Value::text(node),
+            Value::text(after.unwrap_or("")),
+            Value::int((count - rows.len() + usize::from(after.is_some())) as u64),
+        ],
+    )?;
+    if entries.is_empty() {
+        return Err(corrupt().into());
+    }
+    for row in entries {
+        match row.as_slice() {
+            [_, Value::Text(child), Value::Null] => {
+                evidence_rows(sql, stage, child, after.take(), count, rows)?;
+            }
+            [Value::Text(key), Value::Null, Value::Blob(_)] => {
+                if let Some(cursor) = after.take() {
+                    if key != cursor {
+                        return Err(conflict("stale_cursor"));
+                    }
+                } else {
+                    rows.push(row);
+                }
+            }
+            _ => return Err(corrupt().into()),
+        }
+        if rows.len() == count {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn evidence_index(
+    sql: &impl Sql,
+    stage: &str,
+    root: &str,
+    body: &Json,
+) -> Result<Response> {
+    let limit = limit(body["limit"].as_u64())?;
+    let after = if body["after"].is_null() { None } else { Some(id(&body["after"])?) };
+    let mut rows = Vec::new();
+    evidence_rows(sql, stage, root, after, limit + 1, &mut rows)?;
+    page(
+        rows,
+        limit,
+        |row| storage::decode(row.get(2).ok_or_else(corrupt)?),
+        |last| Ok(id(&last["key"])?.into()),
+    )
+}
+
 pub(super) fn resolutions(sql: &impl Sql, op: &str, body: &Json) -> Result<Response> {
     let count = limit(body["limit"].as_u64())?;
     let after = if body["after"].is_null() { "" } else { id(&body["after"])? };
