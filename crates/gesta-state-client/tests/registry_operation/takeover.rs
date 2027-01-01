@@ -174,10 +174,7 @@ async fn two_recovery_clients_race_between_head_install_and_owner_ack() {
         .header(REQUEST_HEADER, request(5063).to_string())
         .header(LEASE_HEADER, two.token.to_string())
         .json(&input);
-    assert_eq!(
-        conn.server.serve(&attempt),
-        Response::json(409, &json!({"error":"recovery_only"}))
-    );
+    assert_eq!(conn.server.serve(&attempt), Response::json(409, &json!({"error":"recovery_only"})));
 
     // Lose the terminal promotion reply. Retry must return the original receipt.
     advance(&mut queue, 3, 4);

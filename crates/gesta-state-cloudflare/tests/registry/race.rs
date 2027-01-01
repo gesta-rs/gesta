@@ -1,6 +1,7 @@
 use super::{Error, FutureExt, Refusal, World, id};
 use gesta_iac::{
-    Action, Cx, Diff, Observed, Owner, Prior, Provider, ProviderError, Providers, Stack, StageBinding,
+    Action, Cx, Diff, Observed, Owner, Prior, Provider, ProviderError, Providers, Stack,
+    StageBinding,
     dispatch::{CreateProvider, ExistingProvider, RecoveryRequest},
     record::RecordKey,
     registered::{self, Budget, PinnedWriter, Quote},
@@ -67,7 +68,8 @@ impl CreateProvider<Queue> for Mail {
 impl ExistingProvider<Queue> for Mail {
     async fn observe_copy(&self, cx: &Cx, r: &Call<'_>) -> Result<(Owner, String), ProviderError> {
         let created = self.1.get().unwrap();
-        let Observed::Found { attrs, owner } = self.0.read(cx, r.props, Some(created)).await? else {
+        let Observed::Found { attrs, owner } = self.0.read(cx, r.props, Some(created)).await?
+        else {
             panic!("created queue disappeared")
         };
         assert_eq!(&attrs, created);
