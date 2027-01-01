@@ -19,6 +19,8 @@ mod initial;
 mod lease_vectors;
 #[path = "v2_scenarios/lifecycle.rs"]
 mod lifecycle;
+#[path = "v2_scenarios/operation_vectors.rs"]
+mod operation_vectors;
 #[path = "v2_scenarios/participants.rs"]
 mod participants;
 #[path = "v2_scenarios/provider.rs"]
