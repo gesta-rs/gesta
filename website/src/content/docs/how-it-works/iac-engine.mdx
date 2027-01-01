@@ -104,6 +104,12 @@ rather than starting another operation.
 Each stage has an opening allowance and a work pool. All stages share the registry
 pool. `open_operation` charges 4,096 bytes for the header separately from the work.
 
+Refunding the work pool does not reclaim stored data. Before a new debit,
+the stage checks that retained data and the new reservation fit together
+in four times the stage work pool. This includes pinned history and queued
+cleanup. If the check fails, release unused pins and run reclamation.
+Reads, recovery and retries of an existing debit remain available.
+
 `capacity_step` commits one charge or acknowledgement at a time. Retry a lost reply
 with the same reservation and quote. Changing an allowance conflicts even if the total
 is unchanged. A successor inherits the charges.
