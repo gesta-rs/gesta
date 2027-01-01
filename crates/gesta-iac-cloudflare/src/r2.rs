@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError, Resource,
-    Scope,
+    Cx, Diff, DiscoveryScope, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider,
+    ProviderError, Resource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -193,7 +193,10 @@ impl Provider<R2Bucket> for R2Buckets {
 
     /// Buckets under a name of the stage's shape: R2 keeps no marker. Only the default
     /// jurisdiction: an [`R2Bucket`] cannot be placed in another.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<R2Bucket>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<R2Bucket>>, ProviderError> {
         let found = self.named_like(&scope.prefix()).await?;
         Ok(found
             .iter()
@@ -210,7 +213,7 @@ impl Provider<R2Bucket> for R2Buckets {
     /// unless `--empty-buckets`, which empties it first.
     async fn nuking(
         &self,
-        scope: &Scope<'_>,
+        scope: &DiscoveryScope<'_>,
         mut props: R2Bucket,
         attrs: &R2BucketAttrs,
     ) -> Result<Nuking<R2Bucket>, ProviderError> {

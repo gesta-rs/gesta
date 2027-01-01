@@ -15,7 +15,7 @@ from threading import Thread
 import tomllib
 from urllib.parse import urlsplit
 
-from release import ENGINE, ROOT, engine_requirement, packages
+from release import ENGINE, ROOT, packages, stage
 from state_graph import CLIENT, DEPLOY, MIGRATIONS, NAMED, NATIVE_TARGET, PROVIDER, check_graph
 
 
@@ -124,7 +124,7 @@ def registry(directory, home, names):
 def standalone(work, workspace, env, provider_source, dev):
     version = workspace["package"]["version"]
     minimum = workspace["package"]["rust-version"]
-    engine = engine_requirement(workspace)
+    engine = workspace["dependencies"][ENGINE]
     runtime = 'tokio = { version = "1", features = ["rt", "macros"] }\n'
 
     def build(name, source, dependencies, root, build_env=env):
@@ -181,11 +181,15 @@ def standalone(work, workspace, env, provider_source, dev):
               None, env | {"CARGO_HOME": str(work / "old-cargo")})
 
 
-def consumer(work, directory, dev):
+def consumer(work, directory, dev, *, m32=False):
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     minimum = workspace["package"]["rust-version"]
     version = workspace["package"]["version"]
-    release = packages()
+    engine = workspace["dependencies"][ENGINE]
+    release = packages(m32=m32)
+    if m32:
+        directory = work / "m32-packages"
+        stage(directory, False, release, version)
     names = {p["name"] for p in release}
     if directory:
         from publish import artifacts
@@ -196,6 +200,12 @@ def consumer(work, directory, dev):
     app = work / "first-project"
     shutil.copytree(ROOT / "examples/first-project", app, ignore=shutil.ignore_patterns(
         "Cargo.lock", "target", "build", "node_modules", ".env*", ".gesta", ".wrangler", ".dev.vars*"))
+    if m32:
+        # The downloadable example still targets the stable Cloudflare provider.
+        manifest = app / "Cargo.toml"
+        source = manifest.read_text()
+        old = tomllib.loads(source)["workspace"]["dependencies"][ENGINE]
+        manifest.write_text(source.replace(f'{ENGINE} = "{old}"', f'{ENGINE} = "{engine}"'))
     env = {k: v for k, v in os.environ.items() if not k.startswith(
         ("CLOUDFLARE_", "GESTA_", "CARGO_REGISTR", "CARGO_TARGET_DIR", "FIRST_"))}
     env.update(CARGO_HOME=str(home), CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
@@ -215,7 +225,7 @@ def consumer(work, directory, dev):
         (probe / "src").mkdir(parents=True)
         (probe / "Cargo.toml").write_text(
             f'[package]\nname="consumer"\nversion="0.0.0"\nedition="2024"\nrust-version="{minimum}"\n'
-            f'[workspace]\n[dependencies]\n{ENGINE}="{engine_requirement(workspace)}"\n'
+            f'[workspace]\n[dependencies]\n{ENGINE}="{engine}"\n'
             + ''.join(f'{n}="={version}"\n' for n in sorted(names)))
         shutil.copyfile(ROOT / "scripts/state_bundle.rs", probe / "src/main.rs")
         metadata = json.loads(cargo("metadata", "--format-version=1", cwd=probe, capture=True))
@@ -223,6 +233,7 @@ def consumer(work, directory, dev):
         # Each once: a second gesta-iac would mean two crates that ask for different versions of it.
         if sorted(p["name"] for p in found) != sorted(names | {ENGINE}) or any(
                 (p["name"] in names and p["version"] != version) or
+                (m32 and p["name"] == ENGINE and p["version"] != engine) or
                 not (p["source"] or "").startswith("registry+") or
                 not Path(p["manifest_path"]).is_relative_to(home) for p in found):
             raise ValueError("consumer did not resolve the exact release set from the registry")
@@ -234,8 +245,11 @@ def consumer(work, directory, dev):
         cargo("check", "-p", "first-worker", "--features", "gesta-cloudflare/postgres",
               "--target", "wasm32-unknown-unknown")
         state = next(p for p in found if p["name"] == "gesta-state")
-        shutil.copytree(Path(state["manifest_path"]).parent, work / "state-tests")
-        cargo("test", cwd=work / "state-tests")
+        state_tests = work / "crates/gesta-state"
+        shutil.copytree(Path(state["manifest_path"]).parent, state_tests)
+        fixtures = Path("docs/superpowers/fixtures/m32-1/v9")
+        shutil.copytree(ROOT / fixtures, work / fixtures)
+        cargo("test", cwd=state_tests)
         if dev:
             from smoke import smoke
             cargo("build", cwd=probe)
@@ -248,7 +262,8 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--staged", type=Path)
     source.add_argument("--published", action="store_true")
+    source.add_argument("--m32", action="store_true", help="stage temporary M32 packages against the published engine alpha")
     parser.add_argument("--dev", action="store_true", help="also run the counter, first project and state Worker locally")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gesta-consumer-") as temp:
-        consumer(Path(temp).resolve(), args.staged, args.dev)
+        consumer(Path(temp).resolve(), args.staged, args.dev, m32=args.m32)

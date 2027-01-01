@@ -28,7 +28,7 @@ use gesta_state::front::{Route, route};
 use gesta_state::http::{Method, Request as StateRequest, Response as StateResponse};
 use gesta_state::stage::{self, Config};
 use gesta_state::wire::ErrorBody;
-use gesta_state::{index, sql::SqlError};
+use gesta_state::{index, sql::SqlError, v2};
 use worker::{
     Context, DurableObject, Env, Headers, Method as HttpMethod, Request, RequestInit, Response,
     Result, State, Stub, durable_object, event, wasm_bindgen,
@@ -59,8 +59,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let request = from_worker(req).await?;
     let token = env.secret(TOKEN_VAR).map(|s| s.to_string()).ok();
     let token = token.or_else(|| env.var(TOKEN_VAR).map(|v| v.to_string()).ok());
+    let route = if cfg!(feature = "v2-test-store") { gesta_state::front::route_v2 } else { route };
     let response = match route(&request, token.as_deref()) {
         Route::Respond(response) => response,
+        Route::Index if cfg!(feature = "v2-test-store") => {
+            registered(&env, &request).await.unwrap_or_else(|_| v2::unavailable())
+        }
         Route::Index => forward(&stub(&env, INDEX_BINDING, INDEX_NAME)?, &request).await?,
         Route::Stage { stack, stage, register } => {
             if register {
@@ -74,6 +78,25 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
     };
     to_worker(&response)
+}
+
+async fn registered(env: &Env, request: &StateRequest) -> Result<StateResponse> {
+    let index = stub(env, INDEX_BINDING, INDEX_NAME)?;
+    let routed = match v2::writer::routed(request) {
+        Ok(routed) => routed,
+        Err(reply) => return Ok(reply),
+    };
+    let reply = forward(&index, &routed.request).await?;
+    let mut reply = routed.forward(reply);
+    while reply.status == 202 {
+        let Ok(rpc) = v2::continuation(&reply) else { return Ok(v2::unavailable()) };
+        let message = StateRequest::new(Method::Post, v2::PARTICIPANT).body(reply.body);
+        reply = match rpc.locator {
+            None => forward(&index, &message).await?,
+            Some(locator) => forward(&stub(env, STAGE_BINDING, &locator)?, &message).await?,
+        };
+    }
+    Ok(reply)
 }
 
 fn stub(env: &Env, binding: &str, name: &str) -> Result<Stub> {
@@ -251,7 +274,16 @@ impl DurableObject for StateStage {
         let faults = Faults::from_env(&self.env);
         let name = object_name(&self.state, "stage");
         let log = RowLog { name, fresh: &self.fresh, on: row_log(&self.env) };
-        transact(&self.state, faults, log, move |db| stage::handle(db, now, &config, &request))
+        transact(&self.state, faults, log, move |db| {
+            if cfg!(feature = "v2-test-store") {
+                if request.path != v2::PARTICIPANT {
+                    return Ok(v2::unavailable());
+                }
+                v2::participant(db, &request.body, true, now)
+            } else {
+                stage::handle(db, now, &config, &request)
+            }
+        })
     }
 }
 
@@ -277,7 +309,18 @@ impl DurableObject for StateIndex {
             fresh: &self.fresh,
             on: row_log(&self.env),
         };
-        transact(&self.state, faults, log, move |db| index::handle(db, &request))
+        transact(&self.state, faults, log, move |db| {
+            if cfg!(feature = "v2-test-store") {
+                let now = worker::Date::now().as_millis();
+                if request.path == v2::PARTICIPANT {
+                    v2::participant(db, &request.body, false, now)
+                } else {
+                    v2::index(db, &request, now)
+                }
+            } else {
+                index::handle(db, &request)
+            }
+        })
     }
 }
 

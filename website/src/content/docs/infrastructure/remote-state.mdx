@@ -57,6 +57,13 @@ Wrote a new GESTA_STATE_TOKEN to .env. Keep a copy.
 Deployed gesta-state: it answers, and takes the token. Runs choose it with GESTA_STATE=cloudflare.
 ```
 
+The M32.1 test Worker uses a separate `v2-test-store` build on a fresh store.
+It accepts no protocol 1 requests. Only `GET /v2/version` is public.
+`UrlStore::open_registry` and `Opener::open_registry` authenticate before
+reading the store id. Both reject a different pinned id. A lost registration
+reply needs the same private [operation directory](/how-it-works/iac-engine/#store-registration).
+Do not use this build with `state init` or an existing store.
+
 `state init` asks Cargo for `gesta-state-worker` at the exact version of
 `gesta-state-cloudflare`. It builds a temporary copy with worker-build 0.9.x on stable Rust
 and uploads it as `gesta-state` to the account `CLOUDFLARE_ACCOUNT_ID` names. You need the
@@ -131,7 +138,7 @@ lease lasts 60 s, and a thread renews it every 20 s while the run lasts, so a lo
 blocked program keeps it. A second run on the stage is refused, naming the holder:
 
 ```text
-error: bank/m9 is locked by process 4242 (since unix time 1797050000) (at the state store); if that run is no longer running, unlock it
+error: default/bank/m9 is locked by process 4242 (since unix time 1797050000) (at the state store); if that run is no longer running, unlock it
 ```
 
 Each lease has a **fencing token**: a per-stage counter that grows with every lease taken. Every
@@ -140,7 +147,7 @@ a laptop that went to sleep mid-deploy, cannot overwrite the run that took over.
 fails, and it stops:
 
 ```text
-error: bank/m9's lease was taken over by process 5151 (since unix time 1797050090); this run stopped, and the next run resumes where it left off
+error: default/bank/m9's lease was taken over by process 5151 (since unix time 1797050090); this run stopped, and the next run resumes where it left off
 ```
 
 A run that was killed holds its lease until it expires, at most 60 s. `unlock` breaks it at once,
@@ -157,7 +164,7 @@ cargo run -p bank-infra -- state history --stage m9 --limit 3
 ```
 
 ```text
-The version log of bank/m9, newest first:
+The version log of default/bank/m9, newest first:
     48  2026-12-13 10:42:17 UTC  outputs  .outputs  the outputs record  by process 4242 (since unix time 1797050000)
     47  2026-12-13 10:42:17 UTC  put      worker  created i0000004  by process 4242 (since unix time 1797050000)
     46  2026-12-13 10:42:09 UTC  put      worker  updating i0000004  by process 4242 (since unix time 1797050000)
@@ -170,7 +177,7 @@ It shows what changes and asks first. The restore goes through the normal write 
 logged too, and it prints the seq that undoes it:
 
 ```text
-Restored bank/m9 to seq 41: 1 row(s) and the outputs record. To undo, restore to seq 49. Plan next: it shows what the restored state means for the cloud.
+Restored default/bank/m9 to seq 41: 1 row(s) and the outputs record. To undo, restore to seq 49. Plan next: it shows what the restored state means for the cloud.
 ```
 
 A restore changes state, not the cloud. Plan after it: the plan shows what the cloud needs to match
@@ -185,8 +192,8 @@ cargo run -p bank-infra -- state migrate --to cloudflare --stage m9
 ```
 
 ```text
-Move the state of bank/m9 from local to cloudflare? Runs against local are refused afterwards. [y/N] y
-Moved bank/m9 from local to cloudflare: 5 rows, the keyring and the outputs record. Set GESTA_STATE=cloudflare for its runs.
+Move the state of default/bank/m9 from local to cloudflare? Runs against local are refused afterwards. [y/N] y
+Moved default/bank/m9 from local to cloudflare: 5 rows, the keyring and the outputs record. Set GESTA_STATE=cloudflare for its runs.
 ```
 
 Run this with local state selected. Both stores must be available to the program. The engine
@@ -197,7 +204,7 @@ for byte, and reads them back. It then deletes them from the old store, and leav
 marker** there. A later run against the old store is refused, before it reads anything:
 
 ```text
-error: bank/m9 moved to cloudflare; set GESTA_STATE=cloudflare
+error: default/bank/m9 moved to cloudflare; set GESTA_STATE=cloudflare
 ```
 
 A crash at any step leaves the state whole in one store, and running the migrate again finishes it.

@@ -107,8 +107,8 @@ fn check_keys(script: &WorkerScript, stack: Option<&Stack>, resolved: bool) -> R
                 Binding::StoreSecret { value_sha256: Some(Input::Value(hash)), .. } => {
                     Some(hash.as_str())
                 }
-                Binding::StoreSecret { secret_name: Input::Ref(target), .. } => stack
-                    .and_then(|s| s.resources().iter().find(|r| r.fqn == target.fqn))
+                Binding::StoreSecret { secret_name: Input::Ref(reference), .. } => stack
+                    .and_then(|s| s.declared(reference.target.as_deref()?))
                     .and_then(|r| r.props.get("value")?.get("sha256")?.as_str()),
                 _ => None,
             };
@@ -451,7 +451,25 @@ impl DomainWorker {
             ));
         }
         let bundle = match self.origin {
-            Origin::Build { crate_dir, options } => Bundle::build(&crate_dir, options),
+            Origin::Build { crate_dir, options } => {
+                // Reserve the Worker too: its name may collide with another resource type.
+                let worker = stack.handle::<WorkerScript>(id);
+                let layout = stack
+                    .stage()
+                    .require_default()
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| stack.check_legacy_layout());
+                if let Err(error) = layout {
+                    stack.error(error);
+                    return worker;
+                }
+                let Some(path) = worker.path() else { return worker };
+                if stack.declared(path).is_some() {
+                    stack.error(format!("resource {id:?} is declared twice at {path}"));
+                    return worker;
+                }
+                Bundle::build(&crate_dir, options)
+            }
             Origin::Bundle { bundle, .. } => Ok(bundle),
         };
         let mut script = match bundle {
@@ -514,7 +532,7 @@ impl DomainWorker {
                     let immutable = secret_id
                         .as_ref()
                         .and_then(Input::reference)
-                        .and_then(|r| stack.resources().iter().find(|d| d.fqn == r.fqn))
+                        .and_then(|r| stack.declared(r.target.as_deref()?))
                         .and_then(|d| d.props.get("immutable"))
                         .and_then(serde_json::Value::as_bool);
                     if immutable != Some(true) {

@@ -17,15 +17,19 @@ use std::time::Duration;
 use gesta_iac::secrets::{Secrets, append_to_dotenv};
 use gesta_iac::style::Styles;
 use gesta_iac::{
-    BoxFuture, DynStore, Engine, Error, MemoryStore, Secret, StageId, StoreBackend, StoreChoice,
-    StoreOpener,
+    BoxFuture, DynStore, Engine, Error, MemoryStore, Secret, StageAddress, StoreBackend,
+    StoreChoice, StoreOpener,
 };
 use gesta_iac_cloudflare::{
     Api, Bundle, Http, OwnedWorker, WorkerScript, WorkerScripts, providers,
 };
 use gesta_state::stage::Config;
 use gesta_state::wire::Summary;
-use gesta_state_client::{DurableStateStore, STATE_TOKEN, list, open_url, probe, stage_summaries};
+use gesta_state_client::registry::{Error as RegistryError, RegistryClient};
+use gesta_state_client::{
+    DurableStateStore, HttpTransport, STATE_TOKEN, StateTransport, UrlStore, list, open_url, probe,
+    stage_summaries,
+};
 
 mod build;
 pub use build::{StateWorkerBuild, build_state_worker};
@@ -74,6 +78,37 @@ impl Opener {
     /// Use a configured account instead of looking up credentials in the stage's sources.
     pub fn new(api: Api) -> Self {
         Self { api: Some(api) }
+    }
+
+    /// Open only protocol 2. The account identifies a candidate Worker, not a store id.
+    pub async fn open_registry(
+        &self,
+        choice: &StoreChoice,
+        secrets: &Secrets,
+        expected: Option<gesta_iac::identity::StoreId>,
+    ) -> Result<RegistryClient, RegistryError> {
+        self.open_registry_with(choice, secrets, expected, HttpTransport::new).await
+    }
+
+    /// Check ownership before constructing a transport or disclosing the stage token.
+    pub async fn open_registry_with<T: StateTransport + 'static>(
+        &self,
+        choice: &StoreChoice,
+        secrets: &Secrets,
+        expected: Option<gesta_iac::identity::StoreId>,
+        connect: impl FnOnce(&str) -> T,
+    ) -> Result<RegistryClient, RegistryError> {
+        let name = store_name(choice).map_err(|_| RegistryError::Endpoint)?;
+        let api = self.account(secrets).map_err(|_| RegistryError::Credentials)?;
+        let scripts = WorkerScripts { api };
+        let script = state_script_name(name);
+        let _worker = scripts
+            .owned(&script, STACK, STAGE, RESOURCE)
+            .await
+            .map_err(|_| RegistryError::Endpoint)?
+            .ok_or(RegistryError::Endpoint)?;
+        let url = state_url(&scripts.api, name).await.map_err(|_| RegistryError::Endpoint)?;
+        UrlStore.open_registry_with(&StoreChoice::Url(url), secrets, expected, connect).await
     }
 
     fn account(&self, secrets: &Secrets) -> Result<Api, Error> {
@@ -232,7 +267,7 @@ pub fn state_worker(
 pub async fn deploy_state_worker(api: &Api, script: WorkerScript) -> Result<(), String> {
     let name = script.name.clone().unwrap_or_default();
     let engine = Engine::new(MemoryStore::new(), providers(api));
-    let stage = StageId::new(STACK, STAGE).map_err(|e| e.to_string())?;
+    let stage = StageAddress::in_default(STACK, STAGE).map_err(|e| e.to_string())?;
     let session = engine.open(&stage).await.map_err(|e| e.to_string())?;
     let mut stack = session.stack().await;
     stack.add(RESOURCE, script);
@@ -265,7 +300,7 @@ fn not_a_state_worker(name: &str, errors: Vec<String>) -> String {
 }
 
 /// Why `state destroy` must not delete the store, if it must not: a stage still holds rows.
-pub fn destroy_refusal(summaries: &[(StageId, Summary)]) -> Option<String> {
+pub fn destroy_refusal(summaries: &[(StageAddress, Summary)]) -> Option<String> {
     let holding: Vec<String> = summaries
         .iter()
         .filter(|(_, summary)| summary.rows > 0)

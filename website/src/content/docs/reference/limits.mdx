@@ -462,6 +462,18 @@ The [state Worker](/infrastructure/remote-state/)'s limits, and its client's:
 | store requests | 6 attempts, 100 ms doubling to 2 s | fixed | the run fails, naming the request |
 | `cloudflare:NAME` | 1 to 48 lowercase letters, digits and `-`, neither first nor last | fixed | `GESTA_STATE` is refused |
 
+### Isolated protocol 2 stores
+
+These limits apply to the test store, not the production state Worker.
+
+| limit | value | at the limit |
+|---|---|---|
+| stage opening | 4,096 bytes | refuse another operation until release |
+| stage work pool | 16 MiB | `507` before dispatch |
+| shared registry work pool | 64 MiB | `507` before dispatch |
+| retained stage data plus the next debit | 64 MiB | `507` for new work until [reclamation makes room](/how-it-works/iac-engine/#capacity-before-ownership) |
+| live read pins per stage | 64, each for 60 s | `409` until a pin expires or is released |
+
 ## Deploys
 
 | limit | value | set by |

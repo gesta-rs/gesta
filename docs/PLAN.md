@@ -391,6 +391,43 @@ values (M17's recorded references read only a prior run). Local state keeps no h
   store.
 - Verification: the engine's crash and fault suites over each.
 
+**M32: IaC state management** — planned.
+
+*Why.* Operators need to back up, rename and split stacks without cloning or building either
+program. A transfer must preserve the live resources and their data.
+
+- Extend the remote store's index into a registry of projects, stacks and stages with stable
+  ids. Track administrative ownership separately from physical identity. Discover local
+  state by root. No global service or machine-wide registry.
+- Ship a standalone `gesta` CLI. `state export` writes all stages of a stack to a private JSON
+  file. `state import` reads a file or stdin. Validate before replacing state. Keep sealed
+  data sealed. Neither command changes cloud resources.
+- Match declarations by parent, type and name. A queue and bucket can share a name. Give each
+  logical resource a stable id distinct from its physical instance. A component groups children
+  under an explicit parent. Containment and input dependencies are separate. Persist resolved
+  component outputs for CLI inspection and scripting without the component crate. Report
+  freshness per field and publish the tree, graph and output metadata at one state revision.
+- `stack rename` changes a name across all stages without changing resource identity. Update
+  selected source files separately with `refactor stack`. Report ambiguous references.
+- `state move` transfers a resource and its descendants between projects, programs and stores.
+  Use the persisted deployment graph. Refuse dangling references and unsafe ownership changes.
+  Keep stale programs from recreating or deleting transferred resources until each side
+  reconciles. Never let `nuke` delete by name alone.
+- Fence interrupted operations and resume from a durable decision. Release contracts in
+  `gesta-iac` first. Update the state Worker, client, Cloudflare providers and standalone CLI here.
+- Review and verify six phases separately with one format upgrade: identity and registry,
+  components and policies, standalone CLI and upgrade, snapshots and disaster recovery,
+  renames and aliases, then
+  transfers and recovery. Preserve unaffected outputs and inherited removal policies.
+  Refuse transfers backed only by a name. Allow verified reversal or retirement of an
+  abandoned program after a completed move. Quarantine recovered ownership until verified.
+  Reserve recovery space before commitment. Replace the provider and deletion contracts.
+  Restore only complete published checkpoints.
+- Verification: upgrade old stores. From an empty directory, round-trip sealed stacks through
+  files and pipes, rename the bank and move a component. Crash at every write and lose replies.
+  Test same-name siblings and both stale programs. Verify both plans, drift, cloud ids, data
+  and deletion rights after independent deploys.
+
 ## Waiting
 
 On a paid plan:

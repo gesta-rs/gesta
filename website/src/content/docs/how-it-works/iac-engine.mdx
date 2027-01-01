@@ -11,6 +11,497 @@ provider call, so a run interrupted at any point resumes where it stopped. How t
 on [Stacks and resources](/infrastructure/stacks-and-resources/); this page is how the engine
 works.
 
+## Store registration
+
+`gesta_iac::registry::Registry` keeps a store's inventory in memory or under one local root.
+Only `initialize` creates the store and its `default` project. `lookup` reads the project,
+stack, stage binding and membership generation together. A preview of a missing stage
+leaves the inventory unchanged.
+
+Registration publishes revision zero. Its resource, ownership, availability and
+evidence indexes are empty. `Registry::current_base` returns that head even if
+the first lease request fails. A reader can pin it after capacity is configured.
+
+Each project creation or stage registration advances the membership generation once.
+If the reply is lost, repeat the same request with the original candidates. The receipt
+returns the original result. Use a new lookup for current membership. If membership
+changes between listing pages, start the listing again.
+
+Before sending a bootstrap, project or registration request, call
+`registry::intent::Intent::prepare` with a fresh operation directory under a
+trusted client directory outside the store. Use `Intent::reopen` after a
+lost reply. If the file is missing or damaged, look up the current binding
+and plan again. A missing file does not mean the store refused the request.
+
+`Registry::bind_references` reads the consumer and every output producer
+at one membership generation. Call it before replacing references with
+values. A preview can name an unregistered consumer. A missing producer
+returns `MissingProject` or `UnknownStage` without creating either.
+
+Relative and qualified references to the same stage share one binding.
+The snapshot keeps both spellings and the output paths. After evaluating
+the program again, `Registry::check_references` rejects changed membership
+or a different set of references or bindings. It does not check whether
+the outputs are still current.
+
+`ReferenceBindings::preview` accepts the same `Catalog` interface for memory,
+local files (`Registry::catalog`) and a remote `RegistryClient`. Remote lookups
+must agree on the store and membership generation. After registration, preview
+again. `ReferenceBindings::admit` checks that the program still names the same
+producers before asking for a grant. The store checks membership when fencing
+the writer. A recovery grant cannot start a new deployment.
+
+On an isolated protocol 2 store, `RegistryClient::pending_open` finds the
+interrupted operation from the grant. Use the pinned predecessor and the
+operation's sealed approvals, not a new evaluation of the program. A takeover
+can change the writer's membership generation. It does not change the
+generation that the store charged for the operation.
+
+A local registry and legacy state cannot share a root. Moving a directory preserves its
+store identity. A copy is a backup, not an independent store. `check_distinct` detects
+copies opened together, but cannot detect a disconnected copy.
+
+## Writer leases
+
+In the isolated protocol 2 Worker, the index fences the previous writer before
+the stage binds a token. The index then admits the writer and the stage activates
+it. The client receives a grant only after the index confirms activation.
+A pending operation restricts the new writer to recovery. Registration retries
+can still read their original receipts while the writer holds membership fixed.
+
+For memory and local registries, `Registry::acquire_session` takes a reference
+snapshot, the evaluated stack, a lease request and the store's clock. It checks
+the consumer and producer bindings in the same transaction that grants the
+lease. If the consumer was missing at preview time, register it and take a
+fresh snapshot. A replayed registration receipt cannot replace that snapshot.
+
+`RegisteredSession` exposes the address, binding, producers and current grant.
+Use `renew` to update the grant and `release` to close it. Dropping the session
+leaves the lease in force until expiry. If the grant is recovery-only, resume
+the pending operation before starting another deployment.
+
+`Registry::acquire` takes a registered stage id, a `Lease` and the store's clock.
+A lease lasts 1,000 to 600,000 ms. Retry acquisition with the original nonce. After
+renewal, use the returned grant. The old expiry no longer matches.
+
+`Registry::reserve_declaration` checks the grant and writes the provisional key in
+one transaction. A separate `check_writer` call tells you whether a grant is current
+at that instant. It cannot authorize a later write.
+
+Expiry, release and administrative break leave reservations intact. If a reservation
+is pending, the successor gets a recovery-only grant for that operation. It can
+repeat the same reservation but cannot add a key or start another operation.
+A reservation alone never authorizes a provider call.
+
+## Capacity before ownership
+
+The isolated protocol 2 SQL store reserves 4,096 bytes for opening a stage
+operation. Its work pool is 16 MiB per stage. The registry shares 64 MiB across
+stages. A lost reply can leave only one pool charged. Resume the same request
+rather than starting another operation.
+
+`Registry::configure_capacity` sets logical quotas for a memory or local store.
+Each stage has an opening allowance and a work pool. All stages share the registry
+pool. `open_operation` charges 4,096 bytes for the header separately from the work.
+
+Refunding the work pool does not reclaim stored data. Before a new debit,
+the stage checks that retained data and the new reservation fit together
+in four times the stage work pool. This includes pinned history and queued
+cleanup. If the check fails, release unused pins and run reclamation.
+Reads, recovery and retries of an existing debit remain available.
+
+`capacity_step` commits one charge or acknowledgement at a time. Retry a lost reply
+with the same reservation and quote. Changing an allowance conflicts even if the total
+is unchanged. A successor inherits the charges.
+
+`FrozenPlan::verify` checks the public dispatch index. Blocked work counts toward
+capacity. Two replacement steps for one resource count once. The registry checks each
+allowance against the store's costs. The stage must confirm that answer before
+`reserve_owner` accepts the proposed resource and instance.
+
+A pre-claim abort closes admission before crediting the registry, then the stage.
+The opening slot stays charged until terminal recovery. These logical quotas do not
+reserve physical disk space or authorize provider dispatch.
+
+## Before the first create
+
+In the memory and local registries, `mark_dirty` records which resources a create
+may change. `record_create` checks the sealed approval against the frozen plan,
+then saves the pending journal and the chosen action together. Neither step
+authorizes a provider call.
+
+`admit_create` checks the current writer, dirty generation, pending version and
+provider re-diff. Only the first admission succeeds. If the reply is lost, the
+next writer reads the sealed approval and journal with `read_dispatch` and checks
+the provider before attempting recovery. Replaying the same journal write returns
+the stored version. A late result cannot replace a newer one.
+
+The SQL store distinguishes a recorded pending call from an admitted one.
+A successor can request the first permit for a recorded call. If the store
+already issued the permit, even a lost reply requires observation. A dependent
+call waits for all its prerequisites. A replacement reduced to a no-op counts
+as complete only after the registry confirms release of the unused instance.
+
+## A create with no reply
+
+`Registry::execute_create` calls a `CreateProvider` with the approved props,
+scope, lookup and dispatch id. The provider checks the destination before
+admission. A transport error or a result too large to journal leaves the effect
+`unknown`. The registry keeps the reservation and dirty mark.
+
+`Registry::recover_create` asks `Provider::recover` about that same dispatch.
+A provider must show that the original call made the copy or that it definitively
+refused the call without an effect. A missing copy alone proves neither.
+The default answer is `Inconclusive`.
+
+`NotAppliedFinal` means the call had no effect and can no longer take effect.
+The registry saves that proof for the current attempt. `Registry::retry_create`
+checks the destination again and consumes the proof before sending the same
+approved call. It keeps the dispatch id and lookup but advances the attempt
+number. If the reply is lost again, a delayed proof for the first attempt
+cannot authorize a third call.
+
+These calls are opt-in. They do not change how the existing deploy command
+calls `reconcile`.
+
+## Changing a published copy
+
+`Registry::bind_existing` verifies the resource, ownership generation and
+provider evidence against the predecessor head. Updates and deletes target
+the current copy. Cleanup targets an old copy.
+
+After the dirty mark and pending journal, `execute_existing` asks the
+`ExistingProvider` to check the owner and physical id at the pinned lookup.
+If the writer expires during that check, the registry refuses the mutation.
+If it expires after sending the request, the successor uses `recover_existing`
+to settle the original attempt without sending it again.
+
+## Recovering a replacement
+
+`JournalReader` checks each sealed journal against its indexed version, approved
+intent, predecessor revision and capacity reservation. `VerifiedJournal::settle`
+builds the next sealed record. It does not call a provider or commit a write.
+
+`Registry::reserve_replacement` reserves the new instance before either copy
+changes. For create-first, the provider checks ownership of the old copy and
+absence at the new lookup. The new copy's observation lists the old copy for
+cleanup.
+
+For delete-first, supply both approvals up front. The registry reserves room
+for both results. If the deletion loses its reply, the next writer asks the
+provider what happened. It cannot create the successor until it reopens the
+matching `deleted_prior` record. It then checks absence at the new lookup and
+uses the separate creation dispatch.
+
+After takeover, `Registry::recover_plan` rebuilds the admitted plan from the
+store. Use `FrozenPlan::dispatch_ids` to find its dispatches. For a bound
+copy, `Registry::recover_existing_input` returns the sealed approval and the
+resource, ownership and evidence paths from the published predecessor.
+Recovery does not need the previous operation's journal.
+
+A delete-first replacement keeps the successor approval even before it has
+a journal entry. Reading that approval does not authorize creation. The
+writer must still authenticate the deletion result first.
+
+## Releasing an unused replacement
+
+Before marking a create-first replacement dirty, `Registry::resolve_dispatch`
+checks the proposed reduction against the sealed approval and the provider's
+diff. An update targets the prior instance. A no-op needs no provider write.
+The stage records the resolution and the pending release together.
+
+Read `Registry::resolutions` at the resolution root from `dispatch_roots`.
+A new writer can use the same page after takeover. For a pending release,
+call `release_instance` and pass its receipt to `confirm_instance_release`.
+If the registry already recorded the release, repeating the request returns
+the same receipt. The stage checks the registry record before it accepts
+confirmation. The original replacement cannot run after a reduction.
+
+For a reduced update, mark the resource dirty and pass the pending update
+to `record_existing`. `execute_existing` takes the reduced proposal. The
+provider sees the new props at the prior instance and lookup. Recovery
+uses that same target and the original approval digest. The stage swaps
+the verified head without changing ownership or scheduling cleanup.
+
+For a `satisfied` resolution, skip the dirty mark and provider journal.
+Pass the unchanged owner, sealed resource and evidence to `prepare_observed`
+with their predecessor index paths. The stage checks them against the
+confirmed resolution and the previous head. If every replacement was
+satisfied and nothing else changed, the swap advances the state and
+deployment revisions but keeps all roots and the dirty generation.
+
+## Outstanding work
+
+`Registry::record_obligations` takes the complete list in resource order.
+An `unknown` or `failed` entry names the dispatch. A `blocked` entry has no
+dispatch: the frozen plan must show a prerequisite that failed. A missing
+journal entry alone does not prove that the resource was blocked.
+
+The stage compares the phase, journal root and previous obligations root
+before replacing the list. After a lost reply or `stale_obligations`, read
+`dispatch_roots` again. Page `Registry::obligations` at `obligations_root`
+using `next` as the exclusive cursor. When recovery confirms an effect,
+record the new list against the new journal root. The old list stays
+readable until that write succeeds.
+
+Once every unknown outcome is settled, pass the observed resources to
+`prepare_observed`. If failed or blocked work remains, the checkpoint must
+say `partial`. Publication advances the state revision, not the deployment
+counter. The head keeps the affected producers unavailable when the stage
+clears the in-flight dirty mark.
+
+Only observed creations get owners. To resume after a restart, pass the
+operation id and a current writer grant to `Registry::completed_obligations_root`.
+It returns `Incomplete` until the operation has a terminal receipt and `None`
+if the operation finished with no outstanding work.
+
+Pass the operation id and returned root to `Registry::obligations`. You can
+resume from `next` across capacity release without keeping the frozen plan.
+An active writer can read earlier operations. A recovery grant can read only
+its own operation.
+
+## Ownership and publication
+
+The engine's `ownership` module separates a provisional claim from an active owner.
+The stage checks the parent, type and name. `ClaimIndex` checks the resource id and
+physical instance across stages. If a create loses its reply, the claim stays inactive
+until the stage verifies the observed copy.
+
+An `Owner` lists the current copy first, then any older copies awaiting cleanup.
+Cleanup checks both the policy captured for the copy and the policy in effect now.
+Protection in either refuses cleanup. Otherwise, retention in either keeps the copy.
+
+Changing just the removal policy publishes a new resource record without a
+provider call. It updates the current copy's safeguard, not those of older
+copies. For example, replacing a retained copy by creating its successor first
+can leave a new copy marked `destroy` and an old copy marked `retain`.
+Cleanup releases the old claim without deleting that copy.
+
+`VerifiedJournal::verify_checkpoint` checks one observed resource against the
+manifest's checkpoint and candidate head. Each active copy needs the same sealed
+evidence in both indexes and a matching physical id from the provider. After
+delete-first replacement the checkpoint can still hold evidence for the deleted
+copy. The candidate owner must omit it. This check does not open the gate.
+
+The store can verify an uploaded graph with `registry::verification::Admission`.
+It reads the two heads, checkpoint and typed pages from a stage-scoped dictionary.
+Each step commits its position with its scratch rows. `Verification::advance`
+then checks the submitted inventory against the reachable changes. Only the
+last committed receipt can resume the walk. A matching digest alone does not
+let a caller read a page under another role.
+
+Before preparation, `Registry::stage_inventory` accepts the inventory pages
+tail first. Each page lists new pages and resource versions in digest order.
+Supply the changed index paths, including the predecessor paths and ownership
+delta, with the candidate proofs. The stage derives the expected inventory
+from those paths, independently of the submitted list.
+
+`Registry::prepare_observed` checks the whole frozen plan under the writer
+lease. It accepts successful creates, updates and replacements. An unknown
+outcome or a missing observation blocks preparation. The registry pins the
+proofs and returns the starting cursor for inventory verification. If the reply
+is lost, the next writer can submit the same manifest to recover the cursor.
+Preparation does not publish the candidate head.
+
+If the same deployment deletes some resources and keeps others, use
+`Registry::prepare_mixed`. Sort `MixedProof::observed` and the prior owners
+in `MixedProof::deleted` separately by resource id. Together they must cover
+every dirty resource exactly once. Both proofs name the same checkpoint and
+head. Include the predecessor evidence paths so the stage can check that the
+checkpoint keeps the deleted copies' evidence but the head drops it.
+
+The stage checks shared pages against all changes together. One inventory
+and one ownership decision cover the deployment.
+
+`Registry::verify_inventory` takes the manifest digest, operation, expected
+cursor version and a limit. Each step compares at most four page ids and 256
+version references. A stale cursor cannot advance the walk. Once the last
+entry matches, replaying preparation returns the verification proof.
+
+For an ownership change, `Registry::decide_publication` checks the stored proof,
+records the decision and closes the gate in one transaction. `Registry::current_base`
+then returns `fenced`, even before installation. The open gate sequence comes
+from the stage snapshot, `Base::gate_sequence`. It starts at zero.
+
+For an update that keeps the same owner, `Registry::swap_stage` installs the
+verified head, clears the matching dirty set and records the receipt together.
+The gate stays open. After a lost reply, the next writer can read either result
+with `Registry::publication_result`. Replay never advances either counter twice.
+
+`Registry::install_publication` installs the head named by the decision and
+records the stage acknowledgement in the same transaction. A recovery writer
+can inspect that head with `Registry::installed_head`. Current reads stay
+fenced and the dirty set stays intact.
+
+`Registry::begin_ownership` uses the recorded acknowledgement to start an
+invisible set of ownership changes. After a lost reply, repeating the call
+returns the stored cursor without advancing the gate sequence.
+
+`Registry::expand_owners` checks each branch against the next pending page.
+`Registry::stage_owners` compares each previous owner with the pinned record,
+including outstanding copies. It commits the changes, the remaining leaf and
+the cursor together. A successor can repeat the last batch with a fresh grant.
+
+`Registry::publish_owners` switches to the new owner set only after the last
+leaf and an exact batch count. Its acknowledgement leaves reads fenced and
+the dirty set intact.
+
+`Registry::publish_stage` checks the registry acknowledgement and closed gate
+sequence. It clears the dirty set only if it still matches the checkpoint.
+Recovery reads now see the cleared generation. Current reads still wait for
+`Registry::open_gate` to accept the stage acknowledgement.
+
+`Registry::finish_publication` records the terminal receipt from the open
+gate receipt. After takeover, replaying these steps returns the same receipts
+without advancing the dirty generation or gate sequence again.
+
+A recovery writer presents that receipt to `Registry::promote`. The proposed
+grant keeps the same lease and token. It becomes usable only after
+`Registry::activate` confirms it at the stage. A takeover invalidates an
+earlier proposal.
+
+The active writer releases the registry charge first. The final stage
+acknowledgement frees the work pool and opening slot. `Registry::completed_operation`
+still returns the receipt after the next operation opens. Retrying an old
+release cannot credit the new operation.
+
+## Historical resource reads
+
+Pass the result of `Registry::current_base` to `Registry::pin_resources`.
+The stage compares the head, gate, ownership epoch and dirty set under one
+lock. A changed sample returns `restart`. A closed gate returns `fenced`.
+Once the gate opens or a stage-only swap commits, readers can pin the new
+head without waiting for the writer to release capacity. A stage allows
+64 pins for 60 seconds each.
+
+`Registry::pinned_resource` follows the pinned resource index to the sealed
+record. A later deploy cannot change that read. Call `Registry::unpin_resources`
+when done. After release or expiry the reader must start again.
+
+To list resources, call `Registry::pinned_resources` with no cursor, then
+pass `next` back with the same pin. Each page starts after the last resource
+id and returns at most 256 records or 4 MiB of sealed frames. A short page
+can still have a cursor. Stop when `next` is `None`. If the pin expires,
+start over with a new pin and no cursor.
+
+`ResourcePage::unavailable` lists the ids on that page marked by the
+published head or the in-flight dirty set when the reader took the pin.
+You can inspect their sealed records, but their outputs are historical.
+Recheck the current stage before using any output in a new plan.
+
+Two pins of the same revision can see different dirty producers.
+`Registry::pinned_dirty` returns up to 256 resource ids from the pin's dirty
+set. Resume after the last id. Clearing the live set does not change the page
+a reader gets.
+
+An active writer can call `Registry::retain_history` with a completed base
+and a deadline in milliseconds. Repeating the call can extend that deadline
+but cannot shorten it. `Registry::pin_history` opens the retained head by
+digest. At the deadline new reads return `restart`. Existing readers keep
+their original expiry.
+
+The memory and local registries queue a superseded head's edges after its
+last reader leaves and its history deadline passes. `Registry::begin_reclamation`
+returns one ticket.
+`Registry::release_edge` removes the child only on its last reference and
+queues its outgoing edges in the same transaction. If the reply is lost,
+begin again to recover the ticket and replay the release. Call
+`Registry::acknowledge_reclamation` before taking the next ticket.
+
+## Planning resource index changes
+
+`Registry::plan_resources` reads the head named by a read pin. Pass changes
+in strictly increasing resource id order. Supply a sealed frame to insert or
+replace a resource and `None` to remove it. An expired pin returns `Restart`.
+
+The planner reads the paths to changed keys. A split or merge can change
+a separator, so the proof may also need a neighboring page. Unchanged
+subtrees keep their digests. `ResourceIndexPlan` separates predecessor
+proofs from new pages and frames. Planning alone does not publish a head
+or remove a resource from state.
+
+## Cleaning up old copies
+
+After a replacement, `Registry::prepare_observed` can publish a batch of
+confirmed old-copy deletions. Supply the predecessor head and sealed resource
+frame in `CheckpointProof::cleanup_prior`. Set it to `None` for other actions.
+
+The stage compares both resource frames. Only the approved old copy and
+its evidence may disappear. Cleanup keeps the current copy, declaration
+and ownership generation. It advances the state revision but not the
+deployment counter.
+
+## Deleting the last copy
+
+`Registry::prepare_deleted` accepts an operation made up of successful
+deletes. Each resource must have exactly one copy. The stage checks the
+journal against that copy and verifies that the candidate indexes drop
+only the deleted resources and their evidence. Deleting an old copy during
+cleanup does not qualify.
+
+The registry publishes the ownership change with the new head. Final
+release frees the declaration key and retires the resource id. A new
+declaration can reuse the key but needs a new id.
+
+## Local object files
+
+The local registry stores inventory pages, prepared index pages and sealed
+frames in private files under `.registry/objects-{stage}/`. Each file name
+is the content digest. Staging a file does not make it visible to readers.
+
+Final release transfers references to the published head without rewriting
+the files. Cleanup keeps a file while either a pending operation or the
+published catalog needs it. Move or back up the entire root, not just the
+registry record.
+
+The writer journals the affected ids before creating files. It syncs new
+files before switching `current` and removes retired files only after the
+switch is durable. After an interruption, the next access uses `current`
+to decide which journaled files to keep.
+
+These are transaction rules for store implementations. They do not change how the
+legacy CLI deploys resources.
+
+## Reading a legacy snapshot
+
+`legacy::Proposal::read` maps a stable snapshot in `default` without writing to it.
+Supply the original locator and one proposed logical id per exact legacy name.
+`api/worker` is one root name, not a child. Each old copy keeps its own upstream
+edges. The mapper rejects missing edges and unsupported resource types.
+
+Resolved values cannot establish recorded references, external reads or output
+producers. The mapping reports those facts as unknown. It is not a deployment
+plan. Treat its rows and outputs as secrets, even when the source was sealed.
+
+## Typed declaration reservations
+
+`Stack::declared` looks up the full typed path, including each parent. It returns
+`None` for an unfilled forward handle. A legacy store cannot distinguish typed
+siblings or children. `Stack::check_legacy_layout` refuses those paths even
+when only a recorded read names them.
+
+`DeclarationIndex::plan` matches each declaration under its parent in a pinned stage.
+Planning allocates no ids. A reservation assigns each new provider resource a logical id
+and an instance id. The stage records the parent id, type and local name with that pair
+and the operation id. Repeating the operation after a lost answer reuses the pair, even
+if the program declares siblings in a different order.
+
+`Registry::deployment_snapshot` reads a clean memory or local stage without
+writing a pin or taking a lease. It opens each sealed provider record under its
+logical id and checks the declaration index. Finish pending work before taking
+a new deployment snapshot. `Snapshot::plan` runs after releasing the read lock.
+
+`registered::plan` compares provider declarations with a single pinned revision.
+It orders desired resources by their current dependencies and removals by the
+old dependencies in reverse. A recorded read adds no ordering edge. At dispatch,
+`Plan::resolve` fills in unknown attributes and refuses a more destructive action
+than the preview allowed.
+
+The bound graph looks up attributes by logical id. Ordinary references use the current
+results. Recorded references use the previous revision and return `null` for a new target.
+A reservation alone does not authorize a provider call. The legacy CLI still accepts only
+flat stacks with unique names.
+
 ## The graph comes from references
 
 A resource's props can use another resource's attribute: `handle.output("id")` makes an
@@ -18,13 +509,13 @@ A resource's props can use another resource's attribute: `handle.output("id")` m
 one-entry object:
 
 ```text
-{"$gesta:ref": {"fqn": "db", "path": ["id"]}}
+{"$gesta:ref": {"target": "Cloudflare.D1Database=db", "fqn": "db", "path": ["id"]}}
 ```
 
 Walking a resource's props for these objects yields its upstream resources: those edges are the
-dependency graph. A handle exists only once `Stack::add` returns it, so a reference can only point
-at a resource declared earlier. Declaration order is a topological order, and a cycle cannot be
-written.
+dependency graph. `Stack::handle` can reserve a typed name before `Stack::add` fills it.
+An ordinary reference must point to a resource already declared in this evaluation.
+A handle from an earlier evaluation is invalid even if both programs use the same names.
 
 A **recorded reference**, `handle.recorded("name")`, carries `"recorded": true` and adds no edge.
 It reads the attribute as state held it before the run, so it can name a resource declared later,

@@ -27,7 +27,7 @@ The program then changes:
 `plan` shows one line per change, then a count:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    photos   Example.Bucket
   ~ update                     site     Example.Site  (known after apply: photos.id)
   ± replace (delete first)     archive  Example.Bucket
@@ -54,7 +54,7 @@ Unchanged resources are only counted. When nothing changed, the plan says so and
 ask:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   No changes (5 unchanged).
 ```
 
@@ -67,7 +67,7 @@ A provider can add **detail lines** under a step: what the change does that its 
 say. A Worker lists its [Durable Object class](/infrastructure/durable-object-classes/) changes:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   ~ update                     api   Cloudflare.WorkerScript
       class Widget → shop: transfer, step 2 of 3 (commit)
     no change                  shop  Cloudflare.WorkerScript
@@ -125,7 +125,7 @@ Deletes come second: resources no longer declared, and old copies left by replac
 whatever referred to it, so a bucket is never deleted while a site still points at it. This phase
 only runs if the first one fully succeeded.
 
-When a deploy deletes resources, its question says how many: `Deploy shop/dev? This deletes 1
+When a deploy deletes resources, its question says how many: `Deploy default/shop/dev? This deletes 1
 resource(s). [y/N]`. Old copies are not counted.
 
 ## The plan is a ceiling
@@ -138,7 +138,7 @@ That happens when a provider cannot judge a change before a reference is known. 
 attached to `photos`, and `photos` moves to another region:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    photos     Example.Bucket
   ~ update                     on-upload  Example.Trigger  (known after apply: photos.id)
 0 to create, 1 to update, 1 to replace, 0 to delete, 0 unchanged.
@@ -152,7 +152,7 @@ The deploy exits with 1. The next plan knows the new bucket's id, and shows the 
 approve:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    on-upload  Example.Trigger
   - delete 1 old copy          photos     Example.Bucket
 0 to create, 0 to update, 1 to replace, 0 to delete, 1 with old copies to delete, 1 unchanged.
@@ -187,7 +187,7 @@ Running `deploy` again plans from that state. What was done counts as unchanged,
 failed is shown as resuming, and the rest is still to do:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   ± replace                    photos   Example.Bucket  (resuming: left Replacing)
   ~ update                     site     Example.Site  (known after apply: photos.id)
   - delete                     logs     Example.Bucket
@@ -201,5 +201,5 @@ How a resumed step finds what an interrupted one made is described in
 ## Destroy
 
 `destroy` plans the deletion of everything in the stage's state. Its plan is headed
-`Destroy for shop/dev:`, and each resource is deleted after whatever referred to it. It asks first, like `deploy`, unless `--yes` is given. A [protected](/infrastructure/protecting-resources/)
+`Destroy for default/shop/dev:`, and each resource is deleted after whatever referred to it. It asks first, like `deploy`, unless `--yes` is given. A [protected](/infrastructure/protecting-resources/)
 resource makes the whole destroy refuse before anything is deleted.

@@ -25,6 +25,13 @@ It adds signing and vault checks to the same Worker provider, plus model admin c
 Plain Workers in that stack still use `WorkerScript`. The bank's
 [infra program](/tutorial/run-locally/) uses this arrangement.
 
+`Runner::new("backend").project("bank")` selects `bank/backend` on either
+Cloudflare runner. Omit `project` to use `default`. Secret sources receive
+the full stage address, such as `bank/backend/prod`. Selecting a project
+does not register it. Legacy deployment sessions, v1 state stores and local
+`dev` directories still require `default`. They refuse other projects
+rather than opening the same stack name in `default`.
+
 ## Declaring resources
 
 ```rust snippet="website/snippets/tests/infrastructure.rs#program"
@@ -36,7 +43,15 @@ script and the Worker's queue consumer. The program runs for `plan`, `deploy`, `
 `outputs`, so it should only declare: no network calls, no files written.
 
 An id is made of ASCII letters, digits, `-` and `_`, at most 64 characters. Ids may be grouped
-into namespaces with `/`, as in `api/worker`. Each id is declared once per stack.
+into namespaces with `/`, as in `api/worker`. The slash belongs to the local name.
+
+`Stack::children` declares resources under a parent handle. Each `Scope` has its own
+`add`, `handle` and `children`. The parent, type and name identify a declaration.
+`Stack::match_declarations` matches these paths against the previous tree without allocating ids.
+A new parent's children are new even if a root has the same name and type.
+
+Legacy deployment and local development require unique root names. They refuse child
+declarations and names shared by different resource types rather than merging them.
 
 `WorkerScript` takes binding names as strings. For a model's
 [typed bindings](/concepts/bindings/), use `DomainWorker` instead.
@@ -55,8 +70,9 @@ make one yourself with `Handle::output`:
 let id: Input<String> = orders.output("id");
 ```
 
-A reference is an `Input::Ref`. In the stored props it is a JSON sentinel,
-`{"$gesta:ref": {"fqn": "orders", "path": ["id"]}}`, which the engine replaces with the real value
+A reference is an `Input::Ref`. In the declared props it is a JSON sentinel,
+`{"$gesta:ref": {"target": "Cloudflare.D1Database=orders", "fqn": "orders", "path": ["id"]}}`,
+which the engine replaces with the real value
 just before it calls the Worker's provider.
 
 References are the stack's dependency graph. Each resource records the resources it refers to:
@@ -100,8 +116,8 @@ something not declared before it are collected, and the plan reports all of them
 ```text
 error: the stack is invalid:
   - invalid resource id "bad id": may only contain ASCII letters, digits, '-' and '_'
-  - resource "emails" is declared twice
-  - sender references "elsewhere", which is not declared before it
+  - resource "emails" is declared twice at Cloudflare.Queue=emails
+  - sender references "elsewhere" from another evaluation
 ```
 
 A program can add its own problems with `Stack::error`. The bank does that when its model fails to

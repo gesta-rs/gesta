@@ -9,6 +9,11 @@ The engine records what it deployed in **state**: one row per resource, with its
 attributes the cloud reported, and where it is in its lifecycle. Plans are made by comparing the
 program with state.
 
+The CLI names a stage as `project/stack/stage`. Existing programs use the `default` project:
+`--stage dev` in the `bank` program selects `default/bank/dev`. Local files and the v1 remote
+store still use the stack and stage names. They refuse other projects rather than opening
+the default project's state.
+
 ## Where state lives
 
 Every infra program can use local files. To share a stage between machines, register a
@@ -18,6 +23,10 @@ deploy don't determine where state lives. By default the engine writes under the
 ```text
 .gesta/state/{stack}/{stage}/
 ```
+
+The CLI uses the legacy file layout. Do not initialize an engine
+[registry](/how-it-works/iac-engine/#store-registration) over these files. The engine
+refuses both that operation and opening a registered root as legacy state.
 
 Each resource is one JSON file, named after its id with `/` written as `.`. A stack with `photos`
 and `web/site` keeps `photos.json` and `web.site.json`. Run the program from the same directory
@@ -138,10 +147,10 @@ cargo run -p bank-infra -- unlock --stage dev
 ```
 
 ```text
-Unlocked bank/dev, held by process 4242 (since unix time 1797050000).
+Unlocked default/bank/dev, held by process 4242 (since unix time 1797050000).
 ```
 
-`unlock` does not ask. On a stage that was not locked it prints `bank/dev was not locked.`
+`unlock` does not ask. On a stage that was not locked it prints `default/bank/dev was not locked.`
 
 [Remote state](/infrastructure/remote-state/#leases) takes a lease instead of a lock file. A lease
 expires 60 s after its run stops renewing it, and carries a fencing token that refuses writes from

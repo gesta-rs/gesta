@@ -1,7 +1,8 @@
 //! D1 databases, and the migrations that shape them.
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Listed, Observed, Owner, Prior, Provider, ProviderError, Resource, Scope,
+    Cx, Diff, DiscoveryScope, Evidence, Listed, Observed, Owner, Prior, Provider, ProviderError,
+    Resource,
 };
 use gesta_sqlite_migrations::{MIGRATIONS_TABLE, Migration, check_migration_name, migration_sql};
 use serde::{Deserialize, Serialize};
@@ -206,7 +207,10 @@ impl Provider<D1Database> for D1Databases {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
 
     /// Databases under a name of the stage's shape: D1 keeps no marker.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<D1Database>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<D1Database>>, ProviderError> {
         let found = self.api.list(&Request::get("/d1/database")).await?;
         Ok(found
             .iter()

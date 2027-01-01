@@ -37,6 +37,7 @@ mod names;
 pub mod server;
 pub mod sql;
 pub mod stage;
+pub mod v2;
 pub mod wire;
 
 pub use names::{decode_segment, encode_segment, valid_fqn, valid_name};

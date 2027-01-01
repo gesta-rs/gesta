@@ -1,8 +1,8 @@
 //! Workers KV namespaces.
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError, Resource,
-    Scope,
+    Cx, Diff, DiscoveryScope, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider,
+    ProviderError, Resource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -188,7 +188,7 @@ impl Provider<KvNamespace> for KvNamespaces {
     /// A namespace has no `name` for its line, so the note gives its title.
     async fn nuking(
         &self,
-        _scope: &Scope<'_>,
+        _scope: &DiscoveryScope<'_>,
         props: KvNamespace,
         attrs: &KvNamespaceAttrs,
     ) -> Result<Nuking<KvNamespace>, ProviderError> {
@@ -196,7 +196,10 @@ impl Provider<KvNamespace> for KvNamespaces {
     }
 
     /// Namespaces under a title of the stage's shape: KV keeps no marker.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<KvNamespace>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<KvNamespace>>, ProviderError> {
         let found = self.api.list(&Request::get("/storage/kv/namespaces")).await?;
         Ok(found
             .iter()

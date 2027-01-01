@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gesta_iac::{
-    Cx, Diff, Evidence, Handle, Input, Listed, Observed, Owner, Prior, Provider, ProviderError,
-    Resource, Scope,
+    Cx, Diff, DiscoveryScope, Evidence, Handle, Input, Listed, Observed, Owner, Prior, Provider,
+    ProviderError, Resource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -141,7 +141,7 @@ impl Provider<Queue> for Queues {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
 
     /// Queues under a name of the stage's shape: queues keep no marker.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Queue>>, ProviderError> {
+    async fn list(&self, scope: &DiscoveryScope<'_>) -> Result<Vec<Listed<Queue>>, ProviderError> {
         let found = self.api.list(&Request::get("/queues")).await?;
         Ok(found
             .iter()
@@ -391,7 +391,10 @@ impl Provider<QueueConsumer> for QueueConsumers {
     /// Consumers of the stage's queues (by name shape), and consumers whose script is one of
     /// the stage's Workers (by tags). The queue list carries each queue's consumers; a queue
     /// that leaves them out is asked.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<QueueConsumer>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<QueueConsumer>>, ProviderError> {
         let scripts = tagged_names(&self.api, scope).await?;
         let mut found = Vec::new();
         for queue in self.api.list(&Request::get("/queues")).await? {

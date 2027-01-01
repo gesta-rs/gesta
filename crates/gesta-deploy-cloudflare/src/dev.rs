@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gesta_iac::seal::KeyWrapper;
 use gesta_iac::secrets::SecretSource;
-use gesta_iac::{Secret, Stack, StageId, StoreBackend, StoreChoice};
+use gesta_iac::{Secret, Stack, StageAddress, StoreBackend, StoreChoice};
 use gesta_iac_cloudflare::{Api, Runner as Cloudflare, WorkerScript};
 
 use crate::domain::{TOKEN_KEY, check_token_keys};
@@ -23,6 +23,13 @@ impl Runner {
     /// Use the process environment as the initial secret source.
     pub fn new(stack: impl Into<String>) -> Self {
         Self { cloudflare: Cloudflare::new(stack), admin_key: None }
+    }
+
+    /// Select the project for deployment, administration and local development.
+    /// See [`gesta_iac_cloudflare::Runner::project`] for legacy store limits.
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.cloudflare = self.cloudflare.project(project);
+        self
     }
 
     /// The default Worker for `dev` and administration. `--worker` overrides it.
@@ -46,7 +53,7 @@ impl Runner {
     /// Resolve additional secret sources for each stage.
     pub fn secrets(
         mut self,
-        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+        sources: impl Fn(&StageAddress) -> Vec<Box<dyn SecretSource>> + 'static,
     ) -> Self {
         self.cloudflare = self.cloudflare.secrets(sources);
         self
@@ -55,7 +62,7 @@ impl Runner {
     /// Keys that open the stage's sealed state, including for `dev` and admin commands.
     pub fn key_wrappers(
         mut self,
-        keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
+        keys: impl Fn(&StageAddress) -> Vec<Box<dyn KeyWrapper>> + 'static,
     ) -> Self {
         self.cloudflare = self.cloudflare.key_wrappers(keys);
         self
@@ -89,6 +96,7 @@ impl Runner {
             if !stack.is_dev()
                 && let Some(name) = &self.admin_key
                 && stack.resources().iter().any(|r| r.props.get("vault_retirement").is_some())
+                && stack.check_legacy_layout().is_ok()
                 && let Ok(key) = stack.secret(name)
             {
                 guard.set_admin_key(key);
@@ -176,9 +184,18 @@ mod tests {
     use super::*;
     use crate::DomainWorker;
 
-    fn sealing_worker(root: Option<&str>, signer: Option<&str>) -> Stack {
-        let mut stack = Stack::for_dev(StageId::new("app", "dev").unwrap());
-        let manifest = Manifest {
+    #[test]
+    fn administration_resolves_the_selected_project_before_loading_secrets() {
+        let runner = Runner::new("backend").project("bank").without_env().secrets(|stage| {
+            assert_eq!(stage.project(), "bank");
+            Vec::new()
+        });
+        let (stage, _) = pollster::block_on(runner.cloudflare.stage(Some("prod"))).unwrap();
+        assert_eq!(stage.to_string(), "bank/backend/prod");
+    }
+
+    fn sealing_manifest() -> Manifest {
+        Manifest {
             model: "App".into(),
             class_name: "AppDomain".into(),
             binding: "DOMAIN".into(),
@@ -200,13 +217,17 @@ mod tests {
                 },
             ],
             vault: Some(VaultManifest { root: "VAULT_ROOT".into(), older: Vec::new() }),
-        };
+        }
+    }
+
+    fn sealing_worker(root: Option<&str>, signer: Option<&str>) -> Stack {
+        let mut stack = Stack::for_dev(StageAddress::in_default("app", "dev").unwrap());
         let bundle = Bundle {
             main_module: "index.js".into(),
             modules: vec![Module::text("index.js", "export class AppDomain {}")],
             exports: vec!["AppDomain".into()],
         };
-        let mut worker = DomainWorker::from_bundle(manifest, bundle);
+        let mut worker = DomainWorker::from_bundle(sealing_manifest(), bundle);
         if let Some(value) = root {
             worker = worker.secret("VAULT_ROOT", Secret::new("VAULT_ROOT", value));
         }
@@ -216,6 +237,28 @@ mod tests {
         worker.add(&mut stack, "api");
         assert_eq!(stack.errors(), [] as [String; 0]);
         stack
+    }
+
+    #[test]
+    fn a_worker_cannot_build_over_another_resource_type() {
+        let mut stack = Stack::for_dev(StageAddress::in_default("app", "dev").unwrap());
+        stack.add("api", gesta_iac_cloudflare::Queue::default());
+        DomainWorker::build(sealing_manifest(), "missing-crate").add(&mut stack, "api");
+        assert!(stack.errors().iter().any(|error| error.contains("requires typed state")));
+    }
+
+    #[test]
+    fn nested_workers_cannot_create_local_keys_for_a_root_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dev");
+        let mut stack = sealing_worker(None, None);
+        let parent = stack.add("jobs", gesta_iac_cloudflare::Queue::default());
+        stack.children(&parent, |scope| {
+            scope.add("api", WorkerScript::new(Module::text("index.js", ""), "2026-11-01"));
+        });
+        let error = render_dev_with(&stack, Some("api"), &dir, bindings).unwrap_err();
+        assert!(error.contains("requires typed state"), "{error}");
+        assert!(!dir.exists());
     }
 
     #[test]

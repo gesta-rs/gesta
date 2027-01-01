@@ -48,8 +48,8 @@ use std::time::Duration;
 
 use gesta_iac::seal::{Key, StateKey};
 use gesta_iac::{
-    Drift, Engine, Error, Lock, MemoryStore, Plan, PlanOptions, Report, Stack, StageId, StateStore,
-    StoreError,
+    Drift, Engine, Error, Lock, MemoryStore, Plan, PlanOptions, Report, Stack, StageAddress,
+    StateStore, StoreError,
 };
 
 pub mod exports;
@@ -2108,56 +2108,56 @@ impl<'a> Crashing<'a> {
 }
 
 impl StateStore for Crashing<'_> {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder).await
     }
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage).await
     }
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put(stage, fqn, row).await
     }
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn).await
     }
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.keyring(stage).await
     }
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put_keyring(stage, keyring).await
     }
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.outputs(stage).await
     }
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put_outputs(stage, record).await
     }
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete_outputs(stage).await
     }
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.moved(stage).await
     }
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         self.write()?;
         self.inner.set_moved(stage, to).await
     }
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.migrated(stage, from).await
     }
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.force_unlock(stage).await
     }
 }
 
-pub fn stage() -> StageId {
-    StageId::new("app", "test").unwrap()
+pub fn stage() -> StageAddress {
+    StageAddress::in_default("app", "test").unwrap()
 }
 
 /// A fake account, a state store and deterministic instance ids.

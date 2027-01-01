@@ -1,5 +1,10 @@
 //! The store in process, on rusqlite: the front, the index and one in-memory database per stage
-//! object, each request in one transaction, as the Worker runs them. For tests.
+//! object. Each message runs in a separate transaction. Drop a [`Queue`] to restart
+//! the coordinator without resetting either authority.
+
+mod queue;
+
+pub use queue::{Barrier, Queue};
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -17,6 +22,7 @@ use crate::{index, stage};
 /// An in-memory store. `Send`, so tests can share it across threads behind a mutex.
 pub struct Server {
     secret: String,
+    registered: bool,
     stages: RefCell<BTreeMap<String, Database>>,
     index: Database,
     /// A fixed clock, or the system's.
@@ -29,11 +35,17 @@ impl Server {
     pub fn new(secret: impl Into<String>) -> Self {
         Self {
             secret: secret.into(),
+            registered: false,
             stages: RefCell::new(BTreeMap::new()),
             index: Database::open(),
             now: Cell::new(None),
             config: stage::Config::default(),
         }
+    }
+
+    /// An isolated protocol 2 store. This server never accepts legacy requests.
+    pub fn new_v2(secret: impl Into<String>) -> Self {
+        Self { registered: true, ..Self::new(secret) }
     }
 
     /// Keep the version log as `config` says.
@@ -62,8 +74,29 @@ impl Server {
 
     /// Serve one request as the Worker would.
     pub fn serve(&self, request: &Request) -> Response {
+        let mut reply = self.begin(request);
+        while self.registered && reply.status == 202 {
+            let Ok(rpc) = crate::v2::continuation(&reply) else {
+                return crate::v2::unavailable();
+            };
+            reply = self.participate(&rpc);
+        }
+        reply
+    }
+
+    fn begin(&self, request: &Request) -> Response {
+        let route = if self.registered { crate::front::route_v2 } else { route };
         match route(request, Some(&self.secret)) {
             Route::Respond(response) => response,
+            Route::Index if self.registered => {
+                let routed = match crate::v2::writer::routed(request) {
+                    Ok(routed) => routed,
+                    Err(reply) => return reply,
+                };
+                let reply =
+                    self.index.run(|sql| crate::v2::index(sql, &routed.request, self.now()));
+                routed.forward(reply)
+            }
             Route::Index => self.index.run(|sql| index::handle(sql, request)),
             Route::Stage { stack, stage, register } => {
                 if register {
@@ -83,6 +116,24 @@ impl Server {
         }
     }
 
+    /// Execute one trusted continuation in one transaction. Tests may delay or
+    /// duplicate this message independently of the public request.
+    pub fn participate(&self, rpc: &crate::v2::writer::Rpc) -> Response {
+        if !self.registered {
+            return crate::front::not_found();
+        }
+        let invoke = |sql: &Database| crate::v2::writer::participant(sql, rpc, self.now());
+        match &rpc.locator {
+            None => self.index.run(invoke),
+            Some(locator) => self
+                .stages
+                .borrow_mut()
+                .entry(locator.clone())
+                .or_insert_with(Database::open)
+                .run(invoke),
+        }
+    }
+
     /// Whether the stage object `name` (`{stack}/{stage}`) has created any table.
     pub fn has_storage(&self, name: &str) -> bool {
         self.stages.borrow().get(name).is_some_and(|database| {
@@ -90,6 +141,20 @@ impl Server {
                 .query("SELECT name FROM sqlite_master WHERE type = 'table'", &[])
                 .is_ok_and(|rows| !rows.is_empty())
         })
+    }
+
+    /// Inspect committed test state without creating a missing object. `None` selects
+    /// the index. For a registered stage use its immutable locator.
+    pub fn inspect(&self, locator: Option<&str>, sql: &str) -> Result<Vec<Row>, SqlError> {
+        let stages = self.stages.borrow();
+        let database = match locator {
+            Some(name) => stages.get(name).ok_or_else(|| SqlError("missing stage".into()))?,
+            None => &self.index,
+        };
+        if !database.conn()?.prepare_cached(sql).map_err(err)?.readonly() {
+            return Err(SqlError("inspection requires a read-only statement".into()));
+        }
+        database.query(sql, &[])
     }
 
     /// Run `sql` directly on the stage object `name`, behind the protocol's back.
@@ -100,7 +165,7 @@ impl Server {
 }
 
 /// One object's database.
-struct Database {
+pub(crate) struct Database {
     conn: Option<Connection>,
 }
 
@@ -109,7 +174,7 @@ fn err(error: rusqlite::Error) -> SqlError {
 }
 
 impl Database {
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         Self { conn: Connection::open_in_memory().ok() }
     }
 

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use futures_util::future::LocalBoxFuture;
 use gesta_iac::{
-    Cx, Detail, Diff, Evidence, Handle, Input, Listed, Nuking, Observed, Owner, Prior, Provider,
-    ProviderError, Resource, Scope, Secret,
+    Cx, Detail, Diff, DiscoveryScope, Evidence, Handle, Input, Listed, Nuking, Observed, Owner,
+    Prior, Provider, ProviderError, Resource, Secret,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -1035,7 +1035,7 @@ fn tags(cx: &Cx) -> Vec<String> {
 
 /// The account's Workers whose `gesta:stack:` and `gesta:stage:` tags name `scope`, as the
 /// Workers API lists them: each with its `name`, `id` and `tags`.
-async fn tagged_scripts(api: &Api, scope: &Scope<'_>) -> Result<Vec<Json>, ApiError> {
+async fn tagged_scripts(api: &Api, scope: &DiscoveryScope<'_>) -> Result<Vec<Json>, ApiError> {
     let stack = format!("gesta:stack:{}", scope.stack);
     let stage = format!("gesta:stage:{}", scope.stage);
     let scripts = api.list(&Request::get("/workers/workers")).await?;
@@ -1049,7 +1049,10 @@ async fn tagged_scripts(api: &Api, scope: &Scope<'_>) -> Result<Vec<Json>, ApiEr
 }
 
 /// The names of the stage's Workers, by their tags.
-pub(crate) async fn tagged_names(api: &Api, scope: &Scope<'_>) -> Result<Vec<String>, ApiError> {
+pub(crate) async fn tagged_names(
+    api: &Api,
+    scope: &DiscoveryScope<'_>,
+) -> Result<Vec<String>, ApiError> {
     let workers = tagged_scripts(api, scope).await?;
     Ok(workers.iter().filter_map(|w| Some(w.get("name")?.as_str()?.to_owned())).collect())
 }
@@ -1102,7 +1105,10 @@ impl Provider<WorkerScript> for WorkerScripts {
     }
 
     /// Workers whose tags name the stage: gesta has tagged every Worker it made.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<WorkerScript>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<WorkerScript>>, ProviderError> {
         let scripts = tagged_scripts(&self.api, scope).await?;
         Ok(scripts
             .iter()
@@ -1148,7 +1154,7 @@ impl Provider<WorkerScript> for WorkerScripts {
     /// them.
     async fn nuking(
         &self,
-        _scope: &Scope<'_>,
+        _scope: &DiscoveryScope<'_>,
         props: WorkerScript,
         attrs: &WorkerScriptAttrs,
     ) -> Result<Nuking<WorkerScript>, ProviderError> {

@@ -14,7 +14,9 @@ use engine::{
     reference_shapes, run, stage, v1, v2, v3,
 };
 use futures_util::future::LocalBoxFuture;
-use gesta_iac::{Error, LocalFileStore, MemoryStore, StateStore, StoreError};
+use gesta_iac::{
+    Error, LocalFileStore, MemoryStore, StackAddress, StageAddress, StateStore, StoreError,
+};
 use gesta_state::http::{Request, Response};
 use gesta_state::server::Server;
 use gesta_state_client::{Connect, DurableStateStore, StateTransport};
@@ -124,6 +126,20 @@ impl Store {
     fn advance(&self, ms: u64) {
         self.server.lock().unwrap().advance(ms);
     }
+}
+
+#[test]
+fn v1_rejects_other_projects_before_transport_or_lease_lookup() {
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    let client = Store::new().client_with(faults.clone());
+    let other: StageAddress = "other/app/test".parse().unwrap();
+    let refusal = other.require_default().unwrap_err();
+    assert_eq!(client.summary(&other).block_on().unwrap_err(), refusal);
+    assert_eq!(client.outputs(&other).block_on().unwrap_err(), refusal);
+    assert_eq!(client.force_unlock(&other).block_on().unwrap_err(), refusal);
+    assert!(matches!(client.lock(&other, "test").block_on(), Err(e) if e == refusal));
+    assert_eq!(client.put(&other, "web", b"row").block_on().unwrap_err(), refusal);
+    assert_eq!(faults.lock().unwrap().seen, 0);
 }
 
 // ---- the suite, on every store ---------------------------------------------------------------
@@ -603,79 +619,60 @@ impl<S> Fresh<S> {
         Fresh { inner, prefix: self.prefix.clone() }
     }
 
-    fn at(&self, stage: &gesta_iac::StageId) -> gesta_iac::StageId {
-        let stack = format!("{}{}", self.prefix, stage.stack());
-        gesta_iac::StageId::new(stack, stage.stage()).unwrap()
+    fn at(&self, stage: &StageAddress) -> StageAddress {
+        let stack = format!("{}{}", self.prefix, stage.stack_name());
+        let stack = StackAddress::new(stage.project(), &stack).unwrap();
+        StageAddress::new(stack, stage.stage()).unwrap()
     }
 }
 
 impl<S: StateStore> StateStore for Fresh<S> {
     async fn lock(
         &self,
-        stage: &gesta_iac::StageId,
+        stage: &StageAddress,
         holder: &str,
     ) -> Result<gesta_iac::Lock<'_>, StoreError> {
         self.inner.lock(&self.at(stage), holder).await
     }
-    async fn list(
-        &self,
-        stage: &gesta_iac::StageId,
-    ) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(&self.at(stage)).await
     }
-    async fn put(
-        &self,
-        stage: &gesta_iac::StageId,
-        fqn: &str,
-        row: &[u8],
-    ) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.inner.put(&self.at(stage), fqn, row).await
     }
-    async fn delete(&self, stage: &gesta_iac::StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         self.inner.delete(&self.at(stage), fqn).await
     }
-    async fn keyring(&self, stage: &gesta_iac::StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.keyring(&self.at(stage)).await
     }
-    async fn put_keyring(
-        &self,
-        stage: &gesta_iac::StageId,
-        keyring: &[u8],
-    ) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.inner.put_keyring(&self.at(stage), keyring).await
     }
-    async fn outputs(&self, stage: &gesta_iac::StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.outputs(&self.at(stage)).await
     }
-    async fn put_outputs(
-        &self,
-        stage: &gesta_iac::StageId,
-        record: &[u8],
-    ) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.inner.put_outputs(&self.at(stage), record).await
     }
-    async fn delete_outputs(&self, stage: &gesta_iac::StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.inner.delete_outputs(&self.at(stage)).await
     }
-    async fn moved(&self, stage: &gesta_iac::StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.moved(&self.at(stage)).await
     }
-    async fn set_moved(
-        &self,
-        stage: &gesta_iac::StageId,
-        to: Option<&str>,
-    ) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         self.inner.set_moved(&self.at(stage), to).await
     }
-    async fn migrated(&self, stage: &gesta_iac::StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         self.inner.migrated(&self.at(stage), from).await
     }
-    async fn force_unlock(&self, stage: &gesta_iac::StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.force_unlock(&self.at(stage)).await
     }
     async fn history(
         &self,
-        stage: &gesta_iac::StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<gesta_iac::History>, StoreError> {
@@ -683,7 +680,7 @@ impl<S: StateStore> StateStore for Fresh<S> {
     }
     async fn reseal_entry(
         &self,
-        stage: &gesta_iac::StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
@@ -755,7 +752,7 @@ fn http_a_broken_lease_cannot_write_and_a_blocked_run_keeps_its_own() {
         let at = a.at(&stage());
         let take = Request::new(
             gesta_state::http::Method::Post,
-            format!("/v1/s/{}/{}/lease", at.stack(), at.stage()),
+            format!("/v1/s/{}/{}/lease", at.stack_name(), at.stage()),
         )
         .header("authorization", format!("Bearer {token}"))
         .header(gesta_state::http::PROTOCOL_HEADER, "1")

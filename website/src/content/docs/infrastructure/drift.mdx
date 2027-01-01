@@ -23,7 +23,7 @@ The stage was deployed with this program:
 Then, outside gesta, someone renamed the site and deleted the logs bucket. `drift` reports both:
 
 ```text
-Drift for shop/dev:
+Drift for default/shop/dev:
   in sync  archive  Example.Bucket
   in sync  assets   Example.Bucket
   missing  logs     Example.Bucket
@@ -69,7 +69,7 @@ recorded. A deploy that rewrites the row records them.
 A plain plan trusts state. It compares the program with the rows, so it cannot see drift:
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   No changes (5 unchanged).
 ```
 
@@ -80,7 +80,7 @@ cargo run -p bank-infra -- deploy --refresh --stage alice
 ```
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   Refreshed 5 resources: 1 drifted, 1 missing.
   ~ update                     site     Example.Site  (drifted: title)
   + create                     logs     Example.Bucket  (missing)

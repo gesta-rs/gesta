@@ -294,7 +294,7 @@ fn a_transfer_runs_a_step_a_deploy_and_a_repeated_commit_is_stale() {
     assert_eq!(
         plan.to_string(),
         "\
-Plan for app/test:
+Plan for default/app/test:
   ~ update                     api   Cloudflare.WorkerScript
       class Widget → shop: transfer, step 2 of 3 (commit)
     no change                  shop  Cloudflare.WorkerScript

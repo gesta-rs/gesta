@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from rehearse import registry
 
-from release import order, release_names, validate_tag
+from release import engine_requirement, order, release_names, validate_tag
 
 
 def crate(name, deps=(), public=True, version="0.1.0"):
@@ -25,6 +25,10 @@ class ReleaseTests(unittest.TestCase):
                 validate_tag(tag, "0.1.0")
         with self.assertRaises(ValueError):
             validate_tag("v0.1.0-rc1", "0.1.0-rc1")
+
+    def test_engine_alpha_cannot_enter_a_stable_release(self):
+        with self.assertRaisesRegex(ValueError, "stable release tag"):
+            engine_requirement({"dependencies": {"gesta-iac": "0.5.0-alpha.1"}})
 
     def test_worker_and_client_precede_state_init(self):
         packages = [crate("gesta-state-cloudflare", ["gesta-iac-cloudflare", "gesta-state-client"]),

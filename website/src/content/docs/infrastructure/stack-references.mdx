@@ -29,16 +29,22 @@ of a stage that is going away.
 ```rust snippet="examples/bank/bank-ops/src/main.rs#ops"
 ```
 
-`stack.reference("bank", stage)` names the other stage, and `.output::<T>(path)` is an `Input<T>`
-for one of its outputs. A path is an output's name, then keys and array indices inside its value,
+`stack.reference("bank", stage)` selects `bank` in the caller's project.
+`stack.project("platform").reference("bank", stage)` selects `bank` in
+`platform` in the same store. Neither form falls back to `default` if the
+stage is missing. Legacy local files and the v1 remote store support only
+`default` and refuse other projects.
+
+`.output::<T>(path)` is an `Input<T>` for one of the stage's outputs.
+A path is an output's name, then keys and array indices inside its value,
 joined by `.`: `"url"`, `"routes.0"`. Read a secret output as an `Input<Secret>`; plain outputs
 are read as any other type.
 
 The plan reads the record and names what it read:
 
 ```text
-Plan for bank-ops/m9:
-  Reads bank/m9 (deployed 2026-12-13 10:42:17 UTC): access_key (secret), url
+Plan for default/bank-ops/m9:
+  Reads default/bank/m9 (deployed 2026-12-13 10:42:17 UTC): access_key (secret), url
   + create                     ops      Cloudflare.WorkerScript
 1 to create, 0 to update, 0 to replace, 0 to delete, 0 unchanged.
 ```

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use futures_util::stream::{self, StreamExt as _};
 pub(crate) use gesta_deploy::admin::handles;
 use gesta_deploy::admin::{self, Endpoint, Enumeration, Listing, Page, Pages, Selection};
-use gesta_iac::{Resource, ResourceState, StageId, Status};
+use gesta_iac::{Resource, ResourceState, StageAddress, Status};
 use gesta_iac_cloudflare::{Api, Request, Runner, WorkerScript, WorkerScriptAttrs, serving};
 use serde_json::Value as Json;
 
@@ -75,7 +75,7 @@ async fn resolve(
 fn worker(
     rows: Vec<ResourceState>,
     fqn: Option<&str>,
-    stage: &StageId,
+    stage: &StageAddress,
 ) -> Result<(WorkerScript, WorkerScriptAttrs), String> {
     let mut chosen = None;
     for row in rows {
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn only_a_signed_application_can_receive_an_admin_key() {
-        let stage = StageId::new("bank", "m8").unwrap();
+        let stage = StageAddress::in_default("bank", "m8").unwrap();
         let counter = row("counter", false);
         let mut recorder = row("recorder", false);
         recorder.props["durable_object_classes"] = json!([]);
@@ -286,8 +286,20 @@ mod tests {
     }
 
     #[test]
+    fn admin_requires_the_exact_worker_type_and_legacy_name() {
+        let stage = StageAddress::in_default("bank", "dev").unwrap();
+        let mut queue = row("api/worker", true);
+        queue.resource_type = gesta_iac_cloudflare::Queue::TYPE.into();
+        let rows = vec![queue, row("worker", true)];
+        assert!(worker(rows, Some("api/worker"), &stage).is_err());
+        let rows = vec![row("worker", true), row("api/worker", true)];
+        let (_, attrs) = worker(rows, Some("api/worker"), &stage).unwrap();
+        assert_eq!(attrs.name, "api/worker");
+    }
+
+    #[test]
     fn neither_a_downgrade_nor_an_interrupted_upgrade_is_a_deployed_application() {
-        let stage = StageId::new("bank", "dev").unwrap();
+        let stage = StageAddress::in_default("bank", "dev").unwrap();
         let mut downgraded = row("api", true);
         downgraded.props.as_object_mut().unwrap().remove("signed_tokens");
         let mut unsigned = row("api", true);

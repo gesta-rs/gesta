@@ -9,11 +9,12 @@
 
 use gesta_iac::secrets::Secrets;
 use gesta_iac::{
-    BoxFuture, DynStore, Error, StageId, StoreBackend, StoreChoice, StoreError, StoreOpener,
+    BoxFuture, DynStore, Error, StageAddress, StoreBackend, StoreChoice, StoreError, StoreOpener,
 };
 use gesta_state::PROTOCOL;
 use gesta_state::wire::Summary;
 
+pub mod registry;
 mod state;
 pub use state::{Connect, DEFAULT_TTL, DurableStateStore, HttpTransport, StateTransport};
 
@@ -108,7 +109,7 @@ pub async fn probe(store: &DurableStateStore, choice: &StoreChoice) -> Result<()
 /// Every stage the store has seen, in name order, with what each holds.
 pub async fn stage_summaries(
     store: &DurableStateStore,
-) -> Result<Vec<(StageId, Summary)>, StoreError> {
+) -> Result<Vec<(StageAddress, Summary)>, StoreError> {
     let mut summaries = Vec::new();
     let mut after = None;
     loop {

@@ -36,7 +36,7 @@ cargo run -p bank-infra -- deploy --adopt --stage alice
 ```
 
 ```text
-Plan for shop/dev:
+Plan for default/shop/dev:
   ~ adopt                      archive  Example.Bucket  (--adopt: it has no gesta markers)
 0 to create, 0 to update, 0 to replace, 0 to delete, 1 to adopt, 0 unchanged.
   ~ adopt                      archive  done
@@ -48,7 +48,7 @@ new is made: the row records the bucket that was there, and from then on the sta
 props are applied as for any update, so a setting that differs from the program's is changed.
 
 `--adopt` applies to the whole run. Without `--yes`, `deploy` counts what it takes over in its
-question: `Deploy shop/dev? This takes over 1 resource(s).`
+question: `Deploy default/shop/dev? This takes over 1 resource(s).`
 
 ## Markers recover lost state
 

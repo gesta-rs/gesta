@@ -106,7 +106,8 @@ use std::rc::Rc;
 use futures_util::future::LocalBoxFuture;
 use gesta_iac::Resource;
 use gesta_iac::{
-    Action, Engine, MemoryStore, NukeOptions, Plan, PlanOptions, Report, Secret, Stack, StageId,
+    Action, Engine, MemoryStore, NukeOptions, Plan, PlanOptions, Report, Secret, Stack,
+    StageAddress,
 };
 use gesta_iac_cloudflare::{
     Api, ApiError, Body, ConsumerSettings, CustomDomain, D1Database, Http, Hyperdrive, KvNamespace,
@@ -194,7 +195,7 @@ fn program(version: u32, keys: &Keys) -> impl Fn(&mut Stack) + '_ {
 
 async fn deploy(
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     program: Option<&dyn Fn(&mut Stack)>,
 ) -> (Plan, Report) {
     let session = engine.open(stage).await.unwrap();
@@ -268,7 +269,11 @@ async fn leftovers(api: &Api, prefix: &str) -> Vec<String> {
     names
 }
 
-async fn checks(engine: &Engine<&MemoryStore>, stage: &StageId, keys: &Keys) -> Result<(), String> {
+async fn checks(
+    engine: &Engine<&MemoryStore>,
+    stage: &StageAddress,
+    keys: &Keys,
+) -> Result<(), String> {
     let v1 = program(1, keys);
     let (_, report) = deploy(engine, stage, Some(&v1)).await;
     if !report.succeeded() {
@@ -327,7 +332,7 @@ async fn checks(engine: &Engine<&MemoryStore>, stage: &StageId, keys: &Keys) -> 
 #[ignore = "deploys to a real Cloudflare account"]
 async fn deploy_update_and_destroy_on_cloudflare() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("t{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("t{now}")).unwrap();
     let prefix = format!("{STACK}-t{now}-");
     println!("stage {stage} (resource names start with {prefix})");
 
@@ -398,7 +403,7 @@ async fn store_leftovers(api: &Api, prefix: &str) -> Vec<String> {
 
 async fn store_checks(
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     values: [&str; 2],
 ) -> Result<(), String> {
     let first = Secret::new("KEY", values[0]);
@@ -430,7 +435,7 @@ async fn store_checks(
 #[ignore = "deploys to a real Cloudflare account, and needs Secrets Store permissions"]
 async fn a_secrets_store_secret_on_cloudflare() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("s{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("s{now}")).unwrap();
     let prefix = format!("{STACK}-s{now}-");
     println!("stage {stage} (resource names start with {prefix})");
 
@@ -478,7 +483,7 @@ fn ops_program(prefix: &str, taken: bool) -> impl Fn(&mut Stack) + '_ {
 /// Plan `program` with `options` and, if the plan stands, apply it.
 async fn deploy_with(
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     program: &dyn Fn(&mut Stack),
     options: PlanOptions,
 ) -> Result<(Plan, Report), String> {
@@ -522,7 +527,7 @@ async fn bucket_leftovers(api: &Api, prefix: &str) -> Vec<String> {
 async fn ops_checks(
     api: &Api,
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     prefix: &str,
 ) -> Result<(), String> {
     // A bucket made outside gesta, under the name the program fixes.
@@ -602,7 +607,7 @@ async fn ops_checks(
 #[ignore = "deploys to a real Cloudflare account"]
 async fn operations_adopt_retain_and_nuke_on_cloudflare() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("o{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("o{now}")).unwrap();
     let prefix = format!("{STACK}-o{now}-");
     println!("stage {stage} (resource names start with {prefix})");
 
@@ -717,7 +722,7 @@ impl Transport for Uploads {
 
 async fn classes_checks(
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     access: &Secret,
     token: &str,
     answers: &RefCell<Vec<String>>,
@@ -758,7 +763,7 @@ async fn classes_checks(
 #[ignore = "deploys to a real Cloudflare account"]
 async fn durable_object_classes_keep_their_data() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("c{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("c{now}")).unwrap();
     let prefix = format!("{STACK}-c{now}-");
     println!("stage {stage} (resource names start with {prefix})");
     let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
@@ -880,7 +885,7 @@ fn answer(result: &Result<Json, ApiError>, origin: &Origin) -> String {
 async fn hyperdrive_checks(
     engine: &Engine<&MemoryStore>,
     api: &Api,
-    stage: &StageId,
+    stage: &StageAddress,
     url: &Secret,
     access: &Secret,
     token: &str,
@@ -941,7 +946,7 @@ async fn hyperdrive_configs_on_cloudflare() {
     };
     let url = Secret::new("GESTA_LIVE_POSTGRES_URL", url);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("h{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("h{now}")).unwrap();
     let prefix = format!("{STACK}-h{now}-");
     println!("stage {stage} (resource names start with {prefix})");
     let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
@@ -1035,7 +1040,7 @@ fn codes(result: &Result<Json, ApiError>, zone: Option<&str>) -> String {
 /// Plan and apply `program`, printing the plan and each step with the zone taken out.
 async fn edge_deploy(
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     program: &dyn Fn(&mut Stack),
     options: PlanOptions,
     zone: Option<&str>,
@@ -1058,7 +1063,10 @@ async fn edge_deploy(
 }
 
 /// The stored attrs of the stage's resource of type `R`.
-async fn attrs_of<R: Resource>(engine: &Engine<&MemoryStore>, stage: &StageId) -> Option<Json> {
+async fn attrs_of<R: Resource>(
+    engine: &Engine<&MemoryStore>,
+    stage: &StageAddress,
+) -> Option<Json> {
     let rows = engine.read(stage).await.ok()?;
     rows.iter().find(|row| row.resource_type == R::TYPE).and_then(|row| row.attrs.clone())
 }
@@ -1066,7 +1074,7 @@ async fn attrs_of<R: Resource>(engine: &Engine<&MemoryStore>, stage: &StageId) -
 async fn edge_checks(
     api: &Api,
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     prefix: &str,
     access: &Secret,
     token: &str,
@@ -1150,7 +1158,7 @@ async fn edge_checks(
 async fn edge_zone_checks(
     api: &Api,
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     prefix: &str,
     access: &Secret,
     token: &str,
@@ -1313,7 +1321,7 @@ async fn a_namespace_a_route_and_a_custom_domain_on_cloudflare() {
     let zone = std::env::var("GESTA_LIVE_ZONE").ok().filter(|z| !z.is_empty());
     let zone = zone.as_deref();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("e{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("e{now}")).unwrap();
     let prefix = format!("{STACK}-e{now}-");
     println!("stage {stage} (resource names start with {prefix})");
     let token = format!("{:x}{:x}", now, std::process::id()) + &"k".repeat(24);
@@ -1403,7 +1411,7 @@ async fn worker_now(api: &Api, name: &str) -> Result<(String, Vec<String>, bool)
 async fn made_checks(
     api: &Api,
     engine: &Engine<&MemoryStore>,
-    stage: &StageId,
+    stage: &StageAddress,
     prefix: &str,
 ) -> Result<(), String> {
     let (bare, old) = (format!("{prefix}bare"), format!("{prefix}old"));
@@ -1525,7 +1533,7 @@ async fn made_checks(
 #[ignore = "deploys to a real Cloudflare account"]
 async fn workers_made_before_their_first_version_on_cloudflare() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let stage = StageId::new(STACK, format!("v{now}")).unwrap();
+    let stage = StageAddress::in_default(STACK, format!("v{now}")).unwrap();
     let prefix = format!("{STACK}-v{now}-");
     println!("stage {stage} (resource names start with {prefix})");
     let api = Api::from_env();

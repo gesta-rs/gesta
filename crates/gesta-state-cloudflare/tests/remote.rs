@@ -227,7 +227,7 @@ fn list_reads_every_stage_and_destroy_is_refused_while_one_holds_rows() {
     assert!(stage_summaries(&client).block_on().unwrap().is_empty());
     assert_eq!(destroy_refusal(&[]), None);
 
-    let (web, idle) = (stage_id("web", "prod"), stage_id("ops", "dev"));
+    let (web, idle) = (stage_address("web", "prod"), stage_address("ops", "dev"));
     for stage in [&web, &idle] {
         let lock = client.lock(stage, "test").block_on().unwrap();
         if stage == &web {
@@ -239,12 +239,12 @@ fn list_reads_every_stage_and_destroy_is_refused_while_one_holds_rows() {
     let summaries = stage_summaries(&client).block_on().unwrap();
     let rows: Vec<(String, u64)> =
         summaries.iter().map(|(s, sum)| (s.to_string(), sum.rows)).collect();
-    assert_eq!(rows, [("ops/dev".into(), 0), ("web/prod".into(), 2)]);
+    assert_eq!(rows, [("default/ops/dev".into(), 0), ("default/web/prod".into(), 2)]);
     assert_eq!(
         destroy_refusal(&summaries).as_deref(),
         Some(
-            "1 stage still holds state: web/prod (2 rows). Destroy its resources or migrate it \
-             first; state destroy deletes every stage's state and log"
+            "1 stage still holds state: default/web/prod (2 rows). Destroy its resources or \
+             migrate it first; state destroy deletes every stage's state and log"
         )
     );
 
@@ -258,8 +258,8 @@ fn list_reads_every_stage_and_destroy_is_refused_while_one_holds_rows() {
     assert!(matches!(error, StoreError::Unauthorized), "{error}");
 }
 
-fn stage_id(stack: &str, stage: &str) -> gesta_iac::StageId {
-    gesta_iac::StageId::new(stack, stage).unwrap()
+fn stage_address(stack: &str, stage: &str) -> gesta_iac::StageAddress {
+    gesta_iac::StageAddress::in_default(stack, stage).unwrap()
 }
 
 /// `state list`'s calls against the state Worker under `wrangler dev`.
@@ -274,7 +274,7 @@ fn http_list_reads_the_stages_the_worker_has_seen() {
     let client = DurableStateStore::http(&url, token);
     let local = StoreChoice::Url(url.clone());
     probe(&client, &local).block_on().unwrap();
-    let stage = stage_id("listed", &format!("s{}", std::process::id()));
+    let stage = stage_address("listed", &format!("s{}", std::process::id()));
     let lock = client.lock(&stage, "list test").block_on().unwrap();
     client.put(&stage, "site", b"row").block_on().unwrap();
     let summaries = stage_summaries(&client).block_on().unwrap();
