@@ -1,7 +1,7 @@
 use super::*;
 use participants::action;
 
-fn before_decision(scenario: &str, stop: &str) -> Schedule {
+pub(super) fn before_decision(scenario: &str, stop: &str) -> Schedule {
     let resume = match scenario {
         "replacement-before-create" => "steps/dispatch-replacement-create",
         "partial-deployment" | "dirty-advanced" => "wire/recovery-obligations",

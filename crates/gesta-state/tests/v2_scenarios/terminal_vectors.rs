@@ -16,29 +16,7 @@ fn before_publication(name: &str, scenario: &str) -> Schedule {
         return prefix(scenario, "wire/local-swap");
     }
     let decide = format!("wire/{name}-decide");
-    let schedule = if matches!(name, "replacement" | "partial") {
-        // Keep the original writer through the provider work. The standalone
-        // inputs take over only after the registry has decided.
-        let mut fixture = case(&format!("scenarios/{scenario}"));
-        let input = &mut fixture["input"];
-        let mut steps = input["steps"].take();
-        let steps = steps.as_array_mut().unwrap();
-        let crash = steps.iter().position(|s| s["fault"] == "restart").unwrap();
-        let resume = if name == "partial" {
-            let obligations =
-                steps.iter().position(|s| s["run"] == "wire/recovery-obligations").unwrap();
-            let observe = steps.iter().position(|s| s["provider"] == "observe").unwrap();
-            steps.drain(obligations + 1..observe);
-            obligations
-        } else {
-            steps.iter().position(|s| s["run"] == "steps/dispatch-replacement-create").unwrap()
-        };
-        steps.drain(crash..resume);
-        let stop = steps.iter().position(|s| s["run"] == decide).unwrap();
-        replay(scenario, &input["initial"], &steps[..stop])
-    } else {
-        prefix(scenario, &decide)
-    };
+    let schedule = decision_vectors::before_decision(scenario, &decide);
     let decision = case(&decide);
     let reply = schedule.store.serve(&request(&decision["input"]["request"]));
     let actual = check(&reply, &decision["expect"]["ok"]);
@@ -53,6 +31,9 @@ fn completed_reads_durable_receipt() {
         let completed = case(&format!("wire/{name}-completed"));
         let before = &completed["input"]["before"];
         schedule.store.now = before["now_ms"].as_u64().unwrap();
+        if name == "replacement" {
+            schedule.wire("wire/replacement-abort", &Json::Null);
+        }
         if name == "local" {
             schedule.wire("wire/local-swap", &Json::Null);
         } else {

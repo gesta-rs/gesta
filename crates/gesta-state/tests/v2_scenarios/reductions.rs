@@ -6,6 +6,30 @@ use gesta_iac::{
     seal::Key,
 };
 
+#[test]
+fn another_operations_release_cannot_retire_a_copy() {
+    for name in ["reduce-noop", "reduce-update"] {
+        let stop = format!("participants/{name}-confirm");
+        let mut schedule = prefix(name, &stop);
+        let fixture = case(&format!("participants/{name}-foreign-release"));
+        let input = &fixture["input"];
+        let store = &schedule.store;
+        assert_eq!(schedule.grant, input["before"]["active"]);
+        assert_eq!(
+            stored(&store.stage, "SELECT receipt FROM v2_reductions"),
+            input["before"]["release"]
+        );
+        let mut rpc = body(schedule.next.as_ref().unwrap());
+        rpc["action"]["ReleaseInstance"] = input["message"].clone();
+        assert_eq!(store.private(&rpc), Response::json(409, &fixture["expect"]));
+        assert_eq!(
+            stored(&store.stage, "SELECT receipt FROM v2_reductions"),
+            input["before"]["release"]
+        );
+        schedule.participant(&stop, &json!({"client":schedule.holder}));
+    }
+}
+
 fn field(value: &Json) -> Value {
     match value {
         Json::Null => Value::Null,
