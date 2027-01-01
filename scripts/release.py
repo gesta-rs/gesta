@@ -61,12 +61,13 @@ def order(members, version, engine):
     return list(graphlib.TopologicalSorter(graph).static_order())
 
 
-def packages():
+def packages(*, m32=False):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version=1", "--locked", "--no-deps"], cwd=ROOT))
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     members = {p["name"]: p for p in metadata["packages"]}
-    names = order(members.values(), workspace["package"]["version"], engine_requirement(workspace))
+    engine = "0.5.0-alpha.1" if m32 else engine_requirement(workspace)
+    names = order(members.values(), workspace["package"]["version"], engine)
     expected = release_names(workspace)
     if set(names) != expected:
         raise ValueError(f"unexpected release membership: {set(names) ^ expected}")
@@ -114,6 +115,10 @@ def prepare(destination, dirty):
     version = workspace["package"]["version"]
     validate_tag(f"v{version}", version)
     refuse_hidden_break(version, engine_requirement(workspace))
+    stage(destination, dirty, release, version)
+
+
+def stage(destination, dirty, release, version):
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     destination.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as target:

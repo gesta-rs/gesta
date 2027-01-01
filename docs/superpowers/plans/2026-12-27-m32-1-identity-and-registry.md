@@ -171,7 +171,7 @@ to the external engine repository. Check for intervening changes before implemen
   paths, routing or provider discovery. Keep physical names and v1 sealing inputs unchanged.
 - [x] Bind memory and local registry sessions at acquisition. Verify current membership
   and generations independently of a replayed registration.
-- [ ] Exercise the released engine in downstream builds.
+- [x] Exercise the released engine in downstream builds.
 - [x] Match typed provider declarations against a pinned tree with `Stack::match_declarations`.
   Test provisional parents and children, foreign handles, same-name siblings, repeated and
   reordered evaluation, and an abandoned program in `tests/declarations.rs`.
@@ -411,7 +411,15 @@ cargo clippy -p gesta-state -p gesta-state-worker --target wasm32-unknown-unknow
 planning baselines. Both drafts carry the digest below. The combined workspace passed
 the 21 validator tests with its committed lockfile. With the unpacked engine in a
 disposable checkout, 83 scenario, five reclamation and 28 downstream checks passed.
-Independent review, published-engine verification and the live rung remain open.
+The [engine prerelease](https://crates.io/crates/gesta-iac/0.5.0-alpha.1) from
+`cbf4e1e61c52f87db4ffba319b51ce06edf77ed1` matched the rehearsed archive byte for byte.
+The same 116 checks, the local HTTP program and all three Cloudflare adapter builds
+passed with the registry dependency. Independent workspace review and the live rung remain open.
+
+PRs targeting `m32` run `python3 -B scripts/rehearse.py --m32`. It stages the workspace
+in a temporary registry and tests a copy of the first project against the published alpha.
+The downloadable example stays on the stable engine. Stable release checks still reject
+prerelease engines. No phase package goes to the release job.
 
 Fixture v9, manifest SHA-256 `31a3ac73575215f9f51b3d734c42977a015072e5f2d637ef935fa582c3aca248`.
 The independent validator classified all 2,121 v9 schedule steps. The native SQL suite
