@@ -146,7 +146,7 @@ to the external engine repository. Check for intervening changes before implemen
 - [x] Review the four core groups, internal messages and stateful scenarios against the
   [freeze criteria](../specs/2026-12-27-m32-1-identity-and-registry-design.md#freeze-criteria).
   Freeze v9. Approval covers the contract, not backend conformance.
-- [ ] Record the approved manifest digest in both phase PRs. Block implementation while
+- [x] Record the approved manifest digest in both phase PRs. Block implementation while
   any reader and writer disagree.
 - [x] Distribute the approved bytes under `tests/fixtures/m32-1/v9/` in the engine and
   vendor them here. Pin and check the artifact before conformance in both repositories.
@@ -405,6 +405,13 @@ cargo clippy -p gesta-state -p gesta-state-worker --target wasm32-unknown-unknow
   in the phase verification record. Review the phase PR independently. Keep M32 open.
 
 ## Phase verification record (open)
+
+[Engine PR #7](https://github.com/gesta-rs/gesta-iac/pull/7) and
+[workspace PR #38](https://github.com/gesta-rs/gesta/pull/38) target `m32` at the
+planning baselines. Both drafts carry the digest below. The combined workspace passed
+the 21 validator tests with its committed lockfile. With the unpacked engine in a
+disposable checkout, 83 scenario, five reclamation and 28 downstream checks passed.
+Independent review, published-engine verification and the live rung remain open.
 
 Fixture v9, manifest SHA-256 `31a3ac73575215f9f51b3d734c42977a015072e5f2d637ef935fa582c3aca248`.
 The independent validator classified all 2,121 v9 schedule steps. The native SQL suite
