@@ -3,6 +3,7 @@ resolver = "3"
 # Members are listed explicitly; an unmatched glob such as "crates/*" is treated as a literal path.
 members = [
     "crates/fake-http",
+    "crates/m32-fixtures",
     "crates/gesta-core",
     "crates/gesta-macros",
     "crates/gesta-host",
