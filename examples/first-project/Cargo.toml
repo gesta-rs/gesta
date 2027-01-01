@@ -10,13 +10,13 @@ publish = false
 # ANCHOR: dependencies
 [workspace.dependencies]
 first-domain = { path = "domain" }
-gesta-core = "=0.8.0"
-gesta-memory = "=0.8.0"
-gesta-cloudflare = "=0.8.0"
+gesta-core = "=0.8.1"
+gesta-memory = "=0.8.1"
+gesta-cloudflare = "=0.8.1"
 gesta-iac = "0.4.1"
-gesta-deploy-cloudflare = "=0.8.0"
-gesta-state-client = "=0.8.0"
-gesta-state-cloudflare = "=0.8.0"
+gesta-deploy-cloudflare = "=0.8.1"
+gesta-state-client = "=0.8.1"
+gesta-state-cloudflare = "=0.8.1"
 # ANCHOR_END: dependencies
 
 [profile.release]
