@@ -248,7 +248,7 @@ to the external engine repository. Check for intervening changes before implemen
   With 10,000 synthetic resources change one, then deploy unchanged. Count payload writes:
   one then zero. Bound index writes by touched paths and splits. Read through long version
   histories, expire a pin mid-page and interrupt every cleanup batch.
-- [ ] Bind store costs to the production schema and provider ceilings. Check sealed intents,
+- [x] Bind store costs to the production schema and provider ceilings. Check sealed intents,
   capacity, dirtiness and the pending journal at dispatch. Inject a provider exceeding its
   declared outcome, interrupted terminal release and cleanup exhaustion.
   Assert zero calls on refusal and durable recovery evidence after an ambiguous success.
@@ -444,6 +444,28 @@ release ticket. Compare its identity across restart rather than equating it to t
   v9 fixture bytes. The disposable workspace compiled the unpacked crate and passed
   28 client and Cloudflare checks. This used a local Cargo override, not a published
   prerelease. The guide check passed all 138 pages at `b1d0bda4b0`.
+
+### Final local rehearsal
+
+Engine `85ad30ef29`, workspace `8b37dcfd74`. The engine still declares `0.4.1` in
+this rehearsal. That number does not identify a published version of the candidate.
+The archive matched the engine source and fixture directory byte for byte. Cargo built
+it from a fresh unpack path in the disposable workspace. All 28 client and selector
+checks passed against it. The same crate passed the 13-revision HTTP program and
+first-registration race on a fresh local Worker. No Cargo override ships with either branch.
+
+The state suite passed 190 checks, including 83 in `v2_scenarios`. Native and wasm
+Clippy passed. The extra standalone vectors exercise lease limits, stale grants,
+immutable uploads, admission and decision proofs, receipt replay and post-decision abort.
+The standalone replacement read starts with a single journal slot. A real delete-first
+replacement retains both slots. Its reader rejects the standalone root, then returns
+that same create record under the paired root.
+
+The new debit and retained data must fit in four stage work pools. At memory and
+file exhaustion, `historical_storage_blocks_dispatch_until_reclaimed` observed no new
+provider call. SQL refused the debit with 507, preserved the pinned read and admitted
+the retry after reclamation. `v2_reclamation` checks both work pool balances. These
+are logical allowances, not host filesystem or account storage guarantees.
 
 ### Protocol additions and limits
 
