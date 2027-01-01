@@ -399,6 +399,20 @@ values (M17's recorded references read only a prior run). Local state keeps no h
   store.
 - Verification: the engine's crash and fault suites over each.
 
+**M33: Language-neutral application contracts** — planned.
+
+*Why.* A bank should be able to port a command handler without moving its accounts or changing
+its clients. M29 lets hosts share Rust code. A second language needs a contract it can implement
+without Rust types.
+
+- Describe model identities, payloads and revisions in a versioned manifest. Publish portable
+  examples of stored data, messages and expected outcomes, including interrupted work.
+- Run the bank's `Withdraw` decision in a separately compiled Wasm module. Keep Rust responsible
+  for transactions, recovery and deployment. Do not change the storage format.
+- Verification: compare both implementations against the same cases. Update the existing
+  `BankDomain` Worker in place and roll back. Check object identity, receipts, pending delivery
+  and the balance seen by `AccountSummary` in both directions.
+
 ## Waiting
 
 On a paid plan:
